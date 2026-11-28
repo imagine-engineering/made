@@ -141,12 +141,14 @@ fn inline_row_text(row: &LanguageToolRow, cx: &App) -> impl IntoElement {
 }
 
 type RenderRowEnd = Box<dyn Fn(&LanguageToolRow) -> Option<AnyElement>>;
+type PreserveLabelEnd = Box<dyn Fn(&LanguageToolRow) -> bool>;
 
 #[derive(Default)]
 pub struct LanguageToolTreeOptions {
     status_message: Option<String>,
     row_end: Option<RenderRowEnd>,
     indent_limit: Option<Pixels>,
+    preserve_label_end: Option<PreserveLabelEnd>,
 }
 
 impl LanguageToolTreeOptions {
@@ -155,10 +157,18 @@ impl LanguageToolTreeOptions {
         render: impl Fn(&LanguageToolRow) -> Option<AnyElement> + 'static,
     ) -> Self {
         Self {
-            status_message: None,
             row_end: Some(Box::new(render)),
             indent_limit: Some(indent_limit),
+            ..Self::default()
         }
+    }
+
+    pub fn preserve_compact_label_end(
+        mut self,
+        preserve: impl Fn(&LanguageToolRow) -> bool + 'static,
+    ) -> Self {
+        self.preserve_label_end = Some(Box::new(preserve));
+        self
     }
 }
 
@@ -184,6 +194,7 @@ pub fn language_tool_tree(
         status_message,
         row_end,
         indent_limit,
+        preserve_label_end,
     } = options.into();
     let on_click = Arc::new(on_click);
     let on_toggle = Arc::new(on_toggle);
@@ -206,6 +217,12 @@ pub fn language_tool_tree(
                 .flex_1()
                 .min_w_0()
                 .truncate()
+                .when(
+                    preserve_label_end
+                        .as_ref()
+                        .is_some_and(|preserve| preserve(row)),
+                    |text| text.text_ellipsis_start(),
+                )
                 .child(row.label.clone())
                 .into_any_element()
         } else if wrapped {

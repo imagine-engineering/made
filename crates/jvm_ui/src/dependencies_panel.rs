@@ -13,8 +13,8 @@ use gpui::{
 };
 use language_tools::language_tool_tree::{
     self, LanguageToolNode, LanguageToolNodeId, LanguageToolProviderStatus, LanguageToolSnapshot,
-    LanguageToolTreeHost, LanguageToolTreeScrollHandle, LanguageToolTreeStatus, language_tool_tree,
-    status_message,
+    LanguageToolTreeHost, LanguageToolTreeOptions, LanguageToolTreeScrollHandle,
+    LanguageToolTreeStatus, language_tool_tree, status_message,
 };
 use project::{
     Project, ProjectPath, WorktreeId,
@@ -10724,7 +10724,8 @@ impl Render for DependenciesPanel {
             .child(language_tool_tree(
                 rows,
                 selected,
-                None,
+                LanguageToolTreeOptions::default()
+                    .preserve_compact_label_end(|row| row.icon == Some(IconName::Box)),
                 LanguageToolTreeScrollHandle::Compact(self.host.scroll_handle().clone()),
                 move |id, click_count, window, cx| {
                     if let Err(error) = click_panel.update(cx, |panel, cx| {
