@@ -321,7 +321,10 @@ impl HeadlessProject {
     ) -> Result<proto::RustCoverageTaskResponse> {
         let peer = message.sender_id;
         let operation_id = message.payload.operation_id;
+        #[cfg(all(target_os = "linux", feature = "rust-tools"))]
         let authorization = message.payload.authorization.clone();
+        #[cfg(not(all(target_os = "linux", feature = "rust-tools")))]
+        let authorization = message.payload.authorization;
         #[cfg(all(target_os = "linux", feature = "rust-tools"))]
         let outcome = Self::run_rust_coverage_request(this, message, cx).await;
         #[cfg(not(all(target_os = "linux", feature = "rust-tools")))]

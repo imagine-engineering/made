@@ -28045,6 +28045,47 @@ mod profile_transport_tests {
             );
             window.dispatch_event(gpui::KeyUpEvent { keystroke }.to_platform_input(), cx);
         };
+        let profile_accessibility_tree = |window: &mut gpui::Window, cx: &mut gpui::App| {
+            window.activate_a11y_for_test();
+            window.refresh();
+            window.draw(cx).clear(cx);
+            let tree = window.debug_a11y_tree_json().expect("active profile tree");
+            serde_json::from_str::<serde_json::Value>(&tree).expect("valid accessibility tree")
+        };
+        let assert_visible_sample_count = |cx: &mut gpui::VisualTestContext, samples: u64| {
+            cx.update(|window, cx| {
+                let tree = profile_accessibility_tree(window, cx);
+                let status = tree["nodes"]
+                    .as_object()
+                    .expect("profile accessibility nodes")
+                    .values()
+                    .find(|node| node["aria"]["label"] == "Native profile status")
+                    .and_then(|node| node["aria"]["value"].as_str())
+                    .expect("mounted profile status");
+                let expected_count = format!("{samples} samples");
+                assert!(
+                    status.split(". ").any(|label| label == expected_count),
+                    "{status}"
+                );
+            });
+        };
+        let cancel_import_by_keyboard = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                window.focus(&focus, cx);
+                for _ in 0..10 {
+                    dispatch(window, cx, "tab");
+                    let tree = profile_accessibility_tree(window, cx);
+                    if tree["gpui_focus"].as_str().is_some_and(|focused| {
+                        tree["nodes"][focused]["aria"]["label"] == "Cancel Import"
+                    }) {
+                        dispatch(window, cx, "enter");
+                        return;
+                    }
+                }
+                panic!("Cancel Import was not reachable from the profile view by keyboard");
+            });
+            cx.run_until_parked();
+        };
         for (selection, answer) in [(1, "Cancel"), (2, "Import Results")] {
             cx.update(|window, cx| {
                 window.focus(&focus, cx);
@@ -28073,10 +28114,7 @@ mod profile_transport_tests {
             }
         }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !view.read_with(cx, |view, _| {
-            view.sample_count_for_test() == Some(3030)
-                && view.notice_for_test().starts_with("3030 samples;")
-        }) {
+        while view.read_with(cx, |view, _| view.sample_count_for_test()) != Some(3030) {
             assert!(
                 std::time::Instant::now() < deadline,
                 "remote viewer did not display the assembled host profile"
@@ -28085,6 +28123,7 @@ mod profile_transport_tests {
                 .timer(std::time::Duration::from_millis(20))
                 .await;
         }
+        assert_visible_sample_count(cx, 3030);
         assert!(!client_fs.is_file(Path::new("/fixture/profile.json")).await);
         let (started_sender, started) = futures::channel::oneshot::channel();
         let (release, release_receiver) = futures::channel::oneshot::channel();
@@ -28106,14 +28145,7 @@ mod profile_transport_tests {
         started
             .await
             .expect("host parsing starts before cancellation");
-        cx.update(|window, cx| {
-            window.focus(&focus, cx);
-            for _ in 0..3 {
-                dispatch(window, cx, "tab");
-            }
-            dispatch(window, cx, "enter");
-        });
-        cx.run_until_parked();
+        cancel_import_by_keyboard(cx);
         view.read_with(cx, |view, _| {
             assert_eq!(view.sample_count_for_test(), Some(3030));
             assert!(view.notice_for_test().starts_with("Import cancelled"));
@@ -28138,7 +28170,10 @@ mod profile_transport_tests {
             dispatch(window, cx, "enter");
         });
         cx.run_until_parked();
-        for path in ["/fixture/profile.json", "/fixture/profile.syms.json"] {
+        for path in [
+            "/fixture/profile-replacement.json",
+            "/fixture/profile.syms.json",
+        ] {
             let picker = workspace
                 .read_with(cx, |workspace, cx| {
                     workspace.active_modal::<Picker<OpenPathDelegate>>(cx)
@@ -28158,14 +28193,11 @@ mod profile_transport_tests {
             .pending_prompt()
             .expect("project picker transfer consent");
         assert!(message.contains("Import normalized profile results"));
-        assert!(details.contains("/fixture/profile.json"));
+        assert!(details.contains("/fixture/profile-replacement.json"));
         assert!(details.contains("/fixture/profile.syms.json"));
         cx.simulate_prompt_answer("Import Results");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !view.read_with(cx, |view, _| {
-            view.sample_count_for_test() == Some(3030)
-                && view.notice_for_test().starts_with("3030 samples;")
-        }) {
+        while view.read_with(cx, |view, _| view.sample_count_for_test()) != Some(3031) {
             assert!(
                 std::time::Instant::now() < deadline,
                 "project picker import did not display host profile"
@@ -28174,7 +28206,13 @@ mod profile_transport_tests {
                 .timer(std::time::Duration::from_millis(20))
                 .await;
         }
+        assert_visible_sample_count(cx, 3031);
         assert!(!client_fs.is_file(Path::new("/fixture/profile.json")).await);
+        assert!(
+            !client_fs
+                .is_file(Path::new("/fixture/profile-replacement.json"))
+                .await
+        );
         let (page_started_sender, page_started) = futures::channel::oneshot::channel();
         let (page_release, page_release_receiver) = futures::channel::oneshot::channel();
         headless.update(server_cx, |headless, cx| {
@@ -28186,7 +28224,7 @@ mod profile_transport_tests {
         view.update(cx, |view, cx| {
             view.import_paths_with_consent_for_test(
                 vec![
-                    "/fixture/profile-replacement.json".into(),
+                    "/fixture/profile.json".into(),
                     "/fixture/profile.syms.json".into(),
                 ],
                 true,
@@ -28206,16 +28244,9 @@ mod profile_transport_tests {
                 "the host retains the admitted multi-page import"
             );
         });
-        cx.update(|window, cx| {
-            window.focus(&focus, cx);
-            for _ in 0..3 {
-                dispatch(window, cx, "tab");
-            }
-            dispatch(window, cx, "enter");
-        });
-        cx.run_until_parked();
+        cancel_import_by_keyboard(cx);
         view.read_with(cx, |view, _| {
-            assert_eq!(view.sample_count_for_test(), Some(3030));
+            assert_eq!(view.sample_count_for_test(), Some(3031));
             assert!(view.notice_for_test().starts_with("Import cancelled"));
         });
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -28241,7 +28272,7 @@ mod profile_transport_tests {
         server_cx.run_until_parked();
         cx.run_until_parked();
         view.read_with(cx, |view, _| {
-            assert_eq!(view.sample_count_for_test(), Some(3030));
+            assert_eq!(view.sample_count_for_test(), Some(3031));
             assert!(view.notice_for_test().starts_with("Import cancelled"));
         });
         server_cx.update(|cx| {
