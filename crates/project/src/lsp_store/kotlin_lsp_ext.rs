@@ -71,7 +71,7 @@ pub(super) async fn refresh_fallback_definition(
     Ok(())
 }
 
-pub(super) fn standalone_binary_version(binary: &Path) -> Option<Version> {
+fn standalone_directory_version(binary: &Path) -> Option<Version> {
     if !matches!(
         binary.file_name()?.to_str()?,
         "intellij-server" | "intellij-server.exe"
@@ -87,6 +87,64 @@ pub(super) fn standalone_binary_version(binary: &Path) -> Option<Version> {
         .strip_prefix("kotlin-server-")
         .or_else(|| directory.strip_prefix("kotlin-lsp-"))?;
     super::kotlin_lsp_version(version)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StandaloneProductInfo {
+    name: String,
+    product_code: String,
+    build_number: String,
+    launch: Vec<StandaloneLauncher>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StandaloneLauncher {
+    launcher_path: String,
+}
+
+pub(super) async fn standalone_binary_version(fs: &dyn fs::Fs, binary: &Path) -> Option<Version> {
+    standalone_metadata_version(fs, binary)
+        .await
+        .or_else(|| standalone_directory_version(binary))
+}
+
+async fn standalone_metadata_version(fs: &dyn fs::Fs, binary: &Path) -> Option<Version> {
+    const MAX_PRODUCT_INFO_BYTES: usize = 64 * 1024;
+
+    let executable = fs.canonicalize(binary).await.ok()?;
+    let launcher_path = match executable.file_name()?.to_str()? {
+        "intellij-server" => "bin/intellij-server",
+        "intellij-server.exe" => "bin/intellij-server.exe",
+        _ => return None,
+    };
+    let bin = executable.parent()?;
+    if bin.file_name()?.to_str()? != "bin" {
+        return None;
+    }
+    let installation = bin.parent()?;
+    let root = fs.capture_confined_root(installation).await.ok()?;
+    let metadata = fs
+        .read_confined_file(
+            &root,
+            installation,
+            Path::new("product-info.json"),
+            MAX_PRODUCT_INFO_BYTES,
+        )
+        .await
+        .ok()?;
+    let info: StandaloneProductInfo = serde_json::from_slice(&metadata.bytes).ok()?;
+    if info.name != "kotlin-server"
+        || info.product_code != "ILS"
+        || !info
+            .launch
+            .iter()
+            .any(|launch| launch.launcher_path == launcher_path)
+    {
+        return None;
+    }
+    super::kotlin_lsp_version(&info.build_number)
 }
 
 #[derive(Deserialize)]
@@ -731,21 +789,76 @@ mod tests {
             "/local/kotlin-lsp-263.4702.0/bin/intellij-server.exe",
         ] {
             assert_eq!(
-                super::standalone_binary_version(Path::new(path))
+                super::standalone_directory_version(Path::new(path))
                     .map(|v| v.to_string())
                     .as_deref(),
                 Some("263.4702.0")
             );
         }
         assert!(
-            super::standalone_binary_version(Path::new("/custom/kotlin/bin/intellij-server"))
+            super::standalone_directory_version(Path::new("/custom/kotlin/bin/intellij-server"))
                 .is_none()
         );
         assert!(
-            super::standalone_binary_version(Path::new(
+            super::standalone_directory_version(Path::new(
                 "/custom/kotlin-server-263.4702.0/bin/wrapper"
             ))
             .is_none()
+        );
+    }
+
+    #[gpui::test]
+    async fn expired_binary_version_reads_bounded_kotlin_metadata(cx: &mut gpui::TestAppContext) {
+        let fs = fs::FakeFs::new(cx.executor());
+        let installation = Path::new(util::path!("/standalone"));
+        let launcher = installation.join("bin/intellij-server");
+        let product_info = installation.join("product-info.json");
+        fs.insert_tree(
+            installation,
+            serde_json::json!({"bin": {"intellij-server": "fixture"}}),
+        )
+        .await;
+        let metadata = serde_json::json!({
+            "name": "kotlin-server",
+            "productCode": "ILS",
+            "buildNumber": "263.4702.0",
+            "launch": [{"launcherPath": "bin/intellij-server"}],
+        });
+        fs.insert_file(&product_info, metadata.to_string().into_bytes())
+            .await;
+        assert_eq!(
+            super::standalone_binary_version(fs.as_ref(), &launcher)
+                .await
+                .map(|version| version.to_string())
+                .as_deref(),
+            Some("263.4702.0")
+        );
+        for (field, value) in [
+            ("productCode", serde_json::json!("IU")),
+            ("buildNumber", serde_json::json!("not-a-version")),
+            (
+                "launch",
+                serde_json::json!([{"launcherPath": "bin/other-server"}]),
+            ),
+        ] {
+            let mut invalid = metadata.clone();
+            invalid[field] = value;
+            fs.insert_file(&product_info, invalid.to_string().into_bytes())
+                .await;
+            assert!(
+                super::standalone_binary_version(fs.as_ref(), &launcher)
+                    .await
+                    .is_none()
+            );
+        }
+        let mut oversized = metadata;
+        oversized["unused"] = serde_json::json!("x".repeat(64 * 1024));
+        fs.insert_file(&product_info, oversized.to_string().into_bytes())
+            .await;
+        assert!(
+            super::standalone_binary_version(fs.as_ref(), &launcher)
+                .await
+                .is_none()
         );
     }
 

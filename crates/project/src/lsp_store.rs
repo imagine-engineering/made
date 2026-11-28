@@ -829,7 +829,7 @@ impl LocalLspStore {
         };
         let pending_workspace_folders = Arc::<Mutex<BTreeSet<Uri>>>::default();
         #[cfg(feature = "jvm-tools")]
-        let kotlin_binary_version = Arc::new(Mutex::new(None));
+        let kotlin_binary_path = Arc::new(Mutex::new(None));
 
         let pending_server = cx.spawn({
             let adapter = adapter.clone();
@@ -839,13 +839,12 @@ impl LocalLspStore {
             let lsp_store = self.weak.clone();
             let pending_workspace_folders = pending_workspace_folders.clone();
             #[cfg(feature = "jvm-tools")]
-            let kotlin_binary_version = kotlin_binary_version.clone();
+            let kotlin_binary_path = kotlin_binary_path.clone();
             async move |cx| {
                 let binary = binary.await?;
                 #[cfg(feature = "jvm-tools")]
                 if server_name == LanguageServerName::new_static("kotlin-lsp") {
-                    *kotlin_binary_version.lock() =
-                        kotlin_lsp_ext::standalone_binary_version(&binary.path);
+                    *kotlin_binary_path.lock() = Some(binary.path.clone());
                 }
                 #[cfg(any(test, feature = "test-support"))]
                 if let Some(server) = lsp_store
@@ -880,7 +879,7 @@ impl LocalLspStore {
         let startup = {
             let server_name = adapter.name.0.clone();
             #[cfg(feature = "jvm-tools")]
-            let companion_fs = delegate.fs.clone();
+            let provider_fs = delegate.fs.clone();
             let delegate = delegate as Arc<dyn LspAdapterDelegate>;
             let key = key.clone();
             let adapter = adapter.clone();
@@ -983,6 +982,7 @@ impl LocalLspStore {
 
                     #[cfg(feature = "jvm-tools")]
                     if server_name.as_ref() == "jdtls" && language_name.as_ref() == "Java" {
+                        let companion_fs = provider_fs.clone();
                         let initialization_options =
                             initialization_params.initialization_options.clone();
                         pinned_companion = cx
@@ -1070,7 +1070,18 @@ impl LocalLspStore {
                         );
                         #[cfg(feature = "jvm-tools")]
                         let status_error = if status_error.starts_with(KOTLIN_LSP_EXPIRED) {
-                            match kotlin_binary_version.lock().as_ref() {
+                            let binary_path = kotlin_binary_path.lock().take();
+                            let version = match binary_path {
+                                Some(path) => {
+                                    kotlin_lsp_ext::standalone_binary_version(
+                                        provider_fs.as_ref(),
+                                        &path,
+                                    )
+                                    .await
+                                }
+                                None => None,
+                            };
+                            match version {
                                 Some(version) => format!(
                                     "{status_error}\nInstalled Kotlin LSP version: {version}"
                                 ),

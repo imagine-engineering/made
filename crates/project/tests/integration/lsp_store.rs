@@ -27,6 +27,139 @@ use util::path;
 
 use crate::init_test;
 
+#[cfg(all(feature = "jvm-tools", unix))]
+#[gpui::test]
+#[ignore = "requires the verified expired Kotlin standalone in a renamed directory with external networking denied"]
+async fn kotlin_expiry_reports_installed_version_from_a_renamed_package(cx: &mut TestAppContext) {
+    use language::{BinaryStatus, Language, LanguageConfig, LanguageMatcher};
+    use project::trusted_worktrees::{self, PathTrust, TrustedWorktrees};
+    use std::path::PathBuf;
+
+    init_test(cx);
+    cx.executor().allow_parking();
+    cx.update(|cx| trusted_worktrees::init(HashMap::default(), cx));
+    let launcher = PathBuf::from(
+        std::env::var_os("GROOVY_EXPIRED_KOTLIN_LAUNCHER")
+            .expect("verified expired Kotlin test launcher"),
+    );
+    assert!(launcher.is_absolute() && launcher.is_file());
+    assert_eq!(
+        launcher
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::file_name),
+        Some(std::ffi::OsStr::new("installed-kotlin"))
+    );
+    let state = tempfile::tempdir().expect("isolated Kotlin test state");
+    let root = state.path().join("project");
+    std::fs::create_dir(&root).expect("create fixture worktree");
+    let root = root.canonicalize().expect("canonical Kotlin worktree");
+    let source = root.join("Greeting.kt");
+    std::fs::write(&source, "class Greeting\n").expect("write Kotlin fixture");
+    let java_options = [
+        ("user.home", "home"),
+        ("idea.config.path", "config"),
+        ("idea.system.path", "system"),
+        ("idea.plugins.path", "plugins"),
+        ("idea.log.path", "log"),
+    ]
+    .map(|(name, dir)| format!("-D{name}={}", state.path().join(dir).display()))
+    .join(" ");
+    let settings = json!({
+        "languages": {"Kotlin": {"language_servers": ["kotlin-lsp"]}},
+        "lsp": {"kotlin-lsp": {"binary": {
+            "path": launcher,
+            "arguments": ["--stdio"],
+            "env": {"JAVA_TOOL_OPTIONS": java_options}
+        }}}
+    });
+    cx.update(|cx| {
+        cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+            store
+                .set_user_settings(&settings.to_string(), cx)
+                .expect("configure the existing binary override");
+        });
+    });
+    let project = Project::test_with_worktree_trust(
+        Arc::new(fs::RealFs::new(None, cx.executor())),
+        [root.as_path()],
+        cx,
+    )
+    .await;
+    let worktrees = project.read_with(cx, |project, _| project.worktree_store());
+    let worktree_id = worktrees.read_with(cx, |store, cx| {
+        store
+            .worktrees()
+            .next()
+            .expect("fixture worktree")
+            .read(cx)
+            .id()
+    });
+    cx.update(|cx| {
+        let trusted = TrustedWorktrees::try_get_global(cx).expect("fixture trust store");
+        trusted.update(cx, |trusted, cx| {
+            trusted.trust(
+                &worktrees,
+                [PathTrust::Worktree(worktree_id)].into_iter().collect(),
+                cx,
+            );
+        });
+    });
+    let languages = project.read_with(cx, |project, _| project.languages().clone());
+    languages.add(Arc::new(Language::new(
+        LanguageConfig {
+            name: "Kotlin".into(),
+            matcher: LanguageMatcher {
+                path_suffixes: vec!["kt".into()],
+                ..Default::default()
+            }
+            .into(),
+            ..Default::default()
+        },
+        None,
+    )));
+    languages.register_fake_lsp_adapter(
+        "Kotlin",
+        FakeLspAdapter {
+            name: "kotlin-lsp",
+            ..Default::default()
+        },
+    );
+    let mut statuses = languages.language_server_binary_statuses();
+    let _buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(&source, cx)
+        })
+        .await
+        .expect("open Kotlin fixture");
+    let failure = async {
+        while let Some((name, status)) = statuses.next().await {
+            if name == LanguageServerName::new_static("kotlin-lsp")
+                && let BinaryStatus::Failed { error } = status
+            {
+                return error;
+            }
+        }
+        panic!("Kotlin startup status stream ended");
+    };
+    let deadline = cx.background_executor.timer(Duration::from_secs(60));
+    futures::pin_mut!(failure);
+    let error = match futures::future::select(failure, deadline).await {
+        futures::future::Either::Left((error, _)) => error,
+        futures::future::Either::Right(_) => panic!("expired Kotlin startup status timed out"),
+    };
+    assert!(error.contains("this EAP build is time-limited"), "{error}");
+    assert!(error.contains("lsp.kotlin-lsp.binary.path"), "{error}");
+    assert_eq!(
+        kotlin_lsp_expiry(&error)
+            .flatten()
+            .map(|version| version.to_string())
+            .as_deref(),
+        Some("263.4702.0"),
+        "{error}"
+    );
+}
+
 #[cfg(feature = "jvm-tools")]
 #[gpui::test]
 async fn pinned_kotlin_definition_refreshes_only_the_current_edited_document(
