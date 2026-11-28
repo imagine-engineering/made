@@ -57,14 +57,18 @@ def cache_copy(source, destination):
     return shutil.copy2(source, destination)
 
 
-def run_direct_maven_check(arguments, workspace, source, receipt, entrypoint):
-    plugins = arguments.launcher.resolve().parent.parent / "plugins"
-    runtime = workspace / "runtime"
+def unpack_maven_runtime(plugins, runtime):
     runtime.mkdir()
     with zipfile.ZipFile(plugins / "org.eclipse.m2e.maven.runtime_3.9.1600.20260522-0510.jar") as archive:
         for name in archive.namelist():
             if name.startswith("jars/") and name.endswith(".jar"):
                 (runtime / Path(name).name).write_bytes(archive.read(name))
+
+
+def run_direct_maven_check(arguments, workspace, source, receipt, entrypoint):
+    plugins = arguments.launcher.resolve().parent.parent / "plugins"
+    runtime = workspace / "runtime"
+    unpack_maven_runtime(plugins, runtime)
     classpath = os.pathsep.join(str(path) for path in [arguments.provider.resolve(), *sorted(plugins.glob("*.jar")), *sorted(runtime.glob("*.jar"))])
     (arguments.receipt.parent / source.name).write_bytes(source.read_bytes())
     compilation = subprocess.run([str(arguments.java_home / "bin/javac"), "-J-Xmx128m", "--release", "17",
@@ -3316,11 +3320,7 @@ public class GraphFixtureHandler implements IDelegateCommandHandler {
 ''')
     plugins = arguments.launcher.resolve().parent.parent / "plugins"
     runtime = Path(directory) / "runtime"
-    runtime.mkdir()
-    with zipfile.ZipFile(plugins / "org.eclipse.m2e.maven.runtime_3.9.1600.20260522-0510.jar") as archive:
-        for name in archive.namelist():
-            if name.startswith("jars/") and name.endswith(".jar"):
-                (runtime / Path(name).name).write_bytes(archive.read(name))
+    unpack_maven_runtime(plugins, runtime)
     classes = Path(directory) / "fixture-classes"
     classes.mkdir()
     classpath = os.pathsep.join(str(path) for path in [arguments.provider.resolve(), *plugins.glob("*.jar"), *runtime.glob("*.jar")])
@@ -3345,8 +3345,10 @@ def cached_source_fixture_bundle(arguments, directory):
     source = directory / "CachedSourceFixtureHandler.java"
     source.write_text('''package dev.made.groovy.fixture;
 import java.net.URI;
+import java.nio.file.Files;
 import java.util.List;
 import java.util.Map;
+import org.eclipse.core.runtime.CoreException;
 import org.eclipse.core.runtime.IProgressMonitor;
 import org.eclipse.jdt.core.IJavaElement;
 import org.eclipse.jdt.core.IPackageFragmentRoot;
@@ -3354,12 +3356,14 @@ import org.eclipse.jdt.ls.core.internal.IDelegateCommandHandler;
 import org.eclipse.jdt.ls.core.internal.JDTUtils;
 import org.eclipse.jdt.ls.core.internal.JavaLanguageServerPlugin;
 import org.eclipse.jdt.ls.core.internal.managers.ISourceDownloader;
+import org.eclipse.m2e.core.MavenPlugin;
 
 public class CachedSourceFixtureHandler implements IDelegateCommandHandler {
     public Object executeCommand(String command, List<Object> arguments,
                                  IProgressMonitor monitor) throws Exception {
-        if (!command.equals("groovy.fixture.maven.cachedClassfileSource")
-            || arguments.size() != 1
+        boolean resolvingArchive = command.equals("groovy.fixture.maven.resolveOfflineClassfileArchive");
+        if ((!resolvingArchive && !command.equals("groovy.fixture.maven.cachedClassfileSource"))
+            || arguments.size() != (resolvingArchive ? 2 : 1)
             || !(arguments.get(0) instanceof String target)
             || target.length() > 4096
             || monitor.isCanceled()) {
@@ -3373,6 +3377,13 @@ public class CachedSourceFixtureHandler implements IDelegateCommandHandler {
         if (classFile == null || !(classFile.getAncestor(IJavaElement.PACKAGE_FRAGMENT_ROOT)
                 instanceof IPackageFragmentRoot root) || !root.isArchive()) {
             throw new IllegalArgumentException("Expected an archived Java classfile");
+        }
+        if (resolvingArchive) {
+            if (!(arguments.get(1) instanceof String classifier)
+                    || !List.of("sources", "javadoc").contains(classifier)) {
+                throw new IllegalArgumentException("Expected a source or Javadoc classifier");
+            }
+            return resolveOfflineArchive(root, classifier, monitor);
         }
         var downloader = JavaLanguageServerPlugin.getDefaultSourceDownloader();
         String before = downloadState(downloader.getDownloadStatus(root));
@@ -3388,6 +3399,47 @@ public class CachedSourceFixtureHandler implements IDelegateCommandHandler {
                       "downloadBefore", before, "downloadAfter", after);
     }
 
+    private static Map<String, Object> resolveOfflineArchive(
+            IPackageFragmentRoot root, String classifier, IProgressMonitor monitor) throws Exception {
+        var facade = MavenPlugin.getMavenProjectRegistry().getProject(root.getJavaProject().getProject());
+        if (facade == null || facade.isStale()) {
+            throw new IllegalStateException("The selected Java package has no current Maven owner");
+        }
+        var project = facade.getMavenProject(monitor);
+        var binary = root.getPath().toFile().getCanonicalFile();
+        var matches = project.getArtifacts().stream()
+                .filter(artifact -> binary.equals(artifact.getFile()) && "jar".equals(artifact.getType())
+                        && !artifact.hasClassifier())
+                .toList();
+        if (matches.size() != 1) {
+            throw new IllegalArgumentException("The selected Java binary is not a unique Maven artifact");
+        }
+        var selected = matches.get(0);
+        var context = facade.createExecutionContext();
+        context.getExecutionRequest().setOffline(true);
+        return context.execute(project, (execution, progress) -> {
+            var repositorySession = execution.getRepositorySession();
+            if (!repositorySession.isOffline()) {
+                throw new IllegalStateException("Expected an offline Maven artifact session");
+            }
+            var identity = selected.getGroupId() + ":" + selected.getArtifactId() + ":" + selected.getVersion();
+            try {
+                var artifact = MavenPlugin.getMaven().resolve(
+                        selected.getGroupId(), selected.getArtifactId(), selected.getVersion(), "jar",
+                        classifier, project.getRemoteArtifactRepositories(), progress);
+                var file = artifact.getFile();
+                if (file == null || !Files.isRegularFile(file.toPath())) {
+                    throw new IllegalStateException("Resolved archive is not a regular file");
+                }
+                return Map.<String, Object>of("identity", identity, "offline", true,
+                        "path", file.getAbsolutePath(), "classifier", artifact.getClassifier());
+            } catch (CoreException error) {
+                return Map.<String, Object>of("identity", identity, "offline", true,
+                        "classifier", classifier, "error", error.getStatus().getMessage());
+            }
+        }, monitor);
+    }
+
     private static String downloadState(int status) {
         return switch (status) {
             case ISourceDownloader.DOWNLOAD_NONE -> "idle";
@@ -3401,7 +3453,9 @@ public class CachedSourceFixtureHandler implements IDelegateCommandHandler {
     plugins = arguments.launcher.resolve().parent.parent / "plugins"
     classes = directory / "classes"
     classes.mkdir()
-    classpath = os.pathsep.join(str(plugin) for plugin in sorted(plugins.glob("*.jar")))
+    runtime = directory / "runtime"
+    unpack_maven_runtime(plugins, runtime)
+    classpath = os.pathsep.join(str(plugin) for plugin in [*sorted(plugins.glob("*.jar")), *sorted(runtime.glob("*.jar"))])
     subprocess.run([
         str(arguments.java_home / "bin/javac"), "--release", "17", "-Xlint:all", "-Werror",
         "-classpath", classpath, "-d", str(classes), str(source),
@@ -3412,12 +3466,14 @@ public class CachedSourceFixtureHandler implements IDelegateCommandHandler {
 Bundle-ManifestVersion: 2
 Bundle-SymbolicName: dev.made.groovy.fixture.cachedsource;singleton:=true
 Bundle-Version: 1.0.0
-Require-Bundle: org.eclipse.jdt.ls.core,org.eclipse.jdt.core,org.eclipse.core.runtime
+Require-Bundle: org.eclipse.jdt.ls.core,org.eclipse.jdt.core,org.eclipse.core.runtime,
+ org.eclipse.core.resources,org.eclipse.m2e.core,org.eclipse.m2e.maven.runtime
 
 """)
         archive.writestr("plugin.xml", '<plugin><extension point="org.eclipse.jdt.ls.core.delegateCommandHandler">'
                          '<delegateCommandHandler class="dev.made.groovy.fixture.CachedSourceFixtureHandler">'
                          '<command id="groovy.fixture.maven.cachedClassfileSource"/>'
+                         '<command id="groovy.fixture.maven.resolveOfflineClassfileArchive"/>'
                          '</delegateCommandHandler></extension></plugin>')
         for compiled in sorted(classes.rglob("*.class")):
             archive.writestr(compiled.relative_to(classes).as_posix(), compiled.read_bytes())
@@ -3434,6 +3490,10 @@ def probe_source_attachment(arguments):
     binary_name = "commons-lang3-3.17.0.jar"
     sources_name = "commons-lang3-3.17.0-sources.jar"
     source_seed = repository_seed / artifact_directory / sources_name
+    javadoc_name = "commons-lang3-3.17.0-javadoc.jar"
+    javadoc_seed = repository_seed / artifact_directory / javadoc_name
+    javadoc_digest = (hashlib.sha256(javadoc_seed.read_bytes()).hexdigest()
+                      if arguments.check_offline_archive_resolver else None)
     archive_digest = hashlib.sha256(source_seed.read_bytes()).hexdigest()
     with zipfile.ZipFile(source_seed) as archive:
         original_source = archive.read("org/apache/commons/lang3/StringUtils.java").decode()
@@ -3462,10 +3522,22 @@ def probe_source_attachment(arguments):
   </dependency></dependencies>
 </project>
 """)
+            if arguments.check_offline_archive_resolver:
+                # The dependency plugin's project configuration must not decide the SDK selection.
+                pom.write_text(pom.read_text().replace("</project>", """
+  <build><plugins><plugin>
+    <groupId>org.apache.maven.plugins</groupId>
+    <artifactId>maven-dependency-plugin</artifactId><version>3.10.0</version>
+    <configuration><artifact>evidence:wrong:1:jar:sources</artifact><transitive>true</transitive></configuration>
+  </plugin></plugins></build>
+</project>"""))
+            omitted = {sources_name}
+            if arguments.check_offline_archive_resolver:
+                omitted.add(javadoc_name)
             repository = state / "repository"
             shutil.copytree(repository_seed, repository, ignore=lambda path, names: (
                 [name for name in names if name.endswith(".lock") or
-                 (scenario == "missing" and Path(path) == source_seed.parent and name == sources_name)]
+                 (scenario == "missing" and Path(path) == source_seed.parent and name in omitted)]
             ))
             binary = repository / artifact_directory / binary_name
             source = repository / artifact_directory / sources_name
@@ -3571,6 +3643,33 @@ def probe_source_attachment(arguments):
                 )
                 after_stock = hashlib.sha256(source.read_bytes()).hexdigest() if source.is_file() else None
                 assert after_stock == expected_archive
+                archive_checks = []
+                if arguments.check_offline_archive_resolver and scenario in ("cached", "missing"):
+                    resolver_command = "groovy.fixture.maven.resolveOfflineClassfileArchive"
+                    assert resolver_command in commands
+                    for classifier, archive, digest in (
+                        ("sources", source, archive_digest),
+                        ("javadoc", repository / artifact_directory / javadoc_name, javadoc_digest),
+                    ):
+                        resolved = client.request("workspace/executeCommand", {
+                            "command": resolver_command, "arguments": [class_file_uri, classifier],
+                        }, timeout=20)
+                        assert resolved["identity"] == "org.apache.commons:commons-lang3:3.17.0"
+                        assert resolved["offline"] and resolved["classifier"] == classifier
+                        if scenario == "cached":
+                            assert Path(resolved["path"]).resolve() == archive
+                            assert hashlib.sha256(archive.read_bytes()).hexdigest() == digest
+                        else:
+                            missing_identity = f"org.apache.commons:commons-lang3:jar:{classifier}:3.17.0"
+                            assert "path" not in resolved and missing_identity in resolved["error"], resolved
+                            assert not archive.exists()
+                        archive_checks.append({
+                            "classifier": classifier,
+                            "resolution": "cached exact archive" if scenario == "cached" else "offline cache miss",
+                            "reportedError": resolved.get("error"),
+                        })
+                    assert not (repository / "evidence/wrong").exists()
+                    print(f"{scenario}: exact offline Maven SDK sources and Javadoc resolution checked", flush=True)
             finally:
                 client.close()
             assert client.process.poll() is not None
@@ -3586,6 +3685,8 @@ def probe_source_attachment(arguments):
                 "download_status_after_stock_contents": after["downloadBefore"],
                 "source_cache_preserved": True,
                 "provider_stopped": True,
+                **({"selected_offline_archive_checks": archive_checks}
+                   if arguments.check_offline_archive_resolver else {}),
             })
     arguments.receipt.parent.mkdir(parents=True, exist_ok=True)
     arguments.receipt.write_text(json.dumps(receipt, indent=2) + "\n")
@@ -3629,9 +3730,14 @@ if __name__ == "__main__":
     parser.add_argument("--dependency-graph-only", action="store_true", help="Qualify explicit offline cached Maven dependency collection")
     parser.add_argument("--source-attachment-only", action="store_true",
                         help="Qualify JDTLS cached-source inspection and stock content lookup on four offline attachment states")
+    parser.add_argument("--check-offline-archive-resolver", action="store_true",
+                        help="Also qualify exact cached and missing Maven SDK sources and Javadoc")
     arguments = parser.parse_args()
+    if arguments.check_offline_archive_resolver and not arguments.source_attachment_only:
+        parser.error("--check-offline-archive-resolver requires --source-attachment-only")
     if arguments.source_attachment_only and any(value for name, value in vars(arguments).items()
-            if name not in ["source_attachment_only", "launcher", "java_home", "provider", "maven_repository", "receipt", "sha256"]):
+            if name not in ["source_attachment_only", "check_offline_archive_resolver", "launcher",
+                            "java_home", "provider", "maven_repository", "receipt", "sha256"]):
         parser.error("--source-attachment-only is an independent provider qualification mode")
     if arguments.default_roots_only and any(value for name, value in vars(arguments).items()
             if name not in ["default_roots_only", "launcher", "java_home", "provider", "maven_repository", "receipt", "sha256"]):

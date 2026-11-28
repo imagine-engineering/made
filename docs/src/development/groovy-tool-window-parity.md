@@ -136,6 +136,14 @@ project. The editor rejected an edit to the dependency source and accepted an
 edit to the project file. Separate physical-host and explicit selected-archive
 acquisition qualification remain open.
 
+A test-only Maven SDK probe binds the selected JDT classfile's binary path to
+the existing imported Maven project's artifact model. The pinned SDK resolves
+only the requested sources or Javadoc classifier in an offline session, even
+when the project's dependency plugin configuration names another artifact.
+The probe verifies the exact cached archive and reports an offline miss when it
+is absent. A product action still needs a provider command, current host
+authorization, and a Task route for that command.
+
 ## Accepted decisions and remaining gates
 
 On 2026-10-03 the owner approved all four presented recommendations: delegated
