@@ -100,6 +100,7 @@ actions!(
         RemoveLastOrderedOperation,
         ClearOrderedOperations,
         RunOrderedOfflineOperations,
+        CancelOrderedOperations,
         RunSelectedConfiguration
     ]
 );
@@ -717,6 +718,8 @@ pub struct DependenciesPanel {
     operation_selections: HashMap<LanguageToolNodeId, JvmBuildOperationReceipt>,
     operation_notice: Option<String>,
     ordered_operations: Vec<JvmBuildOperationReceipt>,
+    ordered_launch: Option<gpui::Task<()>>,
+    ordered_task: Option<task::StructuredTaskHandle>,
     operation_option_target: Option<JvmBuildOperationReceipt>,
     operation_option_editor: Entity<Editor>,
     graph_query_token: Option<project::jvm_project::ProviderRefreshToken>,
@@ -3168,6 +3171,8 @@ impl DependenciesPanel {
                     operation_selections: HashMap::new(),
                     operation_notice: None,
                     ordered_operations: Vec::new(),
+                    ordered_launch: None,
+                    ordered_task: None,
                     operation_option_target: None,
                     operation_option_editor,
                     graph_query_token: None,
@@ -4403,6 +4408,7 @@ impl DependenciesPanel {
             return;
         }
         let is_queue_row = id == ordered_operation_root_id();
+        let cancel_ordered = self.cancellable_ordered_task().is_some();
         let operation = self.operation_selections.get(&id);
         let is_operation_row = operation.is_some();
         let can_run_operation =
@@ -4570,6 +4576,12 @@ impl DependenciesPanel {
                     return menu;
                 }
                 if is_queue_row {
+                    if cancel_ordered {
+                        menu = menu.action(
+                            "Cancel ordered operations",
+                            Box::new(CancelOrderedOperations),
+                        );
+                    }
                     menu = menu
                         .action_disabled_when(
                             !queue.remove_last,
@@ -6067,7 +6079,7 @@ impl DependenciesPanel {
     fn remove_last_ordered_operation(&mut self, cx: &mut Context<Self>) {
         self.ordered_operations.pop();
         self.operation_notice =
-            Some("Last ordered operation removed; no execution was started.".into());
+            (!self.ordered_operations.is_empty()).then(|| "Last ordered operation removed.".into());
         self.rebuild(cx);
     }
 
@@ -6112,8 +6124,7 @@ impl DependenciesPanel {
 
     fn clear_ordered_operations(&mut self, cx: &mut Context<Self>) {
         self.ordered_operations.clear();
-        self.operation_notice =
-            Some("Ordered selection cleared; running Tasks remain under terminal controls.".into());
+        self.operation_notice = None;
         self.rebuild(cx);
     }
 
@@ -6164,14 +6175,19 @@ impl DependenciesPanel {
     }
 
     fn can_run_ordered_operations(&self, cx: &App) -> bool {
-        !self.ordered_operations.is_empty()
+        self.ordered_launch.is_none()
+            && self.cancellable_ordered_task().is_none()
+            && !self.ordered_operations.is_empty()
             && self
                 .current_ordered_operation(&self.ordered_operations, cx)
                 .is_ok_and(|receipt| self.operation_host_is_available(&receipt, cx))
     }
 
     fn run_ordered_offline_operations(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let result = (|| -> anyhow::Result<()> {
+        if self.ordered_launch.is_some() || self.cancellable_ordered_task().is_some() {
+            return;
+        }
+        let result = (|| {
             anyhow::ensure!(
                 !self.host_unavailable(cx) && !self.project.read(cx).is_via_collab(),
                 "Ordered execution requires the local project host or a direct remote connection"
@@ -6182,20 +6198,113 @@ impl DependenciesPanel {
                 "Refresh the current project host before running ordered JVM operations"
             );
             self.with_workspace_window(window, cx, |workspace, window, cx| {
-                workspace.run_jvm_operation(receipt, window, cx)
+                workspace.run_jvm_operation_with_handle(receipt, window, cx)
             })
             .map_err(|_| {
                 anyhow::anyhow!(
                     "The workspace is unavailable; reopen the project before running operations"
                 )
-            })??;
-            Ok(())
+            })?
         })();
-        self.operation_notice = Some(match result {
-            Ok(()) => "Ordered operations sent to Tasks. Follow terminal output and use terminal controls to cancel.".into(),
-            Err(error) => error.to_string(),
-        });
+        let launch = match result {
+            Ok(launch) => launch,
+            Err(error) => {
+                self.operation_notice = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        self.ordered_task = None;
+        self.operation_notice = None;
+        self.ordered_launch = Some(cx.spawn(async move |panel, cx| {
+            let result = launch.await;
+            panel
+                .update(cx, |panel, cx| {
+                    panel.ordered_launch = None;
+                    match result {
+                        Ok(handle) => {
+                            let panel_ref = cx.weak_entity();
+                            handle.subscribe(cx, move |_, cx| {
+                                let panel_ref = panel_ref.clone();
+                                cx.defer(move |cx| {
+                                    if let Some(panel) = panel_ref.upgrade() {
+                                        panel.update(cx, |_, cx| cx.notify());
+                                    }
+                                });
+                            });
+                            panel.ordered_task = Some(handle);
+                        }
+                        Err(error) => panel.operation_notice = Some(error.to_string()),
+                    }
+                    cx.notify();
+                })
+                .log_err();
+        }));
         cx.notify();
+    }
+
+    fn cancellable_ordered_task(&self) -> Option<&task::StructuredTaskHandle> {
+        self.ordered_task
+            .as_ref()
+            .filter(|handle| !handle.state().is_terminal())
+    }
+
+    fn cancel_ordered_operations(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(handle) = self.cancellable_ordered_task() {
+            self.focus_handle.focus(window, cx);
+            handle.cancel(cx);
+        }
+    }
+
+    fn ordered_task_status(&self) -> Option<(&'static str, &'static str)> {
+        use task::StructuredTaskState;
+
+        if self.ordered_launch.is_some() {
+            return Some((
+                "Preparing ordered operations…",
+                "Waiting for the Task to launch.",
+            ));
+        }
+        let state = self.ordered_task.as_ref()?.state();
+        if self.ordered_operations.is_empty() && state.is_terminal() {
+            return None;
+        }
+        Some(match state {
+            StructuredTaskState::Queued => (
+                "Starting ordered operations…",
+                "The ordered Task is waiting for the terminal.",
+            ),
+            StructuredTaskState::Running { .. } => (
+                "Running ordered operations…",
+                "Follow the output in the Task terminal.",
+            ),
+            StructuredTaskState::Completed { success: true, .. } => (
+                "Ordered operations completed",
+                "The ordered Task completed successfully.",
+            ),
+            StructuredTaskState::Completed { success: false, .. } => (
+                "Ordered operations failed",
+                "Open the Task terminal for the failure.",
+            ),
+            StructuredTaskState::SpawnError { .. } => (
+                "Ordered operations could not start",
+                "Check the Task terminal and refresh the project host before retrying.",
+            ),
+            StructuredTaskState::Cancelled {
+                termination_confirmed: false,
+                ..
+            } => (
+                "Ordered operations cancellation requested",
+                "The Task terminal has yet to confirm that the process stopped.",
+            ),
+            StructuredTaskState::Cancelled {
+                termination_confirmed: true,
+                ..
+            } => (
+                "Ordered operations cancelled",
+                "The Task terminal confirmed that the process stopped.",
+            ),
+        })
     }
 
     fn selected_build_worktree(&self, cx: &App) -> anyhow::Result<settings::WorktreeId> {
@@ -10122,6 +10231,8 @@ impl DependenciesPanel {
         let state = self.host.status();
         let cancel_graph = self.graph_query_is_pending(cx);
         let cancel_import = self.cancellable_import_worktree(cx).is_some();
+        let cancel_ordered = self.cancellable_ordered_task().is_some();
+        let ordered_status = self.ordered_task_status();
         let project = self.project.read(cx);
         let can_recover_gradle = self.view == BuildToolView::Gradle
             && matches!(
@@ -10153,6 +10264,10 @@ impl DependenciesPanel {
                 self.operation_notice.clone(),
             ),
             (
+                "Ordered operations status",
+                ordered_status.map(|(_, detail)| detail.to_owned()),
+            ),
+            (
                 "Saved configuration run status",
                 self.configuration_notice.clone(),
             ),
@@ -10177,6 +10292,9 @@ impl DependenciesPanel {
         let label = match state {
             _ if cancel_graph => "Collecting dependency graph…",
             _ if cancel_import => "Importing build…",
+            _ if cancel_ordered || self.ordered_launch.is_some() => {
+                ordered_status.map_or("Ordered operations", |(label, _)| label)
+            }
             LanguageToolTreeStatus::Dormant => "Waiting for project data",
             LanguageToolTreeStatus::Loading => "Loading dependencies…",
             LanguageToolTreeStatus::Refreshing => "Refreshing dependencies…",
@@ -10192,9 +10310,16 @@ impl DependenciesPanel {
             LanguageToolTreeStatus::Stale(_) | LanguageToolTreeStatus::Mismatch(_) => {
                 "Dependency data out of date"
             }
-            LanguageToolTreeStatus::Current => notices
-                .first()
-                .map_or("Build activity", |(label, _)| *label),
+            LanguageToolTreeStatus::Current => ordered_status
+                .filter(|_| self.operation_notice.is_none())
+                .map_or_else(
+                    || {
+                        notices
+                            .first()
+                            .map_or("Build activity", |(label, _)| *label)
+                    },
+                    |(label, _)| label,
+                ),
         };
         Some(
             h_flex()
@@ -10240,6 +10365,17 @@ impl DependenciesPanel {
                             })),
                     )
                 })
+                .when(cancel_ordered && !cancel_graph && !cancel_import, |row| {
+                    row.child(
+                        Button::new("groovy-cancel-ordered-operations", "Cancel")
+                            .aria_label("Cancel ordered operations")
+                            .label_size(LabelSize::Small)
+                            .tab_index(0_isize)
+                            .on_click(cx.listener(|panel, _, window, cx| {
+                                panel.cancel_ordered_operations(window, cx);
+                            })),
+                    )
+                })
                 .child(
                     ui::PopoverMenu::new("groovy-dependency-status-popover")
                         .anchor(gpui::Anchor::TopRight)
@@ -10277,6 +10413,12 @@ impl DependenciesPanel {
                                         menu = menu.action(
                                             "Cancel selected import",
                                             Box::new(CancelSelectedImport),
+                                        );
+                                    }
+                                    if cancel_ordered && (cancel_graph || cancel_import) {
+                                        menu = menu.action(
+                                            "Cancel ordered operations",
+                                            Box::new(CancelOrderedOperations),
                                         );
                                     }
                                     if can_recover_gradle {
@@ -10576,6 +10718,7 @@ impl Render for DependenciesPanel {
             .on_action(cx.listener(|panel, _: &RemoveLastOrderedOperation, _, cx| panel.remove_last_ordered_operation(cx)))
             .on_action(cx.listener(|panel, _: &ClearOrderedOperations, _, cx| panel.clear_ordered_operations(cx)))
             .on_action(cx.listener(|panel, _: &RunOrderedOfflineOperations, window, cx| panel.run_ordered_offline_operations(window, cx)))
+            .on_action(cx.listener(|panel, _: &CancelOrderedOperations, window, cx| panel.cancel_ordered_operations(window, cx)))
             .on_action(cx.listener(
                 |panel, event: &RunOrderedConfiguration, window, cx| {
                     panel.run_ordered_configuration(event, window, cx);

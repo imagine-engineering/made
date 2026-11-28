@@ -502,7 +502,8 @@ row's menu offers commands to remove the last operation, clear the queue,
 and run the current order offline. The queue stays available when you switch between Dependencies,
 Maven, and Gradle. Groovy clears it when its project data becomes stale.
 Saved run configurations appear in the queue row's context menu when
-available. Cancel a running queue from its Task terminal.
+available. To stop a running queue, use **Cancel** beside its status,
+**Cancel ordered operations** in the queue row menu, or the Task terminal.
 
 On a direct remote connection, refresh JVM metadata with the matching
 Groovy-enabled host before selecting operations. In the Gradle view, use

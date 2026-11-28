@@ -1909,10 +1909,8 @@ async fn assert_cancelled_gradle_queue(
         .strip_prefix("started ")
         .expect("live Gradle Task marker");
     assert!(worker.parse::<u32>().is_ok());
-    assert!(
-        cx.update(|_, cx| handle.cancel(cx)),
-        "cancel the running workspace Task"
-    );
+    focus_control(cx, "Cancel ordered operations");
+    press_enter(cx);
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         cx.run_until_parked();
@@ -3564,7 +3562,7 @@ async fn run_maven_goal_fixture(
                     "Connected Maven reported the Surefire failure and skipped the queued goal:\n{transcript}"
                 );
             } else {
-                assert_cancelled_maven_queue(&terminal_panel, &witness, cx).await;
+                assert_cancelled_maven_queue(&panel, &terminal_panel, &witness, cx).await;
             }
             assert!(
                 !completion.exists(),
@@ -3758,6 +3756,7 @@ async fn run_maven_goal_fixture(
 
 #[cfg(all(test, feature = "jvm-test-actions", target_os = "macos"))]
 async fn assert_cancelled_maven_queue(
+    panel: &Entity<jvm_ui::DependenciesPanel>,
     terminal_panel: &Entity<terminal_view::terminal_panel::TerminalPanel>,
     witness: &std::path::Path,
     cx: &mut VisualTestContext,
@@ -3781,10 +3780,7 @@ async fn assert_cancelled_maven_queue(
         )
     };
     assert!(running().await, "the Maven test must be active");
-    assert!(
-        cx.update(|_, cx| handle.cancel(cx)),
-        "cancel the running Maven Task"
-    );
+    invoke_dependency_row_command(panel, cx, "Cancel ordered operations");
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         cx.run_until_parked();

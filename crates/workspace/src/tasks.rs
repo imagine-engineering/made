@@ -933,6 +933,17 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        drop(self.run_jvm_operation_with_handle(receipt, window, cx)?);
+        Ok(())
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    pub fn run_jvm_operation_with_handle(
+        &mut self,
+        receipt: project::jvm_project::JvmBuildOperationReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Task<Result<StructuredTaskHandle>>> {
         anyhow::ensure!(
             self.terminal_provider.is_some(),
             "The Task terminal is unavailable; reopen the workspace and check terminal setup"
@@ -974,8 +985,9 @@ impl Workspace {
         let (source, resolved) = inventory.update(cx, |inventory, cx| {
             inventory.register_jvm_operation(receipt, &snapshot, current, cx)
         })?;
-        self.schedule_resolved_task(source, resolved, false, window, cx);
-        Ok(())
+        let handle =
+            self.schedule_resolved_task_with_structured_handle(source, resolved, false, window, cx);
+        Ok(Task::ready(Ok(handle)))
     }
 
     #[cfg(feature = "jvm-tools")]
@@ -984,7 +996,7 @@ impl Workspace {
         receipt: project::jvm_project::JvmBuildOperationReceipt,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Result<()> {
+    ) -> Result<Task<Result<StructuredTaskHandle>>> {
         let project = self.project.clone();
         let path_style = project.read(cx).path_style(cx);
         let lsp_store = project.read(cx).lsp_store();
@@ -992,7 +1004,9 @@ impl Workspace {
             store.resolve_remote_jvm_operation(receipt.clone(), None, cx)
         })?;
         let lsp_store = lsp_store.downgrade();
+        let (sender, receiver) = futures::channel::oneshot::channel();
         let prepared = cx.spawn_in(window, async move |workspace, cx| {
+            let mut sender = Some(sender);
             let result = async {
                 let plan = resolution.await?;
                 anyhow::ensure!(
@@ -1045,15 +1059,34 @@ impl Workspace {
                     );
                     let provider = workspace.terminal_provider.as_ref()
                         .context("The Task terminal is unavailable; reopen the workspace and check terminal setup")?;
-                    Ok::<_, anyhow::Error>(provider.spawn_prepared(task, Some(handle), preparation, window, cx))
+                    Ok::<_, anyhow::Error>(provider.spawn_prepared(task, Some(handle.clone()), preparation, window, cx))
                 })??;
-                task.await.transpose()?;
+                if let Some(sender) = sender.take() {
+                    drop(sender.send(Ok(handle.clone())));
+                }
+                let outcome = task.await;
+                cx.update(|_, cx| match &outcome {
+                    Some(Ok(status)) => {
+                        handle.mark_completed(*status, cx);
+                    }
+                    Some(Err(error)) => {
+                        handle.mark_spawn_error(error.to_string(), cx);
+                    }
+                    None => {
+                        handle.mark_spawn_error("The JVM Task terminal closed before reporting an exit", cx);
+                    }
+                })?;
+                outcome.transpose()?;
                 Ok::<_, anyhow::Error>(())
             }.await;
             if let Err(error) = result {
+                let message = error.to_string();
+                if let Some(sender) = sender.take() {
+                    drop(sender.send(Err(error)));
+                }
                 if let Err(closed) = workspace.update(cx, |workspace, cx| {
                     workspace.show_toast(Toast::new(
-                        NotificationId::unique::<TaskSourceKind>(), error.to_string(),
+                        NotificationId::unique::<TaskSourceKind>(), message,
                     ), cx);
                 }) {
                     log::debug!("Remote JVM Task notice owner expired: {closed:#}");
@@ -1061,7 +1094,11 @@ impl Workspace {
             }
         });
         self.scheduled_tasks.push(prepared);
-        Ok(())
+        Ok(cx.background_spawn(async move {
+            receiver
+                .await
+                .context("The JVM Task launch is no longer available")?
+        }))
     }
 
     pub fn schedule_resolved_task(
