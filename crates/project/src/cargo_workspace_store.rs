@@ -775,6 +775,21 @@ impl CargoConfigurationObservation {
         }
     }
 
+    async fn watch_include_links(&self, path: &Path) {
+        // An optional link can resolve without any change in its own directory.
+        let mut path = path.to_path_buf();
+        for _ in 0..64 {
+            let Ok(target) = smol::fs::read_link(&path).await else {
+                break;
+            };
+            let Some(parent) = path.parent() else {
+                break;
+            };
+            path = parent.join(target);
+            self.watch(&path).await;
+        }
+    }
+
     async fn poll(&self) -> bool {
         let paths = self.polled_paths.lock().keys().cloned().collect::<Vec<_>>();
         let mut changed = false;
@@ -854,6 +869,9 @@ impl PassiveCargoConfigurationLoader<'_> {
             let identity = if let Some(filesystem) = &self.native_filesystem {
                 filesystem.canonicalize(&path).await?
             } else {
+                if optional && let Some(observation) = self.observation {
+                    observation.watch_include_links(&path).await;
+                }
                 match smol::fs::canonicalize(&path).await {
                     Ok(path) => path,
                     Err(error) if optional && error.kind() == std::io::ErrorKind::NotFound => {
@@ -15819,6 +15837,7 @@ printf 'metadata\n'
     #[gpui::test]
     async fn cargo_workspace_refresh_observes_included_host_configuration(cx: &mut TestAppContext) {
         use crate::trusted_worktrees::{DbTrustedPaths, PathTrust};
+        use std::os::unix::fs::symlink;
 
         cx.executor().allow_parking();
         cx.update(|cx| {
@@ -15830,6 +15849,13 @@ printf 'metadata\n'
         let root = std::fs::canonicalize(fixture.path()).expect("canonical fixture");
         let workspace = root.join("worktree");
         let included = root.join("included.toml");
+        let target_directory = root.join("configuration-targets");
+        std::fs::create_dir(&target_directory).expect("configuration target directory");
+        let optional_target = target_directory.join("optional-target.toml");
+        symlink("optional-link.toml", root.join("optional.toml"))
+            .expect("relative optional configuration link");
+        symlink(&optional_target, root.join("optional-link.toml"))
+            .expect("absolute optional configuration link");
         std::fs::create_dir_all(workspace.join(".cargo")).expect("configuration directory");
         std::fs::create_dir_all(workspace.join("src")).expect("source directory");
         std::fs::write(
@@ -15849,7 +15875,7 @@ printf 'metadata\n'
             .expect("fixture source");
         std::fs::write(
             workspace.join(".cargo/config.toml"),
-            "include = ['../../included.toml']\n",
+            "include = ['../../included.toml', { path = '../../optional.toml', optional = true }]\n",
         )
         .expect("include host configuration outside the worktree");
         std::fs::write(&included, "[net]\noffline = true\n")
@@ -15897,7 +15923,6 @@ printf 'metadata\n'
                 .cached_snapshot(cx)
                 .is_some_and(|(_, current)| current)
         }));
-
         let unrelated_worktree_store = cx.new(|cx| {
             WorktreeStore::local(
                 false,
@@ -15924,18 +15949,6 @@ printf 'metadata\n'
             "trusting another project must keep the current Cargo snapshot"
         );
 
-        let (sender, receiver) = futures::channel::oneshot::channel();
-        let mut sender = Some(sender);
-        let subscription = cx.update(|cx| {
-            cx.subscribe(&store, move |_, _, _| {
-                if let Some(sender) = sender.take()
-                    && sender.send(()).is_err()
-                {
-                    log::error!("Cargo configuration invalidation receiver closed");
-                }
-            })
-        });
-        // Editors can replace an input atomically, including files outside the visible worktree.
         let replacement = root.join("replacement.toml");
         let previous_modified = std::fs::metadata(&included)
             .and_then(|metadata| metadata.modified())
@@ -15947,35 +15960,68 @@ printf 'metadata\n'
             .open(&replacement)
             .and_then(|file| file.set_modified(previous_modified))
             .expect("keep the previous modification time during replacement");
-        std::fs::rename(replacement, &included).expect("replace included configuration");
-        let deadline = cx.background_executor.timer(Duration::from_secs(5));
-        match futures::future::select(receiver, deadline).await {
-            Either::Left((result, _)) => result.expect("include change publishes invalidation"),
-            Either::Right(_) => panic!("included configuration did not invalidate the cache"),
-        }
-        assert!(store.read_with(cx, |store, cx| {
-            store
-                .cached_snapshot(cx)
-                .is_some_and(|(snapshot, current)| {
-                    !current && snapshot.workspaces == first.workspaces
+        let optional_replacement = root.join("optional-replacement.toml");
+        std::fs::write(&optional_replacement, "[net]\nretry = 1\n")
+            .expect("write optional include contents");
+        let mut current_revision = first.revision;
+        for (pending_file, input) in [
+            (optional_replacement, &optional_target),
+            (replacement, &included),
+        ] {
+            let (sender, receiver) = futures::channel::oneshot::channel();
+            let mut sender = Some(sender);
+            let subscription = cx.update(|cx| {
+                cx.subscribe(&store, move |_, _, _| {
+                    if let Some(sender) = sender.take()
+                        && sender.send(()).is_err()
+                    {
+                        log::error!("Cargo configuration invalidation receiver closed");
+                    }
                 })
-        }));
-        drop(subscription);
-        let recovered = store
-            .update(cx, |store, cx| store.refresh(cx))
-            .await
-            .expect("refresh after include changed");
-        assert!(recovered.revision > first.revision);
-        assert_eq!(recovered.workspaces.len(), 1, "{recovered:?}");
+            });
+            std::fs::rename(pending_file, input).expect("publish included configuration");
+            let deadline = cx.background_executor.timer(Duration::from_secs(5));
+            match futures::future::select(receiver, deadline).await {
+                Either::Left((result, _)) => result.expect("include change publishes invalidation"),
+                Either::Right(_) => panic!("changing {input:?} did not invalidate the cache"),
+            }
+            assert!(store.read_with(cx, |store, cx| {
+                store
+                    .cached_snapshot(cx)
+                    .is_some_and(|(snapshot, current)| {
+                        !current && snapshot.workspaces == first.workspaces
+                    })
+            }));
+            drop(subscription);
+            let recovered = loop {
+                let refreshed = store
+                    .update(cx, |store, cx| store.refresh(cx))
+                    .await
+                    .expect("refresh after include changed");
+                let (current, revision) = store.read_with(cx, |store, cx| {
+                    (
+                        store
+                            .cached_snapshot(cx)
+                            .is_some_and(|(_, current)| current),
+                        store.revision,
+                    )
+                });
+                if current {
+                    break refreshed;
+                }
+                assert!(
+                    revision > refreshed.revision && revision - current_revision <= 5,
+                    "refresh of {input:?} kept getting invalidated at revision {revision}"
+                );
+            };
+            assert!(recovered.revision > current_revision);
+            assert_eq!(recovered.workspaces.len(), 1, "{recovered:?}");
+            current_revision = recovered.revision;
+        }
         assert_eq!(
-            std::fs::read_to_string(lockfile_path).expect("lockfile after both refreshes"),
+            std::fs::read_to_string(lockfile_path).expect("lockfile after all refreshes"),
             lockfile
         );
-        assert!(store.read_with(cx, |store, cx| {
-            store
-                .cached_snapshot(cx)
-                .is_some_and(|(_, current)| current)
-        }));
         trust.update(cx, |trust, cx| {
             trust.restrict(
                 worktree_store.downgrade(),
