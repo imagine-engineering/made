@@ -2146,8 +2146,15 @@ impl Thread {
         self.spec_session.as_ref()?.task.as_deref()
     }
 
-    pub fn request_editor_specification_task(&mut self, task: String, revision: String) -> Result<()> {
-        anyhow::ensure!(self.editor_specification_task.is_none(), "Another editor task is running");
+    pub fn request_editor_specification_task(
+        &mut self,
+        task: String,
+        revision: String,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.editor_specification_task.is_none(),
+            "Another editor task is running"
+        );
         self.finish_editor_specification_task();
         self.editor_specification_task = Some((task, revision));
         Ok(())

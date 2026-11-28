@@ -264,7 +264,9 @@ pub trait TerminalProvider {
         _window: &mut Window,
         _cx: &mut App,
     ) -> Task<Result<()>> {
-        Task::ready(Err(anyhow::anyhow!("Task terminal presentation is unavailable")))
+        Task::ready(Err(anyhow::anyhow!(
+            "Task terminal presentation is unavailable"
+        )))
     }
 
     fn spawn_prepared(

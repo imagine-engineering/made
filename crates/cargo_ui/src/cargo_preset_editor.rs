@@ -965,7 +965,10 @@ mod tests {
         let content = preset_settings_content(&preset, CargoPresetSaveScope::User);
         let parsed = parse_preset_content(&preset.id, &content)
             .expect("existing editor JSON accepts native mode");
-        assert_eq!(parsed.profile_action_label(), crate::CargoPreset::NATIVE_PROFILE_ACTION_LABEL);
+        assert_eq!(
+            parsed.profile_action_label(),
+            crate::CargoPreset::NATIVE_PROFILE_ACTION_LABEL
+        );
         let preview = redacted_preset_preview(&parsed)
             .expect("native preview")
             .display();

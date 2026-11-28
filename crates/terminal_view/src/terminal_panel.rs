@@ -1172,7 +1172,12 @@ impl TerminalPanel {
             let terminal = created?;
             workspace.update_in(cx, |workspace, window, cx| {
                 Self::attach_dock_task_terminal(
-                    workspace, &pane, terminal.clone(), reveal_strategy, window, cx,
+                    workspace,
+                    &pane,
+                    terminal.clone(),
+                    reveal_strategy,
+                    window,
+                    cx,
                 );
             })?;
             terminal_panel.update(cx, |terminal_panel, cx| terminal_panel.serialize(cx))?;
