@@ -717,6 +717,7 @@ pub struct DependenciesPanel {
     graph_selections: HashMap<LanguageToolNodeId, GraphSelection>,
     operation_selections: HashMap<LanguageToolNodeId, JvmBuildOperationReceipt>,
     operation_notice: Option<String>,
+    running_operations: Vec<(LanguageToolNodeId, task::StructuredTaskHandle)>,
     ordered_operations: Vec<JvmBuildOperationReceipt>,
     ordered_launch: Option<gpui::Task<()>>,
     ordered_task: Option<task::StructuredTaskHandle>,
@@ -3170,6 +3171,7 @@ impl DependenciesPanel {
                     graph_selections: HashMap::new(),
                     operation_selections: HashMap::new(),
                     operation_notice: None,
+                    running_operations: Vec::new(),
                     ordered_operations: Vec::new(),
                     ordered_launch: None,
                     ordered_task: None,
@@ -4409,8 +4411,9 @@ impl DependenciesPanel {
         }
         let is_queue_row = id == ordered_operation_root_id();
         let cancel_ordered = self.cancellable_ordered_task().is_some();
+        let cancel_operation = self.cancellable_operation(&id).cloned();
         let operation = self.operation_selections.get(&id);
-        let is_operation_row = operation.is_some();
+        let is_operation_row = operation.is_some() || cancel_operation.is_some();
         let can_run_operation =
             operation.is_some_and(|receipt| self.operation_host_is_available(receipt, cx));
         let project = self.project.read(cx);
@@ -4526,6 +4529,7 @@ impl DependenciesPanel {
             });
         let has_inspection = self.graph_inspection.is_some();
         if !can_run_operation
+            && cancel_operation.is_none()
             && !queue.add_to_queue
             && !is_queue_row
             && !eligible
@@ -4562,6 +4566,11 @@ impl DependenciesPanel {
             menu.map(|menu| {
                 let mut menu = menu;
                 if is_operation_row {
+                    if let Some(handle) = cancel_operation {
+                        menu = menu.entry("Cancel build operation", None, move |_, cx| {
+                            handle.cancel(cx);
+                        });
+                    }
                     if can_run_operation {
                         menu = menu
                             .action(
@@ -5641,31 +5650,89 @@ impl DependenciesPanel {
     }
 
     fn run_selected_offline_operation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let result = (|| -> anyhow::Result<()> {
+        let result = (|| {
             anyhow::ensure!(
                 !self.host_unavailable(cx) && !self.project.read(cx).is_via_collab(),
                 "The project host is unavailable; reconnect and refresh before running operations"
             );
             let receipt = self.selected_operation_for_run(cx)?;
+            let row = self
+                .host
+                .selected()
+                .cloned()
+                .context("Select a build operation")?;
             anyhow::ensure!(
                 self.operation_host_is_available(&receipt, cx),
                 "The project host is unavailable; reconnect and refresh before running operations"
             );
-            self.with_workspace_window(window, cx, |workspace, window, cx| {
-                workspace.run_jvm_operation(receipt, window, cx)
-            })
-            .map_err(|_| {
-                anyhow::anyhow!(
-                    "The workspace is unavailable; reopen the project before running operations"
-                )
-            })??;
-            Ok(())
+            let launch = self
+                .with_workspace_window(window, cx, |workspace, window, cx| {
+                    workspace.run_jvm_operation_with_handle(receipt, window, cx)
+                })
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "The workspace is unavailable; reopen the project before running operations"
+                    )
+                })??;
+            Ok::<_, anyhow::Error>((row, launch))
         })();
-        self.operation_notice=Some(match result {
-            Ok(())=>"Build operation sent to Tasks. Follow terminal output and use terminal controls to cancel.".into(),
-            Err(error)=>error.to_string(),
+        self.operation_notice = Some(match result {
+            Ok((row, launch)) => {
+                cx.spawn(async move |panel, cx| {
+                    let result = launch.await;
+                    panel
+                        .update(cx, |panel, cx| {
+                            match result {
+                                Ok(handle) if !handle.state().is_terminal() => {
+                                    Self::observe_build_task(&handle, cx);
+                                    panel.running_operations.push((row, handle));
+                                }
+                                Ok(_) => {}
+                                Err(error) => panel.operation_notice = Some(error.to_string()),
+                            }
+                            cx.notify();
+                        })
+                        .log_err();
+                })
+                .detach();
+                "Build operation sent to Tasks. Follow terminal output for the outcome.".into()
+            }
+            Err(error) => error.to_string(),
         });
         cx.notify();
+    }
+
+    fn cancellable_operation(
+        &self,
+        row: &LanguageToolNodeId,
+    ) -> Option<&task::StructuredTaskHandle> {
+        self.running_operations
+            .iter()
+            .filter(|(task_row, _)| task_row == row)
+            .filter_map(|(_, handle)| match handle.state() {
+                task::StructuredTaskState::Running { .. } => Some((true, handle)),
+                task::StructuredTaskState::Queued => Some((false, handle)),
+                _ => None,
+            })
+            .max_by_key(|(running, _)| *running)
+            .map(|(_, handle)| handle)
+    }
+
+    fn observe_build_task(handle: &task::StructuredTaskHandle, cx: &mut Context<Self>) {
+        let panel = cx.weak_entity();
+        handle.subscribe(cx, move |_, cx| {
+            let panel = panel.clone();
+            cx.defer(move |cx| {
+                if let Some(panel) = panel.upgrade() {
+                    panel.update(cx, |panel, cx| {
+                        panel
+                            .running_operations
+                            .retain(|(_, handle)| !handle.state().is_terminal());
+                        cx.notify();
+                    });
+                }
+            });
+        });
     }
 
     fn run_selected_or_recent_configuration(
@@ -6223,15 +6290,7 @@ impl DependenciesPanel {
                     panel.ordered_launch = None;
                     match result {
                         Ok(handle) => {
-                            let panel_ref = cx.weak_entity();
-                            handle.subscribe(cx, move |_, cx| {
-                                let panel_ref = panel_ref.clone();
-                                cx.defer(move |cx| {
-                                    if let Some(panel) = panel_ref.upgrade() {
-                                        panel.update(cx, |_, cx| cx.notify());
-                                    }
-                                });
-                            });
+                            Self::observe_build_task(&handle, cx);
                             panel.ordered_task = Some(handle);
                         }
                         Err(error) => panel.operation_notice = Some(error.to_string()),
@@ -10232,6 +10291,13 @@ impl DependenciesPanel {
         let cancel_graph = self.graph_query_is_pending(cx);
         let cancel_import = self.cancellable_import_worktree(cx).is_some();
         let cancel_ordered = self.cancellable_ordered_task().is_some();
+        let cancel_operation = self
+            .host
+            .selected()
+            .and_then(|row| self.cancellable_operation(row))
+            .cloned();
+        let higher_priority_cancel =
+            cancel_graph || cancel_import || cancel_ordered || self.ordered_launch.is_some();
         let ordered_status = self.ordered_task_status();
         let project = self.project.read(cx);
         let can_recover_gradle = self.view == BuildToolView::Gradle
@@ -10286,7 +10352,7 @@ impl DependenciesPanel {
         .into_iter()
         .filter_map(|(label, message)| message.map(|message| (label, message)))
         .collect();
-        if notices.is_empty() && !cancel_graph && !cancel_import {
+        if notices.is_empty() && !higher_priority_cancel && cancel_operation.is_none() {
             return None;
         }
         let label = match state {
@@ -10295,6 +10361,7 @@ impl DependenciesPanel {
             _ if cancel_ordered || self.ordered_launch.is_some() => {
                 ordered_status.map_or("Ordered operations", |(label, _)| label)
             }
+            _ if cancel_operation.is_some() => "Build operation in progress…",
             LanguageToolTreeStatus::Dormant => "Waiting for project data",
             LanguageToolTreeStatus::Loading => "Loading dependencies…",
             LanguageToolTreeStatus::Refreshing => "Refreshing dependencies…",
@@ -10376,6 +10443,22 @@ impl DependenciesPanel {
                             })),
                     )
                 })
+                .when_some(
+                    cancel_operation.clone().filter(|_| !higher_priority_cancel),
+                    |row, handle| {
+                        let focus = self.focus_handle.clone();
+                        row.child(
+                            Button::new("groovy-cancel-build-operation", "Cancel")
+                                .aria_label("Cancel build operation")
+                                .label_size(LabelSize::Small)
+                                .tab_index(0_isize)
+                                .on_click(move |_, window, cx| {
+                                    focus.focus(window, cx);
+                                    handle.cancel(cx);
+                                }),
+                        )
+                    },
+                )
                 .child(
                     ui::PopoverMenu::new("groovy-dependency-status-popover")
                         .anchor(gpui::Anchor::TopRight)
@@ -10390,6 +10473,7 @@ impl DependenciesPanel {
                             move |window, cx| {
                                 let notices = notices.clone();
                                 let focus = focus.clone();
+                                let cancel_operation = cancel_operation.clone();
                                 Some(ui::ContextMenu::build(window, cx, move |mut menu, _, _| {
                                     menu = menu.context(focus);
                                     for (label, message) in notices {
@@ -10419,6 +10503,17 @@ impl DependenciesPanel {
                                         menu = menu.action(
                                             "Cancel ordered operations",
                                             Box::new(CancelOrderedOperations),
+                                        );
+                                    }
+                                    if let Some(handle) =
+                                        cancel_operation.filter(|_| higher_priority_cancel)
+                                    {
+                                        menu = menu.entry(
+                                            "Cancel build operation",
+                                            None,
+                                            move |_, cx| {
+                                                handle.cancel(cx);
+                                            },
                                         );
                                     }
                                     if can_recover_gradle {

@@ -1676,6 +1676,20 @@ async fn run_docker_gradle_ordered_operations(run: DockerGradleRun, cx: &mut Tes
         _ => None,
     };
     if let Some(first_task) = interrupted_task {
+        if run == DockerGradleRun::Cancel {
+            select_fixture_gradle_task(&workspace, &panel, first_task, &[], cx);
+            invoke_dependency_row_command(&panel, cx, "Run offline through Tasks");
+            assert_cancelled_gradle_task(
+                &terminal_panel,
+                &fixture,
+                &report,
+                "Cancel build operation",
+                cx,
+            )
+            .await;
+            std::fs::remove_file(fixture.join("application/build/qualification/parity-wait-state"))
+                .expect("require a fresh Gradle worker witness for the ordered run");
+        }
         for path in [first_task, SECOND] {
             select_fixture_gradle_task(&workspace, &panel, path, &[], cx);
             dispatch_graph_action(cx, "groovy_dependencies_panel::AddSelectedOrderedOperation");
@@ -1690,7 +1704,14 @@ async fn run_docker_gradle_ordered_operations(run: DockerGradleRun, cx: &mut Tes
         assert_gradle_queue_rows(&panel, [first_task, SECOND], cx);
         invoke_dependency_row_command(&panel, cx, "Run Ordered Operations Offline");
         if run == DockerGradleRun::Cancel {
-            assert_cancelled_gradle_queue(&terminal_panel, &fixture, &report, cx).await;
+            assert_cancelled_gradle_task(
+                &terminal_panel,
+                &fixture,
+                &report,
+                "Cancel ordered operations",
+                cx,
+            )
+            .await;
         } else {
             let arguments = [
                 "--offline",
@@ -1893,10 +1914,11 @@ async fn run_docker_gradle_ordered_operations(run: DockerGradleRun, cx: &mut Tes
 }
 
 #[cfg(all(test, feature = "jvm-test-actions", target_os = "macos"))]
-async fn assert_cancelled_gradle_queue(
+async fn assert_cancelled_gradle_task(
     terminal_panel: &Entity<terminal_view::terminal_panel::TerminalPanel>,
     fixture: &std::path::Path,
     report: &std::path::Path,
+    cancel_control: &str,
     cx: &mut VisualTestContext,
 ) {
     let witness = fixture.join("application/build/qualification/parity-wait-state");
@@ -1909,7 +1931,7 @@ async fn assert_cancelled_gradle_queue(
         .strip_prefix("started ")
         .expect("live Gradle Task marker");
     assert!(worker.parse::<u32>().is_ok());
-    focus_control(cx, "Cancel ordered operations");
+    focus_control(cx, cancel_control);
     press_enter(cx);
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
@@ -1952,7 +1974,7 @@ async fn assert_cancelled_gradle_queue(
         "the skipped second operation wrote a report"
     );
     eprintln!(
-        "Connected Gradle cancelled Task {:?} while worker {worker} was active",
+        "Connected Gradle used {cancel_control} to cancel Task {:?} while worker {worker} was active",
         handle.task_id()
     );
 }
@@ -3507,6 +3529,21 @@ async fn run_maven_goal_fixture(
             );
             std::fs::write(&marker, "").expect("configure how the forked test is interrupted");
             select_operation(cx, "test", ":maven:phase:");
+            if !failure {
+                invoke_dependency_row_command(&panel, cx, "Run offline through Tasks");
+                assert_cancelled_maven_task(
+                    &panel,
+                    &terminal_panel,
+                    &witness,
+                    "Cancel build operation",
+                    cx,
+                )
+                .await;
+                assert!(!completion.exists() && !report.exists());
+                std::fs::remove_file(&witness)
+                    .expect("require a fresh Surefire worker witness for the ordered run");
+                select_operation(cx, "test", ":maven:phase:");
+            }
             dispatch_graph_action(cx, "groovy_dependencies_panel::AddSelectedOrderedOperation");
             select_goal(cx, "effective-pom");
             dispatch_graph_action(cx, "groovy_dependencies_panel::AddSelectedOrderedOperation");
@@ -3562,7 +3599,14 @@ async fn run_maven_goal_fixture(
                     "Connected Maven reported the Surefire failure and skipped the queued goal:\n{transcript}"
                 );
             } else {
-                assert_cancelled_maven_queue(&panel, &terminal_panel, &witness, cx).await;
+                assert_cancelled_maven_task(
+                    &panel,
+                    &terminal_panel,
+                    &witness,
+                    "Cancel ordered operations",
+                    cx,
+                )
+                .await;
             }
             assert!(
                 !completion.exists(),
@@ -3755,10 +3799,11 @@ async fn run_maven_goal_fixture(
 }
 
 #[cfg(all(test, feature = "jvm-test-actions", target_os = "macos"))]
-async fn assert_cancelled_maven_queue(
+async fn assert_cancelled_maven_task(
     panel: &Entity<jvm_ui::DependenciesPanel>,
     terminal_panel: &Entity<terminal_view::terminal_panel::TerminalPanel>,
     witness: &std::path::Path,
+    cancel_command: &str,
     cx: &mut VisualTestContext,
 ) {
     let (terminal, handle) = running_ordered_fixture_task(
@@ -3780,7 +3825,7 @@ async fn assert_cancelled_maven_queue(
         )
     };
     assert!(running().await, "the Maven test must be active");
-    invoke_dependency_row_command(panel, cx, "Cancel ordered operations");
+    invoke_dependency_row_command(panel, cx, cancel_command);
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         cx.run_until_parked();
@@ -3810,7 +3855,7 @@ async fn assert_cancelled_maven_queue(
         "{transcript}"
     );
     eprintln!(
-        "Connected Maven cancelled Task {:?} and stopped the Surefire JVM {worker}",
+        "Connected Maven used {cancel_command} to cancel Task {:?} and stop the Surefire JVM {worker}",
         handle.task_id()
     );
 }
