@@ -13,9 +13,10 @@ use std::{
     },
     path::{Path, PathBuf},
     process::ExitStatus,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
+use native_task_helper::task_actor::{MacOsTaskCodeDirectory, MacOsTaskImage, OriginalTaskActor};
 use sha2::{Digest as _, Sha256};
 use smol::process::{Child, Command};
 
@@ -84,6 +85,27 @@ struct Fixture {
     endpoint: PathBuf,
 }
 
+struct StandardFixtureChild(std::process::Child);
+
+impl Drop for StandardFixtureChild {
+    fn drop(&mut self) {
+        match self.0.try_wait() {
+            Ok(Some(_)) => return,
+            Err(error) => {
+                eprintln!("Failed to check the standard child fixture: {error}");
+                return;
+            }
+            Ok(None) => {}
+        }
+        if let Err(error) = self.0.kill() {
+            eprintln!("Failed to kill the standard child fixture: {error}");
+        }
+        if let Err(error) = self.0.wait() {
+            eprintln!("Failed to reap the standard child fixture: {error}");
+        }
+    }
+}
+
 impl Fixture {
     fn new() -> io::Result<Self> {
         let directory = tempfile::tempdir_in("/private/tmp")?;
@@ -112,13 +134,16 @@ impl Fixture {
     }
 
     fn spawn(&self, executable: &Path, arguments: &[&Path]) -> io::Result<(Child, UnixStream)> {
-        let child = Command::new(executable)
+        Ok((self.launch(executable, arguments)?, self.accept()?))
+    }
+
+    fn launch(&self, executable: &Path, arguments: &[&Path]) -> io::Result<Child> {
+        Command::new(executable)
             .arg(&self.endpoint)
             .args(arguments)
             .kill_on_drop(true)
             .reap_on_drop(true)
-            .spawn()?;
-        Ok((child, self.accept()?))
+            .spawn()
     }
 
     fn accept(&self) -> io::Result<UnixStream> {
@@ -298,6 +323,20 @@ fn fixture_code_directory(file: &File, slice_offset: u64) -> io::Result<[u8; 20]
     ))
 }
 
+fn admitted_image(file: File, slice_offsets: &[u64]) -> io::Result<MacOsTaskImage> {
+    MacOsTaskImage::from_retained_file(file, |retained| {
+        slice_offsets
+            .iter()
+            .map(|&slice_offset| {
+                Ok(MacOsTaskCodeDirectory {
+                    slice_offset,
+                    cdhash: fixture_code_directory(retained, slice_offset)?,
+                })
+            })
+            .collect()
+    })
+}
+
 #[expect(
     clippy::disallowed_methods,
     reason = "The libtest fixture waits on a real OS child outside the GPUI scheduler"
@@ -348,12 +387,64 @@ fn watch_exec(child: &Child) -> io::Result<OwnedFd> {
 
 #[test]
 #[ignore = "requires native Xcode signing and a real macOS child process"]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "This test must exercise the std Child used by the PTY spawn owner"
+)]
+fn standard_child_is_pinned_before_the_owner_wait() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    let executable = fixture.build("standard", &["-DFIXTURE_EXIT=81"])?;
+    let image = admitted_image(File::open(&executable)?, &[0])?;
+    let mut child = StandardFixtureChild(
+        std::process::Command::new(executable)
+            .arg(&fixture.endpoint)
+            .spawn()?,
+    );
+    let actor = OriginalTaskActor::from_macos_std_child(&mut child.0, &image)?;
+    let mut peer = fixture.accept()?;
+    let mut actor = actor.authenticate_peer(&peer)?;
+    actor.revalidate()?;
+    peer.write_all(b"Q")?;
+    let deadline = Instant::now() + DEADLINE;
+    let outcome = loop {
+        if let Some(outcome) = child.0.try_wait()? {
+            break outcome;
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "standard child fixture did not exit",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(outcome.code(), Some(81));
+    assert_eq!(
+        actor
+            .revalidate()
+            .expect_err("original child exited")
+            .kind(),
+        io::ErrorKind::NotConnected
+    );
+    assert!(
+        matches!(OriginalTaskActor::from_macos_std_child(&mut child.0, &image),
+        Err(error) if error.kind() == io::ErrorKind::NotConnected)
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires native Xcode signing and a real macOS child process"]
 fn retained_main_matches_after_path_replacement() -> io::Result<()> {
     let fixture = Fixture::new()?;
     let executable = fixture.build("original", &["-DFIXTURE_EXIT=0"])?;
     let replacement = fixture.build("replacement", &["-DFIXTURE_EXIT=81"])?;
     let retained = File::open(&executable)?;
-    let (child, peer) = fixture.spawn(&executable, &[])?;
+    let image = admitted_image(retained.try_clone()?, &[0])?;
+    let mut child = fixture.launch(&executable, &[])?;
+    let actor = OriginalTaskActor::from_macos_smol_child(&mut child, &image)?;
+    let peer = fixture.accept()?;
+    let mut actor = actor.authenticate_peer(&peer)?;
     let token = peer_token(&peer, &child)?;
     let (offset, original) = main_image(&child, token)?;
     assert_eq!(original, fixture_code_directory(&retained, offset)?);
@@ -363,6 +454,10 @@ fn retained_main_matches_after_path_replacement() -> io::Result<()> {
     assert_ne!(original, fixture_code_directory(&replaced, offset)?);
     assert_eq!(main_image(&child, token)?, (offset, original));
     assert_eq!(original, fixture_code_directory(&retained, offset)?);
+    assert_eq!(
+        actor.revalidate().expect_err("replaced admission").kind(),
+        io::ErrorKind::PermissionDenied
+    );
     assert!(finish(child, peer)?.success());
     Ok(())
 }
@@ -373,8 +468,16 @@ fn foreign_and_reaped_child_audit_tokens_are_rejected() -> io::Result<()> {
     let fixture = Fixture::new()?;
     let executable = fixture.build("original", &["-DFIXTURE_EXIT=0"])?;
     let other = fixture.build("other", &["-DFIXTURE_EXIT=81"])?;
-    let (child, peer) = fixture.spawn(&executable, &[])?;
+    let image = admitted_image(File::open(&executable)?, &[0])?;
+    let mut child = fixture.launch(&executable, &[])?;
+    let wrong_actor = OriginalTaskActor::from_macos_smol_child(&mut child, &image)?;
+    let actor = OriginalTaskActor::from_macos_smol_child(&mut child, &image)?;
+    let peer = fixture.accept()?;
     let (other_child, other_peer) = fixture.spawn(&other, &[])?;
+    assert!(
+        matches!(wrong_actor.authenticate_peer(&other_peer), Err(error) if error.kind() == io::ErrorKind::PermissionDenied)
+    );
+    let mut actor = actor.authenticate_peer(&peer)?;
     let token = peer_token(&peer, &child)?;
     let other_token = peer_token(&other_peer, &other_child)?;
     let process_id = child.id();
@@ -389,6 +492,13 @@ fn foreign_and_reaped_child_audit_tokens_are_rejected() -> io::Result<()> {
         Some(libc::ESRCH)
     );
     assert!(finish(child, peer)?.success());
+    assert_eq!(
+        actor
+            .revalidate()
+            .expect_err("original child exited")
+            .kind(),
+        io::ErrorKind::NotConnected
+    );
     assert_eq!(
         cdhash(process_id, token)
             .expect_err("reaped child")
@@ -405,7 +515,11 @@ fn original_child_exec_changes_the_kernel_image() -> io::Result<()> {
     let fixture = Fixture::new()?;
     let executable = fixture.build("original", &["-DFIXTURE_EXIT=0"])?;
     let next = fixture.build("next", &["-DFIXTURE_EXIT=81"])?;
-    let (child, mut peer) = fixture.spawn(&executable, &[&next])?;
+    let image = admitted_image(File::open(&executable)?, &[0])?;
+    let mut child = fixture.launch(&executable, &[&next])?;
+    let actor = OriginalTaskActor::from_macos_smol_child(&mut child, &image)?;
+    let mut peer = fixture.accept()?;
+    let mut actor = actor.authenticate_peer(&peer)?;
     let before = main_image(&child, peer_token(&peer, &child)?)?;
     let queue = watch_exec(&child)?;
     peer.write_all(b"E")?;
@@ -436,7 +550,41 @@ fn original_child_exec_changes_the_kernel_image() -> io::Result<()> {
     let (offset, after) = main_image(&child, peer_token(&peer, &child)?)?;
     assert_ne!(after, before.1);
     assert_eq!(after, fixture_code_directory(&File::open(next)?, offset)?);
+    assert_eq!(
+        actor
+            .revalidate()
+            .expect_err("exec retires admission")
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
     assert_eq!(finish(child, peer)?.code(), Some(81));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires native Xcode signing and a real macOS child process"]
+fn original_child_exec_to_same_image_retires_admission() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    let executable = fixture.build("original", &["-DFIXTURE_EXIT=0"])?;
+    let image = admitted_image(File::open(&executable)?, &[0])?;
+    let mut child = fixture.launch(&executable, &[&executable])?;
+    let actor = OriginalTaskActor::from_macos_smol_child(&mut child, &image)?;
+    let mut peer = fixture.accept()?;
+    let mut actor = actor.authenticate_peer(&peer)?;
+    let before = main_image(&child, peer_token(&peer, &child)?)?;
+    peer.write_all(b"E")?;
+    let peer = fixture.accept()?;
+    assert_eq!(main_image(&child, peer_token(&peer, &child)?)?, before);
+    for _ in 0..2 {
+        assert_eq!(
+            actor
+                .revalidate()
+                .expect_err("exec retires admission")
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+    assert!(finish(child, peer)?.success());
     Ok(())
 }
 
@@ -446,7 +594,13 @@ fn loaded_library_does_not_substitute_for_main_image() -> io::Result<()> {
     let fixture = Fixture::new()?;
     let executable = fixture.build("main", &["-DFIXTURE_EXIT=0"])?;
     let library = fixture.build("approved.dylib", &["-dynamiclib", "-DFIXTURE_LIBRARY"])?;
-    let (child, peer) = fixture.spawn(&executable, &[&executable, &library])?;
+    let wrong_image = admitted_image(File::open(&library)?, &[0])?;
+    let mut child = fixture.launch(&executable, &[&executable, &library])?;
+    let wrong_actor = OriginalTaskActor::from_macos_smol_child(&mut child, &wrong_image)?;
+    let peer = fixture.accept()?;
+    assert!(
+        matches!(wrong_actor.authenticate_peer(&peer), Err(error) if error.kind() == io::ErrorKind::PermissionDenied)
+    );
     let (offset, actual) = main_image(&child, peer_token(&peer, &child)?)?;
     assert_eq!(
         actual,
@@ -471,13 +625,39 @@ fn universal_main_matches_the_kernel_selected_slice() -> io::Result<()> {
         .arg(&universal))?;
     sign(&universal)?;
     let retained = File::open(&universal)?;
-    let (child, peer) = fixture.spawn(&universal, &[])?;
+    let header = bytes_at(&retained, 0, 48)?;
+    assert_eq!(word(&header, 0, true)?, 0xcafe_babe);
+    assert_eq!(word(&header, 4, true)?, 2);
+    let slice_offsets = [
+        word(&header, 16, true)?.into(),
+        word(&header, 36, true)?.into(),
+    ];
+    let image = admitted_image(retained.try_clone()?, &slice_offsets)?;
+    let mut child = fixture.launch(&universal, &[])?;
+    let actor = OriginalTaskActor::from_macos_smol_child(&mut child, &image)?;
+    let peer = fixture.accept()?;
+    let mut actor = actor.authenticate_peer(&peer)?;
     let (offset, actual) = main_image(&child, peer_token(&peer, &child)?)?;
     assert!(
         offset > 0,
         "a universal selected slice must follow the fat header"
     );
     assert_eq!(actual, fixture_code_directory(&retained, offset)?);
+    let foreign_offset = slice_offsets
+        .into_iter()
+        .find(|slice| *slice != offset)
+        .ok_or_else(|| io::Error::other("fixture must have two slices"))?;
+    let wrong_slice = MacOsTaskImage::from_retained_file(retained, |_| {
+        Ok(vec![MacOsTaskCodeDirectory {
+            slice_offset: foreign_offset,
+            cdhash: actual,
+        }])
+    })?;
+    let wrong_actor = OriginalTaskActor::from_macos_smol_child(&mut child, &wrong_slice)?;
+    assert!(
+        matches!(wrong_actor.authenticate_peer(&peer), Err(error) if error.kind() == io::ErrorKind::PermissionDenied)
+    );
+    actor.revalidate()?;
     assert!(finish(child, peer)?.success());
     Ok(())
 }
