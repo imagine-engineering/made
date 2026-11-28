@@ -66,7 +66,9 @@ If an older installed EAP build has expired, Kotlin support cannot start.
 In **Language Servers**,
 choose **Check for Kotlin LSP Update** to compare the installed version with
 the latest official standalone build for the project host. A newer compatible
-archive provides an **Open Kotlin LSP release** action. The check reads release
+archive provides an **Open Kotlin LSP release** action. If the check finds no
+newer compatible release, the dialog reports that result. An expired server
+still shows recovery options for your project host. The check reads release
 metadata. You choose whether to download and install a server.
 
 For SSH, WSL, and container projects, the check is available while connected
