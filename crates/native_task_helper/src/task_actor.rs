@@ -375,6 +375,9 @@ use macos::ProcessLifetime;
 #[cfg(target_os = "macos")]
 pub use macos::{MacOsTaskCodeDirectory, MacOsTaskImage};
 
+#[cfg(target_os = "macos")]
+pub(crate) use macos::MacOsCoverageTaskParent;
+
 #[cfg(target_os = "linux")]
 mod linux {
     use super::{PeerIdentity, TaskRuntimeSnapshot, exited_actor};
@@ -848,35 +851,7 @@ mod macos {
 
         pub(super) fn authenticate_peer(&mut self, connection: RawFd) -> io::Result<()> {
             self.ensure_running()?;
-            let mut user = 0;
-            let mut group = 0;
-            if unsafe { libc::getpeereid(connection, &mut user, &mut group) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let mut token = AuditToken([0; 8]);
-            let mut size = mem::size_of::<AuditToken>() as libc::socklen_t;
-            if unsafe {
-                libc::getsockopt(
-                    connection,
-                    libc::SOL_LOCAL,
-                    libc::LOCAL_PEERTOKEN,
-                    (&mut token as *mut AuditToken).cast(),
-                    &mut size,
-                )
-            } != 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            if size as usize != mem::size_of::<AuditToken>()
-                || user != current_user_id()
-                || unsafe { audit_token_to_euid(token) } != user
-                || unsafe { audit_token_to_pid(token) } != self.process_id
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "Task connection does not belong to its original actor",
-                ));
-            }
+            let token = peer_token(connection, self.process_id)?;
             self.audit_token = Some(token);
             Ok(())
         }
@@ -891,6 +866,70 @@ mod macos {
             if !self
                 .code_directories
                 .contains(&MainImageQuery::Peer(self.process_id, token).read()?)
+            {
+                return Err(image_changed());
+            }
+            Ok(())
+        }
+    }
+
+    fn peer_token(connection: RawFd, process_id: libc::pid_t) -> io::Result<AuditToken> {
+        let mut user = 0;
+        let mut group = 0;
+        if unsafe { libc::getpeereid(connection, &mut user, &mut group) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut token = AuditToken([0; 8]);
+        let mut size = mem::size_of::<AuditToken>() as libc::socklen_t;
+        if unsafe {
+            libc::getsockopt(
+                connection,
+                libc::SOL_LOCAL,
+                libc::LOCAL_PEERTOKEN,
+                (&mut token as *mut AuditToken).cast(),
+                &mut size,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if size as usize != mem::size_of::<AuditToken>()
+            || user != current_user_id()
+            || unsafe { audit_token_to_euid(token) } != user
+            || unsafe { audit_token_to_pid(token) } != process_id
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Task connection does not belong to its original actor",
+            ));
+        }
+        Ok(token)
+    }
+
+    pub(crate) struct MacOsCoverageTaskParent {
+        process_id: libc::pid_t,
+        token: AuditToken,
+        image: MacOsTaskCodeDirectory,
+    }
+
+    impl MacOsCoverageTaskParent {
+        pub(crate) fn authenticate(connection: RawFd) -> io::Result<Self> {
+            let process_id = unsafe { libc::getppid() };
+            if process_id <= 1 {
+                return Err(exited_actor());
+            }
+            let parent = Self {
+                process_id,
+                token: peer_token(connection, process_id)?,
+                image: MainImageQuery::CurrentProcess.read()?,
+            };
+            parent.revalidate()?;
+            Ok(parent)
+        }
+
+        pub(crate) fn revalidate(&self) -> io::Result<()> {
+            if unsafe { libc::getppid() } != self.process_id
+                || MainImageQuery::Peer(self.process_id, &self.token).read()? != self.image
             {
                 return Err(image_changed());
             }

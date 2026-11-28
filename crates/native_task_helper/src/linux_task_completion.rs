@@ -1,12 +1,16 @@
+pub use crate::task_artifact::{CoverageTaskReportReservation, SealedCoverageTaskReport};
 use crate::{
     linux_cargo_runtime::{
         LinuxCargoRuntimeObserver, configure_profile_workload, open_profile_image,
         validate_workload_environment,
     },
     task_actor::{AuthenticatedTaskActor, CoverageTaskParent, OriginalTaskActor},
+    task_artifact::{
+        TaskArtifactDirectory, TaskArtifactFile, has_unique_path_argument, same_artifact_version,
+    },
     task_completion::{
         MAX_TASK_BUILD_INVOCATION_BYTES, ObservedTaskBuildInvocation, TASK_STDOUT_FRAME_BYTES,
-        TaskBuildInvocation, validate_stdout_report_limit,
+        TaskBuildInvocation, run_coverage_workload, validate_stdout_report_limit,
     },
 };
 use futures_lite::{AsyncReadExt as _, AsyncWriteExt as _, future};
@@ -19,7 +23,7 @@ use std::{
     net::Shutdown,
     os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd},
     os::unix::{
-        fs::{FileExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _},
+        fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _},
         process::{CommandExt as _, ExitStatusExt as _},
     },
     path::{Component, Path, PathBuf},
@@ -32,117 +36,8 @@ const COMPLETION_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const CANCELLATION_TIMEOUT: Duration = Duration::from_secs(10);
 const COMPLETION_ACKNOWLEDGED: u8 = 1;
 const CANCEL_NATIVE_TASK: u8 = 2;
-const MAX_COVERAGE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PROFILE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SYMBOL_BYTES: usize = 16 * 1024 * 1024;
-
-struct TaskArtifactDirectory {
-    directory: tempfile::TempDir,
-    identity: Metadata,
-}
-
-impl TaskArtifactDirectory {
-    fn new(prefix: &str) -> io::Result<Self> {
-        let directory = tempfile::Builder::new().prefix(prefix).tempdir_in("/tmp")?;
-        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))?;
-        let identity = fs::symlink_metadata(directory.path())?;
-        Ok(Self {
-            directory,
-            identity,
-        })
-    }
-
-    fn path(&self, name: &str) -> PathBuf {
-        self.directory.path().join(name)
-    }
-
-    fn validate(&self) -> io::Result<()> {
-        let current = fs::symlink_metadata(self.directory.path())?;
-        if !current.is_dir()
-            || current.dev() != self.identity.dev()
-            || current.ino() != self.identity.ino()
-            || current.mode() & 0o077 != 0
-        {
-            return Err(io::Error::other("Native Task artifact directory changed"));
-        }
-        Ok(())
-    }
-}
-
-struct TaskArtifactFile {
-    file: File,
-    name: &'static str,
-    label: &'static str,
-    byte_limit: usize,
-}
-
-impl TaskArtifactFile {
-    fn reserve(
-        directory: &TaskArtifactDirectory,
-        name: &'static str,
-        label: &'static str,
-        byte_limit: usize,
-    ) -> io::Result<Self> {
-        let file = File::options()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(directory.path(name))?;
-        Ok(Self {
-            file,
-            name,
-            label,
-            byte_limit,
-        })
-    }
-
-    fn checked_metadata(&self, directory: &TaskArtifactDirectory) -> io::Result<Metadata> {
-        directory.validate()?;
-        let named = fs::symlink_metadata(directory.path(self.name))?;
-        let held = self.file.metadata()?;
-        if !named.is_file()
-            || named.nlink() != 1
-            || named.mode() & 0o077 != 0
-            || !same_artifact_version(&named, &held)
-        {
-            return Err(io::Error::other(format!("{} was replaced", self.label)));
-        }
-        Ok(held)
-    }
-
-    fn read_version(
-        &self,
-        directory: &TaskArtifactDirectory,
-        before: &Metadata,
-    ) -> io::Result<Vec<u8>> {
-        let length = usize::try_from(before.len())
-            .ok()
-            .filter(|length| (1..=self.byte_limit).contains(length))
-            .ok_or_else(|| {
-                io::Error::other(format!("{} is empty or exceeds its limit", self.label))
-            })?;
-        let mut bytes = vec![0; length];
-        self.file.read_exact_at(&mut bytes, 0)?;
-        if !same_artifact_version(before, &self.checked_metadata(directory)?) {
-            return Err(io::Error::other(format!(
-                "{} changed during read",
-                self.label
-            )));
-        }
-        Ok(bytes)
-    }
-}
-
-fn same_artifact_version(left: &Metadata, right: &Metadata) -> bool {
-    left.dev() == right.dev()
-        && left.ino() == right.ino()
-        && left.len() == right.len()
-        && left.ctime() == right.ctime()
-        && left.ctime_nsec() == right.ctime_nsec()
-        && left.mtime() == right.mtime()
-        && left.mtime_nsec() == right.mtime_nsec()
-}
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -235,86 +130,16 @@ trait TaskOutputReservation: Send + 'static {
     fn seal(self) -> io::Result<Self::Sealed>;
 }
 
-pub struct CoverageTaskReportReservation {
-    directory: TaskArtifactDirectory,
-    report: TaskArtifactFile,
-}
-
-impl CoverageTaskReportReservation {
-    pub fn new(byte_limit: usize) -> io::Result<Self> {
-        if !(1..=MAX_COVERAGE_BYTES).contains(&byte_limit) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Invalid Coverage Task report limit",
-            ));
-        }
-        let directory = TaskArtifactDirectory::new("zed-coverage-report-")?;
-        let report = TaskArtifactFile::reserve(
-            &directory,
-            "report.json",
-            "Coverage Task report",
-            byte_limit,
-        )?;
-        Ok(Self { directory, report })
-    }
-
-    pub fn path(&self) -> PathBuf {
-        self.directory.path(self.report.name)
-    }
-
-    fn read_bytes(&self) -> io::Result<Vec<u8>> {
-        let version = self.report.checked_metadata(&self.directory)?;
-        self.report.read_version(&self.directory, &version)
-    }
-}
-
 impl TaskOutputReservation for CoverageTaskReportReservation {
     const KIND: LinuxTaskMode = LinuxTaskMode::Coverage;
     type Sealed = SealedCoverageTaskReport;
 
     fn validate_invocation(&self, invocation: &TaskBuildInvocation) -> io::Result<()> {
-        if self.report.checked_metadata(&self.directory)?.len() != 0
-            || !has_unique_path_argument(invocation, &self.path())
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Coverage Task invocation does not own its empty report",
-            ));
-        }
-        Ok(())
+        self.validate_invocation(invocation)
     }
 
     fn seal(self) -> io::Result<Self::Sealed> {
-        let digest = Sha256::digest(self.read_bytes()?).into();
-        Ok(SealedCoverageTaskReport {
-            reservation: self,
-            digest,
-        })
-    }
-}
-
-fn has_unique_path_argument(invocation: &TaskBuildInvocation, path: &Path) -> bool {
-    invocation
-        .arguments()
-        .iter()
-        .filter(|argument| std::ffi::OsStr::new(argument) == path.as_os_str())
-        .count()
-        == 1
-}
-
-pub struct SealedCoverageTaskReport {
-    reservation: CoverageTaskReportReservation,
-    digest: [u8; 32],
-}
-
-impl SealedCoverageTaskReport {
-    pub fn read(self) -> io::Result<Vec<u8>> {
-        let bytes = self.reservation.read_bytes()?;
-        let digest: [u8; 32] = Sha256::digest(&bytes).into();
-        if digest != self.digest {
-            return Err(io::Error::other("Sealed Coverage Task report changed"));
-        }
-        Ok(bytes)
+        self.seal()
     }
 }
 
@@ -1153,7 +978,12 @@ async fn run_task(socket: &Path, kind: LinuxTaskMode) -> io::Result<ExitStatus> 
     };
     let (status, payload) = match kind {
         LinuxTaskMode::Coverage => (
-            run_coverage_workload(command()?, &mut connection).await?,
+            run_coverage_workload(
+                command()?,
+                observer_interruption(&mut connection),
+                smol::process::Child::kill,
+            )
+            .await?,
             None,
         ),
         LinuxTaskMode::NativeProfile => (
@@ -1264,35 +1094,6 @@ async fn wait_for_task_cancellation(connection: &mut UnixStream) -> io::Result<(
         )),
         _ if command == [CANCEL_NATIVE_TASK] => Ok(()),
         _ => Err(invalid_completion()),
-    }
-}
-
-async fn run_coverage_workload(
-    command: Command,
-    connection: &mut UnixStream,
-) -> io::Result<ExitStatus> {
-    let mut child = smol::process::Command::from(command)
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .kill_on_drop(true)
-        .spawn()?;
-    match future::race(child.status(), async {
-        Err(observer_interruption(connection).await)
-    })
-    .await
-    {
-        Ok(status) => Ok(status),
-        Err(error) => {
-            let termination = child.kill();
-            child.status().await?;
-            if let Err(termination) = termination
-                && termination.raw_os_error() != Some(libc::ESRCH)
-            {
-                return Err(termination);
-            }
-            Err(error)
-        }
     }
 }
 

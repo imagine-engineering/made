@@ -359,6 +359,35 @@ where
     .await
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) async fn run_coverage_workload(
+    command: std::process::Command,
+    interruption: impl Future<Output = io::Error>,
+    terminate: impl FnOnce(&mut smol::process::Child) -> io::Result<()>,
+) -> io::Result<ExitStatus> {
+    use std::process::Stdio;
+
+    let mut child = smol::process::Command::from(command)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()?;
+    match futures_lite::future::race(child.status(), async { Err(interruption.await) }).await {
+        Ok(status) => Ok(status),
+        Err(error) => {
+            let termination = terminate(&mut child);
+            child.status().await?;
+            if let Err(termination) = termination
+                && termination.raw_os_error() != Some(libc::ESRCH)
+            {
+                return Err(termination);
+            }
+            Err(error)
+        }
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn exit_with_observed_task_status(status: ExitStatus) -> ! {
     use std::os::unix::process::ExitStatusExt as _;

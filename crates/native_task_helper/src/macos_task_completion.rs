@@ -158,6 +158,7 @@ pub fn parse_local_task_helper_invocation(
 }
 
 pub fn run_local_task_helper_if_invoked() {
+    crate::macos_coverage_task::run_macos_coverage_task_helper_if_invoked();
     let invocation = match parse_local_task_helper_invocation(std::env::args_os().skip(1)) {
         Ok(Some(invocation)) => invocation,
         Ok(None) => return,

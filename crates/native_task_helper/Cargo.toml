@@ -20,15 +20,12 @@ smol.workspace = true
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 libc.workspace = true
-
-[target.'cfg(target_os = "linux")'.dependencies]
 getrandom.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 futures.workspace = true
-tempfile.workspace = true
 
 [dev-dependencies]
 sha2.workspace = true
