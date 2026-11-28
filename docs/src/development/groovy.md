@@ -460,6 +460,10 @@ be collected. From the selected row's menu, use **Collect offline graph**
 before opening its diagram or analyzer. The reveal action leaves the current
 graph intact.
 
+Opening a diagram, preview, or analyzer from a Maven tree filtered to a
+specific scope uses that scope. Existing tabs keep their other display
+settings and zoom.
+
 The temporary diagram preview offers the same search. Escape closes the
 search first, then closes the preview and returns to the workspace.
 Use **Show diagram preview and legend** in the panel menu to view the optional

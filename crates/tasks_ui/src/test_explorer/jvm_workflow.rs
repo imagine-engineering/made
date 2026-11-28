@@ -3058,6 +3058,61 @@ async fn cached_maven_graph_reaches_mounted_dependency_analyzer(cx: &mut TestApp
         expected.sort_unstable();
         assert_eq!(selected, expected);
     }
+    select_application(cx);
+    for _ in 0..3 {
+        dispatch_graph_action(cx, "groovy_dependencies_panel::CycleMavenGraphScope");
+    }
+    cx.run_until_parked();
+    dispatch_graph_action(cx, "groovy_dependencies_panel::AnalyzeDependencies");
+    cx.run_until_parked();
+    assert_eq!(
+        workspace.read_with(cx, |workspace, cx| workspace
+            .active_item_as::<DependencyAnalyzerItem>(cx)),
+        Some(analyzer.clone()),
+        "the scoped tree reuses the open Maven analyzer",
+    );
+    analyzer.read_with(cx, |analyzer, _| {
+        assert_eq!(analyzer.scope().label(), "test");
+        assert_eq!(analyzer.filter(), DependencyAnalyzerFilter::Unresolved);
+        assert_eq!(
+            analyzer.presentation(),
+            DependencyAnalyzerPresentation::Flat
+        );
+    });
+
+    select_application(cx);
+    cx.dispatch_action(ExpandAll);
+    let scoped_dependency = panel.read_with(cx, |panel, _| {
+        let (_, rows, _) = panel.snapshot_for_test();
+        rows.iter()
+            .position(|row| row.label.contains("test-only") && row.id.0.contains("maven-path"))
+            .expect("test occurrence in the filtered tree")
+    });
+    cx.dispatch_action(SelectFirst);
+    for _ in 0..scoped_dependency {
+        cx.dispatch_action(SelectNext);
+    }
+    dispatch_graph_action(cx, "groovy_dependencies_panel::ShowDependencyDiagram");
+    cx.run_until_parked();
+    assert_eq!(
+        workspace.read_with(cx, |workspace, cx| workspace
+            .active_item_as::<DependencyDiagramItem>(cx)),
+        Some(diagram.clone()),
+        "the scoped tree reuses the open Maven diagram",
+    );
+    diagram.read_with(cx, |diagram, cx| {
+        assert_eq!(diagram.scope().label(), "test");
+        let canvas = diagram.canvas().read(cx);
+        assert_eq!(
+            canvas.focus.as_deref(),
+            Some(test_edge.target_node.as_str())
+        );
+        assert_eq!(canvas.graph.edges.len(), 1);
+        assert_eq!(canvas.graph.edges[0].to, test_edge.target_node);
+    });
+    eprintln!(
+        "The filtered Maven tree passed test scope to its existing diagram and analyzer without refreshing the provider"
+    );
     lsp_store.read_with(cx, |store, _| {
         let (snapshot, current) = store
             .jdtls_project_snapshot(worktree_id)

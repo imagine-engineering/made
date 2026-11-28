@@ -3836,7 +3836,14 @@ impl DependenciesPanel {
             return None;
         }
         let (selection, node) = self.resolve_selected_canvas_graph(cx)?;
-        self.canvas_diagram_load_for(panel, &selection, &node, None, cx)
+        let scope = self.tree_dependency_scope(&selection);
+        self.canvas_diagram_load_for(panel, &selection, &node, scope.as_ref(), cx)
+    }
+
+    fn tree_dependency_scope(&self, selection: &GraphSelection) -> Option<DependencyDiagramScope> {
+        let scope = self.preferences.maven_graph_scope;
+        (matches!(selection.target(), GraphQueryTarget::Maven(_)) && scope != MavenGraphScope::All)
+            .then(|| DependencyDiagramScope::MavenScope(scope.label().to_owned()))
     }
 
     /// Derives the diagram open bundle for an explicit selection and node so
@@ -3911,6 +3918,7 @@ impl DependenciesPanel {
             return;
         };
         let node = open.source.node.clone();
+        let scope = self.tree_dependency_scope(&open.source.selection);
         self.graph_notice = None;
         self.graph_diagram_selection = Some(open.source.selection.clone());
         self.graph_diagram = None;
@@ -3919,7 +3927,14 @@ impl DependenciesPanel {
         self.rebuild(cx);
         let result = self.open_or_focus_diagram_tab(open, cx).and_then(|item| {
             anyhow::ensure!(
-                item.update(cx, |item, cx| item.select_linked_node(&node, cx)),
+                item.update(cx, |item, cx| {
+                    if let Some(scope) = &scope
+                        && item.scope() != scope
+                    {
+                        item.apply_scope(scope.label(), cx);
+                    }
+                    item.select_linked_node(&node, cx)
+                }),
                 "The selected dependency is no longer available in the diagram. Refresh provider graph facts and retry."
             );
             Ok(())
@@ -4075,12 +4090,9 @@ impl DependenciesPanel {
             return;
         };
         let occurrence = self.resolve_selected_graph(cx).map(|(_, node)| node);
-        let derivation = crate::dependencies_panel::derive_dependency_analyzer(
-            self.project.read(cx),
-            &selection,
-            None,
-            cx,
-        );
+        let scope = self.tree_dependency_scope(&selection);
+        let derivation =
+            derive_dependency_analyzer(self.project.read(cx), &selection, scope.as_ref(), cx);
         let Some(derivation) = derivation else {
             // Collection affordance without a provider query.
             self.graph_notice = Some("A current admitted graph is required. Trust the project, refresh and collect graph facts before retrying Analyze Dependencies".into());
@@ -4093,9 +4105,15 @@ impl DependenciesPanel {
             selection,
             panel,
         };
-        if let Err(error) =
-            self.open_or_focus_analyzer_tab(derivation, source, occurrence.as_deref(), cx)
-        {
+        let scope_on_focus =
+            scope.or_else(|| occurrence.as_ref().map(|_| derivation.scope.clone()));
+        if let Err(error) = self.open_or_focus_analyzer_tab(
+            derivation,
+            source,
+            occurrence.as_deref(),
+            scope_on_focus.as_ref(),
+            cx,
+        ) {
             self.show_graph_error(error, cx);
         }
     }
@@ -4105,27 +4123,29 @@ impl DependenciesPanel {
         derivation: DependencyAnalyzerDerivation,
         source: crate::dependency_analyzer_item::DependencyAnalyzerSource,
         preselect: Option<&str>,
+        scope_on_focus: Option<&DependencyDiagramScope>,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
         self.workspace.update_in(cx, |workspace, window, cx| {
             let existing = workspace
                 .items_of_type::<DependencyAnalyzerItem>(cx)
                 .find(|item| item.read(cx).matches_target(&source.selection));
-            let scope = derivation.scope.clone();
             let item = if let Some(item) = existing {
                 workspace.activate_item(&item, true, true, window, cx);
                 item
             } else {
                 DependencyAnalyzerItem::open(derivation, Some(source), workspace, window, cx)
             };
-            if let Some(node) = preselect {
-                item.update(cx, |item, cx| {
-                    if item.scope() != &scope {
-                        item.apply_scope(scope.label(), cx);
-                    }
+            item.update(cx, |item, cx| {
+                if let Some(scope) = scope_on_focus
+                    && item.scope() != scope
+                {
+                    item.apply_scope(scope.label(), cx);
+                }
+                if let Some(node) = preselect {
                     item.preselect_node(node, cx);
-                });
-            }
+                }
+            });
         })
     }
 
@@ -4144,7 +4164,7 @@ impl DependenciesPanel {
             selection: selection.clone(),
             panel: cx.weak_entity(),
         };
-        self.open_or_focus_analyzer_tab(derivation, source, Some(node), cx)
+        self.open_or_focus_analyzer_tab(derivation, source, Some(node), Some(scope), cx)
     }
 
     fn selected_maven_settings_file(
@@ -19404,6 +19424,34 @@ mod tests {
                 }
             }
             if provider == GraphFixtureProvider::Maven {
+                panel.update(cx, |panel, cx| {
+                    panel.preferences.maven_graph_scope = MavenGraphScope::Test;
+                    panel.rebuild(cx);
+                    panel.host.select(module_row.clone());
+                    let open = panel
+                        .canvas_diagram_load(cx.weak_entity(), cx)
+                        .expect("selected Maven project for the tab and popup");
+                    assert_eq!(open.derivation.scope.label(), MavenGraphScope::Test.label());
+                });
+                invoke_selected_row_command(&panel, cx, "Show Diagram");
+                diagram.read_with(cx, |item, cx| {
+                    assert_eq!(item.scope().label(), MavenGraphScope::Test.label());
+                    let canvas = item.canvas().read(cx);
+                    assert!(!canvas.graph.edges.is_empty());
+                    assert!(
+                        canvas
+                            .graph
+                            .edges
+                            .iter()
+                            .all(|edge| edge.label.starts_with("test"))
+                    );
+                    assert_eq!(canvas.viewport.scale, prior_scale);
+                });
+                panel.update(cx, |panel, cx| {
+                    panel.preferences.maven_graph_scope = MavenGraphScope::All;
+                    panel.rebuild(cx);
+                    panel.host.expand_all();
+                });
                 diagram.update(cx, |item, cx| {
                     item.apply_scope(MavenGraphScope::All.label().into(), cx)
                 });
