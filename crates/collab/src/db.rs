@@ -97,10 +97,13 @@ async fn apply_shared_schema(connection: &mut sqlx::PgConnection) -> Result<(), 
         }
     }
     // Keep previously applied migration checksums verifiable across editions.
-    // Only the original schema and room authorization generation belong to the shared server.
+    // Apply only migrations owned by the shared server.
     for migration in MIGRATIONS.iter().filter(|migration| {
         !migration.migration_type.is_down_migration()
-            && matches!(migration.version, 20251208000000 | 20260930000100)
+            && matches!(
+                migration.version,
+                20251208000000 | 20260930000100 | 20261128000100
+            )
     }) {
         if !applied
             .iter()

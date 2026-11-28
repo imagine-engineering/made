@@ -35,7 +35,7 @@ fn shared_schema_preserves_previously_applied_multiplayer_migrations(
                     .iter()
                     .map(|migration| migration.version)
                     .collect::<Vec<_>>(),
-                [20251208000000, 20260930000100],
+                [20251208000000, 20260930000100, 20261128000100],
             );
 
             let historical_migrations = sqlx::migrate!("./migrations");

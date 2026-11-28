@@ -294,6 +294,7 @@ impl Database {
                         is_hidden: ActiveValue::set(entry.is_hidden),
                         scan_id: ActiveValue::set(update.scan_id as i64),
                         is_fifo: ActiveValue::set(entry.is_fifo),
+                        size: ActiveValue::set(entry.size.map(|size| size as i64)),
                     }
                 }))
                 .on_conflict(
@@ -312,6 +313,7 @@ impl Database {
                         worktree_entry::Column::IsIgnored,
                         worktree_entry::Column::IsHidden,
                         worktree_entry::Column::ScanId,
+                        worktree_entry::Column::Size,
                     ])
                     .to_owned(),
                 )
@@ -803,11 +805,7 @@ impl Database {
                         is_ignored: db_entry.is_ignored,
                         is_external: db_entry.is_external,
                         is_hidden: db_entry.is_hidden,
-                        // This is only used in the summarization backlog, so if it's None,
-                        // that just means we won't be able to detect when to resummarize
-                        // based on total number of backlogged bytes - instead, we'd go
-                        // on number of files only. That shouldn't be a huge deal in practice.
-                        size: None,
+                        size: db_entry.size.map(|size| size as u64),
                         is_fifo: db_entry.is_fifo,
                     });
                 }

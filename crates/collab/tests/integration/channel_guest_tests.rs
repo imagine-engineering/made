@@ -5999,6 +5999,12 @@ async fn run_separate_enabled_host_tools(
             let directory =
                 tempfile::tempdir_in("/private/tmp").expect("own external configuration directory");
             let include = directory.path().join("cargo-include.toml");
+            let optional_link = directory.path().join("optional-link.toml");
+            let target_directory = directory.path().join("targets");
+            std::fs::create_dir(&target_directory).expect("external target directory");
+            let optional_target = target_directory.join("optional.toml");
+            std::os::unix::fs::symlink(&optional_target, &optional_link)
+                .expect("optional include link to a missing file");
             std::fs::write(&include, "[net]\noffline = true\n")
                 .expect("initial offline configuration");
             std::fs::create_dir(fixture.path().join(".cargo"))
@@ -6006,12 +6012,13 @@ async fn run_separate_enabled_host_tools(
             std::fs::write(
                 fixture.path().join(".cargo/config.toml"),
                 format!(
-                    "include = [{}]\n",
-                    serde_json::to_string(&include).expect("encode include path")
+                    "include = [{}, {{ path = {}, optional = true }}]\n",
+                    serde_json::to_string(&include).expect("encode include path"),
+                    serde_json::to_string(&optional_link).expect("encode optional include path")
                 ),
             )
             .expect("configure a file outside the visible worktree");
-            (directory, include)
+            (directory, [optional_target, include])
         });
     let ownership_build_output = needs_isolated_build_output
         .then(|| tempfile::tempdir_in("/private/tmp").expect("create isolated owner build output"));
@@ -6244,7 +6251,8 @@ os.execvp(compiler,arguments)
 
     if matches!(
         scenario,
-        SeparateEnabledHostScenario::ActionOwnerLeave
+        SeparateEnabledHostScenario::CargoConfiguration
+            | SeparateEnabledHostScenario::ActionOwnerLeave
             | SeparateEnabledHostScenario::DiscoveryCancellation
             | SeparateEnabledHostScenario::NativeTaskOwnership
             | SeparateEnabledHostScenario::CoverageSession
@@ -6307,45 +6315,82 @@ os.execvp(compiler,arguments)
         .await
         .expect("collaborator receives enabled host Cargo metadata");
     assert_eq!(metadata.workspaces.len(), 1);
-    if let Some((directory, include)) = included_configuration {
-        executor.run_until_parked();
-        let (sender, receiver) = futures::channel::oneshot::channel();
-        let mut sender = Some(sender);
-        let _subscription = cx_b.update(|cx| {
-            cx.subscribe(&cargo, move |_, _, _| {
-                if let Some(sender) = sender.take()
-                    && sender.send(()).is_err()
-                {
-                    log::error!("Cargo change observer closed");
+    if let Some((directory, targets)) = included_configuration {
+        use project::cargo_workspace_store::{
+            CargoWorkspaceRemoteError, CargoWorkspaceRemoteErrorKind,
+        };
+
+        let refresh_current = async |cx: &mut TestAppContext| {
+            for _ in 0..3 {
+                match cargo.update(cx, |store, cx| store.refresh(cx)).await {
+                    Ok(snapshot) => {
+                        executor.run_until_parked();
+                        if cargo.read_with(cx, |store, cx| {
+                            store.cached_snapshot(cx).is_some_and(|(cached, current)| {
+                                current && cached.revision == snapshot.revision
+                            })
+                        }) {
+                            return snapshot;
+                        }
+                    }
+                    Err(error)
+                        if error
+                            .downcast_ref::<CargoWorkspaceRemoteError>()
+                            .is_some_and(|error| {
+                                error.kind == CargoWorkspaceRemoteErrorKind::Superseded
+                            }) => {}
+                    Err(error) => panic!("refresh the collaborator's Cargo model: {error:#}"),
                 }
-            })
-        });
-        let replacement = directory.path().join("replacement.toml");
-        std::fs::write(&replacement, "[net]\noffline = true\nretry = 1\n")
-            .expect("write replacement external Cargo configuration");
-        std::fs::rename(replacement, include).expect("atomically replace external configuration");
-        let deadline = executor.timer(std::time::Duration::from_secs(10));
-        match futures::future::select(receiver, deadline).await {
-            futures::future::Either::Left((result, _)) => {
-                result.expect("collaborator invalidation")
             }
-            futures::future::Either::Right(_) => {
-                panic!("host change did not reach the collaborator")
-            }
-        }
-        assert!(cargo.read_with(cx_b, |store, cx| {
-            store
-                .cached_snapshot(cx)
-                .is_some_and(|(snapshot, current)| {
-                    !current && snapshot.workspaces == metadata.workspaces
+            panic!("the collaborator's Cargo cache did not become current")
+        };
+        let baseline = refresh_current(cx_b).await;
+        assert_eq!(baseline.workspaces, metadata.workspaces);
+        let mut previous_revision = baseline.revision;
+        for target in targets {
+            let (sender, receiver) = futures::channel::oneshot::channel();
+            let mut sender = Some(sender);
+            let subscription = cx_b.update(|cx| {
+                cx.subscribe(&cargo, move |_, _, _| {
+                    if let Some(sender) = sender.take()
+                        && sender.send(()).is_err()
+                    {
+                        log::error!("Cargo change observer closed");
+                    }
                 })
-        }));
-        let fresh = cargo
-            .update(cx_b, |store, cx| store.refresh(cx))
-            .await
-            .expect("read authoritative model after the host edit");
-        assert!(fresh.revision > metadata.revision);
-        assert_eq!(fresh.workspaces, metadata.workspaces);
+            });
+            let replacement = directory.path().join("replacement.toml");
+            std::fs::write(&replacement, "[net]\noffline = true\nretry = 1\n")
+                .expect("write external Cargo configuration");
+            std::fs::rename(replacement, &target)
+                .expect("atomically publish external configuration");
+            let deadline = executor.timer(std::time::Duration::from_secs(10));
+            match futures::future::select(receiver, deadline).await {
+                futures::future::Either::Left((result, _)) => {
+                    result.expect("collaborator invalidation")
+                }
+                futures::future::Either::Right(_) => {
+                    if let Err(error) = connection.kill().await {
+                        log::error!(
+                            "Could not stop the owned RemoteServer after timeout: {error:#}"
+                        );
+                    }
+                    panic!("host change at {target:?} did not reach the collaborator")
+                }
+            }
+            assert!(cargo.read_with(cx_b, |store, cx| {
+                store
+                    .cached_snapshot(cx)
+                    .is_some_and(|(snapshot, current)| {
+                        !current && snapshot.workspaces == metadata.workspaces
+                    })
+            }));
+            drop(subscription);
+            let fresh = refresh_current(cx_b).await;
+            assert!(fresh.revision > previous_revision);
+            assert_eq!(fresh.workspaces, metadata.workspaces);
+            previous_revision = fresh.revision;
+        }
         connection
             .kill()
             .await

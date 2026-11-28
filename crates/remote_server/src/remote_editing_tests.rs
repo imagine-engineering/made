@@ -20364,8 +20364,12 @@ async fn rust_tools_headless_runtime_separate_disabled_host_typed_client(cx: &mu
 #[gpui::test]
 #[ignore = "requires an independently built Rust-tools RemoteServer"]
 async fn rust_tools_headless_runtime_cargo_configuration_invalidation(cx: &mut TestAppContext) {
+    use project::cargo_workspace_store::{
+        CargoWorkspaceRemoteError, CargoWorkspaceRemoteErrorKind,
+    };
     use project::trusted_worktrees::{PathTrust, TrustedWorktrees};
     use remote::{ConnectionIdentifier, MockDelegate, ProcessRemoteConnection, RemoteConnection};
+    use std::os::unix::fs::symlink;
     use std::time::Duration;
 
     let binary = PathBuf::from(
@@ -20380,6 +20384,12 @@ async fn rust_tools_headless_runtime_cargo_configuration_invalidation(cx: &mut T
     let root = fixture.path().canonicalize().expect("canonical fixture");
     let workspace = root.join("workspace");
     let included = root.join("included.toml");
+    let targets = root.join("configuration-targets");
+    std::fs::create_dir(&targets).expect("external configuration target directory");
+    let optional_target = targets.join("optional.toml");
+    symlink("optional-link.toml", root.join("optional.toml")).expect("relative configuration link");
+    symlink(&optional_target, root.join("optional-link.toml"))
+        .expect("absolute configuration link");
     std::fs::create_dir_all(workspace.join(".cargo")).expect("create configuration directory");
     std::fs::create_dir(workspace.join("src")).expect("create source directory");
     std::fs::write(
@@ -20401,7 +20411,7 @@ async fn rust_tools_headless_runtime_cargo_configuration_invalidation(cx: &mut T
         .expect("write fixture source");
     std::fs::write(
         workspace.join(".cargo/config.toml"),
-        "include = [\"../../included.toml\"]\n",
+        "include = ['../../included.toml', { path = '../../optional.toml', optional = true }]\n",
     )
     .expect("include configuration outside the shared worktree");
     std::fs::write(&included, "[net]\noffline = true\n").expect("make fixture offline");
@@ -20481,47 +20491,64 @@ async fn rust_tools_headless_runtime_cargo_configuration_invalidation(cx: &mut T
             .is_some_and(|(_, current)| current)
     }));
 
-    let (sender, receiver) = futures::channel::oneshot::channel();
-    let mut sender = Some(sender);
-    let subscription = cx.update(|cx| {
-        cx.subscribe(&store, move |_, _, _| {
-            if let Some(sender) = sender.take()
-                && sender.send(()).is_err()
-            {
-                log::error!("Cargo configuration invalidation observer closed");
+    let mut previous_revision = first.revision;
+    for target in [&optional_target, &included] {
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        let mut sender = Some(sender);
+        let subscription = cx.update(|cx| {
+            cx.subscribe(&store, move |_, _, _| {
+                if let Some(sender) = sender.take()
+                    && sender.send(()).is_err()
+                {
+                    log::error!("Cargo configuration invalidation observer closed");
+                }
+            })
+        });
+        let replacement = root.join("replacement.toml");
+        std::fs::write(&replacement, "[net]\noffline = true\nretry = 1\n")
+            .expect("write host configuration");
+        std::fs::rename(replacement, target).expect("atomically publish external configuration");
+        let deadline = cx.background_executor.timer(Duration::from_secs(10));
+        match futures::future::select(receiver, deadline).await {
+            futures::future::Either::Left((result, _)) => {
+                result.expect("host configuration invalidation")
             }
-        })
-    });
-    let replacement = root.join("replacement.toml");
-    std::fs::write(&replacement, "[net]\noffline = true\nretry = 1\n")
-        .expect("write replacement configuration");
-    std::fs::rename(&replacement, &included).expect("replace external configuration atomically");
-    let deadline = cx.background_executor.timer(Duration::from_secs(10));
-    match futures::future::select(receiver, deadline).await {
-        futures::future::Either::Left((result, _)) => {
-            result.expect("host configuration invalidation")
+            futures::future::Either::Right(_) => {
+                if let Err(error) = connection.kill().await {
+                    log::error!("Could not stop the owned RemoteServer after timeout: {error:#}");
+                }
+                panic!(
+                    "the client did not invalidate its cached model after publishing {target:?}"
+                );
+            }
         }
-        futures::future::Either::Right(_) => {
-            panic!("the client did not invalidate its cached model after the actual host edit");
+        assert!(store.read_with(cx, |store, cx| {
+            store
+                .cached_snapshot(cx)
+                .is_some_and(|(cached, current)| !current && cached.workspaces == first.workspaces)
+        }));
+        drop(subscription);
+        let mut refresh = store.update(cx, |store, cx| store.refresh(cx)).await;
+        for _ in 0..2 {
+            if !refresh.as_ref().is_err_and(|error| {
+                error
+                    .downcast_ref::<CargoWorkspaceRemoteError>()
+                    .is_some_and(|error| error.kind == CargoWorkspaceRemoteErrorKind::Superseded)
+            }) {
+                break;
+            }
+            refresh = store.update(cx, |store, cx| store.refresh(cx)).await;
         }
+        let recovered = refresh.expect("refresh the authoritative model");
+        assert!(recovered.revision > previous_revision);
+        assert_eq!(recovered.workspaces, first.workspaces);
+        assert!(store.read_with(cx, |store, cx| {
+            store
+                .cached_snapshot(cx)
+                .is_some_and(|(cached, current)| current && cached.revision == recovered.revision)
+        }));
+        previous_revision = recovered.revision;
     }
-    assert!(store.read_with(cx, |store, cx| {
-        store
-            .cached_snapshot(cx)
-            .is_some_and(|(cached, current)| !current && cached.workspaces == first.workspaces)
-    }));
-    drop(subscription);
-    let recovered = store
-        .update(cx, |store, cx| store.refresh(cx))
-        .await
-        .expect("refresh the authoritative model");
-    assert!(recovered.revision > first.revision);
-    assert_eq!(recovered.workspaces, first.workspaces);
-    assert!(store.read_with(cx, |store, cx| {
-        store
-            .cached_snapshot(cx)
-            .is_some_and(|(_, current)| current)
-    }));
     connection
         .kill()
         .await
