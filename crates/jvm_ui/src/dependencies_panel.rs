@@ -10750,8 +10750,9 @@ impl Render for DependenciesPanel {
             .child(language_tool_tree(
                 rows,
                 selected,
-                LanguageToolTreeOptions::default()
-                    .preserve_compact_label_end(|row| row.icon == Some(IconName::Box)),
+                LanguageToolTreeOptions::default().preserve_compact_label_end(|row| {
+                    row.icon == Some(IconName::Box) || row.id.0.contains(":gradle-task:")
+                }),
                 LanguageToolTreeScrollHandle::Compact(self.host.scroll_handle().clone()),
                 move |id, click_count, window, cx| {
                     if let Err(error) = click_panel.update(cx, |panel, cx| {
