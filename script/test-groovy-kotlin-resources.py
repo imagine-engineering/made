@@ -144,6 +144,58 @@ def main():
             assert overlapping_resources["sampledPeakCombinedResidentBytes"] < 200 * 1024 * 1024, overlapping_resources
             assert overlapping_resources["sampledPeakEditorTreeResidentBytes"] == overlapping_resources["sampledPeakServerGroupResidentBytes"], overlapping_resources
 
+            detach = home / "detach-worker"
+            finish = home / "finish-worker"
+            ready = home / "worker-ready"
+            reparented = home / "worker-reparented"
+            worker_source = f"""
+import os, time
+from pathlib import Path
+
+parent = os.getppid()
+Path({str(ready)!r}).touch()
+deadline = time.monotonic() + 15
+while os.getppid() == parent and not Path({str(finish)!r}).exists():
+    if time.monotonic() >= deadline:
+        raise TimeoutError('worker was not reparented')
+    time.sleep(0.02)
+allocation = b'x' * (96 * 1024 * 1024)
+Path({str(reparented)!r}).touch()
+while not Path({str(finish)!r}).exists() and time.monotonic() < deadline:
+    time.sleep(0.02)
+"""
+            parent_source = f"""
+import subprocess, sys, time
+from pathlib import Path
+
+worker = subprocess.Popen([sys.executable, '-c', {worker_source!r}], start_new_session=True)
+while not Path({str(ready)!r}).exists() and worker.poll() is None:
+    time.sleep(0.02)
+Path({str(home / 'worker-pid')!r}).write_text(str(worker.pid))
+print('ready', flush=True)
+while not Path({str(detach)!r}).exists() and worker.poll() is None:
+    time.sleep(0.02)
+"""
+            parent = start(parent_source)
+            try:
+                worker = int((home / "worker-pid").read_text())
+                sampler = probe.KotlinResourceSampler(parent, None, interval=0.1)
+                detach.touch()
+                parent.wait(timeout=5)
+                deadline = time.monotonic() + 5
+                while not reparented.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                assert reparented.is_file()
+                time.sleep(0.3)
+                detached_resources = sampler.finish()
+                detached_peak = peak_processes(detached_resources, {worker}, {parent.pid, unrelated.pid})
+                assert detached_peak[worker]["ownership"] == ["server"], detached_peak
+                assert detached_peak[worker]["parentProcessId"] != parent.pid, detached_peak
+                assert detached_peak[worker]["residentBytes"] > 80 * 1024 * 1024, detached_peak
+                assert detached_resources["observedPreviouslyOwnedProcessesOutsideCurrentTree"] == [worker]
+            finally:
+                finish.touch()
+
             sampler = probe.KotlinResourceSampler(
                 server, home, interval=0.1, editor_process_id=editor.pid
             )
@@ -195,6 +247,7 @@ def main():
                 "resources": resources,
                 "editorResources": editor_resources,
                 "overlappingResources": overlapping_resources,
+                "reparentedWorkerResources": detached_resources,
             }, indent=2))
     finally:
         for process in processes:
@@ -204,7 +257,7 @@ def main():
                 pass
             process.wait(timeout=5)
             process.stdout.close()
-    print("PASS owned server/daemon/editor aggregation and overlapping PID deduplication; unrelated and reused registry processes excluded; exited editor, denied inventory and malformed registry are actionable errors")
+    print("PASS owned server/daemon/editor aggregation, reparented workers and overlapping PID deduplication; unrelated and reused registry processes excluded; exited editor, denied inventory and malformed registry are actionable errors")
 
 
 if __name__ == "__main__":

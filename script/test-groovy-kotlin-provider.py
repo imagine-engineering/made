@@ -300,6 +300,8 @@ class KotlinResourceSampler:
         self.process_count_peak = 0
         self.daemon_ids = set()
         self.unverified_daemon_ids = set()
+        self.previous_owned = {}
+        self.reparented_ids = set()
         self.error = None
         self.stopped = threading.Event()
         self.sample()
@@ -335,7 +337,26 @@ class KotlinResourceSampler:
                     return owned
                 owned.update(added)
 
-        server_ids = descendants(
+        def owned_tree(owner, roots):
+            current = descendants(roots)
+            previous = self.previous_owned.get(owner, {})
+            # A worker started in its own session can survive its original
+            # parent. Keep it only while the observed process identity matches.
+            retained = {
+                process_id for process_id, identity in previous.items()
+                if (row := rows.get(process_id)) is not None
+                and (row.started, row.group_id) == identity
+            }
+            self.reparented_ids.update(retained - current)
+            owned = descendants(current | retained)
+            self.previous_owned[owner] = {
+                process_id: (rows[process_id].started, rows[process_id].group_id)
+                for process_id in owned
+            }
+            return owned
+
+        server_ids = owned_tree(
+            "server",
             {process_id for process_id, row in rows.items() if row.group_id == self.process_id}
             | {self.process_id}
         )
@@ -350,12 +371,12 @@ class KotlinResourceSampler:
             }
             self.unverified_daemon_ids.update(registered_ids - daemon_ids)
         self.daemon_ids.update(daemon_ids)
-        gradle_ids = descendants(daemon_ids)
+        gradle_ids = owned_tree("gradle", daemon_ids)
         editor_ids = set()
         if self.editor_process_id is not None:
             if self.editor_process_id not in rows:
                 raise RuntimeError("The explicit editor process exited or is unavailable during sampling")
-            editor_ids = descendants({self.editor_process_id})
+            editor_ids = owned_tree("editor", {self.editor_process_id})
         combined_ids = server_ids | gradle_ids | editor_ids
         self.editor_peak = max(self.editor_peak, sum(rows[pid].resident_bytes for pid in editor_ids))
         self.samples += 1
@@ -408,8 +429,9 @@ class KotlinResourceSampler:
             "sampledPeakOwnedProcessCount": self.process_count_peak,
             "observedIsolatedGradleDaemonPids": sorted(self.daemon_ids),
             "unverifiedIsolatedGradleRegistryPids": sorted(self.unverified_daemon_ids - self.daemon_ids),
-            "scope": "server process group/current descendants; isolated Gradle daemon trees; explicit editor/current descendants when supplied",
-            "limitations": "sampled sums of RSS can count shared pages more than once and miss between-sample peaks, detached untracked workers or PID reuse; unrelated/shared daemons are excluded; editor is excluded unless an explicit PID is supplied; caller must bind editor identity and every owned worker to the fixture; not whole-project physical memory or alpha acceptance",
+            "observedPreviouslyOwnedProcessesOutsideCurrentTree": sorted(self.reparented_ids),
+            "scope": "server process group and descendants; isolated Gradle daemon trees; explicit editor tree when supplied; previously observed descendants whose PID, start time and process group still match",
+            "limitations": "sampled sums of RSS can count shared pages more than once and miss between-sample peaks, workers detached before the first observation or PID reuse within the process clock resolution; unrelated/shared daemons are excluded; editor is excluded unless an explicit PID is supplied; caller must bind editor identity and every owned worker to the fixture; not whole-project physical memory or alpha acceptance",
         }
 
 
