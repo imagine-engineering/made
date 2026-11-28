@@ -5150,7 +5150,13 @@ impl DependenciesPanel {
                         self.view,
                         worktree.path_style(),
                     );
-                    annotate_operation_rows(&mut rows, &selections, &unavailable);
+                    annotate_operation_rows(
+                        &mut rows,
+                        &selections,
+                        &unavailable,
+                        &|receipt| self.operation_host_is_available(receipt, cx),
+                        None,
+                    );
                     operation_selections.extend(selections);
                 }
                 if provider == DependencyProvider::Jdtls && current && self.preferences.show_ignored
@@ -7468,42 +7474,39 @@ fn project_rows_for_view(
                 ),
             );
         }
-        if view == BuildToolView::Gradle && preferences.group_gradle_tasks {
-            if let Some(tasks) = children
+        if view == BuildToolView::Gradle
+            && preferences.group_gradle_tasks
+            && let Some(gradle) = &module.gradle
+            && let Some(tasks) = children
                 .iter_mut()
                 .find(|node| node.id.0.ends_with(":gradle-tasks"))
-            {
-                let mut groups = BTreeMap::<Option<String>, Vec<LanguageToolNode>>::new();
-                for task in std::mem::take(&mut tasks.children) {
-                    groups
-                        .entry(task.secondary_label.clone())
-                        .or_default()
-                        .push(task);
-                }
-                tasks.children = groups
-                    .into_iter()
-                    .map(|(group, children)| {
-                        let identity = group
-                            .as_ref()
-                            .map(|group| format!("some:{}:{group}", group.len()))
-                            .unwrap_or_else(|| "none".into());
-                        let label = group.unwrap_or_else(|| "Ungrouped".into());
-                        LanguageToolNode {
-                            id: LanguageToolNodeId(format!("{}:group:{identity}", tasks.id.0)),
-                            accessibility_label: format!(
-                                "Gradle task group {label}; {} tasks; execution unavailable",
-                                children.len()
-                            ),
-                            label,
-                            secondary_label: None,
-                            icon: None,
-                            children,
-                            enabled: false,
-                            activation_label: None,
-                        }
-                    })
-                    .collect();
+        {
+            let mut groups = BTreeMap::<Option<&str>, Vec<LanguageToolNode>>::new();
+            for (task, row) in gradle.tasks.iter().zip(std::mem::take(&mut tasks.children)) {
+                groups.entry(task.group.as_deref()).or_default().push(row);
             }
+            tasks.children = groups
+                .into_iter()
+                .map(|(group, children)| {
+                    let identity = group
+                        .map(|group| format!("some:{}:{group}", group.len()))
+                        .unwrap_or_else(|| "none".into());
+                    let label = group.unwrap_or("Ungrouped").to_string();
+                    LanguageToolNode {
+                        id: LanguageToolNodeId(format!("{}:group:{identity}", tasks.id.0)),
+                        accessibility_label: format!(
+                            "Gradle task group {label}; {} tasks",
+                            children.len()
+                        ),
+                        label,
+                        secondary_label: None,
+                        icon: None,
+                        children,
+                        enabled: false,
+                        activation_label: None,
+                    }
+                })
+                .collect();
         }
         navigation.insert(
             module_id.clone(),
@@ -9369,7 +9372,9 @@ fn annotate_operation_rows(
     rows: &mut [LanguageToolNode],
     selections: &HashMap<LanguageToolNodeId, JvmBuildOperationReceipt>,
     unavailable: &HashMap<LanguageToolNodeId, String>,
-) {
+    can_run: &impl Fn(&JvmBuildOperationReceipt) -> bool,
+    task_group_prefix: Option<&str>,
+) -> usize {
     let describe_run = |label: &mut String, instruction: &str| {
         if let Some(prefix) = label
             .strip_suffix("execution unavailable in this view")
@@ -9379,8 +9384,10 @@ fn annotate_operation_rows(
             label.push_str(instruction);
         }
     };
+    let mut runnable = 0;
     for row in rows {
-        if let Some(receipt) = selections.get(&row.id) {
+        if let Some(receipt) = selections.get(&row.id).filter(|receipt| can_run(receipt)) {
+            runnable += 1;
             describe_run(
                 &mut row.accessibility_label,
                 "select this row and use Run selected offline operation or Task options",
@@ -9425,8 +9432,27 @@ fn annotate_operation_rows(
             row.accessibility_label.push_str(reason);
             row.secondary_label = Some(reason.clone());
         }
-        annotate_operation_rows(&mut row.children, selections, unavailable);
+        let child_group_prefix = row
+            .id
+            .0
+            .ends_with(":gradle-tasks")
+            .then(|| format!("{}:group:", row.id.0));
+        let runnable_children = annotate_operation_rows(
+            &mut row.children,
+            selections,
+            unavailable,
+            can_run,
+            child_group_prefix.as_deref(),
+        );
+        if task_group_prefix.is_some_and(|prefix| row.id.0.starts_with(prefix)) {
+            row.accessibility_label = format!(
+                "Gradle task group {}; {runnable_children} of {} tasks available to run offline through Tasks",
+                row.label,
+                row.children.len(),
+            );
+        }
     }
+    runnable
 }
 
 fn maven_metadata_rows(
@@ -16709,6 +16735,22 @@ mod tests {
                             .as_deref()
                             .is_some_and(|detail| detail.contains("run offline through Tasks")),
                         "runnable Maven rows should show their execution status"
+                    );
+                }
+            } else {
+                let rows = panel.host.visible_rows();
+                for (id_suffix, label) in [
+                    (":gradle-tasks:group:some:12:verification", "verification"),
+                    (":gradle-tasks:group:none", "Ungrouped"),
+                ] {
+                    let row = rows
+                        .iter()
+                        .find(|row| row.id.0.ends_with(id_suffix))
+                        .expect("provider task group");
+                    assert_eq!(row.label, label);
+                    assert_eq!(
+                        row.accessibility_label,
+                        format!("Gradle task group {label}; 1 of 1 tasks available to run offline through Tasks"),
                     );
                 }
             }
