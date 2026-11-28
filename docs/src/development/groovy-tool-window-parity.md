@@ -130,8 +130,11 @@ stale case the stock content request invokes the source downloader. The probe's
 handler only runs in the test fixture. When the pinned Java proxy resolves an
 attached source, Go to Definition opens the generated copy read-only. The
 project source stays editable. The connected Linux ARM64 fixture verifies
-the same result from the project host. Native desktop, separate physical host,
-and explicit selected-archive acquisition remain open.
+the same result from the project host. A guarded macOS ARM64 development build
+opened the byte-identical Commons Lang 3.17.0 source with F12 from the Java
+project. The editor rejected an edit to the dependency source and accepted an
+edit to the project file. Separate physical-host and explicit selected-archive
+acquisition qualification remain open.
 
 ## Accepted decisions and remaining gates
 
