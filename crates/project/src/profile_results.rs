@@ -327,6 +327,16 @@ impl TaskHelperIdentity {
     pub(crate) fn fingerprint(&self) -> [u8; 32] {
         self.fingerprint
     }
+
+    #[cfg(feature = "rust-coverage")]
+    pub(crate) fn retained_file(&self) -> Result<std::fs::File> {
+        let retained = self
+            .retained_file
+            .as_ref()
+            .context("Coverage Task helper has no retained executable")?;
+        retained.revalidate()?;
+        Ok(retained.file.try_clone()?)
+    }
 }
 
 #[cfg(target_os = "macos")]

@@ -666,6 +666,33 @@ mod macos {
     }
 
     impl MacOsTaskImage {
+        /// Seal the retained file only if its validated slice is the host's running main image.
+        pub fn from_running_host(
+            file: File,
+            validate: impl FnOnce(&File, u64) -> io::Result<[u8; 20]>,
+        ) -> io::Result<Self> {
+            let expected = MainImageQuery::CurrentProcess.read()?;
+            let image = Self::from_retained_file(file, |retained| {
+                if validate(retained, expected.slice_offset)? != expected.cdhash {
+                    return Err(image_changed());
+                }
+                Ok(vec![expected])
+            })?;
+            image.revalidate_running_host()?;
+            Ok(image)
+        }
+
+        pub fn revalidate_running_host(&self) -> io::Result<()> {
+            if ImageIdentity::read(&self.file)? != self.identity
+                || !self
+                    .code_directories
+                    .contains(&MainImageQuery::CurrentProcess.read()?)
+            {
+                return Err(image_changed());
+            }
+            Ok(())
+        }
+
         /// `validate` must apply the host's signing policy and derive the admitted
         /// CodeDirectory hashes and slice offsets from this retained main executable.
         pub fn from_retained_file(
@@ -721,6 +748,12 @@ mod macos {
     }
 
     unsafe extern "C" {
+        fn csops(
+            process_id: libc::pid_t,
+            operation: libc::c_uint,
+            output: *mut libc::c_void,
+            size: libc::size_t,
+        ) -> libc::c_int;
         fn csops_audittoken(
             process_id: libc::pid_t,
             operation: libc::c_uint,
@@ -855,39 +888,47 @@ mod macos {
                     "Task peer is not authenticated",
                 )
             })?;
-            let flags = u32::from_ne_bytes(self.signing_value(token, CS_OPS_STATUS)?);
-            if flags & CS_VALID == 0 {
-                return Err(image_changed());
-            }
-            let offset = i64::from_ne_bytes(self.signing_value(token, CS_OPS_PIDOFFSET)?);
-            let slice_offset = u64::try_from(offset).map_err(io::Error::other)?;
-            let cdhash = self.signing_value(token, CS_OPS_CDHASH)?;
-            if !self.code_directories.contains(&MacOsTaskCodeDirectory {
-                slice_offset,
-                cdhash,
-            }) {
+            if !self
+                .code_directories
+                .contains(&MainImageQuery::Peer(self.process_id, token).read()?)
+            {
                 return Err(image_changed());
             }
             Ok(())
         }
+    }
 
-        fn signing_value<const SIZE: usize>(
-            &self,
-            token: &AuditToken,
-            operation: u32,
-        ) -> io::Result<[u8; SIZE]> {
+    enum MainImageQuery<'a> {
+        CurrentProcess,
+        Peer(libc::pid_t, &'a AuditToken),
+    }
+
+    impl MainImageQuery<'_> {
+        fn read(&self) -> io::Result<MacOsTaskCodeDirectory> {
+            let flags = u32::from_ne_bytes(self.signing_value(CS_OPS_STATUS)?);
+            if flags & CS_VALID == 0 {
+                return Err(image_changed());
+            }
+            let offset = i64::from_ne_bytes(self.signing_value(CS_OPS_PIDOFFSET)?);
+            Ok(MacOsTaskCodeDirectory {
+                slice_offset: u64::try_from(offset).map_err(io::Error::other)?,
+                cdhash: self.signing_value(CS_OPS_CDHASH)?,
+            })
+        }
+
+        fn signing_value<const SIZE: usize>(&self, operation: u32) -> io::Result<[u8; SIZE]> {
             let mut value = [0; SIZE];
-            // The kernel checks both the PID and process epoch before reading the main image.
-            if unsafe {
-                csops_audittoken(
-                    self.process_id,
-                    operation,
-                    value.as_mut_ptr().cast(),
-                    value.len(),
-                    token,
-                )
-            } != 0
-            {
+            let output = value.as_mut_ptr().cast();
+            let result = unsafe {
+                match self {
+                    Self::CurrentProcess => csops(0, operation, output, value.len()),
+                    // The kernel checks both the PID and process epoch for a peer.
+                    Self::Peer(process_id, token) => {
+                        csops_audittoken(*process_id, operation, output, value.len(), *token)
+                    }
+                }
+            };
+            if result != 0 {
                 return Err(io::Error::last_os_error());
             }
             Ok(value)

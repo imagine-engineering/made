@@ -1,3 +1,5 @@
+#[cfg(all(target_os = "macos", feature = "rust-coverage"))]
+use feature_flags::{FeatureFlag as _, RustCoverageExperimentalFeatureFlag};
 use feature_flags::{FeatureFlagAppExt as _, RustNativeProfilingExperimentalFeatureFlag};
 use std::sync::{
     Arc,
@@ -338,6 +340,24 @@ pub struct LocalNativeTaskHelperImage {
     identity: crate::profile_results::TaskHelperIdentity,
 }
 
+#[cfg(all(target_os = "macos", feature = "rust-coverage"))]
+pub struct LocalCoverageTaskHelperImage {
+    owner: LocalNativeTaskHelperImage,
+    actor_image: Arc<terminal::MacOsTaskImage>,
+    opt_in: crate::task_store::PendingExperimentalFeatureOperation,
+}
+
+#[cfg(all(target_os = "macos", feature = "rust-coverage"))]
+impl LocalCoverageTaskHelperImage {
+    pub fn helper_path(&self) -> &std::path::Path {
+        self.owner.helper_path()
+    }
+
+    pub fn actor_image(&self) -> &terminal::MacOsTaskImage {
+        &self.actor_image
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[derive(Clone)]
 enum NativeTaskHelperImagePurpose {
@@ -453,10 +473,22 @@ mod native_runtime_image_policy {
         fn CFDictionaryGetCount(dictionary: Reference) -> isize;
         fn CFDictionaryGetValue(dictionary: Reference, key: Reference) -> Reference;
         fn CFNumberGetValue(number: Reference, kind: isize, output: *mut c_void) -> u8;
+        #[cfg(feature = "rust-coverage")]
+        fn CFNumberCreate(allocator: Reference, kind: isize, value: *const c_void) -> Reference;
+        #[cfg(feature = "rust-coverage")]
+        fn CFDataGetTypeID() -> usize;
+        #[cfg(feature = "rust-coverage")]
+        fn CFDataGetLength(data: Reference) -> isize;
+        #[cfg(feature = "rust-coverage")]
+        fn CFDataGetBytePtr(data: Reference) -> *const u8;
     }
     #[link(name = "Security", kind = "framework")]
     unsafe extern "C" {
         static kSecCodeAttributeArchitecture: Reference;
+        #[cfg(feature = "rust-coverage")]
+        static kSecCodeAttributeUniversalFileOffset: Reference;
+        #[cfg(feature = "rust-coverage")]
+        static kSecCodeInfoUnique: Reference;
         static kSecCodeInfoFlags: Reference;
         static kSecCodeInfoTeamIdentifier: Reference;
         static kSecCodeInfoEntitlementsDict: Reference;
@@ -543,19 +575,6 @@ mod native_runtime_image_policy {
         architecture: Option<u32>,
         require_dyld: bool,
     ) -> Result<Signer> {
-        let path_bytes = path.as_os_str().as_bytes();
-        anyhow::ensure!(
-            path.is_absolute() && path_bytes.len() <= 4096,
-            "Native runtime signing path is invalid"
-        );
-        let url = owned(unsafe {
-            CFURLCreateFromFileSystemRepresentation(
-                std::ptr::null(),
-                path_bytes.as_ptr(),
-                path_bytes.len() as isize,
-                0,
-            )
-        })?;
         let architecture_name = architecture
             .map(|architecture| match architecture {
                 ARM64 => Ok("arm64"),
@@ -583,15 +602,35 @@ mod native_runtime_image_policy {
                 })
             })
             .transpose()?;
+        let (signer, _) = validate_code_with_attributes(path, attributes.as_ref(), require_dyld)?;
+        Ok(signer)
+    }
+
+    fn validate_code_with_attributes(
+        path: &Path,
+        attributes: Option<&Owned>,
+        require_dyld: bool,
+    ) -> Result<(Signer, Owned)> {
+        let path_bytes = path.as_os_str().as_bytes();
+        anyhow::ensure!(
+            path.is_absolute() && path_bytes.len() <= 4096,
+            "Native runtime signing path is invalid"
+        );
+        let url = owned(unsafe {
+            CFURLCreateFromFileSystemRepresentation(
+                std::ptr::null(),
+                path_bytes.as_ptr(),
+                path_bytes.len() as isize,
+                0,
+            )
+        })?;
         let mut code = std::ptr::null();
         anyhow::ensure!(
             unsafe {
                 SecStaticCodeCreateWithPathAndAttributes(
                     url.0,
                     0,
-                    attributes
-                        .as_ref()
-                        .map_or(std::ptr::null(), |attributes| attributes.0),
+                    attributes.map_or(std::ptr::null(), |attributes| attributes.0),
                     &mut code,
                 )
             } == 0,
@@ -683,8 +722,260 @@ mod native_runtime_image_policy {
                 "Native runtime helper DYLD entitlement is unavailable"
             );
         }
-        Ok(signer)
+        Ok((signer, info))
     }
+    #[cfg(feature = "rust-coverage")]
+    pub(super) fn coverage_code_directory(
+        file: &std::fs::File,
+        path: &Path,
+        slice_offset: u64,
+    ) -> Result<[u8; 20]> {
+        let offset = i64::try_from(slice_offset)?;
+        let attributes = if offset == 0 {
+            None
+        } else {
+            let offset = owned(unsafe {
+                CFNumberCreate(std::ptr::null(), 4, (&offset as *const i64).cast())
+            })?;
+            let key = unsafe { kSecCodeAttributeUniversalFileOffset };
+            let attributes = owned(unsafe {
+                CFDictionaryCreate(
+                    std::ptr::null(),
+                    &key,
+                    &offset.0,
+                    1,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                )
+            })?;
+            Some((attributes, offset))
+        };
+        // Security needs the original bundle route to validate its sealed metadata.
+        let (_, info) = validate_code_with_attributes(
+            path,
+            attributes.as_ref().map(|(attributes, _)| attributes),
+            false,
+        )?;
+        let identifier = unsafe { CFDictionaryGetValue(info.0, kSecCodeInfoUnique) };
+        anyhow::ensure!(
+            !identifier.is_null()
+                && unsafe {
+                    CFGetTypeID(identifier) == CFDataGetTypeID()
+                        && CFDataGetLength(identifier) == 20
+                },
+            "Coverage Task helper signing identifier is invalid",
+        );
+        let bytes = unsafe { CFDataGetBytePtr(identifier) };
+        anyhow::ensure!(
+            !bytes.is_null(),
+            "Coverage Task helper signing identifier is unavailable"
+        );
+        let mut cdhash = [0; 20];
+        // The immutable CFData owns at least the 20 bytes checked above.
+        cdhash.copy_from_slice(unsafe { std::slice::from_raw_parts(bytes, 20) });
+        verify_retained_coverage_image(file, slice_offset, &cdhash)?;
+        Ok(cdhash)
+    }
+
+    #[cfg(feature = "rust-coverage")]
+    fn verify_retained_coverage_image(
+        file: &std::fs::File,
+        slice_offset: u64,
+        cdhash: &[u8; 20],
+    ) -> Result<()> {
+        use std::os::unix::fs::FileExt as _;
+
+        let mut header = [0; 32];
+        file.read_exact_at(&mut header, slice_offset)?;
+        anyhow::ensure!(
+            word(&header, 0, false)? == 0xfeed_facf && word(&header, 12, false)? == 2,
+            "Coverage Task helper requires a Mach-O main executable",
+        );
+        let count = word(&header, 16, false)? as usize;
+        let command_size = word(&header, 20, false)? as usize;
+        anyhow::ensure!(
+            count <= 4096 && command_size <= 256 * 1024,
+            "Coverage Task helper load commands exceed their limit",
+        );
+        let mut commands = vec![0; command_size];
+        file.read_exact_at(
+            &mut commands,
+            slice_offset
+                .checked_add(32)
+                .context("Helper slice offset overflow")?,
+        )?;
+        let mut cursor = 0;
+        let mut signature = None;
+        for _ in 0..count {
+            let kind = word(&commands, cursor, false)?;
+            let length = word(&commands, cursor + 4, false)? as usize;
+            anyhow::ensure!(
+                length >= 8 && length.is_multiple_of(8) && length <= commands.len() - cursor,
+                "Coverage Task helper load command is malformed",
+            );
+            if kind == 0x1d {
+                anyhow::ensure!(
+                    length == 16 && signature.is_none(),
+                    "Coverage Task helper code signature command is ambiguous",
+                );
+                signature = Some((
+                    u64::from(word(&commands, cursor + 8, false)?),
+                    word(&commands, cursor + 12, false)? as usize,
+                ));
+            }
+            cursor += length;
+        }
+        let (code_size, signature_size) =
+            signature.context("Coverage Task helper has no signature")?;
+        anyhow::ensure!(
+            cursor == commands.len()
+                && code_size >= 32 + command_size as u64
+                && (12..=64 * 1024 * 1024).contains(&signature_size),
+            "Coverage Task helper signature exceeds its bounds",
+        );
+        let signature_offset = slice_offset
+            .checked_add(code_size)
+            .context("Coverage Task helper signature offset overflow")?;
+        let file_size = file.metadata()?.len();
+        anyhow::ensure!(
+            signature_offset
+                .checked_add(signature_size as u64)
+                .is_some_and(|end| end <= file_size),
+            "Coverage Task helper signature is outside the retained file",
+        );
+        let mut signature = vec![0; signature_size];
+        file.read_exact_at(&mut signature, signature_offset)?;
+        anyhow::ensure!(
+            word(&signature, 0, true)? == 0xfade_0cc0,
+            "Coverage Task helper signature is malformed",
+        );
+        let blob_length = word(&signature, 4, true)? as usize;
+        let blob_count = word(&signature, 8, true)? as usize;
+        let slots_end = 12 + blob_count.min(64) * 8;
+        anyhow::ensure!(
+            blob_count <= 64 && slots_end <= blob_length && blob_length <= signature.len(),
+            "Coverage Task helper signature slots exceed their bounds",
+        );
+        let signature = &signature[..blob_length];
+        for slot in (12..slots_end).step_by(8) {
+            let kind = word(signature, slot, true)?;
+            if !matches!(kind, 0 | 0x1000..=0x1005) {
+                continue;
+            }
+            let offset = word(signature, slot + 4, true)? as usize;
+            let length = word(
+                signature,
+                offset
+                    .checked_add(4)
+                    .context("CodeDirectory offset overflow")?,
+                true,
+            )? as usize;
+            let directory = signature
+                .get(
+                    offset
+                        ..offset
+                            .checked_add(length)
+                            .context("CodeDirectory length overflow")?,
+                )
+                .context("Coverage Task helper CodeDirectory is truncated")?;
+            anyhow::ensure!(
+                offset >= slots_end && word(directory, 0, true)? == 0xfade_0c02,
+                "Coverage Task helper CodeDirectory is malformed",
+            );
+            let hash_type = *directory
+                .get(37)
+                .context("Coverage Task helper has no digest algorithm")?;
+            if coverage_digest_matches(hash_type, directory, cdhash) {
+                return verify_retained_coverage_pages(
+                    file,
+                    slice_offset,
+                    code_size,
+                    directory,
+                    hash_type,
+                );
+            }
+        }
+        anyhow::bail!("Coverage Task helper retained image does not match its verified signature")
+    }
+
+    #[cfg(feature = "rust-coverage")]
+    fn verify_retained_coverage_pages(
+        file: &std::fs::File,
+        slice_offset: u64,
+        code_size: u64,
+        directory: &[u8],
+        hash_type: u8,
+    ) -> Result<()> {
+        use std::os::unix::fs::FileExt as _;
+
+        let version = word(directory, 8, true)?;
+        let hash_offset = word(directory, 16, true)? as usize;
+        let count = word(directory, 28, true)? as usize;
+        let code_limit = u64::from(word(directory, 32, true)?);
+        let hash_bytes = usize::from(
+            *directory
+                .get(36)
+                .context("Missing Coverage Task digest size")?,
+        );
+        let page_bits = *directory
+            .get(39)
+            .context("Missing Coverage Task page size")?;
+        anyhow::ensure!(
+            code_limit == code_size
+                && (version < 0x20100 || word(directory, 44, true)? == 0)
+                && (12..=16).contains(&page_bits)
+                && matches!((hash_type, hash_bytes), (2, 32) | (3, 20) | (4, 48)),
+            "Coverage Task helper signed page layout is unsupported",
+        );
+        if version >= 0x20300 {
+            let limit = u64::from_be_bytes(
+                directory
+                    .get(56..64)
+                    .context("Missing Coverage Task extended code limit")?
+                    .try_into()?,
+            );
+            anyhow::ensure!(
+                limit == 0 || limit == code_limit,
+                "Coverage Task helper has inconsistent signed code limits",
+            );
+        }
+        let page_size = 1u64 << page_bits;
+        anyhow::ensure!(
+            count as u64 == code_size.div_ceil(page_size),
+            "Coverage Task helper signed page count is inconsistent",
+        );
+        let hash_end = count
+            .checked_mul(hash_bytes)
+            .and_then(|size| hash_offset.checked_add(size))
+            .context("Coverage Task helper signed page table overflow")?;
+        let hashes = directory
+            .get(hash_offset..hash_end)
+            .context("Coverage Task helper signed page table is truncated")?;
+        let mut page = vec![0; page_size as usize];
+        // Re-read each signed page from the retained descriptor rather than from Security's URL.
+        for (index, hash) in hashes.chunks_exact(hash_bytes).enumerate() {
+            let offset = index as u64 * page_size;
+            let size = (code_size - offset).min(page_size) as usize;
+            file.read_exact_at(&mut page[..size], slice_offset + offset)?;
+            anyhow::ensure!(
+                coverage_digest_matches(hash_type, &page[..size], hash),
+                "Coverage Task helper signed page changed",
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "rust-coverage")]
+    fn coverage_digest_matches(hash_type: u8, bytes: &[u8], expected: &[u8]) -> bool {
+        use sha2_helper::{Digest as _, Sha256, Sha384};
+
+        match hash_type {
+            2 | 3 => Sha256::digest(bytes).get(..expected.len()) == Some(expected),
+            4 => Sha384::digest(bytes).get(..expected.len()) == Some(expected),
+            _ => false,
+        }
+    }
+
     fn word(bytes: &[u8], offset: usize, big: bool) -> Result<u32> {
         let raw: [u8; 4] = bytes
             .get(
@@ -9094,6 +9385,95 @@ impl crate::Project {
         }))
     }
 
+    #[cfg(all(target_os = "macos", feature = "rust-coverage"))]
+    pub fn prepare_local_coverage_task_helper_image(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Result<Task<Result<LocalCoverageTaskHelperImage>>> {
+        let opt_in = crate::task_store::PendingExperimentalFeatureOperation::new(
+            &[RustCoverageExperimentalFeatureFlag::NAME.to_string()],
+            cx,
+        )?;
+        let filesystem = self
+            .worktree_store
+            .read(cx)
+            .fs()
+            .context("Coverage Task helper filesystem is unavailable")?;
+        let project = cx.entity_id();
+        let prepared = self.prepare_local_native_task_helper_image(cx)?;
+        Ok(cx.spawn(async move |this, cx| {
+            let owner = prepared.await?;
+            let actor_image = cx
+                .background_spawn({
+                    let identity = owner.identity.clone();
+                    async move {
+                        let process = filesystem.canonicalize(&std::env::current_exe()?).await?;
+                        anyhow::ensure!(
+                            process == identity.canonical_path(),
+                            "Coverage Task helper requires the current host executable",
+                        );
+                        let image = terminal::MacOsTaskImage::from_running_host(
+                            identity.retained_file()?,
+                            |file, offset| {
+                                native_runtime_image_policy::coverage_code_directory(
+                                    file,
+                                    identity.canonical_path(),
+                                    offset,
+                                )
+                                .map_err(std::io::Error::other)
+                            },
+                        )
+                        .context("Coverage Task helper signing policy could not be verified")?;
+                        crate::profile_results::revalidate_task_helper_identity(
+                            filesystem.as_ref(),
+                            &identity,
+                            &AtomicBool::new(false),
+                        )
+                        .await?;
+                        Ok::<_, anyhow::Error>(Arc::new(image))
+                    }
+                })
+                .await?;
+            this.read_with(cx, |project_state, cx| {
+                opt_in.check(cx)?;
+                anyhow::ensure!(
+                    project_state.native_task_helper_image_current(&owner, project, cx),
+                    "Coverage Task helper owner changed during admission",
+                );
+                Ok(LocalCoverageTaskHelperImage {
+                    owner,
+                    actor_image,
+                    opt_in,
+                })
+            })?
+        }))
+    }
+
+    #[cfg(all(target_os = "macos", feature = "rust-coverage"))]
+    pub fn renew_local_coverage_task_helper_image(
+        &self,
+        image: LocalCoverageTaskHelperImage,
+        cx: &mut Context<Self>,
+    ) -> Result<Task<Result<LocalCoverageTaskHelperImage>>> {
+        image.opt_in.check(cx)?;
+        let project = cx.entity_id();
+        let current = self.revalidate_local_native_task_helper_image(&image.owner, cx)?;
+        Ok(cx.spawn(async move |this, cx| {
+            current.await?;
+            let actor = image.actor_image.clone();
+            cx.background_spawn(async move { actor.revalidate_running_host() })
+                .await?;
+            this.read_with(cx, |project_state, cx| {
+                image.opt_in.check(cx)?;
+                anyhow::ensure!(
+                    project_state.native_task_helper_image_current(&image.owner, project, cx),
+                    "Coverage Task helper owner changed during renewal",
+                );
+                Ok(image)
+            })?
+        }))
+    }
+
     #[cfg(target_os = "macos")]
     pub fn prepare_local_native_cargo_runtime_helper_image(
         &self,
@@ -10805,6 +11185,117 @@ mod client_tests {
             validate_native_runtime_loader_environment(&environment)
                 .expect("empty loader variable has no injected search path");
         }
+    }
+
+    #[cfg(all(
+        target_os = "macos",
+        feature = "rust-coverage",
+        feature = "test-support"
+    ))]
+    #[gpui::test]
+    async fn coverage_task_helper_issuer_seals_running_host_for_current_project(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            crate::task_store::set_experimental_feature_for_test(
+                "rust-native-profiling-experimental",
+                true,
+                cx,
+            );
+            release_channel::init(semver::Version::new(0, 0, 0), cx);
+        });
+        let filesystem = Arc::new(fs::RealFs::new(None, cx.background_executor.clone()));
+        let project =
+            crate::Project::test(filesystem, std::iter::empty::<&std::path::Path>(), cx).await;
+        let store = project.read_with(cx, |project, _| {
+            project.profile_results_store.clone().expect("helper owner")
+        });
+        assert!(
+            project
+                .update(cx, |project, cx| project
+                    .prepare_local_coverage_task_helper_image(cx))
+                .is_err()
+        );
+
+        let toggle = |enabled, cx: &mut gpui::TestAppContext| {
+            cx.update(|cx| {
+                crate::task_store::set_experimental_feature_for_test(
+                    RustCoverageExperimentalFeatureFlag::NAME,
+                    enabled,
+                    cx,
+                )
+            });
+        };
+        toggle(true, cx);
+        let prepare = |cx: &mut gpui::TestAppContext| {
+            project
+                .update(cx, |project, cx| {
+                    project.prepare_local_coverage_task_helper_image(cx)
+                })
+                .expect("local coverage helper request")
+        };
+        store.update(cx, |store, _| {
+            store.set_local_task_helper(PathBuf::from("/bin/sleep"))
+        });
+        assert!(
+            matches!(prepare(cx).await, Err(error) if error.to_string().contains("requires the current host executable"))
+        );
+
+        let host = std::env::current_exe().expect("actual current host");
+        store.update(cx, |store, _| store.set_local_task_helper(host.clone()));
+        let image = prepare(cx).await.expect("actual host signing policy");
+        assert_eq!(
+            image.helper_path(),
+            host.canonicalize().expect("resolved host executable")
+        );
+        image
+            .actor_image()
+            .revalidate_running_host()
+            .expect("kernel image matches policy");
+        let image = project
+            .update(cx, |project, cx| {
+                project.renew_local_coverage_task_helper_image(image, cx)
+            })
+            .expect("current coverage helper owner")
+            .await
+            .expect("renewed host signing policy");
+
+        toggle(false, cx);
+        toggle(true, cx);
+        assert!(matches!(
+            project.update(cx, |project, cx| project.renew_local_coverage_task_helper_image(image, cx)),
+            Err(error) if error.to_string().contains("opt-in was revoked")
+        ));
+        prepare(cx)
+            .await
+            .expect("fresh opt-in issues a fresh image");
+    }
+
+    #[cfg(all(target_os = "macos", feature = "rust-coverage"))]
+    #[test]
+    fn coverage_task_helper_rejects_modified_retained_page_with_original_signature() -> Result<()> {
+        use std::os::unix::fs::FileExt as _;
+
+        let host = std::env::current_exe()?;
+        let fixture = tempfile::tempdir_in("/private/tmp")?;
+        let path = fixture.path().join("changed-host");
+        std::fs::copy(&host, &path)?;
+        let copied = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)?;
+        let mut byte = [0];
+        copied.read_exact_at(&mut byte, 64 * 1024)?;
+        byte[0] ^= 1;
+        copied.write_all_at(&byte, 64 * 1024)?;
+        assert!(matches!(
+            native_runtime_image_policy::coverage_code_directory(&copied, &host, 0),
+            Err(error) if error.to_string().contains("signed page changed")
+        ));
+        Ok(())
     }
 
     #[cfg(target_os = "macos")]

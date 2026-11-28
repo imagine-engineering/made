@@ -826,6 +826,9 @@ impl NativeTerminalEnvironment {
     }
 }
 
+#[cfg(all(target_os = "macos", feature = "rust-coverage"))]
+pub use native_task_helper::task_actor::MacOsTaskImage;
+
 #[cfg(all(target_os = "linux", feature = "rust-coverage"))]
 pub use native_task_helper::{
     linux_task_completion::{

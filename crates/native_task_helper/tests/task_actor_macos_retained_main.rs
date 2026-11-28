@@ -661,3 +661,16 @@ fn universal_main_matches_the_kernel_selected_slice() -> io::Result<()> {
     assert!(finish(child, peer)?.success());
     Ok(())
 }
+
+#[test]
+#[ignore = "requires native Xcode signing and a real macOS child process"]
+fn running_host_seal_rejects_another_signed_executable() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    let executable = fixture.build("other-signed-executable", &["-DFIXTURE_EXIT=0"])?;
+    let host = std::env::current_exe()?;
+    let trusted = MacOsTaskImage::from_running_host(File::open(host)?, fixture_code_directory)?;
+    trusted.revalidate_running_host()?;
+    let other = MacOsTaskImage::from_running_host(File::open(executable)?, fixture_code_directory);
+    assert!(matches!(other, Err(error) if error.kind() == io::ErrorKind::PermissionDenied));
+    Ok(())
+}

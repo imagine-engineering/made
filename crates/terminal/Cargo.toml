@@ -51,6 +51,9 @@ percent-encoding.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 native_task_helper = { path = "../native_task_helper", optional = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+native_task_helper = { path = "../native_task_helper", optional = true }
+
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true
 
