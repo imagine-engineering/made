@@ -1864,6 +1864,13 @@ impl Workspace {
         let spawn_in_terminal = resolved_task.resolved.clone();
         let task_artifact = resolved_task.resolved_artifact().cloned();
         let task_artifact_group = resolved_task.resolved_artifact_group().cloned();
+        #[cfg(all(target_os = "macos", feature = "rust-native-profiling"))]
+        let native_cargo_coverage = matches!(&task_source_kind, TaskSourceKind::Language { name } if name.as_ref() == "Cargo")
+            && task_artifact_group
+                .as_ref()
+                .is_some_and(|group| group.format == "llvm-cov-json-v1")
+            && self.project.read(cx).is_local()
+            && !self.project.read(cx).fs().is_fake();
         let task_artifact_directory = Rc::new(std::cell::RefCell::new(
             declared_artifact_directory
                 .clone()
@@ -2537,6 +2544,31 @@ impl Workspace {
                                     return Err(anyhow::Error::new(crate::TaskLaunchCancelled));
                                 }
                                 project.read_with(cx,|project,cx|project.revalidate_task_artifact_capture(&capture,&launch,cx))??;
+                                #[cfg(all(target_os = "macos", feature = "rust-native-profiling"))]
+                                if native_cargo_coverage {
+                                    let prepared = project.update(cx, |project, cx| {
+                                        project.prepare_local_macos_cargo_coverage_terminal(capture, &launch, cx)
+                                    })??.await?;
+                                    let verified_exit = prepared.completion;
+                                    let completion = Box::new(move |spawned: Task<Option<Result<ExitStatus>>>, cx: &mut AsyncWindowContext| {
+                                        cx.spawn(async move |_| {
+                                            match spawned.await {
+                                                Some(Ok(status)) => Some(verified_exit.await.and_then(|verified| {
+                                                    anyhow::ensure!(status == verified, "Coverage helper and Terminal reported different exit statuses");
+                                                    Ok(status)
+                                                })),
+                                                result => result,
+                                            }
+                                        })
+                                    }) as crate::TaskLaunchCompletion;
+                                    return Ok(crate::PreparedTaskLaunch {
+                                        launch,
+                                        completion: Some(completion),
+                                        native_terminal: Some(prepared.terminal),
+                                        pending_launch: None,
+                                        check_before_spawn: None,
+                                    });
+                                }
                                 let completion=Box::new(move|spawned:Task<Option<Result<ExitStatus>>>,cx:&mut AsyncWindowContext| {
                                     match project.update(cx,|project,cx|project.observe_task_artifact_capture(capture,spawned,cx)) {
                                         Ok(observed)=>observed,

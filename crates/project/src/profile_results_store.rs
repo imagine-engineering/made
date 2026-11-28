@@ -9474,6 +9474,24 @@ impl crate::Project {
         }))
     }
 
+    #[cfg(all(
+        target_os = "macos",
+        feature = "cargo-workspace",
+        feature = "rust-coverage"
+    ))]
+    pub(crate) fn admit_local_coverage_task_helper_launch(
+        &self,
+        image: LocalCoverageTaskHelperImage,
+        cx: &Context<Self>,
+    ) -> Result<(PathBuf, Arc<terminal::MacOsTaskImage>)> {
+        image.opt_in.check(cx)?;
+        anyhow::ensure!(
+            self.native_task_helper_image_current(&image.owner, cx.entity_id(), cx),
+            "Coverage Task helper owner changed before launch"
+        );
+        Ok((image.owner.helper_path().to_owned(), image.actor_image))
+    }
+
     #[cfg(target_os = "macos")]
     pub fn prepare_local_native_cargo_runtime_helper_image(
         &self,

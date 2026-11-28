@@ -1002,7 +1002,55 @@ enum ProjectTaskArtifactCaptureKind {
     RustCoverage(crate::rust_coverage_provider::RustCoverageTaskCapture),
 }
 
+#[cfg(all(
+    target_os = "macos",
+    feature = "cargo-workspace",
+    feature = "rust-coverage"
+))]
+pub(crate) struct PreparedMacOsCoverageTerminal {
+    capture: ProjectTaskArtifactCapture,
+    environment: crate::terminals::NativeTaskEnvironmentRecipe,
+    image: crate::profile_results_store::LocalCoverageTaskHelperImage,
+    outcome: futures::channel::oneshot::Sender<anyhow::Result<std::process::ExitStatus>>,
+    observer_released: async_channel::Sender<()>,
+}
+
+#[cfg(all(
+    target_os = "macos",
+    feature = "cargo-workspace",
+    feature = "rust-coverage"
+))]
+pub struct PreparedLocalCoverageTask {
+    pub terminal: crate::terminals::PreparedNativeTerminalLaunch,
+    pub completion: Task<anyhow::Result<std::process::ExitStatus>>,
+}
+
+#[cfg(all(
+    target_os = "macos",
+    feature = "cargo-workspace",
+    feature = "rust-coverage"
+))]
+impl PreparedMacOsCoverageTerminal {
+    pub(crate) fn validate_launch(&self, launch: &task::SpawnInTerminal) -> anyhow::Result<()> {
+        self.capture.validate_launch(launch)
+    }
+}
+
 impl ProjectTaskArtifactCapture {
+    #[cfg(feature = "rust-coverage")]
+    fn validate_launch(&self, launch: &task::SpawnInTerminal) -> anyhow::Result<()> {
+        let ProjectTaskArtifactCaptureKind::RustCoverage(capture) = &self.inner;
+        anyhow::ensure!(
+            capture.task_id == launch.id
+                && capture.command == launch.command
+                && capture.arguments == launch.args
+                && capture.environment == launch.env
+                && capture.working_directory == launch.cwd,
+            "Coverage Task invocation changed before launch"
+        );
+        Ok(())
+    }
+
     pub fn run_id(&self) -> &str {
         #[cfg(not(feature = "rust-coverage"))]
         {
@@ -1204,6 +1252,34 @@ fn validate_coverage_task_declaration(
         "Coverage report must be uniquely bound to this Task invocation"
     );
     Ok(artifact)
+}
+
+#[cfg(all(
+    feature = "rust-coverage",
+    any(
+        target_os = "linux",
+        all(target_os = "macos", feature = "cargo-workspace")
+    )
+))]
+fn reserve_coverage_task_report(
+    launch: &task::SpawnInTerminal,
+    artifact: &task::TaskArtifact,
+) -> anyhow::Result<(Vec<String>, terminal::CoverageTaskReportReservation)> {
+    let mut arguments = launch.args.clone();
+    let report_argument = launch
+        .args
+        .windows(2)
+        .position(|pair| pair == ["--output-path", artifact.path.as_str()])
+        .and_then(|index| arguments.get_mut(index + 1))
+        .context("Coverage Task report must be bound to the collector output argument")?;
+    let report =
+        terminal::CoverageTaskReportReservation::new(usize::try_from(artifact.max_bytes)?)?;
+    *report_argument = report
+        .path()
+        .to_str()
+        .context("Coverage Task reserved path is not Unicode")?
+        .to_owned();
+    Ok((arguments, report))
 }
 
 #[cfg(feature = "rust-coverage")]
@@ -1608,9 +1684,9 @@ impl TaskStore {
         group: &task::TaskArtifactGroup,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<Task<anyhow::Result<crate::source_coverage::SourceCoverageSnapshot>>> {
-        use crate::source_coverage::{SourceCoverageSourceChanged, SourceCoverageStatus};
+        use crate::source_coverage::SourceCoverageStatus;
         use gpui::AppContext as _;
-        use terminal::{CoverageTaskReportReservation, TaskBuildInvocation, TerminalBuilder};
+        use terminal::{TaskBuildInvocation, TerminalBuilder};
 
         let TaskStore::Functional(StoreState {
             mode: StoreMode::Local { .. },
@@ -1655,19 +1731,7 @@ impl TaskStore {
         let buffer_store = buffer_store
             .upgrade()
             .context("Coverage Task buffers are unavailable")?;
-        let report = CoverageTaskReportReservation::new(usize::try_from(artifact.max_bytes)?)?;
-        let mut arguments = launch.args.clone();
-        let report_argument = launch
-            .args
-            .windows(2)
-            .position(|pair| pair == ["--output-path", artifact.path.as_str()])
-            .and_then(|index| arguments.get_mut(index + 1))
-            .context("Coverage Task report must be bound to the collector output argument")?;
-        *report_argument = report
-            .path()
-            .to_str()
-            .context("Coverage Task reserved path is not Unicode")?
-            .to_owned();
+        let (arguments, report) = reserve_coverage_task_report(&launch, &artifact)?;
         let invocation = TaskBuildInvocation::new(
             launch
                 .command
@@ -1790,26 +1854,12 @@ impl TaskStore {
             .await;
             if let Err(error) = &run {
                 provider.update(cx, |store, cx| {
-                    if observer_released.is_closed() {
-                        store.finish_cancelled_run(capture.token.get(), cx);
-                    } else if !store.finish_expired_task_capture(&capture, cx) {
-                        let stale = error.is::<SourceCoverageSourceChanged>()
-                            || !store.is_task_capture_source_revision_current(&capture, cx);
-                        store.finish_task_capture_status(
-                            capture.token.get(),
-                            if stale {
-                                SourceCoverageStatus::Stale
-                            } else {
-                                SourceCoverageStatus::Error
-                            },
-                            if stale {
-                                "Coverage Task source changed before publication"
-                            } else {
-                                "Coverage Task failed before publishing an authenticated report"
-                            },
-                            cx,
-                        );
-                    }
+                    store.finish_host_task_failure(
+                        &capture,
+                        error,
+                        observer_released.is_closed(),
+                        cx,
+                    );
                 });
             }
             capture.armed = false;
@@ -1830,6 +1880,196 @@ impl TaskStore {
 }
 
 impl crate::Project {
+    #[cfg(all(
+        target_os = "macos",
+        feature = "cargo-workspace",
+        feature = "rust-coverage"
+    ))]
+    pub fn prepare_local_macos_cargo_coverage_terminal(
+        &mut self,
+        capture: ProjectTaskArtifactCapture,
+        launch: &task::SpawnInTerminal,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<Task<anyhow::Result<PreparedLocalCoverageTask>>> {
+        self.revalidate_task_artifact_capture(&capture, launch, cx)?;
+        let subcommand_index = usize::from(
+            launch
+                .args
+                .first()
+                .is_some_and(|argument| argument.starts_with('+')),
+        );
+        anyhow::ensure!(
+            launch.command.as_deref() == Some("cargo")
+                && launch
+                    .args
+                    .get(subcommand_index..subcommand_index + 3)
+                    .is_some_and(|arguments| arguments == ["llvm-cov", "--json", "--output-path"])
+                && launch
+                    .args
+                    .get(subcommand_index + 4)
+                    .is_some_and(|argument| argument == "run"),
+            "Native Coverage requires a generated Cargo run recipe"
+        );
+        let environment = self.prepare_native_task_environment(launch, cx)?;
+        let image = self.prepare_local_coverage_task_helper_image(cx)?;
+        Ok(cx.spawn(async move |project, cx| {
+            let (environment, image) = futures::try_join!(environment, image)?;
+            let (observer_released, retained_observer) = async_channel::bounded::<()>(1);
+            let (outcome, completion) = futures::channel::oneshot::channel();
+            let completion = cx.spawn(async move |_| {
+                let _retained_observer = retained_observer;
+                completion
+                    .await
+                    .context("Coverage Task lost its host owner")?
+            });
+            Ok(PreparedLocalCoverageTask {
+                terminal: crate::terminals::PreparedNativeTerminalLaunch::from_coverage(
+                    project.entity_id(),
+                    PreparedMacOsCoverageTerminal {
+                        capture,
+                        environment,
+                        image,
+                        outcome,
+                        observer_released,
+                    },
+                ),
+                completion,
+            })
+        }))
+    }
+
+    #[cfg(all(
+        target_os = "macos",
+        feature = "cargo-workspace",
+        feature = "rust-coverage"
+    ))]
+    pub(crate) fn launch_local_macos_coverage_terminal(
+        &mut self,
+        admission: PreparedMacOsCoverageTerminal,
+        launch: task::SpawnInTerminal,
+        structured_task: Option<task::StructuredTaskHandle>,
+        pending_launch: Option<PendingExperimentalTaskLaunch>,
+        cx: &mut Context<Self>,
+    ) -> Task<anyhow::Result<Entity<terminal::Terminal>>> {
+        use terminal::{TaskBuildInvocation, TerminalBuilder};
+
+        let PreparedMacOsCoverageTerminal {
+            capture,
+            environment,
+            image,
+            outcome,
+            observer_released,
+        } = admission;
+        let environment_check = self.revalidate_native_task_environment(&environment, cx);
+        let image_check = self.renew_local_coverage_task_helper_image(image, cx);
+        cx.spawn(async move |project, cx| {
+            let ((), image) = futures::try_join!(environment_check?, image_check?)?;
+            let (builder, observation) = project.update(cx, |project, cx| {
+                anyhow::ensure!(
+                    !project.is_shared()
+                        && !observer_released.is_closed()
+                        && !structured_task
+                            .as_ref()
+                            .is_some_and(|handle| handle.state().is_terminal()),
+                    "Coverage Task launch was cancelled"
+                );
+                validate_experimental_task_requirements(&launch, cx)?;
+                if let Some(pending_launch) = pending_launch {
+                    pending_launch.check(&launch, cx)?;
+                }
+                project.revalidate_task_artifact_capture(&capture, &launch, cx)?;
+                let ProjectTaskArtifactCaptureKind::RustCoverage(capture) = &capture.inner;
+                let (arguments, report) = reserve_coverage_task_report(&launch, &capture.artifact)?;
+                let path = environment
+                    .environment()
+                    .get("PATH")
+                    .context("Coverage Task requires PATH")?;
+                // Retain the proxy's cargo basename so rustup dispatches to the selected toolchain.
+                let cargo = which::which_in("cargo", Some(path), environment.working_directory())
+                    .context("Cargo was not found in the Coverage Task environment")?;
+                let invocation = TaskBuildInvocation::new(
+                    cargo,
+                    arguments,
+                    environment.working_directory().to_path_buf(),
+                    environment.environment().clone().into_iter().collect(),
+                )?;
+                let (helper, actor_image) =
+                    project.admit_local_coverage_task_helper_launch(image, cx)?;
+                TerminalBuilder::new_with_macos_coverage_task(
+                    launch,
+                    structured_task.clone(),
+                    invocation,
+                    report,
+                    &helper,
+                    actor_image,
+                    cx.entity_id().as_u64(),
+                    cx,
+                )
+            })??;
+            let builder = builder.await?;
+            project.update(cx, |project, cx| {
+                let terminal = project.register_task_terminal(builder, structured_task, cx);
+                cx.spawn(async move |_, cx| {
+                    let ProjectTaskArtifactCaptureKind::RustCoverage(mut capture) = capture.inner;
+                    let provider = capture.provider.clone();
+                    let cancelled =
+                        || smol::future::race(capture.stop.closed(), observer_released.closed());
+                    let result: anyhow::Result<_> = async {
+                        let (status, report) = smol::future::race(observation.finish(), async {
+                            cancelled().await;
+                            anyhow::bail!("Coverage Task capture was cancelled")
+                        })
+                        .await?;
+                        if !status.success() {
+                            provider.update(cx, |store, cx| {
+                                store.finish_host_task_failure(
+                                    &capture,
+                                    &anyhow::anyhow!("Coverage Task exited with {status}"),
+                                    observer_released.is_closed(),
+                                    cx,
+                                );
+                            });
+                            return Ok(status);
+                        }
+                        let report =
+                            report.context("Coverage Task did not return a sealed report")?;
+                        let publication = provider.update(cx, |store, cx| {
+                            store.publish_host_task_report(
+                                &capture,
+                                report,
+                                observer_released.clone(),
+                                cx,
+                            )
+                        })?;
+                        smol::future::race(publication, async {
+                            cancelled().await;
+                            anyhow::bail!("Coverage Task capture was cancelled")
+                        })
+                        .await?;
+                        Ok(status)
+                    }
+                    .await;
+                    if let Err(error) = &result {
+                        provider.update(cx, |store, cx| {
+                            store.finish_host_task_failure(
+                                &capture,
+                                error,
+                                observer_released.is_closed(),
+                                cx,
+                            );
+                        });
+                    }
+                    capture.armed = false;
+                    if outcome.send(result).is_err() {
+                        log::debug!("Coverage Task observer released the result");
+                    }
+                })
+                .detach();
+                terminal
+            })
+        })
+    }
+
     pub fn begin_task_artifact_capture(
         &self,
         run_id: String,
@@ -1991,9 +2231,11 @@ impl crate::Project {
             anyhow::bail!("Task artifact capture is unsupported");
         }
         #[cfg(feature = "rust-coverage")]
-        match &capture.inner {
-            ProjectTaskArtifactCaptureKind::RustCoverage(capture) => {
-                anyhow::ensure!(
+        {
+            capture.validate_launch(logical_launch)?;
+            match &capture.inner {
+                ProjectTaskArtifactCaptureKind::RustCoverage(capture) => {
+                    anyhow::ensure!(
                     self.is_local()
                         && capture.admitted
                         && capture.is_current(cx)
@@ -2005,29 +2247,22 @@ impl crate::Project {
                         ),
                     "Coverage Task capture owner became stale before launch"
                 );
-                anyhow::ensure!(
-                    capture.task_id == logical_launch.id
-                        && capture.command == logical_launch.command
-                        && capture.arguments == logical_launch.args
-                        && capture.environment == logical_launch.env
-                        && capture.working_directory == logical_launch.cwd,
-                    "Coverage Task invocation changed before launch"
-                );
-                let working_directory = capture
-                    .working_directory
-                    .as_ref()
-                    .filter(|directory| directory.is_absolute())
-                    .context("Coverage capture needs its frozen working directory")?;
-                anyhow::ensure!(
-                    self.find_project_path(working_directory.join(&capture.artifact.path), cx)
+                    let working_directory = capture
+                        .working_directory
                         .as_ref()
-                        == capture.path.as_ref(),
-                    "Coverage Task output root changed before launch"
-                );
-                capture
-                    .provider
-                    .read(cx)
-                    .revalidate_task_capture_before_launch(capture, cx)
+                        .filter(|directory| directory.is_absolute())
+                        .context("Coverage capture needs its frozen working directory")?;
+                    anyhow::ensure!(
+                        self.find_project_path(working_directory.join(&capture.artifact.path), cx)
+                            .as_ref()
+                            == capture.path.as_ref(),
+                        "Coverage Task output root changed before launch"
+                    );
+                    capture
+                        .provider
+                        .read(cx)
+                        .revalidate_task_capture_before_launch(capture, cx)
+                }
             }
         }
     }

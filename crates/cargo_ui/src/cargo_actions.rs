@@ -1865,6 +1865,146 @@ mod tests {
         check_coverage_invocation_capture(CoverageInvocationReport::Valid, false, cx).await;
     }
 
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    #[ignore = "requires installed cargo-llvm-cov and an LLVM-enabled Rust toolchain"]
+    async fn cargo_coverage_action_publishes_authenticated_macos_task(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::{sync::Arc, time::Duration};
+
+        cx.executor().allow_parking();
+        let collector_path = std::env::var("COPPER_TEST_COVERAGE_PATH")
+            .expect("PATH containing Cargo and cargo-llvm-cov");
+        let toolchain = std::env::var("COPPER_TEST_COVERAGE_TOOLCHAIN")
+            .expect("installed Rust toolchain with llvm-tools");
+        let fixture = tempfile::tempdir_in("/private/tmp").expect("private Cargo workspace");
+        let root = fixture.path();
+        std::fs::create_dir_all(root.join("src/bin")).expect("fixture source directory");
+        std::fs::create_dir(root.join("target")).expect("logical report directory");
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"coverage-workload\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+        )
+        .expect("fixture Cargo manifest");
+        std::fs::write(
+            root.join("Cargo.lock"),
+            "version = 4\n\n[[package]]\nname = \"coverage-workload\"\nversion = \"0.0.0\"\n",
+        )
+        .expect("fixture Cargo lock");
+        std::fs::write(
+            root.join("src/bin/fixture.rs"),
+            include_str!(
+                "../../project/test_data/rust_test_provider/physical-workspace/src/bin/fixture.rs"
+            ),
+        )
+        .expect("designated workload");
+        std::fs::write(root.join(".gitignore"), "/target/\n").expect("exclude Cargo output");
+
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+            terminal_view::init(cx);
+            project::task_store::set_experimental_feature_for_test(
+                "rust-coverage-experimental",
+                true,
+                cx,
+            );
+            crate::init(cx);
+        });
+        let project =
+            project::Project::test(Arc::new(fs::RealFs::new(None, cx.executor())), [root], cx)
+                .await;
+        let coverage = project.read_with(cx, |project, _| project.source_coverage_store().clone());
+        let (container, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace = container.read_with(cx, |container, _| container.workspace().clone());
+        let terminal_panel = terminal_view::terminal_panel::TerminalPanel::load(
+            workspace.downgrade(),
+            cx.update(|window, cx| window.to_async(cx)),
+        )
+        .await
+        .expect("production Terminal provider");
+        let mut template = TaskTemplate {
+            label: "Coverage workload".into(),
+            command: "cargo".into(),
+            experimental_policy_version: task::EXPERIMENTAL_TASK_POLICY_VERSION,
+            args: vec![
+                format!("+{toolchain}"),
+                "run".into(),
+                "--bin".into(),
+                "fixture".into(),
+            ],
+            env: [
+                ("PATH".into(), collector_path),
+                ("CARGO_NET_OFFLINE".into(), "true".into()),
+            ]
+            .into_iter()
+            .collect(),
+            save: SaveStrategy::None,
+            ..Default::default()
+        };
+        project::rust_coverage_provider::compile_coverage_task_template(&mut template)
+            .expect("generated Cargo Coverage recipe");
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_panel(terminal_panel, window, cx);
+            WorkspaceCargoActionDispatcher::new(workspace, window, cx).schedule_coverage_task(
+                TaskSourceKind::Language {
+                    name: "Cargo".into(),
+                },
+                template,
+                TaskContext {
+                    cwd: Some(root.to_path_buf()),
+                    ..Default::default()
+                },
+                false,
+            );
+        });
+
+        let timeout = cx.background_executor.timer(Duration::from_secs(30));
+        let report = async {
+            loop {
+                if let Some(snapshot) = coverage.read_with(cx, |coverage, _| {
+                    coverage
+                        .selected_snapshot()
+                        .filter(|snapshot| snapshot.status != SourceCoverageStatus::Loading)
+                        .cloned()
+                }) {
+                    break snapshot;
+                }
+                cx.background_executor
+                    .timer(Duration::from_millis(10))
+                    .await;
+            }
+        };
+        let futures::future::Either::Left((report, _)) =
+            futures::future::select(Box::pin(report), timeout).await
+        else {
+            panic!("the chosen Cargo Coverage Task never published a final result");
+        };
+        assert_eq!(report.status, SourceCoverageStatus::Current, "{report:?}");
+        let [file] = report.files.as_slice() else {
+            panic!("expected exactly one covered source");
+        };
+        assert_eq!(file.path.path.as_unix_str(), "src/bin/fixture.rs");
+        assert_eq!((file.covered_lines, file.uncovered_lines), (3, 0));
+        assert!(
+            !std::fs::read_dir(root.join("target"))
+                .expect("logical output root")
+                .any(|entry| {
+                    entry
+                        .expect("Cargo output entry")
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("zed-coverage-")
+                }),
+            "authenticated completion must use the private report reservation"
+        );
+    }
+
     #[gpui::test]
     async fn cargo_coverage_action_invocation_does_not_recover_missing_output_from_shared_path(
         cx: &mut gpui::TestAppContext,

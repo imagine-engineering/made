@@ -52,7 +52,14 @@ pub struct PreparedNativeTerminalLaunch {
     #[cfg(all(target_os = "macos", feature = "cargo-workspace"))]
     project_id: gpui::EntityId,
     #[cfg(all(target_os = "macos", feature = "cargo-workspace"))]
-    admission: crate::profile_results_store::NativeTerminalTaskAdmission,
+    admission: MacOsNativeTerminalAdmission,
+}
+
+#[cfg(all(target_os = "macos", feature = "cargo-workspace"))]
+enum MacOsNativeTerminalAdmission {
+    Cargo(Box<crate::profile_results_store::NativeTerminalTaskAdmission>),
+    #[cfg(feature = "rust-coverage")]
+    Coverage(Box<crate::task_store::PreparedMacOsCoverageTerminal>),
 }
 
 impl PreparedNativeTerminalLaunch {
@@ -64,14 +71,36 @@ impl PreparedNativeTerminalLaunch {
         Self {
             _private: (),
             project_id,
-            admission,
+            admission: MacOsNativeTerminalAdmission::Cargo(Box::new(admission)),
+        }
+    }
+
+    #[cfg(all(
+        target_os = "macos",
+        feature = "cargo-workspace",
+        feature = "rust-coverage"
+    ))]
+    pub(crate) fn from_coverage(
+        project_id: gpui::EntityId,
+        admission: crate::task_store::PreparedMacOsCoverageTerminal,
+    ) -> Self {
+        Self {
+            _private: (),
+            project_id,
+            admission: MacOsNativeTerminalAdmission::Coverage(Box::new(admission)),
         }
     }
 
     pub fn validate_launch(&self, launch: &SpawnInTerminal) -> Result<()> {
         #[cfg(all(target_os = "macos", feature = "cargo-workspace"))]
         {
-            self.admission.validate_launch(launch)
+            match &self.admission {
+                MacOsNativeTerminalAdmission::Cargo(admission) => admission.validate_launch(launch),
+                #[cfg(feature = "rust-coverage")]
+                MacOsNativeTerminalAdmission::Coverage(admission) => {
+                    admission.validate_launch(launch)
+                }
+            }
         }
         #[cfg(not(all(target_os = "macos", feature = "cargo-workspace")))]
         {
@@ -731,11 +760,25 @@ impl Project {
             if let Err(error) = initial() {
                 return Task::ready(Err(error));
             }
+            let project_id = native.project_id;
+            let admission = match native.admission {
+                MacOsNativeTerminalAdmission::Cargo(admission) => *admission,
+                #[cfg(feature = "rust-coverage")]
+                MacOsNativeTerminalAdmission::Coverage(admission) => {
+                    return self.launch_local_macos_coverage_terminal(
+                        *admission,
+                        spawn_task,
+                        structured_task,
+                        pending_launch,
+                        cx,
+                    );
+                }
+            };
             cx.spawn(async move |project, cx| {
                 let original_project = project
                     .upgrade()
                     .context("Native terminal Project disappeared")?;
-                let renewal = native.admission.renew_for_terminal(
+                let renewal = admission.renew_for_terminal(
                     original_project.clone(),
                     spawn_task.clone(),
                     cx,
@@ -760,7 +803,7 @@ impl Project {
                         anyhow::ensure!(
                             project.is_local()
                                 && !project.is_shared()
-                                && native.project_id == cx.entity_id(),
+                                && project_id == cx.entity_id(),
                             "Native terminal Project route changed before direct launch"
                         );
                         anyhow::ensure!(
@@ -1171,7 +1214,7 @@ impl Project {
         })
     }
 
-    fn register_task_terminal(
+    pub(crate) fn register_task_terminal(
         &mut self,
         builder: TerminalBuilder,
         structured_task: Option<StructuredTaskHandle>,

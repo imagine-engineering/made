@@ -1381,7 +1381,42 @@ impl RustCoverageProviderStore {
             && self.worktree_store == *worktrees
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(
+        target_os = "linux",
+        all(target_os = "macos", feature = "cargo-workspace")
+    ))]
+    pub(crate) fn finish_host_task_failure(
+        &mut self,
+        capture: &RustCoverageTaskCapture,
+        error: &anyhow::Error,
+        observer_released: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if observer_released {
+            self.finish_cancelled_run(capture.token.get(), cx);
+        } else if !self.finish_expired_task_capture(capture, cx) {
+            let (status, message) = if error
+                .is::<crate::source_coverage::SourceCoverageSourceChanged>()
+                || !self.is_task_capture_source_revision_current(capture, cx)
+            {
+                (
+                    SourceCoverageStatus::Stale,
+                    "Coverage Task source changed before publication",
+                )
+            } else {
+                (
+                    SourceCoverageStatus::Error,
+                    "Coverage Task failed before publishing an authenticated report",
+                )
+            };
+            self.finish_task_capture_status(capture.token.get(), status, message, cx);
+        }
+    }
+
+    #[cfg(any(
+        target_os = "linux",
+        all(target_os = "macos", feature = "cargo-workspace")
+    ))]
     pub(crate) fn publish_host_task_report(
         &self,
         capture: &RustCoverageTaskCapture,
