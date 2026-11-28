@@ -454,6 +454,12 @@ Gradle requests that failed to resolve. Choosing a result brings its immediate
 connections into the bounded view even when the dependency is already drawn.
 Search ranks exact dependency coordinates ahead of partial matches. In the
 analyzer you can paste a full coordinate even when group IDs are hidden.
+For a local Gradle project, use **Reveal … in Gradle** in the diagram or
+analyzer scope menu to select a reported configuration whose graph has yet to
+be collected. From the selected row's menu, use **Collect offline graph**
+before opening its diagram or analyzer. The reveal action leaves the current
+graph intact.
+
 The temporary diagram preview offers the same search. Escape closes the
 search first, then closes the preview and returns to the workspace.
 Use **Show diagram preview and legend** in the panel menu to view the optional

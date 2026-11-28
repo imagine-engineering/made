@@ -621,6 +621,36 @@ impl LanguageToolTreeHost {
         }
     }
 
+    pub fn expand_and_select(&mut self, id: LanguageToolNodeId) -> bool {
+        fn find_ancestors(
+            rows: &[LanguageToolNode],
+            id: &LanguageToolNodeId,
+            ancestors: &mut Vec<LanguageToolNodeId>,
+        ) -> bool {
+            for row in rows {
+                if &row.id == id {
+                    return true;
+                }
+                ancestors.push(row.id.clone());
+                if find_ancestors(&row.children, id, ancestors) {
+                    return true;
+                }
+                ancestors.pop();
+            }
+            false
+        }
+
+        if !self.visible_indices.contains_key(&id) {
+            let mut ancestors = Vec::new();
+            if !find_ancestors(&self.snapshot.roots, &id, &mut ancestors) {
+                return false;
+            }
+            self.expand_nodes(ancestors);
+        }
+        self.select(id.clone());
+        self.selected() == Some(&id)
+    }
+
     pub fn select_previous(&mut self) {
         self.select_offset(-1);
     }

@@ -5,7 +5,7 @@
 //! the Usages pane live on the item so they survive tab switches.
 
 use crate::dependencies_panel::{
-    DependencyGraphReceipt, GraphQueryTarget, GraphSelection, MavenGraphScope,
+    DependenciesPanel, DependencyGraphReceipt, GraphQueryTarget, GraphSelection, MavenGraphScope,
     ShowDependencyRowMenu, current_dependency_graph_receipt, derive_dependency_analyzer,
 };
 use crate::dependency_diagram_item::{
@@ -1098,34 +1098,7 @@ impl DependencyAnalyzerItem {
         if !self.receipt_is_current(cx) {
             return;
         }
-        fn find_ancestors(
-            rows: &[LanguageToolNode],
-            id: &LanguageToolNodeId,
-            ancestors: &mut Vec<LanguageToolNodeId>,
-        ) -> bool {
-            for row in rows {
-                if &row.id == id {
-                    return true;
-                }
-                ancestors.push(row.id.clone());
-                if find_ancestors(&row.children, id, ancestors) {
-                    return true;
-                }
-                ancestors.pop();
-            }
-            false
-        }
-
-        let rows = analyzer_rows(
-            &self.derivation.graph,
-            self.filter,
-            self.presentation,
-            self.show_group_ids,
-        );
-        let mut ancestors = Vec::new();
-        if find_ancestors(&rows, &id, &mut ancestors) {
-            self.host.expand_nodes(ancestors);
-            self.host.select(id);
+        if self.host.expand_and_select(id.clone()) {
             self.host.reveal_selection(ScrollStrategy::Center);
             self.notice = None;
             self.refresh_selection(cx);
@@ -1152,6 +1125,30 @@ impl DependencyAnalyzerItem {
         let Some(source) = self.source.clone() else {
             return;
         };
+        if self.derivation.scope.needs_collection(&label)
+            && self.derivation.scope_options.contains(&label)
+        {
+            let item = cx.weak_entity();
+            cx.defer(move |cx| {
+                let Some(item) = item.upgrade() else {
+                    return;
+                };
+                if !item.read(cx).receipt_is_current(cx) {
+                    return;
+                }
+                let result = DependenciesPanel::reveal_gradle_graph_configuration(
+                    &source.panel,
+                    &source.selection,
+                    &label,
+                    cx,
+                );
+                item.update(cx, |item, cx| {
+                    item.notice = result.err().map(|error| error.to_string());
+                    cx.notify();
+                });
+            });
+            return;
+        }
         let scope = match &self.derivation.scope {
             DependencyDiagramScope::GradleConfiguration(_) => {
                 DependencyDiagramScope::GradleConfiguration(label)
@@ -1572,8 +1569,14 @@ impl Render for DependencyAnalyzerItem {
 
         let theme = cx.theme().colors().clone();
         let title = analyzer_title(&self.derivation.target);
-        let scope_label = self.derivation.scope.label();
+        let scope = self.derivation.scope.clone();
+        let scope_label = scope.label();
         let scope_options = self.derivation.scope_options.clone();
+        let scope_focus = self.focus_handle.clone();
+        let local_graph_collection = self
+            .source
+            .as_ref()
+            .is_some_and(|source| !source.project.read(cx).is_remote());
         let filter = self.filter;
         let filter_label = filter.label();
         let presentation = self.presentation;
@@ -1667,10 +1670,11 @@ impl Render for DependencyAnalyzerItem {
                     )
                     .menu(move |window, cx| {
                         Some(ui::ContextMenu::build(window, cx, |menu, _, _| {
-                            let mut menu = menu;
+                            let mut menu = menu.context(scope_focus.clone());
                             for option in &scope_options {
-                                menu = menu.action(
-                                    option.clone(),
+                                menu = menu.action_disabled_when(
+                                    scope.needs_collection(option) && !local_graph_collection,
+                                    scope.choice_label(option, local_graph_collection),
                                     Box::new(SelectDependencyAnalyzerScope {
                                         label: option.clone(),
                                     }),

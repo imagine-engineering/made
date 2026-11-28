@@ -3239,6 +3239,66 @@ impl DependenciesPanel {
         }
     }
 
+    pub(crate) fn reveal_gradle_graph_configuration(
+        panel: &WeakEntity<Self>,
+        source: &GraphSelection,
+        configuration: &str,
+        cx: &mut App,
+    ) -> anyhow::Result<()> {
+        let GraphQueryTarget::Gradle { module, .. } = source.target() else {
+            anyhow::bail!("Select a Gradle configuration from a Gradle dependency graph");
+        };
+        let panel = panel
+            .upgrade()
+            .context("The Gradle tool window is unavailable")?;
+        let (workspace, row, expected) = panel.read_with(cx, |panel, cx| {
+            let project = panel.project.read(cx);
+            anyhow::ensure!(
+                !project.is_remote() && !panel.host_unavailable(cx),
+                "Offline graph collection is available in a local Gradle project"
+            );
+            let snapshot = admitted_dependency_snapshot(project, source.worktree_id(), cx)
+                .filter(|snapshot| source.matches(snapshot, true))
+                .context("Refresh the Gradle project metadata before revealing a configuration")?;
+            let module_id = jdtls_module_node_id(snapshot, module, BuildToolView::Gradle);
+            let row = gradle_configuration_node_id(&module_id, configuration);
+            let expected = GraphSelection {
+                target: GraphQueryTarget::Gradle {
+                    module: module.clone(),
+                    configuration: configuration.to_owned(),
+                },
+                ..source.clone()
+            };
+            anyhow::ensure!(
+                graph_selections_for_snapshot(snapshot, true, BuildToolView::Gradle).get(&row)
+                    == Some(&expected),
+                "Gradle did not report this configuration as resolvable"
+            );
+            Ok::<_, anyhow::Error>((panel.workspace.clone(), row, expected))
+        })?;
+        workspace.update_in(cx, |workspace, window, cx| {
+            let focused = workspace
+                .focus_panel::<Self>(window, cx)
+                .context("The Gradle tool window is unavailable")?;
+            anyhow::ensure!(focused == panel, "The Gradle tool window changed");
+            panel.update(cx, |panel, cx| {
+                if panel.view != BuildToolView::Gradle {
+                    panel.set_view(BuildToolView::Gradle, window, cx);
+                }
+                anyhow::ensure!(
+                    panel.graph_selections.get(&row) == Some(&expected)
+                        && panel.host.expand_and_select(row),
+                    "The Gradle configuration is no longer available in the tree"
+                );
+                panel.host.reveal_selection(ScrollStrategy::Center);
+                panel.graph_notice =
+                    Some("Use Collect offline graph on the selected Gradle configuration.".into());
+                cx.notify();
+                Ok(())
+            })
+        })?
+    }
+
     pub fn show_maven(
         workspace: &mut Workspace,
         _: &ShowMaven,
@@ -19858,6 +19918,97 @@ mod tests {
                     edges_after, edges_before,
                     "a rejected scope leaves the canvas unchanged"
                 );
+                let configuration = "runtime 📦 α";
+                let reveal_label = "Reveal runtime 📦 α in Gradle";
+                let assert_revealed = |cx: &mut gpui::VisualTestContext, surface: &str| {
+                    panel.read_with(cx, |panel, cx| {
+                        let selected = panel.host.selected().expect("revealed configuration");
+                        let row = panel
+                            .host
+                            .visible_rows()
+                            .iter()
+                            .find(|row| &row.id == selected)
+                            .unwrap_or_else(|| panic!(
+                                "{surface} should reveal the configuration; current selection {selected:?}, panel notice {:?}, diagram notice {:?}, analyzer notice {:?}",
+                                panel.graph_notice,
+                                diagram_item.read(cx).notice,
+                                linked_analyzer.read(cx).notice()
+                            ));
+                        assert_eq!(row.label, configuration);
+                        assert_eq!(panel.view, BuildToolView::Gradle);
+                        assert!(matches!(
+                            panel.selected_graph().as_ref().map(GraphSelection::target),
+                            Some(GraphQueryTarget::Gradle { module, configuration: name })
+                                if module == &selected_project && name == configuration
+                        ));
+                        assert!(
+                            panel
+                                .graph_notice
+                                .as_ref()
+                                .is_some_and(|notice| notice.contains("Collect offline graph"))
+                        );
+                    });
+                    assert!(
+                        cx.update(|window, cx| panel.read(cx).focus_handle.is_focused(window)),
+                        "{surface} should focus the Gradle tree"
+                    );
+                    assert_eq!(
+                        commands.load(Ordering::SeqCst),
+                        3,
+                        "scope reveal must not collect"
+                    );
+                };
+                panel.update(cx, |panel, cx| {
+                    panel.host.collapse_all();
+                    cx.notify();
+                });
+                workspace.update_in(cx, |workspace, window, cx| {
+                    assert!(workspace.activate_item(&diagram_item, true, true, window, cx));
+                });
+                focus_tree_control(cx, "Dependency diagram scope; current scope parityGraph");
+                press_tree_key(cx, "enter");
+                settle_tool_menu(cx);
+                let item = cx
+                    .debug_bounds("MENU_ITEM-Reveal runtime 📦 α in Gradle")
+                    .expect("reported alternative is available for reveal");
+                cx.simulate_click(item.center(), Default::default());
+                cx.run_until_parked();
+                assert_revealed(cx, "diagram");
+                diagram_item.read_with(cx, |item, cx| {
+                    assert_eq!(item.scope().label(), current_scope);
+                    assert_eq!(item.canvas.read(cx).graph.edges.len(), edges_before);
+                });
+
+                panel.update(cx, |panel, cx| {
+                    panel.host.collapse_all();
+                    cx.notify();
+                });
+                workspace.update_in(cx, |workspace, window, cx| {
+                    assert!(workspace.activate_item(&linked_analyzer, true, true, window, cx));
+                });
+                focus_tree_control(cx, "Dependency analyzer scope; current scope parityGraph");
+                press_tree_key(cx, "enter");
+                settle_tool_menu(cx);
+                select_open_menu_item(cx, reveal_label);
+                cx.update(|window, cx| {
+                    window.dispatch_action(
+                        cx.build_action("menu::Confirm", None).expect("confirm"),
+                        cx,
+                    );
+                });
+                cx.run_until_parked();
+                assert_revealed(cx, "analyzer");
+                linked_analyzer.read_with(cx, |item, _| {
+                    assert_eq!(item.scope().label(), current_scope);
+                    assert_eq!(item.selected_key(), Some(node.as_str()));
+                });
+                eprintln!(
+                    "Both Gradle scope menus revealed the reported configuration without collecting"
+                );
+                panel.update(cx, |panel, cx| {
+                    panel.host.expand_all();
+                    cx.notify();
+                });
             }
 
             // Ineligible selection: a non-graph row cannot open a diagram and

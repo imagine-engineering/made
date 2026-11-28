@@ -6,11 +6,11 @@
 
 use crate::dependencies_panel::{
     AddGraphSelectionToSet, ClearGraphInspection, ClearGraphSelectionSet,
-    CopyDependencyDiagramSource, DependencyGraphReceipt, InspectGraphAllRootPaths,
-    InspectGraphAllUsages, InspectGraphConflictOrigins, InspectGraphNeighbours,
-    InspectGraphPathsBetween, InspectGraphRootPaths, InspectGraphSelectionSet, MavenGraphScope,
-    PinGraphSelection, canvas_dependency_diagram_source, current_dependency_graph_receipt,
-    dependency_diagram_source_export, derive_dependency_diagram,
+    CopyDependencyDiagramSource, DependenciesPanel, DependencyGraphReceipt,
+    InspectGraphAllRootPaths, InspectGraphAllUsages, InspectGraphConflictOrigins,
+    InspectGraphNeighbours, InspectGraphPathsBetween, InspectGraphRootPaths,
+    InspectGraphSelectionSet, MavenGraphScope, PinGraphSelection, canvas_dependency_diagram_source,
+    current_dependency_graph_receipt, dependency_diagram_source_export, derive_dependency_diagram,
 };
 use crate::dependency_diagram_menu::{
     DependencyDiagramContextTarget, DependencyDiagramMenuCommand, DependencyDiagramMenuSnapshot,
@@ -277,6 +277,22 @@ impl DependencyDiagramScope {
         match self {
             Self::GradleConfiguration(configuration) => configuration.clone(),
             Self::MavenScope(label) => label.clone(),
+        }
+    }
+
+    pub(crate) fn needs_collection(&self, option: &str) -> bool {
+        matches!(self, Self::GradleConfiguration(current) if current != option)
+    }
+
+    pub(crate) fn choice_label(&self, option: &str, local_graph_collection: bool) -> String {
+        if self.needs_collection(option) {
+            if local_graph_collection {
+                format!("Reveal {option} in Gradle")
+            } else {
+                format!("{option} (collection unavailable)")
+            }
+        } else {
+            option.to_owned()
         }
     }
 
@@ -632,6 +648,28 @@ impl DependencyDiagramItem {
         let Some(source) = self.source.clone() else {
             return;
         };
+        if self.scope.needs_collection(&label) && self.scope_options.contains(&label) {
+            let item = cx.weak_entity();
+            cx.defer(move |cx| {
+                let Some(item) = item.upgrade() else {
+                    return;
+                };
+                if !item.read(cx).receipt_is_current(cx) {
+                    return;
+                }
+                let result = DependenciesPanel::reveal_gradle_graph_configuration(
+                    &source.panel,
+                    &source.selection,
+                    &label,
+                    cx,
+                );
+                item.update(cx, |item, cx| {
+                    item.notice = result.err().map(|error| error.to_string());
+                    cx.notify();
+                });
+            });
+            return;
+        }
         let scope = match &self.scope {
             DependencyDiagramScope::GradleConfiguration(_) => {
                 DependencyDiagramScope::GradleConfiguration(label)
@@ -1134,8 +1172,14 @@ impl Render for DependencyDiagramItem {
 
         let theme = cx.theme().colors().clone();
         let title = self.target.title();
-        let scope_label = self.scope.label();
+        let scope = self.scope.clone();
+        let scope_label = scope.label();
         let scope_options = self.scope_options.clone();
+        let scope_focus = self.focus_handle.clone();
+        let local_graph_collection = self
+            .source
+            .as_ref()
+            .is_some_and(|source| !source.project.read(cx).is_remote());
         let search_item = cx.weak_entity();
         let admitted = self.receipt_is_current(cx);
         let structure_visible = self.structure_visible;
@@ -1202,10 +1246,11 @@ impl Render for DependencyDiagramItem {
                     )
                     .menu(move |window, cx| {
                         Some(ui::ContextMenu::build(window, cx, |menu, _, _| {
-                            let mut menu = menu;
+                            let mut menu = menu.context(scope_focus.clone());
                             for option in &scope_options {
-                                menu = menu.action(
-                                    option.clone(),
+                                menu = menu.action_disabled_when(
+                                    scope.needs_collection(option) && !local_graph_collection,
+                                    scope.choice_label(option, local_graph_collection),
                                     Box::new(SelectDependencyDiagramScope {
                                         label: option.clone(),
                                     }),
