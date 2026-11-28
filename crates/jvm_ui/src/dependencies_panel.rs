@@ -4411,7 +4411,7 @@ impl DependenciesPanel {
         }
         let is_queue_row = id == ordered_operation_root_id();
         let cancel_ordered = self.cancellable_ordered_task().is_some();
-        let cancel_operation = self.cancellable_operation(&id).cloned();
+        let cancel_operation = Self::cancellable_operation(&self.running_operations, &id).cloned();
         let operation = self.operation_selections.get(&id);
         let is_operation_row = operation.is_some() || cancel_operation.is_some();
         let can_run_operation =
@@ -5702,11 +5702,11 @@ impl DependenciesPanel {
         cx.notify();
     }
 
-    fn cancellable_operation(
-        &self,
+    fn cancellable_operation<'a>(
+        operations: &'a [(LanguageToolNodeId, task::StructuredTaskHandle)],
         row: &LanguageToolNodeId,
-    ) -> Option<&task::StructuredTaskHandle> {
-        self.running_operations
+    ) -> Option<&'a task::StructuredTaskHandle> {
+        operations
             .iter()
             .filter(|(task_row, _)| task_row == row)
             .filter_map(|(_, handle)| match handle.state() {
@@ -10291,13 +10291,12 @@ impl DependenciesPanel {
         let cancel_graph = self.graph_query_is_pending(cx);
         let cancel_import = self.cancellable_import_worktree(cx).is_some();
         let cancel_ordered = self.cancellable_ordered_task().is_some();
-        let cancel_operation = self
-            .host
-            .selected()
-            .and_then(|row| self.cancellable_operation(row))
-            .cloned();
-        let higher_priority_cancel =
-            cancel_graph || cancel_import || cancel_ordered || self.ordered_launch.is_some();
+        let operation_active = !self.running_operations.is_empty();
+        let has_activity = cancel_graph
+            || cancel_import
+            || cancel_ordered
+            || self.ordered_launch.is_some()
+            || operation_active;
         let ordered_status = self.ordered_task_status();
         let project = self.project.read(cx);
         let can_recover_gradle = self.view == BuildToolView::Gradle
@@ -10352,7 +10351,7 @@ impl DependenciesPanel {
         .into_iter()
         .filter_map(|(label, message)| message.map(|message| (label, message)))
         .collect();
-        if notices.is_empty() && !higher_priority_cancel && cancel_operation.is_none() {
+        if notices.is_empty() && !has_activity {
             return None;
         }
         let label = match state {
@@ -10361,7 +10360,7 @@ impl DependenciesPanel {
             _ if cancel_ordered || self.ordered_launch.is_some() => {
                 ordered_status.map_or("Ordered operations", |(label, _)| label)
             }
-            _ if cancel_operation.is_some() => "Build operation in progress…",
+            _ if operation_active => "Build operation in progress…",
             LanguageToolTreeStatus::Dormant => "Waiting for project data",
             LanguageToolTreeStatus::Loading => "Loading dependencies…",
             LanguageToolTreeStatus::Refreshing => "Refreshing dependencies…",
@@ -10443,22 +10442,6 @@ impl DependenciesPanel {
                             })),
                     )
                 })
-                .when_some(
-                    cancel_operation.clone().filter(|_| !higher_priority_cancel),
-                    |row, handle| {
-                        let focus = self.focus_handle.clone();
-                        row.child(
-                            Button::new("groovy-cancel-build-operation", "Cancel")
-                                .aria_label("Cancel build operation")
-                                .label_size(LabelSize::Small)
-                                .tab_index(0_isize)
-                                .on_click(move |_, window, cx| {
-                                    focus.focus(window, cx);
-                                    handle.cancel(cx);
-                                }),
-                        )
-                    },
-                )
                 .child(
                     ui::PopoverMenu::new("groovy-dependency-status-popover")
                         .anchor(gpui::Anchor::TopRight)
@@ -10473,7 +10456,6 @@ impl DependenciesPanel {
                             move |window, cx| {
                                 let notices = notices.clone();
                                 let focus = focus.clone();
-                                let cancel_operation = cancel_operation.clone();
                                 Some(ui::ContextMenu::build(window, cx, move |mut menu, _, _| {
                                     menu = menu.context(focus);
                                     for (label, message) in notices {
@@ -10503,17 +10485,6 @@ impl DependenciesPanel {
                                         menu = menu.action(
                                             "Cancel ordered operations",
                                             Box::new(CancelOrderedOperations),
-                                        );
-                                    }
-                                    if let Some(handle) =
-                                        cancel_operation.filter(|_| higher_priority_cancel)
-                                    {
-                                        menu = menu.entry(
-                                            "Cancel build operation",
-                                            None,
-                                            move |_, cx| {
-                                                handle.cancel(cx);
-                                            },
                                         );
                                     }
                                     if can_recover_gradle {
@@ -10778,6 +10749,8 @@ impl Render for DependenciesPanel {
         let click_panel = cx.weak_entity();
         let toggle_panel = cx.weak_entity();
         let menu_panel = cx.weak_entity();
+        let running_operations = self.running_operations.clone();
+        let tree_focus = self.focus_handle.clone();
         v_flex()
             .id("groovy-dependencies-panel")
             .role(Role::Group)
@@ -10988,7 +10961,34 @@ impl Render for DependenciesPanel {
             .child(language_tool_tree(
                 rows,
                 selected,
-                LanguageToolTreeOptions::default().preserve_compact_label_end(|row| {
+                LanguageToolTreeOptions::with_row_end(None, move |row| {
+                    let handle = Self::cancellable_operation(&running_operations, &row.id)?.clone();
+                    let focus = tree_focus.clone();
+                    let label = format!("Cancel {}", row.label);
+                    Some(
+                        h_flex()
+                            .debug_selector(|| "groovy-cancel-build-operation".into())
+                            .key_context("GroovyDependenciesPanelControls")
+                            .flex_shrink_0()
+                            .pr_1()
+                            .child(
+                                IconButton::new("groovy-cancel-build-operation", IconName::Stop)
+                                    .shape(ui::IconButtonShape::Square)
+                                    .size(ButtonSize::Compact)
+                                    .icon_size(IconSize::Small)
+                                    .aria_label(label.clone())
+                                    .tooltip(Tooltip::text(label))
+                                    .tab_index(0_isize)
+                                    .on_click(move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        focus.focus(window, cx);
+                                        handle.cancel(cx);
+                                    }),
+                            )
+                            .into_any_element(),
+                    )
+                })
+                .preserve_compact_label_end(|row| {
                     row.icon == Some(IconName::Box) || row.id.0.contains(":gradle-task:")
                 }),
                 LanguageToolTreeScrollHandle::Compact(self.host.scroll_handle().clone()),

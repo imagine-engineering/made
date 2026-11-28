@@ -153,12 +153,12 @@ pub struct LanguageToolTreeOptions {
 
 impl LanguageToolTreeOptions {
     pub fn with_row_end(
-        indent_limit: Pixels,
+        indent_limit: impl Into<Option<Pixels>>,
         render: impl Fn(&LanguageToolRow) -> Option<AnyElement> + 'static,
     ) -> Self {
         Self {
             row_end: Some(Box::new(render)),
-            indent_limit: Some(indent_limit),
+            indent_limit: indent_limit.into(),
             ..Self::default()
         }
     }

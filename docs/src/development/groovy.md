@@ -496,10 +496,10 @@ one of those results opens its Usages pane.
 
 For a current task, phase, or goal, choose **Run offline through Tasks** from
 its row menu to run it in the Task terminal. While that operation is active,
-select its row and use **Cancel** beside the status or **Cancel build operation**
-in the row menu. Use **Add to Queue** from the
-same menu. Open **Ordered operations** from the panel menu or use the
-ordered-operations control in the diagram or analyzer toolbar. The queue
+use the stop button on its row or choose **Cancel build operation** from that
+row's menu. Use **Add to Queue** from the same menu. Open **Ordered operations**
+from the panel menu or use the ordered-operations control in the diagram or
+analyzer toolbar. The queue
 row's menu offers commands to remove the last operation, clear the queue,
 and run the current order offline. The queue stays available when you switch between Dependencies,
 Maven, and Gradle. Groovy clears it when its project data becomes stale.
