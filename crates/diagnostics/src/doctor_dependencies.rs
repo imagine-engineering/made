@@ -9133,6 +9133,23 @@ mod owner_projection {
             }
         }
 
+        fn same_dependency_owner(&self, other: &Self) -> bool {
+            match (&self.owner, &other.owner) {
+                #[cfg(feature = "rust-tools")]
+                (OwnerRevision::Cargo { .. }, OwnerRevision::Cargo { .. }) => true,
+                #[cfg(feature = "jvm-tools")]
+                (
+                    OwnerRevision::Jvm { format, .. },
+                    OwnerRevision::Jvm {
+                        format: other_format,
+                        ..
+                    },
+                ) => format == other_format,
+                #[cfg(all(feature = "rust-tools", feature = "jvm-tools"))]
+                _ => false,
+            }
+        }
+
         pub(crate) fn audit_occurrence(
             &self,
             selection: &crate::DependencyAuditSelection,
@@ -9618,24 +9635,49 @@ mod owner_projection {
 
     fn verification_slice(
         graph: &DependencyGraph,
-        original: &DependencyInstance,
-        candidate: &DependencyInstance,
+        selected: &DependencyInstance,
     ) -> Result<DependencyGraph> {
-        let nodes = graph
-            .nodes()
-            .iter()
-            .filter(|node| {
-                node.ecosystem == original.ecosystem
-                    && (node.name == original.name || node.name == candidate.name)
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        let roots = (0..nodes.len()).collect();
         let mut provenance = graph.provenance().clone();
         provenance.limitations = vec![DiagnosticText::new(
-            "Selected package instances only; this is not a whole-project security assessment",
+            "Selected resolved instance only; this is not a whole-project security assessment",
         )];
-        DependencyGraph::new(provenance, nodes, vec![], roots)
+        DependencyGraph::new(provenance, vec![selected.clone()], vec![], vec![0])
+    }
+
+    fn preserves_introducing_path(
+        before: &DependencyGraph,
+        previous: &DependencyPath,
+        after: &DependencyGraph,
+        current: &DependencyPath,
+        renamed_terminal: Option<(&str, &str)>,
+    ) -> bool {
+        previous.edges.len() == current.edges.len()
+            && previous.edges.iter().zip(&current.edges).enumerate().all(
+                |(index, (previous_edge, current_edge))| {
+                    let (Some(previous_edge), Some(current_edge)) =
+                        (before.edges().get(*previous_edge), after.edges().get(*current_edge))
+                    else {
+                        return false;
+                    };
+                    // Maven derives the edge label from its child coordinate. A replacement
+                    // changes that label even when the introducing slot is otherwise identical.
+                    let same_alias = previous_edge.alias == current_edge.alias
+                        || (index + 1 == previous.edges.len()
+                            && renamed_terminal.is_some_and(|(original, replacement)| {
+                                previous_edge.alias == original && current_edge.alias == replacement
+                            }));
+                    before.nodes().get(previous_edge.parent)
+                        == after.nodes().get(current_edge.parent)
+                        && same_alias
+                        && same_introducing_scope(previous_edge, current_edge)
+                },
+            )
+    }
+
+    fn same_introducing_scope(left: &DependencyEdge, right: &DependencyEdge) -> bool {
+        left.scope == right.scope
+            && left.target == right.target
+            && left.workspace_inherited == right.workspace_inherited
     }
 
     impl DoctorDependencyVerificationBaseline {
@@ -9677,8 +9719,7 @@ mod owner_projection {
                         && advisory.dataset == AdvisoryDataset::OsvMaven),
                 "Selected advisory dataset belongs to another ecosystem"
             );
-            let graph =
-                verification_slice(proposal.projection.graph(), original, &proposal.candidate)?;
+            let graph = verification_slice(proposal.projection.graph(), original)?;
             let scan = match_advisories(&graph, advisory, observed_at, || Ok(()))?;
             let affected = scan
                 .findings
@@ -9737,6 +9778,10 @@ mod owner_projection {
                 let started = executor.now();
                 let cache = cx.update(|cx| {
                     current.revalidate(&project, cx)?;
+                    let previous = &baseline.proposal.projection;
+                    ensure!(current.audit_scope() == previous.audit_scope()
+                        && current.same_dependency_owner(previous),
+                        "Dependency verification requires the original owner, module and configuration");
                     ensure!(project.read(cx).is_local(), "Remote advisory cache verification is unsupported; no local-host substitution");
                     AdvisoryCache::for_local_project(project.read(cx))
                 })?;
@@ -9879,14 +9924,47 @@ mod owner_projection {
                 );
                 return Ok(result);
             };
-            let paths = current.introducing_paths(candidate_node)?;
-            if paths.paths.is_empty() || paths.truncated || paths.cycle_observed {
+            let previous_paths = before.introducing_paths(self.proposal.node)?;
+            let candidate_paths = current.introducing_paths(candidate_node)?;
+            let renamed_terminal = (original.ecosystem == DependencyEcosystem::Maven
+                && original.name != self.proposal.candidate.name)
+                .then_some((original.name.as_str(), self.proposal.candidate.name.as_str()));
+            if previous_paths.truncated
+                || previous_paths.cycle_observed
+                || candidate_paths.truncated
+                || candidate_paths.cycle_observed
+                || !previous_paths.paths.iter().all(|previous| {
+                    candidate_paths
+                        .paths
+                        .iter()
+                        .any(|candidate| {
+                            preserves_introducing_path(
+                                before,
+                                previous,
+                                current,
+                                candidate,
+                                renamed_terminal,
+                            ) && candidate
+                                .edges
+                                .last()
+                                .and_then(|index| current.edges().get(*index))
+                                .is_none_or(|terminal| {
+                                    !current.edges().iter().any(|edge| {
+                                        edge.parent == terminal.parent
+                                            && edge.child != terminal.child
+                                            && edge.alias == terminal.alias
+                                            && same_introducing_scope(edge, terminal)
+                                    })
+                                })
+                        })
+                })
+            {
                 result.detail = DiagnosticText::new(
-                    "Incomplete: selected candidate introducing paths are unresolved, cyclic or truncated",
+                    "Incomplete: current owner evidence does not show the exact candidate on all selected introducing paths",
                 );
                 return Ok(result);
             }
-            let selected = verification_slice(current, original, &self.proposal.candidate)?;
+            let selected = verification_slice(current, &self.proposal.candidate)?;
             let scan = match_advisories(&selected, advisory, observed_at, || {
                 ensure!(
                     !cancelled.load(std::sync::atomic::Ordering::Acquire),
@@ -9903,18 +9981,19 @@ mod owner_projection {
                 );
                 return Ok(result);
             }
+            if current.nodes().contains(original) {
+                result.outcome = Outcome::CriterionNotMet;
+                result.detail = DiagnosticText::new(
+                    "Still failing: the original selected resolved instance remains",
+                );
+                return Ok(result);
+            }
             if scan.findings.iter().any(|finding| {
                 finding.evidence.state == DependencyAdvisoryState::KnownAffectedDependency
             }) {
                 result.outcome = Outcome::CriterionNotMet;
                 result.detail = DiagnosticText::new(
-                    "Still failing: a known affected selected package instance remains in the changed resolved graph, including another transitive version",
-                );
-                return Ok(result);
-            }
-            if current.nodes().iter().any(|node| node == original) {
-                result.detail = DiagnosticText::new(
-                    "Incomplete: the original selected instance remains; the chosen replacement/update was not established for all introducing paths",
+                    "Still failing: the selected replacement or updated instance has a current advisory",
                 );
                 return Ok(result);
             }
@@ -11469,7 +11548,11 @@ mod owner_projection {
                 );
             }
             let old_node = changed_nodes.len();
-            changed_nodes.push(projection.graph().nodes()[node].clone());
+            let original = &projection.graph().nodes()[node];
+            changed_nodes.push(DependencyInstance {
+                version: "1.1.0".into(),
+                ..original.clone()
+            });
             let mut edges = graph.edges().to_vec();
             edges.push(DependencyEdge {
                 parent: 0,
@@ -11480,6 +11563,83 @@ mod owner_projection {
                 target: None,
                 workspace_inherited: false,
             });
+            let unrelated = DependencyGraph::new(
+                provenance.clone(),
+                changed_nodes.clone(),
+                edges.clone(),
+                graph.roots().to_vec(),
+            )
+            .expect("Unrelated affected instance in another declaration slot");
+            let full_audit = match_advisories(&unrelated, &after, NOW + 3, || Ok(()))
+                .expect("Complete audit of both resolved versions");
+            assert!(full_audit.findings.iter().any(|finding| {
+                finding.evidence.package.version == "1.1.0"
+                    && finding.evidence.state == DependencyAdvisoryState::KnownAffectedDependency
+            }));
+            assert_eq!(
+                evaluate(
+                    &unrelated,
+                    &after,
+                    DoctorComparisonOutcome::VerifiedSelectedTarget,
+                    false,
+                )
+                .outcome,
+                DoctorComparisonOutcome::VerifiedSelectedTarget,
+                "Another affected resolved instance remains visible in its audit but cannot fail the selected upgrade"
+            );
+            let terminal = graph
+                .edges()
+                .iter()
+                .find(|edge| edge.child == node)
+                .expect("Selected resolved declaration");
+            let mut ambiguous_edges = graph.edges().to_vec();
+            ambiguous_edges.push(DependencyEdge {
+                child: old_node,
+                ..terminal.clone()
+            });
+            let ambiguous = DependencyGraph::new(
+                provenance.clone(),
+                changed_nodes.clone(),
+                ambiguous_edges,
+                graph.roots().to_vec(),
+            )
+            .expect("Two versions on the same introducing path");
+            assert_eq!(
+                evaluate(
+                    &ambiguous,
+                    &after,
+                    DoctorComparisonOutcome::VerifiedSelectedTarget,
+                    false,
+                )
+                .outcome,
+                DoctorComparisonOutcome::Incomplete,
+                "A matching candidate cannot clear a slot with ambiguous owner evidence"
+            );
+            let mut unrelated_candidate_edges = graph.edges().to_vec();
+            for edge in &mut unrelated_candidate_edges {
+                if edge.child == node {
+                    edge.alias = "different_declaration".into();
+                }
+            }
+            let unrelated_candidate = DependencyGraph::new(
+                provenance.clone(),
+                graph.nodes().to_vec(),
+                unrelated_candidate_edges,
+                graph.roots().to_vec(),
+            )
+            .expect("Exact candidate observed only on unrelated paths");
+            assert_eq!(
+                evaluate(
+                    &unrelated_candidate,
+                    &after,
+                    DoctorComparisonOutcome::VerifiedSelectedTarget,
+                    false,
+                )
+                .outcome,
+                DoctorComparisonOutcome::Incomplete,
+                "An exact candidate on an unrelated path cannot verify the selected upgrade"
+            );
+            changed_nodes[old_node] = original.clone();
             let remaining =
                 DependencyGraph::new(provenance, changed_nodes, edges, graph.roots().to_vec())
                     .expect("Remaining transitive version");
