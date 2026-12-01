@@ -133,6 +133,18 @@ impl SourceCheckInput {
         })
     }
 
+    async fn confirm_saved_bytes(
+        &self,
+        retained_root: &fs::ConfinedRoot,
+        expected: &[u8],
+    ) -> Result<()> {
+        ensure!(
+            self.read(retained_root).await? == expected,
+            "A selected source file changed during admission"
+        );
+        Ok(())
+    }
+
     async fn read(&self, retained_root: &fs::ConfinedRoot) -> Result<Vec<u8>> {
         Ok(self
             .filesystem
@@ -209,10 +221,7 @@ impl SourceCheckManifest {
             if !matches!(cancellation.try_recv(), Ok(None)) {
                 return Ok(None);
             }
-            ensure!(
-                input.read(&admitted_root).await? == *bytes,
-                "A selected source file changed during admission"
-            );
+            input.confirm_saved_bytes(&admitted_root, bytes).await?;
         }
         project.read_with(cx, |project, cx| {
             for input in &self.inputs {
@@ -224,7 +233,7 @@ impl SourceCheckManifest {
             return Ok(None);
         }
         let Some(reports) =
-            run_scanner(helper, payload, cancellation, cx.background_executor()).await?
+            run_scanner(helper, payload, &mut cancellation, cx.background_executor()).await?
         else {
             return Ok(None);
         };
@@ -240,7 +249,11 @@ impl SourceCheckManifest {
                 digest: Sha256::digest(bytes).into(),
                 admitted_root: admitted_root.clone(),
             };
-            result.validate_current(project, cx).await?;
+            let validation = result.validate_current(project, cx).await;
+            if !matches!(cancellation.try_recv(), Ok(None)) {
+                return Ok(None);
+            }
+            validation?;
             results.push(result);
         }
         // A later file can yield to a foreground edit while its disk evidence is checked.
@@ -351,11 +364,10 @@ impl SourceCheck {
 async fn run_scanner(
     path: PathBuf,
     payload: Vec<u8>,
-    mut cancellation: oneshot::Receiver<()>,
+    cancellation: &mut oneshot::Receiver<()>,
     executor: &gpui::BackgroundExecutor,
 ) -> Result<Option<Vec<ScannerFileReport>>> {
     use smol::process::{Command, Stdio};
-    use std::time::Duration;
 
     let mut child = Command::new(path)
         .env_clear()
@@ -365,9 +377,18 @@ async fn run_scanner(
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()?;
+    receive_scanner_report(&mut child, payload, cancellation, executor).await
+}
+
+async fn receive_scanner_report(
+    child: &mut smol::process::Child,
+    payload: Vec<u8>,
+    mut cancellation: &mut oneshot::Receiver<()>,
+    executor: &gpui::BackgroundExecutor,
+) -> Result<Option<Vec<ScannerFileReport>>> {
     let (report, timed_out) = {
-        let exchange = read_scanner(&mut child, payload).fuse();
-        let deadline = executor.timer(Duration::from_secs(60)).fuse();
+        let exchange = read_scanner(child, payload).fuse();
+        let deadline = executor.timer(std::time::Duration::from_secs(60)).fuse();
         futures::pin_mut!(exchange, deadline);
         futures::select_biased! {
             _ = cancellation => (None, false),
@@ -378,7 +399,7 @@ async fn run_scanner(
     if let Some(Ok(report)) = report {
         return Ok(Some(report));
     }
-    stop_scanner(&mut child, executor).await?;
+    stop_scanner(child, executor).await?;
     match report {
         Some(Err(error)) => Err(error),
         _ if timed_out => anyhow::bail!("The source check exceeded its deadline"),
@@ -449,6 +470,7 @@ async fn read_scanner(
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
+    use fs::Fs as _;
     use gpui::BorrowAppContext as _;
     use std::path::Path;
 
@@ -482,7 +504,7 @@ mod tests {
             .insert_symlink("/manifest/alias.rs", "/manifest/app.rs".into())
             .await;
         let project = Project::test_with_worktree_trust(
-            filesystem,
+            filesystem.clone(),
             [Path::new("/manifest"), Path::new("/other")],
             cx,
         )
@@ -506,12 +528,31 @@ mod tests {
                 SourceCheckManifest::admit(project, scope, paths, cx)
             })
         };
+        let manifest = admit(vec![rust.clone(), java.clone()]).expect("mixed manifest");
+        let [rust_input, java_input] = manifest.inputs.as_slice() else {
+            panic!("Expected a Rust and a Java source input");
+        };
+        let root = filesystem
+            .capture_confined_root(Path::new("/manifest"))
+            .await
+            .expect("contained project root");
+        let rust_bytes = rust_input.read(&root).await.expect("saved Rust bytes");
+        let java_bytes = java_input.read(&root).await.expect("saved Java bytes");
+        filesystem
+            .write(Path::new("/manifest/app.rs"), b"fn changed() {}")
+            .await
+            .expect("change saved Rust after the first read");
+        java_input
+            .confirm_saved_bytes(&root, &java_bytes)
+            .await
+            .expect("Java still matches the admitted bytes");
         assert_eq!(
-            admit(vec![rust.clone(), java.clone()])
-                .expect("mixed manifest")
-                .inputs
-                .len(),
-            2
+            rust_input
+                .confirm_saved_bytes(&root, &rust_bytes)
+                .await
+                .expect_err("The stale manifest must be refused")
+                .to_string(),
+            "A selected source file changed during admission"
         );
         assert!(admit(vec![rust.clone(), other]).is_err());
         assert!(admit(vec![rust.clone(), rust.clone()]).is_err());
@@ -579,15 +620,37 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn diagnostics_source_stop_observes_the_child_exit(cx: &mut gpui::TestAppContext) {
+    async fn diagnostics_source_cancellation_waits_for_the_child_exit(
+        cx: &mut gpui::TestAppContext,
+    ) {
         let mut child = smol::process::Command::new("/bin/sleep")
             .arg("60")
+            .stdin(smol::process::Stdio::piped())
+            .stdout(smol::process::Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .expect("start a disposable waiting child");
-        super::stop_scanner(&mut child, &cx.background_executor)
-            .await
-            .expect("stop and observe termination");
+        let (cancel, mut cancellation) = oneshot::channel();
+        // The child exit wakes from the OS process reaper.
+        smol::block_on(async {
+            let report = receive_scanner_report(
+                &mut child,
+                Vec::new(),
+                &mut cancellation,
+                &cx.background_executor,
+            );
+            futures::pin_mut!(report);
+            assert!(futures::poll!(&mut report).is_pending());
+            cancel.send(()).expect("cancel the in-flight exchange");
+            let deadline = smol::Timer::after(std::time::Duration::from_secs(5)).fuse();
+            futures::pin_mut!(deadline);
+            futures::select_biased! {
+                result = report.fuse() => {
+                    assert!(result.expect("stop and observe termination").is_none());
+                }
+                _ = deadline => panic!("The test child did not exit"),
+            }
+        });
         assert!(
             !child
                 .try_status()
