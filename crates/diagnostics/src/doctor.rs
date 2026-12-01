@@ -1300,7 +1300,7 @@ impl DoctorRepairBinding {
         format!("{:x}", digest.finalize())
     }
 
-    fn same_scope(&self, current: &Self) -> bool {
+    pub(crate) fn same_scope(&self, current: &Self) -> bool {
         self.project == current.project
             && self.directory == current.directory
             && self.host == current.host

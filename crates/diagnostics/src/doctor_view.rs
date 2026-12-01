@@ -1225,6 +1225,89 @@ impl DoctorView {
         }
     }
 
+    fn dependency_verification_selection(
+        &self,
+        binding: &crate::doctor::DoctorRepairBinding,
+        cx: &App,
+    ) -> anyhow::Result<crate::doctor::DoctorComparisonSnapshot> {
+        use crate::doctor::{DoctorInvestigationProblem, DoctorInvestigationScope};
+        if let Some(validation) = self.current_comparison.as_ref().filter(|validation| {
+            validation.selection().scope == DoctorInvestigationScope::Development
+                && validation.selection().problem == DoctorInvestigationProblem::Dependencies
+        }) {
+            return Ok(validation.clone());
+        }
+        let (_, selection, _, _) = self.investigation_selection(cx)?;
+        anyhow::ensure!(
+            selection.scope == DoctorInvestigationScope::Development
+                && selection.problem == DoctorInvestigationProblem::Dependencies,
+            "Select Project development / Dependencies and the relevant validation target"
+        );
+        let scope = self.report.as_ref().context("Collect the selected scope")?.scope.clone();
+        crate::doctor::DoctorInvestigation::new(selection, scope, binding.clone(), Self::now()?)?
+            .comparison_snapshot_at(&self.project, cx)
+    }
+
+    fn review_dependency_removal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_busy() {
+            return;
+        }
+        let prepared = (|| {
+            let projection = self.security.projection.clone().context("Inspect current resolved dependencies")?;
+            let node = self.security.selected.context("Select a resolved dependency")?;
+            let baseline = crate::doctor_dependencies::DoctorDependencyVerificationBaseline::capture_removal(
+                projection, node, Self::now()?, &self.project, cx,
+            )?;
+            let selected = baseline.removal_target().context("Selected dependency changed")?;
+            Ok::<_, anyhow::Error>((selected, baseline))
+        })();
+        let (selected, baseline) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                self.error = Some(DiagnosticText::new(error.to_string()));
+                cx.notify();
+                return;
+            }
+        };
+        let generation = self.generation;
+        let detail = format!(
+            "Record the current graph for {}. After reviewing your edit, collect the same resolved scope and choose Verify removal. This records a baseline and leaves project files untouched.",
+            selected.as_str(),
+        );
+        let response = window.prompt(
+            gpui::PromptLevel::Info, "Review dependency removal", Some(&detail),
+            &["Record baseline", "Cancel"], cx,
+        );
+        self.preparation = Some(cx.spawn(async move |this, cx| {
+            let response = response.await;
+            if let Err(error) = this.update(cx, |view, cx| {
+                view.preparation = None;
+                if view.generation == generation {
+                    match response {
+                        Ok(0) => match baseline.revalidate_baseline(&view.project, cx) {
+                            Ok(()) => {
+                                view.error = None;
+                                view.security.baseline = Some(baseline);
+                                view.security.verification = None;
+                                view.repair_status = Some(DiagnosticText::new(format!(
+                                    "Recorded removal baseline for {}. Review your edit and collect a fresh graph for the same scope.",
+                                    selected.as_str(),
+                                )));
+                            }
+                            Err(error) => view.error = Some(DiagnosticText::new(error.to_string())),
+                        },
+                        Ok(_) => {}
+                        Err(error) => log::debug!("Dependency removal prompt unavailable: {error}"),
+                    }
+                }
+                cx.notify();
+            }) {
+                log::debug!("Dependency removal view closed: {error}");
+            }
+        }));
+        cx.notify();
+    }
+
     #[cfg(feature = "agentic")]
     fn review_security_fix(
         &mut self,
@@ -1275,36 +1358,7 @@ impl DoctorView {
                 package.source = DependencySource::public_registry(package.ecosystem);
                 DoctorDependencyRepairProposal::replacement(projection, node, package)?
             };
-            let validation = if let Some(validation) =
-                self.current_comparison.as_ref().filter(|validation| {
-                    validation.selection().scope
-                        == crate::doctor::DoctorInvestigationScope::Development
-                        && validation.selection().problem
-                            == crate::doctor::DoctorInvestigationProblem::Dependencies
-                }) {
-                validation.clone()
-            } else {
-                let (_, selection, _, _) = self.investigation_selection(cx)?;
-                anyhow::ensure!(
-                    selection.scope == crate::doctor::DoctorInvestigationScope::Development
-                        && selection.problem
-                            == crate::doctor::DoctorInvestigationProblem::Dependencies,
-                    "Select Project development / Dependencies and the relevant validation target"
-                );
-                let scope = self
-                    .report
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("Collect the selected scope"))?
-                    .scope
-                    .clone();
-                crate::doctor::DoctorInvestigation::new(
-                    selection,
-                    scope,
-                    proposal.binding().clone(),
-                    Self::now()?,
-                )?
-                .comparison_snapshot_at(&self.project, cx)?
-            };
+            let validation = self.dependency_verification_selection(proposal.binding(), cx)?;
             let advisory = self.security.snapshot.as_ref().ok_or_else(|| {
                 anyhow::anyhow!(
                     "First review retained advisory evaluation to establish the security baseline"
@@ -1350,6 +1404,13 @@ impl DoctorView {
             let current = self.security.projection.clone().ok_or_else(|| {
                 anyhow::anyhow!("Inspect newly collected owner graph after the change")
             })?;
+            let (cancel, cancelled) = async_channel::bounded(1);
+            let now = Self::now()?;
+            if baseline.is_removal() {
+                return Ok::<_, anyhow::Error>((cancel, baseline.verify_removal_current(
+                    current, now, cancelled, &self.project, cx,
+                )));
+            }
             let tests = self.verification_comparison.clone().ok_or_else(|| {
                 anyhow::anyhow!(
                     "Select a fresh relevant after-change test result using the comparison controls"
@@ -1379,18 +1440,17 @@ impl DoctorView {
             #[cfg(not(feature = "agentic"))]
             let session_id = None;
             let change = crate::doctor::DoctorReviewedChange {
-                before_input: baseline.selection().input_identity.clone(),
+                before_input: baseline.selection().context("Select the reviewed dependency test baseline")?.input_identity.clone(),
                 after_input: tests.selection().input_identity.clone(),
                 description: DiagnosticText::new(description),
                 session_id,
             };
-            let (cancel, cancelled) = async_channel::bounded(1);
             let operation = baseline.verify_retained_current(
                 current,
                 tests,
                 evidence_id,
                 change,
-                Self::now()?,
+                now,
                 cancelled,
                 &self.project,
                 cx,
@@ -1406,7 +1466,7 @@ impl DoctorView {
                 let generation = self.generation;
                 self.repair_cancel = Some(cancel);
                 self.repair_status = Some(DiagnosticText::new(
-                    "Comparing selected current graph, retained advisories and relevant owner test observations; no command execution",
+                    "Checking the selected dependency against the current graph and relevant owner evidence",
                 ));
                 self.repair_task = Some(cx.spawn(async move |this, cx| {
                     let result = operation.await;
@@ -1415,8 +1475,9 @@ impl DoctorView {
                         if this.generation != generation { return; }
                         match result {
                             Ok(result) => {
+                                this.error = None;
                                 if let Some(report) = this.report.as_mut() {
-                                    if let Err(error) = report.push(result.report_check()) { this.error = Some(DiagnosticText::new(error.to_string())); }
+                                    if let Err(error) = report.record_observation(result.report_check()) { this.error = Some(DiagnosticText::new(error.to_string())); }
                                 }
                                 this.security.verification = Some(result); this.saved_generation = None;
                                 this.repair_status = Some(DiagnosticText::new("Observed selected verification. Save/export only its bounded summary; this is not proof the whole application is secure."));
@@ -2170,9 +2231,26 @@ impl DoctorView {
                 ),
             );
         }
-        controls = controls.child(Label::new("Before repair, select Project development / Dependencies and the relevant validation target in investigation controls. Current graph/advisory observations can establish the security baseline without a fabricated failed application test. Review the exact proposal and ordinary native changes/session. Afterwards collect a fresh resolved graph, explicitly rerun the same relevant tests, select their observed functional evidence and describe the reviewed change in comparison controls. Rust command exit alone remains incomplete; no unrelated test or model assertion proves a fix."))
-            .child(div().debug_selector(|| "doctor-security-verify".into()).child(Button::new("doctor-security-verify", "Compare current advisories and relevant after-change tests")
-                .disabled(busy || self.security.baseline.is_none() || !current).tab_index(0_isize).on_click(cx.listener(|this, _, _, cx| this.verify_security_fix(cx)))));
+        controls = controls.child(
+            Button::new("doctor-review-dependency-removal", "Review removal…")
+                .disabled(busy || !current || self.security.selected.is_none())
+                .tab_index(0_isize)
+                .on_click(cx.listener(|this, _, window, cx| this.review_dependency_removal(window, cx))),
+        );
+        let removal = self.security.baseline.as_ref().and_then(|baseline| baseline.removal_target());
+        let (instruction, verification_label) = if let Some(target) = removal {
+            (format!("Removal baseline for {}. Collect the same resolved scope after reviewing your edit.", target.as_str()), "Verify removal")
+        } else {
+            ("Before repair, select Project development / Dependencies and the relevant validation target. After the reviewed change, collect a fresh resolved graph and select the relevant after-change test evidence in comparison controls.".into(), "Verify selected dependency change")
+        };
+        controls = controls.child(Label::new(instruction)).child(
+            div().debug_selector(|| "doctor-security-verify".into()).child(
+                Button::new("doctor-security-verify", verification_label)
+                    .disabled(busy || self.security.baseline.is_none() || !current)
+                    .tab_index(0_isize)
+                    .on_click(cx.listener(|this, _, _, cx| this.verify_security_fix(cx))),
+            ),
+        );
         if let Some(result) = &self.security.verification {
             controls = controls.child(Label::new(format!(
                 "Selected verification {:?}: {}",

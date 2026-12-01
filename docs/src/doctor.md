@@ -60,6 +60,8 @@ Optional version lookup sends only the explicitly selected and confirmed public 
 
 Select a concrete compatible, breaking or replacement candidate for a NativeAgent repair proposal. Major/replacement choices require explicit selection and normal review. Verification requires fresh advisory matching against the changed resolved graph and relevant reviewed build/tests; an update command or unrelated tests cannot prove a security fix.
 
+For a manual removal, select a resolved dependency in Security, open **Dependency actions…**, then choose **Review removal…** to record the baseline. Review your edit, collect a fresh graph for the same scope and choose **Verify removal**. The dependency owner must establish complete coverage, and the selected coordinate must be absent. A verified removal records that absence. Run relevant tests separately to check application behavior. Partial Maven reports do not establish removal.
+
 ## Optional GitHub evidence and setup
 
 Explicitly select an existing `GITHUB_TOKEN` credential, expected account, GitHub.com repository and sources, then review the exact read-only requests. Existing Dependabot alerts, bot update PR candidates and code-scanning alerts/analyses retain source, timestamps, scanner/rule/version, reference/commit, coverage and relevance to the current checkout. Package/advisory or rule/location correlation preserves all occurrences and does not invent resolved versions, analysis coverage or exploitability.

@@ -9084,6 +9084,7 @@ pub use owner_projection::{
 #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
 mod owner_projection {
     use super::*;
+    use anyhow::Context as _;
     use crate::doctor::{
         DoctorInvestigationInputIdentity, DoctorRepairBinding, comparison_source_identity,
         project_repair_binding,
@@ -9096,6 +9097,7 @@ mod owner_projection {
         #[cfg(feature = "rust-tools")]
         Cargo {
             root: ProjectPath,
+            configuration: std::sync::Arc<project::cargo_workspace::CargoWorkspaceConfiguration>,
             revision: u64,
             fingerprint: u64,
             metadata: String,
@@ -9136,7 +9138,10 @@ mod owner_projection {
         fn same_dependency_owner(&self, other: &Self) -> bool {
             match (&self.owner, &other.owner) {
                 #[cfg(feature = "rust-tools")]
-                (OwnerRevision::Cargo { .. }, OwnerRevision::Cargo { .. }) => true,
+                (
+                    OwnerRevision::Cargo { configuration, .. },
+                    OwnerRevision::Cargo { configuration: other_configuration, .. },
+                ) => configuration == other_configuration,
                 #[cfg(feature = "jvm-tools")]
                 (
                     OwnerRevision::Jvm { format, .. },
@@ -9209,6 +9214,7 @@ mod owner_projection {
                 #[cfg(feature = "rust-tools")]
                 OwnerRevision::Cargo {
                     root,
+                    configuration,
                     revision,
                     fingerprint,
                     metadata,
@@ -9231,10 +9237,9 @@ mod owner_projection {
                             anyhow::anyhow!("Selected Cargo workspace is unavailable")
                         })?;
                     ensure!(
-                        workspace
-                            .dependency_graph
-                            .as_ref()
-                            .is_some_and(|graph| graph.metadata_identity == *metadata),
+                        &workspace.configuration == configuration.as_ref()
+                            && workspace.dependency_graph.as_ref()
+                                .is_some_and(|graph| graph.metadata_identity == *metadata),
                         "Selected Cargo resolution changed"
                     );
                 }
@@ -9306,6 +9311,7 @@ mod owner_projection {
                 inputs,
                 owner: OwnerRevision::Cargo {
                     root,
+                    configuration: std::sync::Arc::new(workspace.configuration.clone()),
                     revision: snapshot.revision,
                     fingerprint: snapshot.input_fingerprint,
                     metadata: resolved.metadata_identity.clone(),
@@ -9579,13 +9585,27 @@ mod owner_projection {
 
     #[derive(Clone)]
     pub struct DoctorDependencyVerificationBaseline {
-        proposal: DoctorDependencyRepairProposal,
+        projection: DoctorDependencyProjection,
+        node: usize,
+        observed_at: u64,
+        intent: DependencyVerificationIntent,
+    }
+
+    #[derive(Clone)]
+    enum DependencyVerificationIntent {
+        Advisory(DependencyAdvisoryVerification),
+        Removal,
+    }
+
+    #[derive(Clone)]
+    struct DependencyAdvisoryVerification {
         validation: crate::doctor::DoctorComparisonSnapshot,
-        advisory_revision: DependencyIdentity,
-        advisory_fetched_at: u64,
+        candidate: DependencyInstance,
+        catalog_only: bool,
+        revision: DependencyIdentity,
+        fetched_at: u64,
         dataset: AdvisoryDataset,
         affected: Vec<DiagnosticText>,
-        observed_at: u64,
         complete: bool,
     }
 
@@ -9594,9 +9614,8 @@ mod owner_projection {
         pub detail: DiagnosticText,
         pub before_graph: DependencyIdentity,
         pub after_graph: DependencyIdentity,
-        pub before_advisory: DependencyIdentity,
-        pub after_advisory: DependencyIdentity,
-        pub verification_evidence: uuid::Uuid,
+        advisory_revisions: Option<(DependencyIdentity, DependencyIdentity)>,
+        verification_evidence: Option<uuid::Uuid>,
         pub change: crate::doctor::DoctorReviewedChange,
         pub observed_at: u64,
     }
@@ -9610,18 +9629,22 @@ mod owner_projection {
                 DoctorComparisonOutcome::Incomplete => CheckOutcome::Warning,
                 DoctorComparisonOutcome::Cancelled => CheckOutcome::Cancelled,
             };
+            let advisory_evidence = self.advisory_revisions.as_ref().map_or_else(
+                String::new,
+                |(before, after)| format!(" Advisory revisions: {} / {}.", before.hex(), after.hex()),
+            );
+            let test_evidence = self.verification_evidence.map_or_else(String::new, |receipt| {
+                format!(" Relevant test receipt: {receipt}.")
+            });
             crate::doctor::DoctorCheck::new(
                 "doctor.dependency.verification",
                 "Selected dependency verification",
                 outcome,
                 &format!(
-                    "{} Before/after graph: {} / {}; advisory: {} / {}; relevant test receipt: {}; reviewed session: {}",
+                    "{} Before/after graph: {} / {}.{advisory_evidence}{test_evidence} Reviewed session: {}",
                     self.detail.as_str(),
                     self.before_graph.hex(),
                     self.after_graph.hex(),
-                    self.before_advisory.hex(),
-                    self.after_advisory.hex(),
-                    self.verification_evidence,
                     self.change
                         .session_id
                         .as_ref()
@@ -9681,8 +9704,78 @@ mod owner_projection {
     }
 
     impl DoctorDependencyVerificationBaseline {
-        pub fn selection(&self) -> &crate::doctor::DoctorInvestigationSelection {
-            self.validation.selection()
+        pub fn is_removal(&self) -> bool {
+            matches!(self.intent, DependencyVerificationIntent::Removal)
+        }
+
+        pub(crate) fn removal_target(&self) -> Option<DiagnosticText> {
+            if self.is_removal() {
+                self.projection.graph().nodes().get(self.node).map(|instance| {
+                    DiagnosticText::new(format!("{} {}", instance.name, instance.version))
+                })
+            } else {
+                None
+            }
+        }
+
+        pub fn selection(&self) -> Option<&crate::doctor::DoctorInvestigationSelection> {
+            match &self.intent {
+                DependencyVerificationIntent::Advisory(expected) => Some(expected.validation.selection()),
+                DependencyVerificationIntent::Removal => None,
+            }
+        }
+
+        fn validate_baseline(
+            projection: &DoctorDependencyProjection,
+            validation: &crate::doctor::DoctorComparisonSnapshot,
+            project: &Entity<Project>,
+            cx: &App,
+        ) -> Result<()> {
+            projection.revalidate(project, cx)?;
+            validation.verify_dependency_inputs_current(&projection.inputs, project, cx)?;
+            let selection = validation.selection();
+            selection.validate()?;
+            ensure!(
+                selection.scope == crate::doctor::DoctorInvestigationScope::Development
+                    && selection.problem == crate::doctor::DoctorInvestigationProblem::Dependencies,
+                "Select Project development / Dependencies and the relevant validation target before reviewing the change"
+            );
+            Ok(())
+        }
+
+        pub(crate) fn revalidate_baseline(&self, project: &Entity<Project>, cx: &App) -> Result<()> {
+            self.projection.revalidate(project, cx)
+        }
+
+        pub(crate) fn capture_removal(
+            projection: DoctorDependencyProjection,
+            node: usize,
+            observed_at: u64,
+            project: &Entity<Project>,
+            cx: &App,
+        ) -> Result<Self> {
+            projection.revalidate(project, cx)?;
+            ensure!(project.read(cx).is_local(), "Dependency removal verification requires the local owning host");
+            let graph = projection.graph();
+            ensure!(
+                graph.provenance().coverage == DependencyCoverage::Complete,
+                "The dependency owner did not establish complete resolved coverage for this scope"
+            );
+            ensure!(
+                !graph.roots().contains(&node),
+                "Select a resolved dependency, rather than a workspace root"
+            );
+            let paths = graph.introducing_paths(node)?;
+            ensure!(
+                !paths.truncated && !paths.cycle_observed,
+                "The owner did not establish the selected dependency's introducing paths"
+            );
+            Ok(Self {
+                projection,
+                node,
+                observed_at,
+                intent: DependencyVerificationIntent::Removal,
+            })
         }
 
         pub fn capture(
@@ -9693,19 +9786,7 @@ mod owner_projection {
             project: &Entity<Project>,
             cx: &App,
         ) -> Result<Self> {
-            proposal.revalidate(project, cx)?;
-            validation.verify_dependency_inputs_current(
-                &proposal.projection.inputs,
-                project,
-                cx,
-            )?;
-            let selection = validation.selection().clone();
-            selection.validate()?;
-            ensure!(
-                selection.scope == crate::doctor::DoctorInvestigationScope::Development
-                    && selection.problem == crate::doctor::DoctorInvestigationProblem::Dependencies,
-                "Select the live dependency inputs and relevant validation target before repair"
-            );
+            Self::validate_baseline(&proposal.projection, validation, project, cx)?;
             let original = proposal
                 .projection
                 .graph()
@@ -9749,14 +9830,19 @@ mod owner_projection {
                 && scan.freshness == AdvisoryFreshness::Fresh
                 && scan.upstream_freshness == Some(AdvisoryFreshness::Fresh);
             Ok(Self {
-                proposal,
-                validation: validation.clone(),
-                advisory_revision: scan.advisory_revision,
-                advisory_fetched_at: advisory.fetched_at,
-                dataset: advisory.dataset,
-                affected,
+                projection: proposal.projection,
+                node: proposal.node,
                 observed_at,
-                complete,
+                intent: DependencyVerificationIntent::Advisory(DependencyAdvisoryVerification {
+                    validation: validation.clone(),
+                    candidate: proposal.candidate,
+                    catalog_only: proposal.catalog_only,
+                    revision: scan.advisory_revision,
+                    fetched_at: advisory.fetched_at,
+                    dataset: advisory.dataset,
+                    affected,
+                    complete,
+                }),
             })
         }
 
@@ -9771,34 +9857,89 @@ mod owner_projection {
             project: &Entity<Project>,
             cx: &mut App,
         ) -> gpui::Task<Result<DoctorDependencyVerification>> {
+            self.verify_current(
+                current, Some((tests, evidence_id)), change, observed_at, cancelled, project, cx,
+            )
+        }
+
+        pub(crate) fn verify_removal_current(
+            &self,
+            current: DoctorDependencyProjection,
+            observed_at: u64,
+            cancelled: async_channel::Receiver<()>,
+            project: &Entity<Project>,
+            cx: &mut App,
+        ) -> gpui::Task<Result<DoctorDependencyVerification>> {
+            let change = crate::doctor::DoctorReviewedChange {
+                before_input: self.projection.inputs.clone(),
+                after_input: current.inputs.clone(),
+                description: DiagnosticText::new("Review of the selected dependency's absence from the resolved scope"),
+                session_id: None,
+            };
+            self.verify_current(current, None, change, observed_at, cancelled, project, cx)
+        }
+
+        fn verify_current(
+            &self,
+            current: DoctorDependencyProjection,
+            tests: Option<(crate::doctor::DoctorComparisonSnapshot, uuid::Uuid)>,
+            change: crate::doctor::DoctorReviewedChange,
+            observed_at: u64,
+            cancelled: async_channel::Receiver<()>,
+            project: &Entity<Project>,
+            cx: &mut App,
+        ) -> gpui::Task<Result<DoctorDependencyVerification>> {
             let baseline = self.clone();
             let project = project.clone();
             cx.spawn(async move |cx| {
+                use crate::doctor::DoctorComparisonOutcome;
                 let executor = cx.background_executor().clone();
                 let started = executor.now();
                 let cache = cx.update(|cx| {
                     current.revalidate(&project, cx)?;
-                    let previous = &baseline.proposal.projection;
-                    ensure!(current.audit_scope() == previous.audit_scope()
+                    let previous = &baseline.projection;
+                    ensure!(current.binding().same_scope(previous.binding())
+                        && current.audit_scope() == previous.audit_scope()
                         && current.same_dependency_owner(previous),
                         "Dependency verification requires the original owner, module and configuration");
-                    ensure!(project.read(cx).is_local(), "Remote advisory cache verification is unsupported; no local-host substitution");
-                    AdvisoryCache::for_local_project(project.read(cx))
+                    ensure!(project.read(cx).is_local(), "Remote dependency verification is unsupported; no local-host substitution");
+                    match &baseline.intent {
+                        DependencyVerificationIntent::Advisory(advisory) => Ok::<_, anyhow::Error>(Some((
+                            AdvisoryCache::for_local_project(project.read(cx))?, advisory.dataset,
+                        ))),
+                        DependencyVerificationIntent::Removal => Ok(None),
+                    }
                 })?;
-                let retained = cache.load(baseline.dataset, observed_at).await?;
-                ensure!(retained.problem.is_none(), "Retained advisory data is unavailable or incomplete; inspect cache status and explicitly review any refresh");
-                let advisory = retained.snapshot.ok_or_else(|| anyhow::anyhow!("Retained advisory data is absent; verification is incomplete, not no findings"))?;
-                let revision = retained.revision.ok_or_else(|| anyhow::anyhow!("Retained advisory revision is unavailable"))?;
-                let (functional, detail) = cx.update(|cx| {
+                let (advisory, revision) = if let Some((cache, dataset)) = &cache {
+                    let retained = cache.load(*dataset, observed_at).await?;
+                    ensure!(retained.problem.is_none(), "Retained advisory data is unavailable or incomplete; inspect cache status and explicitly review any refresh");
+                    let advisory = retained.snapshot.ok_or_else(|| anyhow::anyhow!("Retained advisory data is absent; verification is incomplete, not no findings"))?;
+                    let revision = retained.revision.ok_or_else(|| anyhow::anyhow!("Retained advisory revision is unavailable"))?;
+                    (Some(advisory), Some(revision))
+                } else {
+                    (None, None)
+                };
+                let validate_current = |cx: &App| {
                     current.revalidate(&project, cx)?;
-                    tests.verify_dependency_inputs_current(&current.inputs, &project, cx)?;
-                    tests.verify_dependency_change_current(&baseline.validation, &change, evidence_id, observed_at, &project, cx)
-                })?;
+                    match (&baseline.intent, &tests) {
+                        (DependencyVerificationIntent::Advisory(expected), Some((tests, evidence_id))) => {
+                            tests.verify_dependency_inputs_current(&current.inputs, &project, cx)?;
+                            tests.verify_dependency_change_current(&expected.validation, &change, *evidence_id, observed_at, &project, cx)
+                        }
+                        (DependencyVerificationIntent::Removal, None) => Ok((
+                            DoctorComparisonOutcome::VerifiedSelectedTarget,
+                            DiagnosticText::new("The current graph is bound to the selected dependency owner"),
+                        )),
+                        _ => anyhow::bail!("Select the owner evidence required by the reviewed change"),
+                    }
+                };
+                let (functional, detail) = cx.update(|cx| validate_current(cx))?;
+                let evidence_id = tests.as_ref().map(|(_, id)| *id);
                 let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(cancelled.is_closed() || !cancelled.is_empty()));
                 let matching_at = observed_at.saturating_add(executor.now().duration_since(started).as_secs());
                 let result = executor.spawn({
                     let baseline = baseline.clone(); let current = current.clone(); let stop = stop.clone(); let change = change.clone();
-                    async move { baseline.evaluate_guarded(current.graph(), &advisory, functional, detail, evidence_id, change, matching_at, &stop) }
+                    async move { baseline.evaluate_guarded(current.graph(), advisory.as_ref(), functional, detail, evidence_id, change, matching_at, &stop) }
                 });
                 let deadline = async {
                     futures::future::select(Box::pin(cancelled.recv()), Box::pin(executor.timer(std::time::Duration::from_secs(60)))).await
@@ -9814,18 +9955,17 @@ mod owner_projection {
                     }
                 };
                 let admission_at = observed_at.saturating_add(executor.now().duration_since(started).as_secs());
-                let latest = cache.load(baseline.dataset, admission_at).await?;
-                ensure!(latest.problem.is_none() && latest.revision.as_ref() == Some(&revision)
-                    && !cancelled.is_closed() && cancelled.is_empty(), "Advisory data changed or verification was cancelled before result admission; rerun the selected check");
-                ensure!(result.outcome != crate::doctor::DoctorComparisonOutcome::VerifiedSelectedTarget
-                    || latest.snapshot.as_ref().is_some_and(|snapshot| snapshot.freshness(admission_at) == AdvisoryFreshness::Fresh && snapshot.upstream_freshness(admission_at) == Some(AdvisoryFreshness::Fresh)),
-                    "Advisory publication/download data became stale before verification admission; result is incomplete");
-                cx.update(|cx| {
-                    current.revalidate(&project, cx)?;
-                    tests.verify_dependency_inputs_current(&current.inputs, &project, cx)?;
-                    tests.verify_dependency_change_current(&baseline.validation, &change, evidence_id, observed_at, &project, cx)?;
-                    Ok::<_, anyhow::Error>(())
-                })?;
+                if let Some((cache, dataset)) = &cache {
+                    let latest = cache.load(*dataset, admission_at).await?;
+                    ensure!(latest.problem.is_none() && latest.revision == revision,
+                        "Advisory data changed before result admission; rerun the selected check");
+                    ensure!(result.outcome != crate::doctor::DoctorComparisonOutcome::VerifiedSelectedTarget
+                        || latest.snapshot.as_ref().is_some_and(|snapshot| snapshot.freshness(admission_at) == AdvisoryFreshness::Fresh && snapshot.upstream_freshness(admission_at) == Some(AdvisoryFreshness::Fresh)),
+                        "Advisory publication/download data became stale before verification admission; result is incomplete");
+                }
+                ensure!(!cancelled.is_closed() && cancelled.is_empty(),
+                    "Dependency verification was cancelled before result admission; rerun the selected check");
+                cx.update(|cx| validate_current(cx))?;
                 result.observed_at = admission_at;
                 Ok(result)
             })
@@ -9846,10 +9986,10 @@ mod owner_projection {
             let cancelled = std::sync::atomic::AtomicBool::new(cancelled);
             self.evaluate_guarded(
                 current,
-                advisory,
+                Some(advisory),
                 functional,
                 functional_detail,
-                evidence_id,
+                Some(evidence_id),
                 change,
                 observed_at,
                 &cancelled,
@@ -9859,22 +9999,27 @@ mod owner_projection {
         fn evaluate_guarded(
             &self,
             current: &DependencyGraph,
-            advisory: &AdvisorySnapshot,
+            advisory: Option<&AdvisorySnapshot>,
             functional: crate::doctor::DoctorComparisonOutcome,
             functional_detail: DiagnosticText,
-            evidence_id: uuid::Uuid,
+            evidence_id: Option<uuid::Uuid>,
             change: crate::doctor::DoctorReviewedChange,
             observed_at: u64,
             cancelled: &std::sync::atomic::AtomicBool,
         ) -> Result<DoctorDependencyVerification> {
             use crate::doctor::DoctorComparisonOutcome as Outcome;
+            let advisory_revisions = match (&self.intent, advisory) {
+                (DependencyVerificationIntent::Advisory(expected), Some(advisory)) => {
+                    Some((expected.revision.clone(), advisory.identity()?))
+                }
+                _ => None,
+            };
             let mut result = DoctorDependencyVerification {
                 outcome: Outcome::Incomplete,
                 detail: functional_detail,
-                before_graph: self.proposal.projection.graph().identity(),
+                before_graph: self.projection.graph().identity(),
                 after_graph: current.identity(),
-                before_advisory: self.advisory_revision.clone(),
-                after_advisory: advisory.identity()?,
+                advisory_revisions,
                 verification_evidence: evidence_id,
                 change,
                 observed_at,
@@ -9892,43 +10037,79 @@ mod owner_projection {
                 result.outcome = functional;
                 return Ok(result);
             }
-            let before = self.proposal.projection.graph();
+            let before = self.projection.graph();
             let original = before
                 .nodes()
-                .get(self.proposal.node)
+                .get(self.node)
                 .ok_or_else(|| anyhow::anyhow!("Selected baseline instance disappeared"))?;
-            if advisory.dataset != self.dataset
-                || !self.complete
-                || self.proposal.catalog_only
-                || observed_at < self.observed_at
+            if observed_at < self.observed_at
                 || current.provenance().observed_at <= self.observed_at
                 || current.provenance().observed_at > observed_at
                 || current.provenance().host != before.provenance().host
                 || current.provenance().inputs == before.provenance().inputs
                 || current.identity() == before.identity()
                 || current.provenance().coverage != DependencyCoverage::Complete
-                || advisory.fetched_at < self.advisory_fetched_at
             {
                 result.detail = DiagnosticText::new(
-                    "Incomplete: baseline/current graph, advisory or artifact source is partial, stale, unchanged, catalog-only or belongs to another host",
+                    "Incomplete: the current resolved graph is partial, stale, unchanged or belongs to another host",
+                );
+                return Ok(result);
+            }
+            let DependencyVerificationIntent::Advisory(expected) = &self.intent else {
+                let roots = |graph: &'_ DependencyGraph| {
+                    graph.roots().iter().filter_map(|index| graph.nodes().get(*index)).cloned().collect::<BTreeSet<_>>()
+                };
+                if roots(before) != roots(current) {
+                    result.detail = DiagnosticText::new(
+                        "Incomplete: the workspace roots or their resolved configuration changed. Collect coverage for the original scope",
+                    );
+                    return Ok(result);
+                }
+                let present = current.nodes().iter().any(|node| {
+                    node.ecosystem == original.ecosystem
+                        && node.name == original.name
+                        && node.classifier == original.classifier
+                });
+                let selected = original.selected_label();
+                (result.outcome, result.detail) = if present {
+                    (Outcome::CriterionNotMet, DiagnosticText::new(format!(
+                        "Still resolved: {} or another version or origin of its coordinate remains in this scope",
+                        selected.as_str(),
+                    )))
+                } else {
+                    (Outcome::VerifiedSelectedTarget, DiagnosticText::new(format!(
+                        "Verified selected removal: {} is absent from the complete current owner graph. Application test results are separate evidence",
+                        selected.as_str(),
+                    )))
+                };
+                return Ok(result);
+            };
+            let advisory = advisory.context("Current retained advisory evidence is unavailable")?;
+            if advisory.dataset != expected.dataset
+                || !expected.complete
+                || expected.catalog_only
+                || advisory.fetched_at < expected.fetched_at
+            {
+                result.detail = DiagnosticText::new(
+                    "Incomplete: advisory or artifact source is partial, stale, catalog-only or from another ecosystem",
                 );
                 return Ok(result);
             }
             let Some(candidate_node) = current
                 .nodes()
                 .iter()
-                .position(|node| node == &self.proposal.candidate)
+                .position(|node| node == &expected.candidate)
             else {
                 result.detail = DiagnosticText::new(
                     "Incomplete: the exact selected candidate/source/classifier/configuration was not observed in the changed resolved graph",
                 );
                 return Ok(result);
             };
-            let previous_paths = before.introducing_paths(self.proposal.node)?;
+            let previous_paths = before.introducing_paths(self.node)?;
             let candidate_paths = current.introducing_paths(candidate_node)?;
             let renamed_terminal = (original.ecosystem == DependencyEcosystem::Maven
-                && original.name != self.proposal.candidate.name)
-                .then_some((original.name.as_str(), self.proposal.candidate.name.as_str()));
+                && original.name != expected.candidate.name)
+                .then_some((original.name.as_str(), expected.candidate.name.as_str()));
             if previous_paths.truncated
                 || previous_paths.cycle_observed
                 || candidate_paths.truncated
@@ -9964,7 +10145,7 @@ mod owner_projection {
                 );
                 return Ok(result);
             }
-            let selected = verification_slice(current, &self.proposal.candidate)?;
+            let selected = verification_slice(current, &expected.candidate)?;
             let scan = match_advisories(&selected, advisory, observed_at, || {
                 ensure!(
                     !cancelled.load(std::sync::atomic::Ordering::Acquire),
@@ -9997,10 +10178,10 @@ mod owner_projection {
                 );
                 return Ok(result);
             }
-            if original.name == self.proposal.candidate.name {
-                for identifier in &self.affected {
+            if original.name == expected.candidate.name {
+                for identifier in &expected.affected {
                     let finding = scan.findings.iter().find(|finding| {
-                        finding.evidence.package == self.proposal.candidate
+                        finding.evidence.package == expected.candidate
                             && &finding.evidence.identifier == identifier
                     });
                     let Some(finding) = finding else {
@@ -10013,7 +10194,7 @@ mod owner_projection {
                         advisory,
                         finding,
                         &original.version,
-                        &self.proposal.candidate.version,
+                        &expected.candidate.version,
                     )? {
                         result.detail = DiagnosticText::new(
                             "Incomplete: the selected advisory is withdrawn, unsupported or does not document this candidate as a fixed version",
@@ -10034,8 +10215,8 @@ mod owner_projection {
                 return Ok(result);
             }
             result.outcome = Outcome::VerifiedSelectedTarget;
-            result.detail = DiagnosticText::new(if original.name == self.proposal.candidate.name {
-                if self.affected.is_empty() {
+            result.detail = DiagnosticText::new(if original.name == expected.candidate.name {
+                if expected.affected.is_empty() {
                     "Verified selected update observation: exact candidate resolved, original instances removed, current selected-package advisory matching and relevant owner-observed tests. No findings is not proof of security; overall security, exploitability and general compatibility remain unknown"
                 } else {
                     "Verified selected dependency change: exact candidate resolved, original instances removed, current documented advisory fixes and relevant owner-observed tests. This establishes only selected observations, not application exploitability, overall security or general compatibility"
@@ -11263,6 +11444,80 @@ mod owner_projection {
 
         #[cfg(feature = "rust-tools")]
         #[gpui::test]
+        async fn doctor_dependency_verified_removal_requires_complete_current_owner_scope(
+            cx: &mut gpui::TestAppContext,
+        ) {
+            use crate::doctor::DoctorComparisonOutcome;
+            const NOW: u64 = 1_790_000_000;
+            let (project, directory, projection) = current_projection_fixture(cx).await;
+            let selected = projection.graph().nodes().iter()
+                .position(|package| package.name == "public-example")
+                .expect("Selected resolved dependency");
+            let baseline = cx.update(|cx| DoctorDependencyVerificationBaseline::capture_removal(
+                projection.clone(), selected, NOW, &project, cx,
+            )).expect("Review the current complete owner graph");
+
+            let filesystem = project.read_with(cx, |project, _| project.fs().clone());
+            filesystem.atomic_write(
+                std::path::PathBuf::from("/workspace/Cargo.toml"),
+                "[workspace]\nmembers = [\"member-one\", \"member-two\"]\nresolver = \"2\"\n# reviewed removal\n".to_owned(),
+            ).await.expect("Save the reviewed edit");
+            cx.run_until_parked();
+            assert!(cx.update(|cx| baseline.revalidate_baseline(&project, cx)).is_err());
+
+            let store = project.read_with(cx, |project, _| project.cargo_workspace_store().clone());
+            let manifest = ProjectPath {
+                worktree_id: directory.worktree_id,
+                path: RelPath::from_unix_str("Cargo.toml").expect("Manifest").into(),
+            };
+            let import = store.read_with(cx, |store, cx| {
+                store.prepare_reviewed_metadata_import(manifest, cx)
+            }).expect("Review the refreshed owner input");
+            import.preflight_filesystem(filesystem.as_ref()).await.expect("Current input preflight");
+            store.update(cx, |store, cx| store.admit_reviewed_metadata_import(
+                import,
+                include_bytes!("../../project/test_data/cargo_workspace/workspace-v1.json").to_vec(),
+                cx,
+            )).await.expect("Admit complete owner resolution after the edit");
+            let current = cx.update(|cx| DoctorDependencyProjection::cargo(
+                &project, directory.clone(), directory, 1, NOW + 2, cx,
+            )).expect("Read the refreshed owner graph");
+            let (_cancel, receiver) = async_channel::bounded(1);
+            let verified = cx.update(|cx| baseline.verify_removal_current(
+                current.clone(), NOW + 3, receiver, &project, cx,
+            )).await.expect("Current owner produced a removal receipt without an advisory cache");
+            assert_eq!(verified.outcome, DoctorComparisonOutcome::VerifiedSelectedTarget);
+            assert!(verified.detail.as_str().contains("public-example"));
+            assert_eq!(verified.after_graph, current.graph().identity());
+            assert!(verified.advisory_revisions.is_none());
+            assert!(verified.verification_evidence.is_none());
+
+            let mut excluded = current.clone();
+            excluded.graph.roots.truncate(1);
+            assert_ne!(excluded.graph.roots(), current.graph().roots());
+            let mut partial = current.clone();
+            partial.graph.provenance.coverage = DependencyCoverage::Partial;
+            let mut still_present = current;
+            let original = projection.graph().nodes().get(selected).expect("Reviewed instance");
+            still_present.graph.nodes.push(DependencyInstance {
+                version: "2.0.0".into(),
+                ..original.clone()
+            });
+            for (snapshot, expected) in [
+                (excluded, DoctorComparisonOutcome::Incomplete),
+                (partial, DoctorComparisonOutcome::Incomplete),
+                (still_present, DoctorComparisonOutcome::CriterionNotMet),
+            ] {
+                let (_cancel, receiver) = async_channel::bounded(1);
+                let receipt = cx.update(|cx| baseline.verify_removal_current(
+                    snapshot, NOW + 3, receiver, &project, cx,
+                )).await.expect("Inspectable verification outcome");
+                assert_eq!(receipt.outcome, expected, "{}", receipt.detail.as_str());
+            }
+        }
+
+        #[cfg(feature = "rust-tools")]
+        #[gpui::test]
         async fn doctor_dependency_verify_advisories_changed_graph_paths_freshness_and_receipts(
             cx: &mut gpui::TestAppContext,
         ) {
@@ -11342,8 +11597,11 @@ mod owner_projection {
                     )
                 })
                 .expect("Current baseline capture");
+            let DependencyVerificationIntent::Advisory(baseline_advisory) = &baseline.intent else {
+                panic!("Expected advisory verification evidence");
+            };
             assert_eq!(
-                baseline.affected,
+                baseline_advisory.affected,
                 vec![DiagnosticText::new("RUSTSEC-2026-0001")]
             );
             let mut changed_nodes = projection.graph().nodes().to_vec();
@@ -11702,14 +11960,15 @@ mod owner_projection {
                     NOW + 1,
                 );
                 let mut maven = baseline.clone();
-                maven.proposal.projection.graph = before;
-                maven.proposal.node = 0;
-                maven.proposal.candidate = candidate.clone();
-                maven.proposal.advisory_revision =
-                    Some(before_data.identity().expect("Before revision"));
-                maven.dataset = AdvisoryDataset::OsvMaven;
-                maven.advisory_revision = before_data.identity().expect("Before revision");
-                maven.affected = vec![DiagnosticText::new("GHSA-aaaa-bbbb-cccc")];
+                maven.projection.graph = before;
+                maven.node = 0;
+                maven.intent = DependencyVerificationIntent::Advisory(DependencyAdvisoryVerification {
+                    dataset: AdvisoryDataset::OsvMaven,
+                    revision: before_data.identity().expect("Before revision"),
+                    affected: vec![DiagnosticText::new("GHSA-aaaa-bbbb-cccc")],
+                    candidate: candidate.clone(),
+                    ..baseline_advisory.clone()
+                });
                 let evaluate = |graph: &DependencyGraph, dataset: &AdvisorySnapshot| {
                     maven
                         .evaluate(
@@ -11738,7 +11997,10 @@ mod owner_projection {
                 let unknown_graph =
                     DependencyGraph::new(after_provenance, vec![unknown.clone()], vec![], vec![0])
                         .expect("Unknown source graph");
-                maven.proposal.candidate = unknown;
+                let DependencyVerificationIntent::Advisory(maven_advisory) = &mut maven.intent else {
+                    panic!("Expected advisory verification evidence");
+                };
+                maven_advisory.candidate = unknown;
                 assert_eq!(
                     maven
                         .evaluate(
@@ -11755,7 +12017,10 @@ mod owner_projection {
                         .outcome,
                     DoctorComparisonOutcome::Incomplete
                 );
-                maven.proposal.catalog_only = true;
+                let DependencyVerificationIntent::Advisory(maven_advisory) = &mut maven.intent else {
+                    panic!("Expected advisory verification evidence");
+                };
+                maven_advisory.catalog_only = true;
                 assert_eq!(
                     maven
                         .evaluate(
