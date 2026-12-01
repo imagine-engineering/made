@@ -147,9 +147,8 @@ Production Linux tar archives require `LINUX_SIGNING_KEY`,
 `LINUX_SIGNING_KEY_PASSWORD`, and `LINUX_SIGNING_KEY_FINGERPRINT` for detached GPG
 archive signing. This is separate from OS application signing and DEB/RPM signing.
 
-Production release jobs explicitly require signing. Manual qualification
-without a release tag uses the same jobs in `release_prepare.yml`; unsigned
-qualification produces labelled development CI artifacts only. See
+**Release Copper** requires signing for macOS. A prerelease can include unsigned
+Windows and Linux packages for manual installation. See
 [product releases](./product-releases.md) for setup, verification and recovery.
 
 Credential values remain in the environment and GitHub secrets. Do not add

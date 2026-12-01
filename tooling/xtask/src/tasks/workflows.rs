@@ -119,6 +119,7 @@ enum WorkflowSource {
 struct WorkflowFile {
     source: WorkflowSource,
     r#type: WorkflowType,
+    yaml_renderer: Option<fn(&Workflow) -> Result<String>>,
 }
 
 impl WorkflowFile {
@@ -126,6 +127,7 @@ impl WorkflowFile {
         WorkflowFile {
             source: WorkflowSource::Contextless(f),
             r#type: WorkflowType::Zed,
+            yaml_renderer: None,
         }
     }
 
@@ -133,6 +135,7 @@ impl WorkflowFile {
         WorkflowFile {
             source: WorkflowSource::WithContext(f),
             r#type: WorkflowType::ExtensionCi,
+            yaml_renderer: None,
         }
     }
 
@@ -140,7 +143,13 @@ impl WorkflowFile {
         WorkflowFile {
             source: WorkflowSource::WithContext(f),
             r#type: WorkflowType::ExtensionsShared,
+            yaml_renderer: None,
         }
+    }
+
+    fn with_yaml_renderer(mut self, render: fn(&Workflow) -> Result<String>) -> Self {
+        self.yaml_renderer = Some(render);
+        self
     }
 
     fn workflow(&self, workflow_args: &GenerateWorkflowArgs) -> Workflow {
@@ -191,9 +200,13 @@ impl WorkflowFile {
 
         let workflow_path = workflow_folder.join(filename);
 
-        let content = workflow
-            .to_string()
-            .map_err(|e| anyhow::anyhow!("{:?}: {:?}", workflow_path, e))?;
+        let content = match self.yaml_renderer {
+            Some(render) => render(&workflow),
+            None => workflow
+                .to_string()
+                .map_err(|error| anyhow::anyhow!("{error:?}")),
+        }
+        .with_context(|| format!("failed to render {}", workflow_path.display()))?;
 
         let disclaimer = self.r#type.disclaimer(workflow_name);
 
@@ -221,7 +234,7 @@ fn workflow_files() -> impl IntoIterator<Item = WorkflowFile> {
         WorkflowFile::zed(hosted_collab_tests::hosted_collab_tests),
         WorkflowFile::zed(nix_build::nix_build),
         WorkflowFile::zed(publish_extension_cli::publish_extension_cli),
-        WorkflowFile::zed(release::release_prepare),
+        WorkflowFile::zed(release::release_copper).with_yaml_renderer(release::release_copper_yaml),
         WorkflowFile::zed(website_refresh::website_refresh),
         WorkflowFile::zed(release_nightly::release_nightly),
         WorkflowFile::zed(run_bundling::run_bundling),
@@ -342,7 +355,7 @@ mod tests {
             active_workflow_files,
             [
                 "hosted_collab_tests.yml",
-                "release_prepare.yml",
+                "release_copper.yml",
                 "run_tests.yml",
                 "website_refresh.yml"
             ]
