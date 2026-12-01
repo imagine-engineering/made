@@ -212,6 +212,8 @@ impl DoctorCheck {
             "Selected worktree's toolchain declaration"
         } else if identifier == "rust.selection" {
             "Project toolchain selection"
+        } else if identifier == "rust.required_components" {
+            "Local Rustup inventory for the declared channel"
         } else if identifier.contains("lsp") || identifier.starts_with("jvm.") {
             "Project language-server and imported-project owners"
         } else if identifier.contains("debug") {
@@ -6437,6 +6439,12 @@ pub fn collect_copper_checks(
         owner.active_toolchain(directory.clone(), language::LanguageName::new("Rust"), cx);
     let snapshot = worktree.read(cx).snapshot();
     let filesystem = owner.fs().clone();
+    let inventory_home = (observation.trusted == Some(true)
+        && std::env::var_os("RUSTUP_HOME").is_none()
+        && std::env::var_os("RUSTUP_OVERRIDE_HOST_TRIPLE").is_none())
+    .then(|| std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }))
+    .flatten()
+    .map(std::path::PathBuf::from);
     let project = project.downgrade();
     cx.spawn(async move |cx| {
         let selected_toolchain = selected_toolchain.await;
@@ -6462,10 +6470,25 @@ pub fn collect_copper_checks(
                 let source_path = project::ProjectPath { worktree_id: directory.worktree_id, path: path.into() };
                 let parsed = cx.background_spawn(async move {
                     let contents = read_confined_declaration(filesystem.as_ref(), &root_path, root_inode, &relative_path, (entry_inode, entry_mtime, entry_size), 32 * 1024).await?;
-                    project::cargo_workspace::parse_rust_toolchain(source_path, &contents)
+                    let toolchain = project::cargo_workspace::parse_rust_toolchain(source_path, &contents)?;
+                    let components = if toolchain.components.is_empty() {
+                        None
+                    } else {
+                        let result = match inventory_home {
+                            Some(home) => crate::doctor_install::observe_declared_components(
+                                filesystem.as_ref(), &home, &root_path, &toolchain,
+                            ).await,
+                            None => Err(anyhow::anyhow!("Trust and the default local Rustup inventory are required for this observation")),
+                        };
+                        Some(copper_required_components_check(&toolchain, result, observed_at))
+                    };
+                    Ok::<_, anyhow::Error>((toolchain, components))
                 }).await;
                 match parsed {
-                    Ok(toolchain) => copper_declaration_check(&toolchain, observed_at),
+                    Ok((toolchain, components)) => {
+                        checks.extend(components);
+                        copper_declaration_check(&toolchain, observed_at)
+                    }
                     Err(error) => DoctorCheck::new("rust.pin", "Rust toolchain declaration", CheckOutcome::Failed,
                         &format!("Toolchain declaration could not be inspected: {error}"), observed_at),
                 }
@@ -6475,8 +6498,9 @@ pub fn collect_copper_checks(
                 "No root pin file was observed. Ancestor configuration and installed manager defaults may determine the toolchain.", observed_at)
         };
         project.read_with(cx, |project, cx| {
-            ensure!(project.doctor_observation(directory.worktree_id, cx).host == DoctorExecutionHost::Local,
-                "The execution host changed during diagnosis");
+            let current_authority = project.doctor_observation(directory.worktree_id, cx);
+            ensure!(current_authority.host == DoctorExecutionHost::Local && current_authority.trusted == observation.trusted,
+                "The execution host or trust changed during diagnosis");
             let current = project.worktree_for_id(directory.worktree_id, cx).ok_or_else(|| anyhow::anyhow!("Selected worktree closed during diagnosis"))?;
             let current_snapshot = current.read(cx).snapshot();
             ensure!(snapshot.root_entry().map(|entry| (entry.id, entry.inode)) == current_snapshot.root_entry().map(|entry| (entry.id, entry.inode)), "Selected worktree root changed during diagnosis");
@@ -6492,6 +6516,39 @@ pub fn collect_copper_checks(
         checks.push(check);
         Ok(checks)
     })
+}
+
+#[cfg(feature = "rust-tools")]
+fn copper_required_components_check(
+    toolchain: &project::cargo_workspace::CargoToolchainModel,
+    result: Result<Vec<String>>,
+    observed_at: u64,
+) -> DoctorCheck {
+    let channel = toolchain.channel.as_deref().unwrap_or("unspecified");
+    let (outcome, detail) = match result {
+        Ok(missing) if missing.is_empty() => (
+            CheckOutcome::Ready,
+            format!("The local Rustup inventory for {channel} records all declared components. Compiler execution is a separate check."),
+        ),
+        Ok(missing) => (
+            CheckOutcome::Blocked,
+            format!("Missing from the local Rustup inventory for {channel}: {}.", missing.join(", ")),
+        ),
+        Err(error) => (
+            CheckOutcome::Untested,
+            format!("Declared channel {channel}. Rustup component inventory could not be verified: {error}"),
+        ),
+    };
+    let mut check = DoctorCheck::new(
+        "rust.required_components", "Declared Rust components", outcome, &detail, observed_at,
+    );
+    if outcome == CheckOutcome::Blocked {
+        check.remedy = Some(DiagnosticText::new(
+            "Open the declaration to review the required components. Installation is a separate Rustup action.",
+        ));
+    }
+    check.owner_link = Some(ProjectCheckOwnerLink::Declaration(toolchain.source_path.clone()));
+    check
 }
 
 #[cfg(feature = "rust-tools")]

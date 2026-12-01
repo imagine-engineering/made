@@ -36,6 +36,8 @@ Product checks include project trust, provider/model availability, MCP and plugi
 
 Rust checks include effective toolchain, declared components/targets, Cargo workspace evidence, rust-analyzer and reached build/test/debug failures. JVM checks distinguish the language-server JDK, build/test JDK and target compatibility, JAVA_HOME, Java/Kotlin providers, wrappers, project import and observed test/debug outcomes. Observed metadata is not proof of application correctness.
 
+For a trusted local Rust project with an exact release or dated channel pin, **Declared Rust components** compares the declaration with that channel's bounded inventory in the default user Rustup directory. A missing entry identifies the affected component and links to the declaration. Custom inventories and moving channels remain unverified. Collecting this check starts no manager, install, compiler or network operation.
+
 Installation uses only supported, already installed user-scoped rustup, mise Java or SDKMAN managers with exact reviewed packages, sources and destinations. Unknown manager versions/configuration remain blocked. SDKMAN official hook execution is disclosed, and first-default creation needs a separate approval. Doctor does not bootstrap managers, elevate privileges, change project pins or silently change defaults/JAVA_HOME. Application restart uses the normal save/shutdown flow; owned remote-server restart requires exclusive idle authority. OS, Docker-engine and arbitrary service restarts are excluded.
 
 ## Investigate a developed application
