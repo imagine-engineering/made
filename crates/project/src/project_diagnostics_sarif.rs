@@ -147,21 +147,28 @@ fn parse_report(bytes: &[u8]) -> Result<Vec<ImportedFinding>> {
         .collect()
 }
 
-pub fn export_source_report(report: &SourceCheck) -> Result<String> {
-    let path = report
-        .path
-        .path
-        .as_std_path()
-        .to_str()
-        .context("The source path is not UTF-8")?;
-    ensure!(
-        safe_relative_uri(path),
-        "The selected source path cannot be exported as SARIF"
-    );
-    let findings: Vec<_> = report
-        .findings
-        .iter()
-        .map(|finding| {
+pub fn export_source_reports<'a>(
+    reports: impl IntoIterator<Item = &'a SourceCheck>,
+) -> Result<String> {
+    let mut findings = Vec::new();
+    let mut complete = true;
+    for report in reports {
+        complete &= report.complete;
+        let path = report
+            .path
+            .path
+            .as_std_path()
+            .to_str()
+            .context("The source path is not UTF-8")?;
+        ensure!(
+            safe_relative_uri(path),
+            "A selected source path cannot be exported as SARIF"
+        );
+        ensure!(
+            report.findings.len() <= MAX_RESULTS - findings.len(),
+            "The exported SARIF would exceed the result limit. Check a smaller selection before exporting."
+        );
+        findings.extend(report.findings.iter().map(|finding| {
             json!({
                 "ruleId": finding.rule,
                 "message": {"text": finding.message},
@@ -170,13 +177,13 @@ pub fn export_source_report(report: &SourceCheck) -> Result<String> {
                     "region": {"startLine": finding.line},
                 }}],
             })
-        })
-        .collect();
+        }));
+    }
     let output = serde_json::to_string_pretty(&json!({
         "version": "2.1.0",
         "runs": [{
             "tool": {"driver": {"name": "Made Project Diagnostics"}},
-            "properties": {"complete": report.complete},
+            "properties": {"complete": complete},
             "results": findings,
         }],
     }))?;

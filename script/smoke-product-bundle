@@ -31,6 +31,39 @@ def check_launch(cli, editor, plan, version):
     run([str(editor), "--help"], capture_output=True)
 
 
+def check_project_diagnostics(application, product, target):
+    helper = application / "Contents/MacOS/made-project-diagnostics-scanner"
+    notices = application / "Contents/Resources/licenses/project-diagnostics-scanner"
+    expected = product in ("rust", "jvm") and target == "aarch64-apple-darwin"
+    if not expected:
+        if helper.exists() or helper.is_symlink() or notices.exists():
+            raise RuntimeError("Project Diagnostics scanner is packaged for an unsupported target")
+        return
+    if not helper.is_file() or helper.is_symlink():
+        raise RuntimeError("Packaged Project Diagnostics scanner is missing or is a link")
+    run(["codesign", "--verify", "--strict", str(helper)])
+    run(["lipo", "-verify_arch", "arm64", str(helper)])
+    for name in ("NOTICE.md", "FOXGUARD-LICENSE-MIT", "THIRD-PARTY-LICENSES.md"):
+        source = Path("third_party/project-diagnostics-scanner") / name
+        notice = notices / name
+        if not notice.is_file() or notice.read_bytes() != source.read_bytes():
+            raise RuntimeError(f"Packaged scanner notice differs: {name}")
+
+    request = [
+        {"language": "rust", "source": "fn main() {}"},
+        {"language": "java", "source": "class Smoke {}"},
+    ]
+    output = run(
+        [str(helper)], input=json.dumps(request), capture_output=True, env={}, cwd="/"
+    ).stdout
+    handshake, _, response = output.partition("\n")
+    if handshake != "MADE-DIAGNOSTICS 2" or json.loads(response) != [
+        {"index": 0, "complete": True, "findings": []},
+        {"index": 1, "complete": True, "findings": []},
+    ]:
+        raise RuntimeError("Packaged Project Diagnostics scanner failed its contained manifest check")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--product", required=True)
@@ -147,6 +180,7 @@ def main():
                 macos_verification = {"application": json.loads(app_evidence.read_text()),
                                       "dmg": json.loads(dmg_evidence.read_text())}
             run(["codesign", "--verify", "--deep", "--strict", str(application)])
+            check_project_diagnostics(application, arguments.product, arguments.target)
             git_launcher = application / "Contents/Resources/git/launch-git"
             git_environment = dict(os.environ)
             for name in ("GIT_EXEC_PATH", "GIT_TEMPLATE_DIR"):

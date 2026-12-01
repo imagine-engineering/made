@@ -13,9 +13,9 @@ attribution and permission notice are in [FOXGUARD-LICENSE-MIT](FOXGUARD-LICENSE
 | `java/no-weak-crypto` | `rules::java_primitives::WeakCipher` |
 
 The helper calls the pinned library parser and these two rules through its
-in-memory API after entering the macOS sandbox. The project sends selected
-saved source bytes over a pipe. The output contains a rule ID, range and
-static message. The adapter discards Foxguard's snippets and dynamic descriptions.
+in-memory API after entering the macOS sandbox. The project sends a bounded
+manifest of selected saved source bytes and languages over a pipe. The helper
+returns file indices, per-file coverage, rule IDs, ranges and static messages. The adapter discards Foxguard's snippets and dynamic descriptions.
 
 The independent [helper lockfile](../../crates/project_diagnostics_scanner/Cargo.lock)
 pins the scanner build, including Tree-sitter 0.25.10 and the Rust and Java

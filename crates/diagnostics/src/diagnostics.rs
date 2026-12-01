@@ -84,7 +84,14 @@ actions!(
 pub struct OpenDependencyAudit {
     worktree: u64,
     root: String,
-    dependency: String,
+    selection: Option<DependencyAuditSelection>,
+}
+
+#[derive(Clone, PartialEq, serde::Deserialize, schemars::JsonSchema)]
+#[serde(tag = "owner", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum DependencyAuditSelection {
+    Cargo { revision: String, node: String },
+    Maven { server: usize, generation: u64, node: String },
 }
 
 fn project_diagnostics_preview_available(workspace: &Workspace, cx: &App) -> bool {
@@ -676,7 +683,7 @@ impl ProjectDiagnosticsEditor {
                                 worktree_id,
                                 path: Arc::from(root),
                             },
-                            &action.dependency,
+                            action.selection.clone(),
                             cx,
                         );
                     });

@@ -4614,25 +4614,23 @@ impl DependenciesPanel {
                     let GraphQueryTarget::Maven(pom) = &selection.target else {
                         return None;
                     };
-                    let graph =
+                    let receipt =
                         current_dependency_graph_receipt(self.project.read(cx), &selection, cx)?;
-                    let DependencyGraphRevision::Maven(graph) = &graph.graph else {
+                    if receipt.selection != selection {
                         return None;
-                    };
-                    let graph = graph.upgrade()?;
-                    let node = graph.nodes.iter().find(|node| node.id == id)?;
-                    let component = graph
-                        .components
-                        .iter()
-                        .find(|component| component.id == node.component)?;
+                    }
                     let root = pom
                         .path
                         .parent()
                         .unwrap_or(util::rel_path::RelPath::empty());
                     cx.build_action("diagnostics::OpenDependencyAudit", Some(serde_json::json!({
-                    "worktree": pom.worktree_id.to_proto(), "root": root.as_unix_str(),
-                    "dependency": format!("{}:{}", component.group_id, component.artifact_id),
-                }))).log_err()
+                        "worktree": pom.worktree_id.to_proto(),
+                        "root": root.as_unix_str(),
+                        "selection": {
+                            "owner": "maven", "server": selection.server_id.0,
+                            "generation": selection.generation, "node": id,
+                        },
+                    }))).log_err()
                 })
             } else {
                 None

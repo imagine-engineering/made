@@ -18,9 +18,9 @@ use project::{
     Project, ProjectPath,
     cargo_workspace::{
         CargoConfigurationDiagnosticCategory, CargoDependencyKind, CargoDependencySourceKind,
-        CargoFeatureEnabled, CargoHostCompilerStatus, CargoPackageModel, CargoProfileOrigin,
+        CargoDependencyGraphNode, CargoFeatureEnabled, CargoHostCompilerStatus, CargoPackageModel, CargoProfileOrigin,
         CargoSnapshotCompleteness, CargoTargetConfiguration, CargoTargetKind, CargoToolchainFormat,
-        CargoWorkspaceConfiguration, CargoWorkspaceSnapshot,
+        CargoWorkspaceConfiguration, CargoWorkspaceModel, CargoWorkspaceSnapshot, cargo_evidence_identity,
     },
     cargo_workspace_store::{CargoWorkspaceRemoteError, CargoWorkspaceRemoteErrorKind},
 };
@@ -81,7 +81,17 @@ impl Default for CargoActiveConfiguration {
 pub struct CargoTreeProvider {
     navigation: HashMap<LanguageToolNodeId, ProjectPath>,
     action_selections: HashMap<LanguageToolNodeId, CargoActionSelection>,
-    audit_targets: HashMap<LanguageToolNodeId, (ProjectPath, String)>,
+    audit_targets: HashMap<LanguageToolNodeId, CargoAuditTarget>,
+}
+
+struct CargoAuditTarget {
+    root: ProjectPath,
+    occurrence: Option<CargoAuditOccurrence>,
+}
+
+struct CargoAuditOccurrence {
+    revision: String,
+    node: String,
 }
 
 impl CargoTreeProvider {
@@ -139,7 +149,7 @@ impl CargoTreeProvider {
                     package,
                     &mut navigation,
                     &mut action_selections,
-                    &workspace.key.root,
+                    workspace,
                     &mut audit_targets,
                 ));
             }
@@ -646,8 +656,8 @@ fn package_node(
     package: &CargoPackageModel,
     navigation: &mut HashMap<LanguageToolNodeId, ProjectPath>,
     action_selections: &mut HashMap<LanguageToolNodeId, CargoActionSelection>,
-    workspace_root: &ProjectPath,
-    audit_targets: &mut HashMap<LanguageToolNodeId, (ProjectPath, String)>,
+    workspace: &CargoWorkspaceModel,
+    audit_targets: &mut HashMap<LanguageToolNodeId, CargoAuditTarget>,
 ) -> LanguageToolNode {
     let package_id = id(&format!(
         "{}:member:{}",
@@ -768,6 +778,21 @@ fn package_node(
         ));
     }
     if !package.dependencies.is_empty() {
+        let mut graph_nodes = HashMap::<_, Vec<&CargoDependencyGraphNode>>::new();
+        let graph = workspace.dependency_graph.as_ref();
+        if let Some(graph) = graph {
+            let parent = cargo_evidence_identity(package.id.as_bytes());
+            if let Some(parent) = graph.nodes.iter().position(|node| node.identity == parent) {
+                for edge in graph.edges.iter().filter(|edge| edge.parent as usize == parent) {
+                    if let Some(node) = graph.nodes.get(edge.child as usize) {
+                        graph_nodes
+                            .entry((edge.alias.as_str(), edge.kind, edge.target.as_deref()))
+                            .or_default()
+                            .push(node);
+                    }
+                }
+            }
+        }
         let mut groups = Vec::new();
         for (kind, label) in [
             (CargoDependencyKind::Normal, "Normal"),
@@ -797,16 +822,38 @@ fn package_node(
                         .or_else(|| dependency.local_manifest.clone())
                         .unwrap_or_else(|| package.manifest_path.clone());
                     navigation.insert(dependency_id.clone(), navigation_path);
-                    audit_targets.insert(
-                        dependency_id.clone(),
-                        (
-                            workspace_root.clone(),
-                            dependency
-                                .resolved_name
-                                .clone()
-                                .unwrap_or_else(|| dependency.declaration_name.clone()),
-                        ),
-                    );
+                    let alias = display_name.replace('-', "_");
+                    let nodes = graph_nodes.get(&(alias.as_str(), kind, dependency.target.as_deref()))
+                        .map(Vec::as_slice).unwrap_or(&[]);
+                    let target = |node: Option<&CargoDependencyGraphNode>| CargoAuditTarget {
+                        root: workspace.key.root.clone(),
+                        occurrence: node.zip(graph).map(|(node, graph)| CargoAuditOccurrence {
+                            revision: graph.metadata_identity.clone(),
+                            node: node.identity.clone(),
+                        }),
+                    };
+                    let declared_occurrence = match nodes {
+                        [node] if !dependency.resolution_truncated => Some(*node),
+                        _ => None,
+                    };
+                    audit_targets.insert(dependency_id.clone(), target(declared_occurrence));
+                    for (index, resolved) in dependency.resolved_instances.iter().enumerate() {
+                        let mut matches = nodes.iter().filter(|node| {
+                            node.name == resolved.name
+                                && node.version == resolved.version
+                                && node.source_kind == resolved.source_kind
+                                && node.enabled_features == resolved.enabled_features
+                                && node.workspace_manifest == resolved.workspace_member
+                        });
+                        if let Some(node) = matches.next()
+                            && matches.next().is_none()
+                        {
+                            audit_targets.insert(
+                                crate::dependency_insight::resolved_dependency_row_id(&dependency_id, index),
+                                target(Some(node)),
+                            );
+                        }
+                    }
                     let mut annotations = vec![dependency.version_requirement.clone()];
                     annotations.push(
                         match dependency.source_kind {
@@ -2045,9 +2092,14 @@ impl CargoPanel {
             })
             .unwrap_or_default();
         let audit_action = if cx.has_flag::<feature_flags::ProjectDiagnosticsPreview>() {
-            self.host.selected().and_then(|id| self.provider.audit_targets.get(id)).and_then(|(root, dependency)| {
+            self.host.selected().and_then(|id| self.provider.audit_targets.get(id)).and_then(|target| {
+                let selection = target.occurrence.as_ref().map(|location| serde_json::json!({
+                    "owner": "cargo", "revision": location.revision, "node": location.node,
+                }));
                 cx.build_action("diagnostics::OpenDependencyAudit", Some(serde_json::json!({
-                    "worktree": root.worktree_id.to_proto(), "root": root.path.as_unix_str(), "dependency": dependency,
+                    "worktree": target.root.worktree_id.to_proto(),
+                    "root": target.root.path.as_unix_str(),
+                    "selection": selection,
                 }))).log_err()
             })
         } else {
@@ -2598,6 +2650,64 @@ mod tests {
                     }],
                 }],
             }],
+        }
+    }
+
+    #[test]
+    fn diagnostics_cargo_handoff_uses_the_declaring_edge_and_resolved_revision() {
+        use project::cargo_workspace::{CargoDependencyGraph, CargoDependencyGraphEdge};
+        let mut snapshot = snapshot();
+        let workspace = snapshot.workspaces.first_mut().expect("workspace");
+        let member = workspace.members.first().expect("member");
+        let make_dependency = |version: &str| CargoDependencyGraphNode {
+            identity: cargo_evidence_identity(version.as_bytes()),
+            name: "serde".into(),
+            version: version.into(),
+            source_kind: CargoDependencySourceKind::Registry,
+            source_identity: cargo_evidence_identity(b"registry+https://github.com/rust-lang/crates.io-index"),
+            crates_io: true,
+            workspace_manifest: None,
+            enabled_features: vec!["derive".into()],
+            lock_status: CargoDependencyLockStatus::Locked,
+        };
+        let expected = make_dependency("1.0.0");
+        let second = make_dependency("2.0.0");
+        let revision = cargo_evidence_identity(b"fixture-revision");
+        let edge = CargoDependencyGraphEdge {
+            parent: 0, child: 1, alias: "serde".into(), kind: CargoDependencyKind::Normal,
+            target: None, version_requirement: Some("^1".into()), workspace_inherited: false,
+        };
+        workspace.dependency_graph = Some(CargoDependencyGraph {
+            format_version: 1,
+            metadata_identity: revision.clone(),
+            lock_identity: None,
+            roots: vec![0],
+            nodes: vec![
+                CargoDependencyGraphNode {
+                    identity: cargo_evidence_identity(member.id.as_bytes()),
+                    name: member.name.clone(),
+                    version: member.version.clone(),
+                    source_kind: CargoDependencySourceKind::Path,
+                    source_identity: cargo_evidence_identity(b"workspace"),
+                    crates_io: false,
+                    workspace_manifest: Some(member.manifest_path.clone()),
+                    enabled_features: Vec::new(),
+                    lock_status: CargoDependencyLockStatus::Unknown,
+                },
+                expected.clone(),
+                second,
+            ],
+            edges: vec![edge.clone(), CargoDependencyGraphEdge {
+                child: 2, target: Some("cfg(unix)".into()), ..edge
+            }],
+            completeness: CargoSnapshotCompleteness::Complete,
+        });
+        let (_, provider) = CargoTreeProvider::project(&snapshot);
+        assert_eq!(provider.audit_targets.len(), 2);
+        for target in provider.audit_targets.values() {
+            let occurrence = target.occurrence.as_ref().expect("exact resolved occurrence");
+            assert_eq!(occurrence.revision, revision);
+            assert_eq!(occurrence.node, expected.identity);
         }
     }
 

@@ -9124,6 +9124,54 @@ mod owner_projection {
             &self.binding
         }
 
+        pub(crate) fn audit_occurrence(
+            &self,
+            selection: &crate::DependencyAuditSelection,
+            project: &Entity<Project>,
+            cx: &App,
+        ) -> Option<usize> {
+            use crate::DependencyAuditSelection;
+            self.revalidate(project, cx).ok()?;
+            match (&self.owner, selection) {
+                #[cfg(feature = "rust-tools")]
+                (OwnerRevision::Cargo { root, metadata, .. }, DependencyAuditSelection::Cargo { revision, node })
+                    if revision == metadata =>
+                {
+                    let store = project.read(cx).cargo_workspace_store().read(cx);
+                    let (snapshot, true) = store.cached_snapshot(cx)? else { return None };
+                    let workspace = snapshot.workspaces.iter().find(|workspace| workspace.key.root == *root)?;
+                    let graph = workspace.dependency_graph.as_ref()?;
+                    graph.nodes.iter().position(|candidate| candidate.identity == *node)
+                }
+                #[cfg(feature = "jvm-tools")]
+                (OwnerRevision::Jvm { root, format, .. }, DependencyAuditSelection::Maven { server, generation, node })
+                    if *format == project::jvm_project::JvmReviewedDependencyFormat::MavenSelectedTree =>
+                {
+                    let store = project.read(cx).lsp_store().read(cx);
+                    let (snapshot, true) = store.jdtls_project_snapshot(root.worktree_id)? else { return None };
+                    if snapshot.server_id.0 != *server || snapshot.generation != *generation {
+                        return None;
+                    }
+                    let graph = snapshot.projects.iter().find_map(|module| {
+                        let maven = module.maven.as_ref()?;
+                        let parent = maven.pom.path.parent().unwrap_or(util::rel_path::RelPath::empty());
+                        (maven.pom.worktree_id == root.worktree_id && parent == root.path.as_ref())
+                            .then_some(maven.dependency_graph.as_ref()?)
+                    })?;
+                    let selected_node = graph.nodes.iter().find(|candidate| candidate.id == *node)?;
+                    let component = graph.components.iter().find(|component| component.id == selected_node.component)?;
+                    if selected_node.id != graph.root_node && !graph.edges.iter().any(|edge| {
+                        !edge.omitted && edge.target_node == selected_node.id && edge.selected_node == selected_node.id
+                    }) {
+                        return None;
+                    }
+                    let reviewed = store.reviewed_jvm_dependency_snapshot(root, format, cx)?;
+                    unique_maven_audit_occurrence(component, &reviewed.nodes)
+                }
+                _ => None,
+            }
+        }
+
         pub fn revalidate(&self, project: &Entity<Project>, cx: &App) -> Result<()> {
             self.binding.revalidate_project(project, cx)?;
             ensure_saved_inputs(project, self.binding.directory(), cx)?;
@@ -10074,6 +10122,23 @@ mod owner_projection {
     }
 
     #[cfg(feature = "jvm-tools")]
+    fn unique_maven_audit_occurrence(
+        selected: &project::jvm_project::MavenDependencyComponent,
+        nodes: &[project::jvm_project::JvmDependencyNode],
+    ) -> Option<usize> {
+        let mut matches = nodes.iter().enumerate().filter_map(|(index, candidate)| {
+            (candidate.group_id == selected.group_id
+                && candidate.artifact_id == selected.artifact_id
+                && candidate.version == selected.version
+                && candidate.artifact_type.as_deref() == Some(selected.extension.as_str())
+                && candidate.classifier.as_deref().unwrap_or("") == selected.classifier)
+                .then_some(index)
+        });
+        let only = matches.next()?;
+        matches.next().is_none().then_some(only)
+    }
+
+    #[cfg(feature = "jvm-tools")]
     fn project_jvm(
         resolved: &project::jvm_project::JvmDependencyGraph,
         mut provenance: DependencyProvenance,
@@ -10097,10 +10162,17 @@ mod owner_projection {
             "{:?}:{:?}:{}",
             resolved.module_root, resolved.build_system, resolved.configuration
         );
+        let mut scopes = vec![BTreeSet::new(); resolved.nodes.len()];
+        for edge in &resolved.edges {
+            if let Some(scopes) = scopes.get_mut(edge.child as usize) {
+                scopes.insert(edge.scope.as_str());
+            }
+        }
         let nodes = resolved
             .nodes
             .iter()
-            .map(|node| {
+            .zip(scopes)
+            .map(|(node, scopes)| {
                 let name = if node.group_id.is_empty() {
                     node.artifact_id.clone()
                 } else {
@@ -10129,7 +10201,8 @@ mod owner_projection {
                         std::iter::once(context.clone())
                             .chain(node.project_path.iter().cloned())
                             .chain(node.artifact_type.iter().cloned())
-                            .chain(variants),
+                            .chain(variants)
+                            .chain(scopes.into_iter().map(|scope| format!("scope:{scope}"))),
                     )?,
                 })
             })
@@ -10387,6 +10460,40 @@ mod owner_projection {
 
         #[cfg(feature = "jvm-tools")]
         #[test]
+        fn diagnostics_maven_handoff_requires_one_matching_version_type_and_classifier() {
+            use project::jvm_project::*;
+            let component = MavenDependencyComponent {
+                id: "graph-entry".into(),
+                group_id: "fixture".into(),
+                artifact_id: "library".into(),
+                extension: "jar".into(),
+                classifier: "native".into(),
+                version: "2.0".into(),
+            };
+            let exact = JvmDependencyNode {
+                identity: "reviewed-entry".into(),
+                kind: JvmDependencyComponentKind::Module,
+                group_id: component.group_id.clone(),
+                artifact_id: component.artifact_id.clone(),
+                version: component.version.clone(),
+                artifact_type: Some(component.extension.clone()),
+                classifier: Some(component.classifier.clone()),
+                project_path: None,
+                variants: Vec::new(),
+            };
+            let mut nodes = vec![
+                JvmDependencyNode { version: "1.0".into(), ..exact.clone() },
+                JvmDependencyNode { classifier: None, ..exact.clone() },
+                exact.clone(),
+                JvmDependencyNode { artifact_type: Some("war".into()), ..exact.clone() },
+            ];
+            assert_eq!(unique_maven_audit_occurrence(&component, &nodes), Some(2));
+            nodes.push(JvmDependencyNode { identity: "different-scope".into(), ..exact });
+            assert_eq!(unique_maven_audit_occurrence(&component, &nodes), None);
+        }
+
+        #[cfg(feature = "jvm-tools")]
+        #[test]
         fn doctor_dependency_projection_jvm_unknown_sources_constraints_and_catalog_confirmation() {
             use project::jvm_project::*;
             let mode = MavenDependencyReportMode {
@@ -10593,6 +10700,31 @@ mod owner_projection {
                 })
                 .expect("Current graph");
             (project, directory, projection)
+        }
+
+        #[cfg(feature = "rust-tools")]
+        #[gpui::test]
+        async fn diagnostics_cargo_handoff_requires_current_graph_identity(cx: &mut gpui::TestAppContext) {
+            let (project, _, projection) = current_projection_fixture(cx).await;
+            let OwnerRevision::Cargo { root, metadata, .. } = &projection.owner else {
+                panic!("Expected a Cargo projection");
+            };
+            let (index, node) = project.read_with(cx, |project, cx| {
+                let store = project.cargo_workspace_store().read(cx);
+                let (snapshot, _) = store.cached_snapshot(cx).expect("Current Cargo graph");
+                let workspace = snapshot.workspaces.iter().find(|workspace| workspace.key.root == *root)
+                    .expect("selected workspace");
+                workspace.dependency_graph.as_ref().expect("graph").nodes.iter().enumerate()
+                    .find(|(_, node)| node.name == "public-example")
+                    .map(|(index, node)| (index, node.identity.clone()))
+                    .expect("selected dependency")
+            });
+            cx.update(|cx| {
+                let selection = crate::DependencyAuditSelection::Cargo { revision: metadata.clone(), node: node.clone() };
+                assert_eq!(projection.audit_occurrence(&selection, &project, cx), Some(index));
+                let selection = crate::DependencyAuditSelection::Cargo { revision: "obsolete".into(), node };
+                assert_eq!(projection.audit_occurrence(&selection, &project, cx), None);
+            });
         }
 
         #[cfg(all(feature = "rust-tools", feature = "jvm-tools"))]

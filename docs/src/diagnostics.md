@@ -37,8 +37,10 @@ request and shows the response in that conversation.
 
 In **Security**, **Audit dependencies** uses the existing dependency owner
 and local advisory cache. The preview supports Cargo/RustSec and admitted
-Maven/OSV Maven graphs on the local host. Gradle graph inspection remains
-in Dependencies. Use **More security actions** to review an advisory
+Maven/OSV Maven graphs on the local host. **Open dependency audit** in
+Cargo or Dependencies carries the selected scope and any uniquely matched
+resolved occurrence into Security. Review and run **Audit dependencies**
+separately. Gradle graph inspection remains in Dependencies. Use **More security actions** to review an advisory
 refresh, manage the cache, or import or export SARIF. During a refresh,
 the progress and **Cancel** controls appear above existing findings.
 
@@ -50,10 +52,13 @@ uses the installed Maven and cached dependencies with normal host permissions.
 Project Maven options, extensions, and POMs that require effective-mode proof
 remain unsupported for this collection.
 
-**Check source** analyzes a selected saved Rust or Java
-file with the bundled Apple silicon macOS scanner. Use the result to open the affected
-range or recheck the selected file. Stale, incomplete and unsupported
-checks have separate status text. The scanner runs the pinned Foxguard TLS verification and weak-cipher rules on the selected saved source.
+**Check source** analyzes up to 16 selected saved Rust or Java files in one
+worktree with the bundled Apple silicon macOS scanner. Each file is limited
+to 256 KiB. The Security tree shows coverage and findings per file. Open a
+finding at its checked range or recheck its file while keeping observations
+from the rest of the selection. The scanner runs the pinned Foxguard TLS
+verification and weak-cipher rules. Use **Export source SARIF…** to export
+the current bounded report.
 
 Use **Inspect retained history** to reopen a saved receipt or its original
 native conversation. Existing commands and permissions for separately

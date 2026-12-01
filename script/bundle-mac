@@ -525,6 +525,10 @@ function sign_app_binaries() {
             # The existing deep development signing overwrites nested entitlements.
             sign_native_cargo_runtime_helper
         fi
+        if [[ "$diagnostics_scanner" == true ]]; then
+            /usr/bin/codesign --force --sign "${MACOS_SIGNING_KEY:--}" \
+                "${app_path}/Contents/MacOS/made-project-diagnostics-scanner"
+        fi
         /usr/bin/codesign --force --entitlements "${app_path}/Contents/Resources/zed.entitlements" --sign "${MACOS_SIGNING_KEY:--}" "${app_path}" -v
     fi
     if [[ "$rust_tools" = true ]]; then

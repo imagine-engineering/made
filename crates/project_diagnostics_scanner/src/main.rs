@@ -5,7 +5,9 @@ use foxguard::{
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read as _, Write as _};
 
-const MAX_REQUEST_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_SOURCE_FILES: usize = 16;
+const MAX_SOURCE_BYTES: usize = 256 * 1024;
+const MAX_REQUEST_BYTES: u64 = 25 * 1024 * 1024;
 const MAX_FINDINGS: usize = 256;
 
 #[derive(Deserialize)]
@@ -33,6 +35,7 @@ struct Finding {
 
 #[derive(Serialize)]
 struct Report {
+    index: usize,
     complete: bool,
     findings: Vec<Finding>,
 }
@@ -40,7 +43,7 @@ struct Report {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     enter_sandbox()?;
     let mut out = io::stdout().lock();
-    out.write_all(b"MADE-DIAGNOSTICS 1\n")?;
+    out.write_all(b"MADE-DIAGNOSTICS 2\n")?;
     out.flush()?;
     let mut input = Vec::new();
     io::stdin()
@@ -49,9 +52,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if input.len() as u64 > MAX_REQUEST_BYTES {
         return Err("source request exceeded its size limit".into());
     }
-    let request: Request = serde_json::from_slice(&input)?;
-    let report = check(&request)?;
-    serde_json::to_writer(out, &report)?;
+    let requests: Vec<Request> = serde_json::from_slice(&input)?;
+    let reports = check_manifest(&requests)?;
+    serde_json::to_writer(out, &reports)?;
     Ok(())
 }
 
@@ -96,7 +99,33 @@ fn enter_sandbox() -> io::Result<()> {
     ))
 }
 
-fn check(request: &Request) -> Result<Report, Box<dyn std::error::Error>> {
+fn check_manifest(requests: &[Request]) -> Result<Vec<Report>, Box<dyn std::error::Error>> {
+    if requests.is_empty() || requests.len() > MAX_SOURCE_FILES {
+        return Err("invalid source manifest size".into());
+    }
+    if requests
+        .iter()
+        .any(|request| request.source.len() > MAX_SOURCE_BYTES)
+    {
+        return Err("a source file exceeded its size limit".into());
+    }
+    let mut remaining = MAX_FINDINGS;
+    requests
+        .iter()
+        .enumerate()
+        .map(|(index, request)| {
+            let report = check(index, request, remaining)?;
+            remaining -= report.findings.len();
+            Ok(report)
+        })
+        .collect()
+}
+
+fn check(
+    index: usize,
+    request: &Request,
+    remaining: usize,
+) -> Result<Report, Box<dyn std::error::Error>> {
     let (language, rule, message): (_, &dyn Rule, _) = match request.language {
         Language::Rust => (
             foxguard::Language::Rust,
@@ -126,10 +155,10 @@ fn check(request: &Request) -> Result<Report, Box<dyn std::error::Error>> {
         let offset = line_start.checked_add(column.checked_sub(1)?)?;
         (offset <= line_end && source.is_char_boundary(offset)).then_some(offset)
     };
-    let complete = !tree.root_node().has_error() && reported.len() <= MAX_FINDINGS;
+    let complete = !tree.root_node().has_error() && reported.len() <= remaining;
     let findings = reported
         .into_iter()
-        .take(MAX_FINDINGS)
+        .take(remaining)
         .map(|finding| {
             if finding.rule_id != rule.id() {
                 return Err("Foxguard returned a finding outside the selected rule");
@@ -150,7 +179,11 @@ fn check(request: &Request) -> Result<Report, Box<dyn std::error::Error>> {
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(Report { complete, findings })
+    Ok(Report {
+        index,
+        complete,
+        findings,
+    })
 }
 
 #[cfg(test)]
@@ -179,7 +212,7 @@ mod tests {
                 language,
                 source: source.into(),
             };
-            let report = check(&request).expect("parse fixture");
+            let report = check(0, &request, MAX_FINDINGS).expect("parse fixture");
             assert!(report.complete);
             assert_eq!(report.findings.len(), 1);
             let finding = &report.findings[0];
@@ -193,11 +226,42 @@ mod tests {
     }
 
     #[test]
+    fn mixed_manifest_preserves_per_file_coverage_at_the_shared_finding_limit() {
+        let requests = [
+            Request {
+                language: Language::Rust,
+                source: "fn example() { client.danger_accept_invalid_certs(true); }"
+                    .repeat(MAX_FINDINGS),
+            },
+            Request {
+                language: Language::Java,
+                source: r#"class Fixture { void example() { Cipher.getInstance("DES"); } }"#.into(),
+            },
+            Request {
+                language: Language::Rust,
+                source: "fn example() {}".into(),
+            },
+        ];
+        let reports = check_manifest(&requests).expect("mixed source manifest");
+        assert_eq!(reports.len(), 3);
+        assert!(reports[0].complete);
+        assert_eq!(reports[0].findings.len(), MAX_FINDINGS);
+        assert_eq!(reports[1].index, 1);
+        assert!(!reports[1].complete);
+        assert!(reports[1].findings.is_empty());
+        assert!(reports[2].complete);
+    }
+
+    #[test]
     fn malformed_input_cannot_qualify_as_complete() {
         let request = Request {
             language: Language::Rust,
             source: "fn main( {".into(),
         };
-        assert!(!check(&request).expect("parse fixture").complete);
+        assert!(
+            !check(0, &request, MAX_FINDINGS)
+                .expect("parse fixture")
+                .complete
+        );
     }
 }

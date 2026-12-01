@@ -2,12 +2,15 @@ use anyhow::{Context as _, Result, ensure};
 use futures::{FutureExt as _, channel::oneshot};
 use gpui::{App, AsyncApp, Entity};
 use sha2::{Digest as _, Sha256};
-use std::{path::PathBuf, time::SystemTime};
+use std::{collections::HashSet, path::PathBuf, time::SystemTime};
 
 use crate::{Project, ProjectPath};
+use settings::WorktreeId;
 
 const SCANNER_EXECUTABLE: &str = "made-project-diagnostics-scanner";
+pub const MAX_SOURCE_FILES: usize = 16;
 const MAX_SOURCE_BYTES: usize = 256 * 1024;
+const SCANNER_HANDSHAKE: &[u8] = b"MADE-DIAGNOSTICS 2\n";
 const MAX_FINDINGS: usize = 256;
 
 #[derive(Clone, Copy, serde::Serialize)]
@@ -38,7 +41,8 @@ pub struct SourceFinding {
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ScannerReport {
+struct ScannerFileReport {
+    index: usize,
     complete: bool,
     findings: Vec<SourceFinding>,
 }
@@ -52,7 +56,7 @@ pub struct SourceCheck {
     admitted_root: fs::ConfinedRoot,
 }
 
-pub struct SourceCheckInput {
+struct SourceCheckInput {
     path: ProjectPath,
     root: PathBuf,
     language: Language,
@@ -79,7 +83,7 @@ fn scanner() -> Result<PathBuf> {
 }
 
 impl SourceCheckInput {
-    pub fn admit(project: &Project, path: ProjectPath, cx: &App) -> Result<Self> {
+    fn admit(project: &Project, path: ProjectPath, cx: &App) -> Result<Self> {
         ensure!(project.is_local(), "Source checks require a local project");
         let observation = project.doctor_observation(path.worktree_id, cx);
         ensure!(
@@ -108,7 +112,9 @@ impl SourceCheckInput {
             .entry_for_path(&path.path)
             .context("The selected file is outside the indexed worktree")?;
         ensure!(
-            !entry.is_ignored
+            entry.is_file()
+                && !entry.is_fifo
+                && !entry.is_ignored
                 && !entry.is_private
                 && !entry.is_external
                 && !path.path.as_std_path().components().any(|component| {
@@ -139,55 +145,171 @@ impl SourceCheckInput {
             .await?
             .bytes)
     }
+}
+
+pub struct SourceCheckManifest {
+    inputs: Vec<SourceCheckInput>,
+}
+
+#[derive(serde::Serialize)]
+struct ScannerFile<'a> {
+    language: Language,
+    source: &'a str,
+}
+
+impl SourceCheckManifest {
+    pub fn admit(
+        project: &Project,
+        scope: WorktreeId,
+        paths: Vec<ProjectPath>,
+        cx: &App,
+    ) -> Result<Self> {
+        validate_manifest_paths(scope, &paths)?;
+        let inputs = paths
+            .into_iter()
+            .map(|path| SourceCheckInput::admit(project, path, cx))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self { inputs })
+    }
 
     pub async fn run(
         self,
         project: &Entity<Project>,
         mut cancellation: oneshot::Receiver<()>,
         cx: &AsyncApp,
-    ) -> Result<Option<SourceCheck>> {
+    ) -> Result<Option<Vec<SourceCheck>>> {
         let helper = scanner()?;
-        let admitted_root = self.filesystem.capture_confined_root(&self.root).await?;
-        let bytes = self.read(&admitted_root).await?;
+        let first = self
+            .inputs
+            .first()
+            .context("No source files were selected")?;
+        let admitted_root = first.filesystem.capture_confined_root(&first.root).await?;
+        let mut saved_sources = Vec::with_capacity(self.inputs.len());
+        for input in &self.inputs {
+            if !matches!(cancellation.try_recv(), Ok(None)) {
+                return Ok(None);
+            }
+            saved_sources.push(input.read(&admitted_root).await?);
+        }
+        let files = self
+            .inputs
+            .iter()
+            .zip(&saved_sources)
+            .map(|(input, bytes)| {
+                let source =
+                    std::str::from_utf8(bytes).context("The selected source must be UTF-8")?;
+                Ok(ScannerFile {
+                    language: input.language,
+                    source,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let payload = serde_json::to_vec(&files)?;
+        for (input, bytes) in self.inputs.iter().zip(&saved_sources) {
+            if !matches!(cancellation.try_recv(), Ok(None)) {
+                return Ok(None);
+            }
+            ensure!(
+                input.read(&admitted_root).await? == *bytes,
+                "A selected source file changed during admission"
+            );
+        }
+        project.read_with(cx, |project, cx| {
+            for input in &self.inputs {
+                SourceCheckInput::admit(project, input.path.clone(), cx)?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })?;
         if !matches!(cancellation.try_recv(), Ok(None)) {
             return Ok(None);
         }
-        let source = std::str::from_utf8(&bytes).context("The selected source must be UTF-8")?;
-        let language = self.language;
-        let payload =
-            serde_json::to_vec(&serde_json::json!({ "language": language, "source": source }))?;
-        let Some(report) =
+        let Some(reports) =
             run_scanner(helper, payload, cancellation, cx.background_executor()).await?
         else {
             return Ok(None);
         };
+        validate_scanner_reports(&files, &reports)?;
+        let observed_at = SystemTime::now();
+        let mut results = Vec::with_capacity(self.inputs.len());
+        for ((input, report), bytes) in self.inputs.into_iter().zip(reports).zip(saved_sources) {
+            let result = SourceCheck {
+                path: input.path,
+                observed_at,
+                complete: report.complete,
+                findings: report.findings,
+                digest: Sha256::digest(bytes).into(),
+                admitted_root: admitted_root.clone(),
+            };
+            result.validate_current(project, cx).await?;
+            results.push(result);
+        }
+        // A later file can yield to a foreground edit while its disk evidence is checked.
+        project.read_with(cx, |project, cx| {
+            for result in &results {
+                SourceCheckInput::admit(project, result.path.clone(), cx)?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })?;
+        Ok(Some(results))
+    }
+}
+
+fn validate_manifest_paths(scope: WorktreeId, paths: &[ProjectPath]) -> Result<()> {
+    ensure!(!paths.is_empty(), "No source files were selected");
+    ensure!(
+        paths.len() <= MAX_SOURCE_FILES,
+        "Select at most {MAX_SOURCE_FILES} source files"
+    );
+    let mut unique = HashSet::with_capacity(paths.len());
+    for path in paths {
         ensure!(
-            report.findings.len() <= MAX_FINDINGS,
-            "The helper exceeded its finding limit"
+            path.worktree_id == scope,
+            "A selected file belongs to another worktree"
+        );
+        ensure!(
+            unique.insert(path),
+            "A source file was selected more than once"
+        );
+    }
+    Ok(())
+}
+
+fn validate_scanner_reports(
+    files: &[ScannerFile<'_>],
+    reports: &[ScannerFileReport],
+) -> Result<()> {
+    ensure!(
+        reports.len() == files.len(),
+        "The helper did not report the entire source manifest"
+    );
+    let mut remaining = MAX_FINDINGS;
+    for (index, (file, report)) in files.iter().zip(reports).enumerate() {
+        ensure!(
+            report.index == index,
+            "The helper returned a mismatched source manifest"
+        );
+        remaining = remaining
+            .checked_sub(report.findings.len())
+            .context("The helper exceeded its finding limit")?;
+        let mut line_starts = vec![0];
+        line_starts.extend(
+            file.source
+                .bytes()
+                .enumerate()
+                .filter_map(|(offset, byte)| (byte == b'\n').then_some(offset + 1)),
         );
         for finding in &report.findings {
             ensure!(
-                finding.rule == language.rule()
+                finding.rule == file.language.rule()
                     && finding.start < finding.end
-                    && source.get(finding.start..finding.end).is_some()
-                    && source.get(..finding.start).is_some_and(|prefix| {
-                        prefix.bytes().filter(|&byte| byte == b'\n').count() + 1 == finding.line
-                    })
+                    && file.source.get(finding.start..finding.end).is_some()
+                    && line_starts.partition_point(|start| *start <= finding.start) == finding.line
                     && finding.message.len() <= 512,
                 "The helper returned an invalid source range or rule"
             );
         }
-        let result = SourceCheck {
-            path: self.path,
-            observed_at: SystemTime::now(),
-            complete: report.complete,
-            findings: report.findings,
-            digest: Sha256::digest(bytes).into(),
-            admitted_root,
-        };
-        result.validate_current(project, cx).await?;
-        Ok(Some(result))
     }
+    Ok(())
 }
 
 impl SourceCheck {
@@ -231,7 +353,7 @@ async fn run_scanner(
     payload: Vec<u8>,
     mut cancellation: oneshot::Receiver<()>,
     executor: &gpui::BackgroundExecutor,
-) -> Result<Option<ScannerReport>> {
+) -> Result<Option<Vec<ScannerFileReport>>> {
     use smol::process::{Command, Stdio};
     use std::time::Duration;
 
@@ -245,7 +367,7 @@ async fn run_scanner(
         .spawn()?;
     let (report, timed_out) = {
         let exchange = read_scanner(&mut child, payload).fuse();
-        let deadline = executor.timer(Duration::from_secs(10)).fuse();
+        let deadline = executor.timer(Duration::from_secs(60)).fuse();
         futures::pin_mut!(exchange, deadline);
         futures::select_biased! {
             _ = cancellation => (None, false),
@@ -287,7 +409,10 @@ async fn stop_scanner(
     Ok(())
 }
 
-async fn read_scanner(child: &mut smol::process::Child, payload: Vec<u8>) -> Result<ScannerReport> {
+async fn read_scanner(
+    child: &mut smol::process::Child,
+    payload: Vec<u8>,
+) -> Result<Vec<ScannerFileReport>> {
     use futures::io::{AsyncReadExt as _, AsyncWriteExt as _};
     const MAX_OUTPUT: u64 = 512 * 1024;
 
@@ -295,13 +420,13 @@ async fn read_scanner(child: &mut smol::process::Child, payload: Vec<u8>) -> Res
         .stdout
         .take()
         .context("Scanner output is unavailable")?;
-    let mut ready = [0u8; b"MADE-DIAGNOSTICS 1\n".len()];
+    let mut ready = [0u8; SCANNER_HANDSHAKE.len()];
     stdout
         .read_exact(&mut ready)
         .await
         .context("Scanner containment could not be initialized")?;
     ensure!(
-        &ready == b"MADE-DIAGNOSTICS 1\n",
+        &ready == SCANNER_HANDSHAKE,
         "Invalid contained scanner handshake"
     );
     let mut stdin = child.stdin.take().context("Scanner input is unavailable")?;
@@ -323,6 +448,136 @@ async fn read_scanner(child: &mut smol::process::Child, payload: Vec<u8>) -> Res
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
+    use super::*;
+    use gpui::BorrowAppContext as _;
+    use std::path::Path;
+
+    #[gpui::test]
+    async fn project_diagnostics_manifest_rejects_unadmitted_paths(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            crate::trusted_worktrees::init(Default::default(), cx);
+            cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+                store
+                    .set_user_settings(r#"{"session":{"trust_all_worktrees":true}}"#, cx)
+                    .expect("trust disposable fixture");
+            });
+        });
+        let filesystem = fs::FakeFs::new(cx.executor());
+        filesystem
+            .insert_tree(
+                "/manifest",
+                serde_json::json!({
+                    "app.rs": "fn main() {}",
+                    "Support.java": "class Support {}",
+                    "target": {"output.rs": "fn generated() {}"},
+                }),
+            )
+            .await;
+        filesystem
+            .insert_tree("/other", serde_json::json!({"extra.rs": ""}))
+            .await;
+        filesystem
+            .insert_symlink("/manifest/alias.rs", "/manifest/app.rs".into())
+            .await;
+        let project = Project::test_with_worktree_trust(
+            filesystem,
+            [Path::new("/manifest"), Path::new("/other")],
+            cx,
+        )
+        .await;
+
+        let path = |absolute: &str| {
+            project.read_with(cx, |project, cx| {
+                project
+                    .project_path_for_absolute_path(Path::new(absolute), cx)
+                    .expect("fixture path")
+            })
+        };
+        let rust = path("/manifest/app.rs");
+        let java = path("/manifest/Support.java");
+        let other = path("/other/extra.rs");
+        let generated = path("/manifest/target/output.rs");
+        let alias = path("/manifest/alias.rs");
+        let scope = rust.worktree_id;
+        let admit = |paths| {
+            project.read_with(cx, |project, cx| {
+                SourceCheckManifest::admit(project, scope, paths, cx)
+            })
+        };
+        assert_eq!(
+            admit(vec![rust.clone(), java.clone()])
+                .expect("mixed manifest")
+                .inputs
+                .len(),
+            2
+        );
+        assert!(admit(vec![rust.clone(), other]).is_err());
+        assert!(admit(vec![rust.clone(), rust.clone()]).is_err());
+        assert!(admit(vec![rust.clone(); MAX_SOURCE_FILES + 1]).is_err());
+        assert!(admit(vec![rust.clone(), generated]).is_err());
+
+        if let Ok(manifest) = admit(vec![rust.clone(), alias]) {
+            let alias = manifest.inputs.last().expect("selected alias");
+            let root = alias
+                .filesystem
+                .capture_confined_root(&alias.root)
+                .await
+                .expect("contained project root");
+            assert!(alias.read(&root).await.is_err());
+        }
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(rust.clone(), cx))
+            .await
+            .expect("open selected source");
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit([(0..0, "// unsaved change\n")], None, cx);
+        });
+        assert!(project.read_with(cx, |project, cx| {
+            SourceCheckManifest::admit(project, scope, vec![rust, java], cx).is_err()
+        }));
+    }
+
+    #[test]
+    fn project_diagnostics_rejects_misaligned_helper_reports() {
+        let files = [
+            ScannerFile {
+                language: Language::Rust,
+                source: "abc\nxyz",
+            },
+            ScannerFile {
+                language: Language::Java,
+                source: "class A {}",
+            },
+        ];
+        let mut reports = [
+            ScannerFileReport {
+                index: 0,
+                complete: true,
+                findings: vec![SourceFinding {
+                    rule: Language::Rust.rule().to_owned(),
+                    start: 4,
+                    end: 7,
+                    line: 2,
+                    message: "Fixture".into(),
+                }],
+            },
+            ScannerFileReport {
+                index: 1,
+                complete: true,
+                findings: vec![],
+            },
+        ];
+        assert!(validate_scanner_reports(&files, &reports).is_ok());
+        assert!(validate_scanner_reports(&files, &reports[..1]).is_err());
+        reports.swap(0, 1);
+        assert!(validate_scanner_reports(&files, &reports).is_err());
+        reports.swap(0, 1);
+        reports[0].findings[0].line = 1;
+        assert!(validate_scanner_reports(&files, &reports).is_err());
+    }
+
     #[gpui::test]
     async fn diagnostics_source_stop_observes_the_child_exit(cx: &mut gpui::TestAppContext) {
         let mut child = smol::process::Command::new("/bin/sleep")
