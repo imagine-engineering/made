@@ -238,6 +238,29 @@ impl SourceCheckManifest {
             return Ok(None);
         };
         validate_scanner_reports(&files, &reports)?;
+        self.admit_reports(
+            project,
+            admitted_root,
+            reports,
+            saved_sources,
+            &mut cancellation,
+            cx,
+        )
+        .await
+    }
+
+    async fn admit_reports(
+        self,
+        project: &Entity<Project>,
+        admitted_root: fs::ConfinedRoot,
+        reports: Vec<ScannerFileReport>,
+        saved_sources: Vec<Vec<u8>>,
+        cancellation: &mut oneshot::Receiver<()>,
+        cx: &impl gpui::AppContext,
+    ) -> Result<Option<Vec<SourceCheck>>> {
+        if !matches!(cancellation.try_recv(), Ok(None)) {
+            return Ok(None);
+        }
         let observed_at = SystemTime::now();
         let mut results = Vec::with_capacity(self.inputs.len());
         for ((input, report), bytes) in self.inputs.into_iter().zip(reports).zip(saved_sources) {
@@ -377,18 +400,26 @@ async fn run_scanner(
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()?;
-    receive_scanner_report(&mut child, payload, cancellation, executor).await
+    receive_scanner_report(
+        &mut child,
+        payload,
+        cancellation,
+        executor.timer(std::time::Duration::from_secs(60)),
+        executor,
+    )
+    .await
 }
 
 async fn receive_scanner_report(
     child: &mut smol::process::Child,
     payload: Vec<u8>,
     mut cancellation: &mut oneshot::Receiver<()>,
+    deadline: impl Future<Output = ()>,
     executor: &gpui::BackgroundExecutor,
 ) -> Result<Option<Vec<ScannerFileReport>>> {
     let (report, timed_out) = {
         let exchange = read_scanner(child, payload).fuse();
-        let deadline = executor.timer(std::time::Duration::from_secs(60)).fuse();
+        let deadline = deadline.fuse();
         futures::pin_mut!(exchange, deadline);
         futures::select_biased! {
             _ = cancellation => (None, false),
@@ -474,8 +505,9 @@ mod tests {
     use gpui::BorrowAppContext as _;
     use std::path::Path;
 
-    #[gpui::test]
-    async fn project_diagnostics_manifest_rejects_unadmitted_paths(cx: &mut gpui::TestAppContext) {
+    async fn source_fixture(
+        cx: &mut gpui::TestAppContext,
+    ) -> (std::sync::Arc<fs::FakeFs>, Entity<Project>) {
         cx.update(|cx| {
             let settings = settings::SettingsStore::test(cx);
             cx.set_global(settings);
@@ -509,7 +541,12 @@ mod tests {
             cx,
         )
         .await;
+        (filesystem, project)
+    }
 
+    #[gpui::test]
+    async fn project_diagnostics_manifest_rejects_unadmitted_paths(cx: &mut gpui::TestAppContext) {
+        let (filesystem, project) = source_fixture(cx).await;
         let path = |absolute: &str| {
             project.read_with(cx, |project, cx| {
                 project
@@ -620,16 +657,143 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn diagnostics_source_cancellation_waits_for_the_child_exit(
+    async fn project_diagnostics_admits_only_current_uncancelled_reports(
         cx: &mut gpui::TestAppContext,
     ) {
-        let mut child = smol::process::Command::new("/bin/sleep")
+        let (filesystem, project) = source_fixture(cx).await;
+        let path = project.read_with(cx, |project, cx| {
+            project
+                .project_path_for_absolute_path(Path::new("/manifest/app.rs"), cx)
+                .expect("Fixture source path")
+        });
+        let admit = |cx: &gpui::TestAppContext| {
+            project.read_with(cx, |project, cx| {
+                SourceCheckManifest::admit(project, path.worktree_id, vec![path.clone()], cx)
+                    .expect("Admitted source")
+            })
+        };
+        let root = filesystem
+            .capture_confined_root(Path::new("/manifest"))
+            .await
+            .expect("Retained worktree root");
+        let run_input = admit(cx);
+        let saved = run_input
+            .inputs
+            .first()
+            .expect("Source input")
+            .read(&root)
+            .await
+            .expect("Saved source bytes");
+        let reports = || {
+            vec![ScannerFileReport {
+                index: 0,
+                complete: true,
+                findings: vec![],
+            }]
+        };
+
+        let (_cancel, mut cancellation) = oneshot::channel();
+        let results = run_input
+            .admit_reports(
+                &project,
+                root.clone(),
+                reports(),
+                vec![saved.clone()],
+                &mut cancellation,
+                cx,
+            )
+            .await
+            .expect("Current report")
+            .expect("No cancellation");
+        assert!(
+            results
+                .first()
+                .is_some_and(|result| result.complete && result.findings.is_empty())
+        );
+
+        let cancelled_input = admit(cx);
+        let (cancel, mut cancellation) = oneshot::channel();
+        let late_report = reports();
+        cancel.send(()).expect("Cancel after helper reply");
+        let cancelled = cancelled_input
+            .admit_reports(
+                &project,
+                root.clone(),
+                late_report,
+                vec![saved.clone()],
+                &mut cancellation,
+                cx,
+            )
+            .await
+            .expect("Observe cancellation");
+        assert!(cancelled.is_none());
+
+        let removed_input = admit(cx);
+        let report = reports();
+        project.update(cx, |project, cx| {
+            project.remove_worktree(path.worktree_id, cx)
+        });
+        let (_cancel, mut cancellation) = oneshot::channel();
+        let result = removed_input
+            .admit_reports(&project, root, report, vec![saved], &mut cancellation, cx)
+            .await;
+        assert!(
+            matches!(result, Err(error) if error.to_string().contains("worktree is unavailable"))
+        );
+    }
+
+    #[gpui::test]
+    async fn diagnostics_source_deadline_reaps_the_waiting_child(cx: &mut gpui::TestAppContext) {
+        let mut child = waiting_child();
+        let (_cancel, mut cancellation) = oneshot::channel();
+        // The child exit wakes from the OS process reaper.
+        smol::block_on(async {
+            let report = receive_scanner_report(
+                &mut child,
+                Vec::new(),
+                &mut cancellation,
+                futures::future::ready(()),
+                &cx.background_executor,
+            )
+            .fuse();
+            let deadline = smol::Timer::after(std::time::Duration::from_secs(5)).fuse();
+            futures::pin_mut!(report, deadline);
+            futures::select_biased! {
+                result = report => assert!(matches!(
+                    result,
+                    Err(error) if error.to_string() == "The source check exceeded its deadline"
+                )),
+                _ = deadline => panic!("The test child did not exit"),
+            }
+        });
+        assert_child_reaped(&mut child);
+    }
+
+    fn waiting_child() -> smol::process::Child {
+        smol::process::Command::new("/bin/sleep")
             .arg("60")
             .stdin(smol::process::Stdio::piped())
             .stdout(smol::process::Stdio::piped())
             .kill_on_drop(true)
             .spawn()
-            .expect("start a disposable waiting child");
+            .expect("start a disposable waiting child")
+    }
+
+    fn assert_child_reaped(child: &mut smol::process::Child) {
+        assert!(
+            !child
+                .try_status()
+                .expect("read child status")
+                .expect("the child has exited")
+                .success()
+        );
+    }
+
+    #[gpui::test]
+    async fn diagnostics_source_cancellation_waits_for_the_child_exit(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut child = waiting_child();
         let (cancel, mut cancellation) = oneshot::channel();
         // The child exit wakes from the OS process reaper.
         smol::block_on(async {
@@ -637,6 +801,7 @@ mod tests {
                 &mut child,
                 Vec::new(),
                 &mut cancellation,
+                futures::future::pending(),
                 &cx.background_executor,
             );
             futures::pin_mut!(report);
@@ -651,12 +816,6 @@ mod tests {
                 _ = deadline => panic!("The test child did not exit"),
             }
         });
-        assert!(
-            !child
-                .try_status()
-                .expect("read child status")
-                .expect("the child has exited")
-                .success()
-        );
+        assert_child_reaped(&mut child);
     }
 }

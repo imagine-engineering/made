@@ -3298,10 +3298,12 @@ impl DoctorView {
         let subscriptions = vec![cx.subscribe(&project, |this, _, event, cx| match event {
             project::Event::Closed => {
                 this.closed = true;
+                this.invalidate_source_authority(cx);
                 this.invalidate(cx);
             }
             project::Event::WorktreeRemoved(id) if this.selected_worktree == Some(*id) => {
                 this.selected_worktree = None;
+                this.invalidate_source_authority(cx);
                 this.invalidate(cx);
             }
             project::Event::WorktreeUpdatedEntries(id, _)
@@ -3320,7 +3322,10 @@ impl DoctorView {
                 cx.notify()
             }
             project::Event::DisconnectedFromRemote { .. }
-            | project::Event::DisconnectedFromHost => this.invalidate(cx),
+            | project::Event::DisconnectedFromHost => {
+                this.invalidate_source_authority(cx);
+                this.invalidate(cx);
+            }
             _ => cx.notify(),
         })];
         let mut subscriptions = subscriptions;
@@ -8492,6 +8497,7 @@ impl DoctorView {
         });
         let (cancel, cancellation) = futures::channel::oneshot::channel();
         self.source_cancel = Some(cancel);
+        let generation = self.generation;
         self.source_task = Some(cx.spawn(async move |this, cx| {
             let result = async {
                 let paths = match (picker, previous.as_ref()) {
@@ -8526,7 +8532,13 @@ impl DoctorView {
             if let Err(error) = this.update(cx, |this, cx| {
                 this.source_task = None;
                 let cancellation_requested = this.source_cancel.take().is_none();
-                if this.selected_worktree != Some(scope) {
+                if this.generation != generation || this.selected_worktree != Some(scope) {
+                    if this.selected_worktree.is_none_or(|selected| selected == scope) {
+                        this.source_status = Some(match result {
+                            Ok(_) => "Source check incomplete — project scope changed".into(),
+                            Err(error) => format!("Source check incomplete — {error:#}"),
+                        });
+                    }
                     cx.notify();
                     return;
                 }
@@ -8584,6 +8596,17 @@ impl DoctorView {
             "Partial coverage"
         };
         format!("{coverage} · {files} {file_label} · {findings} source {finding_label}")
+    }
+
+    fn invalidate_source_authority(&mut self, cx: &mut Context<Self>) {
+        self.stale_source_paths
+            .extend(self.source_results.iter().map(|result| result.path.clone()));
+        if self.source_task.is_some() {
+            self.cancel_source_check(cx);
+        } else if !self.source_results.is_empty() {
+            self.source_status = Some("Source findings are stale — project scope changed".into());
+            cx.notify();
+        }
     }
 
     fn cancel_source_check(&mut self, cx: &mut Context<Self>) {
@@ -14577,6 +14600,35 @@ int main(int count, char **arguments) {
                     .expect("Stale context")
                     .contains("Stale")
             );
+        });
+    }
+
+    #[gpui::test]
+    async fn diagnostics_source_disconnect_requests_cancellation(cx: &mut TestAppContext) {
+        let (project, workspace, window) = fixture(cx, false).await;
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        let view = workspace.update_in(&mut visual, |workspace, window, cx| {
+            let workspace_handle = cx.entity().downgrade();
+            let project = project.clone();
+            let view =
+                cx.new(|cx| DoctorView::new_project_checks(project, workspace_handle, window, cx));
+            workspace.add_item_to_active_pane(Box::new(view.clone()), None, true, window, cx);
+            view
+        });
+        let (cancel, mut cancellation) = futures::channel::oneshot::channel();
+        let generation = view.update(&mut visual, |view, _| {
+            view.source_task = Some(Task::ready(()));
+            view.source_cancel = Some(cancel);
+            view.generation
+        });
+
+        project.update(&mut visual, |project, cx| project.disconnected_from_host(cx));
+        visual.run_until_parked();
+        assert_eq!(cancellation.try_recv().expect("Source cancellation"), Some(()));
+        view.read_with(&visual, |view, _| {
+            assert!(view.generation > generation);
+            assert!(view.source_task.is_some(), "Wait for observed scanner termination");
+            assert_eq!(view.source_status.as_deref(), Some("Stopping source check…"));
         });
     }
 
