@@ -1,9 +1,13 @@
 """Non-publishing release policy tests. No GitHub writes or live signing."""
 import contextlib
+import hashlib
 import io
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -48,6 +52,68 @@ def published_release(version, scope="full"):
     return dict(draft(), tag_name=decision["tag"], draft=False, published_at="date", prerelease=decision["prerelease"],
                 body=release.marker(decision) + "\n" + release.ready_marker(decision),
                 assets=[{"name": name, "state": "uploaded", "digest": "sha256:" + "a" * 64} for name in names])
+
+
+class LinuxBundleSmoke(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "requires POSIX package executables")
+    def test_stable_and_preview_archive_roots(self):
+        smoke_script = Path(__file__).resolve().with_name("smoke-product-bundle")
+        for channel, version, bundle_root, display_name, bundle_identifier, scope in (
+            ("stable", "0.1.1", "copper.app", "Copper", "dev.ideflavors.rust", "full"),
+            ("preview", "0.1.1-rc.1", "copper-preview.app", "Copper Preview",
+             "dev.ideflavors.rust.preview", release.MIXED_PREVIEW_SCOPE),
+        ):
+            with self.subTest(channel=channel), tempfile.TemporaryDirectory() as temporary:
+                directory = Path(temporary)
+                target = "x86_64-unknown-linux-gnu"
+                package_dir = directory / "target" / "release"
+                package_dir.mkdir(parents=True)
+                application = directory / bundle_root
+                desktop = application / "share/applications" / f"{bundle_identifier}.desktop"
+                desktop.parent.mkdir(parents=True)
+                desktop.write_text(f"[Desktop Entry]\nName={display_name}\nExec=copper %U\n")
+                for name, contents in (
+                    ("bin/copper", '#!/bin/sh\n[ "$1" = --version ] || exit 1\n'
+                     f'printf "%s\\n" "{display_name} {version} (test)"\n'),
+                    ("libexec/copper-editor", '#!/bin/sh\n[ "$1" = --help ]\n'),
+                ):
+                    executable = application / name
+                    executable.parent.mkdir()
+                    executable.write_text(contents)
+                    executable.chmod(0o755)
+                archive = package_dir / f"rust-{version}-linux-x86_64.tar.gz"
+                with tarfile.open(archive, "w:gz") as bundle:
+                    bundle.add(application, arcname=bundle_root)
+
+                plan = {
+                    "commit_sha": DECISION["commit_sha"], "product_id": "rust", "platform": "linux",
+                    "target": target, "channel": channel, "version": version, "display_name": display_name,
+                    "application_features": ["agentic-tools", "rust-tools"], "remote_server_features": ["rust-tools"],
+                    "artifact_name": archive.name, "preparation_scope": scope, "target_dir": str(package_dir.parent),
+                    "executable_name": "copper", "bundle_identifier": bundle_identifier, "update_namespace": "rust",
+                    "signing": "off",
+                }
+                plan_file = directory / "plan.json"
+                plan_file.write_text(json.dumps(plan))
+                environment = dict(os.environ, CARGO_TARGET_DIR=plan["target_dir"], RELEASE_VERSION=version,
+                                   RELEASE_TAG=f"copper-v{version}", RELEASE_PREPARATION_SCOPE=scope,
+                                   ZED_RELEASE_CHANNEL=channel, ZED_PRODUCT_SIGNING="off",
+                                   ZED_PRODUCT_ARTIFACT_NAME=archive.name,
+                                   ZED_PRODUCT_APP_FEATURES=",".join(plan["application_features"]),
+                                   ZED_PRODUCT_REMOTE_FEATURES=",".join(plan["remote_server_features"]))
+                result = subprocess.run(
+                    [sys.executable, str(smoke_script), "--product", "rust", "--platform", "linux",
+                     "--target", target, "--plan", str(plan_file), "--commit-sha", DECISION["commit_sha"]],
+                    env=environment, capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                receipt_file = package_dir / "verification-rust-linux-x86_64.json"
+                if channel == "preview":
+                    receipt = json.loads(receipt_file.read_text())
+                    self.assertTrue(receipt["smoke_passed"])
+                    self.assertEqual(receipt["sha256"], hashlib.sha256(archive.read_bytes()).hexdigest())
+                else:
+                    self.assertFalse(receipt_file.exists())
 
 
 class Eligibility(unittest.TestCase):
