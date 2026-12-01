@@ -16,8 +16,8 @@ Use a check's own control to collect evidence, and send model requests
 separately. Older Doctor transcripts, receipts and conversation links
 retain their original history.
 
-The opt-in `project-diagnostics-preview` adds **Project checks** and
-**Security** to the tab. Select the worktree before collecting. Project
+**Project checks** and **Security** are available in the same tab. Select
+the worktree before collecting. Project
 checks read saved declarations and current or cached owner observations,
 including the selected Rust toolchain or the project's build JDK. Use
 **Current file** or **Project** in **Language diagnostics** to see the
@@ -36,11 +36,12 @@ and confirm the endpoint, model, and exact evidence. This action sends one
 request and shows the response in that conversation.
 
 In **Security**, **Audit dependencies** uses the existing dependency owner
-and local advisory cache. The preview supports Cargo/RustSec and admitted
+and local advisory cache. This supports Cargo/RustSec and admitted
 Maven/OSV Maven graphs on the local host. **Open dependency audit** in
 Cargo or Dependencies carries the selected scope and any uniquely matched
-resolved occurrence into Security. Review and run **Audit dependencies**
-separately. Gradle graph inspection remains in Dependencies. Use **More security actions** to review an advisory
+resolved occurrence into Security. Opening Security leaves the current work
+alone. Use the separate controls to review an audit, collect a graph, or
+refresh advisories. Gradle graph inspection remains in Dependencies. Use **More security actions** to review an advisory
 refresh, manage the cache, or import or export SARIF. During a refresh,
 the progress and **Cancel** controls appear above existing findings.
 
@@ -60,9 +61,10 @@ from the rest of the selection. The scanner runs the pinned Foxguard TLS
 verification and weak-cipher rules. Use **Export source SARIF…** to export
 the current bounded report.
 
-Use **Inspect retained history** to reopen a saved receipt or its original
-native conversation. Existing commands and permissions for separately
-reviewed repairs are described in [Doctor](./doctor.md).
+In **Project checks**, use **Inspect retained history** to reopen a saved
+receipt. A linked native session opens the original conversation. Both
+routes display past evidence without rerunning it. See [Project checks and
+retained history](./doctor.md).
 
 # Regular diagnostics
 

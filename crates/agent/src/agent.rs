@@ -953,10 +953,7 @@ impl NativeAgent {
                 .unwrap_or_default();
             let subscriptions = vec![
                 {
-                    let mut enabled = (
-                        cx.has_flag::<feature_flags::CopperDoctor>(),
-                        cx.has_flag::<feature_flags::CopperSchedules>(),
-                    );
+                    let mut schedules_enabled = cx.has_flag::<feature_flags::CopperSchedules>();
                     let mut ai_disabled = project::DisableAiSettings::try_get(cx)
                         .is_some_and(|settings| settings.disable_ai);
                     cx.observe_global::<settings::SettingsStore>(move |this: &mut Self, cx| {
@@ -967,12 +964,9 @@ impl NativeAgent {
                                 LanguageModels::authenticate_all_language_model_providers(cx);
                         }
                         ai_disabled = currently_disabled;
-                        let current = (
-                            cx.has_flag::<feature_flags::CopperDoctor>(),
-                            cx.has_flag::<feature_flags::CopperSchedules>(),
-                        );
-                        if current != enabled {
-                            enabled = current;
+                        let current = cx.has_flag::<feature_flags::CopperSchedules>();
+                        if current != schedules_enabled {
+                            schedules_enabled = current;
                             for project_id in this.projects.keys().copied() {
                                 this.update_available_commands_for_project(project_id, cx);
                             }

@@ -87,8 +87,9 @@ async fn equal_source_ranges_in_diagnostics_keep_distinct_copy_buttons(cx: &mut 
     let diagnostics = window.build_entity(cx, |window, cx| {
         ProjectDiagnosticsEditor::new(true, project, workspace.downgrade(), window, cx)
     });
+    let excerpt_editor = diagnostics.read_with(cx, |diagnostics, _| diagnostics.editor.clone());
     workspace.update_in(cx, |workspace, window, cx| {
-        workspace.add_item_to_center(Box::new(diagnostics.clone()), window, cx);
+        workspace.add_item_to_center(Box::new(excerpt_editor), window, cx);
     });
     diagnostics
         .next_notification(DIAGNOSTICS_UPDATE_DEBOUNCE + Duration::from_millis(10), cx)

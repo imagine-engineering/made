@@ -1,5 +1,5 @@
 use crate::{
-    DependencyAuditSelection, Doctor,
+    DependencyAuditSelection,
     findings_tree::{FindingsTree, TreeAction, TreeKey, node},
     doctor::{
         CheckOutcome, DiagnosticText, DoctorCheck, DoctorProduct, DoctorReport, DoctorScope,
@@ -8,9 +8,11 @@ use crate::{
 };
 use anyhow::Context as _;
 use gpui::{
-    Action, App, Context, Entity, EventEmitter, FocusHandle, Focusable, Render, SharedString,
-    Subscription, Task, WeakEntity, Window,
+    Action, App, Context, Entity, EventEmitter, FocusHandle, Focusable, Render, Subscription,
+    Task, WeakEntity, Window,
 };
+#[cfg(any(test, feature = "test-support"))]
+use gpui::SharedString;
 use language_tools::language_tool_tree::{LanguageToolNodeId, LanguageToolTreeOptions};
 use project::{DoctorExecutionHost, Project, ProjectPath};
 use settings::WorktreeId;
@@ -18,10 +20,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ui::prelude::*;
 use ui::{TintColor, TreeViewItem, WithScrollbar as _};
 use util::ResultExt as _;
-use workspace::{
-    Workspace,
-    item::{Item, ItemEvent},
-};
+use workspace::Workspace;
+#[cfg(any(test, feature = "test-support"))]
+use workspace::item::{Item, ItemEvent};
 
 enum OwnerRepair {
     #[cfg(feature = "agentic")]
@@ -1080,7 +1081,7 @@ impl DoctorView {
                 SecurityKind::Maven => ("pom.xml", "Maven", "Installed Maven with dependency plugin 3.7.0",
                     "Existing local Maven repositories; offline Maven resolution"),
                 #[cfg(feature = "jvm-tools")]
-                SecurityKind::Gradle => anyhow::bail!("Gradle audit is unsupported in this preview"),
+                SecurityKind::Gradle => anyhow::bail!("Gradle audit is unsupported in Project Diagnostics"),
             };
             let target = if module.path.is_empty() {
                 manifest.to_owned()
@@ -1134,7 +1135,7 @@ impl DoctorView {
                     selection, effects, 60, self.generation, now, cx,
                 )?,
                 #[cfg(feature = "jvm-tools")]
-                SecurityKind::Gradle => anyhow::bail!("Gradle audit is unsupported in this preview"),
+                SecurityKind::Gradle => anyhow::bail!("Gradle audit is unsupported in Project Diagnostics"),
             };
             Ok(OwnerRepair::Reproduction(review))
         })();
@@ -1581,7 +1582,7 @@ impl DoctorView {
         );
         #[cfg(feature = "jvm-tools")]
         if self.project_checks && self.selected_product == DoctorProduct::Groovy {
-            controls = controls.child(Label::new("Gradle audit is unsupported in this preview. Use Dependencies to inspect its graph.").color(Color::Muted));
+            controls = controls.child(Label::new("Gradle audit is unsupported in Project Diagnostics. Use Dependencies to inspect its graph.").color(Color::Muted));
         }
         if let Some(root) = &self.audit_scope {
             controls = controls.child(
@@ -3218,6 +3219,7 @@ pub struct DoctorView {
     history_open: bool,
     history_records: Vec<crate::doctor::DoctorHistoryRecord>,
     history_selected: Option<uuid::Uuid>,
+    history_link_target: Option<uuid::Uuid>,
     history_change: Option<HistoryChange>,
     history_task: Option<Task<()>>,
     history_status: Option<DiagnosticText>,
@@ -3284,30 +3286,18 @@ impl ProjectHealthAuthority {
 }
 
 impl DoctorView {
-    pub fn register(workspace: &mut Workspace, _: Option<&mut Window>, _: &mut Context<Workspace>) {
-        workspace.register_action(Self::deploy);
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn register_fixture(workspace: &mut Workspace, _: Option<&mut Window>, _: &mut Context<Workspace>) {
+        workspace.register_action(Self::deploy_fixture);
     }
 
-    pub fn deploy(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn deploy_fixture(
         workspace: &mut Workspace,
-        _: &Doctor,
+        _: &crate::OpenDoctorFixture,
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
-        if crate::reveal_project_checks(workspace, window, cx) {
-            return;
-        }
-        Self::reveal_legacy(workspace, window, cx);
-    }
-
-    pub(crate) fn reveal_legacy(
-        workspace: &mut Workspace,
-        window: &mut Window,
-        cx: &mut Context<Workspace>,
-    ) -> Option<Entity<Self>> {
-        if !feature_flags::FeatureFlagAppExt::has_flag::<feature_flags::CopperDoctor>(&**cx) {
-            return None;
-        }
         workspace.reveal_center_pane(window, cx);
         let view = if let Some(view) = workspace.item_of_type::<Self>(cx) {
             workspace.activate_item(&view, true, true, window, cx);
@@ -3320,11 +3310,7 @@ impl DoctorView {
             view
         };
         // The pane may have been hidden behind a zoomed panel in this frame.
-        window.on_next_frame({
-            let view = view.clone();
-            move |window, cx| view.focus_handle(cx).focus(window, cx)
-        });
-        Some(view)
+        window.on_next_frame(move |window, cx| view.focus_handle(cx).focus(window, cx));
     }
 
     pub(crate) fn new_project_checks(
@@ -3363,6 +3349,9 @@ impl DoctorView {
         cx: &mut Context<Self>,
     ) {
         if self.is_busy() {
+            if self.audit_scope.as_ref() == Some(&root) && self.audit_selection == selection {
+                return;
+            }
             self.error = Some(DiagnosticText::new(
                 "The current operation must finish before changing the audit scope",
             ));
@@ -3373,14 +3362,6 @@ impl DoctorView {
             self.select_worktree(root.worktree_id, cx);
             if self.selected_worktree != Some(root.worktree_id) {
                 return;
-            }
-        }
-        if !self.project_checks {
-            self.advanced_open = true;
-            self.scroll_handle.set_offset(gpui::Point::default());
-            #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
-            {
-                self.security.open = true;
             }
         }
         #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
@@ -3706,6 +3687,7 @@ impl DoctorView {
             history_open: false,
             history_records: Vec::new(),
             history_selected: None,
+            history_link_target: None,
             history_change: None,
             history_task: None,
             history_status: None,
@@ -4385,10 +4367,28 @@ impl DoctorView {
     }
 
     fn load_history(&mut self, cx: &mut Context<Self>) {
+        self.load_history_with_selection(None, cx);
+    }
+
+    pub(crate) fn reveal_history_receipt(&mut self, receipt: uuid::Uuid, cx: &mut Context<Self>) {
+        self.load_history_with_selection(Some(receipt), cx);
+    }
+
+    fn load_history_with_selection(&mut self, receipt: Option<uuid::Uuid>, cx: &mut Context<Self>) {
+        self.history_open = true;
         if self.history_task.is_some() {
+            if receipt.is_some() {
+                self.history_status = Some(DiagnosticText::new(
+                    "History is busy. Open the receipt again after this operation finishes.",
+                ));
+                cx.notify();
+            }
             return;
         }
-        self.history_open = true;
+        self.history_link_target = receipt;
+        if receipt.is_some() {
+            self.history_selected = None;
+        }
         self.history_change = None;
         let family = self.selected_product;
         let product = Self::product();
@@ -4412,8 +4412,13 @@ impl DoctorView {
                         Ok(mut records) => {
                             records.reverse();
                             this.history_records = records;
+                            if receipt.is_some() { this.history_selected = receipt; }
                             if !this.history_records.iter().any(|record| Some(record.id) == this.history_selected) { this.history_selected = None; }
-                            this.history_status = Some(DiagnosticText::new("Retained redacted records loaded. Historical outcomes do not verify the current project."));
+                            this.history_status = Some(DiagnosticText::new(if receipt.is_some() && this.history_selected.is_none() {
+                                "The linked receipt is no longer retained for this product."
+                            } else {
+                                "Retained redacted records loaded. Historical outcomes do not verify the current project."
+                            }));
                         }
                         Err(error) => { this.history_records.clear(); this.history_selected = None; this.history_status = Some(DiagnosticText::new(format!("History could not be read: {error}. It was not replaced. Explicitly review clearing to discard this product's records."))); }
                     }
@@ -4659,7 +4664,9 @@ impl DoctorView {
                     ),
             );
         }
-        content = content.children(self.history_records.iter().enumerate().map(
+        content = content.children(self.history_records.iter().enumerate().filter(|(_, record)| {
+            self.history_link_target.is_none_or(|receipt| record.id == receipt)
+        }).map(
             |(index, record)| {
                 let id = record.id;
                 div()
@@ -6914,7 +6921,7 @@ impl DoctorView {
                         let expected = review.action().affected_workspaces().to_vec();
                         let requesting_item = review.action().requesting_item();
                         let cancellation = async move { match reopen_cancelled.recv().await { Ok(()) | Err(_) => {} } }.boxed().shared();
-                        let reopening = cx.update(|cx| workspace::doctor_reopen_remote_workspaces(previous_project, replacement, expected, requesting_item, Doctor.boxed_clone(), cancellation, cx));
+                        let reopening = cx.update(|cx| workspace::doctor_reopen_remote_workspaces(previous_project, replacement, expected, requesting_item, crate::Deploy.boxed_clone(), cancellation, cx));
                         let detail = match reopening.await {
                             Ok(count) => format!("Observed fresh connection and reopened {count} workspace(s) with new Project stores through existing owners. No buffered request replay. Relevant problem checks remain unverified; collect them in the reopened Doctor."),
                             Err(error) => format!("Server restart/reopening is incomplete: {error}. A stopped host, partial fresh workspace or idle replacement may remain. No automatic replay or original-problem verification."),
@@ -8115,6 +8122,7 @@ impl Focusable for DoctorView {
         self.focus_handle.clone()
     }
 }
+#[cfg(any(test, feature = "test-support"))]
 impl EventEmitter<ItemEvent> for DoctorView {}
 impl EventEmitter<DoctorEvidenceUpdated> for DoctorView {}
 impl EventEmitter<std::rc::Rc<crate::doctor::DoctorNativeRepairRequest>> for DoctorView {}
@@ -8125,6 +8133,7 @@ impl Drop for DoctorView {
         }
     }
 }
+#[cfg(any(test, feature = "test-support"))]
 impl Item for DoctorView {
     type Event = ItemEvent;
     fn tab_content_text(&self, _: usize, _: &App) -> SharedString {
@@ -8137,6 +8146,12 @@ impl Item for DoctorView {
         self.directory(cx)
     }
     fn restart_blocker(&self, _: &App) -> Option<&'static str> {
+        self.restart_blocker()
+    }
+}
+
+impl DoctorView {
+    pub(crate) fn restart_blocker(&self) -> Option<&'static str> {
         if self.source_task.is_some() {
             return Some("Finish or cancel the selected source check before restarting");
         }
@@ -9690,13 +9705,6 @@ impl Render for DoctorView {
             .when_some(self.report.as_ref(), |element, report| element.child(Label::new(format!("Last collection: {} · configuration and cached development evidence only", Self::timestamp(report.observed_at))).size(LabelSize::Small).color(Color::Muted)))
             .when_some(self.error.as_ref(), |element, error| element.child(div().id("doctor-error").role(gpui::Role::Alert).aria_value(error.as_str().to_owned()).aria_label("Doctor error").child(Label::new(error.as_str().to_owned()).color(Color::Error))))
             .when_some(self.export_status.as_ref(), |element, status| element.child(div().id("doctor-export-status").role(gpui::Role::Status).aria_live(gpui::accesskit::Live::Polite).child(Label::new(status.as_str().to_owned()))))
-            .map(|element| {
-                #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
-                let element = element.when(self.advanced_open && self.audit_scope.is_some(), |element| {
-                    element.child(self.security_controls(cx))
-                });
-                element
-            })
             .child(self.investigation_controls(false, cx))
             .when(self.advanced_open || self.proposal.is_some() || self.owner_result.is_some() || self.repair_status.is_some(), |element| element.child(self.repair_controls(cx)))
             .when(self.advanced_open, |element| {
@@ -9715,9 +9723,7 @@ impl Render for DoctorView {
                 #[cfg(feature = "agentic")]
                 let element = element.child(self.native_repair_controls(cx)).child(self.probe_controls(cx)).child(self.github_controls(cx)).child(self.security_setup_controls(cx));
                 #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
-                let element = element.child(self.dependency_controls(cx))
-                    .when(self.audit_scope.is_none(), |element| element.child(self.security_controls(cx)))
-                    .child(self.installation_controls(cx));
+                let element = element.child(self.dependency_controls(cx)).child(self.security_controls(cx)).child(self.installation_controls(cx));
                 element
             })
             .child(self.investigation_evidence_controls(false, cx))
@@ -10289,7 +10295,7 @@ mod tests {
             .read_with(cx, |multi, _| multi.workspace().clone())
             .expect("Actual workspace");
         let mut visual = VisualTestContext::from_window(window.into(), cx);
-        visual.dispatch_action(Doctor);
+        visual.dispatch_action(crate::OpenDoctorFixture);
         visual.run_until_parked();
         let view = workspace
             .read_with(&visual, |workspace, cx| {
@@ -10544,7 +10550,7 @@ mod tests {
                 .expect("Actual workspace");
             let mut visual = VisualTestContext::from_window(window.into(), cx);
             let view = workspace.update_in(&mut visual, |workspace, window, cx| {
-                DoctorView::deploy(workspace, &Doctor, window, cx);
+                DoctorView::deploy_fixture(workspace, &crate::OpenDoctorFixture, window, cx);
                 workspace
                     .item_of_type::<DoctorView>(cx)
                     .expect("Native Doctor Item")
@@ -11555,106 +11561,124 @@ mod tests {
 
     #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
     #[gpui::test]
-    async fn diagnostics_preview_rollback_keeps_one_passive_audit_owner(cx: &mut TestAppContext) {
-        use crate::{Deploy, OpenDependencyAudit, ProjectDiagnosticsEditor};
+    async fn diagnostics_cutover_routes_audit_and_retained_receipts_without_starting_work(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::{Deploy, DiagnosticsSection, OpenDependencyAudit, OpenDoctorReceipt, ProjectDiagnosticsEditor};
+        use crate::doctor::{DoctorHistoryRecord, DoctorHistoryStore, ReceiptOutcome};
 
-        let (project, workspace, window) = fixture(cx, false).await;
+        let (project, workspace, window) = fixture(cx, true).await;
+        let database = db::AppDatabase::test_new();
+        let history = DoctorHistoryStore::for_test_database(&database);
         cx.update(|cx| {
-            feature_flags::FeatureFlagStore::init(cx);
+            cx.set_global(history.clone());
             cx.update_global::<settings::SettingsStore, _>(|store, cx| {
                 store.set_user_settings(
-                    r#"{"feature_flags":{"project-diagnostics-preview":"on","copper-doctor":"off"}}"#,
+                    r#"{"feature_flags":{"project-diagnostics-preview":"off","copper-doctor":"on"}}"#,
                     cx,
-                ).expect("Enable only the preview");
+                ).expect("Keep the old settings in the fixture");
             });
         });
-        let audit = project.read_with(cx, |project, cx| {
-            let root = project.visible_worktrees(cx).next().expect("Fixture root");
-            OpenDependencyAudit {
+        let (audit, other_audit) = project.read_with(cx, |project, cx| {
+            let mut roots = project.visible_worktrees(cx);
+            let target = |root: Entity<project::Worktree>| OpenDependencyAudit {
                 worktree: root.read(cx).id().to_proto(),
                 root: "nested".into(),
                 selection: None,
-            }
+            };
+            (target(roots.next().expect("First worktree")), target(roots.next().expect("Second worktree")))
         });
+        let now = DoctorView::now().expect("Current time");
+        let product = DoctorView::product();
+        let saved = |title| {
+            let scope = DoctorScope {
+                product: DiagnosticText::new(product.name()),
+                project: DiagnosticText::new("Legacy fixture"),
+                worktree: DiagnosticText::new("first"),
+                host: DiagnosticText::new("Local"),
+            };
+            let mut report = DoctorReport::new(scope, 1, now);
+            report.push(DoctorCheck::new("fixture.check", title, CheckOutcome::Ready, "Retained evidence", now))
+                .expect("Build a historical report");
+            DoctorHistoryRecord::new(report, None, ReceiptOutcome::Completed, now)
+        };
+        let expected = history.record(product, saved("Requested old receipt"), now).await.expect("Save target receipt");
+        history.record(product, saved("Different old receipt"), now).await.expect("Save neighbouring receipt");
+
         let mut visual = VisualTestContext::from_window(window.into(), cx);
-        visual.dispatch_action(Doctor);
+        visual.dispatch_action(audit.clone());
         visual.run_until_parked();
         let diagnostics = workspace.read_with(&visual, |workspace, cx| {
             assert!(workspace.item_of_type::<DoctorView>(cx).is_none());
             workspace.item_of_type::<ProjectDiagnosticsEditor>(cx).expect("Project Diagnostics")
         });
-        let preview = diagnostics.read_with(&visual, |diagnostics, _| {
-            diagnostics.project_checks.clone().expect("Expanded project checks")
+        let checks = diagnostics.read_with(&visual, |diagnostics, _| {
+            assert!(diagnostics.section == DiagnosticsSection::Security);
+            assert!(!diagnostics.can_split());
+            diagnostics.project_checks.clone().expect("Embedded checks")
         });
-        visual.dispatch_action(audit.clone());
-        visual.run_until_parked();
-        preview.read_with(&visual, |preview, _| {
-            assert!(preview.show_security);
-            assert!(preview.security.open);
-            assert!(!preview.is_busy());
-            assert!(preview.report.is_none());
-            assert!(preview.proposal.is_none());
-        });
-        visual.update(|_, cx| {
-            cx.update_global::<settings::SettingsStore, _>(|store, cx| {
-                store.set_user_settings(
-                    r#"{"feature_flags":{"project-diagnostics-preview":"on","copper-doctor":"on"}}"#,
-                    cx,
-                ).expect("Enable the legacy rollback owner");
-            });
+        let original_scope = checks.read_with(&visual, |checks, _| {
+            assert!(!checks.is_busy());
+            assert!(checks.report.is_none());
+            assert!(checks.proposal.is_none());
+            let scope = checks.audit_scope.clone().expect("Passively selected scope");
+            assert_eq!(scope.path.as_unix_str(), "nested");
+            scope
         });
         let (finish, held_check) = futures::channel::oneshot::channel();
-        preview.update(&mut visual, |preview, cx| {
-            preview.source_task = Some(cx.spawn(async move |preview, cx| {
+        checks.update(&mut visual, |checks, cx| {
+            checks.source_task = Some(cx.spawn(async move |checks, cx| {
                 held_check.await.expect("Complete the held check");
-                preview.update(cx, |preview, cx| {
-                    preview.source_task = None;
+                checks.update(cx, |checks, cx| {
+                    checks.source_task = None;
                     cx.notify();
-                }).expect("Report completion to the original owner");
+                }).expect("Report completion to the same owner");
             }));
             cx.notify();
         });
-        visual.run_until_parked();
-        diagnostics.update_in(&mut visual, |diagnostics, window, cx| {
-            diagnostics.disable_preview(window, cx);
-        });
-        visual.run_until_parked();
-        workspace.read_with(&visual, |workspace, cx| {
-            assert!(!workspace.project_diagnostics_preview_disabled());
-            assert!(workspace.item_of_type::<DoctorView>(cx).is_none());
-        });
-        assert!(preview.read_with(&visual, |preview, _| preview.is_busy()));
-
-        finish.send(()).expect("Finish the fixture check");
-        visual.run_until_parked();
-        assert!(!preview.read_with(&visual, |preview, _| preview.is_busy()));
-        diagnostics.update_in(&mut visual, |diagnostics, window, cx| {
-            diagnostics.disable_preview(window, cx);
-        });
-        visual.run_until_parked();
-        workspace.read_with(&visual, |workspace, cx| {
-            assert!(workspace.project_diagnostics_preview_disabled());
-            assert!(workspace.item_of_type::<DoctorView>(cx).is_none());
-        });
-        assert!(diagnostics.read_with(&visual, |diagnostics, _| diagnostics.project_checks.is_none()));
-
-        visual.dispatch_action(audit);
-        visual.run_until_parked();
-        let legacy = workspace.read_with(&visual, |workspace, cx| {
-            workspace.item_of_type::<DoctorView>(cx).expect("Guarded legacy owner")
-        });
-        legacy.read_with(&visual, |legacy, _| {
-            assert!(legacy.advanced_open && legacy.security.open);
-            assert_eq!(legacy.audit_scope.as_ref().expect("Bound scope").path.as_unix_str(), "nested");
-            assert!(!legacy.is_busy());
-            assert!(legacy.report.is_none());
-            assert!(legacy.proposal.is_none());
-        });
+        visual.dispatch_action(other_audit);
         visual.dispatch_action(Deploy);
         visual.run_until_parked();
         workspace.read_with(&visual, |workspace, cx| {
             assert_eq!(workspace.active_item(cx).expect("Focused tab").item_id(), diagnostics.entity_id());
-            assert_eq!(workspace.item_of_type::<DoctorView>(cx).expect("Existing legacy owner"), legacy);
+            assert!(workspace.item_of_type::<DoctorView>(cx).is_none());
+        });
+        diagnostics.read_with(&visual, |diagnostics, _| {
+            assert_eq!(diagnostics.project_checks.as_ref(), Some(&checks));
+        });
+        checks.read_with(&visual, |checks, _| {
+            assert!(checks.is_busy());
+            assert_eq!(checks.audit_scope.as_ref(), Some(&original_scope));
+        });
+        finish.send(()).expect("Finish the fixture check");
+        visual.run_until_parked();
+
+        workspace.update_in(&mut visual, |workspace, window, cx| {
+            workspace.active_pane().update(cx, |pane, cx| {
+                pane.remove_item(diagnostics.entity_id(), true, false, window, cx);
+            });
+        });
+        drop(checks);
+        drop(diagnostics);
+        visual.update(|_, cx| cx.set_global(DoctorHistoryStore::for_test_database(&database)));
+        visual.dispatch_action(OpenDoctorReceipt { receipt_id: expected.to_string() });
+        visual.run_until_parked();
+        let checks = workspace.read_with(&visual, |workspace, cx| {
+            assert!(workspace.item_of_type::<DoctorView>(cx).is_none());
+            let diagnostics = workspace.item_of_type::<ProjectDiagnosticsEditor>(cx).expect("Project Diagnostics");
+            let diagnostics = diagnostics.read(cx);
+            assert!(diagnostics.section == DiagnosticsSection::Project);
+            diagnostics.project_checks.clone().expect("Embedded history owner")
+        });
+        visual.condition(&checks, |checks, _| checks.history_task.is_none()).await;
+        checks.read_with(&visual, |checks, _| {
+            assert_eq!(checks.history_selected, Some(expected));
+            assert_eq!(checks.history_link_target, Some(expected));
+            let record = checks.history_records.iter().find(|record| record.id == expected).expect("Exact record");
+            assert_eq!(record.report.checks()[0].title.as_str(), "Requested old receipt");
+            assert!(checks.report.is_none());
+            assert!(checks.proposal.is_none());
+            assert!(!checks.is_busy());
         });
     }
 
@@ -11688,14 +11712,14 @@ mod tests {
             .read_with(cx, |multi, _| multi.workspace().clone())
             .expect("Affected Workspace");
         workspace.update(cx, |workspace, cx| {
-            DoctorView::register(workspace, None, cx);
+            DoctorView::register_fixture(workspace, None, cx);
             cx.notify();
         });
         let mut visual = VisualTestContext::from_window(window.into(), cx);
         visual
             .refresh()
             .expect("Render registered Workspace action");
-        visual.dispatch_action(Doctor);
+        visual.dispatch_action(crate::OpenDoctorFixture);
         visual.run_until_parked();
         let view = workspace
             .read_with(&visual, |workspace, cx| {
@@ -12863,7 +12887,7 @@ mod tests {
                 .read_with(cx, |multi, _| multi.workspace().clone())
                 .expect("Owned remote Workspace");
             let mut visual = VisualTestContext::from_window(window.into(), cx);
-            visual.dispatch_action(Doctor);
+            visual.dispatch_action(crate::OpenDoctorFixture);
             visual.run_until_parked();
             let view = workspace
                 .read_with(&visual, |workspace, cx| {
@@ -13230,7 +13254,7 @@ mod tests {
                     replacement.clone(),
                     expected.clone(),
                     None,
-                    Doctor.boxed_clone(),
+                    crate::OpenDoctorFixture.boxed_clone(),
                     futures::future::ready(()).boxed().shared(),
                     cx,
                 )
@@ -13267,7 +13291,7 @@ mod tests {
                     replacement.clone(),
                     expected,
                     None,
-                    Doctor.boxed_clone(),
+                    crate::OpenDoctorFixture.boxed_clone(),
                     futures::future::pending::<()>().boxed().shared(),
                     cx,
                 )
@@ -13327,7 +13351,7 @@ mod tests {
             .read_with(cx, |multi, _| multi.workspace().clone())
             .expect("Repair workspace");
         let mut visual = VisualTestContext::from_window(window.into(), cx);
-        visual.dispatch_action(Doctor);
+        visual.dispatch_action(crate::OpenDoctorFixture);
         visual.run_until_parked();
         let view = workspace
             .read_with(&visual, |workspace, cx| {
@@ -13653,7 +13677,7 @@ mod tests {
             .read_with(cx, |multi, _| multi.workspace().clone())
             .expect("Manager workspace");
         let mut visual = VisualTestContext::from_window(window.into(), cx);
-        visual.dispatch_action(Doctor);
+        visual.dispatch_action(crate::OpenDoctorFixture);
         visual.run_until_parked();
         let view = workspace
             .read_with(&visual, |workspace, cx| {
@@ -14905,7 +14929,7 @@ int main(int count, char **arguments) {
     ) {
         let (_, workspace, window) = fixture(cx, false).await;
         let mut visual = VisualTestContext::from_window(window.into(), cx);
-        visual.dispatch_action(Doctor);
+        visual.dispatch_action(crate::OpenDoctorFixture);
         visual.run_until_parked();
         let view = workspace
             .read_with(&visual, |workspace, cx| {
@@ -14957,7 +14981,7 @@ int main(int count, char **arguments) {
         use crate::doctor::DoctorInvestigationScope;
         let (project, workspace, window) = fixture(cx, false).await;
         let mut visual = VisualTestContext::from_window(window.into(), cx);
-        visual.dispatch_action(Doctor);
+        visual.dispatch_action(crate::OpenDoctorFixture);
         visual.run_until_parked();
         let view = workspace
             .read_with(&visual, |workspace, cx| {
@@ -15020,7 +15044,7 @@ int main(int count, char **arguments) {
         });
         click_investigation_control(&view, &mut visual, "doctor-investigation-scope-1");
         let generation = view.read_with(&visual, |view, _| view.generation);
-        visual.dispatch_action(Doctor);
+        visual.dispatch_action(crate::OpenDoctorFixture);
         visual.run_until_parked();
         view.read_with(&visual, |view, _| {
             assert_eq!(
@@ -15231,7 +15255,7 @@ int main(int count, char **arguments) {
         let (_project, workspace, window) = fixture(cx, false).await;
         let mut visual = VisualTestContext::from_window(window.into(), cx);
         visual.simulate_resize(gpui::size(gpui::px(520.), gpui::px(700.)));
-        visual.dispatch_action(Doctor);
+        visual.dispatch_action(crate::OpenDoctorFixture);
         visual.run_until_parked();
         let view = workspace
             .read_with(&visual, |workspace, cx| {
@@ -15342,7 +15366,7 @@ int main(int count, char **arguments) {
     ) {
         let (project, workspace, window) = fixture(cx, true).await;
         let cx = &mut VisualTestContext::from_window(window.into(), cx);
-        cx.dispatch_action(Doctor);
+        cx.dispatch_action(crate::OpenDoctorFixture);
         cx.run_until_parked();
         let view = workspace
             .read_with(cx, |workspace, cx| workspace.item_of_type::<DoctorView>(cx))
@@ -15392,7 +15416,7 @@ int main(int count, char **arguments) {
             assert!(view.collection.is_none());
         });
         let first = view.entity_id();
-        cx.dispatch_action(Doctor);
+        cx.dispatch_action(crate::OpenDoctorFixture);
         cx.run_until_parked();
         assert_eq!(
             workspace.read_with(cx, |workspace, cx| workspace
@@ -15415,7 +15439,7 @@ int main(int count, char **arguments) {
     ) {
         let (project, workspace, window) = fixture(cx, false).await;
         let cx = &mut VisualTestContext::from_window(window.into(), cx);
-        cx.dispatch_action(Doctor);
+        cx.dispatch_action(crate::OpenDoctorFixture);
         cx.run_until_parked();
         let view = workspace
             .read_with(cx, |workspace, cx| workspace.item_of_type::<DoctorView>(cx))
@@ -15443,7 +15467,7 @@ int main(int count, char **arguments) {
     ) {
         let (_project, workspace, window) = fixture(cx, false).await;
         let cx = &mut VisualTestContext::from_window(window.into(), cx);
-        cx.dispatch_action(Doctor);
+        cx.dispatch_action(crate::OpenDoctorFixture);
         cx.run_until_parked();
         let view = workspace
             .read_with(cx, |workspace, cx| workspace.item_of_type::<DoctorView>(cx))
@@ -15731,7 +15755,7 @@ int main(int count, char **arguments) {
     ) {
         let (project, workspace, window) = fixture(cx, true).await;
         let mut visual = VisualTestContext::from_window(window.into(), cx);
-        visual.dispatch_action(Doctor);
+        visual.dispatch_action(crate::OpenDoctorFixture);
         visual.run_until_parked();
         let view = workspace
             .read_with(&visual, |workspace, cx| {
@@ -15803,7 +15827,7 @@ int main(int count, char **arguments) {
     ) {
         visual.refresh().expect("Current Doctor controls");
         if visual.debug_bounds("made-doctor").is_none() {
-            visual.dispatch_action(Doctor);
+            visual.dispatch_action(crate::OpenDoctorFixture);
             visual
                 .refresh()
                 .expect("Return to the existing Doctor Item");
@@ -16195,7 +16219,7 @@ int main(int count, char **arguments) {
             .expect("Actual workspace");
         let mut visual = VisualTestContext::from_window(window.into(), cx);
         let view = workspace.update_in(&mut visual, |workspace, window, cx| {
-            DoctorView::deploy(workspace, &Doctor, window, cx);
+            DoctorView::deploy_fixture(workspace, &crate::OpenDoctorFixture, window, cx);
             workspace
                 .item_of_type::<DoctorView>(cx)
                 .expect("Native Doctor Item")

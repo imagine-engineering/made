@@ -1514,7 +1514,6 @@ pub struct Workspace {
     panes_by_item: HashMap<EntityId, WeakEntity<Pane>>,
     active_pane: Entity<Pane>,
     last_active_center_pane: Option<WeakEntity<Pane>>,
-    project_diagnostics_preview_disabled: bool,
     last_active_view_id: Option<proto::ViewId>,
     status_bar: Entity<StatusBar>,
     pub(crate) modal_layer: Entity<ModalLayer>,
@@ -1983,7 +1982,6 @@ impl Workspace {
             panes_by_item: Default::default(),
             active_pane: center_pane.clone(),
             last_active_center_pane: Some(center_pane.downgrade()),
-            project_diagnostics_preview_disabled: false,
             last_active_view_id: None,
             status_bar,
             modal_layer,
@@ -2840,15 +2838,6 @@ impl Workspace {
 
     pub fn user_store(&self) -> &Entity<UserStore> {
         &self.app_state.user_store
-    }
-
-    pub fn project_diagnostics_preview_disabled(&self) -> bool {
-        self.project_diagnostics_preview_disabled
-    }
-
-    pub fn disable_project_diagnostics_preview(&mut self, cx: &mut Context<Self>) {
-        self.project_diagnostics_preview_disabled = true;
-        cx.notify();
     }
 
     pub fn project(&self) -> &Entity<Project> {

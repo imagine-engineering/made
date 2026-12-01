@@ -2111,8 +2111,7 @@ impl CargoPanel {
                 )
             })
             .unwrap_or_default();
-        let audit_action = if cx.has_flag::<feature_flags::ProjectDiagnosticsPreview>() {
-            self.host.selected().and_then(|id| self.provider.audit_targets.get(id)).and_then(|target| {
+        let audit_action = self.host.selected().and_then(|id| self.provider.audit_targets.get(id)).and_then(|target| {
                 let selection = target.occurrence.as_ref().map(|location| serde_json::json!({
                     "owner": "cargo", "revision": location.revision, "node": location.node,
                 }));
@@ -2121,10 +2120,7 @@ impl CargoPanel {
                     "root": target.root.path.as_unix_str(),
                     "selection": selection,
                 }))).log_err()
-            })
-        } else {
-            None
-        };
+        });
         let menu = ContextMenu::build(window, cx, |mut menu, _, cx| {
             menu = menu.context(self.focus_handle.clone());
             if !action_entries.is_empty() {

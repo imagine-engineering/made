@@ -7,7 +7,7 @@
   - [Update](./update.md)
   - [Uninstall](./uninstall.md)
 - [Troubleshooting](./troubleshooting.md)
-  - [Made Doctor](./doctor.md)
+  - [Project checks and retained history](./doctor.md)
 
 # Working with Code
 

@@ -15293,7 +15293,7 @@ mod tests {
                 cx,
             )
         });
-        visual.dispatch_action(diagnostics::Doctor);
+        visual.dispatch_action(diagnostics::OpenDoctorFixture);
         visual.run_until_parked();
         doctor_investigation_flow_click(&mut visual, "doctor-refresh");
         visual
@@ -15846,9 +15846,9 @@ mod tests {
                 });
         });
         let view = workspace.update_in(&mut visual, |workspace, window, cx| {
-            diagnostics::doctor_view::DoctorView::deploy(
+            diagnostics::doctor_view::DoctorView::deploy_fixture(
                 workspace,
-                &diagnostics::Doctor,
+                &diagnostics::OpenDoctorFixture,
                 window,
                 cx,
             );
@@ -15887,7 +15887,7 @@ mod tests {
         for _ in 0..4 {
             visual.refresh().expect("Rendered Doctor journey");
             if visual.debug_bounds("made-doctor").is_none() {
-                visual.dispatch_action(diagnostics::Doctor);
+                visual.dispatch_action(diagnostics::OpenDoctorFixture);
                 visual
                     .refresh()
                     .expect("Return from source review to the same Doctor Item");
@@ -16112,9 +16112,9 @@ mod tests {
             .to_owned();
         assert!(visual.read(|cx| native_project_session_available(&project, &session, cx)));
         workspace.update_in(&mut visual, |workspace, window, cx| {
-            diagnostics::doctor_view::DoctorView::deploy(
+            diagnostics::doctor_view::DoctorView::deploy_fixture(
                 workspace,
-                &diagnostics::Doctor,
+                &diagnostics::OpenDoctorFixture,
                 window,
                 cx,
             )
@@ -16129,9 +16129,9 @@ mod tests {
             Some(thread.clone())
         );
         workspace.update_in(&mut visual, |workspace, window, cx| {
-            diagnostics::doctor_view::DoctorView::deploy(
+            diagnostics::doctor_view::DoctorView::deploy_fixture(
                 workspace,
-                &diagnostics::Doctor,
+                &diagnostics::OpenDoctorFixture,
                 window,
                 cx,
             )
@@ -16536,7 +16536,7 @@ mod tests {
         let (workspace, panel, view, mut visual, model, history) =
             doctor_native_repair_fixture(cx).await;
         workspace.update_in(&mut visual, |workspace, window, cx| {
-            diagnostics::doctor_view::DoctorView::register(workspace, Some(window), cx)
+            diagnostics::doctor_view::DoctorView::register_fixture(workspace, Some(window), cx)
         });
         let project = workspace.read_with(&visual, |workspace, _| workspace.project().clone());
         doctor_dependency_flow_owner_graph(&project, &mut visual, maven, "1.0.0").await;
@@ -16812,7 +16812,7 @@ mod tests {
                 .expect("Explicit normal source save");
             visual.run_until_parked();
             doctor_dependency_flow_owner_graph(&project, &mut visual, false, "2.0.0").await;
-            visual.dispatch_action(diagnostics::Doctor);
+            visual.dispatch_action(diagnostics::OpenDoctorFixture);
             visual.run_until_parked();
             doctor_investigation_flow_click(&mut visual, "doctor-security-inventory");
             doctor_investigation_flow_click(&mut visual, "doctor-security-scan");
@@ -16907,7 +16907,7 @@ mod tests {
             );
             return;
         }
-        visual.dispatch_action(diagnostics::Doctor);
+        visual.dispatch_action(diagnostics::OpenDoctorFixture);
         visual.run_until_parked();
         assert_eq!(
             workspace.read_with(&visual, |workspace, cx| workspace

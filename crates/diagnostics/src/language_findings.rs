@@ -614,7 +614,7 @@ impl ProjectDiagnosticsEditor {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(feature = "rust-tools", feature = "jvm-tools")))]
 mod tests {
     use super::*;
     use crate::{DIAGNOSTICS_UPDATE_DEBOUNCE, Deploy, ToggleDiagnosticsRefresh, diagnostics_tests};
@@ -627,17 +627,6 @@ mod tests {
     #[gpui::test]
     async fn diagnostics_source_excerpt_keeps_the_finding_and_exact_range(cx: &mut TestAppContext) {
         diagnostics_tests::init_test(cx);
-        cx.update(|cx| {
-            feature_flags::FeatureFlagStore::init(cx);
-            cx.update_global::<settings::SettingsStore, _>(|store, cx| {
-                store
-                    .set_user_settings(
-                        r#"{"feature_flags":{"project-diagnostics-preview":"on"}}"#,
-                        cx,
-                    )
-                    .expect("Enable Diagnostics preview");
-            });
-        });
         let filesystem = project::FakeFs::new(cx.executor());
         let source = (0..48)
             .map(|line| format!("value_{line}\n"))
