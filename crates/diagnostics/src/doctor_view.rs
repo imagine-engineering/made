@@ -519,7 +519,7 @@ impl OwnerRepair {
 
 #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
 struct SecurityObservation {
-    resolved_commit: Option<String>,
+    observed_rustsec_revision: Option<crate::doctor_dependencies::ObservedRustSecRevision>,
     snapshot: Option<crate::doctor_dependencies::AdvisorySnapshot>,
     registry_metadata: Option<crate::doctor_dependencies::RegistryMetadata>,
     cleared_dataset: Option<crate::doctor_dependencies::AdvisoryDataset>,
@@ -603,7 +603,7 @@ struct DependencySecurityForm {
     severity: Option<String>,
     update_filter: usize,
     projection: Option<crate::doctor_dependencies::DoctorDependencyProjection>,
-    resolved_commit: Option<String>,
+    observed_rustsec_revision: Option<crate::doctor_dependencies::ObservedRustSecRevision>,
     snapshot: Option<crate::doctor_dependencies::AdvisorySnapshot>,
     scan: Option<crate::doctor_dependencies::AdvisoryScan>,
     historical_scan: Option<crate::doctor_dependencies::AdvisoryScan>,
@@ -656,7 +656,7 @@ impl DependencySecurityForm {
             severity: None,
             update_filter: 0,
             projection: None,
-            resolved_commit: None,
+            observed_rustsec_revision: None,
             snapshot: None,
             scan: None,
             historical_scan: None,
@@ -691,7 +691,7 @@ impl DependencySecurityForm {
     }
     fn clear_all(&mut self) {
         self.clear_current();
-        self.resolved_commit = None;
+        self.observed_rustsec_revision = None;
         self.snapshot = None;
         self.baseline = None;
     }
@@ -789,8 +789,8 @@ impl DependencySecurityForm {
         result: SecurityObservation,
         recommendations: Vec<crate::doctor_dependencies::UpdateRecommendation>,
     ) {
-        if let Some(commit) = result.resolved_commit {
-            self.resolved_commit = Some(commit);
+        if let Some(revision) = result.observed_rustsec_revision {
+            self.observed_rustsec_revision = Some(revision);
         }
         if result.cleared_dataset == Some(self.dataset()) {
             self.snapshot = None;
@@ -1225,29 +1225,6 @@ impl DoctorView {
         }
     }
 
-    fn dependency_verification_selection(
-        &self,
-        binding: &crate::doctor::DoctorRepairBinding,
-        cx: &App,
-    ) -> anyhow::Result<crate::doctor::DoctorComparisonSnapshot> {
-        use crate::doctor::{DoctorInvestigationProblem, DoctorInvestigationScope};
-        if let Some(validation) = self.current_comparison.as_ref().filter(|validation| {
-            validation.selection().scope == DoctorInvestigationScope::Development
-                && validation.selection().problem == DoctorInvestigationProblem::Dependencies
-        }) {
-            return Ok(validation.clone());
-        }
-        let (_, selection, _, _) = self.investigation_selection(cx)?;
-        anyhow::ensure!(
-            selection.scope == DoctorInvestigationScope::Development
-                && selection.problem == DoctorInvestigationProblem::Dependencies,
-            "Select Project development / Dependencies and the relevant validation target"
-        );
-        let scope = self.report.as_ref().context("Collect the selected scope")?.scope.clone();
-        crate::doctor::DoctorInvestigation::new(selection, scope, binding.clone(), Self::now()?)?
-            .comparison_snapshot_at(&self.project, cx)
-    }
-
     fn review_dependency_removal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_busy() {
             return;
@@ -1316,6 +1293,9 @@ impl DoctorView {
         cx: &mut Context<Self>,
     ) {
         use crate::doctor_dependencies::*;
+        if self.is_busy() {
+            return;
+        }
         let prepared = (|| {
             let projection = self
                 .security
@@ -1358,31 +1338,65 @@ impl DoctorView {
                 package.source = DependencySource::public_registry(package.ecosystem);
                 DoctorDependencyRepairProposal::replacement(projection, node, package)?
             };
-            let validation = self.dependency_verification_selection(proposal.binding(), cx)?;
-            let advisory = self.security.snapshot.as_ref().ok_or_else(|| {
-                anyhow::anyhow!(
-                    "First review retained advisory evaluation to establish the security baseline"
-                )
-            })?;
-            let baseline = DoctorDependencyVerificationBaseline::capture(
-                proposal.clone(),
-                &validation,
-                advisory,
-                Self::now()?,
-                &self.project,
-                cx,
-            )?;
+            let observed = Self::now()?;
+            let validation = if self.project_checks {
+                let (case, _) = self.investigation.dependency_test.as_ref()
+                    .context("Choose the relevant case in Test evidence for dependency changes")?;
+                let (provider, node, discovery) = case.current_selection(&self.project, cx)?;
+                let (directory, selection, effects, duration) = self.investigation_selection(cx)?;
+                let scope = self.report.as_ref().context("Collect the selected scope")?.scope.clone();
+                let project = self.project.clone();
+                let review = crate::doctor::prepare_test_reproduction(
+                    project.clone(), directory, provider, node, discovery, selection,
+                    effects, duration, self.generation, observed, cx,
+                );
+                cx.spawn(async move |_, cx| {
+                    let review = review.await?;
+                    cx.update(|cx| review.dependency_validation_baseline(scope, observed, &project, cx))
+                })
+            } else {
+                let snapshot = self.current_comparison.clone()
+                    .context("Select a current Test result for Project development / Dependencies")?;
+                Task::ready(Ok(snapshot))
+            };
             Ok::<_, anyhow::Error>((
                 proposal,
-                baseline,
-                validation.selection().validation_target.as_str().to_owned(),
+                validation,
             ))
         })();
         match prepared {
-            Ok((proposal, baseline, target)) => {
-                self.security.baseline = Some(baseline);
-                self.security.verification = None;
-                self.review_dependency_native_repair(proposal, &target, window, cx);
+            Ok((proposal, validation)) => {
+                let generation = self.generation;
+                self.preparation = Some(cx.spawn_in(window, async move |view, cx| {
+                    let validation = validation.await;
+                    view.update_in(cx, |this, window, cx| {
+                        this.preparation = None;
+                        if this.generation != generation {
+                            return;
+                        }
+                        let result = validation.and_then(|validation| {
+                            let advisory = this.security.snapshot.as_ref().context(
+                                "First review retained advisory evaluation to establish the security baseline",
+                            )?;
+                            let baseline = DoctorDependencyVerificationBaseline::capture(
+                                proposal.clone(), &validation, advisory, Self::now()?, &this.project, cx,
+                            )?;
+                            Ok((baseline, validation))
+                        });
+                        match result {
+                            Ok((baseline, validation)) => {
+                                this.security.baseline = Some(baseline);
+                                this.security.verification = None;
+                                this.review_dependency_native_repair(
+                                    proposal, validation.selection().validation_target.as_str(), window, cx,
+                                );
+                            }
+                            Err(error) => this.error = Some(DiagnosticText::new(error.to_string())),
+                        }
+                        cx.notify();
+                    }).log_err();
+                }));
+                cx.notify();
             }
             Err(error) => {
                 self.error = Some(DiagnosticText::new(error.to_string()));
@@ -1744,10 +1758,10 @@ impl DoctorView {
                             .child(button)
                     }),
                 );
-            if let Some(commit) = self.security.resolved_commit.clone() {
-                controls = controls.child(Label::new(format!("Observed official revision: {commit}. Lookup has not downloaded the dataset.")))
+            if let Some(revision) = self.security.observed_rustsec_revision.clone() {
+                controls = controls.child(Label::new(format!("Observed official revision: {}. Lookup has not downloaded the dataset.", revision.commit())))
                     .child(Button::new("doctor-security-resolved-archive", "Review archive at the observed revision…").disabled(busy).tab_index(0_isize)
-                        .on_click(cx.listener(move |this, _, window, cx| this.review_security(SecurityAction::Refresh(AdvisoryRefreshRequest::RustSec { commit: commit.clone() }), window, cx))));
+                        .on_click(cx.listener(move |this, _, window, cx| this.review_security(SecurityAction::Refresh(AdvisoryRefreshRequest::RustSecObserved(revision.clone())), window, cx))));
             }
         }
         #[cfg(feature = "jvm-tools")]
@@ -2241,7 +2255,7 @@ impl DoctorView {
         let (instruction, verification_label) = if let Some(target) = removal {
             (format!("Removal baseline for {}. Collect the same resolved scope after reviewing your edit.", target.as_str()), "Verify removal")
         } else {
-            ("Before repair, select Project development / Dependencies and the relevant validation target. After the reviewed change, collect a fresh resolved graph and select the relevant after-change test evidence in comparison controls.".into(), "Verify selected dependency change")
+            ("Select the relevant case in Test evidence for dependency changes before reviewing the change. Afterward, collect a fresh resolved graph and select the passing result from that same case.".into(), "Verify selected dependency change")
         };
         controls = controls.child(Label::new(instruction)).child(
             div().debug_selector(|| "doctor-security-verify".into()).child(
@@ -2340,6 +2354,7 @@ struct InvestigationForm {
     problem: crate::doctor::DoctorInvestigationProblem,
     symptom: Entity<editor::Editor>,
     target: Entity<editor::Editor>,
+    dependency_test: Option<(crate::doctor::DoctorDependencyTestCase, DiagnosticText)>,
     workload: Entity<editor::Editor>,
     configuration: Entity<editor::Editor>,
     cache: Entity<editor::Editor>,
@@ -2373,6 +2388,7 @@ impl InvestigationForm {
             problem: crate::doctor::DoctorInvestigationProblem::ProductReadiness,
             symptom: input("Observed problem; exclude secrets and payloads", "", cx),
             target: input("Exact relevant build, test or application target", "", cx),
+            dependency_test: None,
             workload: input("Workload and expected functional behavior", "", cx),
             configuration: input("Build/runtime/toolchain configuration", "", cx),
             cache: input("Cache and warm-up conditions for this operation", "", cx),
@@ -3160,6 +3176,7 @@ pub struct DoctorView {
     security_findings: FindingsTree,
     security_targets: std::collections::HashMap<LanguageToolNodeId, SecurityFindingTarget>,
     security_options_open: bool,
+    security_test_evidence_open: bool,
     security_detail_open: bool,
     findings_wide: bool,
     source_task: Option<Task<()>>,
@@ -3305,6 +3322,7 @@ impl DoctorView {
         let mut view = Self::new(project, workspace, window, cx);
         view.project_checks = true;
         view.investigation.scope = crate::doctor::DoctorInvestigationScope::Development;
+        view.investigation.problem = crate::doctor::DoctorInvestigationProblem::Dependencies;
         #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
         {
             view.security.open = true;
@@ -3611,6 +3629,7 @@ impl DoctorView {
             security_findings: FindingsTree::new(cx.focus_handle()),
             security_targets: std::collections::HashMap::new(),
             security_options_open: false,
+            security_test_evidence_open: false,
             security_detail_open: true,
             findings_wide: false,
             source_task: None,
@@ -3713,6 +3732,7 @@ impl DoctorView {
         self.collection_cancelled = false;
         self.collection_failed = false;
         self.investigation.tasks.clear();
+        self.investigation.dependency_test = None;
         #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
         self.investigation.debug_scenarios.clear();
         #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
@@ -5441,7 +5461,10 @@ impl DoctorView {
         let source = crate::doctor::comparison_source_identity(&self.project, &directory, cx)?;
         let source_revision = serde_json::to_string(&source)?;
         let symptom = text(&self.investigation.symptom)?;
-        let target = text(&self.investigation.target)?;
+        let target = match &self.investigation.dependency_test {
+            Some((_, label)) if self.project_checks && self.show_security => label.as_str().to_owned(),
+            _ => text(&self.investigation.target)?,
+        };
         let workload = text(&self.investigation.workload)?;
         let configuration = text(&self.investigation.configuration)?;
         let cache = text(&self.investigation.cache)?;
@@ -5771,33 +5794,51 @@ impl DoctorView {
         cx.notify();
     }
 
-    fn investigation_controls(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn investigation_controls(
+        &self,
+        dependency_tests: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         use crate::doctor::DoctorInvestigationScope as Scope;
         let busy =
             self.repair_task.is_some() || self.preparation.is_some() || self.collection.is_some();
+        let open = if dependency_tests {
+            self.security_test_evidence_open
+        } else {
+            self.investigation.open
+        };
         let mut controls = v_flex().gap_2().child(
             div()
                 .debug_selector(|| "doctor-investigation-form".into())
                 .child(
                     Button::new(
                         "doctor-investigation-form",
-                        if self.investigation.open {
-                            "Hide project/application investigation"
-                        } else {
-                            "Investigate a project or application…"
+                        match (dependency_tests, open) {
+                            (true, true) => "Back to dependency actions",
+                            (true, false) => "Test evidence for dependency changes…",
+                            (false, true) => "Hide project/application investigation",
+                            (false, false) => "Investigate a project or application…",
                         },
                     )
                     .tab_index(0_isize)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.investigation.open = !this.investigation.open;
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if dependency_tests {
+                            this.security_test_evidence_open = !this.security_test_evidence_open;
+                        } else {
+                            this.investigation.open = !this.investigation.open;
+                        }
                         cx.notify();
                     })),
                 ),
         );
-        if !self.investigation.open {
+        if !open {
             return controls.into_any_element();
         }
-        controls = controls.child(Label::new("This investigation uses the section, worktree and execution host selected above. Each action is reviewed independently; this form grants no production, external-service, credential or unattended authority."));
+        controls = controls.child(Label::new(if dependency_tests {
+            "Select the relevant case from this worktree before reviewing the dependency change. Review test opens a separate execution approval."
+        } else {
+            "This investigation uses the section, worktree and execution host selected above. Each action is reviewed independently; this form grants no production, external-service, credential or unattended authority."
+        }));
         if self.investigation.scope == Scope::Product {
             return controls
                 .child(Label::new(
@@ -5805,7 +5846,7 @@ impl DoctorView {
                 ))
                 .into_any_element();
         }
-        controls = controls.child(h_flex().flex_wrap().gap_2().children(self.investigation.problems().into_iter().enumerate().map(|(index, (problem, label))| Button::new(("doctor-investigation-problem", index), label).toggle_state(self.investigation.problem == problem).disabled(busy).tab_index(0_isize).on_click(cx.listener(move |this, _, _, cx| { this.cancel_repair(cx); this.investigation.problem = problem; cx.notify(); })))))
+        controls = controls.when(!dependency_tests, |controls| controls.child(h_flex().flex_wrap().gap_2().children(self.investigation.problems().into_iter().enumerate().map(|(index, (problem, label))| Button::new(("doctor-investigation-problem", index), label).toggle_state(self.investigation.problem == problem).disabled(busy).tab_index(0_isize).on_click(cx.listener(move |this, _, _, cx| { this.cancel_repair(cx); this.investigation.problem = problem; cx.notify(); }))))))
             .child(Label::new("Inputs and diagnostics are bounded and redacted. Do not enter secrets, request payloads or environment dumps. Source identity uses indexed nonignored metadata and dirty buffers; ignored/external inputs remain unverified."));
         if !busy {
             for (id, label, field) in [
@@ -5851,6 +5892,9 @@ impl DoctorView {
                     &self.investigation.command,
                 ),
             ] {
+                if dependency_tests && matches!(id, "command" | "target") {
+                    continue;
+                }
                 controls = controls.child(Label::new(label)).child(
                     div()
                         .id(format!("doctor-investigation-{id}"))
@@ -5862,9 +5906,9 @@ impl DoctorView {
         }
         controls = controls.child(Button::new("doctor-investigation-development-only", "Confirm disclosed development-only effects; no external services or sensitive capture").toggle_state(self.investigation.development_only).disabled(busy).tab_index(0_isize).on_click(cx.listener(|this, _, _, cx| { this.cancel_repair(cx); this.investigation.development_only = !this.investigation.development_only; cx.notify(); })).map(|button| div().debug_selector(|| "doctor-investigation-development-only".into()).child(button)))
             .child(Label::new("Default limit is 60 seconds; maximum 5 minutes and 10 MiB of bounded evidence. Existing Task/debug processes use normal host permissions, not an OS resource or network sandbox. Unknown effects are blocked. No automatic save, replay or inferred permission."))
-            .child(div().debug_selector(|| "doctor-investigation-review-command".into()).child(Button::new("doctor-investigation-review-command", "Review exact reproduction command").disabled(busy || self.report.is_none()).tab_index(0_isize).on_click(cx.listener(|this, _, window, cx| this.review_investigation(InvestigationAction::Command, window, cx)))))
-            .child(Button::new("doctor-investigation-load-targets", "Load existing Tasks / debugger configurations (no execution)").disabled(busy || self.report.is_none()).tab_index(0_isize).on_click(cx.listener(|this, _, _, cx| this.load_investigation_targets(cx))));
-        for (index, (_, template)) in self.investigation.tasks.iter().enumerate() {
+            .when(!dependency_tests, |controls| controls.child(div().debug_selector(|| "doctor-investigation-review-command".into()).child(Button::new("doctor-investigation-review-command", "Review exact reproduction command").disabled(busy || self.report.is_none()).tab_index(0_isize).on_click(cx.listener(|this, _, window, cx| this.review_investigation(InvestigationAction::Command, window, cx)))))
+            .child(Button::new("doctor-investigation-load-targets", "Load existing Tasks / debugger configurations (no execution)").disabled(busy || self.report.is_none()).tab_index(0_isize).on_click(cx.listener(|this, _, _, cx| this.load_investigation_targets(cx)))));
+        for (index, (_, template)) in self.investigation.tasks.iter().enumerate().filter(|_| !dependency_tests) {
             controls = controls.child(
                 Button::new(
                     ("doctor-investigation-task", index),
@@ -5904,7 +5948,9 @@ impl DoctorView {
                     if choices.len() >= 64 {
                         break;
                     }
-                    if jvm && node.kind != project::structured_execution::StructuredNodeKind::Case {
+                    if (jvm || dependency_tests)
+                        && node.kind != project::structured_execution::StructuredNodeKind::Case
+                    {
                         continue;
                     }
                     if provider
@@ -5915,7 +5961,8 @@ impl DoctorView {
                             provider.provider_id.clone(),
                             node.id.clone(),
                             provider.discovery_generation,
-                            DiagnosticText::new(if stale_result { format!("{} (previous report is stale; execution requires source verification)", node.label) } else { node.label.clone() }),
+                            DiagnosticText::new(&node.label),
+                            stale_result,
                         ));
                     }
                 }
@@ -5923,19 +5970,37 @@ impl DoctorView {
             if choices.is_empty() {
                 controls = controls.child(Label::new("No current selected-worktree test provider. Discover/select tests in the existing Tests surface; missing or partial discovery is not a successful check."));
             }
-            for (index, (provider, node, discovery, label)) in choices.into_iter().enumerate() {
+            for (index, (provider, node, discovery, label, stale_result)) in
+                choices.into_iter().enumerate()
+            {
+                let case = crate::doctor::DoctorDependencyTestCase::new(&provider.0, &node.0);
+                let needs_selection = dependency_tests
+                    && self.investigation.dependency_test.as_ref()
+                        .is_none_or(|(selected, _)| selected != &case);
+                let action = if needs_selection { "Select test" } else { "Review test" };
+                let state = if stale_result {
+                    " (previous report is stale; execution requires source verification)"
+                } else {
+                    ""
+                };
                 controls = controls.child(
                     div()
                         .debug_selector(move || format!("doctor-investigation-test-{index}"))
                         .child(
                             Button::new(
                                 ("doctor-investigation-test", index),
-                                format!("Review test: {}", label.as_str()),
+                                format!("{action}: {}{state}", label.as_str()),
                             )
                             .disabled(busy)
                             .tab_index(0_isize)
                             .on_click(cx.listener(
                                 move |this, _, window, cx| {
+                                    if needs_selection {
+                                        this.cancel_repair(cx);
+                                        this.investigation.dependency_test = Some((case.clone(), label.clone()));
+                                        cx.notify();
+                                        return;
+                                    }
                                     this.review_investigation(
                                         InvestigationAction::Test {
                                             provider: provider.clone(),
@@ -5949,6 +6014,11 @@ impl DoctorView {
                             )),
                         ),
                 );
+            }
+            if dependency_tests {
+                return controls
+                    .child(self.investigation_evidence_controls(true, cx))
+                    .into_any_element();
             }
             for (index, (_, scenario)) in self.investigation.debug_scenarios.iter().enumerate() {
                 controls = controls.child(
@@ -6238,13 +6308,17 @@ impl DoctorView {
             .child(Label::new("This records the selected evidence at that time. It is not a new rerun, proof of present project health, exploitability, general correctness, causation or race freedom." )).into_any_element()
     }
 
-    fn investigation_evidence_controls(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn investigation_evidence_controls(
+        &self,
+        dependency_tests: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let busy = self.repair_task.is_some() || self.preparation.is_some();
         let mut controls = v_flex().gap_2();
         if let Some(summary) = self.report.as_ref().and_then(DoctorReport::investigation) {
             controls = controls.child(Self::investigation_summary_element(summary, false));
             #[cfg(feature = "agentic")]
-            {
+            if !dependency_tests {
                 let target = summary.selection.validation_target.as_str().to_owned();
                 controls = controls.child(
                     Button::new(
@@ -6308,8 +6382,8 @@ impl DoctorView {
         if self.current_comparison.is_none() {
             return controls.into_any_element();
         }
-        controls = controls.child(Label::new("Retain live baseline / verification series. Each repetition is a separately approved existing Task/test action. Historical reports cannot be promoted into current proof."))
-            .child(h_flex().flex_wrap().gap_2().children([(true, false, "Use latest result as baseline"), (true, true, "Add latest repetition to baseline"), (false, false, "Use latest result as verification"), (false, true, "Add latest repetition to verification")].into_iter().enumerate().map(|(index, (baseline, append, label))| div().debug_selector(move || format!("doctor-investigation-series-{index}")).child(Button::new(("doctor-investigation-series", index), label).disabled(busy).tab_index(0_isize).on_click(cx.listener(move |this, _, _, cx| this.select_comparison_series(baseline, append, cx)))))));
+        controls = controls.when(!dependency_tests, |controls| controls.child(Label::new("Retain live baseline / verification series. Each repetition is a separately approved existing Task/test action. Historical reports cannot be promoted into current proof.")))
+            .child(h_flex().flex_wrap().gap_2().children([(true, false, "Use latest result as baseline"), (true, true, "Add latest repetition to baseline"), (false, false, "Use latest result as verification"), (false, true, "Add latest repetition to verification")].into_iter().enumerate().filter(|(_, (baseline, append, _))| !dependency_tests || (!baseline && !append)).map(|(index, (baseline, append, label))| div().debug_selector(move || format!("doctor-investigation-series-{index}")).child(Button::new(("doctor-investigation-series", index), label).disabled(busy).tab_index(0_isize).on_click(cx.listener(move |this, _, _, cx| this.select_comparison_series(baseline, append, cx)))))));
         for (baseline, snapshot) in [
             (true, self.baseline_comparison.as_ref()),
             (false, self.verification_comparison.as_ref()),
@@ -6317,8 +6391,14 @@ impl DoctorView {
             let Some(snapshot) = snapshot else {
                 continue;
             };
+            if dependency_tests && baseline {
+                continue;
+            }
             controls = controls.child(Label::new(if baseline { "Baseline: explicitly select functional evidence and any elapsed samples" } else { "Verification: explicitly select relevant functional evidence and any elapsed samples" }));
             for (index, row) in snapshot.evidence().iter().enumerate() {
+                if dependency_tests && !matches!(row.observation, crate::doctor::DoctorEvidenceObservation::FunctionalSuccess { .. }) {
+                    continue;
+                }
                 let identifier = row.id;
                 let selected = if baseline {
                     self.comparison_form.before_functional == Some(identifier)
@@ -6419,8 +6499,11 @@ impl DoctorView {
                 .child(Label::new(
                     "Reviewed source/configuration/build change description",
                 ))
-                .child(self.comparison_form.change.clone())
-                .child(
+                .child(self.comparison_form.change.clone());
+            if dependency_tests {
+                return controls.into_any_element();
+            }
+            controls = controls.child(
                     Button::new(
                         "doctor-comparison-performance",
                         "Include explicit repeated Task elapsed criterion",
@@ -6436,6 +6519,9 @@ impl DoctorView {
                 controls = controls.child(Label::new("Reviewed Task end-to-end monotonic elapsed, including admission/launch/result collection; milliseconds. Same selected workload, host, source, execution configuration and cache protocol. This is not CPU/memory or statistical significance."))
                     .child(Label::new("Minimum repetitions (2–32)")).child(self.comparison_form.repetitions.clone()).child(Label::new("Maximum acceptable after median (ms)")).child(self.comparison_form.maximum.clone()).child(Label::new("Minimum improvement (%)")).child(self.comparison_form.improvement.clone());
             }
+        }
+        if dependency_tests {
+            return controls.into_any_element();
         }
         controls
             .child(
@@ -6873,7 +6959,7 @@ impl DoctorView {
                     use crate::doctor_dependencies::AdvisoryRefreshRequest;
                     match review.action().request() {
                         AdvisoryRefreshRequest::OsvMaven => Some("Refreshing Maven advisories"),
-                        AdvisoryRefreshRequest::RustSec { .. } => Some("Refreshing RustSec advisories"),
+                        AdvisoryRefreshRequest::RustSec { .. } | AdvisoryRefreshRequest::RustSecObserved(_) => Some("Refreshing RustSec advisories"),
                         _ => None,
                     }
                 } else {
@@ -6950,7 +7036,7 @@ impl DoctorView {
                     }
                     let mut observed = OwnerRepairResult::observed(OwnerRepair::Advisory(result.review));
                     observed.recommendations = recommendations;
-                    observed.advisory = Some(SecurityObservation { resolved_commit: result.resolved_commit, snapshot: result.snapshot, registry_metadata: result.registry_metadata, cleared_dataset: result.cleared_dataset, scan: result.scan });
+                    observed.advisory = Some(SecurityObservation { observed_rustsec_revision: result.observed_rustsec_revision, snapshot: result.snapshot, registry_metadata: result.registry_metadata, cleared_dataset: result.cleared_dataset, scan: result.scan });
                     Ok(observed)
                 })
             }
@@ -8229,6 +8315,8 @@ impl DoctorView {
             };
             #[cfg(feature = "agentic")]
             let card = card.when(self.project_checks && !stale && !check.historical, |card| {
+                let selected_check = check.clone();
+                let generation = self.generation;
                 card.child(
                     Button::new(
                         ("review-diagnostic-attachment", index),
@@ -8238,20 +8326,23 @@ impl DoctorView {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         let review = (|| {
                             anyhow::ensure!(
-                                !this.report_is_stale(cx),
+                                this.generation == generation
+                                    && !this.report_is_stale(cx)
+                                    && this.selected_project_check.as_deref()
+                                        == Some(selected_check.id.as_str()),
                                 "Collect current project checks first"
                             );
-                            let worktree = this
-                                .selected_worktree
+                            let directory = this.directory(cx)
                                 .context("Choose a project worktree")?;
                             let check = this
                                 .report
                                 .as_ref()
-                                .and_then(|report| report.checks().get(index))
+                                .and_then(|report| report.checks().iter().find(|check| **check == selected_check))
                                 .context("The selected check is no longer available")?;
                             crate::doctor_agent::ReviewEvidenceAttachment::from_check(
-                                this.project.read(cx),
-                                worktree,
+                                &this.project,
+                                directory,
+                                generation,
                                 check,
                                 cx,
                             )
@@ -9209,7 +9300,7 @@ impl DoctorView {
         #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
         let dataset = self.security.dataset();
         #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
-        let rustsec_commit = self.security.resolved_commit.clone();
+        let rustsec_revision = self.security.observed_rustsec_revision.clone();
         ui::PopoverMenu::new("project-security-menu")
             .trigger(
                 IconButton::new("project-security-more", IconName::Ellipsis)
@@ -9220,7 +9311,7 @@ impl DoctorView {
                 let entity = entity.clone();
                 let focus = focus.clone();
                 #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
-                let rustsec_commit = rustsec_commit.clone();
+                let rustsec_revision = rustsec_revision.clone();
                 Some(ui::ContextMenu::build(window, cx, move |menu, _, _| {
                     let menu = menu.context(focus)
                         .when(can_import, |menu| menu.entry("Import SARIF…", None, {
@@ -9235,14 +9326,14 @@ impl DoctorView {
                     let menu = {
                         use crate::doctor_dependencies::{AdvisoryDataset, AdvisoryRefreshRequest};
                         menu.when(can_review, |menu| {
-                            let refresh = match (dataset, &rustsec_commit) {
+                            let refresh = match (dataset, &rustsec_revision) {
                                 (AdvisoryDataset::OsvMaven, _) => AdvisoryRefreshRequest::OsvMaven,
-                                (AdvisoryDataset::RustSec, Some(commit)) => {
-                                    AdvisoryRefreshRequest::RustSec { commit: commit.clone() }
+                                (AdvisoryDataset::RustSec, Some(revision)) => {
+                                    AdvisoryRefreshRequest::RustSecObserved(revision.clone())
                                 }
                                 (AdvisoryDataset::RustSec, None) => AdvisoryRefreshRequest::ResolveRustSecRevision,
                             };
-                            let known_rustsec_revision = matches!(refresh, AdvisoryRefreshRequest::RustSec { .. });
+                            let known_rustsec_revision = matches!(refresh, AdvisoryRefreshRequest::RustSecObserved(_));
                             menu.separator()
                                 .entry("Inspect existing inventory", None, {
                                     let entity = entity.clone();
@@ -9436,18 +9527,28 @@ impl DoctorView {
                     }),
             )
             .when(self.security_options_open, |view| {
-                let options = v_flex().id("security-secondary-actions").max_h(gpui::px(285.))
+                let options = v_flex()
+                    .id(if self.security_test_evidence_open { "security-dependency-test-evidence" } else { "security-secondary-actions" })
+                    .max_h(gpui::px(if self.security_test_evidence_open { 430. } else { 285. }))
                     .overflow_y_scroll().min_w_0().gap_2().p_2().border_t_1().border_color(cx.theme().colors().border)
                     .child(Button::new("close-security-options", "Back to findings").size(ButtonSize::Compact).tab_index(0_isize)
                         .on_click(cx.listener(|view, _, window, cx| {
                             view.security_options_open = false;
                             view.security_findings.focus(window, cx);
                             cx.notify();
-                        })))
-                    .when(self.proposal.is_none() && self.repair_task.is_none(), |options| options.child(self.reviewed_action_controls(cx)))
-                    .child(self.history_controls(cx));
+                        })));
                 #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
-                let options = options.child(self.security_controls(cx));
+                let options = options.child(self.investigation_controls(true, cx));
+                let options = options.when(!self.security_test_evidence_open, |options| {
+                    let options = options
+                        .when(self.proposal.is_none() && self.repair_task.is_none(), |options| {
+                            options.child(self.reviewed_action_controls(cx))
+                        })
+                        .child(self.history_controls(cx));
+                    #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
+                    let options = options.child(self.security_controls(cx));
+                    options
+                });
                 view.child(options)
             })
             .into_any_element()
@@ -9556,7 +9657,7 @@ impl Render for DoctorView {
             .when_some(self.report.as_ref(), |element, report| element.child(Label::new(format!("Last collection: {} · configuration and cached development evidence only", Self::timestamp(report.observed_at))).size(LabelSize::Small).color(Color::Muted)))
             .when_some(self.error.as_ref(), |element, error| element.child(div().id("doctor-error").role(gpui::Role::Alert).aria_value(error.as_str().to_owned()).aria_label("Doctor error").child(Label::new(error.as_str().to_owned()).color(Color::Error))))
             .when_some(self.export_status.as_ref(), |element, status| element.child(div().id("doctor-export-status").role(gpui::Role::Status).aria_live(gpui::accesskit::Live::Polite).child(Label::new(status.as_str().to_owned()))))
-            .child(self.investigation_controls(cx))
+            .child(self.investigation_controls(false, cx))
             .when(self.advanced_open || self.proposal.is_some() || self.owner_result.is_some() || self.repair_status.is_some(), |element| element.child(self.repair_controls(cx)))
             .when(self.advanced_open, |element| {
                 let element = element
@@ -9577,7 +9678,7 @@ impl Render for DoctorView {
                 let element = element.child(self.dependency_controls(cx)).child(self.security_controls(cx)).child(self.installation_controls(cx));
                 element
             })
-            .child(self.investigation_evidence_controls(cx))
+            .child(self.investigation_evidence_controls(false, cx))
             .when(!self.advanced_open, |element| element.child(self.result_controls(cx)))
             .map(|element| {
                 #[cfg(feature = "agentic")]
@@ -10884,6 +10985,37 @@ mod tests {
         visual.run_until_parked();
         assert!(view.read_with(&visual, |view, _| view.proposal.is_none()));
         assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
+    #[gpui::test]
+    async fn diagnostics_security_exposes_dependency_test_evidence_only_on_request(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::doctor::{DoctorInvestigationProblem, DoctorInvestigationScope};
+        let (view, mut visual, _, _) = restart_ui(cx).await;
+        view.update_in(&mut visual, |view, _, cx| {
+            view.project_checks = true;
+            view.show_security = true;
+            view.security_options_open = true;
+            view.investigation.scope = DoctorInvestigationScope::Development;
+            view.investigation.problem = DoctorInvestigationProblem::Dependencies;
+            cx.notify();
+        });
+
+        visual.refresh().expect("Render Security actions");
+        assert!(visual.debug_bounds("doctor-investigation-target").is_none());
+        click_investigation_control(&view, &mut visual, "doctor-investigation-form");
+        assert!(view.read_with(&visual, |view, _| view.security_test_evidence_open
+            && view.proposal.is_none()
+            && view.repair_task.is_none()));
+        assert!(visual.debug_bounds("doctor-investigation-workload").is_some());
+        assert!(visual.debug_bounds("doctor-investigation-command").is_none());
+        assert!(visual.debug_bounds("doctor-investigation-review-command").is_none());
+
+        click_investigation_control(&view, &mut visual, "doctor-investigation-form");
+        assert!(!view.read_with(&visual, |view, _| view.security_test_evidence_open));
+        assert!(visual.debug_bounds("doctor-investigation-target").is_none());
     }
 
     #[cfg(feature = "jvm-tools")]

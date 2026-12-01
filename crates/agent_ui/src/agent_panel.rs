@@ -5441,7 +5441,7 @@ impl AgentPanel {
             ));
             return;
         };
-        if let Err(error) = action.revalidate(self.project.read(cx), cx) {
+        if let Err(error) = action.revalidate(&self.project, cx) {
             drop(window.prompt(
                 gpui::PromptLevel::Warning,
                 "Evidence is unavailable",
@@ -5454,7 +5454,7 @@ impl AgentPanel {
         let answer = window.prompt(
             gpui::PromptLevel::Info,
             "Review selected diagnostic evidence",
-            Some(&action.summary),
+            Some(action.summary()),
             &["Attach locally", "Review provider send…", "Cancel"],
             cx,
         );
@@ -5473,7 +5473,7 @@ impl AgentPanel {
             }
             this.update_in(cx, |this, window, cx| {
                 let result = (|| {
-                    action.revalidate(this.project.read(cx), cx)?;
+                    action.revalidate(&this.project, cx)?;
                     let (active_connection, active_session) = this
                         .diagnostic_conversation(cx)
                         .context("The selected conversation is no longer open")?;
@@ -5484,7 +5484,7 @@ impl AgentPanel {
                     connection.attach_project_diagnostics(
                         &session,
                         &this.project,
-                        &action.summary,
+                        action.summary(),
                         cx,
                     )
                 })();

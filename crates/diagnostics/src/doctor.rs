@@ -1,3 +1,5 @@
+#[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
+use anyhow::Context as _;
 use anyhow::{Result, ensure};
 use gpui::TaskExt as _;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -1834,9 +1836,46 @@ impl DoctorComparisonRecord {
     }
 }
 
+#[derive(Clone, Eq, PartialEq)]
+pub(crate) struct DoctorDependencyTestCase {
+    provider: String,
+    node: String,
+}
+
+impl DoctorDependencyTestCase {
+    #[cfg(any(test, feature = "rust-tools", feature = "jvm-tools"))]
+    pub(crate) fn new(provider: &str, node: &str) -> Self {
+        Self {
+            provider: provider.to_owned(),
+            node: node.to_owned(),
+        }
+    }
+
+    #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
+    pub(crate) fn current_selection(
+        &self,
+        project: &gpui::Entity<project::Project>,
+        cx: &gpui::App,
+    ) -> Result<(
+        project::structured_execution::StructuredProviderId,
+        project::structured_execution::StructuredNodeId,
+        project::structured_execution::DiscoveryGeneration,
+    )> {
+        use project::structured_execution::{StructuredNodeId, StructuredNodeKind, StructuredProviderId};
+        let provider = StructuredProviderId(self.provider.clone());
+        let node = StructuredNodeId(self.node.clone());
+        let snapshot = project.read(cx).structured_execution_store().read(cx).state()
+            .provider(&provider).context("The selected test provider is unavailable")?;
+        ensure!(snapshot.nodes.iter().any(|item| item.id == node && item.kind == StructuredNodeKind::Case),
+            "The selected test case is unavailable; refresh Tests and select it again");
+        Ok((provider, node, snapshot.discovery_generation))
+    }
+}
+
 #[derive(Clone)]
 pub struct DoctorComparisonSnapshot {
     binding: DoctorRepairBinding,
+    dependency_test_case: Option<DoctorDependencyTestCase>,
     summary: DoctorInvestigationSummary,
     source_snapshot: Option<(usize, Vec<String>)>,
     source_identity: Option<DoctorInvestigationInputIdentity>,
@@ -1847,6 +1886,7 @@ impl DoctorInvestigation {
     pub fn comparison_snapshot(&self) -> DoctorComparisonSnapshot {
         DoctorComparisonSnapshot {
             binding: self.binding.clone(),
+            dependency_test_case: None,
             summary: self.summary.clone(),
             source_snapshot: None,
             source_identity: None,
@@ -1974,6 +2014,12 @@ pub(crate) fn comparison_source_identity_excluding(
 }
 
 impl DoctorComparisonSnapshot {
+    #[cfg(any(test, feature = "rust-tools", feature = "jvm-tools"))]
+    pub(crate) fn with_dependency_test_case(mut self, case: DoctorDependencyTestCase) -> Self {
+        self.dependency_test_case = Some(case);
+        self
+    }
+
     pub fn summary(&self) -> &DoctorInvestigationSummary {
         &self.summary
     }
@@ -2067,6 +2113,13 @@ impl DoctorComparisonSnapshot {
                 "Incomplete: selected dependency verification project, host, target, workload or execution configuration differs",
             ));
         }
+        if self.dependency_test_case.is_none()
+            || self.dependency_test_case != baseline.dependency_test_case
+        {
+            return Ok(incomplete(
+                "Incomplete: select fresh evidence from the exact reviewed test case and owner",
+            ));
+        }
         if !baseline.persisted_source
             || baseline.source_identity.is_none()
             || baseline.source_identity == self.source_identity
@@ -2122,6 +2175,11 @@ impl DoctorComparisonSnapshot {
                 ),
             });
         };
+        if evidence.owner != DoctorEvidenceOwner::Test {
+            return Ok(incomplete(
+                "Incomplete: the selected evidence did not come from the test owner",
+            ));
+        }
         if self.evidence().iter().any(|row| {
             !row.historical
                 && row.classification == DoctorEvidenceClass::Observed
@@ -2151,6 +2209,7 @@ impl DoctorComparisonSnapshot {
         let next = &other.summary.selection;
         ensure!(
             self.binding == other.binding
+                && self.dependency_test_case == other.dependency_test_case
                 && self.summary.scope == other.summary.scope
                 && first.scope == next.scope
                 && first.problem == next.problem
@@ -2760,6 +2819,26 @@ pub fn prepare_test_reproduction(
             let task = template
                 .resolve_task(&source.to_id_base(), &context)
                 .ok_or_else(|| anyhow::anyhow!("Existing selected test Task could not resolve"))?;
+            #[cfg(all(feature = "rust-tools", unix))]
+            let case_report = match &plan {
+                DoctorTestPlan::Rust(plan) => project
+                    .read(cx).rust_test_provider_store().read(cx).prepare_local_case_report(plan)?,
+                #[cfg(feature = "jvm-tools")]
+                _ => None,
+            };
+            #[cfg(all(feature = "rust-tools", unix))]
+            let (task, comparable_configuration, rust_case_report) = match case_report {
+                Some((template, report)) => {
+                    // The destination must be bound to this run but varies between runs of the same test.
+                    let configuration = reproduction_configuration(
+                        &source, &task, &effects, duration_seconds, &selection.configuration,
+                    )?;
+                    let capture_task = template.resolve_task(&source.to_id_base(), &context)
+                        .context("The exact Rust test report Task could not resolve")?;
+                    (capture_task, Some(configuration), Some(report))
+                }
+                None => (task, None, None),
+            };
             let mut review = prepare_reproduction(
                 &project,
                 directory,
@@ -2772,6 +2851,13 @@ pub fn prepare_test_reproduction(
                 observed_at,
                 cx,
             )?;
+            #[cfg(all(feature = "rust-tools", unix))]
+            {
+                if let Some(configuration) = comparable_configuration {
+                    review.action.selection.configuration = configuration;
+                }
+                review.action.rust_case_report = rust_case_report;
+            }
             review.action.selection.input_identity =
                 DoctorInvestigationInputIdentity::from_fields(&[
                     &review.action.selection.input_identity.0,
@@ -2784,9 +2870,38 @@ pub fn prepare_test_reproduction(
                 review.action.selection.input_identity.0
             ));
             review.action.test_plan = Some(plan);
+            let store = project.read(cx).structured_execution_store().read(cx);
+            if store.state().provider(&provider_id).is_some_and(|provider| {
+                provider.nodes.iter().any(|node| {
+                    node.id == node_id
+                        && node.kind == project::structured_execution::StructuredNodeKind::Case
+                })
+            }) {
+                review.action.dependency_test_case =
+                    Some(DoctorDependencyTestCase::new(&provider_id.0, &node_id.0));
+            }
             Ok(review)
         })
     })
+}
+
+#[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
+impl DoctorRepairReview<DoctorReproductionAction> {
+    pub(crate) fn dependency_validation_baseline(
+        &self,
+        scope: DoctorScope,
+        observed_at: u64,
+        project: &gpui::Entity<project::Project>,
+        cx: &gpui::App,
+    ) -> Result<DoctorComparisonSnapshot> {
+        let case = self.action.dependency_test_case.clone()
+            .context("Choose a case from the existing Tests owner")?;
+        self.action.revalidate_inputs(project, &self.binding.directory, cx)?;
+        let snapshot = DoctorInvestigation::new(
+            self.action.selection.clone(), scope, self.binding.clone(), observed_at,
+        )?.comparison_snapshot_at(project, cx)?;
+        Ok(snapshot.with_dependency_test_case(case))
+    }
 }
 
 #[cfg(feature = "jvm-tools")]
@@ -3132,6 +3247,10 @@ pub struct DoctorReproductionAction {
     dependency_collection: Option<crate::doctor_dependencies::DoctorDependencyCollection>,
     #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
     test_plan: Option<DoctorTestPlan>,
+    #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
+    dependency_test_case: Option<DoctorDependencyTestCase>,
+    #[cfg(all(feature = "rust-tools", unix))]
+    rust_case_report: Option<project::rust_test_provider::RustSelectedCaseReport>,
 }
 
 impl DoctorReproductionAction {
@@ -3150,12 +3269,16 @@ impl DoctorReproductionAction {
             format!("Command: {:?}; arguments: {:?}; shell: {:?}", launch.command, launch.args, launch.shell),
             format!("Working directory: {:?}; explicit environment keys: {:?}", launch.cwd, keys),
             format!("Reviewed development effects: {:?}", self.effects),
-            format!("Deadline: {} seconds; Doctor collects bounded exit/lifecycle metadata{}.", self.duration_seconds, if self.dependency_collection.is_some() { " and the explicitly selected bounded dependency report; no terminal output" } else { ", not terminal output or artifacts" }),
+            format!("Deadline: {} seconds; Doctor collects bounded exit/lifecycle metadata{}. Terminal output stays in the terminal.", self.duration_seconds, if self.dependency_collection.is_some() { " and the explicitly selected bounded dependency report" } else { "" }),
             "Project code and wrappers execute with the existing Task host, shell environment and user permissions. This is not a filesystem, network, CPU or memory sandbox. No additional credential or external-service authority is granted. Unknown, production, destructive, stress-test and sensitive-capture effects require a separate decision and are blocked here.".into(),
             "Uses a separate existing Task terminal; no buffers are automatically saved, unrelated runs are untouched, and Doctor does not replay or provide an unattended rerun. Cancellation requests termination through the Task owner; reached writes cannot be undone and termination may be unconfirmed.".into(),
         ];
         if let Some(collection) = &self.dependency_collection {
             preview.push(collection.exact_preview());
+        }
+        #[cfg(all(feature = "rust-tools", unix))]
+        if let Some(report) = &self.rust_case_report {
+            preview.push(format!("Collect one bounded libtest result for {:?} in the temporary file shown in the command. Retain only the selected outcome. Missing or unsupported harness output leaves the test unverified.", report.case_name()));
         }
         preview
     }
@@ -3579,6 +3702,27 @@ pub fn prepare_dependency_collection(
     Ok(review)
 }
 
+fn reproduction_configuration(
+    source: &project::TaskSourceKind,
+    task: &task::ResolvedTask,
+    effects: &DoctorReproductionEffects,
+    duration_seconds: u64,
+    configured: &DiagnosticText,
+) -> Result<DiagnosticText> {
+    let mut environment = task.resolved.env.iter().collect::<Vec<_>>();
+    environment.sort_by(|first, second| first.0.cmp(second.0));
+    let execution = format!(
+        "{source:?}:{:?}:{:?}:{:?}:{:?}:{environment:?}:{effects:?}:{duration_seconds}",
+        task.resolved.command, task.resolved.args, task.resolved.cwd, task.resolved.shell
+    );
+    let execution_identity = DoctorInvestigationInputIdentity::from_fields(&[&execution])?;
+    Ok(DiagnosticText::new(format!(
+        "Task configuration {} — {}",
+        execution_identity.0,
+        configured.as_str()
+    )))
+}
+
 pub fn prepare_reproduction(
     project: &gpui::Entity<project::Project>,
     directory: project::ProjectPath,
@@ -3632,18 +3776,9 @@ pub fn prepare_reproduction(
         .read(cx)
         .scan_id();
     let buffer_versions = reproduction_buffer_versions(project, directory.worktree_id, cx);
-    let mut environment = task.resolved.env.iter().collect::<Vec<_>>();
-    environment.sort_by(|first, second| first.0.cmp(second.0));
-    let execution = format!(
-        "{source:?}:{:?}:{:?}:{:?}:{:?}:{environment:?}:{effects:?}:{duration_seconds}",
-        task.resolved.command, task.resolved.args, task.resolved.cwd, task.resolved.shell
-    );
-    let execution_identity = DoctorInvestigationInputIdentity::from_fields(&[&execution])?;
-    selection.configuration = DiagnosticText::new(format!(
-        "Task configuration {} — {}",
-        execution_identity.0,
-        selection.configuration.as_str()
-    ));
+    selection.configuration = reproduction_configuration(
+        &source, &task, &effects, duration_seconds, &selection.configuration,
+    )?;
     let inputs =
         format!("{source:?}:{task:?}:{effects:?}:{duration_seconds}:{scan_id}:{buffer_versions:?}");
     selection.input_identity =
@@ -3670,6 +3805,10 @@ pub fn prepare_reproduction(
         dependency_collection: None,
         #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
         test_plan: None,
+        #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
+        dependency_test_case: None,
+        #[cfg(all(feature = "rust-tools", unix))]
+        rust_case_report: None,
     };
     DoctorRepairReview::new(action, binding, before, disclosure)
 }
@@ -3728,20 +3867,20 @@ fn selected_test_observation(
     if !run.phase.is_terminal() {
         return Ok(None);
     }
-    #[cfg(feature = "rust-tools")]
-    if matches!(plan, DoctorTestPlan::Rust(_)) {
-        return Ok(Some((
-            DoctorEvidenceObservation::CommandExit { code: exit_code },
-            DiagnosticText::new(
-                "The existing Rust test owner attributes this selected run to Task lifecycle status. It does not retain an independent harness assertion distinguishing compilation, panic, no matching cases or application behavior; inspect the test terminal and supply relevant bounded functional evidence. No application fix is verified.",
-            ),
-        )));
-    }
     if run.phase != StructuredRunPhase::Completed {
         return Ok(Some((
             DoctorEvidenceObservation::Incomplete,
             DiagnosticText::new(
                 "Selected test run did not complete with an authoritative functional result",
+            ),
+        )));
+    }
+    #[cfg(feature = "rust-tools")]
+    if matches!(plan, DoctorTestPlan::Rust(_)) {
+        return Ok(Some((
+            DoctorEvidenceObservation::CommandExit { code: exit_code },
+            DiagnosticText::new(
+                "The Rust test owner recorded process completion without a verified harness result for the selected case. Inspect the test terminal for details.",
             ),
         )));
     }
@@ -3859,6 +3998,10 @@ pub fn run_reproduction(
             let handle = cx.update_window(window, |_, window, cx| {
                 review.action.revalidate_inputs(&project, &directory, cx)?;
                 review.revalidate(&project_repair_binding(&project, directory.clone(), generation, cx)?)?;
+                #[cfg(all(feature = "rust-tools", unix))]
+                if let Some(report) = &review.action.rust_case_report {
+                    report.validate_unstarted()?;
+                }
                 ensure!(!cancelled.is_closed() && cancelled.is_empty(), "Reproduction cancelled before Task dispatch");
                 ensure!(!completed.is_canceled() && !project.read(cx).is_shared(), "Reproduction caller closed or development host became shared before dispatch");
                 ensure!(executor.now() < deadline, "Reviewed reproduction deadline reached before dispatch");
@@ -3959,7 +4102,40 @@ pub fn run_reproduction(
                         #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
                         if let (Some(plan), Some(run)) = (&test_plan, &selected_run) {
                             match cx.update(|cx| selected_test_observation(plan, run, &project, exit_code, cx))? {
-                                Some(observation) => return Ok(observation),
+                                Some(observation) => {
+                                    #[cfg(all(feature = "rust-tools", unix))]
+                                    if matches!(observation.0, DoctorEvidenceObservation::CommandExit { .. })
+                                        && let Some(report) = review.action.rust_case_report.clone()
+                                    {
+                                        let read = executor.spawn({
+                                            let report = report.clone();
+                                            async move { report.read_outcome(exit_code) }
+                                        });
+                                        let captured = prepare_probe_until_stop_with_limit(
+                                            read, cancelled.clone(), executor.clone(),
+                                            deadline.saturating_duration_since(executor.now()),
+                                        ).await?;
+                                        if let Ok(Some(passed)) = captured {
+                                            let assertion = cx.update(|cx| {
+                                                review.action.revalidate_inputs(&project, &directory, cx)?;
+                                                review.revalidate(&project_repair_binding(&project, directory.clone(), generation, cx)?)?;
+                                                ensure!(!completed.is_canceled() && !cancelled.is_closed() && cancelled.is_empty()
+                                                    && executor.now() < deadline, "Rust test authority, cancellation or deadline changed");
+                                                let (provider, _, nodes) = plan.provider_and_nodes()?;
+                                                let [node] = nodes.as_slice() else { anyhow::bail!("Rust test report must name one selected case"); };
+                                                functional_assertion_identity(&provider.0, &node.0, report.case_name())
+                                            })?;
+                                            return Ok((if passed {
+                                                DoctorEvidenceObservation::FunctionalSuccess { assertion }
+                                            } else {
+                                                DoctorEvidenceObservation::FunctionalFailure { assertion }
+                                            }, DiagnosticText::new("Observed one exact Rust case in the reviewed Task's bounded harness report. Test output is not retained by Diagnostics.")));
+                                        }
+                                        ensure!(!cancelled.is_closed() && cancelled.is_empty() && executor.now() < deadline,
+                                            "Rust harness report capture was cancelled or timed out");
+                                    }
+                                    return Ok(observation);
+                                }
                                 None => { executor.timer(std::time::Duration::from_millis(100)).await; continue; }
                             }
                         }
@@ -4000,6 +4176,11 @@ pub fn run_reproduction(
             log::debug!("Doctor comparison source identity unavailable: {error}; verification remains incomplete");
             investigation.comparison_snapshot()
         });
+        #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
+        let comparison = match review.action.dependency_test_case.clone() {
+            Some(case) => comparison.with_dependency_test_case(case),
+            None => comparison,
+        };
         let mut final_report = DoctorReport::new(investigation.summary.scope.clone(), generation, finished_at);
         final_report.push(review.before.clone())?;
         final_report.set_investigation(investigation.summary().clone())?;
@@ -10170,8 +10351,8 @@ pub(crate) mod tests {
             project::jvm_test_provider::JVM_JUNIT_PROVIDER_ID.into(),
         );
         let mut selection = investigation_selection();
-        selection.scope = DoctorInvestigationScope::Application;
-        selection.problem = DoctorInvestigationProblem::Test;
+        selection.scope = DoctorInvestigationScope::Development;
+        selection.problem = DoctorInvestigationProblem::Dependencies;
         let mut review = cx
             .update(|cx| {
                 prepare_test_reproduction(
@@ -10199,6 +10380,12 @@ pub(crate) mod tests {
             review.action.task.resolved.args,
             vec!["-Dtest=GreetingTest#messageIsAvailable", "test"]
         );
+        let baseline = cx.update(|cx| {
+            review.dependency_validation_baseline(report().scope, 10, &project, cx)
+        }).expect("Bind the dependency baseline through the actual test plan");
+        assert!(baseline.selection().configuration.as_str().starts_with("Task configuration "));
+        assert!(baseline.evidence().is_empty());
+        assert!(launches.is_empty());
         review
             .approve(
                 &cx.update(|cx| project_repair_binding(&project, directory, 1, cx))
@@ -10238,6 +10425,8 @@ pub(crate) mod tests {
         cx.executor()
             .advance_clock(std::time::Duration::from_millis(200));
         let result = run.await.expect("Attributable native JUnit observation");
+        assert_eq!(baseline.selection().configuration, result.comparison.selection().configuration);
+        assert!(baseline.dependency_test_case == result.comparison.dependency_test_case);
         assert_eq!(result.evidence.owner, DoctorEvidenceOwner::Test);
         assert!(matches!(
             result.evidence.observation,
@@ -12642,13 +12831,15 @@ pub(crate) mod tests {
         selected.input_identity = cx
             .update(|cx| comparison_source_identity(&project, &directory, cx))
             .expect("Saved baseline");
+        let case = DoctorDependencyTestCase::new("rust-tests", "selected-case");
         let baseline = cx
             .update(|cx| {
                 DoctorInvestigation::new(selected.clone(), report().scope, binding.clone(), 10)
                     .expect("Reviewed selected validation target")
                     .comparison_snapshot_at(&project, cx)
             })
-            .expect("Saved baseline source seal");
+            .expect("Saved baseline source seal")
+            .with_dependency_test_case(case.clone());
         buffer.update(cx, |buffer, cx| {
             buffer.edit(
                 [(0..0, "reviewed dependency compatibility change\n")],
@@ -12688,7 +12879,8 @@ pub(crate) mod tests {
             .expect("Relevant owner result");
         let snapshot = cx
             .update(|cx| investigation.comparison_snapshot_at(&project, cx))
-            .expect("Current saved test input seal");
+            .expect("Current saved test input seal")
+            .with_dependency_test_case(case);
         let change = DoctorReviewedChange {
             before_input: selected.input_identity.clone(),
             after_input: after_selection.input_identity.clone(),
@@ -12727,6 +12919,14 @@ pub(crate) mod tests {
             .expect("Inspectable mismatch")
             .0,
             DoctorComparisonOutcome::Incomplete
+        );
+        let different_case = snapshot.clone().with_dependency_test_case(
+            DoctorDependencyTestCase::new("rust-tests", "different-case-with-same-label"),
+        );
+        assert_eq!(
+            different_case.verify_dependency_change(&baseline, &change, evidence_id, 30)
+                .expect("Inspectable owner identity mismatch").0,
+            DoctorComparisonOutcome::Incomplete,
         );
         let mut historical = snapshot.clone();
         historical

@@ -1,4 +1,4 @@
-use crate::doctor::{CheckOutcome, DoctorCheck};
+use crate::doctor::{CheckOutcome, DoctorCheck, DoctorRepairBinding, project_repair_binding};
 use agent::{
     NativeAgent,
     recipes::{RecipeEntry, RecipeStore},
@@ -8,19 +8,20 @@ use language_model::{ConfiguredModel, LanguageModelRegistry};
 use project::{Project, context_server_store::ContextServerStatus};
 use settings::Settings as _;
 
-#[derive(Clone, serde::Deserialize, schemars::JsonSchema, PartialEq, gpui::Action)]
-#[action(namespace = diagnostics)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, PartialEq, gpui::Action)]
+#[action(namespace = diagnostics, no_json, no_register)]
 pub struct ReviewEvidenceAttachment {
-    pub worktree: u64,
-    pub scan_id: usize,
-    pub summary: String,
+    binding: DoctorRepairBinding,
+    worktree: settings::WorktreeId,
+    scan_id: usize,
+    summary: String,
 }
 
 impl ReviewEvidenceAttachment {
     pub(crate) fn from_check(
-        project: &Project,
-        worktree: settings::WorktreeId,
+        project: &Entity<Project>,
+        directory: project::ProjectPath,
+        generation: u64,
         check: &DoctorCheck,
         cx: &App,
     ) -> anyhow::Result<Self> {
@@ -28,7 +29,9 @@ impl ReviewEvidenceAttachment {
             !check.historical,
             "Historical evidence cannot establish a current check"
         );
-        let scan_id = project
+        let worktree = directory.worktree_id;
+        let binding = project_repair_binding(project, directory, generation, cx)?;
+        let scan_id = project.read(cx)
             .worktree_for_id(worktree, cx)
             .ok_or_else(|| {
                 anyhow::anyhow!("The selected diagnostic worktree is no longer available")
@@ -36,7 +39,8 @@ impl ReviewEvidenceAttachment {
             .read(cx)
             .scan_id();
         let attachment = Self {
-            worktree: worktree.to_proto(),
+            binding,
+            worktree,
             scan_id,
             summary: format!(
                 "Project Diagnostics evidence\n{} — {}\nCheck: {}\nSource: {}\nObserved at: {}",
@@ -51,25 +55,26 @@ impl ReviewEvidenceAttachment {
         Ok(attachment)
     }
 
-    pub fn revalidate(&self, project: &Project, cx: &App) -> anyhow::Result<()> {
-        let worktree = settings::WorktreeId::from_proto(self.worktree);
+    pub fn summary(&self) -> &str {
+        &self.summary
+    }
+
+    pub fn revalidate(&self, project: &Entity<Project>, cx: &App) -> anyhow::Result<()> {
+        self.binding.revalidate_project(project, cx)?;
+        let owner = project.read(cx);
         anyhow::ensure!(
-            project.is_local()
-                && project
-                    .doctor_observation(worktree, cx)
-                    .supports_reviewed_probe()
-                && project
-                    .worktree_for_id(worktree, cx)
+            owner.is_local()
+                && owner
+                    .worktree_for_id(self.worktree, cx)
                     .is_some_and(|root| root.read(cx).scan_id() == self.scan_id)
-                && !project
+                && !owner
                     .dirty_buffers(cx)
-                    .any(|path| path.worktree_id == worktree),
+                    .any(|path| path.worktree_id == self.worktree),
             "The saved diagnostic scope is stale or no longer eligible"
         );
         anyhow::ensure!(
-            self.summary.starts_with("Project Diagnostics evidence\n")
-                && self.summary.len() <= 1024,
-            "The diagnostic attachment does not match the supported evidence envelope"
+            self.summary.len() <= 1024,
+            "The selected diagnostic summary exceeds the attachment limit"
         );
         Ok(())
     }
@@ -1390,7 +1395,7 @@ impl ReviewEvidenceSubmission {
         model: std::sync::Arc<dyn language_model::LanguageModel>,
         cx: &App,
     ) -> anyhow::Result<Self> {
-        evidence.revalidate(project.read(cx), cx)?;
+        evidence.revalidate(&project, cx)?;
         let provider = LanguageModelRegistry::try_global(cx)
             .and_then(|registry| registry.read(cx).provider(&model.provider_id()))
             .ok_or_else(|| anyhow::anyhow!("The conversation's provider is unavailable"))?;
@@ -1439,7 +1444,7 @@ impl ReviewEvidenceSubmission {
                     .is_some_and(|model| std::sync::Arc::ptr_eq(&model, &this.selected.model)),
                 "The reviewed conversation or model changed"
             );
-            this.evidence.revalidate(this.project.read(cx), cx)?;
+            this.evidence.revalidate(&this.project, cx)?;
             revalidate_reviewed_provider(&this.selected, &this.endpoint, cx)
         };
         cx.spawn(async move |cx| {
@@ -3604,6 +3609,60 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn diagnostics_evidence_review_is_scoped_to_the_original_project_and_saved_observation(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use project::trusted_worktrees::{PathTrust, TrustedWorktrees};
+
+        let (project, directory, _, _) = doctor_owner_fixture(cx, false, false).await;
+        let filesystem = project.read_with(cx, |owner, _| owner.fs().clone());
+        let replacement = Project::test_with_worktree_trust(
+            filesystem,
+            [std::path::Path::new("/doctor-owner")],
+            cx,
+        ).await;
+        let check = DoctorCheck::new(
+            "rust.pin",
+            "Selected toolchain at /private/diagnostic-fixture",
+            CheckOutcome::Warning,
+            "unselected-fixture-detail",
+            10,
+        );
+        let review = cx.update(|cx| {
+            let review = ReviewEvidenceAttachment::from_check(&project, directory.clone(), 1, &check, cx)
+                .expect("The original project admits the current check");
+            assert!(review.summary().contains("Selected toolchain at [redacted]"));
+            assert!(!review.summary().contains("unselected-fixture-detail"));
+            assert!(review.revalidate(&project, cx).is_ok());
+            assert!(review.revalidate(&replacement, cx).is_err());
+            assert!(cx.build_action("diagnostics::ReviewEvidenceAttachment", None).is_err());
+            let mut historical = check.clone();
+            historical.historical = true;
+            assert!(ReviewEvidenceAttachment::from_check(&project, directory.clone(), 1, &historical, cx).is_err());
+            review
+        });
+        let source = project::ProjectPath {
+            worktree_id: directory.worktree_id,
+            path: util::rel_path::RelPath::from_unix_str("file").expect("Relative path").into(),
+        };
+        let buffer = project.update(cx, |owner, cx| owner.open_buffer(source, cx)).await.expect("Current project file");
+        buffer.update(cx, |buffer, cx| buffer.edit([(0..0, "Unsaved fixture change")], None, cx));
+        assert!(cx.update(|cx| review.revalidate(&project, cx)).is_err());
+        project.update(cx, |owner, cx| owner.save_buffer(buffer, cx)).await.expect("Save the changed test input");
+        cx.run_until_parked();
+        assert!(cx.update(|cx| review.revalidate(&project, cx)).is_err());
+        cx.update(|cx| {
+            let fresh = ReviewEvidenceAttachment::from_check(&project, directory.clone(), 2, &check, cx)
+                .expect("New preview bound to the saved worktree");
+            let store = project.read(cx).worktree_store().downgrade();
+            TrustedWorktrees::try_get_global(cx).expect("Trust owner").update(cx, |owner, cx| {
+                owner.restrict(store, collections::HashSet::from_iter([PathTrust::Worktree(directory.worktree_id)]), cx);
+            });
+            assert!(fresh.revalidate(&project, cx).is_err());
+        });
+    }
+
+    #[gpui::test]
     async fn diagnostics_provider_sends_only_confirmed_evidence_and_rechecks_authority(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -3616,8 +3675,8 @@ pub(crate) mod tests {
             "UNSELECTED_PRIVATE_DETAIL",
             10,
         );
-        let evidence = project.read_with(cx, |owner, cx| {
-            ReviewEvidenceAttachment::from_check(owner, directory.worktree_id, &selected, cx)
+        let evidence = cx.update(|cx| {
+            ReviewEvidenceAttachment::from_check(&project, directory, 1, &selected, cx)
                 .expect("Current selected evidence")
         });
         let prepare = |cx: &App| {

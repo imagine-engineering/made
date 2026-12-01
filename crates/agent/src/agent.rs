@@ -6080,22 +6080,25 @@ mod internal_tests {
         init_test(cx);
         let (connection, agent, project, thread) = setup_native_agent_session(cx).await;
         let session = thread.read_with(cx, |thread, _| thread.session_id().clone());
+        let filesystem = project.read_with(cx, |project, _| project.fs().clone());
+        let separate_project = Project::test(filesystem, [Path::new("/a")], cx).await;
         let evidence = "Project Diagnostics evidence\nlocal-evidence-fixture-only";
         let model = Arc::new(FakeLanguageModel::default());
         model.forbid_requests();
         cx.update(|cx| {
             native_thread_for_session(&agent, &session, cx)
                 .update(cx, |thread, cx| thread.set_model(model.clone(), cx));
+            assert!(connection.attach_project_diagnostics(
+                &session, &separate_project, "wrong-project-fixture", cx,
+            ).is_err());
             connection
                 .attach_project_diagnostics(&session, &project, evidence, cx)
                 .expect("attach selected evidence locally");
         });
-        assert!(thread.read_with(cx, |thread, cx| {
-            thread
-                .entries()
-                .iter()
-                .any(|entry| entry.to_markdown(cx).contains(evidence))
-        }));
+        thread.read_with(cx, |thread, cx| {
+            assert!(thread.entries().iter().any(|entry| entry.to_markdown(cx).contains(evidence)));
+            assert!(thread.entries().iter().all(|entry| !entry.to_markdown(cx).contains("wrong-project-fixture")));
+        });
         cx.update(|cx| connection.clone().close_session(&session, cx))
             .await
             .expect("save the conversation containing local evidence");

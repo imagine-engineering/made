@@ -3640,12 +3640,13 @@ mod advisory_cache {
 #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
 pub use advisory_fetch::{
     AdvisoryRefreshAction, AdvisoryRefreshProgress, AdvisoryRefreshRequest, AdvisoryRefreshResult,
-    launch_advisory_refresh, prepare_advisory_refresh,
+    ObservedRustSecRevision, launch_advisory_refresh, prepare_advisory_refresh,
 };
 
 #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
 mod advisory_fetch {
     use super::*;
+    use anyhow::Context as _;
     use crate::doctor::{
         CheckOutcome, DoctorCheck, DoctorHistoryStore, DoctorProduct, DoctorRepairOperationOutcome,
         DoctorRepairReview, DoctorReport, project_repair_binding,
@@ -3658,9 +3659,52 @@ mod advisory_fetch {
     const MAX_REVISION_BYTES: usize = 16 * 1024;
 
     #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct ObservedRustSecRevision {
+        commit: String,
+        committed_at: Option<u64>,
+    }
+
+    impl ObservedRustSecRevision {
+        pub fn commit(&self) -> &str {
+            &self.commit
+        }
+
+        fn from_official_response(bytes: &[u8]) -> Result<Self> {
+            let parsed: serde_json::Value = serde_json::from_slice(bytes)
+                .map_err(|_| anyhow::anyhow!("Invalid official RustSec revision response"))?;
+            let commit = parsed
+                .get("sha")
+                .and_then(serde_json::Value::as_str)
+                .context("Official RustSec response has no commit")?;
+            validate_rustsec_commit(commit)?;
+            let committed_at = parsed
+                .pointer("/commit/committer/date")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|date| {
+                    time::OffsetDateTime::parse(date, &time::format_description::well_known::Rfc3339)
+                        .ok()
+                })
+                .and_then(|date| u64::try_from(date.unix_timestamp()).ok());
+            Ok(Self {
+                commit: commit.to_owned(),
+                committed_at,
+            })
+        }
+    }
+
+    fn validate_rustsec_commit(commit: &str) -> Result<()> {
+        ensure!(
+            commit.len() == 40 && commit.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "RustSec refresh requires an exact forty-hex commit"
+        );
+        Ok(())
+    }
+
+    #[derive(Clone, Debug, Eq, PartialEq)]
     pub enum AdvisoryRefreshRequest {
         ResolveRustSecRevision,
         RustSec { commit: String },
+        RustSecObserved(ObservedRustSecRevision),
         OsvMaven,
         RegistryVersions(RegistryQuery),
         Clear { dataset: AdvisoryDataset },
@@ -3670,17 +3714,13 @@ mod advisory_fetch {
     impl AdvisoryRefreshRequest {
         fn validate(&self) -> Result<()> {
             match self {
-                Self::ResolveRustSecRevision | Self::RustSec { .. } => {
+                Self::ResolveRustSecRevision | Self::RustSec { .. } | Self::RustSecObserved(_) => {
                     ensure!(
                         cfg!(feature = "rust-tools"),
                         "Rust advisory integration is disabled"
                     );
-                    if let Self::RustSec { commit } = self {
-                        ensure!(
-                            commit.len() == 40
-                                && commit.bytes().all(|byte| byte.is_ascii_hexdigit()),
-                            "RustSec refresh requires an exact forty-hex commit"
-                        );
+                    if let Some(commit) = self.rustsec_commit() {
+                        validate_rustsec_commit(commit)?;
                     }
                 }
                 Self::OsvMaven => ensure!(
@@ -3701,6 +3741,21 @@ mod advisory_fetch {
             Ok(())
         }
 
+        fn rustsec_commit(&self) -> Option<&str> {
+            match self {
+                Self::RustSec { commit } => Some(commit),
+                Self::RustSecObserved(revision) => Some(revision.commit()),
+                _ => None,
+            }
+        }
+
+        fn publication_timestamp(&self, archive_modified_at: Option<u64>) -> Option<u64> {
+            match self {
+                Self::RustSecObserved(revision) => revision.committed_at,
+                _ => archive_modified_at,
+            }
+        }
+
         pub fn exact_requests(&self) -> Result<Vec<String>> {
             self.validate()?;
             Ok(match self {
@@ -3710,6 +3765,9 @@ mod advisory_fetch {
                     vec!["https://api.github.com/repos/RustSec/advisory-db/commits/main".into()]
                 }
                 Self::RustSec { commit } => vec![AdvisoryArchiveKind::RustSec.source_url(commit)],
+                Self::RustSecObserved(revision) => {
+                    vec![AdvisoryArchiveKind::RustSec.source_url(revision.commit())]
+                }
                 Self::OsvMaven => vec![
                     AdvisoryArchiveKind::OsvMaven.source_url(""),
                     AdvisoryArchiveKind::OsvWithdrawals.source_url(""),
@@ -3720,7 +3778,7 @@ mod advisory_fetch {
         fn dataset(&self) -> Option<AdvisoryDataset> {
             match self {
                 Self::ResolveRustSecRevision | Self::RegistryVersions(_) => None,
-                Self::RustSec { .. } => Some(AdvisoryDataset::RustSec),
+                Self::RustSec { .. } | Self::RustSecObserved(_) => Some(AdvisoryDataset::RustSec),
                 Self::OsvMaven => Some(AdvisoryDataset::OsvMaven),
                 Self::Clear { dataset } | Self::MatchRetained { dataset } => Some(*dataset),
             }
@@ -3814,6 +3872,12 @@ mod advisory_fetch {
             if self.request == AdvisoryRefreshRequest::ResolveRustSecRevision {
                 preview.push("Read at most sixteen KiB of official repository commit metadata. Resolving a revision does not download an archive: the returned exact commit needs a separately reviewed download action".into());
             }
+            if self.request.rustsec_commit().is_some() {
+                preview.push(match self.request.publication_timestamp(None) {
+                    Some(timestamp) => format!("Publication evidence: official committer timestamp {timestamp} UTC Unix seconds for this exact commit."),
+                    None => "No committer timestamp was established by an official revision lookup. The archive can still be downloaded; its source timestamp must establish publication freshness.".into(),
+                });
+            }
             Ok(preview)
         }
     }
@@ -3826,7 +3890,7 @@ mod advisory_fetch {
 
     pub struct AdvisoryRefreshResult {
         pub review: DoctorRepairReview<AdvisoryRefreshAction>,
-        pub resolved_commit: Option<String>,
+        pub observed_rustsec_revision: Option<ObservedRustSecRevision>,
         pub snapshot: Option<AdvisorySnapshot>,
         pub registry_metadata: Option<RegistryMetadata>,
         pub cleared_dataset: Option<AdvisoryDataset>,
@@ -3863,6 +3927,10 @@ mod advisory_fetch {
                 Some(query.identity()?.hex())
             } else { None };
             if let Some(query_identity) = &query_identity { identity.push(query_identity); }
+            let publication = request.rustsec_commit().map(|_| {
+                request.publication_timestamp(None).map(|value| value.to_string()).unwrap_or_else(|| "unknown".into())
+            });
+            if let Some(publication) = &publication { identity.push(publication); }
             let identity = DependencyIdentity::from_fields(&identity)?.hex();
             let source_inputs = if matches!(&request, AdvisoryRefreshRequest::RegistryVersions(_)) {
                 Some(cx.update(|cx| {
@@ -3962,7 +4030,7 @@ mod advisory_fetch {
     }
 
     enum Retrieval {
-        Revision(String),
+        Revision(ObservedRustSecRevision),
         Snapshot(AdvisorySnapshot),
         Registry(RegistryMetadata),
         Clear(AdvisoryDataset),
@@ -4299,22 +4367,13 @@ mod advisory_fetch {
             let bytes = read_official_response(&client, url, MAX_REVISION_BYTES)
                 .await?
                 .bytes;
-            let parsed: serde_json::Value = serde_json::from_slice(&bytes)
-                .map_err(|_| anyhow::anyhow!("Invalid official RustSec revision response"))?;
-            let commit = parsed
-                .get("sha")
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| anyhow::anyhow!("Official RustSec response has no commit"))?;
-            AdvisoryRefreshRequest::RustSec {
-                commit: commit.to_owned(),
-            }
-            .validate()?;
+            let revision = ObservedRustSecRevision::from_official_response(&bytes)?;
             progress(
                 sender,
                 "Exact RustSec commit resolved; separately review archive download",
                 bytes.len() as u64,
             )?;
-            return Ok(Retrieval::Revision(commit.to_owned()));
+            return Ok(Retrieval::Revision(revision));
         }
         let dataset = action
             .request
@@ -4344,14 +4403,14 @@ mod advisory_fetch {
                 |received| progress(sender, stage, total + received as u64),
             )
             .await?;
-            publication_times.push(body.source_modified_at);
+            publication_times.push(action.request.publication_timestamp(body.source_modified_at));
             let bytes = body.bytes;
             total = total
                 .checked_add(bytes.len() as u64)
                 .ok_or_else(|| anyhow::anyhow!("Advisory transfer byte overflow"))?;
-            let revision = match &action.request {
-                AdvisoryRefreshRequest::RustSec { commit } => commit.clone(),
-                _ => body.source_revision.unwrap_or_else(|| {
+            let revision = match action.request.rustsec_commit() {
+                Some(commit) => commit.to_owned(),
+                None => body.source_revision.unwrap_or_else(|| {
                     format!(
                         "sha256:{}",
                         Sha256::digest(&bytes)
@@ -4453,7 +4512,7 @@ mod advisory_fetch {
                 futures::future::Either::Right((futures::future::Either::Right(_), _)) => Err(anyhow::anyhow!("Advisory refresh timed out; data remains incomplete")),
             };
             let observed_at = now.saturating_add(executor.now().duration_since(started).as_secs());
-            let mut resolved_commit = None;
+            let mut observed_rustsec_revision = None;
             let mut snapshot = None;
             let mut registry_metadata = None;
             if result.is_err() { stopped.store(true, std::sync::atomic::Ordering::Release); }
@@ -4508,7 +4567,7 @@ mod advisory_fetch {
                         registry_metadata = Some(metadata);
                         Ok(detail)
                     }
-                    Retrieval::Revision(commit) => { resolved_commit = Some(commit); Ok("Official exact commit metadata was observed. Archive retrieval requires a separate approval; no cache was replaced".to_owned()) }
+                    Retrieval::Revision(revision) => { observed_rustsec_revision = Some(revision); Ok("Official exact commit metadata was observed. Archive retrieval requires a separate approval; no cache was replaced".to_owned()) }
                     Retrieval::Snapshot(candidate) => {
                         progress(&updates, "Admitting current reviewed data and reopening retained cache", 0)?;
                         let dataset = candidate.dataset;
@@ -4558,7 +4617,7 @@ mod advisory_fetch {
                     (DoctorRepairOperationOutcome::Completed, detail, check)
                 },
                 Err(error) => {
-                    resolved_commit = None; snapshot = None; registry_metadata = None; cleared_dataset = None; scan = None;
+                    observed_rustsec_revision = None; snapshot = None; registry_metadata = None; cleared_dataset = None; scan = None;
                     (if is_cancelled { DoctorRepairOperationOutcome::Cancelled } else { DoctorRepairOperationOutcome::Failed }, format!("Incomplete advisory operation: {error}. Previous retained data is not newly established as fresh; no absence-of-findings/security conclusion"), if is_cancelled { CheckOutcome::Cancelled } else { CheckOutcome::Untested })
                 }
             };
@@ -4572,7 +4631,7 @@ mod advisory_fetch {
             }
             review.persist_outcome(product, &history, None, observed_at).await?;
             updates.close();
-            Ok(AdvisoryRefreshResult { review, resolved_commit, snapshot, registry_metadata, cleared_dataset, scan })
+            Ok(AdvisoryRefreshResult { review, observed_rustsec_revision, snapshot, registry_metadata, cleared_dataset, scan })
         })
     }
 
@@ -5035,7 +5094,7 @@ mod advisory_fetch {
                     .await
                     .expect("Observed request");
                 assert_eq!(calls.load(Ordering::SeqCst), 1);
-                assert!(result.snapshot.is_none() && result.resolved_commit.is_none());
+                assert!(result.snapshot.is_none() && result.observed_rustsec_revision.is_none());
                 let metadata = result
                     .registry_metadata
                     .expect("Transient catalog evidence");
@@ -5536,7 +5595,7 @@ mod advisory_fetch {
                     .as_str()
                     .contains("availability only")
             );
-            assert!(result.resolved_commit.is_none());
+            assert!(result.observed_rustsec_revision.is_none());
             assert_eq!(
                 result
                     .snapshot
@@ -5580,6 +5639,17 @@ mod advisory_fetch {
             cx: &mut TestAppContext,
         ) {
             let (owner, directory) = fixture(cx).await;
+            const NOW: u64 = 1_791_000_000;
+            let archive = zip(AdvisoryArchiveKind::RustSec).await;
+            let exact_commit = "a".repeat(40);
+            let commit_date = time::OffsetDateTime::from_unix_timestamp(NOW as i64 - 600)
+                .expect("Fixture timestamp")
+                .format(&time::format_description::well_known::Rfc3339)
+                .expect("Fixture GitHub timestamp");
+            let metadata = serde_json::json!({
+                "sha": exact_commit,
+                "commit": {"committer": {"date": commit_date}}
+            }).to_string().into_bytes();
             let calls = Arc::new(AtomicUsize::new(0));
             owner
                 .read_with(cx, |owner, _| owner.client().http_client())
@@ -5587,13 +5657,16 @@ mod advisory_fetch {
                 .replace_handler({
                     let calls = calls.clone();
                     move |_, request| {
-                        calls.fetch_add(1, Ordering::SeqCst);
+                        let call = calls.fetch_add(1, Ordering::SeqCst);
+                        let (expected_url, bytes) = if call == 0 {
+                            ("https://api.github.com/repos/RustSec/advisory-db/commits/main".to_owned(), metadata.clone())
+                        } else {
+                            (AdvisoryArchiveKind::RustSec.source_url(&exact_commit), archive.clone())
+                        };
                         async move {
-                            assert_eq!(
-                                request.uri().to_string(),
-                                "https://api.github.com/repos/RustSec/advisory-db/commits/main"
-                            );
-                            response(format!("{{\"sha\":\"{}\"}}", "a".repeat(40)).into_bytes())
+                            assert_eq!(request.uri().to_string(), expected_url);
+                            assert!(request.headers().get("Authorization").is_none());
+                            response(bytes)
                         }
                     }
                 });
@@ -5602,10 +5675,10 @@ mod advisory_fetch {
                 &owner,
                 &directory,
                 AdvisoryRefreshRequest::ResolveRustSecRevision,
-                100,
+                NOW,
             )
             .await;
-            let source = report(&review, "Copper", 100);
+            let source = report(&review, "Copper", NOW);
             let history = DoctorHistoryStore::for_test_database(&db::AppDatabase::test_new());
             let (cancel, cancelled) = async_channel::bounded(1);
             let (updates, _progress) = async_channel::bounded(16);
@@ -5618,8 +5691,8 @@ mod advisory_fetch {
                         1,
                         source,
                         DoctorProduct::Copper,
-                        history,
-                        100,
+                        history.clone(),
+                        NOW,
                         cancel,
                         cancelled,
                         updates,
@@ -5628,19 +5701,19 @@ mod advisory_fetch {
                 })
                 .await
                 .expect("Metadata lookup only");
-            let commit = result.resolved_commit.expect("Exact observed commit");
-            assert_eq!(commit, "a".repeat(40));
+            let revision = result.observed_rustsec_revision.expect("Exact observed commit");
+            assert_eq!(revision.commit(), "a".repeat(40));
+            let commit = revision.commit().to_owned();
             assert!(result.snapshot.is_none());
-            let proposal = cx
+            assert_eq!(revision.committed_at, Some(NOW - 600));
+            let mut proposal = cx
                 .update(|cx| {
                     prepare_advisory_refresh(
                         &owner,
-                        directory,
+                        directory.clone(),
                         1,
-                        AdvisoryRefreshRequest::RustSec {
-                            commit: commit.clone(),
-                        },
-                        100,
+                        AdvisoryRefreshRequest::RustSecObserved(revision),
+                        NOW,
                         cx,
                     )
                 })
@@ -5660,6 +5733,31 @@ mod advisory_fetch {
                 1,
                 "No implicit archive or branch-latest request"
             );
+            proposal.approve(
+                &cx.update(|cx| project_repair_binding(&owner, directory.clone(), 1, cx))
+                    .expect("Current project authority"),
+            ).expect("Explicit archive consent");
+            let source = report(&proposal, "Copper", NOW);
+            let (cancel, cancelled) = async_channel::bounded(1);
+            let (updates, _progress) = async_channel::bounded(16);
+            let result = cx.update(|cx| launch_advisory_refresh(
+                proposal, &owner, directory, 1, source, DoctorProduct::Copper, history,
+                NOW, cancel, cancelled, updates, cx,
+            )).await.expect("Separately approved pinned download");
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+            let snapshot = result.snapshot.expect("Retained archive without Last-Modified");
+            assert_eq!(snapshot.sources[0].revision, commit);
+            assert_eq!(snapshot.sources[0].source_modified_at, Some(NOW - 600));
+            assert_eq!(snapshot.upstream_freshness(NOW), Some(AdvisoryFreshness::Fresh));
+            assert_eq!(snapshot.upstream_freshness(NOW + 24 * 60 * 60), Some(AdvisoryFreshness::Stale));
+            assert_eq!(snapshot.upstream_freshness(NOW - 601), Some(AdvisoryFreshness::ClockUncertain));
+            assert_eq!(AdvisoryRefreshRequest::RustSec { commit }.publication_timestamp(None), None);
+            let bad_date = serde_json::json!({
+                "sha": "a".repeat(40),
+                "commit": {"committer": {"date": "invalid"}}
+            }).to_string();
+            assert!(ObservedRustSecRevision::from_official_response(bad_date.as_bytes())
+                .expect("The exact pin remains available").committed_at.is_none());
         }
 
         #[gpui::test]
@@ -5734,7 +5832,7 @@ mod advisory_fetch {
                             .advance_clock(Duration::from_millis(200));
                     }
                     let result = run.await.expect("Observed stopped operation");
-                    assert!(result.snapshot.is_none() && result.resolved_commit.is_none());
+                    assert!(result.snapshot.is_none() && result.observed_rustsec_revision.is_none());
                     assert_ne!(
                         result.review.phase(),
                         crate::doctor::DoctorRepairPhase::Verified
@@ -11568,6 +11666,7 @@ mod owner_projection {
                 source_revision: DiagnosticText::new("before reviewed dependency change"),
                 cache_conditions: DiagnosticText::new("observed caches"),
             };
+            let case = crate::doctor::DoctorDependencyTestCase::new("rust-tests", "selected-case");
             let validation = cx
                 .update(|cx| {
                     DoctorInvestigation::new(
@@ -11584,7 +11683,8 @@ mod owner_projection {
                     .expect("Selected validation review")
                     .comparison_snapshot_at(&project, cx)
                 })
-                .expect("Saved current validation target");
+                .expect("Saved current validation target")
+                .with_dependency_test_case(case.clone());
             let baseline = cx
                 .update(|cx| {
                     DoctorDependencyVerificationBaseline::capture(
@@ -12129,7 +12229,8 @@ mod owner_projection {
             }).expect("Selected bounded test observation");
             let tests = cx
                 .update(|cx| investigation.comparison_snapshot_at(&project, cx))
-                .expect("Sealed current test and source inputs");
+                .expect("Sealed current test and source inputs")
+                .with_dependency_test_case(case);
             let reviewed = DoctorReviewedChange {
                 before_input: validation.selection().input_identity.clone(),
                 after_input: after_selection.input_identity,

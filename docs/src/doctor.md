@@ -42,6 +42,12 @@ Installation uses only supported, already installed user-scoped rustup, mise Jav
 
 Select an existing Task, test or supported debugger configuration and disclose development effects. Doctor may execute project code only after review; this is not a sandbox or authorization for production, deployments, migrations, destructive operations, load testing or external services. Existing project trust, tool permissions and host authority still apply.
 
+In **Security**, open **Dependency actions → Test evidence for dependency changes** to select an existing case in the current worktree before reviewing the dependency change. The review records the case and its planned execution configuration without running the test. After the reviewed change, approve and rerun the same case with that configuration, select its fresh passing result, and record a short change description. Return to Dependency actions to verify the selected dependency against the current graph and advisory data.
+
+For RustSec, the official revision lookup retains the exact commit’s committer timestamp for the separately approved archive download. Download time and publication time remain distinct. Unknown or stale publication evidence leaves coverage incomplete.
+
+For a reviewed exact local Rust case on macOS or Linux, Diagnostics can record the selected pass or failure from a bounded libtest report. A missing report, an ignored case or a filter that runs zero tests leaves only the process outcome. Scope runs, doctests and remote Rust runs retain their existing lifecycle evidence.
+
 Collection defaults to 60 seconds, permits a reviewed maximum of five minutes and limits collected evidence to 10 MiB. Cancellation and cleanup use the current operation owners. Only selected bounded diagnostics and aggregate counters are collected. Heap/core dumps, environment/request payloads and sensitive runtime data are excluded. Debug collection excludes variables, memory, evaluation, raw output, child/reverse-terminal launches and remote runtime attachment.
 
 Profiling uses the existing project and profile-results surfaces where supported. Selected confined local macOS Samply 0.13.1 profile/symbol artifacts can be imported; import is not a new capture or a comparable CPU/memory baseline. Unsupported JVM JFR, remote artifacts/attachment or unavailable collectors stay incomplete. Comparable performance verification needs the same host, workload, configuration and cache conditions; a smaller sample count alone does not establish an improvement.
