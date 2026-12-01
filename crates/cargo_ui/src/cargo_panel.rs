@@ -81,6 +81,7 @@ impl Default for CargoActiveConfiguration {
 pub struct CargoTreeProvider {
     navigation: HashMap<LanguageToolNodeId, ProjectPath>,
     action_selections: HashMap<LanguageToolNodeId, CargoActionSelection>,
+    audit_targets: HashMap<LanguageToolNodeId, (ProjectPath, String)>,
 }
 
 impl CargoTreeProvider {
@@ -94,6 +95,7 @@ impl CargoTreeProvider {
     ) -> (LanguageToolSnapshot, Self) {
         let mut navigation = HashMap::new();
         let mut action_selections = HashMap::new();
+        let mut audit_targets = HashMap::new();
         let mut roots = Vec::new();
         for workspace in &snapshot.workspaces {
             let workspace_id = id(&format!(
@@ -126,25 +128,20 @@ impl CargoTreeProvider {
             }
             let mut members = Vec::with_capacity(workspace.members.len() + 1);
             for package in &workspace.members {
-                if let Some(workspace_manifest) = workspace.root_manifest.as_ref() {
-                    members.push(package_node(
-                        &workspace_id,
-                        &workspace.display_name,
-                        workspace_manifest,
-                        package,
-                        &mut navigation,
-                        &mut action_selections,
-                    ));
-                } else {
-                    members.push(package_node(
-                        &workspace_id,
-                        &workspace.display_name,
-                        &package.manifest_path,
-                        package,
-                        &mut navigation,
-                        &mut action_selections,
-                    ));
-                }
+                let workspace_manifest = workspace
+                    .root_manifest
+                    .as_ref()
+                    .unwrap_or(&package.manifest_path);
+                members.push(package_node(
+                    &workspace_id,
+                    &workspace.display_name,
+                    workspace_manifest,
+                    package,
+                    &mut navigation,
+                    &mut action_selections,
+                    &workspace.key.root,
+                    &mut audit_targets,
+                ));
             }
             members.push(configuration_node(
                 &workspace_id,
@@ -278,6 +275,7 @@ impl CargoTreeProvider {
             Self {
                 navigation,
                 action_selections,
+                audit_targets,
             },
         )
     }
@@ -648,6 +646,8 @@ fn package_node(
     package: &CargoPackageModel,
     navigation: &mut HashMap<LanguageToolNodeId, ProjectPath>,
     action_selections: &mut HashMap<LanguageToolNodeId, CargoActionSelection>,
+    workspace_root: &ProjectPath,
+    audit_targets: &mut HashMap<LanguageToolNodeId, (ProjectPath, String)>,
 ) -> LanguageToolNode {
     let package_id = id(&format!(
         "{}:member:{}",
@@ -797,6 +797,16 @@ fn package_node(
                         .or_else(|| dependency.local_manifest.clone())
                         .unwrap_or_else(|| package.manifest_path.clone());
                     navigation.insert(dependency_id.clone(), navigation_path);
+                    audit_targets.insert(
+                        dependency_id.clone(),
+                        (
+                            workspace_root.clone(),
+                            dependency
+                                .resolved_name
+                                .clone()
+                                .unwrap_or_else(|| dependency.declaration_name.clone()),
+                        ),
+                    );
                     let mut annotations = vec![dependency.version_requirement.clone()];
                     annotations.push(
                         match dependency.source_kind {
@@ -1140,6 +1150,7 @@ impl CargoPanel {
                     provider: CargoTreeProvider {
                         navigation: HashMap::new(),
                         action_selections: HashMap::new(),
+                        audit_targets: HashMap::new(),
                     },
                     active_configuration,
                     preset_state: recovered.state,
@@ -2033,6 +2044,15 @@ impl CargoPanel {
                 )
             })
             .unwrap_or_default();
+        let audit_action = if cx.has_flag::<feature_flags::ProjectDiagnosticsPreview>() {
+            self.host.selected().and_then(|id| self.provider.audit_targets.get(id)).and_then(|(root, dependency)| {
+                cx.build_action("diagnostics::OpenDependencyAudit", Some(serde_json::json!({
+                    "worktree": root.worktree_id.to_proto(), "root": root.path.as_unix_str(), "dependency": dependency,
+                }))).log_err()
+            })
+        } else {
+            None
+        };
         let menu = ContextMenu::build(window, cx, |mut menu, _, cx| {
             menu = menu.context(self.focus_handle.clone());
             if !action_entries.is_empty() {
@@ -2120,6 +2140,9 @@ impl CargoPanel {
             }
             menu.when(can_open, |menu| {
                 menu.action("Open", Box::new(language_tool_tree::ActivateSelected))
+            })
+            .when_some(audit_action, |menu, action| {
+                menu.action("Open dependency audit", action)
             })
             .action("Refresh", Box::new(language_tool_tree::Refresh))
             .separator()

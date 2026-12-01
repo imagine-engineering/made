@@ -1,16 +1,20 @@
 use crate::{
     Doctor,
+    findings_tree::{FindingsTree, TreeAction, TreeKey, node},
     doctor::{CheckOutcome, DiagnosticText, DoctorCheck, DoctorProduct, DoctorReport, DoctorScope},
 };
+use anyhow::Context as _;
 use gpui::{
     Action, App, Context, Entity, EventEmitter, FocusHandle, Focusable, Render, SharedString,
     Subscription, Task, WeakEntity, Window,
 };
+use language_tools::language_tool_tree::{LanguageToolNodeId, LanguageToolTreeOptions};
 use project::{DoctorExecutionHost, Project, ProjectPath};
 use settings::WorktreeId;
 use std::time::{SystemTime, UNIX_EPOCH};
 use ui::prelude::*;
 use ui::{TintColor, TreeViewItem, WithScrollbar as _};
+use util::ResultExt as _;
 use workspace::{
     Workspace,
     item::{Item, ItemEvent},
@@ -599,6 +603,7 @@ struct DependencySecurityForm {
     resolved_commit: Option<String>,
     snapshot: Option<crate::doctor_dependencies::AdvisorySnapshot>,
     scan: Option<crate::doctor_dependencies::AdvisoryScan>,
+    historical_scan: Option<crate::doctor_dependencies::AdvisoryScan>,
     metadata: Option<crate::doctor_dependencies::RegistryMetadata>,
     recommendations: Vec<crate::doctor_dependencies::UpdateRecommendation>,
     baseline: Option<crate::doctor_dependencies::DoctorDependencyVerificationBaseline>,
@@ -651,6 +656,7 @@ impl DependencySecurityForm {
             resolved_commit: None,
             snapshot: None,
             scan: None,
+            historical_scan: None,
             metadata: None,
             recommendations: Vec::new(),
             baseline: None,
@@ -671,6 +677,7 @@ impl DependencySecurityForm {
     fn clear_current(&mut self) {
         self.projection = None;
         self.scan = None;
+        self.historical_scan = None;
         self.metadata = None;
         self.recommendations.clear();
         self.selected = None;
@@ -784,13 +791,17 @@ impl DependencySecurityForm {
         }
         if result.cleared_dataset == Some(self.dataset()) {
             self.snapshot = None;
-            self.scan = None;
+            if let Some(scan) = self.scan.take() {
+                self.historical_scan = Some(scan);
+            }
             self.recommendations.clear();
             self.verification = None;
         }
         if let Some(snapshot) = result.snapshot {
             self.snapshot = Some(snapshot);
-            self.scan = None;
+            if let Some(scan) = self.scan.take() {
+                self.historical_scan = Some(scan);
+            }
             self.metadata = None;
             self.recommendations.clear();
             self.verification = None;
@@ -798,6 +809,7 @@ impl DependencySecurityForm {
         }
         if let Some(scan) = result.scan {
             self.scan = Some(scan);
+            self.historical_scan = None;
         }
         if let Some(metadata) = result.registry_metadata {
             self.metadata = Some(metadata);
@@ -875,6 +887,32 @@ impl DoctorView {
     fn inspect_dependencies(&mut self, cx: &mut Context<Self>) {
         let result = (|| {
             let directory = self.review_directory(cx)?;
+            if let Some(root) = self.audit_scope.clone() {
+                use crate::doctor_dependencies::DoctorDependencyProjection;
+                return match self.security.kind {
+                    #[cfg(feature = "rust-tools")]
+                    SecurityKind::Cargo => DoctorDependencyProjection::cargo(
+                        &self.project,
+                        directory,
+                        root,
+                        self.generation,
+                        Self::now()?,
+                        cx,
+                    ),
+                    #[cfg(feature = "jvm-tools")]
+                    SecurityKind::Maven => DoctorDependencyProjection::jvm(
+                        &self.project,
+                        directory,
+                        root,
+                        project::jvm_project::JvmReviewedDependencyFormat::MavenSelectedTree,
+                        self.generation,
+                        Self::now()?,
+                        cx,
+                    ),
+                    #[cfg(feature = "jvm-tools")]
+                    SecurityKind::Gradle => anyhow::bail!("Gradle auditing is unsupported"),
+                };
+            }
             DependencySecurityForm::project(
                 &self.project,
                 directory,
@@ -888,6 +926,33 @@ impl DoctorView {
             Ok(projection) => {
                 self.security.set_projection(projection);
                 self.error = None;
+                if let Some(dependency) = &self.audit_selection {
+                    let matches: Vec<_> = self
+                        .security
+                        .projection
+                        .as_ref()
+                        .into_iter()
+                        .flat_map(|projection| projection.graph().nodes().iter().enumerate())
+                        .filter(|(_, node)| node.name == dependency.as_str())
+                        .map(|(index, _)| index)
+                        .take(2)
+                        .collect();
+                    if let [index] = matches.as_slice() {
+                        self.security.selected = Some(*index);
+                        if self.project_checks {
+                            self.rebuild_security_findings();
+                            if let Some((id, _)) = self.security_targets.iter().find(|(_, target)| {
+                                matches!(target, SecurityFindingTarget::Dependency(candidate) if candidate == index)
+                            }) {
+                                self.security_findings.reveal(id.clone());
+                            }
+                        }
+                    } else {
+                        self.error = Some(DiagnosticText::new(
+                            "The exact occurrence is unavailable in this audit graph. Select an occurrence from the current scoped inventory.",
+                        ));
+                    }
+                }
             }
             Err(error) => {
                 self.security.clear_current();
@@ -968,6 +1033,69 @@ impl DoctorView {
                 #[allow(unreachable_patterns)]
                 _ => anyhow::bail!("Selected dependency ecosystem is disabled"),
             };
+            Ok(OwnerRepair::Reproduction(review))
+        })();
+        self.accept_proposal(result, window, cx);
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    fn review_maven_inventory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::doctor::{
+            DoctorInvestigationInputIdentity, DoctorInvestigationProblem,
+            DoctorInvestigationScope, DoctorInvestigationSelection, DoctorReproductionEffects,
+        };
+        let result = (|| {
+            let directory = self.review_directory(cx)?;
+            let module = self.audit_scope.as_ref().unwrap_or(&directory).clone();
+            let target = if module.path.is_empty() {
+                "pom.xml".to_owned()
+            } else {
+                format!("{}/pom.xml", module.path.as_unix_str())
+            };
+            let output = self.security.output.read(cx).text(cx).trim().to_owned();
+            anyhow::ensure!(
+                !output.is_empty() && output.len() <= 4096,
+                "Select a new contained report path"
+            );
+            let source =
+                crate::doctor::comparison_source_identity(&self.project, &directory, cx)?;
+            let source_revision = serde_json::to_string(&source)?;
+            let selection = DoctorInvestigationSelection {
+                input_identity: DoctorInvestigationInputIdentity::from_fields(&[
+                    &source_revision,
+                    &target,
+                    &output,
+                    "Offline Maven dependency inventory",
+                ])?,
+                scope: DoctorInvestigationScope::Development,
+                problem: DoctorInvestigationProblem::Dependencies,
+                symptom: DiagnosticText::new("A reviewed Maven inventory is needed for this audit"),
+                validation_target: DiagnosticText::new(target),
+                workload: DiagnosticText::new("Collect the selected module's resolved dependency tree"),
+                configuration: DiagnosticText::new("Installed Maven with dependency plugin 3.7.0"),
+                source_revision: DiagnosticText::new(source_revision),
+                cache_conditions: DiagnosticText::new("Existing local Maven repositories; offline Maven resolution"),
+            };
+            let review = crate::doctor::prepare_jvm_dependency_collection_for_module(
+                &self.project,
+                directory,
+                module,
+                task::TaskArtifact {
+                    path: output,
+                    kind: task::TaskArtifactKind::Data,
+                    max_bytes: crate::doctor_dependencies::MAX_DEPENDENCY_GRAPH_BYTES as u64,
+                },
+                project::jvm_project::JvmReviewedDependencyFormat::MavenSelectedTree,
+                selection,
+                DoctorReproductionEffects::Development {
+                    file_writes: "New report in this worktree; Maven may write local development cache metadata".into(),
+                    subprocesses: "Installed Maven and Java use the normal host permissions of a development Task".into(),
+                },
+                60,
+                self.generation,
+                Self::now()?,
+                cx,
+            )?;
             Ok(OwnerRepair::Reproduction(review))
         })();
         self.accept_proposal(result, window, cx);
@@ -1269,26 +1397,32 @@ impl DoctorView {
     fn security_controls(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         use crate::doctor_dependencies::*;
         let busy = self.repair_task.is_some() || self.preparation.is_some();
-        let mut controls = v_flex().gap_2().child(
-            div()
-                .debug_selector(|| "doctor-security-open".into())
-                .child(
-                    Button::new(
-                        "doctor-security-open",
-                        if self.security.open {
-                            "Hide dependency security"
-                        } else {
-                            "Dependency inventory, advisories and updates…"
-                        },
-                    )
-                    .disabled(busy)
-                    .tab_index(0_isize)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.security.open = !this.security.open;
-                        cx.notify();
-                    })),
-                ),
-        );
+        #[cfg(feature = "jvm-tools")]
+        let review_maven_inventory = self.project_checks && self.security.kind == SecurityKind::Maven;
+        #[cfg(not(feature = "jvm-tools"))]
+        let review_maven_inventory = false;
+        let mut controls = v_flex().gap_2().when(!self.project_checks, |controls| {
+            controls.child(
+                div()
+                    .debug_selector(|| "doctor-security-open".into())
+                    .child(
+                        Button::new(
+                            "doctor-security-open",
+                            if self.security.open {
+                                "Hide dependency security"
+                            } else {
+                                "Dependency inventory, advisories and updates…"
+                            },
+                        )
+                        .disabled(busy)
+                        .tab_index(0_isize)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.security.open = !this.security.open;
+                            cx.notify();
+                        })),
+                    ),
+            )
+        });
         if !self.security.open {
             return controls.into_any_element();
         }
@@ -1301,21 +1435,62 @@ impl DoctorView {
             #[cfg(feature = "jvm-tools")]
             (SecurityKind::Gradle, "Gradle selected configuration"),
         ];
-        controls = controls.child(h_flex().gap_2().flex_wrap().children(
-            kinds.into_iter().enumerate().map(|(index, (kind, label))| {
-                Button::new(("doctor-security-kind", index), label)
-                    .toggle_state(self.security.kind == kind)
-                    .disabled(busy)
-                    .tab_index(0_isize)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.cancel_repair(cx);
-                        this.security.clear_all();
-                        this.security.kind = kind;
-                        cx.notify();
-                    }))
-            }),
-        ));
-        if !busy {
+        controls = controls.child(
+            h_flex().gap_2().flex_wrap().children(
+                kinds
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(_, (kind, _))| {
+                        #[cfg(feature = "jvm-tools")]
+                        if self.project_checks && *kind == SecurityKind::Gradle {
+                            return false;
+                        }
+                        let _ = kind;
+                        true
+                    })
+                    .map(|(index, (kind, label))| {
+                        Button::new(("doctor-security-kind", index), label)
+                            .toggle_state(self.security.kind == kind)
+                            .disabled(busy)
+                            .tab_index(0_isize)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.cancel_repair(cx);
+                                this.security.clear_all();
+                                this.security.kind = kind;
+                                cx.notify();
+                            }))
+                    }),
+            ),
+        );
+        #[cfg(feature = "jvm-tools")]
+        if self.project_checks && self.selected_product == DoctorProduct::Groovy {
+            controls = controls.child(Label::new("Gradle audit is unsupported in this preview. Use Dependencies to inspect its graph.").color(Color::Muted));
+        }
+        if let Some(root) = &self.audit_scope {
+            controls = controls.child(
+                Label::new(format!(
+                    "Audit scope: {} · {}",
+                    if root.path.as_std_path().as_os_str().is_empty() {
+                        "worktree root"
+                    } else {
+                        root.path.as_unix_str()
+                    },
+                    self.audit_selection
+                        .as_ref()
+                        .map_or("Dependency inventory", |dependency| dependency.as_str())
+                ))
+                .size(LabelSize::Small),
+            );
+        }
+        if self.project_checks && !self.project.read(cx).is_local() {
+            return controls
+                .child(
+                    Label::new("Dependency auditing is unsupported on this project host.")
+                        .color(Color::Warning),
+                )
+                .into_any_element();
+        }
+        if !busy && (!self.project_checks || review_maven_inventory) {
             #[cfg(feature = "jvm-tools")]
             if self.security.kind == SecurityKind::Gradle {
                 controls = controls
@@ -1344,6 +1519,13 @@ impl DoctorView {
                         .child(self.security.output.clone()),
                 );
         }
+        #[cfg(feature = "jvm-tools")]
+        if review_maven_inventory {
+            controls = controls.child(
+                Label::new("Review a new inventory for the selected POM. Maven requires the plugin and dependencies in its local cache and runs offline with normal host permissions. Project Maven overrides are unsupported.")
+                    .color(Color::Muted),
+            );
+        }
         controls = controls.child(
             h_flex()
                 .gap_2()
@@ -1361,23 +1543,42 @@ impl DoctorView {
                             .on_click(cx.listener(|this, _, _, cx| this.inspect_dependencies(cx))),
                         ),
                 )
-                .child(
-                    div()
-                        .debug_selector(|| "doctor-security-collect".into())
-                        .child(
-                            Button::new(
-                                "doctor-security-collect",
-                                "Review exact dependency collection Task…",
-                            )
-                            .disabled(busy || self.report.is_none())
-                            .tab_index(0_isize)
-                            .on_click(cx.listener(
-                                |this, _, window, cx| this.review_dependency_collection(window, cx),
-                            )),
+                .when(!self.project_checks, |controls| {
+                    controls.child(
+                        div()
+                            .debug_selector(|| "doctor-security-collect".into())
+                            .child(
+                                Button::new(
+                                    "doctor-security-collect",
+                                    "Review exact dependency collection Task…",
+                                )
+                                .disabled(busy || self.report.is_none())
+                                .tab_index(0_isize)
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.review_dependency_collection(window, cx)
+                                    },
+                                )),
+                            ),
+                    )
+                })
+                .when(review_maven_inventory, |controls| {
+                    #[cfg(feature = "jvm-tools")]
+                    return controls.child(
+                        div().debug_selector(|| "diagnostics-review-maven-inventory".into()).child(
+                            Button::new("diagnostics-review-maven-inventory", "Review Maven inventory collection…")
+                                .disabled(busy || self.report.is_none())
+                                .tab_index(0_isize)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.review_maven_inventory(window, cx)
+                                })),
                         ),
-                ),
+                    );
+                    #[cfg(not(feature = "jvm-tools"))]
+                    controls
+                }),
         );
-        controls = controls.child(Label::new("Collection accepts at most eight MiB through the existing dependency owner. It uses the investigation's explicit Project development / Dependencies scope, relevant validation target, deadline and development effects. Existing Cargo/Maven/Gradle commands can execute project build scripts and write caches; review exact effects. Missing installed/cache prerequisites stay blocked."));
+        controls = controls.when(!self.project_checks, |controls| controls.child(Label::new("Collection accepts at most eight MiB through the existing dependency owner. It uses the investigation's explicit Project development / Dependencies scope, relevant validation target, deadline and development effects. Existing Cargo/Maven/Gradle commands can execute project build scripts and write caches; review exact effects. Missing installed/cache prerequisites stay blocked.")));
         #[cfg(feature = "rust-tools")]
         if self.security.kind == SecurityKind::Cargo {
             if !busy {
@@ -1460,7 +1661,7 @@ impl DoctorView {
                 }),
             );
         }
-        controls = controls.child(
+        controls = controls.when(!self.project_checks, |controls| controls.child(
             h_flex()
                 .gap_2()
                 .flex_wrap()
@@ -1498,7 +1699,7 @@ impl DoctorView {
                         )
                     })),
                 ),
-        );
+        ));
         controls = controls.child(Label::new("Manual refresh only; data older than 24 hours is stale. Shared host cache expires after 30 days and is capped at 256 MiB. Current graph, retained revision, trust, permissions and host must remain valid. Remote advisory cache operations are unsupported; no local substitution."));
         let Some(projection) = self.security.projection.as_ref() else {
             return controls.into_any_element();
@@ -2801,9 +3002,41 @@ impl DoctorView {
 
 pub struct DoctorEvidenceUpdated;
 
+#[derive(Clone, Copy)]
+enum SecurityFindingTarget {
+    Source(usize),
+    Imported(usize),
+    #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
+    Module,
+    #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
+    Dependency(usize),
+    #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
+    Advisory(usize),
+}
+
 pub struct DoctorView {
     project: Entity<Project>,
     workspace: WeakEntity<Workspace>,
+    project_checks: bool,
+    show_security: bool,
+    audit_scope: Option<ProjectPath>,
+    audit_selection: Option<DiagnosticText>,
+    selected_project_check: Option<String>,
+    project_check_detail_open: bool,
+    project_findings: FindingsTree,
+    security_findings: FindingsTree,
+    security_targets: std::collections::HashMap<LanguageToolNodeId, SecurityFindingTarget>,
+    security_options_open: bool,
+    security_detail_open: bool,
+    findings_wide: bool,
+    source_task: Option<Task<()>>,
+    source_cancel: Option<futures::channel::oneshot::Sender<()>>,
+    source_result: Option<std::sync::Arc<project::project_diagnostics::SourceCheck>>,
+    source_status: Option<String>,
+    source_stale: bool,
+    sarif_operation: Option<Task<()>>,
+    imported_sarif: Vec<project::project_diagnostics_sarif::ImportedFinding>,
+    sarif_status: Option<String>,
     window_handle: gpui::AnyWindowHandle,
     focus_handle: FocusHandle,
     scroll_handle: gpui::ScrollHandle,
@@ -2812,6 +3045,7 @@ pub struct DoctorView {
     selected_product: DoctorProduct,
     generation: u64,
     report: Option<DoctorReport>,
+    retained_project_report: Option<DoctorReport>,
     report_stale: bool,
     collection_revision: Option<u64>,
     collection_cancelled: bool,
@@ -2890,6 +3124,9 @@ impl DoctorView {
         if !feature_flags::FeatureFlagAppExt::has_flag::<feature_flags::CopperDoctor>(&**cx) {
             return;
         }
+        if crate::reveal_project_checks(workspace, window, cx) {
+            return;
+        }
         workspace.reveal_center_pane(window, cx);
         let view = if let Some(view) = workspace.item_of_type::<Self>(cx) {
             workspace.activate_item(&view, true, true, window, cx);
@@ -2903,6 +3140,70 @@ impl DoctorView {
         };
         // The pane may have been hidden behind a zoomed panel in this frame.
         window.on_next_frame(move |window, cx| view.focus_handle(cx).focus(window, cx));
+    }
+
+    pub(crate) fn new_project_checks(
+        project: Entity<Project>,
+        workspace: WeakEntity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut view = Self::new(project, workspace, window, cx);
+        view.project_checks = true;
+        view.investigation.scope = crate::doctor::DoctorInvestigationScope::Development;
+        #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
+        {
+            view.security.open = true;
+            #[cfg(feature = "jvm-tools")]
+            if view.selected_product == DoctorProduct::Groovy {
+                view.security.kind = SecurityKind::Maven;
+            }
+        }
+        view
+    }
+
+    pub(crate) fn show_security(&mut self, show: bool, cx: &mut Context<Self>) {
+        if self.show_security != show {
+            self.scroll_handle.set_offset(gpui::Point::default());
+            self.show_security = show;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn select_audit_scope(
+        &mut self,
+        root: ProjectPath,
+        dependency: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_busy() {
+            self.error = Some(DiagnosticText::new(
+                "The current operation must finish before changing the audit scope",
+            ));
+            cx.notify();
+            return;
+        }
+        if self.selected_worktree != Some(root.worktree_id) {
+            self.select_worktree(root.worktree_id, cx);
+            if self.selected_worktree != Some(root.worktree_id) {
+                return;
+            }
+        }
+        self.cancel_repair(cx);
+        self.security.clear_current();
+        self.audit_scope = Some(root);
+        self.audit_selection = Some(DiagnosticText::new(dependency));
+        cx.notify();
+    }
+
+    pub(crate) fn is_busy(&self) -> bool {
+        self.collection.is_some()
+            || self.repair_task.is_some()
+            || self.preparation.is_some()
+            || self.history_task.is_some()
+            || self.export_task.is_some()
+            || self.source_task.is_some()
+            || self.sarif_operation.is_some()
     }
 
     fn new(
@@ -3127,6 +3428,26 @@ impl DoctorView {
         Self {
             project,
             workspace,
+            project_checks: false,
+            show_security: false,
+            audit_scope: None,
+            audit_selection: None,
+            selected_project_check: None,
+            project_check_detail_open: false,
+            project_findings: FindingsTree::new(cx.focus_handle()),
+            security_findings: FindingsTree::new(cx.focus_handle()),
+            security_targets: std::collections::HashMap::new(),
+            security_options_open: false,
+            security_detail_open: true,
+            findings_wide: false,
+            source_task: None,
+            source_cancel: None,
+            source_result: None,
+            source_status: None,
+            source_stale: false,
+            sarif_operation: None,
+            imported_sarif: Vec::new(),
+            sarif_status: None,
             window_handle: window.window_handle(),
             focus_handle: cx.focus_handle(),
             scroll_handle,
@@ -3139,6 +3460,7 @@ impl DoctorView {
             },
             generation: 0,
             report: None,
+            retained_project_report: None,
             report_stale: false,
             collection_revision: None,
             collection_cancelled: false,
@@ -3212,6 +3534,7 @@ impl DoctorView {
         self.generation = self.generation.saturating_add(1);
         self.collection = None;
         self.report = None;
+        self.retained_project_report = None;
         self.report_stale = false;
         self.collection_revision = None;
         self.collection_cancelled = false;
@@ -3264,6 +3587,16 @@ impl DoctorView {
                 "Selected worktree is no longer available",
             ));
         } else {
+            self.source_stale = self.source_result.is_some();
+            self.source_status = None;
+            self.audit_scope = None;
+            self.audit_selection = None;
+            self.selected_project_check = None;
+            self.project_check_detail_open = false;
+            self.project_findings.clear();
+            self.security_findings.clear();
+            self.imported_sarif.clear();
+            self.sarif_status = None;
             self.selected_worktree = Some(worktree);
             self.invalidate(cx);
         }
@@ -3335,7 +3668,13 @@ impl DoctorView {
             cx.notify();
             return;
         };
+        let retained = if self.project_checks {
+            self.report.take().or_else(|| self.retained_project_report.take())
+        } else {
+            None
+        };
         self.invalidate(cx);
+        self.retained_project_report = retained;
         self.collection_revision = cx
             .try_global::<settings::SettingsStore>()
             .and_then(|store| store.observed_revision());
@@ -3381,16 +3720,18 @@ impl DoctorView {
             ),
             observed_at,
         )];
-        #[cfg(feature = "agentic")]
-        checks.extend(crate::doctor_agent::collect_agent_checks(
-            &self.project,
-            None,
-            directory.worktree_id,
-            observed_at,
-            cx,
-        ));
-        #[cfg(not(feature = "agentic"))]
-        checks.push(DoctorCheck::new("made.agent", "Made agent checks", CheckOutcome::Unsupported, "Agent functionality is disabled in this build. Doctor did not initialize an agent, MCP server or schedule owner.", observed_at));
+        if !self.project_checks {
+            #[cfg(feature = "agentic")]
+            checks.extend(crate::doctor_agent::collect_agent_checks(
+                &self.project,
+                None,
+                directory.worktree_id,
+                observed_at,
+                cx,
+            ));
+            #[cfg(not(feature = "agentic"))]
+            checks.push(DoctorCheck::new("made.agent", "Made agent checks", CheckOutcome::Unsupported, "Agent functionality is disabled in this build. Doctor did not initialize an agent, MCP server or schedule owner.", observed_at));
+        }
         let product = self.selected_product;
         #[cfg(feature = "rust-tools")]
         let copper = (product == DoctorProduct::Copper).then(|| {
@@ -3416,7 +3757,7 @@ impl DoctorView {
                 "jvm.unavailable",
                 "Groovy checks",
                 CheckOutcome::Unsupported,
-                "JVM tools are disabled in this build. Groovy remains a planned product.",
+                "JVM tools are disabled in this build.",
                 observed_at,
             ));
         }
@@ -3460,7 +3801,10 @@ impl DoctorView {
                 }
                 this.collection = None;
                 match result {
-                    Ok(report) => this.report = Some(report),
+                    Ok(report) => {
+                        this.report = Some(report);
+                        this.retained_project_report = None;
+                    }
                     Err(error) => {
                         this.collection_failed = true;
                         this.error = Some(DiagnosticText::new(error.to_string()));
@@ -5971,6 +6315,8 @@ impl DoctorView {
             OwnerRepair::Reproduction(review) => {
                 #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
                 let selected_project = self.project.clone();
+                #[cfg(feature = "jvm-tools")]
+                let audit_scope = self.audit_scope.clone().filter(|_| self.project_checks);
                 let operation = crate::doctor::run_reproduction(
                     review,
                     self.project.clone(),
@@ -6007,7 +6353,22 @@ impl DoctorView {
                         };
                         match admission {
                             Ok(()) => {
-                                observed.projection = Some(cx.update(|cx| DependencySecurityForm::project(&selected_project, root, &format, generation, Self::now()?, cx))?);
+                                let projection = cx.update(|cx| {
+                                    #[cfg(feature = "jvm-tools")]
+                                    if let (Some(module), crate::doctor_dependencies::DoctorDependencyReportFormat::MavenSelectedTree) = (audit_scope, &format) {
+                                        return crate::doctor_dependencies::DoctorDependencyProjection::jvm(
+                                            &selected_project,
+                                            root,
+                                            module,
+                                            project::jvm_project::JvmReviewedDependencyFormat::MavenSelectedTree,
+                                            generation,
+                                            Self::now()?,
+                                            cx,
+                                        );
+                                    }
+                                    DependencySecurityForm::project(&selected_project, root, &format, generation, Self::now()?, cx)
+                                });
+                                observed.projection = Some(projection?);
                             }
                             Err(error) => observed.cleanup_error = Some(DiagnosticText::new(format!("Reached Task effects remain; graph admission is incomplete: {error}"))),
                         }
@@ -6282,7 +6643,20 @@ impl DoctorView {
             }
             #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
             OwnerRepair::Advisory(review) => {
+                let compact_refresh = if self.project_checks {
+                    use crate::doctor_dependencies::AdvisoryRefreshRequest;
+                    match review.action().request() {
+                        AdvisoryRefreshRequest::OsvMaven => Some("Refreshing Maven advisories"),
+                        AdvisoryRefreshRequest::RustSec { .. } => Some("Refreshing RustSec advisories"),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 let (updates, progress) = async_channel::bounded(32);
+                if compact_refresh.is_some() {
+                    self.security_options_open = false;
+                }
                 let selected_project = self.project.clone();
                 let projection = self.security.projection.clone();
                 let snapshot = self.security.snapshot.clone();
@@ -6304,10 +6678,21 @@ impl DoctorView {
                 );
                 cx.spawn(async move |this, cx| {
                     let progress_task = cx.spawn(async move |cx| {
+                        let mut downloaded_bytes = 0;
                         while let Ok(progress) = progress.recv().await {
+                            downloaded_bytes = downloaded_bytes.max(progress.received_bytes);
                             if let Err(error) = this.update(cx, |this, cx| {
-                                if this.generation == generation {
-                                    this.repair_status = Some(DiagnosticText::new(format!("{}: {} bytes", progress.stage.as_str(), progress.received_bytes)));
+                                if this.generation == generation
+                                    && this.repair_cancel.as_ref().is_some_and(|cancel| !cancel.is_closed())
+                                {
+                                    let status = if let Some(label) = compact_refresh {
+                                        format!("{label} · {:.1} MiB downloaded", downloaded_bytes as f64 / (1024. * 1024.))
+                                    } else if progress.received_bytes == 0 {
+                                        progress.stage.as_str().to_owned()
+                                    } else {
+                                        format!("{}: {} bytes", progress.stage.as_str(), progress.received_bytes)
+                                    };
+                                    this.repair_status = Some(DiagnosticText::new(status));
                                     cx.notify();
                                 }
                             }) { log::debug!("Doctor progress view unavailable: {error}"); break; }
@@ -6563,7 +6948,7 @@ impl DoctorView {
                                 this.security.accept_advisory(advisory, result.recommendations);
                                 if let Some(check) = result.review.after().cloned() {
                                     if let Some(report) = this.report.as_mut() {
-                                        if let Err(error) = report.push(check) { this.error = Some(DiagnosticText::new(error.to_string())); }
+                                        if let Err(error) = report.record_observation(check) { this.error = Some(DiagnosticText::new(error.to_string())); }
                                     }
                                 }
                             }
@@ -7210,6 +7595,13 @@ impl DoctorView {
                 }
             }
         }
+        controls
+            .child(self.reviewed_action_controls(cx))
+            .into_any_element()
+    }
+
+    fn reviewed_action_controls(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let mut controls = v_flex().gap_2();
         if let Some(review) = &self.proposal {
             #[cfg(feature = "jvm-tools")]
             let first_default_control = if let OwnerRepair::Sdkman(review) = review {
@@ -7238,14 +7630,7 @@ impl DoctorView {
             let requires_default_consent = false;
             let exact_preview = review.exact_preview();
             let invalid_preview = exact_preview.is_err();
-            controls = controls.child(
-                v_flex()
-                    .id("doctor-review-preview")
-                    .anchor_scroll(Some(self.review_anchor.clone()))
-                    .p_3()
-                    .gap_2()
-                    .border_1()
-                    .border_color(cx.theme().colors().border)
+            let effects = v_flex().gap_2().min_w_0()
                     .child(Label::new(review.target()))
                     .child(Label::new(format!(
                         "Scope: {}; {}",
@@ -7270,10 +7655,23 @@ impl DoctorView {
                     })
                     .when_some(first_default_control, |element, control| {
                         element.child(control)
-                    })
+                    });
+            let security_preview = self.project_checks && self.show_security;
+            controls = controls.child(
+                v_flex()
+                    .id("doctor-review-preview")
+                    .anchor_scroll(Some(self.review_anchor.clone()))
+                    .p_3()
+                    .gap_2()
+                    .border_1()
+                    .border_color(cx.theme().colors().border)
+                    .child(v_flex().id("reviewed-action-effects")
+                        .when(security_preview, |preview| preview.max_h(gpui::px(210.)).overflow_y_scroll())
+                        .child(effects))
                     .child(
                         h_flex()
                             .gap_2()
+                            .flex_wrap()
                             .child(
                                 div()
                                     .debug_selector(|| "doctor-approve-repair".into())
@@ -7314,6 +7712,16 @@ impl DoctorView {
                     .aria_label("Doctor reviewed-action status")
                     .aria_live(gpui::accesskit::Live::Polite)
                     .child(Label::new(status.as_str().to_owned())),
+            );
+        }
+        if self.project_checks && self.show_security && self.repair_task.is_some() {
+            controls = controls.child(
+                Button::new(
+                    "cancel-project-security-operation",
+                    "Cancel security operation",
+                )
+                .tab_index(0_isize)
+                .on_click(cx.listener(|this, _, _, cx| this.cancel_repair(cx))),
             );
         }
         if let Some(result) = &self.owner_result {
@@ -7384,6 +7792,12 @@ impl Item for DoctorView {
         self.directory(cx)
     }
     fn restart_blocker(&self, _: &App) -> Option<&'static str> {
+        if self.source_task.is_some() {
+            return Some("Finish or cancel the selected source check before restarting");
+        }
+        if self.sarif_operation.is_some() {
+            return Some("Finish the selected SARIF operation before restarting");
+        }
         if self.collection.is_some() {
             return Some("Finish Doctor diagnostic collection before restarting");
         }
@@ -7505,7 +7919,7 @@ impl DoctorView {
     fn result_controls(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         use crate::doctor::DoctorInvestigationScope as Scope;
         let scope = self.investigation.scope;
-        if scope == Scope::Application {
+        if scope == Scope::Application && !self.project_checks {
             return v_flex().gap_2()
                 .when(self.report.as_ref().and_then(DoctorReport::investigation).is_none(), |element| {
                     element.child(div().id("doctor-application-not-run").role(gpui::Role::Status)
@@ -7514,27 +7928,34 @@ impl DoctorView {
                 })
                 .into_any_element();
         }
-        let Some(report) = &self.report else {
+        let Some(report) = self.report.as_ref().or(self.retained_project_report.as_ref()) else {
             return div().into_any_element();
         };
-        let stale = self.report_is_stale(cx);
+        let stale = self.report.is_none() || self.report_is_stale(cx);
         let mut checks: Vec<_> = report
             .checks()
             .iter()
             .enumerate()
-            .filter(|(_, check)| check.scope() == scope)
+            .filter(|(_, check)| self.project_checks || check.scope() == scope)
             .collect();
         checks.sort_by_key(|(_, check)| check.priority());
-        let mut results = v_flex().min_w_0().gap_2()
-            .child(Label::new("Results — problems first").weight(gpui::FontWeight::SEMIBOLD))
-            .child(Label::new("Passed means the stated observation passed. It does not certify a build, test, model response or application behavior that was not performed.").size(LabelSize::Small).color(Color::Muted));
-        if checks.is_empty() {
-            results = results.child(Label::new(
-                "Not run — no evidence for this section was collected.",
-            ));
+        let mut findings = v_flex().id("project-check-findings").min_w_0().gap_2();
+        if !self.project_checks {
+            findings = findings
+                .child(Label::new("Results — problems first").weight(gpui::FontWeight::SEMIBOLD))
+                .child(Label::new("Passed means the stated observation passed. It does not certify a build, test, model response or application behavior that was not performed.").size(LabelSize::Small).color(Color::Muted));
+            if checks.is_empty() {
+                findings = findings.child(Label::new("Not run — no evidence for this section was collected."));
+            }
         }
         for (index, check) in checks {
             let state = if stale { "Stale" } else { check.state_label() };
+            if self.project_checks
+                && (self.selected_project_check.as_deref() != Some(check.id.as_str())
+                    || !self.project_check_detail_open)
+            {
+                continue;
+            }
             let color = match state {
                 "Failed" => Color::Error,
                 "Warning" | "Blocked" | "Stale" => Color::Warning,
@@ -7576,7 +7997,46 @@ impl DoctorView {
                 )
                 .child(Label::new(format!("Next: {next}")).size(LabelSize::Small));
             #[cfg(feature = "agentic")]
-            let card = if self.advanced_open {
+            let card = card.when(self.project_checks && !stale && !check.historical, |card| {
+                card.child(
+                    Button::new(
+                        ("review-diagnostic-attachment", index),
+                        "Review for conversation…",
+                    )
+                    .tab_index(0_isize)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let review = (|| {
+                            anyhow::ensure!(
+                                !this.report_is_stale(cx),
+                                "Collect current project checks first"
+                            );
+                            let worktree = this
+                                .selected_worktree
+                                .context("Choose a project worktree")?;
+                            let check = this
+                                .report
+                                .as_ref()
+                                .and_then(|report| report.checks().get(index))
+                                .context("The selected check is no longer available")?;
+                            crate::doctor_agent::ReviewEvidenceAttachment::from_check(
+                                this.project.read(cx),
+                                worktree,
+                                check,
+                                cx,
+                            )
+                        })();
+                        match review {
+                            Ok(action) => window.dispatch_action(action.boxed_clone(), cx),
+                            Err(error) => {
+                                this.error = Some(DiagnosticText::new(error.to_string()));
+                                cx.notify();
+                            }
+                        }
+                    })),
+                )
+            });
+            #[cfg(feature = "agentic")]
+            let card = if self.advanced_open || (self.project_checks && self.native_repair_open) {
                 let identifier = check.id.as_str().to_owned();
                 card.child(
                     Button::new(
@@ -7604,9 +8064,924 @@ impl DoctorView {
             } else {
                 card
             };
-            results = results.child(card);
+            findings = findings.child(card.when(self.project_checks, |card| {
+                card.child(
+                    div().debug_selector(|| "project-check-back".into()).child(
+                        Button::new("project-check-back", "Back to findings")
+                            .tab_index(0_isize)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.project_check_detail_open = false;
+                                this.project_findings.focus(window, cx);
+                                cx.notify();
+                            })),
+                    ),
+                )
+            }));
         }
-        results.into_any_element()
+        findings.into_any_element()
+    }
+
+    fn project_tree_action(&mut self, action: &TreeAction, window: &mut Window, cx: &mut Context<Self>) {
+        let activate = match action {
+            TreeAction::Click(id, clicks) => {
+                self.project_findings.select(id.clone());
+                self.project_findings.focus(window, cx);
+                *clicks > 1
+            }
+            TreeAction::Toggle(id) => {
+                self.project_findings.toggle(id);
+                self.project_findings.focus(window, cx);
+                return cx.notify();
+            }
+            TreeAction::Key(event) => {
+                let key = self.project_findings.key(event);
+                if matches!(key, TreeKey::Ignored) { return; }
+                window.prevent_default();
+                cx.stop_propagation();
+                matches!(key, TreeKey::Activate)
+            }
+        };
+        self.selected_project_check = self.project_findings.selected()
+            .and_then(|id| id.0.strip_prefix("project-check:"))
+            .map(str::to_owned);
+        self.project_check_detail_open = self.selected_project_check.is_some();
+        if activate && !self.project_check_detail_open {
+            self.project_findings.activate_branch();
+        }
+        cx.notify();
+    }
+
+    fn project_findings_view(
+        &mut self,
+        scope: String,
+        status: String,
+        roots: Vec<(WorktreeId, String)>,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        use language_tools::language_tool_tree::LanguageToolNode;
+        let report = self.report.as_ref().or(self.retained_project_report.as_ref());
+        let stale = self.report.is_none() || self.report_is_stale(cx);
+        let mut groups: Vec<(&str, Vec<LanguageToolNode>)> = Vec::new();
+        if let Some(report) = report {
+            let mut checks: Vec<_> = report.checks().iter().collect();
+            checks.sort_by_key(|check| check.priority());
+            for check in checks {
+                let identity = check.id.as_str();
+                let group = if identity == "project.authority" {
+                    "Worktree and host"
+                } else if identity.contains("dependenc") {
+                    "Dependencies"
+                } else if identity.contains("tests") || identity.contains("run.") || identity.contains("debug") {
+                    "Tests and execution"
+                } else if identity.contains("lsp") || identity.contains("import") || identity.contains("provider") {
+                    "Language services"
+                } else {
+                    "Toolchain and build"
+                };
+                let state = if stale { "Stale" } else { check.state_label() };
+                let icon = match state {
+                    "Failed" => IconName::XCircle,
+                    "Blocked" | "Warning" | "Stale" => IconName::Warning,
+                    "Passed" => IconName::Check,
+                    _ => IconName::Info,
+                };
+                let row = node(LanguageToolNodeId(format!("project-check:{identity}")),
+                    check.title.as_str().to_owned(), Some(state.to_owned()), icon, vec![]);
+                if let Some((_, children)) = groups.iter_mut().find(|(label, _)| *label == group) {
+                    children.push(row);
+                } else {
+                    groups.push((group, vec![row]));
+                }
+            }
+        }
+        self.project_findings.replace(groups.into_iter().map(|(group, checks)| {
+            node(LanguageToolNodeId(format!("project-check-group:{group}")), group.to_owned(),
+                Some(checks.len().to_string()), IconName::Folder, checks)
+        }).collect());
+        self.selected_project_check = self.project_findings.selected()
+            .and_then(|id| id.0.strip_prefix("project-check:"))
+            .map(str::to_owned);
+        let wide = self.findings_wide;
+        let entity = cx.weak_entity();
+        let busy = self.is_busy();
+        let details = self.project_check_detail_open && self.selected_project_check.is_some();
+        let tree = self.project_findings.render("Project checks tree", LanguageToolTreeOptions::default(), cx.listener(Self::project_tree_action));
+        v_flex().size_full().min_h_0().min_w_0()
+            .on_children_prepainted(move |bounds, window, cx| {
+                let Some(bar) = bounds.first() else { return };
+                let next = bar.size.width >= window.rem_size() * 44.;
+                if next != wide {
+                    let entity = entity.clone();
+                    cx.defer(move |cx| {
+                        entity.update(cx, |view, cx| {
+                            view.findings_wide = next;
+                            cx.notify();
+                        }).log_err();
+                    });
+                }
+            })
+            .id("project-checks").track_focus(&self.focus_handle)
+            .child(
+                h_flex().w_full().min_w_0().flex_shrink_0().flex_wrap().px_2().py_1().gap_1()
+                    .children(roots.into_iter().map(|(id, name)| {
+                        Button::new(("project-check-root", id.to_usize()), name)
+                            .size(ButtonSize::Compact).toggle_state(self.selected_worktree == Some(id))
+                            .selected_style(ButtonStyle::Tinted(TintColor::Accent)).disabled(busy).tab_index(0_isize)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.selected_worktree != Some(id) { this.select_worktree(id, cx); }
+                            }))
+                    }))
+                    .child(Label::new(status).size(LabelSize::Small).color(Color::Muted))
+                    .child(h_flex().flex_1())
+                    .child(Button::new("project-check-collect", "Collect project checks").size(ButtonSize::Compact)
+                        .disabled(busy || self.directory(cx).is_none()).tab_index(0_isize)
+                        .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))))
+                    .when(self.collection.is_some(), |bar| bar.child(
+                        Button::new("project-check-cancel", "Cancel").size(ButtonSize::Compact).tab_index(0_isize)
+                            .on_click(cx.listener(|this, _, _, cx| this.cancel_collection(cx)))
+                    )),
+            )
+            .when_some(self.error.as_ref(), |view, error| view.child(Label::new(error.as_str().to_owned()).color(Color::Error)))
+            .child(
+                v_flex().flex_1().min_h_0().min_w_0().when(wide, |body| body.flex_row())
+                    .child(v_flex().flex_1().min_h_0().min_w_0().child(tree))
+                    .when(details, |body| {
+                        body.child(
+                            v_flex().id("project-check-detail-pane").min_w_0().min_h_0().overflow_y_scroll()
+                                .when(wide, |pane| pane.w(gpui::relative(0.43)).border_l_1())
+                                .when(!wide, |pane| pane.max_h(gpui::px(265.)).border_t_1())
+                                .border_color(cx.theme().colors().border)
+                                .child(self.result_controls(cx)),
+                        )
+                    })
+                    .when(!details && self.selected_project_check.is_some(), |body| {
+                        body.child(Button::new("open-project-check-details", "Show details").size(ButtonSize::Compact).tab_index(0_isize)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.project_check_detail_open = true;
+                                cx.notify();
+                            })))
+                    }),
+            )
+            .child(
+                v_flex().id("project-check-history-pane").max_h(gpui::px(160.)).overflow_y_scroll().px_2()
+                    .child(self.history_controls(cx))
+                    .map(|pane| {
+                        #[cfg(feature = "agentic")]
+                        let pane = pane.child(self.native_repair_controls(cx))
+                            .when(self.native_repair_open, |pane| pane.child(self.repair_controls(cx)));
+                        pane
+                    }),
+            )
+            .aria_label(scope)
+            .into_any_element()
+    }
+}
+
+impl DoctorView {
+    fn check_source(&mut self, recheck: Option<usize>, cx: &mut Context<Self>) {
+        use project::project_diagnostics::SourceCheckInput;
+        if self.is_busy() {
+            return;
+        }
+        let project = self.project.clone();
+        let scope = self.selected_worktree;
+        let previous = self.source_result.clone();
+        let picker = recheck.is_none().then(|| {
+            cx.prompt_for_paths(gpui::PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: false,
+                prompt: Some("Choose a saved source file in the selected worktree".into()),
+            })
+        });
+        self.source_status = Some(if picker.is_some() {
+            "Choose a saved Rust or Java file".into()
+        } else {
+            "Rechecking source".into()
+        });
+        let (cancel, cancellation) = futures::channel::oneshot::channel();
+        self.source_cancel = Some(cancel);
+        self.source_task = Some(cx.spawn(async move |this, cx| {
+            let result = async {
+                let path = if let Some(picker) = picker {
+                    let Some(paths) = picker.await?? else {
+                        return Ok(None);
+                    };
+                    let absolute = paths.first().context("No source file was selected")?;
+                    project.read_with(cx, |project, cx| project.project_path_for_absolute_path(absolute, cx))
+                        .context("The selected file is outside the open project")?
+                } else {
+                    previous.as_ref().context("The previous source result is unavailable")?.path.clone()
+                };
+                anyhow::ensure!(Some(path.worktree_id) == scope, "The file belongs to another worktree");
+                let input = project.read_with(cx, |project, cx| SourceCheckInput::admit(project, path, cx))?;
+                this.update(cx, |this, cx| {
+                    if this.source_cancel.is_some() {
+                        this.source_status = Some("Checking saved source…".into());
+                        cx.notify();
+                    }
+                })?;
+                input.run(&project, cancellation, cx).await
+            }.await;
+            if let Err(error) = this.update(cx, |this, cx| {
+                this.source_task = None;
+                let cancellation_requested = this.source_cancel.take().is_none();
+                if this.selected_worktree != scope {
+                    this.source_stale = this.source_result.is_some();
+                    this.source_status = Some("Stale — the selected worktree changed".into());
+                } else {
+                    match result {
+                        Ok(_) if cancellation_requested => {
+                            this.source_stale = this.source_result.is_some();
+                            this.source_status = Some("Cancelled — source check stopped".into());
+                        }
+                        Ok(Some(result)) => {
+                            let resolved = recheck.and_then(|index| {
+                                let previous = previous.as_ref()?;
+                                Some(result.clears(previous, previous.findings.get(index)?))
+                            }) == Some(true);
+                            let status = if resolved {
+                                "Verified — the selected rule is clear in this complete recheck".into()
+                            } else if result.complete {
+                                let count = result.findings.len();
+                                let noun = if count == 1 { "finding" } else { "findings" };
+                                format!("Completed · {count} source {noun}")
+                            } else {
+                                "Partial — source syntax or reporting limit prevented complete coverage".into()
+                            };
+                            this.source_result = Some(std::sync::Arc::new(result));
+                            this.source_stale = false;
+                            this.source_status = Some(status);
+                        }
+                        Ok(None) => this.source_status = None,
+                        Err(error) => {
+                            this.source_stale = this.source_result.is_some();
+                            this.source_status = Some(format!("Source check incomplete — {error:#}"));
+                        }
+                    }
+                }
+                cx.notify();
+            }) {
+                log::debug!("Source check tab closed: {error}");
+            }
+        }));
+        cx.notify();
+    }
+
+    fn cancel_source_check(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.source_cancel.take() {
+            self.source_status = Some(if cancel.send(()).is_ok() {
+                "Stopping source check…".into()
+            } else {
+                "Discarding source check result…".into()
+            });
+            cx.notify();
+        }
+    }
+
+    fn open_source_finding(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(result) = self.source_result.clone() else {
+            return;
+        };
+        let project = self.project.clone();
+        let workspace = self.workspace.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let opened = async {
+                result.validate_current(&project, cx).await?;
+                this.read_with(cx, |this, _| {
+                    anyhow::ensure!(
+                        this.selected_worktree == Some(result.path.worktree_id)
+                            && !this.source_stale
+                            && this.source_result.as_ref().is_some_and(|current| {
+                                std::sync::Arc::ptr_eq(current, &result)
+                            }),
+                        "The selected source finding changed. Select the current finding."
+                    );
+                    Ok::<_, anyhow::Error>(())
+                })??;
+                let range = result
+                    .findings
+                    .get(index)
+                    .context("The source finding is unavailable")?;
+                let task = workspace.update_in(cx, |workspace, window, cx| {
+                    workspace.open_path(result.path.clone(), None, true, window, cx)
+                })?;
+                let item = task.await?;
+                let editor = item
+                    .downcast::<editor::Editor>()
+                    .context("The source editor is unavailable")?;
+                editor.update_in(cx, |editor, window, cx| {
+                    anyhow::ensure!(
+                        result.matches_text(&editor.text(cx)),
+                        "The source text changed. Check the current saved revision first."
+                    );
+                    editor.change_selections(
+                        editor::SelectionEffects::scroll(editor::scroll::Autoscroll::center()),
+                        window,
+                        cx,
+                        |selection| {
+                            selection.select_ranges([editor::MultiBufferOffset(range.start)
+                                ..editor::MultiBufferOffset(range.end)])
+                        },
+                    );
+                    Ok::<_, anyhow::Error>(())
+                })??;
+                Ok::<_, anyhow::Error>(())
+            }
+            .await;
+            if let Err(error) = opened {
+                this.update(cx, |this, cx| {
+                    if this
+                        .source_result
+                        .as_ref()
+                        .is_some_and(|current| std::sync::Arc::ptr_eq(current, &result))
+                    {
+                        this.source_stale = true;
+                        this.source_status =
+                            Some(format!("Could not open the finding — {error:#}"));
+                        cx.notify();
+                    }
+                })?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn import_sarif(&mut self, cx: &mut Context<Self>) {
+        if self.sarif_operation.is_some() {
+            return;
+        }
+        let Some(scope) = self.selected_worktree else {
+            return;
+        };
+        let owner = self.project.clone();
+        let selection = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choose a local SARIF report for the selected worktree".into()),
+        });
+        self.sarif_operation = Some(cx.spawn(async move |this, cx| {
+            let observed = async {
+                let Some(paths) = selection.await?? else {
+                    return Ok(None);
+                };
+                let path = paths
+                    .into_iter()
+                    .next()
+                    .context("Select one local SARIF report")?;
+                let filesystem = owner.read_with(cx, |project, _| project.fs().clone());
+                let findings = project::project_diagnostics_sarif::read_selected_report(
+                    filesystem.as_ref(),
+                    &path,
+                )
+                .await?;
+                owner.read_with(cx, |project, cx| {
+                    let worktree = project
+                        .worktree_for_id(scope, cx)
+                        .context("The selected worktree is unavailable")?;
+                    let root = worktree.read(cx).abs_path();
+                    for finding in &findings {
+                        let path = project
+                            .project_path_for_absolute_path(&root.join(&finding.path), cx)
+                            .context("An imported path is outside this worktree")?;
+                        anyhow::ensure!(
+                            path.worktree_id == scope,
+                            "An imported path belongs to another worktree"
+                        );
+                        anyhow::ensure!(
+                            worktree.read(cx).entry_for_path(&path.path).is_some_and(
+                                |entry| !entry.is_ignored
+                                    && !entry.is_private
+                                    && !entry.is_external
+                            ),
+                            "An imported path is unavailable in the selected scope"
+                        );
+                    }
+                    Ok::<_, anyhow::Error>(())
+                })?;
+                Ok::<_, anyhow::Error>(Some(findings))
+            }
+            .await;
+            if let Err(error) = this.update(cx, |this, cx| {
+                this.sarif_operation = None;
+                if this.selected_worktree == Some(scope) {
+                    match observed {
+                        Ok(Some(findings)) => {
+                            this.sarif_status =
+                                Some(format!("Imported {} external findings", findings.len()));
+                            this.imported_sarif = findings;
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            this.sarif_status = Some(format!("Import failed — {error:#}"))
+                        }
+                    }
+                }
+                cx.notify();
+            }) {
+                log::debug!("SARIF import view closed: {error}");
+            }
+        }));
+        cx.notify();
+    }
+
+    fn export_sarif(&mut self, cx: &mut Context<Self>) {
+        if self.sarif_operation.is_some() || self.source_stale {
+            return;
+        }
+        let Some(report) = self.source_result.clone() else {
+            return;
+        };
+        let project = self.project.clone();
+        let destination =
+            cx.prompt_for_new_path(std::path::Path::new("/"), Some("project-diagnostics.sarif"));
+        self.sarif_operation = Some(cx.spawn(async move |this, cx| {
+            let result = async {
+                let Some(destination) = destination.await?? else {
+                    return Ok(false);
+                };
+                report.validate_current(&project, cx).await?;
+                let output = project::project_diagnostics_sarif::export_source_report(&report)?;
+                cx.background_spawn(async move {
+                    use std::io::Write as _;
+                    let directory = destination
+                        .parent()
+                        .context("Select a destination directory")?;
+                    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+                    file.write_all(output.as_bytes())?;
+                    file.persist_noclobber(destination)?;
+                    Ok::<_, anyhow::Error>(())
+                })
+                .await?;
+                Ok::<_, anyhow::Error>(true)
+            }
+            .await;
+            if let Err(error) = this.update(cx, |this, cx| {
+                this.sarif_operation = None;
+                match result {
+                    Ok(true) => {
+                        this.sarif_status = Some("Exported local source check as SARIF".into())
+                    }
+                    Ok(false) => {}
+                    Err(error) => this.sarif_status = Some(format!("Export failed — {error:#}")),
+                }
+                cx.notify();
+            }) {
+                log::debug!("SARIF export view closed: {error}");
+            }
+        }));
+        cx.notify();
+    }
+
+    fn rebuild_security_findings(&mut self) {
+        let mut roots = Vec::new();
+        let mut targets = std::collections::HashMap::new();
+        if let Some(report) = &self.source_result {
+            let path = report.path.path.as_std_path();
+            let file = path.file_name().map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            let key = format!("source:{}:{}", report.path.worktree_id.to_usize(), path.display());
+            let children = report.findings.iter().enumerate().map(|(index, finding)| {
+                let id = LanguageToolNodeId(format!("{key}:{}:{index}", finding.rule));
+                targets.insert(id.clone(), SecurityFindingTarget::Source(index));
+                node(id, finding.message.trim_end_matches('.').to_owned(),
+                    Some(format!(":{}", finding.line)), IconName::Warning, vec![])
+            }).collect::<Vec<_>>();
+            if !children.is_empty() {
+                roots.push(node(LanguageToolNodeId(key), file,
+                    Some(format!("{} · {}", path.parent().map_or_else(String::new, |path| path.display().to_string()), children.len())),
+                    IconName::FileCode, children));
+            }
+        }
+        let mut imported = std::collections::BTreeMap::new();
+        for (index, finding) in self.imported_sarif.iter().enumerate() {
+            let id = LanguageToolNodeId(format!("sarif:{}:{}:{}:{index}",
+                finding.path.display(), finding.line, finding.rule));
+            targets.insert(id.clone(), SecurityFindingTarget::Imported(index));
+            imported.entry(&finding.path).or_insert_with(Vec::new).push(node(
+                id, finding.message.lines().next().unwrap_or(&finding.rule).to_owned(),
+                Some(format!(":{}", finding.line)), IconName::Info, vec![],
+            ));
+        }
+        for (path, findings) in imported {
+            roots.push(node(LanguageToolNodeId(format!("sarif-file:{}", path.display())),
+                path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned(),
+                Some(format!("External · {}", findings.len())), IconName::FileCode, findings));
+        }
+        #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
+        if let Some(projection) = &self.security.projection {
+            use crate::doctor_dependencies::DependencyAdvisoryState;
+            use sha2::{Digest as _, Sha256};
+            let graph = projection.graph();
+            let scan = self.security.scan.as_ref().or(self.security.historical_scan.as_ref());
+            let mut advisories = std::collections::HashMap::new();
+            if let Some(scan) = scan {
+                for (index, finding) in scan.findings.iter().enumerate() {
+                    if let Some(package) = graph.nodes().get(finding.node) {
+                        let package_key = format!("{:x}", Sha256::digest(format!("{package:?}")));
+                        let id = LanguageToolNodeId(format!("advisory:{package_key}:{}", finding.evidence.identifier.as_str()));
+                        targets.insert(id.clone(), SecurityFindingTarget::Advisory(index));
+                        let (state, icon) = match finding.evidence.state {
+                            DependencyAdvisoryState::KnownAffectedDependency => ("Affected", IconName::XCircle),
+                            DependencyAdvisoryState::UnverifiedSource => ("Source uncertain", IconName::Warning),
+                            DependencyAdvisoryState::Withdrawn => ("Withdrawn", IconName::Info),
+                            DependencyAdvisoryState::Informational => ("Informational", IconName::Info),
+                            DependencyAdvisoryState::NotAffectedByThisAdvisory => ("Unaffected", IconName::Check),
+                            _ => ("Applicability uncertain", IconName::Warning),
+                        };
+                        advisories.entry(finding.node).or_insert_with(Vec::new).push(node(id,
+                            finding.evidence.identifier.as_str().to_owned(), Some(state.to_owned()), icon, vec![]));
+                    }
+                }
+            }
+            let mut packages: Vec<_> = graph.nodes().iter().enumerate().filter_map(|(index, package)| {
+                let findings = advisories.remove(&index).unwrap_or_default();
+                if findings.is_empty() && graph.nodes().len() > 1 && graph.roots().contains(&index) {
+                    return None;
+                }
+                let package_key = format!("{:x}", Sha256::digest(format!("{package:?}")));
+                let id = LanguageToolNodeId(format!("dependency:{package_key}"));
+                targets.insert(id.clone(), SecurityFindingTarget::Dependency(index));
+                let detail = if findings.is_empty() { package.version.clone() }
+                    else { format!("{} · {}", package.version, findings.len()) };
+                Some(node(id, package.name.clone(), Some(detail), IconName::Box, findings))
+            }).collect();
+            packages.sort_by_key(|package| package.children.is_empty());
+            let scope = self.audit_scope.as_ref().map(|root| root.path.as_unix_str())
+                .filter(|path| !path.is_empty());
+            let module = graph.roots().first().and_then(|index| graph.nodes().get(*index))
+                .map(|package| package.name.as_str()).unwrap_or("Resolved dependencies");
+            let id = LanguageToolNodeId(format!("dependency-module:{}", scope.unwrap_or(module)));
+            targets.insert(id.clone(), SecurityFindingTarget::Module);
+            if !packages.is_empty() {
+                roots.push(node(id, scope.unwrap_or(module).to_owned(),
+                    Some(format!("{} resolved", packages.len())), IconName::Folder, packages));
+            }
+        }
+        self.security_targets = targets;
+        self.security_findings.replace(roots);
+    }
+
+    fn security_tree_action(&mut self, action: &TreeAction, window: &mut Window, cx: &mut Context<Self>) {
+        let activate = match action {
+            TreeAction::Click(id, clicks) => {
+                self.security_findings.select(id.clone());
+                self.security_findings.focus(window, cx);
+                *clicks > 1
+            }
+            TreeAction::Toggle(id) => {
+                self.security_findings.toggle(id);
+                self.security_findings.focus(window, cx);
+                return cx.notify();
+            }
+            TreeAction::Key(event) => {
+                let key = self.security_findings.key(event);
+                if matches!(key, TreeKey::Ignored) { return; }
+                window.prevent_default();
+                cx.stop_propagation();
+                matches!(key, TreeKey::Activate)
+            }
+        };
+        self.security_detail_open = true;
+        if activate {
+            match self.security_findings.selected().and_then(|id| self.security_targets.get(id)).copied() {
+                Some(SecurityFindingTarget::Source(index)) => self.open_source_finding(index, window, cx),
+                None => self.security_findings.activate_branch(),
+                _ => {}
+            }
+        }
+        cx.notify();
+    }
+
+    fn selected_security_detail(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let selected = self.security_findings.selected()?;
+        let target = *self.security_targets.get(selected)?;
+        let detail = v_flex().p_2().gap_1().min_w_0();
+        let muted = |text: String| Label::new(text).color(Color::Muted).size(LabelSize::Small);
+        Some(match target {
+            SecurityFindingTarget::Source(index) => {
+                let report = self.source_result.as_ref()?;
+                let finding = report.findings.get(index)?;
+                detail.child(Label::new(finding.message.clone()).weight(gpui::FontWeight::SEMIBOLD))
+                    .child(muted(format!("{}:{} · {}", report.path.path.as_unix_str(), finding.line,
+                        if self.source_stale { "Stale" } else if report.complete { "Saved-file check" } else { "Partial coverage" })))
+                    .child(muted(finding.rule.clone()))
+                    .child(h_flex().gap_1().flex_wrap()
+                        .child(Button::new("open-diagnostics-source", "Open source").style(ButtonStyle::Filled)
+                            .size(ButtonSize::Compact).disabled(self.source_stale).tab_index(0_isize)
+                            .on_click(cx.listener(move |this, _, window, cx| this.open_source_finding(index, window, cx))))
+                        .child(Button::new("recheck-diagnostics-source", "Recheck")
+                            .size(ButtonSize::Compact).disabled(self.is_busy()).tab_index(0_isize)
+                            .on_click(cx.listener(move |this, _, _, cx| this.check_source(Some(index), cx)))))
+                    .into_any_element()
+            }
+            SecurityFindingTarget::Imported(index) => {
+                let finding = self.imported_sarif.get(index)?;
+                detail.child(Label::new(finding.message.clone()))
+                    .child(muted(format!("{}:{} · External report", finding.path.display(), finding.line)))
+                    .child(muted(format!("{} · {}", finding.tool, finding.rule)))
+                    .into_any_element()
+            }
+            #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
+            SecurityFindingTarget::Module => {
+                let graph = self.security.projection.as_ref()?.graph();
+                let provenance = graph.provenance();
+                detail.child(Label::new("Resolved inventory").weight(gpui::FontWeight::SEMIBOLD))
+                    .child(muted(format!("{:?} coverage · {}", provenance.coverage, Self::timestamp(provenance.observed_at))))
+                    .child(muted(provenance.provider.as_str().to_owned()))
+                    .children(provenance.limitations.iter().map(|limit| muted(limit.as_str().to_owned())))
+                    .into_any_element()
+            }
+            #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
+            SecurityFindingTarget::Dependency(index) => {
+                let graph = self.security.projection.as_ref()?.graph();
+                let package = graph.nodes().get(index)?;
+                detail.child(Label::new(package.name.clone()).weight(gpui::FontWeight::SEMIBOLD))
+                    .child(muted(format!("{} · {:?} origin", package.version, package.source.kind())))
+                    .children(graph.introducing_paths(index).log_err().into_iter()
+                        .flat_map(|paths| paths.paths.into_iter().take(8))
+                        .map(|path| muted(path.nodes.iter().filter_map(|index| graph.nodes().get(*index))
+                            .map(|package| package.name.as_str()).collect::<Vec<_>>().join(" › "))))
+                    .child(muted(format!("Configuration {}", package.configuration.hex())))
+                    .child(self.security_instance_action(index, cx))
+                    .into_any_element()
+            }
+            #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
+            SecurityFindingTarget::Advisory(index) => {
+                let scan = self.security.scan.as_ref().or(self.security.historical_scan.as_ref())?;
+                let finding = scan.findings.get(index)?;
+                detail.child(Label::new(finding.evidence.identifier.as_str().to_owned()).weight(gpui::FontWeight::SEMIBOLD))
+                    .child(muted(format!("{} {} · {:?}", finding.evidence.package.name, finding.evidence.package.version, finding.evidence.state)))
+                    .child(Label::new(format!("Affected: {}", finding.evidence.affected_versions.as_str())))
+                    .child(self.security_instance_action(finding.node, cx))
+                    .child(Label::new(finding.source_url.clone()).color(Color::Muted))
+                    .when(self.security.scan.is_none(), |detail| {
+                        detail.child(Label::new("Stale · Audit the current advisory revision").color(Color::Warning))
+                    })
+                    .child(muted(format!("Observed {} · {:?} coverage · download freshness at observation: {:?}",
+                        Self::timestamp(scan.observed_at), scan.coverage, scan.freshness)))
+                    .child(muted(format!("Graph {} · Advisory {}", scan.graph_revision.hex(), scan.advisory_revision.hex())))
+                    .children(finding.conditions.iter().map(|condition| muted(condition.as_str().to_owned())))
+                    .into_any_element()
+            }
+        })
+    }
+
+    #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
+    fn security_instance_action(&self, index: usize, cx: &mut Context<Self>) -> Button {
+        Button::new("inspect-diagnostics-dependency", "Dependency actions…")
+            .size(ButtonSize::Compact).tab_index(0_isize)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.security.selected != Some(index) {
+                    this.security.selected = Some(index);
+                    this.security.page = index / 20;
+                    this.security.metadata = None;
+                    this.security.recommendations.clear();
+                }
+                this.security_options_open = true;
+                cx.notify();
+            }))
+    }
+
+    fn security_actions(&self, cx: &mut Context<Self>) -> ui::PopoverMenu<ui::ContextMenu> {
+        let entity = cx.weak_entity();
+        let focus = self.focus_handle.clone();
+        let busy = self.is_busy();
+        let can_import = !busy && self.selected_worktree.is_some() && self.project.read(cx).is_local();
+        let can_export = !busy && !self.source_stale && self.source_result.is_some();
+        #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
+        let can_review = !busy && self.report.is_some() && self.project.read(cx).is_local();
+        #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
+        let dataset = self.security.dataset();
+        #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
+        let rustsec_commit = self.security.resolved_commit.clone();
+        ui::PopoverMenu::new("project-security-menu")
+            .trigger(
+                IconButton::new("project-security-more", IconName::Ellipsis)
+                    .aria_label("More security actions").tooltip(ui::Tooltip::text("More security actions"))
+                    .tab_index(0_isize),
+            )
+            .menu(move |window, cx| {
+                let entity = entity.clone();
+                let focus = focus.clone();
+                #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
+                let rustsec_commit = rustsec_commit.clone();
+                Some(ui::ContextMenu::build(window, cx, move |menu, _, _| {
+                    let menu = menu.context(focus)
+                        .when(can_import, |menu| menu.entry("Import SARIF…", None, {
+                            let entity = entity.clone();
+                            move |_, cx| { entity.update(cx, |view, cx| view.import_sarif(cx)).log_err(); }
+                        }))
+                        .when(can_export, |menu| menu.entry("Export source SARIF…", None, {
+                            let entity = entity.clone();
+                            move |_, cx| { entity.update(cx, |view, cx| view.export_sarif(cx)).log_err(); }
+                        }));
+                    #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
+                    let menu = {
+                        use crate::doctor_dependencies::{AdvisoryDataset, AdvisoryRefreshRequest};
+                        menu.when(can_review, |menu| {
+                            let refresh = match (dataset, &rustsec_commit) {
+                                (AdvisoryDataset::OsvMaven, _) => AdvisoryRefreshRequest::OsvMaven,
+                                (AdvisoryDataset::RustSec, Some(commit)) => {
+                                    AdvisoryRefreshRequest::RustSec { commit: commit.clone() }
+                                }
+                                (AdvisoryDataset::RustSec, None) => AdvisoryRefreshRequest::ResolveRustSecRevision,
+                            };
+                            let known_rustsec_revision = matches!(refresh, AdvisoryRefreshRequest::RustSec { .. });
+                            menu.separator()
+                                .entry("Inspect existing inventory", None, {
+                                    let entity = entity.clone();
+                                    move |_, cx| { entity.update(cx, |view, cx| view.inspect_dependencies(cx)).log_err(); }
+                                })
+                                .entry("Review advisory refresh…", None, {
+                                    let entity = entity.clone();
+                                    move |window, cx| { entity.update(cx, |view, cx| {
+                                        view.review_security(SecurityAction::Refresh(refresh.clone()), window, cx)
+                                    }).log_err(); }
+                                })
+                                .when(known_rustsec_revision, |menu| {
+                                    let entity = entity.clone();
+                                    menu.entry("Review RustSec revision lookup…", None, move |window, cx| {
+                                        entity.update(cx, |view, cx| {
+                                            view.review_security(SecurityAction::Refresh(AdvisoryRefreshRequest::ResolveRustSecRevision), window, cx)
+                                        }).log_err();
+                                    })
+                                })
+                                .entry("Review clearing advisory cache…", None, {
+                                    let entity = entity.clone();
+                                    move |window, cx| { entity.update(cx, |view, cx| {
+                                        view.review_security(SecurityAction::Refresh(AdvisoryRefreshRequest::Clear { dataset }), window, cx)
+                                    }).log_err(); }
+                                })
+                        })
+                    };
+                    menu.separator().entry("Security actions and history…", None, move |_, cx| {
+                        entity.update(cx, |view, cx| {
+                            view.security_options_open = true;
+                            cx.notify();
+                        }).log_err();
+                    })
+                }))
+            })
+    }
+
+    fn security_overview(&self, cx: &App) -> String {
+        #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
+        {
+            use crate::doctor_dependencies::{AdvisoryFreshness, DependencyCoverage};
+            if let Some(scan) = self.security.scan.as_ref().or(self.security.historical_scan.as_ref()) {
+                let (download, publication) = self.security.advisory_freshness();
+                let stale = self.security.scan.is_none()
+                    || matches!(download, Some(freshness) if freshness != AdvisoryFreshness::Fresh)
+                    || matches!(publication, Some(freshness) if freshness != AdvisoryFreshness::Fresh)
+                    || self.security.projection.as_ref().is_none_or(|projection| projection.revalidate(&self.project, cx).is_err());
+                let count = scan.findings.len();
+                let noun = if count == 1 { "observation" } else { "observations" };
+                return format!("{count} advisory {noun} · {}{}",
+                    match scan.coverage {
+                        DependencyCoverage::Complete => "Complete coverage",
+                        DependencyCoverage::Partial => "Partial coverage",
+                        DependencyCoverage::Unavailable => "Coverage unavailable",
+                        DependencyCoverage::Unsupported => "Unsupported coverage",
+                    },
+                    if stale { " · Stale" } else { "" });
+            }
+            if self.security.projection.is_some() {
+                return "Dependency audit not run · Inventory available".into();
+            }
+            if !self.project.read(cx).is_local() {
+                return "Dependency audit unsupported on this host".into();
+            }
+        }
+        let _ = cx;
+        "Dependency audit not run".into()
+    }
+
+    fn security_findings_view(&mut self, roots: Vec<(WorktreeId, String)>, cx: &mut Context<Self>) -> gpui::AnyElement {
+        self.rebuild_security_findings();
+        let busy = self.is_busy();
+        let wide = self.findings_wide;
+        let entity = cx.weak_entity();
+        let details = self.selected_security_detail(cx);
+        let details_open = self.security_detail_open;
+        let has_details = details.is_some();
+        let tree = self.security_findings.render("Security findings", LanguageToolTreeOptions::default(),
+            cx.listener(Self::security_tree_action));
+        let scope_name = roots.iter().find(|(id, _)| Some(*id) == self.selected_worktree)
+            .map(|(_, name)| name.clone()).unwrap_or_else(|| "Select a worktree".into());
+        let overview = self.security_overview(cx);
+        let source_supported = self.project.read(cx).is_local() && project::project_diagnostics::source_check_available();
+        let security_toolbar = h_flex().w_full().min_w_0().flex_wrap().flex_shrink_0().gap_1().px_2().py_1()
+            .when(roots.len() <= 1, |bar| bar.child(Label::new(scope_name).weight(gpui::FontWeight::SEMIBOLD)))
+            .when(roots.len() > 1, |bar| bar.children(roots.into_iter().map(|(id, name)| {
+                Button::new(("security-worktree", id.to_usize()), name).size(ButtonSize::Compact)
+                    .toggle_state(Some(id) == self.selected_worktree).disabled(busy).tab_index(0_isize)
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        if Some(id) != view.selected_worktree { view.select_worktree(id, cx); }
+                    }))
+            })))
+            .child(Label::new(overview).size(LabelSize::Small).color(Color::Muted))
+            .child(h_flex().flex_1())
+            .when(self.report.is_none(), |bar| bar.child(
+                Button::new("security-collect-readiness", "Collect project checks")
+                    .size(ButtonSize::Compact).disabled(busy || self.selected_worktree.is_none()).tab_index(0_isize)
+                    .on_click(cx.listener(|view, _, _, cx| view.refresh(cx)))
+            ))
+            .child(Button::new("project-check-source", "Check source…")
+                .size(ButtonSize::Compact).disabled(busy || !source_supported || self.selected_worktree.is_none())
+                .tab_index(0_isize).on_click(cx.listener(|view, _, _, cx| view.check_source(None, cx))));
+        #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
+        let security_toolbar = security_toolbar.child(
+            Button::new("doctor-security-scan", "Audit dependencies").style(ButtonStyle::Filled)
+                .size(ButtonSize::Compact).disabled(busy || self.security.projection.is_none()).tab_index(0_isize)
+                .on_click(cx.listener(|view, _, window, cx| view.review_security(SecurityAction::Scan, window, cx)))
+        );
+        let security_toolbar = security_toolbar.child(self.security_actions(cx));
+        v_flex().size_full().min_h_0().min_w_0()
+            .on_children_prepainted(move |bounds, window, cx| {
+                let Some(bar) = bounds.first() else { return };
+                let next = bar.size.width >= window.rem_size() * 44.;
+                if next != wide {
+                    let entity = entity.clone();
+                    cx.defer(move |cx| {
+                        entity.update(cx, |view, cx| {
+                            view.findings_wide = next;
+                            cx.notify();
+                        }).log_err();
+                    });
+                }
+            })
+            .id("project-security").track_focus(&self.focus_handle)
+            .child(security_toolbar)
+            .when(self.repair_task.is_some() || self.source_task.is_some() || self.collection.is_some(), |view| {
+                let status = if self.repair_task.is_some() {
+                    self.repair_status.as_ref().map_or("Running reviewed action", DiagnosticText::as_str)
+                } else if self.source_task.is_some() {
+                    self.source_status.as_deref().unwrap_or("Checking source")
+                } else {
+                    "Collecting project checks"
+                };
+                view.child(h_flex().id("security-operation").role(gpui::Role::Status)
+                    .aria_label("Security operation").aria_value(status.to_owned())
+                    .gap_1().px_2().py_1().border_b_1().border_color(cx.theme().colors().border)
+                    .child(Label::new(status.to_owned()).truncate()).child(h_flex().flex_1())
+                    .child(Button::new("cancel-project-security-operation", "Cancel")
+                        .size(ButtonSize::Compact).tab_index(0_isize)
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            if view.source_task.is_some() { view.cancel_source_check(cx); }
+                            else if view.collection.is_some() { view.cancel_collection(cx); }
+                            else { view.cancel_repair(cx); }
+                        }))))
+            })
+            .when(self.repair_task.is_none() && self.source_task.is_none(), |view| {
+                view.when_some(self.source_status.as_ref(), |view, status| {
+                    view.child(Label::new(format!("Source · {status}")).size(LabelSize::Small).color(Color::Muted))
+                }).when_some(self.owner_result.as_ref(), |view, result| {
+                    view.child(Label::new(format!("Last reviewed operation · {:?}", result.phase())).size(LabelSize::Small).color(Color::Muted))
+                })
+            })
+            .when_some(self.error.as_ref(), |view, error| view.child(Label::new(error.as_str().to_owned()).color(Color::Error)))
+            .when_some(self.sarif_status.as_ref(), |view, status| view.child(Label::new(status.clone()).size(LabelSize::Small).color(Color::Muted)))
+            .when(self.proposal.is_some(), |view| view.child(
+                v_flex().id("security-approval").flex_shrink_0()
+                    .child(self.reviewed_action_controls(cx))
+            ))
+            .child(
+                v_flex().flex_1().min_h_0().when(wide, |body| body.flex_row())
+                    .child(v_flex().flex_1().min_h_0().min_w_0().child(tree))
+                    .when(has_details && !wide, |body| {
+                        body.child(Button::new("toggle-security-detail", if details_open { "Hide details" } else { "Show details" })
+                            .size(ButtonSize::Compact).tab_index(0_isize)
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.security_detail_open = !view.security_detail_open;
+                                cx.notify();
+                            })))
+                    })
+                    .when_some(details.filter(|_| wide || details_open), |body, details| {
+                        body.child(v_flex().id("security-finding-detail").overflow_y_scroll().min_h_0().min_w_0()
+                            .when(wide, |pane| pane.w(gpui::relative(0.43)).border_l_1())
+                            .when(!wide, |pane| pane.max_h(gpui::px(260.)).border_t_1())
+                            .border_color(cx.theme().colors().border).child(details))
+                    }),
+            )
+            .when(self.security_options_open, |view| {
+                let options = v_flex().id("security-secondary-actions").max_h(gpui::px(285.))
+                    .overflow_y_scroll().min_w_0().gap_2().p_2().border_t_1().border_color(cx.theme().colors().border)
+                    .child(Button::new("close-security-options", "Back to findings").size(ButtonSize::Compact).tab_index(0_isize)
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.security_options_open = false;
+                            view.security_findings.focus(window, cx);
+                            cx.notify();
+                        })))
+                    .when(self.proposal.is_none() && self.repair_task.is_none(), |options| options.child(self.reviewed_action_controls(cx)))
+                    .child(self.history_controls(cx));
+                #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
+                let options = options.child(self.security_controls(cx));
+                view.child(options)
+            })
+            .into_any_element()
     }
 }
 
@@ -7655,6 +9030,13 @@ impl Render for DoctorView {
             self.selected_product.name(),
             self.host_label(cx)
         );
+        if self.project_checks {
+            return if self.show_security {
+                self.security_findings_view(roots, cx)
+            } else {
+                self.project_findings_view(scope_label, status, roots, cx)
+            };
+        }
         let content = v_flex().w_full().min_w_0().flex_shrink_0().p_4().gap_3()
             .child(Label::new(format!("{} Doctor", product_flavor::DISPLAY_NAME)).size(LabelSize::Large))
             .child(Label::new("Collect evidence, inspect problems, then separately review any execution or repair.").color(Color::Muted))
@@ -7822,6 +9204,7 @@ impl Render for DoctorView {
                             ),
                     ),
             )
+            .into_any_element()
     }
 }
 
@@ -8975,6 +10358,118 @@ mod tests {
         visual.simulate_keystrokes("tab");
         visual.run_until_parked();
         assert!(visual.debug_bounds("made-doctor").is_some());
+    }
+
+    #[cfg(all(feature = "rust-tools", feature = "jvm-tools"))]
+    #[gpui::test]
+    async fn diagnostics_security_mounts_existing_audit_approval_and_cancel(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::doctor_dependencies::AdvisoryRefreshRequest;
+        let (view, mut visual, _, workspace) = restart_ui(cx).await;
+        let project = workspace.read_with(&visual, |workspace, _| workspace.project().clone());
+        let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        project
+            .read_with(&visual, |project, _| project.client().http_client())
+            .as_fake()
+            .replace_handler({
+                let requests = requests.clone();
+                move |_, _| {
+                    requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    async { anyhow::bail!("The test only previews the request") }
+                }
+            });
+        view.update_in(&mut visual, |view, window, cx| {
+            view.project_checks = true;
+            view.show_security = true;
+            view.security.open = true;
+            view.security.kind = SecurityKind::Maven;
+            view.review_security(
+                SecurityAction::Refresh(AdvisoryRefreshRequest::OsvMaven),
+                window,
+                cx,
+            );
+        });
+        visual
+            .condition(&view, |view, _| view.proposal.is_some())
+            .await;
+        visual.refresh().expect("Render Security approval");
+        assert!(visual.debug_bounds("doctor-approve-repair").is_some());
+        let cancel = visual
+            .debug_bounds("doctor-cancel-repair")
+            .expect("Cancellation control");
+        visual.simulate_click(cancel.center(), gpui::Modifiers::default());
+        visual.run_until_parked();
+        assert!(view.read_with(&visual, |view, _| view.proposal.is_none()));
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    #[gpui::test]
+    async fn diagnostics_security_reviews_exact_maven_module_and_keeps_worktree_authority(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, mut visual, history, workspace) = restart_ui(cx).await;
+        let project = workspace.read_with(&visual, |workspace, _| workspace.project().clone());
+        let filesystem = project.read_with(&visual, |project, _| project.fs().clone());
+        filesystem
+            .as_fake()
+            .insert_tree(
+                "/doctor-restart",
+                serde_json::json!({
+                    "app": {"pom.xml": "<project><groupId>sample</groupId><artifactId>app</artifactId><version>1.0</version></project>"}
+                }),
+            )
+            .await;
+        visual.run_until_parked();
+        let module = project.read_with(&visual, |project, cx| {
+            project
+                .find_project_path(std::path::Path::new("/doctor-restart/app"), cx)
+                .expect("Selected Maven module")
+        });
+        view.update_in(&mut visual, |view, window, cx| {
+            view.project_checks = true;
+            view.show_security = true;
+            view.security.open = true;
+            view.security_options_open = true;
+            view.security.kind = SecurityKind::Maven;
+            view.select_audit_scope(module, "sample:app", cx);
+            view.security.output.update(cx, |editor, cx| {
+                editor.set_text("maven-inventory.json", window, cx);
+            });
+        });
+        visual.refresh().expect("Render the Maven collection action");
+        assert!(visual.debug_bounds("diagnostics-review-maven-inventory").is_some());
+        view.update_in(&mut visual, |view, window, cx| {
+            view.review_maven_inventory(window, cx);
+        });
+        view.read_with(&visual, |view, _| {
+            let Some(OwnerRepair::Reproduction(review)) = &view.proposal else {
+                panic!("Expected a Maven collection review: {:?}", view.error);
+            };
+            assert!(review.binding().directory().path.is_empty());
+            let command = review
+                .action()
+                .task()
+                .resolved
+                .command
+                .as_deref()
+                .expect("Exact reviewed command");
+            assert!(command.contains("mvn --offline"));
+            assert!(!command.contains("-Dscope="));
+            assert!(command.contains("/doctor-restart/app/pom.xml"));
+            assert!(command.contains("-DoutputFile=/doctor-restart/maven-inventory.json"));
+            assert!(view.repair_task.is_none());
+        });
+        view.update(&mut visual, |view, cx| view.cancel_repair(cx));
+        assert!(view.read_with(&visual, |view, _| view.proposal.is_none()));
+        assert!(
+            history
+                .records(compiled_product(), DoctorView::now().expect("Clock"))
+                .await
+                .expect("Saved receipts")
+                .is_empty()
+        );
     }
 
     #[cfg(all(feature = "rust-tools", feature = "jvm-tools"))]
@@ -12792,6 +14287,83 @@ int main(int count, char **arguments) {
                     .expect("Stale context")
                     .contains("Stale")
             );
+        });
+    }
+
+    #[gpui::test]
+    async fn diagnostics_narrow_findings_keep_selection_and_return_focus(cx: &mut TestAppContext) {
+        let (project, workspace, window) = fixture(cx, false).await;
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        visual.simulate_resize(gpui::size(gpui::px(520.), gpui::px(700.)));
+        let view = workspace.update_in(&mut visual, |workspace, window, cx| {
+            let workspace_handle = cx.entity().downgrade();
+            let view =
+                cx.new(|cx| DoctorView::new_project_checks(project, workspace_handle, window, cx));
+            workspace.add_item_to_active_pane(Box::new(view.clone()), None, true, window, cx);
+            view
+        });
+        view.update(&mut visual, |view, cx| {
+            view.report = Some(
+                DoctorReport::with_checks(
+                    DoctorScope {
+                        product: DiagnosticText::new("Copper"),
+                        project: DiagnosticText::new("fixture"),
+                        worktree: DiagnosticText::new("first"),
+                        host: DiagnosticText::new("Local"),
+                    },
+                    view.generation,
+                    10,
+                    (0..3)
+                        .map(|index| {
+                            DoctorCheck::new(
+                                &format!("rust.finding.{index}"),
+                                "A diagnostic check",
+                                CheckOutcome::Warning,
+                                "Selected evidence",
+                                10,
+                            )
+                        })
+                        .collect(),
+                )
+                .expect("Bounded diagnostic fixtures"),
+            );
+            cx.notify();
+        });
+        visual.refresh().expect("Render consolidated checks");
+        let row = visual
+            .debug_bounds("project-check:rust.finding.0")
+            .expect("First row");
+        visual.simulate_click(row.center(), gpui::Modifiers::default());
+        visual.refresh().expect("Render inline detail");
+        let detail = visual
+            .debug_bounds("doctor-result-0")
+            .expect("First detail");
+        let next = visual
+            .debug_bounds("project-check:rust.finding.1")
+            .expect("Second row");
+        assert!(row.bottom() <= next.top() && next.bottom() <= detail.top());
+        let back = visual
+            .debug_bounds("project-check-back")
+            .expect("Back button");
+        visual.simulate_click(back.center(), gpui::Modifiers::default());
+        visual.refresh().expect("Return to findings");
+        let row_focus = view.read_with(&visual, |view, _| {
+            assert_eq!(
+                view.selected_project_check.as_deref(),
+                Some("rust.finding.0")
+            );
+            assert!(!view.project_check_detail_open);
+            view.project_findings.focus_handle()
+        });
+        assert!(visual.update(|window, _| row_focus.is_focused(window)));
+        visual.simulate_keystrokes("down enter");
+        visual.refresh().expect("Open the next check by keyboard");
+        view.read_with(&visual, |view, _| {
+            assert_eq!(
+                view.selected_project_check.as_deref(),
+                Some("rust.finding.1")
+            );
+            assert!(view.project_check_detail_open);
         });
     }
 

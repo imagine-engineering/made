@@ -4035,6 +4035,15 @@ mod advisory_fetch {
         url: &str,
         maximum: usize,
     ) -> Result<OfficialBody> {
+        read_official_response_with_progress(client, url, maximum, |_| Ok(())).await
+    }
+
+    async fn read_official_response_with_progress(
+        client: &Arc<dyn HttpClient>,
+        url: &str,
+        maximum: usize,
+        mut bytes_received: impl FnMut(usize) -> Result<()>,
+    ) -> Result<OfficialBody> {
         validate_official_url(url)?;
         ensure!(
             maximum <= advisory_cache::MAX_ADVISORY_ARCHIVE_BYTES,
@@ -4173,15 +4182,25 @@ mod advisory_fetch {
                     .ok_or_else(|| anyhow::anyhow!("Invalid public metadata age"))
             })
             .transpose()?;
+        let mut body = response.into_body().take(maximum as u64 + 1);
         let mut bytes = Vec::new();
-        response
-            .into_body()
-            .take(maximum as u64 + 1)
-            .read_to_end(&mut bytes)
-            .await
-            .map_err(|_| {
+        let mut chunk = vec![0; 64 * 1024];
+        const PROGRESS_INTERVAL: usize = 1024 * 1024;
+        // Keep each read bounded. A growing read_to_end buffer can stall the HTTP/2
+        // response body on the public OSV archives.
+        loop {
+            let count = body.read(&mut chunk).await.map_err(|_| {
                 anyhow::anyhow!("Advisory response collection failed; current data is incomplete")
             })?;
+            if count == 0 {
+                break;
+            }
+            let previous = bytes.len();
+            bytes.extend_from_slice(&chunk[..count]);
+            if previous / PROGRESS_INTERVAL != bytes.len() / PROGRESS_INTERVAL {
+                bytes_received(bytes.len())?;
+            }
+        }
         ensure!(
             bytes.len() <= maximum && expected.is_none_or(|length| bytes.len() == length),
             "Advisory response is oversized or incomplete"
@@ -4312,20 +4331,19 @@ mod advisory_fetch {
         let mut publication_times = Vec::new();
         let mut total = 0u64;
         for (url, kind) in requests.iter().zip(kinds) {
-            progress(
-                sender,
-                match kind {
-                    AdvisoryArchiveKind::RustSec => "Downloading exact reviewed RustSec revision",
-                    AdvisoryArchiveKind::OsvMaven => "Downloading official OSV Maven archive",
-                    AdvisoryArchiveKind::OsvWithdrawals => {
-                        "Downloading required OSV withdrawal archive"
-                    }
-                },
-                total,
-            )?;
-            let body =
-                read_official_response(&client, url, advisory_cache::MAX_ADVISORY_ARCHIVE_BYTES)
-                    .await?;
+            let stage = match kind {
+                AdvisoryArchiveKind::RustSec => "Downloading exact reviewed RustSec revision",
+                AdvisoryArchiveKind::OsvMaven => "Downloading official OSV Maven archive",
+                AdvisoryArchiveKind::OsvWithdrawals => "Downloading required OSV withdrawal archive",
+            };
+            progress(sender, stage, total)?;
+            let body = read_official_response_with_progress(
+                &client,
+                url,
+                advisory_cache::MAX_ADVISORY_ARCHIVE_BYTES,
+                |received| progress(sender, stage, total + received as u64),
+            )
+            .await?;
             publication_times.push(body.source_modified_at);
             let bytes = body.bytes;
             total = total
@@ -5255,6 +5273,42 @@ mod advisory_fetch {
                     .expect("Unknown length uses actual cap"),
                 b"data"
             );
+        }
+
+        #[gpui::test]
+        async fn doctor_advisory_fetch_bounds_each_read_and_reports_progress(
+            _cx: &mut TestAppContext,
+        ) {
+            struct LargeArchive(usize);
+
+            impl std::io::Read for LargeArchive {
+                fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                    assert!(buffer.len() <= 64 * 1024);
+                    let count = self.0.min(buffer.len());
+                    buffer[..count].fill(42);
+                    self.0 -= count;
+                    Ok(count)
+                }
+            }
+
+            const SIZE: usize = 2 * 1024 * 1024;
+            let client: Arc<dyn HttpClient> = FakeHttpClient::create(|_| async move {
+                let reader = futures::io::AllowStdIo::new(LargeArchive(SIZE));
+                Ok(Response::builder()
+                    .status(200)
+                    .header("Content-Length", SIZE)
+                    .body(AsyncBody::from_reader(reader))?)
+            });
+            let official = AdvisoryArchiveKind::OsvMaven.source_url("");
+            let mut progress = Vec::new();
+            let body = read_official_response_with_progress(&client, &official, SIZE, |received| {
+                progress.push(received);
+                Ok(())
+            })
+            .await
+            .expect("Incremental archive transfer");
+            assert_eq!(body.bytes.len(), SIZE);
+            assert_eq!(progress, [SIZE / 2, SIZE]);
         }
 
         #[gpui::test]

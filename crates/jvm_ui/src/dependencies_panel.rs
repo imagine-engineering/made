@@ -4607,6 +4607,36 @@ impl DependenciesPanel {
                     std::slice::from_ref(&inspection.node),
                 )
             });
+        use feature_flags::FeatureFlagAppExt as _;
+        let audit_action =
+            if cx.has_flag::<feature_flags::ProjectDiagnosticsPreview>() {
+                self.resolve_selected_graph(cx).and_then(|(selection, id)| {
+                    let GraphQueryTarget::Maven(pom) = &selection.target else {
+                        return None;
+                    };
+                    let graph =
+                        current_dependency_graph_receipt(self.project.read(cx), &selection, cx)?;
+                    let DependencyGraphRevision::Maven(graph) = &graph.graph else {
+                        return None;
+                    };
+                    let graph = graph.upgrade()?;
+                    let node = graph.nodes.iter().find(|node| node.id == id)?;
+                    let component = graph
+                        .components
+                        .iter()
+                        .find(|component| component.id == node.component)?;
+                    let root = pom
+                        .path
+                        .parent()
+                        .unwrap_or(util::rel_path::RelPath::empty());
+                    cx.build_action("diagnostics::OpenDependencyAudit", Some(serde_json::json!({
+                    "worktree": pom.worktree_id.to_proto(), "root": root.as_unix_str(),
+                    "dependency": format!("{}:{}", component.group_id, component.artifact_id),
+                }))).log_err()
+                })
+            } else {
+                None
+            };
         let has_inspection = self.graph_inspection.is_some();
         if !can_run_operation
             && cancel_operation.is_none()
@@ -4624,6 +4654,7 @@ impl DependenciesPanel {
             && !apply_maven
             && !unlink_gradle
             && !open_configuration
+            && audit_action.is_none()
         {
             cx.notify();
             return;
@@ -4645,6 +4676,9 @@ impl DependenciesPanel {
             });
             menu.map(|menu| {
                 let mut menu = menu;
+                if let Some(action) = audit_action {
+                    menu = menu.action("Open dependency audit", action);
+                }
                 if is_operation_row {
                     if let Some(handle) = cancel_operation {
                         menu = menu.entry("Cancel build operation", None, move |_, cx| {

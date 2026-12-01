@@ -398,6 +398,19 @@ impl DoctorReport {
         Ok(())
     }
 
+    pub(crate) fn record_observation(&mut self, check: DoctorCheck) -> Result<()> {
+        if let Some(index) = self.checks.iter().position(|previous| previous.id == check.id) {
+            let previous = std::mem::replace(&mut self.checks[index], check);
+            if let Err(error) = self.validate() {
+                self.checks[index] = previous;
+                return Err(error);
+            }
+            Ok(())
+        } else {
+            self.push(check)
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.checks.len() <= MAX_CHECKS,
@@ -3344,21 +3357,50 @@ pub fn prepare_jvm_dependency_collection(
     observed_at: u64,
     cx: &gpui::App,
 ) -> Result<DoctorRepairReview<DoctorReproductionAction>> {
+    prepare_jvm_dependency_collection_for_module(
+        project, directory.clone(), directory, artifact, format, selection, effects,
+        duration_seconds, generation, observed_at, cx,
+    )
+}
+
+#[cfg(feature = "jvm-tools")]
+pub(crate) fn prepare_jvm_dependency_collection_for_module(
+    project: &gpui::Entity<project::Project>,
+    directory: project::ProjectPath,
+    module_root: project::ProjectPath,
+    artifact: task::TaskArtifact,
+    format: project::jvm_project::JvmReviewedDependencyFormat,
+    selection: DoctorInvestigationSelection,
+    effects: DoctorReproductionEffects,
+    duration_seconds: u64,
+    generation: u64,
+    observed_at: u64,
+    cx: &gpui::App,
+) -> Result<DoctorRepairReview<DoctorReproductionAction>> {
     ensure!(
         cfg!(unix),
         "Reviewed JVM output collection requires the supported POSIX host"
+    );
+    ensure!(
+        module_root.worktree_id == directory.worktree_id
+            && module_root.path.starts_with(&directory.path),
+        "Select a module within the reviewed worktree"
     );
     let inputs = project
         .read(cx)
         .lsp_store()
         .read(cx)
-        .prepare_reviewed_jvm_dependency_import(directory.clone(), format.clone(), cx)?;
+        .prepare_reviewed_jvm_dependency_import(module_root.clone(), format.clone(), cx)?;
     let artifact = artifact.with_resolved_path(artifact.path.clone())?;
     let cwd = project
         .read(cx)
+        .absolute_path(&module_root, cx)
+        .ok_or_else(|| anyhow::anyhow!("JVM module directory unavailable"))?;
+    let output = project
+        .read(cx)
         .absolute_path(&directory, cx)
-        .ok_or_else(|| anyhow::anyhow!("JVM directory unavailable"))?;
-    let output = cwd.join(&artifact.path);
+        .ok_or_else(|| anyhow::anyhow!("JVM worktree directory unavailable"))?
+        .join(&artifact.path);
     let quote = |value: &str| -> Result<String> {
         util::shell::ShellKind::Posix
             .try_quote(value)
@@ -3384,9 +3426,10 @@ pub fn prepare_jvm_dependency_collection(
             let pom = pom
                 .to_str()
                 .ok_or_else(|| anyhow::anyhow!("Maven POM path is not UTF-8"))?;
+            // Maven treats an explicitly empty scope as a filter that omits dependencies.
             (
                 format!(
-                    "set -C; : > {} && mvn --offline --batch-mode --non-recursive --file {} org.apache.maven.plugins:maven-dependency-plugin:3.7.0:tree -DoutputType=json -Dverbose=false -Dscope= -Dincludes= -Dexcludes= -Dskip=false -DappendOutput=false {}",
+                    "set -C; : > {} && mvn --offline --batch-mode --non-recursive --file {} org.apache.maven.plugins:maven-dependency-plugin:3.7.0:tree -DoutputType=json -Dverbose=false -Dincludes= -Dexcludes= -Dskip=false -DappendOutput=false {}",
                     quote(output)?,
                     quote(pom)?,
                     quote(&format!("-DoutputFile={output}"))?
@@ -6520,7 +6563,7 @@ fn development_jvm_dependency_checks(
         java.is_some_and(|(_, current)| !current) || kotlin.is_some_and(|(_, current)| !current),
     );
     if total == 0 {
-        checks.push(DoctorCheck::new("development.jvm.dependencies", "JVM dependency evidence", CheckOutcome::Untested, "No Java/Kotlin dependency coordinates are retained. Missing/offline/partial import is not an empty Maven/Gradle graph or a clean security scan. Groovy remains a planned product.", observed_at));
+        checks.push(DoctorCheck::new("development.jvm.dependencies", "JVM dependency evidence", CheckOutcome::Untested, "No Java/Kotlin dependency coordinates are retained. Missing/offline/partial import is not an empty Maven/Gradle graph or a clean security scan.", observed_at));
     }
     checks
 }
@@ -7234,7 +7277,7 @@ fn groovy_project_checks(
         .map(|(snapshot, current)| (snapshot.projects.len(), current, snapshot.partial))
         .unwrap_or((0, false, false));
     checks.push(DoctorCheck::new("jvm.import", "JVM project import evidence", if java_partial || kotlin_partial || java_unqualified_count > 0 || jdtls.is_some() && !java_current || kotlin.is_some() && !kotlin_current { CheckOutcome::Warning } else if java_count > 0 || kotlin_count > 0 { CheckOutcome::Ready } else { CheckOutcome::Untested },
-        &format!("JDTLS modules {java_count} (current {java_current}, partial {java_partial}, unknown/metadata-only membership {java_unqualified_count}); Kotlin modules {kotlin_count} (current {kotlin_current}, partial {kotlin_partial}). Groovy remains a planned product; imported metadata does not certify build, test or release readiness."), observed_at));
+        &format!("JDTLS modules {java_count} (current {java_current}, partial {java_partial}, unknown/metadata-only membership {java_unqualified_count}); Kotlin modules {kotlin_count} (current {kotlin_current}, partial {kotlin_partial}). Imported metadata does not certify build, test or release readiness."), observed_at));
     if let Some((snapshot, current)) = jdtls {
         append_collector_coverage(
             &mut checks,
@@ -14991,6 +15034,21 @@ pub(crate) mod tests {
             report.summary(),
             "1 cancelled · 1 passed · 1 unsupported · 1 unverified · 4 total checks"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn diagnostics_repeated_check_records_one_current_observation() -> Result<()> {
+        let mut report = report();
+        let check_id = "dependency.advisory.refresh";
+        report.record_observation(DoctorCheck::new(
+            check_id, "Advisory refresh", CheckOutcome::Cancelled, "Cancelled", 10,
+        ))?;
+        let refreshed = DoctorCheck::new(
+            check_id, "Advisory refresh", CheckOutcome::Ready, "Dataset retained", 11,
+        );
+        report.record_observation(refreshed.clone())?;
+        assert_eq!(report.checks(), &[refreshed]);
         Ok(())
     }
 

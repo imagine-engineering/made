@@ -625,6 +625,11 @@ pub fn init(cx: &mut App) {
                         panel.update(cx, |panel, cx| panel.open_thread(session_id, None, None, window, cx));
                     }
                 })
+                .register_action(|workspace, action: &diagnostics::doctor_agent::ReviewEvidenceAttachment, window, cx| {
+                    if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
+                        panel.update(cx, |panel, cx| panel.review_diagnostic_attachment(action.clone(), window, cx));
+                    }
+                })
                 .register_action(|workspace, _: &LoadThreadFromClipboard, window, cx| {
                     if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
                         AgentPanel::reveal_conversation(workspace, true, window, cx);
@@ -1309,8 +1314,7 @@ pub struct AgentPanel {
     new_thread_menu_handle: PopoverMenuHandle<ContextMenu>,
     agent_panel_menu_handle: PopoverMenuHandle<ContextMenu>,
     _extension_subscription: Option<Subscription>,
-    _doctor_subscription: Option<(gpui::EntityId, Subscription)>,
-    _doctor_context_subscription: Option<(gpui::EntityId, acp::SessionId, Subscription)>,
+    _diagnostics_open_subscription: Option<(gpui::EntityId, Subscription)>,
     _project_subscription: Subscription,
     zoomed: bool,
     pending_serialization: Option<Task<Result<()>>>,
@@ -1803,8 +1807,7 @@ impl AgentPanel {
             agent_panel_menu_handle: PopoverMenuHandle::default(),
 
             _extension_subscription: extension_subscription,
-            _doctor_subscription: None,
-            _doctor_context_subscription: None,
+            _diagnostics_open_subscription: None,
             _project_subscription,
             zoomed: false,
             pending_serialization: None,
@@ -5248,7 +5251,7 @@ impl AgentPanel {
                 } else {
                     cx.emit(AgentPanelEvent::EntryChanged);
                 }
-                this.ensure_doctor_events_installed(&server_view, window, cx);
+                this.ensure_diagnostics_open_handler(&server_view, window, cx);
                 this.ensure_sibling_host_installed(&server_view, window, cx);
                 cx.notify();
             },
@@ -5257,7 +5260,7 @@ impl AgentPanel {
 
         // Try installing the host eagerly as well, in case the connection is
         // already established by the time the observe fires.
-        self.ensure_doctor_events_installed(&conversation_view, window, cx);
+        self.ensure_diagnostics_open_handler(&conversation_view, window, cx);
         self.ensure_sibling_host_installed(&conversation_view, window, cx);
 
         if let Some(model) = model_override {
@@ -5422,7 +5425,205 @@ impl AgentPanel {
         })
     }
 
-    fn ensure_doctor_events_installed(
+    fn review_diagnostic_attachment(
+        &mut self,
+        action: diagnostics::doctor_agent::ReviewEvidenceAttachment,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((connection, session)) = self.diagnostic_conversation(cx) else {
+            drop(window.prompt(
+                gpui::PromptLevel::Warning,
+                "Select a built-in conversation",
+                Some("The evidence needs an existing native conversation in this project."),
+                &["OK"],
+                cx,
+            ));
+            return;
+        };
+        if let Err(error) = action.revalidate(self.project.read(cx), cx) {
+            drop(window.prompt(
+                gpui::PromptLevel::Warning,
+                "Evidence is unavailable",
+                Some(&error.to_string()),
+                &["OK"],
+                cx,
+            ));
+            return;
+        }
+        let answer = window.prompt(
+            gpui::PromptLevel::Info,
+            "Review selected diagnostic evidence",
+            Some(&action.summary),
+            &["Attach locally", "Review provider send…", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            match answer.await? {
+                0 => {}
+                1 => {
+                    this.update_in(cx, |this, window, cx| {
+                        this.review_diagnostic_provider_send(
+                            action, connection, session, window, cx,
+                        )
+                    })?;
+                    return Ok::<_, anyhow::Error>(());
+                }
+                _ => return Ok(()),
+            }
+            this.update_in(cx, |this, window, cx| {
+                let result = (|| {
+                    action.revalidate(this.project.read(cx), cx)?;
+                    let (active_connection, active_session) = this
+                        .diagnostic_conversation(cx)
+                        .context("The selected conversation is no longer open")?;
+                    anyhow::ensure!(
+                        active_connection.0 == connection.0 && active_session == session,
+                        "The selected conversation changed"
+                    );
+                    connection.attach_project_diagnostics(
+                        &session,
+                        &this.project,
+                        &action.summary,
+                        cx,
+                    )
+                })();
+                if let Err(error) = result {
+                    drop(window.prompt(
+                        gpui::PromptLevel::Warning,
+                        "Could not attach evidence",
+                        Some(&error.to_string()),
+                        &["OK"],
+                        cx,
+                    ));
+                }
+            })?;
+            Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn diagnostic_conversation(
+        &self,
+        cx: &App,
+    ) -> Option<(Rc<agent::NativeAgentConnection>, acp::SessionId)> {
+        let view = self.active_conversation_view()?;
+        let view = view.read(cx);
+        let connection = view.as_native_connection(cx)?;
+        let session = view.active_thread()?.read(cx).session_id.clone();
+        let thread = connection.thread(&session, cx)?;
+        let thread = thread.read(cx);
+        if thread.is_doctor_repair_proposal()
+            || thread.is_recipe_scan()
+            || self.project.read(cx).is_isolated_recipe_test()
+        {
+            return None;
+        }
+        Some((connection, session))
+    }
+
+    fn review_diagnostic_provider_send(
+        &mut self,
+        action: diagnostics::doctor_agent::ReviewEvidenceAttachment,
+        original_connection: Rc<agent::NativeAgentConnection>,
+        session: acp::SessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let preview = (|| {
+            let (connection, active) = self
+                .diagnostic_conversation(cx)
+                .context("Select an existing built-in conversation")?;
+            anyhow::ensure!(
+                session == active && original_connection.0 == connection.0,
+                "The selected conversation changed"
+            );
+            let model = connection
+                .thread(&session, cx)
+                .and_then(|thread| thread.read(cx).model().cloned())
+                .context("Select a model for this conversation")?;
+            let preview = diagnostics::doctor_agent::ReviewEvidenceSubmission::prepare(
+                self.project.clone(),
+                action,
+                model,
+                cx,
+            )?;
+            Ok::<_, anyhow::Error>((connection, preview))
+        })();
+        let (connection, preview) = match preview {
+            Ok(preview) => preview,
+            Err(error) => {
+                drop(window.prompt(
+                    gpui::PromptLevel::Warning,
+                    "Provider send unavailable",
+                    Some(&error.to_string()),
+                    &["OK"],
+                    cx,
+                ));
+                return;
+            }
+        };
+        let answer = window.prompt(
+            gpui::PromptLevel::Info,
+            "Send this evidence to the reviewed provider?",
+            Some(&preview.disclosure()),
+            &["Send evidence", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await? != 0 {
+                return Ok::<_, anyhow::Error>(());
+            }
+            let authority = {
+                let this = this.clone();
+                let connection = connection.clone();
+                let session = session.clone();
+                move |cx: &App| {
+                    this.read_with(cx, |panel, cx| {
+                        let (current, active) = panel.diagnostic_conversation(cx)?;
+                        if current.0 != connection.0 || active != session {
+                            return None;
+                        }
+                        current.thread(&session, cx)?.read(cx).model().cloned()
+                    })
+                    .ok()
+                    .flatten()
+                }
+            };
+            let request = cx.update(|_, cx| preview.send_confirmed(authority, cx))?;
+            let result = request.await;
+            this.update_in(cx, |this, window, cx| {
+                let result = result.and_then(|answer| {
+                    let (active_connection, active_session) = this
+                        .diagnostic_conversation(cx)
+                        .context("The reviewed conversation is no longer open")?;
+                    anyhow::ensure!(
+                        active_connection.0 == connection.0 && active_session == session,
+                        "The reviewed conversation changed"
+                    );
+                    connection.attach_project_diagnostics(
+                        &session,
+                        &this.project,
+                        &format!("Reviewed provider response\n\n{answer}"),
+                        cx,
+                    )
+                });
+                if let Err(error) = result {
+                    drop(window.prompt(
+                        gpui::PromptLevel::Warning,
+                        "Reviewed provider request ended",
+                        Some(&error.to_string()),
+                        &["OK"],
+                        cx,
+                    ));
+                }
+            })?;
+            Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn ensure_diagnostics_open_handler(
         &mut self,
         conversation_view: &Entity<ConversationView>,
         window: &mut Window,
@@ -5433,83 +5634,53 @@ impl AgentPanel {
         };
         let id = connection.0.entity_id();
         if self
-            ._doctor_subscription
+            ._diagnostics_open_subscription
             .as_ref()
             .is_some_and(|(current, _)| *current == id)
         {
             return;
         }
-        let context_connection = connection.clone();
         let subscription = cx.subscribe_in(
             &connection.0,
             window,
-            move |this, _, request: &agent::DoctorOpenRequest, window, cx| {
+            move |this, _, request: &agent::ProjectDiagnosticsOpenRequest, window, cx| {
                 if request.project != this.project {
                     return;
                 }
                 let workspace = this.workspace.clone();
                 let request = request.clone();
-                let panel = cx.entity().downgrade();
-                let context_connection = context_connection.clone();
-                // Revealing the editor inspects dock panels, including this subscriber.
+                // Revealing the editor inspects the dock, including this panel.
                 window.defer(cx, move |window, cx| {
-                    let result = workspace.update(cx, |workspace, cx| {
-                        anyhow::ensure!(cx.has_flag::<feature_flags::CopperDoctor>(), "Copper Doctor is disabled");
-                        anyhow::ensure!(workspace.project() == &request.project, "Doctor project scope changed");
-                        anyhow::ensure!(
-                            !request.project.read(cx).is_isolated_recipe_test(),
-                            "Isolated recipe execution cannot open other desktop surfaces"
-                        );
-                        diagnostics::doctor_view::DoctorView::deploy(workspace, &diagnostics::Doctor, window, cx);
-                        workspace.item_of_type::<diagnostics::doctor_view::DoctorView>(cx)
-                            .ok_or_else(|| anyhow::anyhow!("Doctor desktop view is unavailable"))
-                    }).and_then(|result| result);
+                    let result = workspace
+                        .update(cx, |workspace, cx| {
+                            anyhow::ensure!(
+                                workspace.project() == &request.project,
+                                "The diagnostics project changed"
+                            );
+                            anyhow::ensure!(
+                                !request.project.read(cx).is_isolated_recipe_test(),
+                                "Isolated recipe execution cannot open other desktop surfaces"
+                            );
+                            diagnostics::reveal_project_diagnostics(workspace, window, cx)
+                                .context("The Project Diagnostics tab is unavailable")
+                        })
+                        .and_then(|result| result);
                     match result {
-                        Ok(view) => {
-                            if let Err(error) = panel.update(cx, |panel, cx| {
-                                let session_id = request.session_id.clone();
-                                if panel._doctor_context_subscription.as_ref().is_some_and(|(entity, session, _)| *entity == view.entity_id() && *session == session_id) {
-                                    return;
-                                }
-                                let project = request.project.clone();
-                                let subscription = cx.subscribe(&view, {
-                                    let context_connection = context_connection.clone();
-                                    let session_id = session_id.clone();
-                                    let project = project.clone();
-                                    move |panel, view, _: &diagnostics::doctor_view::DoctorEvidenceUpdated, cx| {
-                                        if panel.project != project { return; }
-                                        if let Some(summary) = view.read(cx).conversation_context(cx)
-                                            && let Err(error) = context_connection.record_doctor_context(&session_id, &project, &summary, cx)
-                                        {
-                                            log::warn!("Doctor conversation context unavailable: {error}");
-                                            view.update(cx, |view, cx| view.conversation_context_failed(cx));
-                                        }
-                                    }
-                                });
-                                panel._doctor_context_subscription = Some((view.entity_id(), session_id.clone(), subscription));
-                                if let Some(summary) = view.read(cx).conversation_context(cx)
-                                    && let Err(error) = context_connection.record_doctor_context(&session_id, &project, &summary, cx)
-                                {
-                                    log::warn!("Doctor conversation context unavailable: {error}");
-                                    view.update(cx, |view, cx| view.conversation_context_failed(cx));
-                                }
-                            }) {
-                                request.complete(Err(error));
-                                return;
-                            }
-                            window.on_next_frame(move |window, cx| {
-                            let focused = view.focus_handle(cx).contains_focused(window, cx);
-                            request.complete(if focused { Ok(()) } else {
-                                Err(anyhow::anyhow!("Doctor could not receive focus in the project editor; invoke Doctor again"))
+                        Ok(focus) => window.on_next_frame(move |window, cx| {
+                            request.complete(if focus.contains_focused(window, cx) {
+                                Ok(())
+                            } else {
+                                Err(anyhow::anyhow!(
+                                    "The Project Diagnostics tab did not receive focus"
+                                ))
                             });
-                            });
-                        },
+                        }),
                         Err(error) => request.complete(Err(error)),
                     }
                 });
             },
         );
-        self._doctor_subscription = Some((id, subscription));
+        self._diagnostics_open_subscription = Some((id, subscription));
     }
 
     fn ensure_sibling_host_installed(
@@ -17689,7 +17860,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn doctor_command_full_native_workspace_flow_reuses_view_without_collection(
+    async fn diagnostics_command_full_native_workspace_flow_reuses_view_without_collection(
         cx: &mut TestAppContext,
     ) {
         let (workspace, panel, mut visual) = setup_workspace_panel(cx).await;
@@ -17761,7 +17932,7 @@ mod tests {
         let mut observed = None;
         for _ in 0..2 {
             let command = thread.update(&mut visual, |thread, cx| {
-                thread.send_command(vec!["/doctor".into()], cx)
+                thread.send_command(vec!["/diagnostics".into()], cx)
             });
             let command = visual.foreground_executor().spawn(command);
             visual.run_until_parked();
@@ -17782,34 +17953,18 @@ mod tests {
             visual.run_until_parked();
             assert!(
                 workspace.read_with(&visual, |workspace, _| workspace.zoomed_item().is_none()),
-                "Doctor must replace the zoomed overlay"
+                "Project Diagnostics must replace the zoomed overlay"
             );
             let view = workspace.read_with(&visual, |workspace, cx| {
-                workspace
-                    .item_of_type::<diagnostics::doctor_view::DoctorView>(cx)
-                    .expect("Existing Doctor Item opened")
+                workspace.active_item(cx).expect("Active diagnostics item")
             });
             if let Some(previous) = observed {
-                assert_eq!(view.entity_id(), previous);
+                assert_eq!(view.item_id(), previous);
             }
-            observed = Some(view.entity_id());
-            assert_eq!(
-                workspace.read_with(&visual, |workspace, cx| workspace
-                    .active_item(cx)
-                    .map(|item| item.item_id())),
-                Some(view.entity_id()),
-                "Doctor is the active center item"
-            );
-            view.update(&mut visual, |_, cx| cx.notify());
-            visual.refresh().expect("Paint Doctor controls");
-            visual.run_until_parked();
-            assert!(
-                visual.debug_bounds("made-doctor").is_some(),
-                "Actual native Doctor surface"
-            );
-            assert!(workspace.read_with(&visual, |workspace, _| workspace.zoomed_item().is_none()));
+            observed = Some(view.item_id());
+            visual.read(|cx| assert_eq!(view.tab_content_text(0, cx), "Diagnostics"));
             visual.update(|window, cx| {
-                assert!(view.focus_handle(cx).contains_focused(window, cx));
+                assert!(view.item_focus_handle(cx).contains_focused(window, cx));
             });
             assert_eq!(model.completion_count(), 0);
         }
@@ -17819,56 +17974,39 @@ mod tests {
         );
         assert_eq!(
             panel.read_with(&visual, |panel, _| panel
-                ._doctor_subscription
+                ._diagnostics_open_subscription
                 .as_ref()
-                .expect("Connection-owned Doctor subscription")
+                .expect("Connection-owned diagnostics subscription")
                 .0),
             connection.0.entity_id()
         );
-        assert!(
-            visual.debug_bounds("doctor-refresh").is_some(),
-            "Collection remains explicit"
+        visual.update(|_, cx| {
+            cx.bind_keys([gpui::KeyBinding::new(
+                "cmd-shift-m",
+                diagnostics::Deploy,
+                None,
+            )]);
+        });
+        visual.simulate_keystrokes("cmd-shift-m");
+        visual.run_until_parked();
+        assert_eq!(
+            observed,
+            workspace.read_with(&visual, |workspace, cx| {
+                assert!(
+                    workspace
+                        .item_of_type::<diagnostics::doctor_view::DoctorView>(cx)
+                        .is_none()
+                );
+                workspace.active_item(cx).map(|item| item.item_id())
+            })
         );
-        #[cfg(feature = "doctor-dependency-test")]
-        {
-            let view = workspace
-                .read_with(&visual, |workspace, cx| {
-                    workspace.item_of_type::<diagnostics::doctor_view::DoctorView>(cx)
-                })
-                .expect("Reused Doctor");
-            let collect = visual
-                .debug_bounds("doctor-refresh")
-                .expect("Actual collection button");
-            visual.simulate_click(collect.center(), gpui::Modifiers::default());
-            visual
-                .condition(&view, |view, _| view.report_fixture().is_some())
-                .await;
-            visual.run_until_parked();
-            let history = native.read_with(&visual, |thread, _| thread.to_markdown());
-            assert!(history.contains("/doctor collection"));
-            assert!(history.contains("collection status: Collected"));
-            assert!(history.contains("unperformed application checks remain Not run"));
-            visual.update(|_, cx| {
-                SettingsStore::update_global(cx, |store, cx| {
-                    store.update_user_settings(cx, |settings| settings.vim_mode = Some(true))
-                });
-            });
-            visual.run_until_parked();
-            let history = native.read_with(&visual, |thread, _| thread.to_markdown());
-            assert!(
-                history.contains("collection status: Stale"),
-                "The originating conversation must not retain only a current-looking status after settings change"
-            );
-            assert_eq!(
-                model.completion_count(),
-                0,
-                "Report context does not send a model request"
-            );
-        }
+        let history = native.read_with(&visual, |thread, _| thread.to_markdown());
+        assert!(history.contains("Project Diagnostics is open"));
+        assert!(!history.contains("/doctor collection"));
     }
 
     #[gpui::test]
-    async fn doctor_history_session_reuses_existing_native_thread_and_rejects_missing_metadata(
+    async fn diagnostics_history_session_reuses_existing_native_thread_and_rejects_missing_metadata(
         cx: &mut TestAppContext,
     ) {
         let (workspace, panel, mut visual) = setup_workspace_panel(cx).await;
@@ -17938,7 +18076,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn doctor_history_session_rejects_other_project_external_agent_and_invalid_id(
+    async fn diagnostics_history_session_rejects_other_project_external_agent_and_invalid_id(
         cx: &mut TestAppContext,
     ) {
         let (workspace, _panel, mut visual) = setup_workspace_panel(cx).await;

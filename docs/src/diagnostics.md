@@ -7,6 +7,58 @@ description: View and navigate errors, warnings, and code diagnostics from langu
 
 Zed gets its diagnostics from the language servers and supports both push and pull variants of the LSP which makes it compatible with all existing language servers.
 
+## Project Diagnostics in Copper and Groovy
+
+Open **Project Diagnostics** from the status bar, press ⌘⇧M, or enter
+`/diagnostics` in the built-in agent. The command records a local
+acknowledgement in the current conversation and keeps the existing tab.
+Use a check's own control to collect evidence, and send model requests
+separately. Older Doctor transcripts, receipts and conversation links
+retain their original history.
+
+The opt-in `project-diagnostics-preview` adds **Project checks** and
+**Security** to the tab. Select the worktree before collecting. Project
+checks read saved declarations and current or cached owner observations,
+including the selected Rust toolchain or the project's build JDK. Use
+**Current file** or **Project** in **Language diagnostics** to see the
+corresponding language-server errors and warnings.
+
+Use Up and Down to select a row, Left and Right to collapse and expand
+groups, and Enter to open a finding's source or evidence. A source jump
+opens the affected range. Return to Project Diagnostics to continue
+from the selected finding. In a narrow editor, use **Show details**
+to inspect the selected finding below the tree.
+
+In **Project checks**, select a check and choose **Review for conversation…** to preview its
+redacted evidence. **Attach locally** saves that selection in an existing
+built-in conversation. To send it to a model, choose **Review provider send…**
+and confirm the endpoint, model, and exact evidence. This action sends one
+request and shows the response in that conversation.
+
+In **Security**, **Audit dependencies** uses the existing dependency owner
+and local advisory cache. The preview supports Cargo/RustSec and admitted
+Maven/OSV Maven graphs on the local host. Gradle graph inspection remains
+in Dependencies. Use **More security actions** to review an advisory
+refresh, manage the cache, or import or export SARIF. During a refresh,
+the progress and **Cancel** controls appear above existing findings.
+
+If the selected Maven module lacks a reviewed inventory, open
+**Security actions and history** from the same menu, enter a new report
+path within the worktree, and choose **Review Maven inventory collection…**.
+The preview shows the exact Maven command and output. Collection
+uses the installed Maven and cached dependencies with normal host permissions.
+Project Maven options, extensions, and POMs that require effective-mode proof
+remain unsupported for this collection.
+
+**Check source** analyzes a selected saved Rust or Java
+file with the bundled Apple silicon macOS scanner. Use the result to open the affected
+range or recheck the selected file. Stale, incomplete and unsupported
+checks have separate status text. The scanner runs the pinned Foxguard TLS verification and weak-cipher rules on the selected saved source.
+
+Use **Inspect retained history** to reopen a saved receipt or its original
+native conversation. Existing commands and permissions for separately
+reviewed repairs are described in [Doctor](./doctor.md).
+
 # Regular diagnostics
 
 By default, Zed displays all diagnostics as underlined text in the editor and the scrollbar.

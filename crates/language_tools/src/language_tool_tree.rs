@@ -141,6 +141,7 @@ fn inline_row_text(row: &LanguageToolRow, cx: &App) -> impl IntoElement {
 }
 
 type RenderRowEnd = Box<dyn Fn(&LanguageToolRow) -> Option<AnyElement>>;
+type IconColor = Box<dyn Fn(IconName) -> ui::Color>;
 type PreserveLabelEnd = Box<dyn Fn(&LanguageToolRow) -> bool>;
 
 #[derive(Default)]
@@ -149,6 +150,8 @@ pub struct LanguageToolTreeOptions {
     row_end: Option<RenderRowEnd>,
     indent_limit: Option<Pixels>,
     preserve_label_end: Option<PreserveLabelEnd>,
+    icon_color: Option<IconColor>,
+    compact_secondary_labels: bool,
 }
 
 impl LanguageToolTreeOptions {
@@ -168,6 +171,16 @@ impl LanguageToolTreeOptions {
         preserve: impl Fn(&LanguageToolRow) -> bool + 'static,
     ) -> Self {
         self.preserve_label_end = Some(Box::new(preserve));
+        self
+    }
+
+    pub fn compact_secondary_labels(mut self) -> Self {
+        self.compact_secondary_labels = true;
+        self
+    }
+
+    pub fn icon_color(mut self, color: impl Fn(IconName) -> ui::Color + 'static) -> Self {
+        self.icon_color = Some(Box::new(color));
         self
     }
 }
@@ -195,6 +208,8 @@ pub fn language_tool_tree(
         row_end,
         indent_limit,
         preserve_label_end,
+        icon_color,
+        compact_secondary_labels,
     } = options.into();
     let on_click = Arc::new(on_click);
     let on_toggle = Arc::new(on_toggle);
@@ -212,7 +227,7 @@ pub fn language_tool_tree(
         let is_selected = selected.as_ref() == Some(&row.id);
         let indent = px((row.level.saturating_sub(1) * 16) as f32);
         let indent = indent_limit.map_or(indent, |limit| indent.min(limit));
-        let text = if compact {
+        let text = if compact && !compact_secondary_labels {
             div()
                 .flex_1()
                 .min_w_0()
@@ -288,7 +303,12 @@ pub fn language_tool_tree(
             })
             .child(disclosure)
             .when_some(row.icon, |element, icon| {
-                element.child(Icon::new(icon).size(IconSize::Small))
+                let element_icon = Icon::new(icon).size(IconSize::Small);
+                element.child(if let Some(color) = &icon_color {
+                    element_icon.color(color(icon))
+                } else {
+                    element_icon
+                })
             })
             .child(text)
             .children(row_end.as_ref().and_then(|render| render(row)))

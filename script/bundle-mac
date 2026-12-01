@@ -193,6 +193,14 @@ if [[ "$rust_tools" = true && ( "$bundle_phase" == "all" || "$bundle_phase" == "
     CARGO_NET_OFFLINE=true RUSTUP_AUTO_INSTALL=0 cargo build ${build_flag} --package native_task_helper --bin native-cargo-runtime-observer --no-default-features --features runtime-helper --target "$target_triple"
 fi
 
+diagnostics_scanner=false
+if [[ "$target_triple" == aarch64-apple-darwin && ( "$ZED_PRODUCT_ID" == rust || "$ZED_PRODUCT_ID" == jvm ) ]]; then
+    diagnostics_scanner=true
+fi
+if [[ "$diagnostics_scanner" == true && ( "$bundle_phase" == all || "$bundle_phase" == application ) ]]; then
+    cargo build ${build_flag} --locked --manifest-path crates/project_diagnostics_scanner/Cargo.toml --target "$target_triple"
+fi
+
 if [[ "$rust_tools" = true && "$bundle_phase" != "remote-server" ]]; then
     test -x "${cargo_target_dir}/${target_triple}/${target_dir}/native-cargo-runtime-observer"
     test -f "${native_runtime_helper_entitlements}"
@@ -602,6 +610,11 @@ if [[ "$sim" = true ]]; then
 fi
 if [[ "$rust_tools" = true ]]; then
     cp "${cargo_target_dir}/${target_triple}/${target_dir}/native-cargo-runtime-observer" "${app_path}/Contents/MacOS/native-cargo-runtime-observer"
+fi
+if [[ "$diagnostics_scanner" == true ]]; then
+    cp "${cargo_target_dir}/${target_triple}/${target_dir}/made-project-diagnostics-scanner" "${app_path}/Contents/MacOS/"
+    mkdir -p "${app_path}/Contents/Resources/licenses/project-diagnostics-scanner"
+    cp third_party/project-diagnostics-scanner/{NOTICE.md,FOXGUARD-LICENSE-MIT,THIRD-PARTY-LICENSES.md} "${app_path}/Contents/Resources/licenses/project-diagnostics-scanner/"
 fi
 sign_app_binaries
 

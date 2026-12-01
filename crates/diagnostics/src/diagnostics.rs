@@ -12,6 +12,8 @@ mod toolbar_controls;
 
 mod buffer_diagnostics;
 mod diagnostic_renderer;
+mod findings_tree;
+mod language_findings;
 
 #[cfg(test)]
 mod diagnostics_tests;
@@ -26,7 +28,7 @@ use editor::{
     display_map::{BlockPlacement, BlockProperties, BlockStyle, CustomBlockId},
     multibuffer_context_lines,
 };
-use feature_flags::{CopperDoctor, FeatureFlagAppExt as _};
+use feature_flags::{CopperDoctor, FeatureFlagAppExt as _, ProjectDiagnosticsPreview};
 use gpui::{
     AnyElement, App, AsyncApp, Context, Entity, EventEmitter, FocusHandle, FocusOutEvent,
     Focusable, Global, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
@@ -53,7 +55,7 @@ use text::{BufferId, OffsetRangeExt};
 use theme::ActiveTheme;
 use toolbar_controls::DiagnosticsToolbarEditor;
 pub use toolbar_controls::ToolbarControls;
-use ui::{Icon, IconName, Label, h_flex, prelude::*};
+use ui::{Icon, IconName, Label, TintColor, h_flex, prelude::*};
 use util::ResultExt;
 use workspace::{
     ItemNavHistory, Workspace,
@@ -74,6 +76,58 @@ actions!(
         ToggleDiagnosticsRefresh
     ]
 );
+
+/// Opens the existing project dependency audit at a scope supplied by its graph owner.
+#[derive(Clone, PartialEq, serde::Deserialize, schemars::JsonSchema, gpui::Action)]
+#[action(namespace = diagnostics)]
+#[serde(deny_unknown_fields)]
+pub struct OpenDependencyAudit {
+    worktree: u64,
+    root: String,
+    dependency: String,
+}
+
+fn project_diagnostics_preview_available(workspace: &Workspace, cx: &App) -> bool {
+    cx.has_flag::<ProjectDiagnosticsPreview>()
+        && !workspace.project_diagnostics_preview_disabled()
+        && workspace
+            .item_of_type::<doctor_view::DoctorView>(cx)
+            .is_none()
+}
+
+pub(crate) fn reveal_project_checks(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> bool {
+    let preview_is_open = workspace
+        .item_of_type::<ProjectDiagnosticsEditor>(cx)
+        .is_some_and(|item| item.read(cx).project_checks.is_some());
+    if !preview_is_open && !project_diagnostics_preview_available(workspace, cx) {
+        return false;
+    }
+    reveal_project_diagnostics(workspace, window, cx);
+    if let Some(item) = workspace.item_of_type::<ProjectDiagnosticsEditor>(cx) {
+        item.update(cx, |item, cx| {
+            item.select_section(DiagnosticsSection::Project, window, cx)
+        });
+        return true;
+    }
+    false
+}
+
+pub fn reveal_project_diagnostics(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Option<FocusHandle> {
+    workspace.reveal_center_pane(window, cx);
+    ProjectDiagnosticsEditor::deploy(workspace, &Deploy, window, cx);
+    let item = workspace.item_of_type::<ProjectDiagnosticsEditor>(cx)?;
+    let focus = item.focus_handle(cx);
+    focus.focus(window, cx);
+    Some(focus)
+}
 
 #[derive(Default)]
 pub(crate) struct IncludeWarnings(bool);
@@ -108,12 +162,23 @@ pub(crate) struct ProjectDiagnosticsEditor {
     diagnostics: HashMap<BufferId, Vec<DiagnosticEntry<text::Anchor>>>,
     blocks: HashMap<BufferId, Vec<CustomBlockId>>,
     summary: DiagnosticSummary,
+    language_findings: language_findings::LanguageFindings,
     multibuffer: Entity<MultiBuffer>,
     paths_to_update: BTreeSet<ProjectPath>,
     include_warnings: bool,
+    project_checks: Option<Entity<doctor_view::DoctorView>>,
+    _project_checks_subscription: Option<Subscription>,
+    section: DiagnosticsSection,
     update_excerpts_task: Option<Task<Result<()>>>,
     diagnostic_summary_update: Task<()>,
     _subscription: Subscription,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiagnosticsSection {
+    Language,
+    Project,
+    Security,
 }
 
 impl EventEmitter<EditorEvent> for ProjectDiagnosticsEditor {}
@@ -123,6 +188,7 @@ const DIAGNOSTICS_SUMMARY_UPDATE_DEBOUNCE: Duration = Duration::from_millis(30);
 
 impl Render for ProjectDiagnosticsEditor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let preview = self.preview_available(cx);
         let warning_count = if self.include_warnings {
             self.summary.warning_count
         } else {
@@ -168,13 +234,94 @@ impl Render for ProjectDiagnosticsEditor {
                 div().size_full().child(self.editor.clone())
             };
 
-        div()
+        let content = if preview && self.section == DiagnosticsSection::Language {
+            self.render_language_findings(cx)
+        } else if self.section == DiagnosticsSection::Language {
+            child.into_any_element()
+        } else if let Some(checks) = &self.project_checks {
+            checks.clone().into_any_element()
+        } else {
+            child.into_any_element()
+        };
+        v_flex()
+            .id("project-diagnostics")
+            .debug_selector(|| "project-diagnostics".into())
             .key_context("Diagnostics")
             .track_focus(&self.focus_handle(cx))
             .size_full()
             .on_action(cx.listener(Self::toggle_warnings))
             .on_action(cx.listener(Self::toggle_diagnostics_refresh))
-            .child(child)
+            .when(preview, |view| {
+                let busy = self
+                    .project_checks
+                    .as_ref()
+                    .is_some_and(|checks| checks.read(cx).is_busy());
+                view.child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .px_2()
+                        .py_1()
+                        .border_b_1()
+                        .border_color(cx.theme().colors().border)
+                        .child(
+                            Label::new("Project Diagnostics")
+                                .weight(gpui::FontWeight::SEMIBOLD),
+                        )
+                        .children(
+                            [
+                                (DiagnosticsSection::Language, "Language diagnostics"),
+                                (DiagnosticsSection::Project, "Project checks"),
+                                (DiagnosticsSection::Security, "Security"),
+                            ]
+                            .into_iter()
+                            .map(|(section, label)| {
+                                Button::new(label, label)
+                                    .size(ButtonSize::Compact)
+                                    .toggle_state(self.section == section)
+                                    .selected_style(ButtonStyle::Tinted(TintColor::Accent))
+                                    .tab_index(0_isize)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.select_section(section, window, cx);
+                                    }))
+                            }),
+                        )
+                        .child(
+                            Button::new("disable-diagnostics-preview", "Turn off preview")
+                                .disabled(busy)
+                                .tab_index(0_isize)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if this
+                                        .project_checks
+                                        .as_ref()
+                                        .is_some_and(|checks| checks.read(cx).is_busy())
+                                    {
+                                        return;
+                                    }
+                                    if let Some(workspace) = this.workspace.upgrade() {
+                                        workspace.update(cx, |workspace, cx| {
+                                            workspace.disable_project_diagnostics_preview(cx)
+                                        });
+                                        this.project_checks = None;
+                                        this._project_checks_subscription = None;
+                                        this.select_section(
+                                            DiagnosticsSection::Language,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                })),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .w_full()
+                    .min_h_0()
+                    .child(div().absolute().inset_0().child(content)),
+            )
     }
 }
 
@@ -185,12 +332,20 @@ enum RetainExcerpts {
 }
 
 impl ProjectDiagnosticsEditor {
+    fn preview_available(&self, cx: &App) -> bool {
+        self.project_checks.is_some()
+            || self.workspace.upgrade().is_some_and(|workspace| {
+                project_diagnostics_preview_available(workspace.read(cx), cx)
+            })
+    }
+
     pub fn register(
         workspace: &mut Workspace,
         _window: Option<&mut Window>,
         _: &mut Context<Workspace>,
     ) {
         workspace.register_action(Self::deploy);
+        workspace.register_action(Self::open_dependency_audit);
     }
 
     fn new(
@@ -306,8 +461,12 @@ impl ProjectDiagnosticsEditor {
             project: project_handle.clone(),
             summary: project.diagnostic_summary(false, cx),
             diagnostics: Default::default(),
+            language_findings: language_findings::LanguageFindings::new(cx),
             blocks: Default::default(),
             include_warnings,
+            project_checks: None,
+            _project_checks_subscription: None,
+            section: DiagnosticsSection::Language,
             workspace,
             multibuffer: excerpts,
             focus_handle,
@@ -317,6 +476,16 @@ impl ProjectDiagnosticsEditor {
             diagnostic_summary_update: Task::ready(()),
             _subscription: project_event_subscription,
         };
+        if let Some(workspace) = this.workspace.upgrade() {
+            cx.subscribe_in(&workspace, window, |this, workspace, event, _, cx| {
+                if matches!(event, workspace::Event::ActiveItemChanged)
+                    && let Some(path) = Self::active_source_file(workspace.read(cx), cx)
+                {
+                    this.set_current_source_file(path, cx);
+                }
+            })
+            .detach();
+        }
         this.refresh(window, cx);
         this
     }
@@ -380,6 +549,7 @@ impl ProjectDiagnosticsEditor {
                 let Some(path) = this.update(cx, |this, cx| {
                     let Some(path) = this.paths_to_update.pop_first() else {
                         this.update_excerpts_task = None;
+                        this.rebuild_language_findings(cx);
                         cx.notify();
                         return None;
                     };
@@ -417,11 +587,15 @@ impl ProjectDiagnosticsEditor {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
+        let active_file = Self::active_source_file(workspace, cx);
         if let Some(existing) = workspace.item_of_type::<ProjectDiagnosticsEditor>(cx) {
             let is_active = workspace
                 .active_item(cx)
                 .is_some_and(|item| item.item_id() == existing.item_id());
 
+            if let Some(path) = active_file {
+                existing.update(cx, |this, cx| this.set_current_source_file(path, cx));
+            }
             workspace.activate_item(&existing, true, !is_active, window, cx);
         } else {
             let workspace_handle = cx.entity().downgrade();
@@ -432,16 +606,113 @@ impl ProjectDiagnosticsEditor {
             };
 
             let diagnostics = cx.new(|cx| {
-                ProjectDiagnosticsEditor::new(
+                let mut item = ProjectDiagnosticsEditor::new(
                     include_warnings,
                     workspace.project().clone(),
                     workspace_handle,
                     window,
                     cx,
-                )
+                );
+                item.language_findings.current_file = active_file;
+                item
             });
             workspace.add_item_to_active_pane(Box::new(diagnostics), None, true, window, cx);
         }
+    }
+
+    fn open_dependency_audit(
+        workspace: &mut Workspace,
+        action: &OpenDependencyAudit,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        if !project_diagnostics_preview_available(workspace, cx) {
+            workspace.show_toast(
+                workspace::Toast::new(
+                    workspace::notifications::NotificationId::unique::<OpenDependencyAudit>(),
+                    "Dependency audit is unavailable in this workspace preview configuration.",
+                )
+                .autohide(),
+                cx,
+            );
+            return;
+        }
+        let worktree_id = settings::WorktreeId::from_proto(action.worktree);
+        let Ok(root) = util::rel_path::RelPath::from_unix_str(&action.root) else {
+            workspace.show_toast(
+                workspace::Toast::new(
+                    workspace::notifications::NotificationId::unique::<OpenDependencyAudit>(),
+                    "The selected dependency scope is invalid.",
+                )
+                .autohide(),
+                cx,
+            );
+            return;
+        };
+        if workspace
+            .project()
+            .read(cx)
+            .worktree_for_id(worktree_id, cx)
+            .is_none()
+        {
+            workspace.show_toast(
+                workspace::Toast::new(
+                    workspace::notifications::NotificationId::unique::<OpenDependencyAudit>(),
+                    "The selected dependency worktree is no longer available.",
+                )
+                .autohide(),
+                cx,
+            );
+            return;
+        }
+        reveal_project_diagnostics(workspace, window, cx);
+        if let Some(item) = workspace.item_of_type::<ProjectDiagnosticsEditor>(cx) {
+            item.update(cx, |item, cx| {
+                item.select_section(DiagnosticsSection::Security, window, cx);
+                if let Some(checks) = &item.project_checks {
+                    checks.update(cx, |checks, cx| {
+                        checks.select_audit_scope(
+                            ProjectPath {
+                                worktree_id,
+                                path: Arc::from(root),
+                            },
+                            &action.dependency,
+                            cx,
+                        );
+                    });
+                }
+            });
+        }
+    }
+
+    fn select_section(
+        &mut self,
+        section: DiagnosticsSection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if section != DiagnosticsSection::Language {
+            if self.project_checks.is_none() {
+                let checks = cx.new(|cx| {
+                    doctor_view::DoctorView::new_project_checks(
+                        self.project.clone(),
+                        self.workspace.clone(),
+                        window,
+                        cx,
+                    )
+                });
+                self._project_checks_subscription =
+                    Some(cx.observe(&checks, |_, _, cx| cx.notify()));
+                self.project_checks = Some(checks);
+            }
+            if let Some(checks) = &self.project_checks {
+                checks.update(cx, |checks, cx| {
+                    checks.show_security(section == DiagnosticsSection::Security, cx);
+                });
+            }
+        }
+        self.section = section;
+        cx.notify();
     }
 
     fn toggle_warnings(&mut self, _: &ToggleWarnings, _: &mut Window, cx: &mut Context<Self>) {
@@ -463,7 +734,14 @@ impl ProjectDiagnosticsEditor {
     }
 
     fn focus_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.focus_handle.is_focused(window) && !self.multibuffer.read(cx).is_empty() {
+        if self.section == DiagnosticsSection::Language && self.preview_available(cx)
+            && self.focus_handle.is_focused(window)
+        {
+            self.focus_language_tree(window, cx);
+        } else if self.section == DiagnosticsSection::Language
+            && self.focus_handle.is_focused(window)
+            && !self.multibuffer.read(cx).is_empty()
+        {
             self.editor.focus_handle(cx).focus(window, cx)
         }
     }
@@ -690,7 +968,7 @@ impl ProjectDiagnosticsEditor {
                             s.select_anchor_ranges([range_to_select]);
                         })
                     });
-                    if this.focus_handle.is_focused(window) {
+                    if this.focus_handle.is_focused(window) && !this.preview_available(cx) {
                         this.editor.read(cx).focus_handle(cx).focus(window, cx);
                     }
                 }
@@ -774,6 +1052,10 @@ impl Item for ProjectDiagnosticsEditor {
     ) -> bool {
         self.editor
             .update(cx, |editor, cx| editor.navigate(data, window, cx))
+    }
+
+    fn restart_blocker(&self, cx: &App) -> Option<&'static str> {
+        self.project_checks.as_ref()?.read(cx).restart_blocker(cx)
     }
 
     fn tab_tooltip_text(&self, _: &App) -> Option<SharedString> {

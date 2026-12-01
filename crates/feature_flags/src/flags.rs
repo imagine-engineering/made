@@ -248,10 +248,28 @@ impl FeatureFlag for CopperDoctor {
         true
     }
     fn description() -> &'static str {
-        "Enable Copper Doctor and the /doctor command."
+        "Enable the legacy Doctor action."
     }
 }
 register_feature_flag!(CopperDoctor);
+
+pub struct ProjectDiagnosticsPreview;
+
+impl FeatureFlag for ProjectDiagnosticsPreview {
+    const NAME: &'static str = "project-diagnostics-preview";
+    type Value = PresenceFlag;
+
+    fn allow_local_override() -> bool {
+        true
+    }
+    fn requires_local_opt_in() -> bool {
+        true
+    }
+    fn description() -> &'static str {
+        "Show project checks and security in the Project Diagnostics tab."
+    }
+}
+register_feature_flag!(ProjectDiagnosticsPreview);
 
 pub struct CopperSchedules;
 

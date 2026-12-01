@@ -183,18 +183,18 @@ pub struct SkillLoadingIssuesUpdated {
 }
 
 #[derive(Clone)]
-pub struct DoctorOpenRequest {
+pub struct ProjectDiagnosticsOpenRequest {
     pub project: Entity<Project>,
     pub session_id: acp::SessionId,
     completion: Rc<std::cell::RefCell<Option<futures::channel::oneshot::Sender<Result<()>>>>>,
 }
 
-impl DoctorOpenRequest {
+impl ProjectDiagnosticsOpenRequest {
     pub fn complete(&self, result: Result<()>) {
         if let Some(completion) = self.completion.borrow_mut().take()
             && completion.send(result).is_err()
         {
-            log::debug!("Doctor command caller closed before desktop acknowledgment");
+            log::debug!("Diagnostics command caller closed before desktop acknowledgment");
         }
     }
 }
@@ -227,6 +227,9 @@ pub const COMPACT_COMMAND_NAME: &str = "compact";
 pub const CLEAR_COMMAND_NAME: &str = "clear";
 pub const SKILLS_COMMAND_NAME: &str = "skills";
 pub const STATUS_COMMAND_NAME: &str = "status";
+const DIAGNOSTICS_COMMAND_NAME: &str = "diagnostics";
+const RETIRED_DIAGNOSTICS_COMMAND_NAMES: [&str; 2] = ["doctor", "diagnostic"];
+
 pub const GOAL_COMMAND_NAME: &str = "goal";
 pub const GRIND_COMMAND_NAME: &str = "grind";
 
@@ -241,8 +244,8 @@ struct NativeCommandDefinition {
 
 const NATIVE_COMMANDS: &[NativeCommandDefinition] = &[
     NativeCommandDefinition {
-        name: "doctor",
-        description: "Open Made Doctor for scoped diagnosis and reviewed repairs",
+        name: DIAGNOSTICS_COMMAND_NAME,
+        description: "Open Project Diagnostics",
         input_hint: None,
     },
     NativeCommandDefinition {
@@ -795,7 +798,7 @@ enum SkillsState {
 }
 
 impl gpui::EventEmitter<SkillLoadingIssuesUpdated> for NativeAgent {}
-impl gpui::EventEmitter<DoctorOpenRequest> for NativeAgent {}
+impl gpui::EventEmitter<ProjectDiagnosticsOpenRequest> for NativeAgent {}
 
 static RULES_FILE_REL_PATHS: LazyLock<Vec<Arc<RelPath>>> = LazyLock::new(|| {
     RULES_FILE_NAMES
@@ -2010,7 +2013,6 @@ impl NativeAgent {
         let native_commands = NATIVE_COMMANDS
             .iter()
             .filter(|definition| match definition.name {
-                "doctor" => cx.has_flag::<feature_flags::CopperDoctor>(),
                 "schedules" => cx.has_flag::<feature_flags::CopperSchedules>(),
                 _ => true,
             })
@@ -2034,7 +2036,10 @@ impl NativeAgent {
         // force-prefixed and stay reachable: an unqualified invocation always
         // routes to the native command.
         let ambiguous_prompt_names = ambiguous_mcp_prompt_names(
-            NATIVE_COMMANDS.iter().map(|definition| definition.name),
+            NATIVE_COMMANDS
+                .iter()
+                .map(|definition| definition.name)
+                .chain(RETIRED_DIAGNOSTICS_COMMAND_NAMES),
             registry.prompts().map(|p| p.prompt.name.as_str()),
         );
 
@@ -2991,10 +2996,38 @@ impl NativeAgent {
 pub struct NativeAgentConnection(pub Entity<NativeAgent>);
 
 impl NativeAgentConnection {
+    pub fn attach_project_diagnostics(
+        &self,
+        session_id: &acp::SessionId,
+        project: &Entity<Project>,
+        summary: &str,
+        cx: &mut App,
+    ) -> Result<()> {
+        self.record_diagnostics_evidence(session_id, project, None, summary, cx)
+    }
+
+    #[cfg(test)]
     pub fn record_doctor_context(
         &self,
         session_id: &acp::SessionId,
         project: &Entity<Project>,
+        summary: &str,
+        cx: &mut App,
+    ) -> Result<()> {
+        self.record_diagnostics_evidence(
+            session_id,
+            project,
+            Some("/doctor collection"),
+            summary,
+            cx,
+        )
+    }
+
+    fn record_diagnostics_evidence(
+        &self,
+        session_id: &acp::SessionId,
+        project: &Entity<Project>,
+        historical_command: Option<&str>,
         summary: &str,
         cx: &mut App,
     ) -> Result<()> {
@@ -3015,16 +3048,16 @@ impl NativeAgentConnection {
             (session.thread.clone(), session.acp_thread.clone())
         };
         anyhow::ensure!(
-            !thread.read(cx).is_doctor_repair_proposal(),
-            "A source-proposal session cannot receive unrelated Doctor collection"
+            !thread.read(cx).is_doctor_repair_proposal()
+                && thread.read(cx).recipe_scan_policy.is_none()
+                && !project.read(cx).is_isolated_recipe_test(),
+            "Only ordinary built-in conversations can receive diagnostics evidence"
         );
-        let changed = thread.update(cx, |thread, cx| {
-            thread.record_local_command(
-                ClientUserMessageId::new(),
-                "/doctor collection",
-                summary,
-                cx,
-            )
+        let changed = thread.update(cx, |thread, cx| match historical_command {
+            Some(command) => {
+                thread.record_local_command(ClientUserMessageId::new(), command, summary, cx)
+            }
+            None => thread.attach_local_diagnostic_evidence(summary, cx),
         });
         if changed {
             acp_thread.update(cx, |thread, cx| {
@@ -3450,6 +3483,11 @@ impl NativeAgentConnection {
                             ThreadEvent::AgentText(text) => {
                                 acp_thread.update(cx, |thread, cx| {
                                     thread.push_assistant_content_block(text.into(), false, cx)
+                                })?;
+                            }
+                            ThreadEvent::LocalDiagnosticEvidence(text) => {
+                                acp_thread.update(cx, |thread, cx| {
+                                    thread.push_local_command_output(text, cx)
                                 })?;
                             }
                             ThreadEvent::AgentThinking(text) => {
@@ -4106,6 +4144,67 @@ impl acp_thread::AgentSessionClientUserMessageIds for NativeAgentConnection {
             }
         }
 
+        // Handle these names before project-defined commands or the model can receive them.
+        if let Some(command) = Command::parse(&params.prompt)
+            && (command.is_unqualified(DIAGNOSTICS_COMMAND_NAME)
+                || RETIRED_DIAGNOSTICS_COMMAND_NAMES
+                    .iter()
+                    .any(|name| command.is_unqualified(name)))
+        {
+            if self
+                .thread(&session_id, cx)
+                .is_some_and(|thread| thread.read(cx).is_doctor_repair_proposal())
+            {
+                return Task::ready(Err(anyhow!(
+                    "Project Diagnostics cannot open from a source-proposal session."
+                )));
+            }
+            if !command.is_unqualified(DIAGNOSTICS_COMMAND_NAME) {
+                return Task::ready(Err(anyhow!(
+                    "/{} has been retired. Use /{DIAGNOSTICS_COMMAND_NAME} to open Project Diagnostics.",
+                    command.prompt_name
+                )));
+            }
+            if !command.arg_value.trim().is_empty() || params.prompt.len() != 1 {
+                return Task::ready(Err(anyhow!("Usage: /{DIAGNOSTICS_COMMAND_NAME}")));
+            }
+            let (completion, acknowledged) = futures::channel::oneshot::channel();
+            let request = ProjectDiagnosticsOpenRequest {
+                project: project_state.project.clone(),
+                session_id: session_id.clone(),
+                completion: Rc::new(std::cell::RefCell::new(Some(completion))),
+            };
+            self.0.update(cx, |_, cx| cx.emit(request));
+            let agent = self.0.clone();
+            return cx.spawn(async move |cx| {
+                acknowledged
+                    .await
+                    .context("The Project Diagnostics desktop tab is unavailable")??;
+                let output = "Project Diagnostics is open. Use the tab to run checks.".to_owned();
+                agent.update(cx, |agent, cx| {
+                    let session = agent
+                        .sessions
+                        .get(&session_id)
+                        .context("The originating conversation is no longer open")?;
+                    let changed = session.thread.update(cx, |thread, cx| {
+                        thread.record_local_command(
+                            client_user_message_id,
+                            &format!("/{DIAGNOSTICS_COMMAND_NAME}"),
+                            &output,
+                            cx,
+                        )
+                    });
+                    if changed {
+                        session.acp_thread.update(cx, |thread, cx| {
+                            thread.push_local_command_output(output, cx);
+                        });
+                    }
+                    anyhow::Ok(())
+                })?;
+                Ok(acp::PromptResponse::new(acp::StopReason::EndTurn))
+            });
+        }
+
         if let Some(acp::ContentBlock::Text(request)) = params.prompt.first()
             && let Some(recipe) = recipes::recipe_request(&project_state.recipes, &request.text)
         {
@@ -4141,41 +4240,6 @@ impl acp_thread::AgentSessionClientUserMessageIds for NativeAgentConnection {
                 return Task::ready(Err(anyhow!(
                     "Slash commands are unavailable in a Doctor source-proposal session. Use a separately reviewed Doctor operation or an ordinary native session; no command was executed."
                 )));
-            }
-            if parsed_command.is_unqualified("doctor") {
-                if !cx.has_flag::<feature_flags::CopperDoctor>() {
-                    return Task::ready(Err(anyhow!(
-                        "/doctor is disabled. Enable the copper-doctor feature flag to use it."
-                    )));
-                }
-                if !parsed_command.arg_value.trim().is_empty() {
-                    return Task::ready(Err(anyhow!("Usage: /doctor")));
-                }
-                let (completion, acknowledged) = futures::channel::oneshot::channel();
-                let request = DoctorOpenRequest {
-                    project: project_state.project.clone(),
-                    session_id: session_id.clone(),
-                    completion: Rc::new(std::cell::RefCell::new(Some(completion))),
-                };
-                self.0.update(cx, |_, cx| cx.emit(request));
-                let agent = self.0.clone();
-                return cx.spawn(async move |cx| {
-                    let result = acknowledged.await.map_err(|_| anyhow!("Made Doctor's desktop surface is unavailable; no diagnosis or repair was performed")).and_then(|result| result);
-                    let output = match &result {
-                        Ok(()) => "/doctor — Made Doctor is open in the project editor. Select a worktree, execution host and checks, then choose Collect checks. No checks, repairs or permission grants have run as part of this invocation.".to_owned(),
-                        Err(error) => format!("/doctor could not open Made Doctor: {error:#}. No checks, repairs or permission grants have run as part of this invocation."),
-                    };
-                    agent.update(cx, |agent, cx| {
-                        let session = agent.sessions.get(&session_id).ok_or_else(|| anyhow!("Session not found"))?;
-                        let changed = session.thread.update(cx, |thread, cx| thread.record_local_command(client_user_message_id, "/doctor", &output, cx));
-                        if result.is_ok() && changed {
-                            session.acp_thread.update(cx, |thread, cx| thread.push_local_command_output(output, cx));
-                        }
-                        anyhow::Ok(())
-                    })?;
-                    result?;
-                    Ok(acp::PromptResponse::new(acp::StopReason::EndTurn))
-                });
             }
             if parsed_command.is_unqualified("schedules") {
                 if !cx.has_flag::<feature_flags::CopperSchedules>() {
@@ -5627,10 +5691,13 @@ mod internal_tests {
         let opened = Rc::new(std::cell::Cell::new(0));
         let observed = opened.clone();
         let _subscription = cx.update(|cx| {
-            cx.subscribe(&agent, move |_, request: &DoctorOpenRequest, _| {
-                observed.set(observed.get() + 1);
-                request.complete(Ok(()));
-            })
+            cx.subscribe(
+                &agent,
+                move |_, request: &ProjectDiagnosticsOpenRequest, _| {
+                    observed.set(observed.get() + 1);
+                    request.complete(Ok(()));
+                },
+            )
         });
         cx.update(|cx| {
             agent.update(cx, |agent, _| {
@@ -5683,11 +5750,11 @@ mod internal_tests {
             thread
                 .available_commands()
                 .iter()
-                .any(|command| command.name == "doctor")
+                .any(|command| command.name == "diagnostics")
         }));
         let before = restricted.read_with(cx, |thread, _| thread.entries().len());
         for command in [
-            "/doctor",
+            "/diagnostics",
             "/recipes",
             "/schedules",
             "/recipe/builtin/release-risk",
@@ -5705,7 +5772,7 @@ mod internal_tests {
                 .await
                 .expect_err("Doctor dispatch rejects before effects");
             assert!(
-                error.to_string().contains("Doctor source-proposal session"),
+                error.to_string().contains("source-proposal session"),
                 "{command}: {error}"
             );
         }
@@ -5719,7 +5786,7 @@ mod internal_tests {
             restricted.read_with(cx, |thread, _| thread.entries().len()),
             before
         );
-        let response = send_native_command_for_test(&connection, &ordinary_id, "/doctor", cx)
+        let response = send_native_command_for_test(&connection, &ordinary_id, "/diagnostics", cx)
             .await
             .expect("Normal dispatch remains available");
         assert_eq!(response.stop_reason, acp::StopReason::EndTurn);
@@ -5864,7 +5931,7 @@ mod internal_tests {
     }
 
     #[gpui::test]
-    async fn doctor_command_acknowledged_desktop_opens_without_model_or_permissions(
+    async fn diagnostics_command_acknowledged_desktop_opens_without_model_or_permissions(
         cx: &mut TestAppContext,
     ) {
         init_test(cx);
@@ -5887,20 +5954,23 @@ mod internal_tests {
         let observed = opened.clone();
         let desktop_project = project.clone();
         let _subscription = cx.update(|cx| {
-            cx.subscribe(&agent, move |_, request: &DoctorOpenRequest, _| {
-                assert_eq!(request.project, desktop_project);
-                observed.set(observed.get() + 1);
-                request.complete(Ok(()));
-            })
+            cx.subscribe(
+                &agent,
+                move |_, request: &ProjectDiagnosticsOpenRequest, _| {
+                    assert_eq!(request.project, desktop_project);
+                    observed.set(observed.get() + 1);
+                    request.complete(Ok(()));
+                },
+            )
         });
-        let response = send_native_command_through_acp_thread_for_test(&thread, "/doctor", cx)
+        let response = send_native_command_through_acp_thread_for_test(&thread, "/diagnostics", cx)
             .await
             .expect("Native dispatch")
             .expect("Local response");
         assert_eq!(response.stop_reason, acp::StopReason::EndTurn);
         assert_eq!(opened.get(), 1);
         assert_eq!(model.completion_count(), 0);
-        send_native_command_through_acp_thread_for_test(&thread, "/doctor", cx)
+        send_native_command_through_acp_thread_for_test(&thread, "/diagnostics", cx)
             .await
             .expect("Repeated dispatch")
             .expect("Local response");
@@ -5912,9 +5982,9 @@ mod internal_tests {
         cx.update(|cx| {
             let native = native_thread_for_session(&agent, &session, cx);
             let history = native.read(cx).to_markdown();
-            assert!(history.contains("/doctor"));
-            assert!(history.contains("Collect checks"));
-            assert!(history.contains("No checks, repairs or permission grants have run"));
+            assert!(history.contains("/diagnostics"));
+            assert!(history.contains("Use the tab to run checks"));
+            assert!(history.contains("Project Diagnostics is open"));
             assert_eq!(
                 native.read(cx).recipe_message_count(),
                 2,
@@ -5933,8 +6003,19 @@ mod internal_tests {
                     .last()
                     .expect("Acknowledged output")
                     .to_markdown(cx)
-                    .contains("Made Doctor is open")
+                    .contains("Project Diagnostics is open")
             );
+        });
+        let historic_output = "Made Doctor is open in the project editor.";
+        cx.update(|cx| {
+            native_thread_for_session(&agent, &session, cx).update(cx, |thread, cx| {
+                assert!(thread.record_local_command(
+                    ClientUserMessageId::new(),
+                    "/doctor",
+                    historic_output,
+                    cx
+                ));
+            });
         });
         let collection_context = "/doctor collection status: Collected. Project: a. Cargo failure observed; application checks Not run; no repair was performed.";
         cx.update(|cx| {
@@ -5945,7 +6026,7 @@ mod internal_tests {
                 .record_doctor_context(&session, &project, collection_context, cx)
                 .expect("Repeated status is deduplicated");
             let native = native_thread_for_session(&agent, &session, cx);
-            assert_eq!(native.read(cx).recipe_message_count(), 4);
+            assert_eq!(native.read(cx).recipe_message_count(), 6);
         });
         cx.update(|cx| connection.clone().close_session(&session, cx))
             .await
@@ -5964,7 +6045,8 @@ mod internal_tests {
         cx.run_until_parked();
         let restored = cx.update(|cx| native_thread_for_session(&agent, &session, cx));
         let history = restored.read_with(cx, |thread, _| thread.to_markdown());
-        assert!(history.contains("/doctor") && history.contains("Collect checks"));
+        assert!(history.contains("/diagnostics") && history.contains("Use the tab to run checks"));
+        assert!(history.contains("/doctor") && history.contains(historic_output));
         assert!(history.contains(collection_context));
         assert_eq!(opened.get(), 2, "Restoration never replays the command");
         assert_eq!(model.completion_count(), 0);
@@ -5981,9 +6063,9 @@ mod internal_tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(
-            context.contains("/doctor")
-                && context.contains("Collect checks")
-                && context.contains("No checks, repairs or permission grants have run")
+            context.contains("/diagnostics")
+                && context.contains("Use the tab to run checks")
+                && context.contains("Project Diagnostics is open")
         );
         assert!(
             context.contains(collection_context),
@@ -5992,7 +6074,70 @@ mod internal_tests {
     }
 
     #[gpui::test]
-    async fn doctor_command_missing_rejected_and_closed_desktop_never_claim_success(
+    async fn diagnostics_local_attachment_replays_without_entering_provider_context(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let (connection, agent, project, thread) = setup_native_agent_session(cx).await;
+        let session = thread.read_with(cx, |thread, _| thread.session_id().clone());
+        let evidence = "Project Diagnostics evidence\nlocal-evidence-fixture-only";
+        let model = Arc::new(FakeLanguageModel::default());
+        model.forbid_requests();
+        cx.update(|cx| {
+            native_thread_for_session(&agent, &session, cx)
+                .update(cx, |thread, cx| thread.set_model(model.clone(), cx));
+            connection
+                .attach_project_diagnostics(&session, &project, evidence, cx)
+                .expect("attach selected evidence locally");
+        });
+        assert!(thread.read_with(cx, |thread, cx| {
+            thread
+                .entries()
+                .iter()
+                .any(|entry| entry.to_markdown(cx).contains(evidence))
+        }));
+        cx.update(|cx| connection.clone().close_session(&session, cx))
+            .await
+            .expect("save the conversation containing local evidence");
+        let result = cx
+            .update(|cx| {
+                connection.clone().load_session(
+                    session.clone(),
+                    project.clone(),
+                    PathList::new(&["/a"]),
+                    None,
+                    cx,
+                )
+            })
+            .await
+            .expect("restore the conversation");
+        cx.run_until_parked();
+        assert!(result.read_with(cx, |thread, cx| {
+            thread
+                .entries()
+                .iter()
+                .any(|entry| entry.to_markdown(cx).contains(evidence))
+        }));
+        cx.update(|cx| {
+            let native = native_thread_for_session(&agent, &session, cx);
+            native.update(cx, |thread, cx| thread.set_model(model.clone(), cx));
+            native.read_with(cx, |thread, cx| {
+                assert!(!thread.to_markdown().contains(evidence));
+                let request = thread
+                    .build_completion_request(CompletionIntent::UserPrompt, cx)
+                    .expect("build the ordinary provider request");
+                assert!(request.messages.iter().all(|message| {
+                    !message
+                        .string_contents()
+                        .contains("local-evidence-fixture-only")
+                }));
+            });
+        });
+        assert_eq!(model.completion_count(), 0);
+    }
+
+    #[gpui::test]
+    async fn diagnostics_command_missing_rejected_and_closed_desktop_never_claim_success(
         cx: &mut TestAppContext,
     ) {
         init_test(cx);
@@ -6006,36 +6151,46 @@ mod internal_tests {
         let (connection, agent, _, thread) = setup_native_agent_session(cx).await;
         let session = thread.read_with(cx, |thread, _| thread.session_id().clone());
         assert!(
-            send_native_command_for_test(&connection, &session, "/doctor unexpected", cx)
+            send_native_command_for_test(&connection, &session, "/diagnostics unexpected", cx)
                 .await
                 .expect_err("No arguments accepted")
                 .to_string()
                 .contains("Usage")
         );
         assert!(
-            send_native_command_for_test(&connection, &session, "/doctor", cx)
+            send_native_command_for_test(&connection, &session, "/diagnostics", cx)
                 .await
                 .expect_err("No desktop host")
                 .to_string()
                 .contains("unavailable")
         );
         let _subscription = cx.update(|cx| {
-            cx.subscribe(&agent, |_, request: &DoctorOpenRequest, _| {
+            cx.subscribe(&agent, |_, request: &ProjectDiagnosticsOpenRequest, _| {
                 request.complete(Err(anyhow!("Desktop project changed")))
             })
         });
         assert!(
-            send_native_command_for_test(&connection, &session, "/doctor", cx)
+            send_native_command_for_test(&connection, &session, "/diagnostics", cx)
                 .await
                 .expect_err("Rejected host")
                 .to_string()
                 .contains("project changed")
         );
+        for command in RETIRED_DIAGNOSTICS_COMMAND_NAMES {
+            let input = format!("/{command}");
+            assert!(
+                send_native_command_for_test(&connection, &session, &input, cx)
+                    .await
+                    .expect_err("Retired commands are handled locally")
+                    .to_string()
+                    .contains("Use /diagnostics to open Project Diagnostics")
+            );
+        }
         assert!(thread.read_with(cx, |thread, _| thread.entries().is_empty()));
     }
 
     #[gpui::test]
-    async fn doctor_command_is_reserved_advertised_and_isolated_scans_cannot_open_ui(
+    async fn diagnostics_command_is_reserved_advertised_and_isolated_scans_cannot_open_ui(
         cx: &mut TestAppContext,
     ) {
         init_test(cx);
@@ -6051,25 +6206,33 @@ mod internal_tests {
         cx.run_until_parked();
         assert!(
             thread.read_with(cx, |thread, _| thread.available_commands().iter().any(
-                |command| command.name == "doctor"
+                |command| command.name == "diagnostics"
                     && acp_thread::command_category_from_meta(&command.meta)
                         == Some(acp_thread::CommandCategory::Native)
             ))
         );
         assert!(
+            thread.read_with(cx, |thread, _| thread.available_commands().iter().all(
+                |command| !RETIRED_DIAGNOSTICS_COMMAND_NAMES.contains(&command.name.as_str())
+            ))
+        );
+        assert!(
             ambiguous_mcp_prompt_names(
                 NATIVE_COMMANDS.iter().map(|command| command.name),
-                ["doctor"]
+                ["diagnostics"]
             )
-            .contains("doctor")
+            .contains("diagnostics")
         );
         let opened = Rc::new(std::cell::Cell::new(false));
         let observed = opened.clone();
         let _subscription = cx.update(|cx| {
-            cx.subscribe(&agent, move |_, request: &DoctorOpenRequest, _| {
-                observed.set(true);
-                request.complete(Ok(()));
-            })
+            cx.subscribe(
+                &agent,
+                move |_, request: &ProjectDiagnosticsOpenRequest, _| {
+                    observed.set(true);
+                    request.complete(Ok(()));
+                },
+            )
         });
         cx.update(|cx| {
             native_thread_for_session(&agent, &session, cx).update(cx, |thread, _| {
@@ -6077,7 +6240,7 @@ mod internal_tests {
             })
         });
         assert!(
-            send_native_command_for_test(&connection, &session, "/doctor", cx)
+            send_native_command_for_test(&connection, &session, "/diagnostics", cx)
                 .await
                 .is_err()
         );
@@ -6088,19 +6251,21 @@ mod internal_tests {
     }
 
     #[gpui::test]
-    async fn copper_opt_in_commands_are_hidden_and_reject_direct_invocation(
-        cx: &mut TestAppContext,
-    ) {
+    async fn diagnostics_cutover_does_not_change_schedule_opt_in(cx: &mut TestAppContext) {
         init_test(cx);
         let (connection, agent, project, thread) = setup_native_agent_session(cx).await;
         let session = thread.read_with(cx, |thread, _| thread.session_id().clone());
         let _doctor = cx.update(|cx| {
-            cx.subscribe(&agent, |_, request: &DoctorOpenRequest, _| {
+            cx.subscribe(&agent, |_, request: &ProjectDiagnosticsOpenRequest, _| {
                 request.complete(Ok(()))
             })
         });
         cx.run_until_parked();
-        for command in ["/doctor", "/schedules", "/schedules create"] {
+        let error = send_native_command_for_test(&connection, &session, "/doctor", cx)
+            .await
+            .expect_err("Retired command must be handled locally");
+        assert!(error.to_string().contains("retired"));
+        for command in ["/schedules", "/schedules create"] {
             let error = send_native_command_for_test(&connection, &session, command, cx)
                 .await
                 .expect_err("disabled native command should be rejected");
@@ -6140,16 +6305,18 @@ mod internal_tests {
         });
         cx.run_until_parked();
         assert!(
-            thread.read_with(cx, |thread, _| ["doctor", "schedules"].iter().all(|name| {
-                thread
-                    .available_commands()
-                    .iter()
-                    .any(|command| command.name.as_str() == *name)
-            }))
+            thread.read_with(cx, |thread, _| ["diagnostics", "schedules"].iter().all(
+                |name| {
+                    thread
+                        .available_commands()
+                        .iter()
+                        .any(|command| command.name.as_str() == *name)
+                }
+            ))
         );
-        send_native_command_for_test(&connection, &session, "/doctor", cx)
+        send_native_command_for_test(&connection, &session, "/diagnostics", cx)
             .await
-            .expect("Doctor opens");
+            .expect("Project Diagnostics opens");
         send_native_command_for_test(&connection, &session, "/schedules", cx)
             .await
             .expect("Schedules opens");
@@ -6191,6 +6358,7 @@ mod internal_tests {
             assert_eq!(
                 native_commands,
                 vec![
+                    "diagnostics",
                     "recipes",
                     "compact",
                     "clear",
