@@ -889,7 +889,7 @@ enum SecurityAction {
 impl DoctorView {
     fn inspect_dependencies(&mut self, cx: &mut Context<Self>) {
         let result = (|| {
-            let directory = if self.project_checks && self.audit_scope.is_some() {
+            let directory = if self.audit_scope.is_some() {
                 self.directory(cx)
                     .ok_or_else(|| anyhow::anyhow!("Selected project scope is unavailable"))?
             } else {
@@ -1571,6 +1571,8 @@ impl DoctorView {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.cancel_repair(cx);
                                 this.security.clear_all();
+                                this.audit_scope = None;
+                                this.audit_selection = None;
                                 this.security.kind = kind;
                                 cx.notify();
                             }))
@@ -3292,11 +3294,19 @@ impl DoctorView {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
-        if !feature_flags::FeatureFlagAppExt::has_flag::<feature_flags::CopperDoctor>(&**cx) {
-            return;
-        }
         if crate::reveal_project_checks(workspace, window, cx) {
             return;
+        }
+        Self::reveal_legacy(workspace, window, cx);
+    }
+
+    pub(crate) fn reveal_legacy(
+        workspace: &mut Workspace,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> Option<Entity<Self>> {
+        if !feature_flags::FeatureFlagAppExt::has_flag::<feature_flags::CopperDoctor>(&**cx) {
+            return None;
         }
         workspace.reveal_center_pane(window, cx);
         let view = if let Some(view) = workspace.item_of_type::<Self>(cx) {
@@ -3310,7 +3320,11 @@ impl DoctorView {
             view
         };
         // The pane may have been hidden behind a zoomed panel in this frame.
-        window.on_next_frame(move |window, cx| view.focus_handle(cx).focus(window, cx));
+        window.on_next_frame({
+            let view = view.clone();
+            move |window, cx| view.focus_handle(cx).focus(window, cx)
+        });
+        Some(view)
     }
 
     pub(crate) fn new_project_checks(
@@ -3360,6 +3374,25 @@ impl DoctorView {
             if self.selected_worktree != Some(root.worktree_id) {
                 return;
             }
+        }
+        if !self.project_checks {
+            self.advanced_open = true;
+            self.scroll_handle.set_offset(gpui::Point::default());
+            #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
+            {
+                self.security.open = true;
+            }
+        }
+        #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
+        if let Some(kind) = match selection.as_ref() {
+            #[cfg(feature = "rust-tools")]
+            Some(DependencyAuditSelection::Cargo { .. }) => Some(SecurityKind::Cargo),
+            #[cfg(feature = "jvm-tools")]
+            Some(DependencyAuditSelection::Maven { .. }) => Some(SecurityKind::Maven),
+            _ => None,
+        } && self.security.kind != kind {
+            self.security.clear_all();
+            self.security.kind = kind;
         }
         #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
         if self.security.projection.as_ref().is_some_and(|projection| {
@@ -9657,6 +9690,13 @@ impl Render for DoctorView {
             .when_some(self.report.as_ref(), |element, report| element.child(Label::new(format!("Last collection: {} · configuration and cached development evidence only", Self::timestamp(report.observed_at))).size(LabelSize::Small).color(Color::Muted)))
             .when_some(self.error.as_ref(), |element, error| element.child(div().id("doctor-error").role(gpui::Role::Alert).aria_value(error.as_str().to_owned()).aria_label("Doctor error").child(Label::new(error.as_str().to_owned()).color(Color::Error))))
             .when_some(self.export_status.as_ref(), |element, status| element.child(div().id("doctor-export-status").role(gpui::Role::Status).aria_live(gpui::accesskit::Live::Polite).child(Label::new(status.as_str().to_owned()))))
+            .map(|element| {
+                #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
+                let element = element.when(self.advanced_open && self.audit_scope.is_some(), |element| {
+                    element.child(self.security_controls(cx))
+                });
+                element
+            })
             .child(self.investigation_controls(false, cx))
             .when(self.advanced_open || self.proposal.is_some() || self.owner_result.is_some() || self.repair_status.is_some(), |element| element.child(self.repair_controls(cx)))
             .when(self.advanced_open, |element| {
@@ -9675,7 +9715,9 @@ impl Render for DoctorView {
                 #[cfg(feature = "agentic")]
                 let element = element.child(self.native_repair_controls(cx)).child(self.probe_controls(cx)).child(self.github_controls(cx)).child(self.security_setup_controls(cx));
                 #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
-                let element = element.child(self.dependency_controls(cx)).child(self.security_controls(cx)).child(self.installation_controls(cx));
+                let element = element.child(self.dependency_controls(cx))
+                    .when(self.audit_scope.is_none(), |element| element.child(self.security_controls(cx)))
+                    .child(self.installation_controls(cx));
                 element
             })
             .child(self.investigation_evidence_controls(false, cx))
@@ -11509,6 +11551,111 @@ mod tests {
             .read_with(cx, |multi, _| multi.workspace().clone())
             .expect("Workspace");
         (project, workspace, window)
+    }
+
+    #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
+    #[gpui::test]
+    async fn diagnostics_preview_rollback_keeps_one_passive_audit_owner(cx: &mut TestAppContext) {
+        use crate::{Deploy, OpenDependencyAudit, ProjectDiagnosticsEditor};
+
+        let (project, workspace, window) = fixture(cx, false).await;
+        cx.update(|cx| {
+            feature_flags::FeatureFlagStore::init(cx);
+            cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+                store.set_user_settings(
+                    r#"{"feature_flags":{"project-diagnostics-preview":"on","copper-doctor":"off"}}"#,
+                    cx,
+                ).expect("Enable only the preview");
+            });
+        });
+        let audit = project.read_with(cx, |project, cx| {
+            let root = project.visible_worktrees(cx).next().expect("Fixture root");
+            OpenDependencyAudit {
+                worktree: root.read(cx).id().to_proto(),
+                root: "nested".into(),
+                selection: None,
+            }
+        });
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        visual.dispatch_action(Doctor);
+        visual.run_until_parked();
+        let diagnostics = workspace.read_with(&visual, |workspace, cx| {
+            assert!(workspace.item_of_type::<DoctorView>(cx).is_none());
+            workspace.item_of_type::<ProjectDiagnosticsEditor>(cx).expect("Project Diagnostics")
+        });
+        let preview = diagnostics.read_with(&visual, |diagnostics, _| {
+            diagnostics.project_checks.clone().expect("Expanded project checks")
+        });
+        visual.dispatch_action(audit.clone());
+        visual.run_until_parked();
+        preview.read_with(&visual, |preview, _| {
+            assert!(preview.show_security);
+            assert!(preview.security.open);
+            assert!(!preview.is_busy());
+            assert!(preview.report.is_none());
+            assert!(preview.proposal.is_none());
+        });
+        visual.update(|_, cx| {
+            cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+                store.set_user_settings(
+                    r#"{"feature_flags":{"project-diagnostics-preview":"on","copper-doctor":"on"}}"#,
+                    cx,
+                ).expect("Enable the legacy rollback owner");
+            });
+        });
+        let (finish, held_check) = futures::channel::oneshot::channel();
+        preview.update(&mut visual, |preview, cx| {
+            preview.source_task = Some(cx.spawn(async move |preview, cx| {
+                held_check.await.expect("Complete the held check");
+                preview.update(cx, |preview, cx| {
+                    preview.source_task = None;
+                    cx.notify();
+                }).expect("Report completion to the original owner");
+            }));
+            cx.notify();
+        });
+        visual.run_until_parked();
+        diagnostics.update_in(&mut visual, |diagnostics, window, cx| {
+            diagnostics.disable_preview(window, cx);
+        });
+        visual.run_until_parked();
+        workspace.read_with(&visual, |workspace, cx| {
+            assert!(!workspace.project_diagnostics_preview_disabled());
+            assert!(workspace.item_of_type::<DoctorView>(cx).is_none());
+        });
+        assert!(preview.read_with(&visual, |preview, _| preview.is_busy()));
+
+        finish.send(()).expect("Finish the fixture check");
+        visual.run_until_parked();
+        assert!(!preview.read_with(&visual, |preview, _| preview.is_busy()));
+        diagnostics.update_in(&mut visual, |diagnostics, window, cx| {
+            diagnostics.disable_preview(window, cx);
+        });
+        visual.run_until_parked();
+        workspace.read_with(&visual, |workspace, cx| {
+            assert!(workspace.project_diagnostics_preview_disabled());
+            assert!(workspace.item_of_type::<DoctorView>(cx).is_none());
+        });
+        assert!(diagnostics.read_with(&visual, |diagnostics, _| diagnostics.project_checks.is_none()));
+
+        visual.dispatch_action(audit);
+        visual.run_until_parked();
+        let legacy = workspace.read_with(&visual, |workspace, cx| {
+            workspace.item_of_type::<DoctorView>(cx).expect("Guarded legacy owner")
+        });
+        legacy.read_with(&visual, |legacy, _| {
+            assert!(legacy.advanced_open && legacy.security.open);
+            assert_eq!(legacy.audit_scope.as_ref().expect("Bound scope").path.as_unix_str(), "nested");
+            assert!(!legacy.is_busy());
+            assert!(legacy.report.is_none());
+            assert!(legacy.proposal.is_none());
+        });
+        visual.dispatch_action(Deploy);
+        visual.run_until_parked();
+        workspace.read_with(&visual, |workspace, cx| {
+            assert_eq!(workspace.active_item(cx).expect("Focused tab").item_id(), diagnostics.entity_id());
+            assert_eq!(workspace.item_of_type::<DoctorView>(cx).expect("Existing legacy owner"), legacy);
+        });
     }
 
     async fn restart_ui(

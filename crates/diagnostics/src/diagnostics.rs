@@ -102,21 +102,28 @@ fn project_diagnostics_preview_available(workspace: &Workspace, cx: &App) -> boo
             .is_none()
 }
 
+fn project_diagnostics_preview_active(workspace: &Workspace, cx: &App) -> bool {
+    workspace
+        .item_of_type::<ProjectDiagnosticsEditor>(cx)
+        .is_some_and(|item| item.read(cx).project_checks.is_some())
+        || project_diagnostics_preview_available(workspace, cx)
+}
+
 pub(crate) fn reveal_project_checks(
     workspace: &mut Workspace,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> bool {
-    let preview_is_open = workspace
-        .item_of_type::<ProjectDiagnosticsEditor>(cx)
-        .is_some_and(|item| item.read(cx).project_checks.is_some());
-    if !preview_is_open && !project_diagnostics_preview_available(workspace, cx) {
+    if !project_diagnostics_preview_active(workspace, cx) {
         return false;
     }
     reveal_project_diagnostics(workspace, window, cx);
     if let Some(item) = workspace.item_of_type::<ProjectDiagnosticsEditor>(cx) {
         item.update(cx, |item, cx| {
-            item.select_section(DiagnosticsSection::Project, window, cx)
+            item.select_section(DiagnosticsSection::Project, window, cx);
+            if let Some(checks) = &item.project_checks {
+                checks.update(cx, |checks, cx| checks.focus_selected_finding(window, cx));
+            }
         });
         return true;
     }
@@ -300,25 +307,7 @@ impl Render for ProjectDiagnosticsEditor {
                                 .disabled(busy)
                                 .tab_index(0_isize)
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    if this
-                                        .project_checks
-                                        .as_ref()
-                                        .is_some_and(|checks| checks.read(cx).is_busy())
-                                    {
-                                        return;
-                                    }
-                                    if let Some(workspace) = this.workspace.upgrade() {
-                                        workspace.update(cx, |workspace, cx| {
-                                            workspace.disable_project_diagnostics_preview(cx)
-                                        });
-                                        this.project_checks = None;
-                                        this._project_checks_subscription = None;
-                                        this.select_section(
-                                            DiagnosticsSection::Language,
-                                            window,
-                                            cx,
-                                        );
-                                    }
+                                    this.disable_preview(window, cx);
                                 })),
                         ),
                 )
@@ -341,6 +330,26 @@ enum RetainExcerpts {
 }
 
 impl ProjectDiagnosticsEditor {
+    fn disable_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .project_checks
+            .as_ref()
+            .is_some_and(|checks| checks.read(cx).is_busy())
+        {
+            return;
+        }
+        if let Some(workspace) = self.workspace.upgrade() {
+            workspace.update(cx, |workspace, cx| {
+                workspace.disable_project_diagnostics_preview(cx)
+            });
+            self.project_checks = None;
+            self._project_checks_subscription = None;
+            self.select_section(DiagnosticsSection::Language, window, cx);
+            self.focus_handle.focus(window, cx);
+            self.focus_in(window, cx);
+        }
+    }
+
     fn preview_available(&self, cx: &App) -> bool {
         self.project_checks.is_some()
             || self.workspace.upgrade().is_some_and(|workspace| {
@@ -649,7 +658,12 @@ impl ProjectDiagnosticsEditor {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
-        if !project_diagnostics_preview_available(workspace, cx) {
+        let preview = project_diagnostics_preview_active(workspace, cx);
+        let legacy = !preview
+            && cx.has_flag::<CopperDoctor>()
+            && (workspace.project_diagnostics_preview_disabled()
+                || workspace.item_of_type::<doctor_view::DoctorView>(cx).is_some());
+        if !preview && !legacy {
             workspace.show_toast(
                 workspace::Toast::new(
                     workspace::notifications::NotificationId::unique::<OpenDependencyAudit>(),
@@ -688,21 +702,28 @@ impl ProjectDiagnosticsEditor {
             );
             return;
         }
-        reveal_project_diagnostics(workspace, window, cx);
-        if let Some(item) = workspace.item_of_type::<ProjectDiagnosticsEditor>(cx) {
-            item.update(cx, |item, cx| {
-                item.select_section(DiagnosticsSection::Security, window, cx);
-                if let Some(checks) = &item.project_checks {
-                    checks.update(cx, |checks, cx| {
-                        checks.select_audit_scope(
-                            ProjectPath {
-                                worktree_id,
-                                path: Arc::from(root),
-                            },
-                            action.selection.clone(),
-                            cx,
-                        );
-                    });
+        let root = ProjectPath {
+            worktree_id,
+            path: Arc::from(root),
+        };
+        let checks = if legacy {
+            doctor_view::DoctorView::reveal_legacy(workspace, window, cx)
+        } else {
+            reveal_project_diagnostics(workspace, window, cx);
+            workspace
+                .item_of_type::<ProjectDiagnosticsEditor>(cx)
+                .and_then(|item| {
+                    item.update(cx, |item, cx| {
+                        item.select_section(DiagnosticsSection::Security, window, cx);
+                        item.project_checks.clone()
+                    })
+                })
+        };
+        if let Some(checks) = checks {
+            checks.update(cx, |checks, cx| {
+                checks.select_audit_scope(root, action.selection.clone(), cx);
+                if preview {
+                    checks.focus_selected_finding(window, cx);
                 }
             });
         }
