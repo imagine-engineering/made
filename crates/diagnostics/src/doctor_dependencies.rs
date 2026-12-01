@@ -9124,6 +9124,15 @@ mod owner_projection {
             &self.binding
         }
 
+        pub(crate) fn audit_scope(&self) -> &ProjectPath {
+            match &self.owner {
+                #[cfg(feature = "rust-tools")]
+                OwnerRevision::Cargo { root, .. } => root,
+                #[cfg(feature = "jvm-tools")]
+                OwnerRevision::Jvm { root, .. } => root,
+            }
+        }
+
         pub(crate) fn audit_occurrence(
             &self,
             selection: &crate::DependencyAuditSelection,

@@ -886,7 +886,12 @@ enum SecurityAction {
 impl DoctorView {
     fn inspect_dependencies(&mut self, cx: &mut Context<Self>) {
         let result = (|| {
-            let directory = self.review_directory(cx)?;
+            let directory = if self.project_checks && self.audit_scope.is_some() {
+                self.directory(cx)
+                    .ok_or_else(|| anyhow::anyhow!("Selected project scope is unavailable"))?
+            } else {
+                self.review_directory(cx)?
+            };
             if let Some(root) = self.audit_scope.clone() {
                 use crate::doctor_dependencies::DoctorDependencyProjection;
                 return match self.security.kind {
@@ -937,25 +942,43 @@ impl DoctorView {
         projection: crate::doctor_dependencies::DoctorDependencyProjection,
         cx: &mut Context<Self>,
     ) {
-        let selected = self.audit_selection.as_ref().and_then(|selection| {
-            projection.audit_occurrence(selection, &self.project, cx)
-        });
         self.security.set_projection(projection);
         self.error = None;
+        self.reveal_requested_dependency(cx);
+    }
+
+    fn reveal_requested_dependency(&mut self, cx: &App) {
+        let Some(selection) = self.audit_selection.as_ref() else {
+            return;
+        };
+        let selected = self.security.projection.as_ref().and_then(|projection| {
+            projection.audit_occurrence(selection, &self.project, cx)
+        });
         if let Some(index) = selected {
-            self.security.selected = Some(index);
+            self.error = None;
+            self.select_dependency_instance(index);
             if self.project_checks {
                 self.rebuild_security_findings();
                 if let Some((id, _)) = self.security_targets.iter().find(|(_, target)| {
                     matches!(target, SecurityFindingTarget::Dependency(candidate) if *candidate == index)
                 }) {
                     self.security_findings.reveal(id.clone());
+                    self.security_detail_open = true;
                 }
             }
-        } else if self.audit_selection.is_some() {
+        } else {
             self.error = Some(DiagnosticText::new(
                 "The selected dependency could not be matched to one occurrence in the current audit graph. Select a resolved row from this inventory.",
             ));
+        }
+    }
+
+    fn select_dependency_instance(&mut self, index: usize) {
+        if self.security.selected != Some(index) {
+            self.security.selected = Some(index);
+            self.security.page = index / 20;
+            self.security.metadata = None;
+            self.security.recommendations.clear();
         }
     }
 
@@ -3218,12 +3241,26 @@ impl DoctorView {
                 return;
             }
         }
+        #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
+        if self.security.projection.as_ref().is_some_and(|projection| {
+            projection.audit_scope() == &root && projection.revalidate(&self.project, cx).is_ok()
+        }) {
+            if self.audit_selection != selection {
+                self.cancel_repair(cx);
+            }
+            self.audit_scope = Some(root);
+            self.audit_selection = selection;
+            self.reveal_requested_dependency(cx);
+            cx.notify();
+            return;
+        }
+
         self.cancel_repair(cx);
         self.security.clear_current();
         self.audit_scope = Some(root);
         self.audit_selection = selection;
         #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
-        if self.report.is_some() && self.audit_selection.is_some() {
+        if self.audit_selection.is_some() {
             self.inspect_dependencies(cx);
         }
         cx.notify();
@@ -8838,12 +8875,7 @@ impl DoctorView {
         Button::new("inspect-diagnostics-dependency", "Dependency actions…")
             .size(ButtonSize::Compact).tab_index(0_isize)
             .on_click(cx.listener(move |this, _, _, cx| {
-                if this.security.selected != Some(index) {
-                    this.security.selected = Some(index);
-                    this.security.page = index / 20;
-                    this.security.metadata = None;
-                    this.security.recommendations.clear();
-                }
+                this.select_dependency_instance(index);
                 this.security_options_open = true;
                 cx.notify();
             }))
@@ -10233,7 +10265,7 @@ mod tests {
         let inputs = store
             .read_with(&visual, |store, cx| {
                 store.prepare_reviewed_jvm_dependency_import(
-                    root,
+                    root.clone(),
                     project::jvm_project::JvmReviewedDependencyFormat::MavenSelectedTree,
                     cx,
                 )
@@ -10340,6 +10372,13 @@ mod tests {
                     .kind(),
                 DependencySourceKind::Unknown
             );
+        });
+        view.update(&mut visual, |view, cx| {
+            view.project_checks = true;
+            view.select_audit_scope(root, None, cx);
+            assert!(view.security.scan.is_some(), "Returning from Dependencies preserves the audit");
+            assert_eq!(view.security.selected, Some(selected));
+            view.project_checks = false;
         });
         offline.store(true, Ordering::SeqCst);
         click_investigation_control(&view, &mut visual, "doctor-security-osv-refresh");
