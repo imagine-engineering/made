@@ -1,7 +1,10 @@
 use crate::{
     DependencyAuditSelection, Doctor,
     findings_tree::{FindingsTree, TreeAction, TreeKey, node},
-    doctor::{CheckOutcome, DiagnosticText, DoctorCheck, DoctorProduct, DoctorReport, DoctorScope},
+    doctor::{
+        CheckOutcome, DiagnosticText, DoctorCheck, DoctorProduct, DoctorReport, DoctorScope,
+        ProjectCheckOwnerLink,
+    },
 };
 use anyhow::Context as _;
 use gpui::{
@@ -8071,6 +8074,11 @@ impl DoctorView {
                     .color(Color::Muted),
                 )
                 .child(Label::new(format!("Next: {next}")).size(LabelSize::Small));
+            let card = if self.project_checks {
+                card.children(self.project_check_owner_control(check, stale, index, cx))
+            } else {
+                card
+            };
             #[cfg(feature = "agentic")]
             let card = card.when(self.project_checks && !stale && !check.historical, |card| {
                 card.child(
@@ -8154,6 +8162,141 @@ impl DoctorView {
             }));
         }
         findings.into_any_element()
+    }
+
+    fn project_check_owner_control(
+        &self,
+        check: &DoctorCheck,
+        stale: bool,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let worktree = self.selected_worktree?;
+        let identity = check.id.as_str();
+        let (label, action, guidance): (_, Box<dyn Action>, _) = if identity
+            .starts_with("development.run.")
+            || identity.starts_with("rust.run.")
+            || identity.starts_with("jvm.run.")
+            || matches!(identity, "development.tests" | "rust.tests")
+        {
+            let target = match &check.owner_link {
+                #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
+                Some(ProjectCheckOwnerLink::Test(target)) if !stale => Some(target.clone()),
+                _ => None,
+            };
+            let guidance = target
+                .is_none()
+                .then_some("This observation has no single current test target.");
+            (
+                "View in Tests",
+                Box::new(zed_actions::OpenRecordedTest {
+                    worktree: worktree.to_proto(),
+                    target,
+                }),
+                guidance,
+            )
+        } else {
+            #[cfg(feature = "rust-tools")]
+            if let Some(ProjectCheckOwnerLink::Declaration(path)) = &check.owner_link
+                && !stale
+                && !check.historical
+            {
+                let path = path.clone();
+                return Some(
+                    Button::new(("open-project-check-owner", index), "Open declaration")
+                        .size(ButtonSize::Compact)
+                        .tab_index(0_isize)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_check_declaration(path.clone(), window, cx);
+                        }))
+                        .into_any_element(),
+                );
+            }
+            let (label, name, guidance) = if cfg!(feature = "rust-tools")
+                && (identity.starts_with("rust.") || identity.starts_with("development.cargo."))
+                && !matches!(identity, "rust.lsp" | "rust.debug")
+            {
+                (
+                    "Open Cargo",
+                    "cargo_panel::ToggleCargoPanel",
+                    "Inspect the current Cargo workspace and toolchain configuration.",
+                )
+            } else if cfg!(feature = "jvm-tools")
+                && (identity.starts_with("jvm.") || identity.starts_with("development.jvm."))
+            {
+                (
+                    "Open Dependencies",
+                    "groovy_dependencies_panel::ToggleDependenciesPanel",
+                    "This observation does not identify a resolved dependency. Inspect the project’s current provider data in Dependencies.",
+                )
+            } else {
+                return None;
+            };
+            let action = cx.build_action(name, None).log_err()?;
+            (label, action, Some(guidance))
+        };
+        Some(
+            v_flex()
+                .gap_1()
+                .items_start()
+                .child(
+                    Button::new(("open-project-check-owner", index), label)
+                        .size(ButtonSize::Compact)
+                        .tab_index(0_isize)
+                        .on_click(move |_, window, cx| {
+                            window.dispatch_action(action.boxed_clone(), cx)
+                        }),
+                )
+                .when_some(guidance, |control, guidance| {
+                    control.child(
+                        Label::new(guidance)
+                            .color(Color::Muted)
+                            .size(LabelSize::Small),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+
+    #[cfg(feature = "rust-tools")]
+    fn open_check_declaration(
+        &mut self,
+        path: ProjectPath,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let visible = self
+            .project
+            .read(cx)
+            .entry_for_path(&path, cx)
+            .is_some_and(|entry| {
+                entry.is_file() && !entry.is_private && !entry.is_external && !entry.is_fifo
+            });
+        if self.report.is_none()
+            || self.report_is_stale(cx)
+            || self.selected_worktree != Some(path.worktree_id)
+            || self.project.read(cx).is_disconnected(cx)
+            || !visible
+        {
+            self.error = Some(DiagnosticText::new(
+                "The recorded declaration is unavailable. Collect the selected project checks again.",
+            ));
+            cx.notify();
+            return;
+        }
+        if let Some(workspace) = self.workspace.upgrade() {
+            workspace
+                .update(cx, |workspace, cx| {
+                    workspace.open_path(path, None, true, window, cx)
+                })
+                .detach_and_log_err(cx);
+        }
+    }
+
+    pub(crate) fn focus_project_check(&self, window: &mut Window, cx: &mut App) {
+        if self.selected_project_check.is_some() {
+            self.project_findings.focus(window, cx);
+        }
     }
 
     fn project_tree_action(&mut self, action: &TreeAction, window: &mut Window, cx: &mut Context<Self>) {

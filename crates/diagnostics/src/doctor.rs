@@ -151,6 +151,16 @@ pub struct DoctorCheck {
     pub remedy: Option<DiagnosticText>,
     pub observed_at: u64,
     pub historical: bool,
+    #[serde(skip)]
+    pub(crate) owner_link: Option<ProjectCheckOwnerLink>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ProjectCheckOwnerLink {
+    #[cfg(feature = "rust-tools")]
+    Declaration(project::ProjectPath),
+    #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
+    Test(zed_actions::RecordedTestTarget),
 }
 
 impl DoctorCheck {
@@ -259,6 +269,7 @@ impl DoctorCheck {
             remedy: None,
             observed_at,
             historical: false,
+            owner_link: None,
         }
     }
 }
@@ -6307,7 +6318,7 @@ fn copper_declaration_check(
     toolchain: &project::cargo_workspace::CargoToolchainModel,
     observed_at: u64,
 ) -> DoctorCheck {
-    DoctorCheck::new(
+    let mut check = DoctorCheck::new(
         "rust.pin",
         "Rust toolchain declaration",
         CheckOutcome::Ready,
@@ -6318,7 +6329,9 @@ fn copper_declaration_check(
             toolchain.targets.join(", ")
         ),
         observed_at,
-    )
+    );
+    check.owner_link = Some(ProjectCheckOwnerLink::Declaration(toolchain.source_path.clone()));
+    check
 }
 
 pub fn collect_development(
@@ -6475,6 +6488,10 @@ fn development_cargo_dependency_checks(
                 observed_at,
             );
             check.historical = !current;
+            check.owner_link = dependency
+                .declaration_manifest
+                .clone()
+                .map(ProjectCheckOwnerLink::Declaration);
             checks.push(check);
         }
         total += 1;
@@ -6740,6 +6757,7 @@ fn copper_snapshot_checks(
             ));
         }
         check.historical = !current;
+        check.owner_link = Some(ProjectCheckOwnerLink::Declaration(failure.manifest_path.clone()));
         checks.push(check);
     }
     append_collector_coverage(
@@ -6914,6 +6932,16 @@ fn recorded_run_check(
         observed_at,
     );
     check.historical = true;
+    if let Some(run) = run
+        && let [node] = run.scope_node_ids.as_slice()
+    {
+        check.owner_link = Some(ProjectCheckOwnerLink::Test(zed_actions::RecordedTestTarget {
+            provider: provider.provider_id.0.clone(),
+            generation: run.discovery_generation.0,
+            run: run.id.0.clone(),
+            node: node.0.clone(),
+        }));
+    }
     check
 }
 

@@ -132,7 +132,9 @@ pub fn reveal_project_diagnostics(
     ProjectDiagnosticsEditor::deploy(workspace, &Deploy, window, cx);
     let item = workspace.item_of_type::<ProjectDiagnosticsEditor>(cx)?;
     let focus = item.focus_handle(cx);
-    focus.focus(window, cx);
+    if !focus.contains_focused(window, cx) {
+        focus.focus(window, cx);
+    }
     Some(focus)
 }
 
@@ -604,6 +606,11 @@ impl ProjectDiagnosticsEditor {
                 existing.update(cx, |this, cx| this.set_current_source_file(path, cx));
             }
             workspace.activate_item(&existing, true, !is_active, window, cx);
+            if existing.read(cx).section == DiagnosticsSection::Project
+                && let Some(checks) = existing.read(cx).project_checks.clone()
+            {
+                checks.update(cx, |checks, cx| checks.focus_project_check(window, cx));
+            }
         } else {
             let workspace_handle = cx.entity().downgrade();
 
