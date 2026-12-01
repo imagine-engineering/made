@@ -555,10 +555,11 @@ impl ProjectDiagnosticsEditor {
                 .timer(DIAGNOSTICS_UPDATE_DEBOUNCE)
                 .await;
             loop {
-                let Some(path) = this.update(cx, |this, cx| {
+                let Some(path) = this.update_in(cx, |this, window, cx| {
                     let Some(path) = this.paths_to_update.pop_first() else {
                         this.update_excerpts_task = None;
                         this.rebuild_language_findings(cx);
+                        this.reveal_selected_source_excerpt(window, cx);
                         cx.notify();
                         return None;
                     };
@@ -606,10 +607,18 @@ impl ProjectDiagnosticsEditor {
                 existing.update(cx, |this, cx| this.set_current_source_file(path, cx));
             }
             workspace.activate_item(&existing, true, !is_active, window, cx);
-            if existing.read(cx).section == DiagnosticsSection::Project
-                && let Some(checks) = existing.read(cx).project_checks.clone()
-            {
-                checks.update(cx, |checks, cx| checks.focus_project_check(window, cx));
+            match existing.read(cx).section {
+                DiagnosticsSection::Language
+                    if project_diagnostics_preview_available(workspace, cx) =>
+                {
+                    existing.update(cx, |diagnostics, cx| diagnostics.focus_language_tree(window, cx));
+                }
+                DiagnosticsSection::Project | DiagnosticsSection::Security => {
+                    if let Some(checks) = existing.read(cx).project_checks.clone() {
+                        checks.update(cx, |checks, cx| checks.focus_selected_finding(window, cx));
+                    }
+                }
+                _ => {}
             }
         } else {
             let workspace_handle = cx.entity().downgrade();

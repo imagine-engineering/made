@@ -69,6 +69,10 @@ impl FindingsTree {
         self.host.toggle_selected();
     }
 
+    pub(crate) fn keep_selection_visible(&self) {
+        self.host.reveal_selection(ScrollStrategy::Center);
+    }
+
     pub(crate) fn focus(&self, window: &mut Window, cx: &mut App) {
         self.focus.focus(window, cx);
     }
@@ -76,6 +80,11 @@ impl FindingsTree {
     #[cfg(test)]
     pub(crate) fn focus_handle(&self) -> FocusHandle {
         self.focus.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scroll_offset(&self) -> gpui::Pixels {
+        self.host.scroll_handle().0.borrow().base_handle.offset().y
     }
 
     pub(crate) fn key(&mut self, event: &KeyDownEvent) -> TreeKey {

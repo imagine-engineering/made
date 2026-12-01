@@ -29,6 +29,7 @@ pub(crate) struct LanguageFindings {
     current_only: bool,
     wide: bool,
     show_details: bool,
+    show_source_excerpt: bool,
     project_tree: FindingsTree,
     file_tree: FindingsTree,
     findings: HashMap<LanguageToolNodeId, LanguageFinding>,
@@ -43,6 +44,7 @@ impl LanguageFindings {
             current_only: false,
             wide: false,
             show_details: true,
+            show_source_excerpt: false,
             project_tree: FindingsTree::new(cx.focus_handle()),
             file_tree: FindingsTree::new(cx.focus_handle()),
             findings: HashMap::default(),
@@ -57,6 +59,10 @@ impl LanguageFindings {
         } else {
             &self.project_tree
         }
+    }
+
+    fn selected_finding(&self) -> Option<&LanguageFinding> {
+        self.tree().selected().and_then(|id| self.findings.get(id))
     }
 
     fn tree_mut(&mut self) -> &mut FindingsTree {
@@ -199,6 +205,7 @@ impl ProjectDiagnosticsEditor {
     ) {
         let state = &mut self.language_findings;
         state.navigation_error = None;
+        let previous_selection = state.tree().selected().cloned();
         let activate = match action {
             TreeAction::Click(id, clicks) => {
                 state.tree_mut().select(id.clone());
@@ -223,18 +230,41 @@ impl ProjectDiagnosticsEditor {
             }
         };
         if activate {
-            if let Some(finding) = state
-                .tree()
-                .selected()
-                .and_then(|id| state.findings.get(id))
-                .cloned()
-            {
+            if let Some(finding) = state.selected_finding().cloned() {
                 self.open_language_finding(finding, window, cx);
             } else {
                 self.language_findings.tree_mut().activate_branch();
             }
+        } else if state.tree().selected() != previous_selection.as_ref() {
+            self.reveal_selected_source_excerpt(window, cx);
         }
         cx.notify();
+    }
+
+    pub(crate) fn reveal_selected_source_excerpt(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.language_findings.show_source_excerpt {
+            return;
+        }
+        let Some(finding) = self.language_findings.selected_finding() else {
+            return;
+        };
+        let snapshot = self.multibuffer.read(cx).snapshot(cx);
+        let Some(range) = snapshot.buffer_anchor_range_to_anchor_range(finding.range.clone())
+        else {
+            return;
+        };
+        self.editor.update(cx, |editor, cx| {
+            editor.change_selections(
+                SelectionEffects::scroll(Autoscroll::center()),
+                window,
+                cx,
+                |selections| selections.select_anchor_ranges([range]),
+            );
+        });
     }
 
     fn open_language_finding(
@@ -291,11 +321,8 @@ impl ProjectDiagnosticsEditor {
 
     pub(crate) fn render_language_findings(&self, cx: &mut Context<Self>) -> AnyElement {
         let state = &self.language_findings;
-        let selected = state
-            .tree()
-            .selected()
-            .and_then(|id| state.findings.get(id))
-            .cloned();
+        let selected = state.selected_finding();
+        let show_source_excerpt = state.show_source_excerpt;
         let current_only = state.current_only;
         let wide = state.wide;
         let has_current_file = state.current_file.is_some();
@@ -326,58 +353,91 @@ impl ProjectDiagnosticsEditor {
             cx.listener(Self::language_tree_action),
         );
         let details_open = state.show_details;
-        let details = selected.map(|finding| {
-            let source = finding
-                .diagnostic
-                .source
-                .as_deref()
-                .unwrap_or("Language server");
-            let open = finding.clone();
-            v_flex()
-                .id("language-finding-detail")
-                .min_w_0()
-                .overflow_y_scroll()
-                .p_2()
-                .gap_2()
-                .child(
-                    h_flex()
-                        .min_w_0()
-                        .flex_wrap()
-                        .gap_2()
-                        .justify_between()
-                        .child(
-                            Label::new(format!(
-                                "{}:{}",
-                                finding.path.path.as_unix_str(),
-                                finding.line
-                            ))
-                            .color(Color::Muted)
-                            .size(LabelSize::Small),
-                        )
-                        .child(
-                            Button::new("open-diagnostic-source", "Open source")
-                                .size(ButtonSize::Compact)
-                                .tab_index(0_isize)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_language_finding(open.clone(), window, cx)
-                                })),
-                        ),
-                )
-                .child(Label::new(finding.diagnostic.message.clone()))
-                .child(
-                    Label::new(format!(
-                        "{source} · {}",
-                        if finding.diagnostic.is_disk_based {
-                            "Saved-file observation"
-                        } else {
-                            "Editor observation"
-                        }
-                    ))
-                    .size(LabelSize::Small)
-                    .color(Color::Muted),
-                )
-                .into_any_element()
-        });
+        let details =
+            selected.map(|finding| {
+                let source = finding
+                    .diagnostic
+                    .source
+                    .as_deref()
+                    .unwrap_or("Language server");
+                let open = finding.clone();
+                v_flex()
+                    .id("language-finding-detail")
+                    .min_w_0()
+                    .overflow_y_scroll()
+                    .p_2()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .min_w_0()
+                            .flex_wrap()
+                            .gap_2()
+                            .justify_between()
+                            .child(
+                                Label::new(format!(
+                                    "{}:{}",
+                                    finding.path.path.as_unix_str(),
+                                    finding.line
+                                ))
+                                .color(Color::Muted)
+                                .size(LabelSize::Small),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .flex_wrap()
+                                    .child(
+                                        Button::new("open-diagnostic-source", "Open source")
+                                            .size(ButtonSize::Compact)
+                                            .tab_index(0_isize)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.open_language_finding(open.clone(), window, cx)
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .debug_selector(|| {
+                                                "toggle-diagnostic-source-excerpt".into()
+                                            })
+                                            .child(
+                                                Button::new(
+                                                    "toggle-diagnostic-source-excerpt",
+                                                    if show_source_excerpt {
+                                                        "Hide source excerpt"
+                                                    } else {
+                                                        "Show source excerpt"
+                                                    },
+                                                )
+                                                .size(ButtonSize::Compact)
+                                                .tab_index(0_isize)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.language_findings.show_source_excerpt =
+                                                        !this.language_findings.show_source_excerpt;
+                                                    this.reveal_selected_source_excerpt(window, cx);
+                                                    this.language_findings
+                                                        .tree()
+                                                        .keep_selection_visible();
+                                                    cx.notify();
+                                                })),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .child(Label::new(finding.diagnostic.message.clone()))
+                    .child(
+                        Label::new(format!(
+                            "{source} · {}",
+                            if finding.diagnostic.is_disk_based {
+                                "Saved-file observation"
+                            } else {
+                                "Editor observation"
+                            }
+                        ))
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                    )
+                    .into_any_element()
+            });
         let has_details = details.is_some();
         let entity = cx.weak_entity();
         v_flex()
@@ -420,6 +480,7 @@ impl ProjectDiagnosticsEditor {
                                     .tab_index(0_isize)
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.language_findings.current_only = current;
+                                        this.reveal_selected_source_excerpt(window, cx);
                                         this.focus_language_tree(window, cx);
                                         cx.notify();
                                     }))
@@ -485,6 +546,224 @@ impl ProjectDiagnosticsEditor {
                         )
                     }),
             )
+            .when_some(selected.filter(|_| show_source_excerpt), |body, finding| {
+                let location = format!("{}:{}", finding.path.path.as_unix_str(), finding.line);
+                let available = self
+                    .multibuffer
+                    .read(cx)
+                    .snapshot(cx)
+                    .buffer_anchor_range_to_anchor_range(finding.range.clone())
+                    .is_some();
+                body.child(
+                    v_flex()
+                        .id("diagnostic-source-excerpt")
+                        .debug_selector(|| "diagnostic-source-excerpt".into())
+                        .aria_label("Source excerpt")
+                        .h(px(260.))
+                        .max_h(relative(0.4))
+                        .min_w_0()
+                        .flex_shrink_0()
+                        .border_t_1()
+                        .border_color(cx.theme().colors().border)
+                        .child(
+                            h_flex()
+                                .px_2()
+                                .py_1()
+                                .gap_2()
+                                .child(Label::new("Source excerpt").size(LabelSize::Small))
+                                .child(
+                                    Label::new(location)
+                                        .size(LabelSize::Small)
+                                        .color(Color::Muted)
+                                        .truncate(),
+                                ),
+                        )
+                        .when(available, |pane| {
+                            pane.child(
+                                div()
+                                    .relative()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .child(div().absolute().inset_0().child(self.editor.clone())),
+                            )
+                        })
+                        .when(!available, |pane| {
+                            pane.child(
+                                Label::new("The excerpt is unavailable for this range")
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted),
+                            )
+                        }),
+                )
+            })
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DIAGNOSTICS_UPDATE_DEBOUNCE, Deploy, ToggleDiagnosticsRefresh, diagnostics_tests};
+    use gpui::{Modifiers, TestAppContext, VisualTestContext, size};
+    use language::DiagnosticSourceKind;
+    use std::time::Duration;
+    use util::path;
+    use workspace::MultiWorkspace;
+
+    #[gpui::test]
+    async fn diagnostics_source_excerpt_keeps_the_finding_and_exact_range(cx: &mut TestAppContext) {
+        diagnostics_tests::init_test(cx);
+        cx.update(|cx| {
+            feature_flags::FeatureFlagStore::init(cx);
+            cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+                store
+                    .set_user_settings(
+                        r#"{"feature_flags":{"project-diagnostics-preview":"on"}}"#,
+                        cx,
+                    )
+                    .expect("Enable Diagnostics preview");
+            });
+        });
+        let filesystem = project::FakeFs::new(cx.executor());
+        let source = (0..48)
+            .map(|line| format!("value_{line}\n"))
+            .collect::<String>();
+        filesystem
+            .insert_tree(path!("/sample"), serde_json::json!({ "source.rs": source }))
+            .await;
+        let project = project::Project::test(filesystem, [path!("/sample").as_ref()], cx).await;
+        let store = project.read_with(cx, |project, _| project.lsp_store());
+        store.update(cx, |store, cx| {
+            store
+                .update_diagnostics(
+                    lsp::LanguageServerId(0),
+                    lsp::PublishDiagnosticsParams {
+                        uri: lsp::Uri::from_file_path(path!("/sample/source.rs"))
+                            .expect("Source URI"),
+                        diagnostics: (0..48)
+                            .map(|line| lsp::Diagnostic {
+                                range: lsp::Range::new(
+                                    lsp::Position::new(line, 0),
+                                    lsp::Position::new(line, 5),
+                                ),
+                                severity: Some(lsp::DiagnosticSeverity::ERROR),
+                                message: format!("Sample diagnostic {line}"),
+                                ..Default::default()
+                            })
+                            .collect(),
+                        version: None,
+                    },
+                    None,
+                    DiagnosticSourceKind::Pushed,
+                    &[],
+                    cx,
+                )
+                .expect("Publish fixture diagnostics");
+        });
+
+        let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = window
+            .read_with(cx, |container, _| container.workspace().clone())
+            .expect("Workspace");
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        visual.simulate_resize(size(px(610.), px(610.)));
+        visual.dispatch_action(Deploy);
+        visual
+            .executor()
+            .advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE + Duration::from_millis(10));
+        visual.run_until_parked();
+        let diagnostics = workspace.read_with(&visual, |workspace, cx| {
+            workspace
+                .item_of_type::<ProjectDiagnosticsEditor>(cx)
+                .expect("Project Diagnostics")
+        });
+        visual.refresh().expect("Render the findings tree");
+        assert!(visual.debug_bounds("diagnostic-source-excerpt").is_none());
+        visual.simulate_keystrokes("end");
+        visual.refresh().expect("Scroll to the last finding");
+        let row_id = diagnostics.read_with(&visual, |diagnostics, _| {
+            diagnostics
+                .language_findings
+                .tree()
+                .selected()
+                .expect("Selected finding")
+                .0
+                .clone()
+        });
+        let toggle = visual
+            .debug_bounds("toggle-diagnostic-source-excerpt")
+            .expect("Show source excerpt");
+        visual.simulate_click(toggle.center(), Modifiers::default());
+        visual.refresh().expect("Render the optional excerpt");
+        assert!(visual.debug_bounds("diagnostic-source-excerpt").is_some());
+
+        diagnostics.read_with(&visual, |diagnostics, cx| {
+            let finding = diagnostics
+                .language_findings
+                .selected_finding()
+                .expect("The same finding remains selected");
+            assert_eq!(finding.line, 48);
+            let editor = diagnostics.editor.read(cx);
+            let selection = editor.selections.newest_anchor();
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            let (start, buffer) = snapshot
+                .anchor_to_buffer_anchor(selection.start)
+                .expect("Selected excerpt start");
+            let (end, _) = snapshot
+                .anchor_to_buffer_anchor(selection.end)
+                .expect("Selected excerpt end");
+            assert_eq!(
+                (start..end).to_point(buffer),
+                finding.range.to_point(buffer)
+            );
+        });
+
+        diagnostics.update_in(&mut visual, |diagnostics, window, cx| {
+            diagnostics.focus_language_tree(window, cx)
+        });
+        let scroll_before = diagnostics.read_with(&visual, |diagnostics, _| {
+            diagnostics.language_findings.tree().scroll_offset()
+        });
+        assert_ne!(scroll_before, px(0.));
+        visual.simulate_keystrokes("enter");
+        visual.run_until_parked();
+        workspace.read_with(&visual, |workspace, cx| {
+            let source = workspace
+                .active_item_as::<Editor>(cx)
+                .expect("Source editor");
+            let source = source.read(cx);
+            let snapshot = source.buffer().read(cx).snapshot(cx);
+            let selection = source.selections.newest_anchor();
+            let (start, buffer) = snapshot
+                .anchor_to_buffer_anchor(selection.start)
+                .expect("Source selection start");
+            let (end, _) = snapshot
+                .anchor_to_buffer_anchor(selection.end)
+                .expect("Source selection end");
+            assert_eq!(
+                (start..end).to_point(buffer),
+                language::Point::new(47, 0)..language::Point::new(47, 5)
+            );
+        });
+        visual.dispatch_action(Deploy);
+        visual.dispatch_action(ToggleDiagnosticsRefresh);
+        visual
+            .executor()
+            .advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE + Duration::from_millis(10));
+        visual.run_until_parked();
+        visual
+            .refresh()
+            .expect("Render refreshed findings and excerpt");
+        let focus = diagnostics.read_with(&visual, |diagnostics, _| {
+            let tree = diagnostics.language_findings.tree();
+            assert_eq!(tree.scroll_offset(), scroll_before);
+            assert_eq!(
+                tree.selected().map(|id| id.0.as_str()),
+                Some(row_id.as_str())
+            );
+            assert!(diagnostics.language_findings.show_source_excerpt);
+            tree.focus_handle()
+        });
+        assert!(visual.update(|window, _| focus.is_focused(window)));
     }
 }

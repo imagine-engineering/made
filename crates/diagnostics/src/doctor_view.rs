@@ -8293,8 +8293,12 @@ impl DoctorView {
         }
     }
 
-    pub(crate) fn focus_project_check(&self, window: &mut Window, cx: &mut App) {
-        if self.selected_project_check.is_some() {
+    pub(crate) fn focus_selected_finding(&self, window: &mut Window, cx: &mut App) {
+        if self.show_security {
+            if self.security_findings.selected().is_some() {
+                self.security_findings.focus(window, cx);
+            }
+        } else if self.selected_project_check.is_some() {
             self.project_findings.focus(window, cx);
         }
     }
