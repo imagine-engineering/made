@@ -168,7 +168,6 @@ impl ProjectDiagnosticsEditor {
                 continue;
             }
             let file_id = LanguageToolNodeId(file_key);
-            suffixes.insert(file_id.clone(), children.len().to_string());
             let file_path = path.path.as_std_path();
             let file_name = file_path
                 .file_name()
@@ -181,6 +180,7 @@ impl ProjectDiagnosticsEditor {
             let mut root = node(file_id, file_name, directory, IconName::FileCode, children);
             let count = root.children.len();
             let noun = if count == 1 { "finding" } else { "findings" };
+            suffixes.insert(root.id.clone(), format!("{count} {noun}"));
             root.accessibility_label
                 .push_str(&format!(", {count} {noun}"));
             if self.language_findings.current_file.as_ref() == Some(&path) {
@@ -337,6 +337,8 @@ impl ProjectDiagnosticsEditor {
                     (errors, warnings + 1)
                 }
             });
+        let count = errors + warnings;
+        let finding_label = if count == 1 { "finding" } else { "findings" };
         let error_label = if errors == 1 { "error" } else { "errors" };
         let warning_label = if warnings == 1 { "warning" } else { "warnings" };
         let suffixes = state.suffixes.clone();
@@ -349,10 +351,20 @@ impl ProjectDiagnosticsEditor {
                         .size(LabelSize::Small)
                         .into_any_element()
                 })
-            }),
+            })
+            .inline_row_end(),
             cx.listener(Self::language_tree_action),
         );
         let details_open = state.show_details;
+        let open_source = |id, finding: LanguageFinding, cx: &Context<Self>| {
+            Button::new(id, "Open source")
+                .style(ButtonStyle::Filled)
+                .size(ButtonSize::Compact)
+                .tab_index(0_isize)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_language_finding(finding.clone(), window, cx)
+                }))
+        };
         let details =
             selected.map(|finding| {
                 let source = finding
@@ -360,7 +372,6 @@ impl ProjectDiagnosticsEditor {
                     .source
                     .as_deref()
                     .unwrap_or("Language server");
-                let open = finding.clone();
                 v_flex()
                     .id("language-finding-detail")
                     .min_w_0()
@@ -386,14 +397,13 @@ impl ProjectDiagnosticsEditor {
                                 h_flex()
                                     .gap_1()
                                     .flex_wrap()
-                                    .child(
-                                        Button::new("open-diagnostic-source", "Open source")
-                                            .size(ButtonSize::Compact)
-                                            .tab_index(0_isize)
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.open_language_finding(open.clone(), window, cx)
-                                            })),
-                                    )
+                                    .when(wide, |actions| {
+                                        actions.child(open_source(
+                                            "open-diagnostic-source",
+                                            finding.clone(),
+                                            cx,
+                                        ))
+                                    })
                                     .child(
                                         div()
                                             .debug_selector(|| {
@@ -488,7 +498,7 @@ impl ProjectDiagnosticsEditor {
                     )
                     .child(
                         Label::new(format!(
-                            "{errors} {error_label} · {warnings} {warning_label}"
+                            "{count} {finding_label} · {errors} {error_label} · {warnings} {warning_label}"
                         ))
                         .size(LabelSize::Small)
                         .color(Color::Muted),
@@ -501,22 +511,13 @@ impl ProjectDiagnosticsEditor {
                                     .truncate(),
                             )
                         })
-                    }),
-            )
-            .when_some(state.navigation_error.as_ref(), |view, error| {
-                view.child(Label::new(error.clone()).color(Color::Error))
-            })
-            .when(errors + warnings == 0, |view| {
-                view.child(Label::new("No problems in the selected scope").color(Color::Muted))
-            })
-            .child(
-                v_flex()
-                    .when(wide, |body| body.flex_row())
-                    .min_h_0()
-                    .flex_1()
-                    .child(v_flex().flex_1().min_h_0().min_w_0().child(tree))
-                    .when(!wide && has_details, |body| {
-                        body.child(
+                    })
+                    .when(!wide && has_details, |scope| {
+                        scope.child(div().flex_1()).children(
+                            selected.cloned().map(|finding| {
+                                open_source("open-diagnostic-source-narrow", finding, cx)
+                            })
+                        ).child(
                             Button::new(
                                 "toggle-language-finding-detail",
                                 if details_open {
@@ -533,7 +534,20 @@ impl ProjectDiagnosticsEditor {
                                 cx.notify();
                             })),
                         )
-                    })
+                    }),
+            )
+            .when_some(state.navigation_error.as_ref(), |view, error| {
+                view.child(Label::new(error.clone()).color(Color::Error))
+            })
+            .when(errors + warnings == 0, |view| {
+                view.child(Label::new("No problems in the selected scope").color(Color::Muted))
+            })
+            .child(
+                v_flex()
+                    .when(wide, |body| body.flex_row())
+                    .min_h_0()
+                    .flex_1()
+                    .child(v_flex().flex_1().min_h_0().min_w_0().child(tree))
                     .when_some(details.filter(|_| wide || details_open), |body, details| {
                         body.child(
                             v_flex()

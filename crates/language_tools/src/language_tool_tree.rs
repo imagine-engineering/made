@@ -107,9 +107,11 @@ impl From<UniformListScrollHandle> for LanguageToolTreeScrollHandle {
     }
 }
 
-fn inline_row_text(row: &LanguageToolRow, cx: &App) -> impl IntoElement {
-    h_flex()
-        .flex_1()
+fn inline_row_text(row: &LanguageToolRow, suffix: Option<AnyElement>, cx: &App) -> AnyElement {
+    let has_suffix = suffix.is_some();
+    let text = h_flex()
+        .when(has_suffix, |text| text.flex_initial())
+        .when(!has_suffix, |text| text.flex_1())
         .min_w_0()
         .gap_1()
         .child(
@@ -130,14 +132,26 @@ fn inline_row_text(row: &LanguageToolRow, cx: &App) -> impl IntoElement {
                 div()
                     .id("language-tool-row-detail")
                     .debug_selector(|| format!("{}:detail", row.id.0))
-                    .flex_1()
+                    .when(has_suffix, |detail| detail.flex_initial())
+                    .when(!has_suffix, |detail| detail.flex_1())
                     .min_w_0()
                     .truncate()
                     .text_color(cx.theme().colors().text_muted)
                     .tooltip(Tooltip::text(secondary))
                     .child(preview),
             )
-        })
+        });
+    if let Some(suffix) = suffix {
+        h_flex()
+            .flex_1()
+            .min_w_0()
+            .gap_1()
+            .child(text)
+            .child(h_flex().flex_shrink_0().child(suffix))
+            .into_any_element()
+    } else {
+        text.into_any_element()
+    }
 }
 
 type RenderRowEnd = Box<dyn Fn(&LanguageToolRow) -> Option<AnyElement>>;
@@ -148,6 +162,7 @@ type PreserveLabelEnd = Box<dyn Fn(&LanguageToolRow) -> bool>;
 pub struct LanguageToolTreeOptions {
     status_message: Option<String>,
     row_end: Option<RenderRowEnd>,
+    inline_row_end: bool,
     indent_limit: Option<Pixels>,
     preserve_label_end: Option<PreserveLabelEnd>,
     icon_color: Option<IconColor>,
@@ -164,6 +179,11 @@ impl LanguageToolTreeOptions {
             indent_limit: indent_limit.into(),
             ..Self::default()
         }
+    }
+
+    pub fn inline_row_end(mut self) -> Self {
+        self.inline_row_end = true;
+        self
     }
 
     pub fn preserve_compact_label_end(
@@ -206,6 +226,7 @@ pub fn language_tool_tree(
     let LanguageToolTreeOptions {
         status_message,
         row_end,
+        inline_row_end,
         indent_limit,
         preserve_label_end,
         icon_color,
@@ -227,7 +248,13 @@ pub fn language_tool_tree(
         let is_selected = selected.as_ref() == Some(&row.id);
         let indent = px((row.level.saturating_sub(1) * 16) as f32);
         let indent = indent_limit.map_or(indent, |limit| indent.min(limit));
-        let text = if compact && !compact_secondary_labels {
+        let mut row_end = row_end.as_ref().and_then(|render| render(row));
+        let inline_suffix = (inline_row_end && !wrapped)
+            .then(|| row_end.take())
+            .flatten();
+        let text = if let Some(suffix) = inline_suffix {
+            inline_row_text(row, Some(suffix), cx)
+        } else if compact && !compact_secondary_labels {
             div()
                 .flex_1()
                 .min_w_0()
@@ -255,7 +282,7 @@ pub fn language_tool_tree(
                 })
                 .into_any_element()
         } else {
-            inline_row_text(row, cx).into_any_element()
+            inline_row_text(row, None, cx)
         };
         let disclosure = h_flex().w_7().flex_shrink_0().justify_center();
         let disclosure = disclosure.when(row.is_branch, |slot| {
@@ -311,7 +338,7 @@ pub fn language_tool_tree(
                 })
             })
             .child(text)
-            .children(row_end.as_ref().and_then(|render| render(row)))
+            .children(row_end)
             .on_click(move |event, window, cx| {
                 on_click(click_id.clone(), event.click_count(), window, cx)
             })

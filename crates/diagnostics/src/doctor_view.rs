@@ -961,7 +961,7 @@ impl DoctorView {
             self.error = None;
             self.select_dependency_instance(index);
             if self.project_checks {
-                self.rebuild_security_findings();
+                self.rebuild_security_findings(cx);
                 if let Some((id, _)) = self.security_targets.iter().find(|(_, target)| {
                     matches!(target, SecurityFindingTarget::Dependency(candidate) if *candidate == index)
                 }) {
@@ -8962,7 +8962,7 @@ impl DoctorView {
         cx.notify();
     }
 
-    fn rebuild_security_findings(&mut self) {
+    fn rebuild_security_findings(&mut self, _cx: &App) {
         let mut roots = Vec::new();
         let mut targets = std::collections::HashMap::new();
         for (report_index, report) in self.source_results.iter().enumerate() {
@@ -9052,10 +9052,11 @@ impl DoctorView {
                 .map(|package| package.name.as_str()).unwrap_or("Resolved dependencies");
             let id = LanguageToolNodeId(format!("dependency-module:{}", scope.unwrap_or(module)));
             targets.insert(id.clone(), SecurityFindingTarget::Module);
-            if !packages.is_empty() {
-                roots.push(node(id, scope.unwrap_or(module).to_owned(),
-                    Some(format!("{} resolved", packages.len())), IconName::Folder, packages));
-            }
+            roots.push(node(id, scope.unwrap_or(module).to_owned(),
+                Some(match self.security_advisory_summary(_cx) {
+                    Some(summary) => format!("{summary} · {} resolved", packages.len()),
+                    None => format!("{} resolved", packages.len()),
+                }), IconName::Folder, packages));
         }
         self.security_targets = targets;
         self.security_findings.replace(roots);
@@ -9174,7 +9175,7 @@ impl DoctorView {
                     .child(Label::new(format!("Affected: {}", finding.evidence.affected_versions.as_str())))
                     .child(self.security_instance_action(finding.node, cx))
                     .child(Label::new(finding.source_url.clone()).color(Color::Muted))
-                    .when(self.security.scan.is_none(), |detail| {
+                    .when(self.advisory_scan_is_stale(cx), |detail| {
                         detail.child(Label::new("Stale · Audit the current advisory revision").color(Color::Warning))
                     })
                     .child(muted(format!("Observed {} · {:?} coverage · download freshness at observation: {:?}",
@@ -9279,40 +9280,52 @@ impl DoctorView {
             })
     }
 
-    fn security_overview(&self, cx: &App) -> String {
+    #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
+    fn advisory_scan_is_stale(&self, cx: &App) -> bool {
+        use crate::doctor_dependencies::AdvisoryFreshness;
+        let (download, publication) = self.security.advisory_freshness();
+        self.security.scan.is_none()
+            || download.is_some_and(|freshness| freshness != AdvisoryFreshness::Fresh)
+            || publication.is_some_and(|freshness| freshness != AdvisoryFreshness::Fresh)
+            || self.security.projection.as_ref().is_none_or(|projection| {
+                projection.revalidate(&self.project, cx).is_err()
+            })
+    }
+
+    #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
+    fn security_advisory_summary(&self, cx: &App) -> Option<String> {
+        use crate::doctor_dependencies::DependencyCoverage;
+        let scan = self.security.scan.as_ref().or(self.security.historical_scan.as_ref())?;
+        let coverage = match scan.coverage {
+            DependencyCoverage::Complete => "Complete coverage",
+            DependencyCoverage::Partial => "Partial coverage",
+            DependencyCoverage::Unavailable => "Coverage unavailable",
+            DependencyCoverage::Unsupported => "Unsupported coverage",
+        };
+        let count = scan.findings.len();
+        let noun = if count == 1 { "advisory observation" } else { "advisory observations" };
+        let freshness = if self.advisory_scan_is_stale(cx) { " · Stale" } else { "" };
+        Some(format!("{coverage}{freshness} · {count} {noun}"))
+    }
+
+    fn security_overview(&self, _cx: &App) -> Option<&'static str> {
         #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
         {
-            use crate::doctor_dependencies::{AdvisoryFreshness, DependencyCoverage};
-            if let Some(scan) = self.security.scan.as_ref().or(self.security.historical_scan.as_ref()) {
-                let (download, publication) = self.security.advisory_freshness();
-                let stale = self.security.scan.is_none()
-                    || matches!(download, Some(freshness) if freshness != AdvisoryFreshness::Fresh)
-                    || matches!(publication, Some(freshness) if freshness != AdvisoryFreshness::Fresh)
-                    || self.security.projection.as_ref().is_none_or(|projection| projection.revalidate(&self.project, cx).is_err());
-                let count = scan.findings.len();
-                let noun = if count == 1 { "observation" } else { "observations" };
-                return format!("{count} advisory {noun} · {}{}",
-                    match scan.coverage {
-                        DependencyCoverage::Complete => "Complete coverage",
-                        DependencyCoverage::Partial => "Partial coverage",
-                        DependencyCoverage::Unavailable => "Coverage unavailable",
-                        DependencyCoverage::Unsupported => "Unsupported coverage",
-                    },
-                    if stale { " · Stale" } else { "" });
-            }
             if self.security.projection.is_some() {
-                return "Dependency audit not run · Inventory available".into();
+                if self.security.scan.is_some() || self.security.historical_scan.is_some() {
+                    return None;
+                }
+                return Some("Dependency audit not run · Inventory available");
             }
-            if !self.project.read(cx).is_local() {
-                return "Dependency audit unsupported on this host".into();
+            if !self.project.read(_cx).is_local() {
+                return Some("Dependency audit unsupported on this host");
             }
         }
-        let _ = cx;
-        "Dependency audit not run".into()
+        Some("Dependency audit not run")
     }
 
     fn security_findings_view(&mut self, roots: Vec<(WorktreeId, String)>, cx: &mut Context<Self>) -> gpui::AnyElement {
-        self.rebuild_security_findings();
+        self.rebuild_security_findings(cx);
         let busy = self.is_busy();
         let wide = self.findings_wide;
         let entity = cx.weak_entity();
@@ -9334,7 +9347,9 @@ impl DoctorView {
                         if Some(id) != view.selected_worktree { view.select_worktree(id, cx); }
                     }))
             })))
-            .child(Label::new(overview).size(LabelSize::Small).color(Color::Muted))
+            .when_some(overview, |bar, overview| {
+                bar.child(Label::new(overview).size(LabelSize::Small).color(Color::Muted))
+            })
             .child(h_flex().flex_1())
             .when(self.report.is_none(), |bar| bar.child(
                 Button::new("security-collect-readiness", "Collect project checks")
@@ -9378,7 +9393,9 @@ impl DoctorView {
                 view.child(h_flex().id("security-operation").role(gpui::Role::Status)
                     .aria_label("Security operation").aria_value(status.to_owned())
                     .gap_1().px_2().py_1().border_b_1().border_color(cx.theme().colors().border)
-                    .child(Label::new(status.to_owned()).truncate()).child(h_flex().flex_1())
+                    .child(div().id("security-operation-progress").flex_1().min_w_0()
+                        .tooltip(ui::Tooltip::text(status.to_owned()))
+                        .child(Label::new(status.to_owned()).truncate()))
                     .child(Button::new("cancel-project-security-operation", "Cancel")
                         .size(ButtonSize::Compact).tab_index(0_isize)
                         .on_click(cx.listener(|view, _, _, cx| {
