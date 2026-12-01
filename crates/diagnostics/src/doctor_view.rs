@@ -3165,6 +3165,27 @@ pub struct DoctorView {
     _subscriptions: Vec<Subscription>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ProjectHealthAuthority {
+    host: DoctorExecutionHost,
+    connection: Option<gpui::EntityId>,
+    trusted: Option<bool>,
+    read_only: bool,
+    isolated_recipe_test: bool,
+}
+
+impl ProjectHealthAuthority {
+    fn capture(project: &Project, observation: &project::DoctorProjectObservation) -> Self {
+        Self {
+            host: observation.host,
+            connection: project.remote_client().map(|client| client.entity_id()),
+            trusted: observation.trusted,
+            read_only: observation.read_only,
+            isolated_recipe_test: observation.isolated_recipe_test,
+        }
+    }
+}
+
 impl DoctorView {
     pub fn register(workspace: &mut Workspace, _: Option<&mut Window>, _: &mut Context<Workspace>) {
         workspace.register_action(Self::deploy);
@@ -3303,8 +3324,7 @@ impl DoctorView {
             }
             project::Event::WorktreeRemoved(id) if this.selected_worktree == Some(*id) => {
                 this.selected_worktree = None;
-                this.invalidate_source_authority(cx);
-                this.invalidate(cx);
+                this.interrupt_project_health(cx);
             }
             project::Event::WorktreeUpdatedEntries(id, _)
                 if this.selected_worktree == Some(*id)
@@ -3322,10 +3342,7 @@ impl DoctorView {
                 cx.notify()
             }
             project::Event::DisconnectedFromRemote { .. }
-            | project::Event::DisconnectedFromHost => {
-                this.invalidate_source_authority(cx);
-                this.invalidate(cx);
-            }
+            | project::Event::DisconnectedFromHost => this.interrupt_project_health(cx),
             _ => cx.notify(),
         })];
         let mut subscriptions = subscriptions;
@@ -3654,6 +3671,21 @@ impl DoctorView {
         cx.notify();
     }
 
+    fn reset_check_collection(&mut self, cx: &mut Context<Self>) {
+        let retained = self
+            .project_checks
+            .then(|| self.report.take().or_else(|| self.retained_project_report.take()))
+            .flatten();
+        self.invalidate(cx);
+        self.retained_project_report = retained;
+    }
+
+    fn interrupt_project_health(&mut self, cx: &mut Context<Self>) {
+        self.invalidate_source_authority(cx);
+        self.reset_check_collection(cx);
+        cx.emit(DoctorEvidenceUpdated);
+    }
+
     fn select_worktree(&mut self, worktree: WorktreeId, cx: &mut Context<Self>) {
         if self
             .project
@@ -3747,13 +3779,12 @@ impl DoctorView {
             cx.notify();
             return;
         };
-        let retained = if self.project_checks {
-            self.report.take().or_else(|| self.retained_project_report.take())
-        } else {
-            None
-        };
-        self.invalidate(cx);
-        self.retained_project_report = retained;
+        if self.project_checks && self.project.read(cx).is_disconnected(cx) {
+            self.error = Some(DiagnosticText::new("Reconnect the selected project host to collect current checks"));
+            cx.notify();
+            return;
+        }
+        self.reset_check_collection(cx);
         self.collection_revision = cx
             .try_global::<settings::SettingsStore>()
             .and_then(|store| store.observed_revision());
@@ -3772,6 +3803,7 @@ impl DoctorView {
         };
         let owner = self.project.read(cx);
         let observation = owner.doctor_observation(directory.worktree_id, cx);
+        let authority = ProjectHealthAuthority::capture(owner, &observation);
         let roots: Vec<_> = owner
             .visible_worktrees(cx)
             .map(|root| root.read(cx).root_name_str().to_owned())
@@ -3874,33 +3906,66 @@ impl DoctorView {
             }
             .await;
             if let Err(error) = this.update(cx, |this, cx| {
-                if this.generation != generation || this.directory(cx).as_ref() != Some(&directory)
-                {
-                    return;
-                }
-                this.collection = None;
-                match result {
-                    Ok(report) => {
-                        this.report = Some(report);
-                        this.retained_project_report = None;
-                        #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
-                        if this.project_checks && this.show_security && this.audit_selection.is_some() {
-                            this.inspect_dependencies(cx);
-                        }
-                    }
-                    Err(error) => {
-                        this.collection_failed = true;
-                        this.error = Some(DiagnosticText::new(error.to_string()));
-                    }
-                }
-                cx.emit(DoctorEvidenceUpdated);
-                cx.notify();
+                this.finish_check_collection(&directory, generation, authority, result, cx);
             }) {
                 log::debug!("Doctor view closed during collection: {error}");
             }
         }));
         cx.emit(DoctorEvidenceUpdated);
         cx.notify();
+    }
+
+    fn finish_check_collection(
+        &mut self,
+        directory: &ProjectPath,
+        generation: u64,
+        authority: ProjectHealthAuthority,
+        result: anyhow::Result<DoctorReport>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.generation != generation || self.directory(cx).as_ref() != Some(directory) {
+            return;
+        }
+        self.collection = None;
+        match result {
+            Ok(report) if !self.project_checks || self.check_authority_matches(directory, authority, cx) => {
+                self.report = Some(report);
+                self.retained_project_report = None;
+                #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
+                if self.project_checks && self.show_security && self.audit_selection.is_some() {
+                    self.inspect_dependencies(cx);
+                }
+            }
+            Ok(_) => {
+                self.collection_failed = true;
+                self.error = Some(DiagnosticText::new(
+                    "Project authority or inputs changed during collection. Collect checks again.",
+                ));
+            }
+            Err(error) => {
+                self.collection_failed = true;
+                self.error = Some(DiagnosticText::new(error.to_string()));
+            }
+        }
+        cx.emit(DoctorEvidenceUpdated);
+        cx.notify();
+    }
+
+    fn check_authority_matches(
+        &self,
+        directory: &ProjectPath,
+        authority: ProjectHealthAuthority,
+        cx: &App,
+    ) -> bool {
+        if self.report_is_stale(cx) {
+            return false;
+        }
+        let project = self.project.read(cx);
+        let observation = project.doctor_observation(directory.worktree_id, cx);
+        observation.worktree_available
+            && observation.host != DoctorExecutionHost::RemoteUnavailable
+            && !project.is_disconnected(cx)
+            && ProjectHealthAuthority::capture(project, &observation) == authority
     }
 
     pub fn conversation_context(&self, cx: &App) -> Option<String> {
@@ -8421,7 +8486,7 @@ impl DoctorView {
                     .child(Label::new(status).size(LabelSize::Small).color(Color::Muted))
                     .child(h_flex().flex_1())
                     .child(Button::new("project-check-collect", "Collect project checks").size(ButtonSize::Compact)
-                        .disabled(busy || self.directory(cx).is_none()).tab_index(0_isize)
+                        .disabled(busy || self.directory(cx).is_none() || self.project.read(cx).is_disconnected(cx)).tab_index(0_isize)
                         .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))))
                     .when(self.collection.is_some(), |bar| bar.child(
                         Button::new("project-check-cancel", "Cancel").size(ButtonSize::Compact).tab_index(0_isize)
@@ -8959,6 +9024,9 @@ impl DoctorView {
                 let report = self.source_results.get(report_index)?;
                 let finding = report.findings.get(index)?;
                 let stale = self.stale_source_paths.contains(&report.path);
+                let recheck_available = self.selected_worktree == Some(report.path.worktree_id)
+                    && self.directory(cx).is_some()
+                    && self.project.read(cx).is_local();
                 detail.child(Label::new(finding.message.clone()).weight(gpui::FontWeight::SEMIBOLD))
                     .child(muted(format!("{}:{} · {}", report.path.path.as_unix_str(), finding.line,
                         if stale { "Stale" } else if report.complete { "Saved-file check" } else { "Partial coverage" })))
@@ -8968,7 +9036,7 @@ impl DoctorView {
                             .size(ButtonSize::Compact).disabled(stale).tab_index(0_isize)
                             .on_click(cx.listener(move |this, _, window, cx| this.open_source_finding(report_index, index, window, cx))))
                         .child(Button::new("recheck-diagnostics-source", "Recheck")
-                            .size(ButtonSize::Compact).disabled(self.is_busy()).tab_index(0_isize)
+                            .size(ButtonSize::Compact).disabled(self.is_busy() || !recheck_available).tab_index(0_isize)
                             .on_click(cx.listener(move |this, _, _, cx| this.check_source(Some((report_index, index)), cx)))))
                     .into_any_element()
             }
@@ -9315,6 +9383,12 @@ impl Render for DoctorView {
                     ""
                 },
                 report.summary()
+            )
+        } else if let Some(report) = &self.retained_project_report {
+            format!(
+                "Stale · {} retained checks from {}",
+                report.checks().len(),
+                report.scope.worktree.as_str()
             )
         } else {
             "Not run — choose Collect checks to read configuration and cached development evidence"
@@ -14600,6 +14674,73 @@ int main(int count, char **arguments) {
                     .expect("Stale context")
                     .contains("Stale")
             );
+        });
+    }
+
+    #[gpui::test]
+    async fn diagnostics_project_health_preserves_the_report_across_authority_changes(
+        cx: &mut TestAppContext,
+    ) {
+        let (project, workspace, window) = fixture(cx, false).await;
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        let view = workspace.update_in(&mut visual, |workspace, window, cx| {
+            let workspace_handle = cx.entity().downgrade();
+            let project = project.clone();
+            let view =
+                cx.new(|cx| DoctorView::new_project_checks(project, workspace_handle, window, cx));
+            workspace.add_item_to_active_pane(Box::new(view.clone()), None, true, window, cx);
+            view
+        });
+        view.update(&mut visual, |view, cx| view.refresh(cx));
+        visual.condition(&view, |view, _| view.collection.is_none()).await;
+        let (directory, previous, authority, interrupted_generation) =
+            view.update(&mut visual, |view, cx| {
+                let previous = view.report.as_ref().expect("Initial owner report").clone();
+                let directory = view.directory(cx).expect("Selected project scope");
+                let project = view.project.read(cx);
+                let observation = project.doctor_observation(directory.worktree_id, cx);
+                let authority = ProjectHealthAuthority::capture(project, &observation);
+                view.reset_check_collection(cx);
+                view.collection = Some(Task::ready(()));
+                (directory, previous, authority, view.generation)
+            });
+
+        project.update(&mut visual, |project, cx| project.disconnected_from_host(cx));
+        visual.run_until_parked();
+        let current_generation = view.update(&mut visual, |view, cx| {
+            assert_eq!(view.retained_project_report.as_ref(), Some(&previous));
+            assert!(view.report.is_none());
+            assert!(view.collection.is_none());
+            view.reset_check_collection(cx);
+            view.collection = Some(Task::ready(()));
+            let mut late = previous.clone();
+            late.generation = interrupted_generation;
+            view.finish_check_collection(&directory, interrupted_generation, authority, Ok(late), cx);
+            assert!(view.collection.is_some(), "Late completion cannot stop the newer collection");
+            assert_eq!(view.retained_project_report.as_ref(), Some(&previous));
+            view.generation
+        });
+
+        let filesystem = project.read_with(&visual, |project, _| project.fs().as_fake());
+        filesystem
+            .insert_tree("/first", serde_json::json!({"keep.txt":"changed fixture input"}))
+            .await;
+        visual.run_until_parked();
+        view.update(&mut visual, |view, cx| {
+            assert!(view.report_is_stale(cx));
+            let mut stale = previous.clone();
+            stale.generation = current_generation;
+            view.finish_check_collection(&directory, current_generation, authority, Ok(stale), cx);
+            assert!(view.collection_failed);
+            assert!(view.report.is_none());
+            assert_eq!(view.retained_project_report.as_ref(), Some(&previous));
+            view.refresh(cx);
+        });
+        visual.condition(&view, |view, _| view.collection.is_none()).await;
+        view.read_with(&visual, |view, cx| {
+            assert!(view.report.as_ref().expect("Fresh owner report").generation > current_generation);
+            assert!(view.retained_project_report.is_none());
+            assert!(!view.report_is_stale(cx));
         });
     }
 
