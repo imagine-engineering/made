@@ -35,41 +35,6 @@ fn init_logger() {
     zlog::init_test();
 }
 
-#[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
-#[gpui::test]
-async fn dependency_audit_opens_security_when_the_requested_scope_is_gone(cx: &mut TestAppContext) {
-    init_test(cx);
-    let filesystem = FakeFs::new(cx.executor());
-    filesystem.insert_tree(path!("/test"), json!({})).await;
-    let project = Project::test(filesystem, [path!("/test").as_ref()], cx).await;
-    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
-    let mut visual = VisualTestContext::from_window(window.into(), cx);
-    let workspace = window
-        .read_with(&visual, |container, _| container.workspace().clone())
-        .expect("Project workspace");
-
-    visual.dispatch_action(OpenDependencyAudit {
-        worktree: u64::MAX,
-        root: String::new(),
-        selection: None,
-    });
-    visual.run_until_parked();
-
-    workspace.read_with(&visual, |workspace, cx| {
-        let diagnostics = workspace
-            .item_of_type::<ProjectDiagnosticsEditor>(cx)
-            .expect("Audit opens Project Diagnostics even if its worktree disappeared");
-        assert_eq!(
-            workspace.active_item(cx).expect("Focused tab").item_id(),
-            diagnostics.entity_id()
-        );
-        let diagnostics = diagnostics.read(cx);
-        assert!(diagnostics.section == DiagnosticsSection::Security);
-        let checks = diagnostics.project_checks.as_ref().expect("Security view");
-        assert!(!checks.read(cx).is_busy());
-    });
-}
-
 #[gpui::test]
 async fn equal_source_ranges_in_diagnostics_keep_distinct_copy_buttons(cx: &mut TestAppContext) {
     init_test(cx);
@@ -122,9 +87,8 @@ async fn equal_source_ranges_in_diagnostics_keep_distinct_copy_buttons(cx: &mut 
     let diagnostics = window.build_entity(cx, |window, cx| {
         ProjectDiagnosticsEditor::new(true, project, workspace.downgrade(), window, cx)
     });
-    let excerpt_editor = diagnostics.read_with(cx, |diagnostics, _| diagnostics.editor.clone());
     workspace.update_in(cx, |workspace, window, cx| {
-        workspace.add_item_to_center(Box::new(excerpt_editor), window, cx);
+        workspace.add_item_to_center(Box::new(diagnostics.clone()), window, cx);
     });
     diagnostics
         .next_notification(DIAGNOSTICS_UPDATE_DEBOUNCE + Duration::from_millis(10), cx)
@@ -2145,7 +2109,7 @@ async fn test_buffer_diagnostics_multiple_servers(cx: &mut TestAppContext) {
     })
 }
 
-pub(super) fn init_test(cx: &mut TestAppContext) {
+fn init_test(cx: &mut TestAppContext) {
     cx.update(|cx| {
         zlog::init_test();
         let settings = SettingsStore::test(cx);

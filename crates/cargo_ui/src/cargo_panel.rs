@@ -18,9 +18,9 @@ use project::{
     Project, ProjectPath,
     cargo_workspace::{
         CargoConfigurationDiagnosticCategory, CargoDependencyKind, CargoDependencySourceKind,
-        CargoDependencyGraphNode, CargoFeatureEnabled, CargoHostCompilerStatus, CargoPackageModel, CargoProfileOrigin,
+        CargoFeatureEnabled, CargoHostCompilerStatus, CargoPackageModel, CargoProfileOrigin,
         CargoSnapshotCompleteness, CargoTargetConfiguration, CargoTargetKind, CargoToolchainFormat,
-        CargoWorkspaceConfiguration, CargoWorkspaceModel, CargoWorkspaceSnapshot,
+        CargoWorkspaceConfiguration, CargoWorkspaceSnapshot,
     },
     cargo_workspace_store::{CargoWorkspaceRemoteError, CargoWorkspaceRemoteErrorKind},
 };
@@ -81,17 +81,6 @@ impl Default for CargoActiveConfiguration {
 pub struct CargoTreeProvider {
     navigation: HashMap<LanguageToolNodeId, ProjectPath>,
     action_selections: HashMap<LanguageToolNodeId, CargoActionSelection>,
-    audit_targets: HashMap<LanguageToolNodeId, CargoAuditTarget>,
-}
-
-struct CargoAuditTarget {
-    root: ProjectPath,
-    occurrence: Option<CargoAuditOccurrence>,
-}
-
-struct CargoAuditOccurrence {
-    revision: String,
-    node: String,
 }
 
 impl CargoTreeProvider {
@@ -105,7 +94,6 @@ impl CargoTreeProvider {
     ) -> (LanguageToolSnapshot, Self) {
         let mut navigation = HashMap::new();
         let mut action_selections = HashMap::new();
-        let mut audit_targets = HashMap::new();
         let mut roots = Vec::new();
         for workspace in &snapshot.workspaces {
             let workspace_id = id(&format!(
@@ -138,20 +126,25 @@ impl CargoTreeProvider {
             }
             let mut members = Vec::with_capacity(workspace.members.len() + 1);
             for package in &workspace.members {
-                let workspace_manifest = workspace
-                    .root_manifest
-                    .as_ref()
-                    .unwrap_or(&package.manifest_path);
-                members.push(package_node(
-                    &workspace_id,
-                    &workspace.display_name,
-                    workspace_manifest,
-                    package,
-                    &mut navigation,
-                    &mut action_selections,
-                    workspace,
-                    &mut audit_targets,
-                ));
+                if let Some(workspace_manifest) = workspace.root_manifest.as_ref() {
+                    members.push(package_node(
+                        &workspace_id,
+                        &workspace.display_name,
+                        workspace_manifest,
+                        package,
+                        &mut navigation,
+                        &mut action_selections,
+                    ));
+                } else {
+                    members.push(package_node(
+                        &workspace_id,
+                        &workspace.display_name,
+                        &package.manifest_path,
+                        package,
+                        &mut navigation,
+                        &mut action_selections,
+                    ));
+                }
             }
             members.push(configuration_node(
                 &workspace_id,
@@ -285,7 +278,6 @@ impl CargoTreeProvider {
             Self {
                 navigation,
                 action_selections,
-                audit_targets,
             },
         )
     }
@@ -656,8 +648,6 @@ fn package_node(
     package: &CargoPackageModel,
     navigation: &mut HashMap<LanguageToolNodeId, ProjectPath>,
     action_selections: &mut HashMap<LanguageToolNodeId, CargoActionSelection>,
-    workspace: &CargoWorkspaceModel,
-    audit_targets: &mut HashMap<LanguageToolNodeId, CargoAuditTarget>,
 ) -> LanguageToolNode {
     let package_id = id(&format!(
         "{}:member:{}",
@@ -778,28 +768,6 @@ fn package_node(
         ));
     }
     if !package.dependencies.is_empty() {
-        let mut graph_nodes = HashMap::<_, Vec<&CargoDependencyGraphNode>>::new();
-        let graph = workspace.dependency_graph.as_ref();
-        if let Some(graph) = graph {
-            // The tree's stable package ID differs from the hash of Cargo's resolved ID.
-            let mut parents = graph.nodes.iter().enumerate().filter(|(_, node)| {
-                node.workspace_manifest.as_ref() == Some(&package.manifest_path)
-                    && node.name == package.name
-                    && node.version == package.version
-            });
-            if let Some((parent, _)) = parents.next()
-                && parents.next().is_none()
-            {
-                for edge in graph.edges.iter().filter(|edge| edge.parent as usize == parent) {
-                    if let Some(node) = graph.nodes.get(edge.child as usize) {
-                        graph_nodes
-                            .entry((edge.alias.as_str(), edge.kind, edge.target.as_deref()))
-                            .or_default()
-                            .push(node);
-                    }
-                }
-            }
-        }
         let mut groups = Vec::new();
         for (kind, label) in [
             (CargoDependencyKind::Normal, "Normal"),
@@ -829,38 +797,6 @@ fn package_node(
                         .or_else(|| dependency.local_manifest.clone())
                         .unwrap_or_else(|| package.manifest_path.clone());
                     navigation.insert(dependency_id.clone(), navigation_path);
-                    let alias = display_name.replace('-', "_");
-                    let nodes = graph_nodes.get(&(alias.as_str(), kind, dependency.target.as_deref()))
-                        .map(Vec::as_slice).unwrap_or(&[]);
-                    let target = |node: Option<&CargoDependencyGraphNode>| CargoAuditTarget {
-                        root: workspace.key.root.clone(),
-                        occurrence: node.zip(graph).map(|(node, graph)| CargoAuditOccurrence {
-                            revision: graph.metadata_identity.clone(),
-                            node: node.identity.clone(),
-                        }),
-                    };
-                    let declared_occurrence = match nodes {
-                        [node] if !dependency.resolution_truncated => Some(*node),
-                        _ => None,
-                    };
-                    audit_targets.insert(dependency_id.clone(), target(declared_occurrence));
-                    for (index, resolved) in dependency.resolved_instances.iter().enumerate() {
-                        let mut matches = nodes.iter().filter(|node| {
-                            node.name == resolved.name
-                                && node.version == resolved.version
-                                && node.source_kind == resolved.source_kind
-                                && node.enabled_features == resolved.enabled_features
-                                && node.workspace_manifest == resolved.workspace_member
-                        });
-                        if let Some(node) = matches.next()
-                            && matches.next().is_none()
-                        {
-                            audit_targets.insert(
-                                crate::dependency_insight::resolved_dependency_row_id(&dependency_id, index),
-                                target(Some(node)),
-                            );
-                        }
-                    }
                     let mut annotations = vec![dependency.version_requirement.clone()];
                     annotations.push(
                         match dependency.source_kind {
@@ -1177,21 +1113,8 @@ impl CargoPanel {
             );
             cx.new(|cx: &mut Context<CargoPanel>| {
                 let store = project.read(cx).cargo_workspace_store().clone();
-                let subscription = cx.subscribe(&store, |panel, store, event, cx| {
-                    use project::cargo_workspace_store::CargoWorkspaceStoreEvent;
-
-                    match event {
-                        CargoWorkspaceStoreEvent::Invalidated => panel.invalidate(cx),
-                        CargoWorkspaceStoreEvent::ReviewedMetadataAdmitted => {
-                            if let Some((snapshot, true)) = store.read(cx).cached_snapshot(cx) {
-                                let snapshot = snapshot.clone();
-                                panel.host.cancel_debounce();
-                                panel.host.replace_refresh_task(gpui::Task::ready(()));
-                                let generation = panel.host.start_refresh();
-                                panel.accept_snapshot(generation, snapshot, cx);
-                            }
-                        }
-                    }
+                let subscription = cx.subscribe(&store, |panel, _, _, cx| {
+                    panel.invalidate(cx);
                 });
                 let focus_handle = cx.focus_handle();
                 let settings_subscription = cx.observe_global::<SettingsStore>(|panel, cx| {
@@ -1217,7 +1140,6 @@ impl CargoPanel {
                     provider: CargoTreeProvider {
                         navigation: HashMap::new(),
                         action_selections: HashMap::new(),
-                        audit_targets: HashMap::new(),
                     },
                     active_configuration,
                     preset_state: recovered.state,
@@ -2111,16 +2033,6 @@ impl CargoPanel {
                 )
             })
             .unwrap_or_default();
-        let audit_action = self.host.selected().and_then(|id| self.provider.audit_targets.get(id)).and_then(|target| {
-                let selection = target.occurrence.as_ref().map(|location| serde_json::json!({
-                    "owner": "cargo", "revision": location.revision, "node": location.node,
-                }));
-                cx.build_action("diagnostics::OpenDependencyAudit", Some(serde_json::json!({
-                    "worktree": target.root.worktree_id.to_proto(),
-                    "root": target.root.path.as_unix_str(),
-                    "selection": selection,
-                }))).log_err()
-        });
         let menu = ContextMenu::build(window, cx, |mut menu, _, cx| {
             menu = menu.context(self.focus_handle.clone());
             if !action_entries.is_empty() {
@@ -2208,9 +2120,6 @@ impl CargoPanel {
             }
             menu.when(can_open, |menu| {
                 menu.action("Open", Box::new(language_tool_tree::ActivateSelected))
-            })
-            .when_some(audit_action, |menu, action| {
-                menu.action("Open dependency audit", action)
             })
             .action("Refresh", Box::new(language_tool_tree::Refresh))
             .separator()
@@ -2666,66 +2575,6 @@ mod tests {
                     }],
                 }],
             }],
-        }
-    }
-
-    #[test]
-    fn diagnostics_cargo_handoff_uses_the_declaring_edge_and_resolved_revision() {
-        use project::cargo_workspace::{
-            CargoDependencyGraph, CargoDependencyGraphEdge, cargo_evidence_identity,
-        };
-        let mut snapshot = snapshot();
-        let workspace = snapshot.workspaces.first_mut().expect("workspace");
-        let member = workspace.members.first().expect("member");
-        let make_dependency = |version: &str| CargoDependencyGraphNode {
-            identity: cargo_evidence_identity(version.as_bytes()),
-            name: "serde".into(),
-            version: version.into(),
-            source_kind: CargoDependencySourceKind::Registry,
-            source_identity: cargo_evidence_identity(b"registry+https://github.com/rust-lang/crates.io-index"),
-            crates_io: true,
-            workspace_manifest: None,
-            enabled_features: vec!["derive".into()],
-            lock_status: CargoDependencyLockStatus::Locked,
-        };
-        let expected = make_dependency("1.0.0");
-        let second = make_dependency("2.0.0");
-        let revision = cargo_evidence_identity(b"fixture-revision");
-        let edge = CargoDependencyGraphEdge {
-            parent: 0, child: 1, alias: "serde".into(), kind: CargoDependencyKind::Normal,
-            target: None, version_requirement: Some("^1".into()), workspace_inherited: false,
-        };
-        workspace.dependency_graph = Some(CargoDependencyGraph {
-            format_version: 1,
-            metadata_identity: revision.clone(),
-            lock_identity: None,
-            roots: vec![0],
-            nodes: vec![
-                CargoDependencyGraphNode {
-                    identity: cargo_evidence_identity(b"raw Cargo fixture identity"),
-                    name: member.name.clone(),
-                    version: member.version.clone(),
-                    source_kind: CargoDependencySourceKind::Path,
-                    source_identity: cargo_evidence_identity(b"workspace"),
-                    crates_io: false,
-                    workspace_manifest: Some(member.manifest_path.clone()),
-                    enabled_features: Vec::new(),
-                    lock_status: CargoDependencyLockStatus::Unknown,
-                },
-                expected.clone(),
-                second,
-            ],
-            edges: vec![edge.clone(), CargoDependencyGraphEdge {
-                child: 2, target: Some("cfg(unix)".into()), ..edge
-            }],
-            completeness: CargoSnapshotCompleteness::Complete,
-        });
-        let (_, provider) = CargoTreeProvider::project(&snapshot);
-        assert_eq!(provider.audit_targets.len(), 2);
-        for target in provider.audit_targets.values() {
-            let occurrence = target.occurrence.as_ref().expect("exact resolved occurrence");
-            assert_eq!(occurrence.revision, revision);
-            assert_eq!(occurrence.node, expected.identity);
         }
     }
 
@@ -3739,129 +3588,6 @@ mod tests {
         });
         cx.deactivate_window();
         container.update_in(cx, |_, window, _| window.remove_window());
-    }
-
-    #[gpui::test]
-    async fn reviewed_inventory_updates_cargo_panel_without_running_cargo(cx: &mut TestAppContext) {
-        use project::trusted_worktrees::{self, DbTrustedPaths, PathTrust, TrustedWorktrees};
-
-        cx.update(|cx| {
-            let settings = SettingsStore::test(cx);
-            cx.set_global(settings);
-            theme_settings::init(theme::LoadThemes::JustBase, cx);
-            editor::init(cx);
-            crate::init(cx);
-            trusted_worktrees::init(DbTrustedPaths::default(), cx);
-            cx.update_global::<SettingsStore, _>(|store, cx| {
-                store
-                    .set_user_settings("{}", cx)
-                    .expect("Observed settings")
-            });
-        });
-        let filesystem = project::FakeFs::new(cx.executor());
-        filesystem.insert_tree("/workspace", serde_json::json!({
-            "Cargo.toml": "[workspace]\nmembers = [\"member-one\", \"member-two\"]\nresolver = \"2\"\n",
-            "member-one": {"Cargo.toml": "[package]\nname = \"member-one\"\nversion = \"0.1.0\"\n", "src": {"lib.rs": ""}},
-            "member-two": {"Cargo.toml": "[package]\nname = \"member-two\"\nversion = \"0.2.0\"\n", "src": {"lib.rs": ""}}
-        })).await;
-        let project = Project::test_with_worktree_trust(
-            filesystem.clone(),
-            [std::path::Path::new("/workspace")],
-            cx,
-        )
-        .await;
-        let (store, worktrees, manifest) = project.read_with(cx, |project, cx| {
-            (
-                project.cargo_workspace_store().clone(),
-                project.worktree_store(),
-                project
-                    .find_project_path(std::path::Path::new("/workspace/Cargo.toml"), cx)
-                    .expect("Selected manifest"),
-            )
-        });
-        let trust = cx.update(|cx| TrustedWorktrees::try_get_global(cx).expect("Trust"));
-        trust.update(cx, |trust, cx| {
-            trust.trust(
-                &worktrees,
-                [PathTrust::Worktree(manifest.worktree_id)]
-                    .into_iter()
-                    .collect(),
-                cx,
-            )
-        });
-        cx.run_until_parked();
-        let discovery =
-            project.read_with(cx, |project, _| project.rust_test_provider_store().clone());
-        drop(discovery.update(cx, |store, cx| store.refresh(cx)));
-        cx.run_until_parked();
-        let (container, cx) = cx.add_window_view(|window, cx| {
-            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
-        });
-        let workspace = container.read_with(cx, |container, _| container.workspace().clone());
-        let async_cx = cx.update(|window, cx| window.to_async(cx));
-        let panel = CargoPanel::load(workspace.downgrade(), async_cx)
-            .await
-            .expect("Cargo panel");
-        let process_calls = project::cargo_workspace_store::local_cargo_process_calls_for_test();
-        let review = store
-            .read_with(cx, |store, cx| {
-                store.prepare_reviewed_metadata_import(manifest, cx)
-            })
-            .expect("Reviewed inventory");
-        review
-            .preflight_filesystem(filesystem.as_ref())
-            .await
-            .expect("Confined manifest");
-        store
-            .update(cx, |store, cx| {
-                store.admit_reviewed_metadata_import(
-                    review,
-                    include_bytes!("../../project/test_data/cargo_workspace/workspace-v1.json")
-                        .to_vec(),
-                    cx,
-                )
-            })
-            .await
-            .expect("Admit current inventory");
-        cx.run_until_parked();
-        store.read_with(cx, |store, cx| {
-            let (snapshot, current) = store.cached_snapshot(cx).expect("Admitted inventory");
-            assert!(current);
-            assert!(
-                snapshot
-                    .workspaces
-                    .iter()
-                    .any(|workspace| workspace.dependency_graph.is_some())
-            );
-        });
-        panel.read_with(cx, |panel, _| {
-            assert!(panel.execution_host_available, "{:?}", panel.host.status());
-            assert!(
-                panel.input_snapshot.is_some(),
-                "Owner admission reached the panel"
-            );
-        });
-        panel.update_in(cx, |panel, window, cx| panel.set_active(true, window, cx));
-        cx.run_until_parked();
-        panel.read_with(cx, |panel, _| {
-            assert!(
-                panel
-                    .provider
-                    .audit_targets
-                    .values()
-                    .any(|target| target.occurrence.is_some()),
-                "{:?}",
-                panel.last_snapshot.as_ref().map(|snapshot| snapshot
-                    .workspaces
-                    .iter()
-                    .find_map(|workspace| workspace.dependency_graph.as_ref()))
-            );
-            assert!(panel.execution_host_available);
-        });
-        assert_eq!(
-            project::cargo_workspace_store::local_cargo_process_calls_for_test(),
-            process_calls
-        );
     }
 
     #[test]

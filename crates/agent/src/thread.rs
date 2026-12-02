@@ -244,7 +244,6 @@ pub enum Message {
     Agent(AgentMessage),
     Resume,
     Compaction(CompactionInfo),
-    LocalDiagnosticEvidence(String),
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -292,7 +291,6 @@ impl Message {
                 }
             }
             Message::Agent(message) => message.to_request(),
-            Message::LocalDiagnosticEvidence(_) => Vec::new(),
             Message::Compaction(info) => info.to_request(),
             Message::Resume => vec![LanguageModelRequestMessage {
                 role: Role::User,
@@ -307,7 +305,6 @@ impl Message {
         match self {
             Message::User(message) => message.to_markdown(),
             Message::Agent(message) => message.to_markdown(),
-            Message::LocalDiagnosticEvidence(_) => String::new(),
             Message::Resume => "[resume]\n".into(),
             Message::Compaction(_) => "--- Context Compacted ---\n".into(),
         }
@@ -316,7 +313,7 @@ impl Message {
     pub fn role(&self) -> Role {
         match self {
             Message::User(_) | Message::Resume | Message::Compaction(_) => Role::User,
-            Message::Agent(_) | Message::LocalDiagnosticEvidence(_) => Role::Assistant,
+            Message::Agent(_) => Role::Assistant,
         }
     }
 }
@@ -934,7 +931,6 @@ pub struct AvailableModel {
 pub enum ThreadEvent {
     UserMessage(UserMessage),
     AgentText(String),
-    LocalDiagnosticEvidence(String),
     AgentThinking(String),
     ToolCall(acp::ToolCall),
     ToolCallUpdate(acp_thread::ToolCallUpdate),
@@ -1618,12 +1614,6 @@ impl Thread {
                             }
                         }
                     }
-                }
-                Message::LocalDiagnosticEvidence(text) => {
-                    stream
-                        .0
-                        .unbounded_send(Ok(ThreadEvent::LocalDiagnosticEvidence(text.clone())))
-                        .ok();
                 }
                 Message::Resume => {}
                 Message::Compaction(info) => {
@@ -2857,10 +2847,7 @@ impl Thread {
                 Message::User(message) => {
                     self.request_token_usage.remove(&message.id);
                 }
-                Message::Agent(_)
-                | Message::Resume
-                | Message::Compaction(_)
-                | Message::LocalDiagnosticEvidence(_) => {}
+                Message::Agent(_) | Message::Resume | Message::Compaction(_) => {}
             }
         }
         self.clear_summary();
@@ -3172,25 +3159,6 @@ impl Thread {
         })));
         self.push_acp_agent_block(output.into(), cx);
         self.updated_at = Utc::now();
-        true
-    }
-
-    pub(crate) fn attach_local_diagnostic_evidence(
-        &mut self,
-        summary: &str,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if self.messages.last().is_some_and(|message| {
-            matches!(&**message, Message::LocalDiagnosticEvidence(previous) if previous == summary)
-        }) {
-            return false;
-        }
-        self.messages
-            .push(Arc::new(Message::LocalDiagnosticEvidence(
-                summary.to_owned(),
-            )));
-        self.updated_at = Utc::now();
-        cx.notify();
         true
     }
 
@@ -4862,10 +4830,7 @@ impl Thread {
             .rev()
             .find_map(|message| match &**message {
                 Message::User(user_message) => Some(user_message),
-                Message::Agent(_)
-                | Message::Resume
-                | Message::Compaction(_)
-                | Message::LocalDiagnosticEvidence(_) => None,
+                Message::Agent(_) | Message::Resume | Message::Compaction(_) => None,
             })
     }
 
@@ -5847,17 +5812,14 @@ impl RunningTurn {
 
 pub(crate) fn messages_to_markdown(messages: &[Arc<Message>]) -> String {
     let mut markdown = String::new();
-    let messages = messages
-        .iter()
-        .filter(|message| !matches!(&***message, Message::LocalDiagnosticEvidence(_)));
-    for (ix, message) in messages.enumerate() {
+    for (ix, message) in messages.iter().enumerate() {
         if ix > 0 {
             markdown.push('\n');
         }
         match &**message {
             Message::User(_) => markdown.push_str("## User\n\n"),
             Message::Agent(_) => markdown.push_str("## Assistant\n\n"),
-            Message::Resume | Message::Compaction(_) | Message::LocalDiagnosticEvidence(_) => {}
+            Message::Resume | Message::Compaction(_) => {}
         }
         markdown.push_str(&message.to_markdown());
     }

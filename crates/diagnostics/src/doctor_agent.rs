@@ -1,4 +1,4 @@
-use crate::doctor::{CheckOutcome, DoctorCheck, DoctorRepairBinding, project_repair_binding};
+use crate::doctor::{CheckOutcome, DoctorCheck};
 use agent::{
     NativeAgent,
     recipes::{RecipeEntry, RecipeStore},
@@ -7,78 +7,6 @@ use gpui::{App, Entity};
 use language_model::{ConfiguredModel, LanguageModelRegistry};
 use project::{Project, context_server_store::ContextServerStatus};
 use settings::Settings as _;
-
-#[derive(Clone, PartialEq, gpui::Action)]
-#[action(namespace = diagnostics, no_json, no_register)]
-pub struct ReviewEvidenceAttachment {
-    binding: DoctorRepairBinding,
-    worktree: settings::WorktreeId,
-    scan_id: usize,
-    summary: String,
-}
-
-impl ReviewEvidenceAttachment {
-    pub(crate) fn from_check(
-        project: &Entity<Project>,
-        directory: project::ProjectPath,
-        generation: u64,
-        check: &DoctorCheck,
-        cx: &App,
-    ) -> anyhow::Result<Self> {
-        anyhow::ensure!(
-            !check.historical,
-            "Historical evidence cannot establish a current check"
-        );
-        let worktree = directory.worktree_id;
-        let binding = project_repair_binding(project, directory, generation, cx)?;
-        let scan_id = project.read(cx)
-            .worktree_for_id(worktree, cx)
-            .ok_or_else(|| {
-                anyhow::anyhow!("The selected diagnostic worktree is no longer available")
-            })?
-            .read(cx)
-            .scan_id();
-        let attachment = Self {
-            binding,
-            worktree,
-            scan_id,
-            summary: format!(
-                "Project Diagnostics evidence\n{} — {}\nCheck: {}\nSource: {}\nObserved at: {}",
-                check.state_label(),
-                check.title.as_str(),
-                check.id.as_str(),
-                check.evidence_source(),
-                check.observed_at,
-            ),
-        };
-        attachment.revalidate(project, cx)?;
-        Ok(attachment)
-    }
-
-    pub fn summary(&self) -> &str {
-        &self.summary
-    }
-
-    pub fn revalidate(&self, project: &Entity<Project>, cx: &App) -> anyhow::Result<()> {
-        self.binding.revalidate_project(project, cx)?;
-        let owner = project.read(cx);
-        anyhow::ensure!(
-            owner.is_local()
-                && owner
-                    .worktree_for_id(self.worktree, cx)
-                    .is_some_and(|root| root.read(cx).scan_id() == self.scan_id)
-                && !owner
-                    .dirty_buffers(cx)
-                    .any(|path| path.worktree_id == self.worktree),
-            "The saved diagnostic scope is stale or no longer eligible"
-        );
-        anyhow::ensure!(
-            self.summary.len() <= 1024,
-            "The selected diagnostic summary exceeds the attachment limit"
-        );
-        Ok(())
-    }
-}
 
 #[derive(Clone)]
 pub struct DoctorNativeRepairAction {
@@ -1339,183 +1267,6 @@ const PROVIDER_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 const MAX_PROVIDER_PROBE_BYTES: usize = 4096;
 const MAX_PROVIDER_PROBE_EVENTS: usize = 128;
 
-fn reviewed_provider_endpoint(
-    model: &dyn language_model::LanguageModel,
-    cx: &App,
-) -> anyhow::Result<url::Url> {
-    let endpoint = model.network_endpoint(cx)?;
-    anyhow::ensure!(
-        endpoint.username().is_empty()
-            && endpoint.password().is_none()
-            && endpoint.query().is_none()
-            && endpoint.fragment().is_none(),
-        "Provider endpoint contains private or ambiguous fields"
-    );
-    Ok(endpoint)
-}
-
-fn revalidate_reviewed_provider(
-    selected: &ConfiguredModel,
-    endpoint: &url::Url,
-    cx: &App,
-) -> anyhow::Result<()> {
-    let registry = LanguageModelRegistry::try_global(cx)
-        .ok_or_else(|| anyhow::anyhow!("Model registry is unavailable"))?;
-    let provider = registry
-        .read(cx)
-        .provider(&selected.provider.id())
-        .ok_or_else(|| anyhow::anyhow!("Selected provider was removed"))?;
-    anyhow::ensure!(
-        std::sync::Arc::ptr_eq(&provider, &selected.provider),
-        "Selected provider changed after review"
-    );
-    anyhow::ensure!(
-        selected.provider.is_authenticated(cx) && selected.model.is_disabled().is_none(),
-        "Selected provider credentials or model permission are unavailable"
-    );
-    anyhow::ensure!(
-        reviewed_provider_endpoint(selected.model.as_ref(), cx)? == *endpoint,
-        "Provider destination changed after review"
-    );
-    Ok(())
-}
-
-pub struct ReviewEvidenceSubmission {
-    project: Entity<Project>,
-    evidence: ReviewEvidenceAttachment,
-    selected: ConfiguredModel,
-    endpoint: url::Url,
-    scoped: std::sync::Arc<dyn language_model::LanguageModel>,
-}
-
-impl ReviewEvidenceSubmission {
-    pub fn prepare(
-        project: Entity<Project>,
-        evidence: ReviewEvidenceAttachment,
-        model: std::sync::Arc<dyn language_model::LanguageModel>,
-        cx: &App,
-    ) -> anyhow::Result<Self> {
-        evidence.revalidate(&project, cx)?;
-        let provider = LanguageModelRegistry::try_global(cx)
-            .and_then(|registry| registry.read(cx).provider(&model.provider_id()))
-            .ok_or_else(|| anyhow::anyhow!("The conversation's provider is unavailable"))?;
-        let endpoint = reviewed_provider_endpoint(model.as_ref(), cx)?;
-        let selected = ConfiguredModel { provider, model };
-        revalidate_reviewed_provider(&selected, &endpoint, cx)?;
-        let scoped = selected
-            .model
-            .clone()
-            .with_endpoint_scope(endpoint.clone(), cx)?;
-        anyhow::ensure!(
-            scoped.is_endpoint_scoped(),
-            "This provider does not support reviewed endpoint confinement"
-        );
-        Ok(Self {
-            project,
-            evidence,
-            selected,
-            endpoint,
-            scoped,
-        })
-    }
-
-    pub fn disclosure(&self) -> String {
-        format!(
-            "Send one request to {} using {} / {}. Network access and provider charges may apply. Switching conversations stops pending work. A provider may already have received a sent request.\n\n{}",
-            self.endpoint,
-            self.selected.provider.id().0,
-            self.selected.model.id().0,
-            self.evidence.summary
-        )
-    }
-
-    pub fn send_confirmed(
-        self,
-        current_model: impl Fn(&App) -> Option<std::sync::Arc<dyn language_model::LanguageModel>>
-        + 'static,
-        cx: &mut App,
-    ) -> gpui::Task<anyhow::Result<String>> {
-        use futures::{FutureExt as _, StreamExt as _};
-        use language_model::{LanguageModelCompletionEvent as Event, StopReason};
-        let executor = cx.background_executor().clone();
-        let revalidate = move |this: &Self, cx: &App| {
-            anyhow::ensure!(
-                current_model(cx)
-                    .is_some_and(|model| std::sync::Arc::ptr_eq(&model, &this.selected.model)),
-                "The reviewed conversation or model changed"
-            );
-            this.evidence.revalidate(&this.project, cx)?;
-            revalidate_reviewed_provider(&this.selected, &this.endpoint, cx)
-        };
-        cx.spawn(async move |cx| {
-            cx.update(|cx| revalidate(&self, cx))?;
-            let request = language_model::LanguageModelRequest {
-                messages: vec![language_model::LanguageModelRequestMessage {
-                    role: language_model::Role::User,
-                    content: vec![self.evidence.summary.clone().into()],
-                    cache: false,
-                    reasoning_details: None,
-                }],
-                thinking_allowed: false,
-                ..Default::default()
-            };
-            let response = async {
-                let mut stream = self
-                    .scoped
-                    .stream_completion(request, cx)
-                    .await
-                    .map_err(|_| anyhow::anyhow!("The provider failed the reviewed request"))?;
-                let mut answer = String::new();
-                for _ in 0..MAX_PROVIDER_PROBE_EVENTS {
-                    match stream.next().await {
-                        Some(Ok(Event::Text(text))) => {
-                            anyhow::ensure!(
-                                answer.len().saturating_add(text.len()) <= MAX_PROVIDER_PROBE_BYTES,
-                                "The provider response exceeded its size limit"
-                            );
-                            answer.push_str(&text);
-                        }
-                        Some(Ok(Event::Stop(StopReason::EndTurn))) if !answer.trim().is_empty() => {
-                            cx.update(|cx| revalidate(&self, cx))?;
-                            return Ok(answer);
-                        }
-                        Some(Ok(
-                            Event::ToolUse(_)
-                            | Event::ToolUseJsonParseError { .. }
-                            | Event::Stop(_)
-                            | Event::Compaction(_),
-                        )) => {
-                            anyhow::bail!(
-                                "The provider did not return a complete text-only response"
-                            );
-                        }
-                        None | Some(Err(_)) => {
-                            anyhow::bail!("The provider response was incomplete")
-                        }
-                        Some(Ok(_)) => {}
-                    }
-                }
-                anyhow::bail!("The provider response exceeded its event limit");
-            }
-            .fuse();
-            let authority = async {
-                loop {
-                    executor.timer(std::time::Duration::from_millis(50)).await;
-                    cx.update(|cx| revalidate(&self, cx))?;
-                }
-            }
-            .fuse();
-            let timeout = executor.timer(PROVIDER_PROBE_TIMEOUT).fuse();
-            futures::pin_mut!(response, authority, timeout);
-            futures::select_biased! {
-                result = authority => result,
-                result = response => result,
-                _ = timeout => Err(anyhow::anyhow!("The reviewed provider request timed out")),
-            }
-        })
-    }
-}
-
 pub struct ProviderProbePreview {
     selected: ConfiguredModel,
     endpoint: url::Url,
@@ -1533,7 +1284,14 @@ impl ProviderProbePreview {
             .read(cx)
             .default_model()
             .ok_or_else(|| anyhow::anyhow!("Select a model before reviewing a probe"))?;
-        let endpoint = reviewed_provider_endpoint(selected.model.as_ref(), cx)?;
+        let endpoint = selected.model.network_endpoint(cx)?;
+        anyhow::ensure!(
+            endpoint.username().is_empty()
+                && endpoint.password().is_none()
+                && endpoint.query().is_none()
+                && endpoint.fragment().is_none(),
+            "Provider endpoint contains private or ambiguous fields"
+        );
         let disclosure = crate::doctor::DiagnosticText::new(&format!(
             "Send one request to {} using provider {} and model {}. Message: {} No project content, tools or session. Network access and provider charges may apply. Stop after 10 seconds, 128 events or 4096 response bytes; cancellation cannot undo a request already received by the provider.",
             endpoint,
@@ -1583,12 +1341,25 @@ impl ProviderProbePreview {
         let current = owner
             .default_model()
             .ok_or_else(|| anyhow::anyhow!("Selected model is unavailable"))?;
+        let provider = owner
+            .provider(&self.selected.provider.id())
+            .ok_or_else(|| anyhow::anyhow!("Selected provider was removed"))?;
         anyhow::ensure!(
-            std::sync::Arc::ptr_eq(&current.provider, &self.selected.provider)
+            std::sync::Arc::ptr_eq(&provider, &self.selected.provider)
+                && std::sync::Arc::ptr_eq(&current.provider, &self.selected.provider)
                 && std::sync::Arc::ptr_eq(&current.model, &self.selected.model),
             "Selected provider or model changed after review"
         );
-        revalidate_reviewed_provider(&self.selected, &self.endpoint, cx)
+        anyhow::ensure!(
+            self.selected.provider.is_authenticated(cx)
+                && self.selected.model.is_disabled().is_none(),
+            "Selected provider credentials or model permission are unavailable"
+        );
+        anyhow::ensure!(
+            self.selected.model.network_endpoint(cx)? == self.endpoint,
+            "Provider destination changed after review"
+        );
+        Ok(())
     }
 }
 
@@ -3606,122 +3377,6 @@ pub(crate) mod tests {
             assert!(preview.approve(1, cx).is_err());
         });
         assert_eq!(model.completion_count(), 0);
-    }
-
-    #[gpui::test]
-    async fn diagnostics_evidence_review_is_scoped_to_the_original_project_and_saved_observation(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        use project::trusted_worktrees::{PathTrust, TrustedWorktrees};
-
-        let (project, directory, _, _) = doctor_owner_fixture(cx, false, false).await;
-        let filesystem = project.read_with(cx, |owner, _| owner.fs().clone());
-        let replacement = Project::test_with_worktree_trust(
-            filesystem,
-            [std::path::Path::new("/doctor-owner")],
-            cx,
-        ).await;
-        let check = DoctorCheck::new(
-            "rust.pin",
-            "Selected toolchain at /private/diagnostic-fixture",
-            CheckOutcome::Warning,
-            "unselected-fixture-detail",
-            10,
-        );
-        let review = cx.update(|cx| {
-            let review = ReviewEvidenceAttachment::from_check(&project, directory.clone(), 1, &check, cx)
-                .expect("The original project admits the current check");
-            assert!(review.summary().contains("Selected toolchain at [redacted]"));
-            assert!(!review.summary().contains("unselected-fixture-detail"));
-            assert!(review.revalidate(&project, cx).is_ok());
-            assert!(review.revalidate(&replacement, cx).is_err());
-            assert!(cx.build_action("diagnostics::ReviewEvidenceAttachment", None).is_err());
-            let mut historical = check.clone();
-            historical.historical = true;
-            assert!(ReviewEvidenceAttachment::from_check(&project, directory.clone(), 1, &historical, cx).is_err());
-            review
-        });
-        let source = project::ProjectPath {
-            worktree_id: directory.worktree_id,
-            path: util::rel_path::RelPath::from_unix_str("file").expect("Relative path").into(),
-        };
-        let buffer = project.update(cx, |owner, cx| owner.open_buffer(source, cx)).await.expect("Current project file");
-        buffer.update(cx, |buffer, cx| buffer.edit([(0..0, "Unsaved fixture change")], None, cx));
-        assert!(cx.update(|cx| review.revalidate(&project, cx)).is_err());
-        project.update(cx, |owner, cx| owner.save_buffer(buffer, cx)).await.expect("Save the changed test input");
-        cx.run_until_parked();
-        assert!(cx.update(|cx| review.revalidate(&project, cx)).is_err());
-        cx.update(|cx| {
-            let fresh = ReviewEvidenceAttachment::from_check(&project, directory.clone(), 2, &check, cx)
-                .expect("New preview bound to the saved worktree");
-            let store = project.read(cx).worktree_store().downgrade();
-            TrustedWorktrees::try_get_global(cx).expect("Trust owner").update(cx, |owner, cx| {
-                owner.restrict(store, collections::HashSet::from_iter([PathTrust::Worktree(directory.worktree_id)]), cx);
-            });
-            assert!(fresh.revalidate(&project, cx).is_err());
-        });
-    }
-
-    #[gpui::test]
-    async fn diagnostics_provider_sends_only_confirmed_evidence_and_rechecks_authority(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        let (model, authenticated) = doctor_probe_fixture(cx);
-        let (project, directory, _, _) = doctor_owner_fixture(cx, false, false).await;
-        let selected = DoctorCheck::new(
-            "selected",
-            "Selected readiness observation",
-            CheckOutcome::Warning,
-            "UNSELECTED_PRIVATE_DETAIL",
-            10,
-        );
-        let evidence = cx.update(|cx| {
-            ReviewEvidenceAttachment::from_check(&project, directory, 1, &selected, cx)
-                .expect("Current selected evidence")
-        });
-        let prepare = |cx: &App| {
-            ReviewEvidenceSubmission::prepare(project.clone(), evidence.clone(), model.clone(), cx)
-                .expect("Eligible endpoint")
-        };
-        assert!(!evidence.summary.contains("UNSELECTED_PRIVATE_DETAIL"));
-        let preview = cx.update(|cx| prepare(cx));
-        assert!(preview.disclosure().contains("https://fake.invalid/"));
-        assert!(preview.disclosure().ends_with(&evidence.summary));
-        assert_eq!(model.completion_count(), 0);
-
-        let wrong_conversation = cx.update(|cx| preview.send_confirmed(|_| None, cx));
-        assert!(wrong_conversation.await.is_err());
-        let preview = cx.update(|cx| prepare(cx));
-        authenticated.store(false, Ordering::Relaxed);
-        let current = model.clone();
-        let revoked = cx.update(|cx| preview.send_confirmed(move |_| Some(current.clone()), cx));
-        assert!(revoked.await.is_err());
-        assert_eq!(model.completion_count(), 0);
-
-        authenticated.store(true, Ordering::Relaxed);
-        let current = model.clone();
-        let response =
-            cx.update(|cx| prepare(cx).send_confirmed(move |_| Some(current.clone()), cx));
-        cx.executor().run_until_parked();
-        let requests = model.pending_completions();
-        assert_eq!(requests.len(), 1);
-        let request = &requests[0];
-        assert_eq!(request.messages.len(), 1);
-        assert_eq!(request.messages[0].string_contents(), evidence.summary);
-        assert!(request.tools.is_empty());
-        assert!(request.thread_id.is_none());
-        assert!(request.prompt_id.is_none());
-        assert!(!request.thinking_allowed);
-        model.send_completion_stream_text_chunk(request, "Receipt for the selected evidence");
-        model.send_completion_stream_event(
-            request,
-            language_model::LanguageModelCompletionEvent::Stop(language_model::StopReason::EndTurn),
-        );
-        assert_eq!(
-            response.await.expect("Reviewed response"),
-            "Receipt for the selected evidence"
-        );
-        model.end_completion_stream(request);
     }
 
     #[gpui::test]

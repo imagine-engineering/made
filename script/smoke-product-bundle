@@ -31,86 +31,6 @@ def check_launch(cli, editor, plan, version):
     run([str(editor), "--help"], capture_output=True)
 
 
-def check_project_diagnostics(application, product, target):
-    helper = application / "Contents/MacOS/made-project-diagnostics-scanner"
-    notices = application / "Contents/Resources/licenses/project-diagnostics-scanner"
-    expected = product in ("rust", "jvm") and target == "aarch64-apple-darwin"
-    if not expected:
-        if helper.exists() or helper.is_symlink() or notices.exists() or notices.is_symlink():
-            raise RuntimeError("Project Diagnostics scanner is packaged for an unsupported target")
-        return None
-    if not helper.is_file() or helper.is_symlink():
-        raise RuntimeError("Packaged Project Diagnostics scanner is missing or is a link")
-    run(["codesign", "--verify", "--strict", str(helper)])
-    architectures = run(["lipo", "-archs", str(helper)], capture_output=True).stdout.split()
-    if architectures != ["arm64"]:
-        raise RuntimeError("Packaged Project Diagnostics scanner must contain exactly one arm64 slice")
-    notice_digests = {}
-    for name in ("NOTICE.md", "FOXGUARD-LICENSE-MIT", "THIRD-PARTY-LICENSES.md"):
-        source = Path("third_party/project-diagnostics-scanner") / name
-        notice = notices / name
-        if notices.is_symlink() or notice.is_symlink() or not notice.is_file():
-            raise RuntimeError(f"Packaged scanner notice is missing or is a link: {name}")
-        contents = notice.read_bytes()
-        if contents != source.read_bytes():
-            raise RuntimeError(f"Packaged scanner notice differs: {name}")
-        notice_digests[name] = hashlib.sha256(contents).hexdigest()
-
-    rust_call = "client.danger_accept_invalid_certs(true)"
-    java_call = 'Cipher.getInstance("DES")'
-    request = [
-        {"language": "rust", "source": f"fn fixture() {{\n    {rust_call};\n}}"},
-        {"language": "java", "source": f"class Fixture {{\n    void f() {{ {java_call}; }}\n}}"},
-        {"language": "rust", "source": "fn main() {}"},
-        {"language": "java", "source": "class Smoke {}"},
-    ]
-    protocol = "MADE-DIAGNOSTICS 2"
-    output = run(
-        [str(helper)], input=json.dumps(request), capture_output=True, env={}, cwd="/"
-    ).stdout
-    handshake, _, response = output.partition("\n")
-    expected_findings = [
-        (rust_call, "rs/tls-verify-disabled", "This call disables TLS certificate verification."),
-        (
-            java_call,
-            "java/no-weak-crypto",
-            "This transformation uses an obsolete cipher or an insecure block mode.",
-        ),
-    ]
-    expected_reports = [
-        {"index": index, "complete": True, "findings": []} for index in range(len(request))
-    ]
-    for index, (call, rule, message) in enumerate(expected_findings):
-        start = request[index]["source"].encode().index(call.encode())
-        expected_reports[index]["findings"].append(
-            {"rule": rule, "start": start, "end": start + len(call.encode()), "line": 2, "message": message}
-        )
-    if handshake != protocol or json.loads(response) != expected_reports:
-        raise RuntimeError("Packaged Project Diagnostics scanner failed its rule or range check")
-
-    # The request accepts source bytes, never a filesystem path chosen by the caller.
-    rejected = subprocess.run(
-        [str(helper)], input=json.dumps([{**request[0], "path": "/made-scanner-smoke-fixture"}]),
-        text=True, capture_output=True, env={}, cwd="/", timeout=180,
-    )
-    if (
-        rejected.returncode == 0
-        or rejected.stdout != protocol + "\n"
-        or "unknown field `path`" not in rejected.stderr
-    ):
-        raise RuntimeError("Packaged Project Diagnostics scanner did not reject the path field")
-
-    with helper.open("rb") as binary:
-        digest = hashlib.file_digest(binary, "sha256").hexdigest()
-    return {
-        "architecture": architectures[0],
-        "protocol": protocol,
-        "rules": [rule for _, rule, _ in expected_findings],
-        "sha256": digest,
-        "notice_sha256": notice_digests,
-    }
-
-
 def check_linux_icons(application, icon_set, executable):
     representations = {512: icon_set / "app-icon.png", 1024: icon_set / "app-icon@2x.png"}
     representations.update({
@@ -218,7 +138,6 @@ def main():
     icon_set = Path("assets/product_flavors") / arguments.product
     windows_verifier = str(Path("crates/zed/resources/windows/sign.ps1").resolve())
     macos_verification = None
-    diagnostics_scanner_verification = None
 
     with tempfile.TemporaryDirectory(prefix="product-bundle-smoke-") as directory:
         directory = Path(directory)
@@ -298,9 +217,6 @@ def main():
                 macos_verification = {"application": json.loads(app_evidence.read_text()),
                                       "dmg": json.loads(dmg_evidence.read_text())}
             run(["codesign", "--verify", "--deep", "--strict", str(application)])
-            diagnostics_scanner_verification = check_project_diagnostics(
-                application, arguments.product, arguments.target
-            )
             git_launcher = application / "Contents/Resources/git/launch-git"
             git_environment = dict(os.environ)
             for name in ("GIT_EXEC_PATH", "GIT_TEMPLATE_DIR"):
@@ -383,8 +299,6 @@ def main():
             receipt["verification"] = "Unsigned package passed installed metadata and launch checks"
         if macos_verification:
             receipt["macos_verification"] = macos_verification
-        if diagnostics_scanner_verification:
-            receipt["project_diagnostics_scanner"] = diagnostics_scanner_verification
         prefix = "qualification" if arguments.groovy_qualification else "verification"
         receipt_path = artifact.parent / f"{prefix}-{arguments.product}-{arguments.platform}-{arguments.target.split('-')[0]}.json"
         receipt_path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")

@@ -52,7 +52,6 @@ use workspace::{
     dock::{DockPosition, PanelEvent},
     workspace_scoped_state_key,
 };
-use zed_actions::OpenRecordedTest;
 
 actions!(
     test_explorer,
@@ -1822,7 +1821,6 @@ pub struct TestsPanel {
     refresh_status: Option<LanguageToolProviderStatus>,
     provider_ids: Vec<StructuredProviderId>,
     restored_selection: Option<(StructuredProviderId, StructuredNodeId)>,
-    recorded_evidence_request: Option<OpenRecordedTest>,
     delegate: Arc<dyn TestExplorerActionDelegate>,
     state_key: Option<String>,
     serialization_task: gpui::Task<()>,
@@ -1983,7 +1981,6 @@ impl TestsPanel {
                     restored_selection: restored.selected_provider.zip(restored.selected_node).map(
                         |(provider, node)| (StructuredProviderId(provider), StructuredNodeId(node)),
                     ),
-                    recorded_evidence_request: None,
                     delegate: default_test_explorer_delegate(),
                     state_key,
                     serialization_task: gpui::Task::ready(()),
@@ -2021,106 +2018,6 @@ impl TestsPanel {
         cx: &mut Context<Workspace>,
     ) {
         workspace.toggle_panel_focus::<Self>(window, cx);
-    }
-
-    fn open_recorded_test(
-        workspace: &mut Workspace,
-        action: &OpenRecordedTest,
-        window: &mut Window,
-        cx: &mut Context<Workspace>,
-    ) {
-        let Some(panel) = workspace.panel::<Self>(cx) else {
-            workspace.show_toast(
-                workspace::Toast::new(
-                    workspace::notifications::NotificationId::unique::<OpenRecordedTest>(),
-                    "The Tests panel is unavailable in this workspace.",
-                )
-                .autohide(),
-                cx,
-            );
-            return;
-        };
-        panel.update(cx, |panel, cx| {
-            panel.recorded_evidence_request = Some(action.clone());
-            panel.host.take_dirty();
-            panel.set_notice("Looking up the recorded test evidence…", cx);
-            panel.refresh(cx);
-        });
-        workspace.focus_panel::<Self>(window, cx);
-    }
-
-    fn reveal_recorded_evidence(&mut self, cx: &mut Context<Self>) {
-        let Some(request) = self.recorded_evidence_request.take() else {
-            return;
-        };
-        let worktree = settings::WorktreeId::from_proto(request.worktree);
-        let project = self.project.read(cx);
-        if project.is_disconnected(cx)
-            || !project
-                .visible_worktrees(cx)
-                .any(|tree| tree.read(cx).id() == worktree)
-        {
-            self.set_notice(
-                "The project host or worktree for this test evidence is unavailable.",
-                cx,
-            );
-            return;
-        }
-        let Some(target) = request.target else {
-            self.set_notice("This check has no single recorded test target. Browse the existing results in Tests.", cx);
-            return;
-        };
-        let provider_id = StructuredProviderId(target.provider);
-        let node_id = StructuredNodeId(target.node);
-        let provider = project
-            .structured_execution_store()
-            .read(cx)
-            .state()
-            .provider(&provider_id);
-        let current = provider.is_some_and(|provider| {
-            provider.discovery_generation.0 == target.generation
-                // JUnit discovery from saved reports is stale even when Tests has a
-                // matching result from a run recorded in this session.
-                && matches!(
-                    provider.status,
-                    StructuredProviderStatus::Current
-                        | StructuredProviderStatus::Partial
-                        | StructuredProviderStatus::Stale
-                )
-                && provider
-                    .project_path_for_node(&node_id)
-                    .is_some_and(|path| path.worktree_id == worktree)
-                && provider
-                    .current_run
-                    .as_ref()
-                    .or(provider.last_complete_run.as_ref())
-                    .is_some_and(|run| {
-                        run.id.0 == target.run
-                            && run.discovery_generation.0 == target.generation
-                            && run.scope_node_ids.as_slice() == std::slice::from_ref(&node_id)
-                    })
-        });
-        if !current {
-            self.set_notice("That recorded run is no longer displayed for this worktree. Browse the current results in Tests.", cx);
-            return;
-        }
-        let id = tree_id(&provider_id, &node_id);
-        let matches_projection = self.projection.selection(&id).is_some_and(|selection| {
-            selection.discovery_generation.0 == target.generation
-                && selection
-                    .run_id
-                    .as_ref()
-                    .is_some_and(|run| run.0 == target.run)
-        });
-        if matches_projection && self.host.expand_and_select(id) {
-            self.host.reveal_selection(ScrollStrategy::Center);
-            self.action_notice = None;
-        } else {
-            self.set_notice(
-                "The current Tests filters hide the recorded result. Clear the filters to see it.",
-                cx,
-            );
-        }
     }
 
     #[cfg(feature = "jvm-test-actions")]
@@ -2235,7 +2132,6 @@ impl TestsPanel {
             self.projection = TestExplorerProjection::default();
             self.host
                 .apply_refresh(generation, Ok(self.projection.snapshot.clone()));
-            self.reveal_recorded_evidence(cx);
             cx.notify();
             return;
         }
@@ -2285,7 +2181,6 @@ impl TestsPanel {
                     if panel.host.apply_refresh(generation, Err(error)) {
                         panel.refresh_status = Some(status);
                     }
-                    panel.reveal_recorded_evidence(cx);
                 } else {
                     panel.apply_provider_snapshots(generation, snapshots.into(), first_error, cx);
                 }
@@ -2378,7 +2273,6 @@ impl TestsPanel {
         self.host.apply_refresh(refresh_generation, Ok(tree));
         self.projection = projection;
         self.restore_selection();
-        self.reveal_recorded_evidence(cx);
         cx.notify();
         #[cfg(test)]
         {
@@ -3206,7 +3100,6 @@ pub fn init(cx: &mut App) {
     });
     cx.observe_new(|workspace: &mut Workspace, _, _| {
         workspace.register_action(TestsPanel::toggle_focus);
-        workspace.register_action(TestsPanel::open_recorded_test);
     })
     .detach();
     bind_test_panel_keys(cx);
@@ -4726,99 +4619,6 @@ mod tests {
                 cx.notify();
             });
             cx.run_until_parked();
-        }
-    }
-
-    #[gpui::test]
-    async fn recorded_test_handoff_reveals_only_the_scoped_cached_run(cx: &mut TestAppContext) {
-        crate::tests::init_test(cx);
-        let filesystem = fs::FakeFs::new(cx.executor());
-        filesystem
-            .insert_tree(
-                "/workspace",
-                serde_json::json!({
-                    "web": {"home.test.js": "", "login.test.js": ""}
-                }),
-            )
-            .await;
-        let project = Project::test(filesystem, [std::path::Path::new("/workspace")], cx).await;
-        let worktree = project.read_with(cx, |project, cx| {
-            project
-                .visible_worktrees(cx)
-                .next()
-                .expect("Workspace root")
-                .read(cx)
-                .id()
-        });
-        let mut provider = fake_provider(StructuredProviderStatus::Stale);
-        for node in &mut provider.nodes {
-            if let Some(path) = &mut node.path {
-                path.worktree_id = worktree;
-            }
-        }
-        let store = project.read_with(cx, |project, _| {
-            project.structured_execution_store().clone()
-        });
-        store.update(cx, |store, _| {
-            let generation = store.state().project_generation();
-            store
-                .state_mut()
-                .apply_discovery(generation, provider, None)
-                .expect("Cached discovery");
-        });
-        let (container, cx) = cx.add_window_view(|window, cx| {
-            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
-        });
-        let workspace = container.read_with(cx, |container, _| container.workspace().clone());
-        let async_cx = cx.update(|window, cx| window.to_async(cx));
-        let panel = TestsPanel::load(workspace.downgrade(), async_cx)
-            .await
-            .expect("Tests panel");
-        panel.update(cx, |panel, _| {
-            panel.set_delegate(Arc::new(QueuedDiscoveryDelegate(Default::default())))
-        });
-        workspace.update_in(cx, |workspace, window, cx| {
-            workspace.add_panel(panel.clone(), window, cx)
-        });
-        let target = zed_actions::RecordedTestTarget {
-            provider: "web-tests".into(),
-            generation: 3,
-            run: "run-1".into(),
-            node: "browser-suite".into(),
-        };
-        for (target, expected) in [
-            (target.clone(), true),
-            (
-                zed_actions::RecordedTestTarget {
-                    run: "previous".into(),
-                    ..target.clone()
-                },
-                false,
-            ),
-        ] {
-            cx.dispatch_action(OpenRecordedTest {
-                worktree: worktree.to_proto(),
-                target: Some(target),
-            });
-            cx.run_until_parked();
-            panel.read_with(cx, |panel, _| {
-                let selection = panel.selected().expect("Exact recorded selection");
-                assert_eq!(selection.node_id.0, "browser-suite");
-                assert_eq!(
-                    selection.run_id.as_ref().map(|run| run.0.as_str()),
-                    Some("run-1")
-                );
-                if expected {
-                    assert!(panel.action_notice.is_none());
-                } else {
-                    assert!(
-                        panel
-                            .action_notice
-                            .as_deref()
-                            .is_some_and(|notice| notice.contains("no longer displayed"))
-                    );
-                }
-            });
         }
     }
 

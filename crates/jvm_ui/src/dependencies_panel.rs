@@ -796,13 +796,6 @@ enum MavenSettingsOperation {
 const MAVEN_SETTINGS_TEMPLATE: &[u8] =
     b"<settings xmlns=\"http://maven.apache.org/SETTINGS/1.2.0\">\n</settings>\n";
 
-fn maven_audit_root(pom: &ProjectPath) -> ProjectPath {
-    ProjectPath {
-        worktree_id: pom.worktree_id,
-        path: pom.path.parent().unwrap_or(util::rel_path::RelPath::empty()).into(),
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DependencyNavigationKind {
     File,
@@ -4614,24 +4607,6 @@ impl DependenciesPanel {
                     std::slice::from_ref(&inspection.node),
                 )
             });
-        let audit_target = self.resolve_selected_graph(cx).and_then(|(selection, id)| {
-            let GraphQueryTarget::Maven(pom) = &selection.target else { return None };
-            let receipt = current_dependency_graph_receipt(project, &selection, cx)?;
-            (receipt.selection == selection).then(|| (maven_audit_root(pom), Some(serde_json::json!({
-                "owner": "maven", "server": selection.server_id.0,
-                "generation": selection.generation, "node": id,
-            }))))
-        }).or_else(|| module.filter(|_| maven_module).map(|module| {
-            let root = module.maven.as_ref().map_or_else(|| module.module_root.clone(), |maven| maven_audit_root(&maven.pom));
-            (root, None)
-        }));
-        let audit_action = audit_target.and_then(|(root, occurrence)| {
-            cx.build_action("diagnostics::OpenDependencyAudit", Some(serde_json::json!({
-                "worktree": root.worktree_id.to_proto(),
-                "root": root.path.as_unix_str(),
-                "selection": occurrence,
-            }))).log_err()
-        });
         let has_inspection = self.graph_inspection.is_some();
         if !can_run_operation
             && cancel_operation.is_none()
@@ -4649,7 +4624,6 @@ impl DependenciesPanel {
             && !apply_maven
             && !unlink_gradle
             && !open_configuration
-            && audit_action.is_none()
         {
             cx.notify();
             return;
@@ -4671,9 +4645,6 @@ impl DependenciesPanel {
             });
             menu.map(|menu| {
                 let mut menu = menu;
-                if let Some(action) = audit_action {
-                    menu = menu.action("Open dependency audit", action);
-                }
                 if is_operation_row {
                     if let Some(handle) = cancel_operation {
                         menu = menu.entry("Cancel build operation", None, move |_, cx| {

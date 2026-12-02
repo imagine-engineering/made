@@ -107,11 +107,9 @@ impl From<UniformListScrollHandle> for LanguageToolTreeScrollHandle {
     }
 }
 
-fn inline_row_text(row: &LanguageToolRow, suffix: Option<AnyElement>, cx: &App) -> AnyElement {
-    let has_suffix = suffix.is_some();
-    let text = h_flex()
-        .when(has_suffix, |text| text.flex_initial())
-        .when(!has_suffix, |text| text.flex_1())
+fn inline_row_text(row: &LanguageToolRow, cx: &App) -> impl IntoElement {
+    h_flex()
+        .flex_1()
         .min_w_0()
         .gap_1()
         .child(
@@ -132,41 +130,25 @@ fn inline_row_text(row: &LanguageToolRow, suffix: Option<AnyElement>, cx: &App) 
                 div()
                     .id("language-tool-row-detail")
                     .debug_selector(|| format!("{}:detail", row.id.0))
-                    .when(has_suffix, |detail| detail.flex_initial())
-                    .when(!has_suffix, |detail| detail.flex_1())
+                    .flex_1()
                     .min_w_0()
                     .truncate()
                     .text_color(cx.theme().colors().text_muted)
                     .tooltip(Tooltip::text(secondary))
                     .child(preview),
             )
-        });
-    if let Some(suffix) = suffix {
-        h_flex()
-            .flex_1()
-            .min_w_0()
-            .gap_1()
-            .child(text)
-            .child(h_flex().flex_shrink_0().child(suffix))
-            .into_any_element()
-    } else {
-        text.into_any_element()
-    }
+        })
 }
 
 type RenderRowEnd = Box<dyn Fn(&LanguageToolRow) -> Option<AnyElement>>;
-type IconColor = Box<dyn Fn(IconName) -> ui::Color>;
 type PreserveLabelEnd = Box<dyn Fn(&LanguageToolRow) -> bool>;
 
 #[derive(Default)]
 pub struct LanguageToolTreeOptions {
     status_message: Option<String>,
     row_end: Option<RenderRowEnd>,
-    inline_row_end: bool,
     indent_limit: Option<Pixels>,
     preserve_label_end: Option<PreserveLabelEnd>,
-    icon_color: Option<IconColor>,
-    compact_secondary_labels: bool,
 }
 
 impl LanguageToolTreeOptions {
@@ -181,26 +163,11 @@ impl LanguageToolTreeOptions {
         }
     }
 
-    pub fn inline_row_end(mut self) -> Self {
-        self.inline_row_end = true;
-        self
-    }
-
     pub fn preserve_compact_label_end(
         mut self,
         preserve: impl Fn(&LanguageToolRow) -> bool + 'static,
     ) -> Self {
         self.preserve_label_end = Some(Box::new(preserve));
-        self
-    }
-
-    pub fn compact_secondary_labels(mut self) -> Self {
-        self.compact_secondary_labels = true;
-        self
-    }
-
-    pub fn icon_color(mut self, color: impl Fn(IconName) -> ui::Color + 'static) -> Self {
-        self.icon_color = Some(Box::new(color));
         self
     }
 }
@@ -226,11 +193,8 @@ pub fn language_tool_tree(
     let LanguageToolTreeOptions {
         status_message,
         row_end,
-        inline_row_end,
         indent_limit,
         preserve_label_end,
-        icon_color,
-        compact_secondary_labels,
     } = options.into();
     let on_click = Arc::new(on_click);
     let on_toggle = Arc::new(on_toggle);
@@ -248,13 +212,7 @@ pub fn language_tool_tree(
         let is_selected = selected.as_ref() == Some(&row.id);
         let indent = px((row.level.saturating_sub(1) * 16) as f32);
         let indent = indent_limit.map_or(indent, |limit| indent.min(limit));
-        let mut row_end = row_end.as_ref().and_then(|render| render(row));
-        let inline_suffix = (inline_row_end && !wrapped)
-            .then(|| row_end.take())
-            .flatten();
-        let text = if let Some(suffix) = inline_suffix {
-            inline_row_text(row, Some(suffix), cx)
-        } else if compact && !compact_secondary_labels {
+        let text = if compact {
             div()
                 .flex_1()
                 .min_w_0()
@@ -282,7 +240,7 @@ pub fn language_tool_tree(
                 })
                 .into_any_element()
         } else {
-            inline_row_text(row, None, cx)
+            inline_row_text(row, cx).into_any_element()
         };
         let disclosure = h_flex().w_7().flex_shrink_0().justify_center();
         let disclosure = disclosure.when(row.is_branch, |slot| {
@@ -330,15 +288,10 @@ pub fn language_tool_tree(
             })
             .child(disclosure)
             .when_some(row.icon, |element, icon| {
-                let element_icon = Icon::new(icon).size(IconSize::Small);
-                element.child(if let Some(color) = &icon_color {
-                    element_icon.color(color(icon))
-                } else {
-                    element_icon
-                })
+                element.child(Icon::new(icon).size(IconSize::Small))
             })
             .child(text)
-            .children(row_end)
+            .children(row_end.as_ref().and_then(|render| render(row)))
             .on_click(move |event, window, cx| {
                 on_click(click_id.clone(), event.click_count(), window, cx)
             })
