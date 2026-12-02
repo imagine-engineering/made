@@ -73,7 +73,7 @@ fn audit_phase_one_consumers() -> Result<()> {
     }
 
     let ci = fs::read_to_string(root.join(".github/workflows/run_tests.yml"))?;
-    let release = fs::read_to_string(root.join(".github/workflows/release_prepare.yml"))?;
+    let release = fs::read_to_string(root.join(".github/workflows/release_copper.yml"))?;
     for (name, workflow) in [("CI", &ci), ("release", &release)] {
         for forbidden in [
             "Rustlings",
@@ -98,7 +98,7 @@ fn audit_phase_one_consumers() -> Result<()> {
             && release.contains("--phase package --signing \"$ZED_PRODUCT_SIGNING\"")
             && release.contains("ZED_PRODUCT_SIGNING: ${{ matrix.signing }}")
             && release.contains("matrix.signing == 'required'")
-            && release.contains("product_release.py resolve-tag-push")
+            && release.contains("product_release.py plan-copper-release")
             && release.contains("product_release.py create-copper-tag")
             && release.contains("name: ${{ matrix.upload_artifact }}")
             && release.contains("needs:\n    - prepare_release\n    - product_builds")

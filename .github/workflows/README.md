@@ -54,24 +54,16 @@ matching timing tests to execute with one test thread.
 
 ### Product releases and website refresh
 
-The generated `release_prepare.yml` shares one product-aware packaging pipeline:
+Dispatch **Release Copper** (`release_copper.yml`) from `main` after CI passes
+for that commit. It packages signed Apple Silicon macOS releases and can add
+unsigned Windows and Linux downloads to prereleases. The release policy and
+signing contract tests run in the regular CI workflow.
 
-- A pushed catalog-valid Copper tag (stable or prerelease) prepares a signed
-  **Apple Silicon macOS-only draft**, after exact-commit main ancestry and CI checks.
-- A manual run from main with `release_tag` recovers preparation or selects
-  the full platform matrix; every selected platform requires production signing.
-- A manual run without a tag qualifies packages. `sign_artifacts=true` uses
-  production signing; false produces labelled `UNSIGNED-DEVELOPMENT-*` Actions
-  artifacts only, with no release upload permission or updater eligibility.
-- Signing-related branch pushes run credential-free contracts, not preparation.
+`create_release_tag` and `upload_release` have contents-write permissions.
+The upload job verifies package receipts, checksums, tag identity and draft
+ownership before publication. A matching published release is reused by link.
 
-Only `upload_release` has release-write permissions. It verifies package receipts,
-checksums, tag identity and draft ownership before each upload. Published releases
-are never overwritten; publication events do not build or attach packages.
-
-The previous `release.yml` and `release_promotion.yml` placeholders are removed.
-The signing contract and qualification jobs from `release_signing_check.yml`
-now use `release_prepare.yml`. The collaboration candidate requires a public
+The collaboration candidate requires a public
 compatibility contract before it can package and upload from GitHub Actions.
 Maintainers can exercise the existing contract locally with
 `script/collaboration-release-contract --dry-run` and the compatibility policy
