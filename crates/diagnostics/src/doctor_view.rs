@@ -1349,7 +1349,7 @@ impl DoctorView {
                 let project = self.project.clone();
                 let review = crate::doctor::prepare_test_reproduction(
                     project.clone(), directory, provider, node, discovery, selection,
-                    effects, duration, self.generation, observed, cx,
+                    effects, duration, self.generation, observed, None, cx,
                 );
                 cx.spawn(async move |_, cx| {
                     let review = review.await?;
@@ -2358,6 +2358,8 @@ struct InvestigationForm {
     symptom: Entity<editor::Editor>,
     target: Entity<editor::Editor>,
     dependency_test: Option<(crate::doctor::DoctorDependencyTestCase, DiagnosticText)>,
+    #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+    maven_archive: Entity<editor::Editor>,
     workload: Entity<editor::Editor>,
     configuration: Entity<editor::Editor>,
     cache: Entity<editor::Editor>,
@@ -2392,6 +2394,8 @@ impl InvestigationForm {
             symptom: input("Observed problem; exclude secrets and payloads", "", cx),
             target: input("Exact relevant build, test or application target", "", cx),
             dependency_test: None,
+            #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+            maven_archive: input("Absolute path to the selected local Maven JAR", "", cx),
             workload: input("Workload and expected functional behavior", "", cx),
             configuration: input("Build/runtime/toolchain configuration", "", cx),
             cache: input("Cache and warm-up conditions for this operation", "", cx),
@@ -2429,6 +2433,8 @@ impl InvestigationForm {
             self.writes.clone(),
             self.subprocesses.clone(),
             self.duration.clone(),
+            #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+            self.maven_archive.clone(),
         ];
         #[cfg(feature = "rust-tools")]
         let fields = fields
@@ -5614,6 +5620,72 @@ impl DoctorView {
         cx.notify();
     }
 
+    #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+    fn maven_test_archive(
+        &self,
+        cx: &App,
+    ) -> anyhow::Result<Option<(project::ProjectPath, std::path::PathBuf)>> {
+        if !self.show_security
+            || !self.security_test_evidence_open
+            || self.security.kind != SecurityKind::Maven
+        {
+            return Ok(None);
+        }
+        let path = self.investigation.maven_archive.read(cx).text(cx);
+        let path = path.trim();
+        if path.is_empty() {
+            return Ok(None);
+        }
+        anyhow::ensure!(
+            path.len() <= 4096 && std::path::Path::new(path).is_absolute(),
+            "Select an absolute local Maven JAR path"
+        );
+        let projection = self
+            .security
+            .projection
+            .as_ref()
+            .context("Inspect current resolved Maven dependencies")?;
+        projection.revalidate(&self.project, cx)?;
+        let selected = self
+            .security
+            .selected
+            .and_then(|index| projection.graph().nodes().get(index))
+            .context("Select the resolved Maven dependency to observe")?;
+        let (group, artifact) = selected
+            .name
+            .split_once(':')
+            .context("Select a Maven dependency coordinate")?;
+        let valid_segment = |segment: &str| {
+            !matches!(segment, "" | "." | "..")
+                && segment
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-+".contains(&byte))
+        };
+        anyhow::ensure!(
+            group.split('.').all(valid_segment)
+                && valid_segment(artifact)
+                && valid_segment(&selected.version)
+                && selected.classifier.as_deref().is_none_or(valid_segment),
+            "The selected dependency cannot be matched to a local Maven JAR path"
+        );
+        let name = match &selected.classifier {
+            Some(classifier) => format!("{artifact}-{}-{classifier}.jar", selected.version),
+            None => format!("{artifact}-{}.jar", selected.version),
+        };
+        let mut suffix: std::path::PathBuf = group.split('.').collect();
+        suffix.push(artifact);
+        suffix.push(&selected.version);
+        suffix.push(name);
+        let archive = std::path::Path::new(path)
+            .canonicalize()
+            .context("The selected local Maven JAR is unavailable")?;
+        anyhow::ensure!(
+            archive.ends_with(suffix),
+            "The local JAR path does not match the selected Maven dependency and version"
+        );
+        Ok(Some((projection.audit_scope().clone(), archive)))
+    }
+
     fn review_investigation(
         &mut self,
         action: InvestigationAction,
@@ -5717,6 +5789,10 @@ impl DoctorView {
                             }),
                         ));
                     }
+                    #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+                    let maven_archive = self.maven_test_archive(cx)?;
+                    #[cfg(not(all(feature = "jvm-tools", target_os = "macos")))]
+                    let maven_archive = None;
                     let operation = crate::doctor::prepare_test_reproduction(
                         self.project.clone(),
                         directory,
@@ -5728,6 +5804,7 @@ impl DoctorView {
                         duration,
                         generation,
                         observed,
+                        maven_archive,
                         cx,
                     );
                     cx.spawn(async move |_, _| operation.await.map(OwnerRepair::Reproduction))
@@ -5889,6 +5966,16 @@ impl DoctorView {
         controls = controls.when(!dependency_tests, |controls| controls.child(h_flex().flex_wrap().gap_2().children(self.investigation.problems().into_iter().enumerate().map(|(index, (problem, label))| Button::new(("doctor-investigation-problem", index), label).toggle_state(self.investigation.problem == problem).disabled(busy).tab_index(0_isize).on_click(cx.listener(move |this, _, _, cx| { this.cancel_repair(cx); this.investigation.problem = problem; cx.notify(); }))))))
             .child(Label::new("Inputs and diagnostics are bounded and redacted. Do not enter secrets, request payloads or environment dumps. Source identity uses indexed nonignored metadata and dirty buffers; ignored/external inputs remain unverified."));
         if !busy {
+            #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+            if dependency_tests && self.security.kind == SecurityKind::Maven && self.security.selected.is_some() {
+                const LABEL: &str = "Local Maven JAR to observe (optional)";
+                controls = controls.child(Label::new(LABEL)).child(
+                    div().id("doctor-investigation-maven-archive")
+                        .debug_selector(|| "doctor-investigation-maven-archive".into())
+                        .aria_label(LABEL)
+                        .child(self.investigation.maven_archive.clone()),
+                );
+            }
             for (id, label, field) in [
                 ("symptom", "Problem / symptom", &self.investigation.symptom),
                 (

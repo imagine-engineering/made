@@ -2718,9 +2718,12 @@ pub fn prepare_test_reproduction(
     duration_seconds: u64,
     generation: u64,
     observed_at: u64,
+    maven_archive: Option<(project::ProjectPath, std::path::PathBuf)>,
     cx: &mut gpui::App,
 ) -> gpui::Task<Result<DoctorRepairReview<DoctorReproductionAction>>> {
     cx.spawn(async move |cx| {
+        #[cfg(not(all(feature = "jvm-tools", target_os = "macos")))]
+        ensure!(maven_archive.is_none(), "Maven archive observation is unavailable on this host");
         let binding =
             cx.update(|cx| project_repair_binding(&project, directory.clone(), generation, cx))?;
         let plan: DoctorTestPlan;
@@ -2841,6 +2844,10 @@ pub fn prepare_test_reproduction(
                 }
                 None => (task, None, None),
             };
+            #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+            let archive_source = maven_archive.as_ref()
+                .map(|_| comparison_source_identity(&project, &directory, cx))
+                .transpose()?;
             let mut review = prepare_reproduction(
                 &project,
                 directory,
@@ -2871,6 +2878,24 @@ pub fn prepare_test_reproduction(
                 "investigation.task.{}",
                 review.action.selection.input_identity.0
             ));
+            #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+            if let (Some((module, archive)), Some(source)) = (maven_archive, archive_source) {
+                let DoctorTestPlan::Java(java) = &plan else {
+                    anyhow::bail!("Archive observation requires a local Maven JUnit case");
+                };
+                let manifest = &java.selector.scope_path;
+                ensure!(
+                    manifest.worktree_id == module.worktree_id
+                        && manifest.path.parent().unwrap_or(util::rel_path::RelPath::empty())
+                            == module.path.as_ref(),
+                    "The selected JUnit case must belong to the dependency's Maven module"
+                );
+                let capture = project::jvm_test_provider::MavenTestArtifactCapture::prepare(
+                    java, &root, archive,
+                )?;
+                capture.configure_launch(&mut review.action.task.resolved)?;
+                review.action.maven_archive = Some((capture, source));
+            }
             review.action.test_plan = Some(plan);
             let store = project.read(cx).structured_execution_store().read(cx);
             if store.state().provider(&provider_id).is_some_and(|provider| {
@@ -3253,6 +3278,11 @@ pub struct DoctorReproductionAction {
     dependency_test_case: Option<DoctorDependencyTestCase>,
     #[cfg(all(feature = "rust-tools", unix))]
     rust_case_report: Option<project::rust_test_provider::RustSelectedCaseReport>,
+    #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+    maven_archive: Option<(
+        project::jvm_test_provider::MavenTestArtifactCapture,
+        DoctorInvestigationInputIdentity,
+    )>,
 }
 
 impl DoctorReproductionAction {
@@ -3287,6 +3317,13 @@ impl DoctorReproductionAction {
         #[cfg(all(feature = "rust-tools", unix))]
         if let Some(report) = &self.rust_case_report {
             preview.push(format!("Collect one bounded libtest result for {:?} in the temporary file shown in the command. Retain only the selected outcome. Missing or unsupported harness output leaves the test unverified.", report.case_name()));
+        }
+        #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+        if let Some((capture, _)) = &self.maven_archive {
+            preview.push(format!(
+                "Read and hash this local JAR before and after the selected test: {}. Collect temporary JVM class-load logs and retain only the SHA-256 if the same test JVM reported this JAR as a class source. This does not establish registry origin or method coverage.",
+                capture.archive().display()
+            ));
         }
         preview
     }
@@ -3817,6 +3854,8 @@ pub fn prepare_reproduction(
         dependency_test_case: None,
         #[cfg(all(feature = "rust-tools", unix))]
         rust_case_report: None,
+        #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+        maven_archive: None,
     };
     DoctorRepairReview::new(action, binding, before, disclosure)
 }
@@ -4003,6 +4042,19 @@ pub fn run_reproduction(
                     Err(end) => anyhow::bail!("Dependency collection preflight did not complete: {end:?}"),
                 }
             }
+            #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+            let mut archive_before = if let Some((capture, _)) = review.action.maven_archive.clone() {
+                let read = executor.spawn(async move { capture.before_test() });
+                match prepare_probe_until_stop_with_limit(
+                    read, cancelled.clone(), executor.clone(),
+                    deadline.saturating_duration_since(executor.now()),
+                ).await? {
+                    Ok(identity) => Some(identity),
+                    Err(end) => anyhow::bail!("Maven archive observation stopped before the test: {end:?}"),
+                }
+            } else {
+                None
+            };
             let handle = cx.update_window(window, |_, window, cx| {
                 review.action.revalidate_inputs(&project, &directory, cx)?;
                 review.revalidate(&project_repair_binding(&project, directory.clone(), generation, cx)?)?;
@@ -4141,6 +4193,36 @@ pub fn run_reproduction(
                                         }
                                         ensure!(!cancelled.is_closed() && cancelled.is_empty() && executor.now() < deadline,
                                             "Rust harness report capture was cancelled or timed out");
+                                    }
+                                    #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+                                    if matches!(observation.0, DoctorEvidenceObservation::FunctionalSuccess { .. } | DoctorEvidenceObservation::FunctionalFailure { .. })
+                                        && let Some((capture, source)) = review.action.maven_archive.clone()
+                                        && let Some(before) = archive_before.take()
+                                    {
+                                        let read = executor.spawn(async move { capture.observed_archive(before) });
+                                        let observed = prepare_probe_until_stop_with_limit(
+                                            read, cancelled.clone(), executor.clone(),
+                                            deadline.saturating_duration_since(executor.now()),
+                                        ).await;
+                                        if let Ok(Err(end)) = observed {
+                                            anyhow::bail!("Maven archive observation stopped after the test: {end:?}");
+                                        }
+                                        let inputs_current = cx.update(|cx| {
+                                            review.revalidate(&project_repair_binding(&project, directory.clone(), generation, cx)?)?;
+                                            ensure!(!completed.is_canceled() && !cancelled.is_closed() && cancelled.is_empty()
+                                                && executor.now() < deadline, "Maven archive authority, cancellation or deadline changed");
+                                            let owner_result = selected_test_observation(plan, run, &project, exit_code, cx)?;
+                                            ensure!(owner_result.as_ref().is_some_and(|(result, _)| *result == observation.0),
+                                                "The selected JUnit result changed before archive evidence admission");
+                                            Ok::<_, anyhow::Error>(comparison_source_identity(&project, &directory, cx).is_ok_and(|current| current == source))
+                                        })?;
+                                        let detail = match (inputs_current, observed) {
+                                            (false, _) => "Selected JUnit case observed. Maven archive evidence is incomplete because the indexed project inputs changed or could not be confirmed.".into(),
+                                            (true, Ok(Ok(Some(digest)))) => format!("Selected JUnit case observed. Its JVM reported a class from the selected local Maven JAR. SHA-256: {digest}. Registry origin remains unverified."),
+                                            (true, Ok(Ok(None))) => "Selected JUnit case observed. Its JVM did not establish use of the selected local Maven JAR.".into(),
+                                            _ => "Selected JUnit case observed. The temporary trace or selected local Maven JAR could not be validated.".into(),
+                                        };
+                                        return Ok((observation.0, DiagnosticText::new(detail)));
                                     }
                                     return Ok(observation);
                                 }
@@ -10429,6 +10511,7 @@ pub(crate) mod tests {
                     60,
                     1,
                     10,
+                    None,
                     cx,
                 )
             })
@@ -10540,6 +10623,7 @@ pub(crate) mod tests {
                     60,
                     1,
                     10,
+                    None,
                     cx,
                 )
             })

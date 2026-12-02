@@ -54,6 +54,13 @@ advisory data. For an exact local Rust case on macOS or Linux, a bounded libtest
 report can identify the selected outcome. An ignored case, missing report, or
 zero-match filter establishes only the process outcome.
 
+For a selected Maven dependency and a JUnit case in the same module on macOS,
+you can include a local JAR in the test review. The approval shows the exact
+path and command. Diagnostics records its SHA-256 when the case's JVM reports
+loading a class from that JAR and the archive stays unchanged during the test.
+Diagnostics retains the digest with the test result. This observation leaves
+registry provenance and dependency verification pending.
+
 To recheck a reviewed removal, record its baseline through **Review removal…**,
 make the edit, collect a fresh graph for the same scope, then choose **Verify
 removal**. Verification requires complete resolved coverage and absence of the
