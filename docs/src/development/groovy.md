@@ -3,7 +3,9 @@
 Groovy is the planned Java and Kotlin focused `jvm` product. It is not an
 enabled release. The name does not imply support for the Groovy programming
 language. The [provider evidence](./groovy-provider-matrix.md) records what is
-verified and which platform and package checks remain open.
+verified and which platform and package checks remain open. See
+[Groovy prerelease preparation](./groovy-prerelease.md) for the proposed
+distributions, manual installation and release qualification.
 
 ## Prepare a development host {#prepare-a-development-host}
 

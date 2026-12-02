@@ -1,10 +1,13 @@
 """Non-publishing release policy tests. No GitHub writes or live signing."""
 import contextlib
+import importlib.machinery
+import importlib.util
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -116,6 +119,80 @@ class LinuxBundleSmoke(unittest.TestCase):
                     self.assertFalse(receipt_file.exists())
 
 
+class GroovyLinuxBundleSmoke(unittest.TestCase):
+    def test_groovy_preview_archive_and_tagless_receipt(self):
+        script = Path(__file__).resolve().with_name("smoke-product-bundle")
+        loader = importlib.machinery.SourceFileLoader("smoke_product_bundle", str(script))
+        smoke = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(smoke)
+        cases = (
+            ("jvm", "Groovy Preview", "groovy", "preview", "0.1.0-rc.1", release.MIXED_PREVIEW_SCOPE),
+        )
+        for product, display, executable, channel, version, scope in cases:
+            with self.subTest(product=product, channel=channel), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                target = "x86_64-unknown-linux-gnu"
+                release_dir = root / "release"
+                release_dir.mkdir()
+                suffix = "" if channel == "stable" else f"-{channel}"
+                application = root / f"{executable}{suffix}.app"
+                identifier = "dev.ideflavors." + product + (".preview" if channel == "preview" else "")
+                scheme = f"ide-{product}"
+                desktop = application / "share/applications" / f"{identifier}.desktop"
+                desktop.parent.mkdir(parents=True)
+                desktop.write_text(
+                    f"[Desktop Entry]\nName={display}\nExec={executable} %U\nIcon={executable}\n"
+                    f"MimeType=x-scheme-handler/{scheme};\n"
+                )
+                cli = application / "bin" / executable
+                editor = application / "libexec" / f"{executable}-editor"
+                for binary in (cli, editor):
+                    binary.parent.mkdir()
+                    binary.write_bytes(b"\x7fELF\x02\x01" + bytes(12) + b"\x3e\x00")
+                icon_set = Path("assets/product_flavors") / product
+                icon_sources = {512: icon_set / "app-icon.png", 1024: icon_set / "app-icon@2x.png"}
+                icon_sources.update({int(path.stem.rsplit("-", 1)[1]): path
+                                     for path in (icon_set / "icons").glob("app-icon-*.png")})
+                for size, source in icon_sources.items():
+                    path = application / f"share/icons/hicolor/{size}x{size}/apps/{executable}.png"
+                    path.parent.mkdir(parents=True)
+                    shutil.copyfile(source, path)
+                archive = release_dir / f"{product}-{version}-linux-x86_64-unsigned-manual-install.tar.gz"
+                with tarfile.open(archive, "w:gz") as bundle:
+                    bundle.add(application, arcname=application.name)
+                plan = {
+                    "commit_sha": DECISION["commit_sha"], "product_id": product, "platform": "linux",
+                    "target": target, "channel": channel, "version": version, "display_name": display,
+                    "application_features": ["agentic-tools"], "remote_server_features": [f"{product}-tools"],
+                    "artifact_name": archive.name, "preparation_scope": scope, "target_dir": str(root),
+                    "executable_name": executable, "bundle_identifier": identifier, "update_namespace": product,
+                    "url_scheme": scheme, "signing": "off", "qualification_only": True,
+                }
+                plan_file = root / "plan.json"
+                plan_file.write_text(json.dumps(plan))
+                environment = dict(CARGO_TARGET_DIR=str(root), RELEASE_VERSION=version,
+                                   RELEASE_TAG="", RELEASE_PREPARATION_SCOPE=scope,
+                                   ZED_RELEASE_CHANNEL=channel, ZED_PRODUCT_SIGNING="off",
+                                   ZED_PRODUCT_ARTIFACT_NAME=archive.name,
+                                   ZED_PRODUCT_APP_FEATURES=",".join(plan["application_features"]),
+                                   ZED_PRODUCT_REMOTE_FEATURES=",".join(plan["remote_server_features"]))
+                argv = [str(script), "--product", product, "--platform", "linux", "--target", target,
+                        "--plan", str(plan_file), "--commit-sha", DECISION["commit_sha"]]
+                with patch.dict(os.environ, environment), patch.object(sys, "argv", argv), \
+                        patch.object(smoke, "check_launch") as launch:
+                    smoke.main()
+                    launch.assert_called_once()
+                    self.assertEqual(launch.call_args.args[0].name, executable)
+                    self.assertEqual(launch.call_args.args[1].name, editor.name)
+                receipt_path = release_dir / f"verification-{product}-linux-x86_64.json"
+                receipt = json.loads(receipt_path.read_text())
+                self.assertTrue(receipt["smoke_passed"])
+                self.assertEqual(receipt["sha256"], release.checksum(archive))
+                self.assertTrue(receipt["product_identity_and_artwork_verified"])
+                self.assertTrue(receipt["qualification_only"])
+                self.assertEqual(receipt["tag"], "")
+
+
 class Eligibility(unittest.TestCase):
     def test_exact_commit_success_and_latest_attempt(self):
         self.assertEqual(release.eligible_ci([run()], DECISION, "owner/repo", "run_tests.yml")["id"], 10)
@@ -175,6 +252,61 @@ class Eligibility(unittest.TestCase):
         with patch.dict(os.environ, GITHUB_REPOSITORY="owner/repo"), patch.object(release, "command", return_value="https://github.com/fork/repo.git"):
             with self.assertRaisesRegex(ValueError, "workflow repository"):
                 release.repository()
+
+
+class HostedGroovyQualification(unittest.TestCase):
+    def test_uses_a_tagless_matrix_and_refuses_to_publish_qualification_receipts(self):
+        targets = {
+            "macos": ("aarch64-apple-darwin", "aarch64", "dmg"),
+            "linux": ("x86_64-unknown-linux-gnu", "x86_64", "tar.gz"),
+            "windows": ("x86_64-pc-windows-msvc", "x86_64", "exe"),
+        }
+        rows = [
+            {"platform": platform, "target": target, "artifact": f"jvm-{platform}-{arch}",
+             "artifact_path": f"target/products/jvm/release/jvm-0.1.0-rc.1-{platform}-{arch}.{extension}",
+             "artifact_name": f"jvm-0.1.0-rc.1-{platform}-{arch}.{extension}",
+             "plan_file": f"jvm-{platform}.json"}
+            for platform, (target, arch, extension) in targets.items()
+        ]
+        plan = dict(DECISION, product_id="jvm", update_namespace="jvm",
+                    release_gate_variable="GROOVY_RELEASE_ENABLED", matrix={"include": rows})
+        groovy = next(product for product in release.catalog_products() if product["id"] == "jvm")
+        with tempfile.TemporaryDirectory() as temporary, contextlib.chdir(temporary), \
+                patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch",
+                           GITHUB_SHA=DECISION["commit_sha"], GITHUB_OUTPUT="outputs"), \
+                patch.object(release, "catalog_products", return_value=[groovy]), \
+                patch.object(release, "command", side_effect=[DECISION["commit_sha"], json.dumps(plan)]) as command, \
+                patch.object(release, "api") as api:
+            release.contract_groovy("0.1.0-rc.1", DECISION["commit_sha"])
+            self.assertIn("--groovy-qualification", command.call_args.args)
+            api.assert_not_called()
+            result = release.load_decision()
+            self.assertEqual(result["tag"], "")
+            self.assertTrue(result["qualification_only"])
+            self.assertIn('signed_platforms=["macos"]', Path("outputs").read_text())
+            for row in result["matrix"]["include"]:
+                self.assertTrue(row["upload_artifact"].startswith("QUALIFICATION-"))
+                self.assertIn(row["artifact_name"], row["artifact_path"])
+                if row["platform"] == "macos":
+                    self.assertEqual(row["signing"], "required")
+                else:
+                    self.assertEqual(row["signing"], "off")
+                    self.assertIn("-unsigned-manual-install.", row["artifact_name"])
+            with patch.dict(os.environ, EXPECTED_COMMIT=result["commit_sha"], EXPECTED_PRODUCT="jvm",
+                            EXPECTED_TAG="", EXPECTED_SCOPE=result["preparation_scope"]):
+                with self.assertRaisesRegex(ValueError, "qualification or development"):
+                    release.checked_decision()
+
+    def test_wrong_event_or_stable_version_has_no_release_authority(self):
+        with patch.dict(os.environ, GITHUB_EVENT_NAME="push"), patch.object(release, "command") as command:
+            with self.assertRaisesRegex(ValueError, "manual run"):
+                release.contract_groovy("0.1.0-rc.1", DECISION["commit_sha"])
+            command.assert_not_called()
+        with patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_SHA=DECISION["commit_sha"]), \
+                patch.object(release, "command", return_value=DECISION["commit_sha"]) as command:
+            with self.assertRaisesRegex(ValueError, "prerelease version"):
+                release.contract_groovy("0.1.0", DECISION["commit_sha"])
+            command.assert_called_once_with("git", "rev-parse", "HEAD")
 
 
 class DraftSafety(unittest.TestCase):
@@ -782,6 +914,49 @@ class ProductIsolation(unittest.TestCase):
                 self.assertEqual(release.latest_release([fallback, complete], copper, channel, platform), fallback)
             self.assertIsNone(release.latest_release([complete], copper, "preview" if channel == "stable" else "stable", "macos"))
 
+
+    def test_groovy_gate_and_macos_only_update_feed(self):
+        groovy = dict(next(product for product in release.catalog_products() if product["id"] == "jvm"),
+                      status="enabled", targets=["macos-aarch64", "linux-x86_64", "windows-x86_64"])
+        decision = dict(DECISION, product_id="jvm", display_name="Groovy", update_namespace="jvm",
+                        tag="jvm-v0.1.0-rc.1", preparation_scope=release.MIXED_PREVIEW_SCOPE,
+                        release_gate_variable="GROOVY_RELEASE_ENABLED", publish_release_type="prerelease",
+                        matrix={"include": [{"platform": platform, "target": target}
+                                            for platform, target in release.MIXED_PREVIEW_TARGETS]})
+        with patch.dict(os.environ, RELEASE_GATES="{}"), patch.object(release, "api") as api:
+            with self.assertRaisesRegex(ValueError, "GROOVY_RELEASE_ENABLED"):
+                release.check_release_ci("owner/repo", decision)
+            api.assert_not_called()
+        with patch.dict(os.environ, RELEASE_GATES='{"GROOVY_RELEASE_ENABLED":"true"}'), \
+                patch.object(release, "api", side_effect=[{"sha": "main"}, {"status": "ahead"}]), \
+                patch.object(release, "pages", return_value=[run()]):
+            self.assertEqual(release.check_release_ci("owner/repo", decision)[0]["id"], 10)
+        with self.assertRaisesRegex(ValueError, "independent gate"):
+            release.check_groovy_prerelease(dict(decision, release_gate_variable="OTHER"))
+        names = [*release.verification_asset_names("jvm", decision["version"]),
+                 "jvm-0.1.0-rc.1-macos-aarch64.dmg", "verification-jvm-macos-aarch64.json",
+                 "jvm-0.1.0-rc.1-linux-x86_64-unsigned-manual-install.tar.gz",
+                 "jvm-0.1.0-rc.1-windows-x86_64-unsigned-manual-install.exe",
+                 "verification-jvm-linux-x86_64.json", "verification-jvm-windows-x86_64.json"]
+        published = dict(draft(), tag_name=decision["tag"], draft=False, published_at="date",
+                         body=release.marker(decision) + "\n" + release.ready_marker(decision),
+                         assets=[{"name": name, "state": "uploaded", "digest": "sha256:" + "a" * 64}
+                                 for name in names])
+        self.assertEqual(release.latest_release([published], groovy, "preview", "macos"), published)
+        for platform in (None, "linux", "windows"):
+            self.assertIsNone(release.latest_release([published], groovy, "preview", platform))
+        self.assertIsNone(release.latest_release([published], groovy, "stable", "macos"))
+        wrong = dict(published, assets=[dict(asset, name=asset["name"].replace("-unsigned-manual-install", ""))
+                                        for asset in published["assets"]])
+        self.assertIsNone(release.latest_release([wrong], groovy, "preview", "macos"))
+
+    def test_copper_does_not_accept_a_groovy_plan(self):
+        with patch.object(release, "dispatch_commit", return_value=DECISION["commit_sha"]), \
+                patch.object(release, "command", return_value=json.dumps(dict(DECISION, product_id="jvm"))), \
+                patch.object(release, "repository") as repository:
+            with self.assertRaisesRegex(ValueError, "Copper release requires its own"):
+                release.plan_copper_release("jvm-v0.1.0-rc.1", "prerelease", True)
+            repository.assert_not_called()
 
     def test_catalog_rejects_ambiguous_product_prefixes_and_namespaces(self):
         copper = {"id": "rust", "update_namespace": "rust", "release_tag_prefix": "copper-v"}

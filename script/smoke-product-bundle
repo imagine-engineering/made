@@ -64,6 +64,42 @@ def check_project_diagnostics(application, product, target):
         raise RuntimeError("Packaged Project Diagnostics scanner failed its contained manifest check")
 
 
+def check_linux_icons(application, icon_set, executable):
+    representations = {512: icon_set / "app-icon.png", 1024: icon_set / "app-icon@2x.png"}
+    representations.update({
+        int(icon.stem.rsplit("-", 1)[1]): icon for icon in icon_set.glob("icons/app-icon-*.png")
+    })
+    for size, source in sorted(representations.items()):
+        installed = application / f"share/icons/hicolor/{size}x{size}/apps/{executable}.png"
+        if not installed.is_file() or installed.read_bytes() != source.read_bytes():
+            raise RuntimeError(f"Packaged Linux icon differs: {size}px")
+
+
+def check_machine(path, platform):
+    with path.open("rb") as binary:
+        if platform == "linux":
+            header = binary.read(20)
+            if header[:6] != b"\x7fELF\x02\x01" or int.from_bytes(header[18:20], "little") != 0x3e:
+                raise RuntimeError(f"Expected an x86_64 ELF executable: {path}")
+        else:
+            header = binary.read(64)
+            offset = int.from_bytes(header[60:64], "little")
+            binary.seek(offset)
+            if header[:2] != b"MZ" or binary.read(6) != b"PE\0\0\x64\x86":
+                raise RuntimeError(f"Expected an x86_64 PE executable: {path}")
+
+
+def check_groovy_provider_inventory(application):
+    managed = {"intellij-server", "intellij-server.exe", "server-1.3.13.jar",
+               "java-debug-0.53.2.jar", "org.eclipse.equinox.launcher.jar"}
+    unexpected = sorted({
+        path.name for path in application.rglob("*") if path.is_file()
+        if path.name in managed or path.name.startswith(("org.eclipse.jdt.ls.", "apache-maven-"))
+    })
+    if unexpected:
+        raise RuntimeError(f"Groovy package contains separately supplied provider files: {unexpected}")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--product", required=True)
@@ -71,7 +107,10 @@ def main():
     parser.add_argument("--target", required=True)
     parser.add_argument("--plan", type=Path)
     parser.add_argument("--commit-sha")
+    parser.add_argument("--groovy-qualification", action="store_true")
     arguments = parser.parse_args()
+    if arguments.groovy_qualification and (arguments.plan or arguments.product != "jvm" or not arguments.commit_sha):
+        parser.error("local Groovy qualification requires --product jvm and --commit-sha without --plan")
     version = os.environ["RELEASE_VERSION"]
     if arguments.plan:
         if not arguments.commit_sha:
@@ -93,16 +132,29 @@ def main():
             if plan.get(key) != value:
                 raise RuntimeError(f"Bundle plan {key} mismatch: {plan.get(key)!r} != {value!r}")
     else:
-        output = run(
-            ["cargo", "xtask", "bundle", "--product", arguments.product,
-             "--platform", arguments.platform, "--target", arguments.target, "--dry-run"],
-            capture_output=True,
-        )
-        plan = json.loads(output.stdout)
+        command = ["cargo", "xtask", "bundle", "--product", arguments.product,
+                   "--platform", arguments.platform, "--target", arguments.target, "--dry-run"]
+        if arguments.groovy_qualification:
+            if run(["git", "rev-parse", "HEAD"], capture_output=True).stdout.strip() != arguments.commit_sha:
+                raise RuntimeError("Local qualification must use the exact source revision")
+            if run(["git", "status", "--porcelain"], capture_output=True).stdout.strip():
+                raise RuntimeError("Local qualification requires a clean source checkout")
+            signing = "required" if arguments.platform == "macos" else "off"
+            command += ["--groovy-qualification", "--channel", "preview", "--signing", signing]
+        plan = json.loads(run(command, capture_output=True).stdout)
+        if arguments.groovy_qualification:
+            if plan.get("qualification_only") is not True:
+                raise RuntimeError("Missing local Groovy qualification plan")
+            plan["preparation_scope"] = "groovy-local-qualification"
+    qualification_only = plan.get("qualification_only") is True
+    if qualification_only and (arguments.product != "jvm" or plan["channel"] != "preview"
+                               or os.environ.get("RELEASE_TAG")):
+        raise RuntimeError("Groovy qualification plans must be tagless and use the preview channel")
     target_dir = Path(os.environ.get("CARGO_TARGET_DIR", plan["target_dir"]))
     artifact = (target_dir / "release" / plan["artifact_name"]).resolve(strict=True)
     executable = plan["executable_name"]
-    production = os.environ.get("ZED_PRODUCT_SIGNING") == "required"
+    production = (plan["signing"] == "required" if arguments.groovy_qualification
+                  else os.environ.get("ZED_PRODUCT_SIGNING") == "required")
     if production and plan.get("signing") != "required":
         raise RuntimeError("Production artifact validation requires a production bundle plan")
     if arguments.plan and plan.get("signing") != os.environ.get("ZED_PRODUCT_SIGNING"):
@@ -112,6 +164,11 @@ def main():
         and plan.get("channel") == "preview" and arguments.platform in ("windows", "linux")
         and plan.get("signing") == "off" and bool(os.environ.get("RELEASE_TAG"))
     )
+    if qualification_only and arguments.platform in ("linux", "windows"):
+        suffix = "-unsigned-manual-install" + (".exe" if arguments.platform == "windows" else ".tar.gz")
+        if plan["signing"] != "off" or not artifact.name.endswith(suffix):
+            raise RuntimeError("Groovy qualification requires a labelled unsigned manual-install package")
+    icon_set = Path("assets/product_flavors") / arguments.product
     windows_verifier = str(Path("crates/zed/resources/windows/sign.ps1").resolve())
     macos_verification = None
 
@@ -126,11 +183,20 @@ def main():
             application = directory / f"{executable}{suffix}.app"
             desktop = application / "share/applications" / f"{plan['bundle_identifier']}.desktop"
             contents = desktop.read_text()
-            for entry in [f"Name={plan['display_name']}", f"Exec={executable} %U"]:
+            for entry in (f"Name={plan['display_name']}", f"Exec={executable} %U"):
                 if entry not in contents.splitlines():
                     raise RuntimeError(f"Missing desktop metadata: {entry}")
-            check_launch(application / "bin" / executable,
-                         application / "libexec" / f"{executable}-editor", plan, version)
+            cli = application / "bin" / executable
+            editor = application / "libexec" / f"{executable}-editor"
+            if arguments.product == "jvm":
+                if f"Icon={executable}" not in contents.splitlines():
+                    raise RuntimeError("Packaged desktop entry lacks the product icon name")
+                if f"x-scheme-handler/{plan['url_scheme']};" not in contents:
+                    raise RuntimeError("Packaged desktop entry lacks the product URL scheme")
+                check_machine(cli, "linux")
+                check_machine(editor, "linux")
+                check_linux_icons(application, icon_set, executable)
+            check_launch(cli, editor, plan, version)
         elif arguments.platform == "macos":
             if production:
                 dmg_evidence = directory / "dmg-signature.json"
@@ -149,7 +215,9 @@ def main():
             minimum_system_version = plan.get("macos_minimum_system_version")
             if minimum_system_version and metadata.get("LSMinimumSystemVersion") != minimum_system_version:
                 raise RuntimeError("Packaged minimum macOS version differs from the product catalog")
-            icon_set = Path("assets/product_flavors") / arguments.product
+            if (arguments.product == "jvm"
+                    and (application / "Contents/Resources/product-app-icon.png").read_bytes() != (icon_set / "app-icon.png").read_bytes()):
+                raise RuntimeError("Packaged macOS PNG differs from the product icon")
             if (icon_set / "app-icon.icns").is_file():
                 if metadata.get("CFBundleIconFile") != "product-app-icon.icns":
                     raise RuntimeError("Product ICNS is not selected")
@@ -194,8 +262,12 @@ def main():
             if Path(git_exec_path).resolve() != (application / "Contents/Resources/git/libexec/git-core").resolve():
                 raise RuntimeError("Installed bundled Git helper path differs from its packaged runtime")
             run([str(git_launcher), "init", "--bare", str(directory / "git-fixture.git")], env=git_environment, capture_output=True)
-            check_launch(application / "Contents/MacOS/cli",
-                         application / "Contents/MacOS" / executable, plan, version)
+            cli = application / "Contents/MacOS/cli"
+            editor = application / "Contents/MacOS" / executable
+            if arguments.product == "jvm":
+                for binary in (cli, editor):
+                    run(["lipo", "-verify_arch", "arm64", str(binary)])
+            check_launch(cli, editor, plan, version)
         else:
             application = directory / "installed"
             install_log = directory / "install.log"
@@ -206,12 +278,24 @@ def main():
                      "/TASKS=", f"/DIR={application}", f"/LOG={install_log}"])
                 if production:
                     run(["pwsh", "-NoProfile", "-File", windows_verifier, "-VerifyOnly", "-filePath", str(application)])
-                check_launch(application / "bin" / f"{executable}.exe",
-                             application / f"{executable}.exe", plan, version)
-                output = run([str(application / f"{executable}.exe"), "--foreground",
+                cli = application / "bin" / f"{executable}.exe"
+                editor = application / f"{executable}.exe"
+                if arguments.product == "jvm":
+                    for binary in (cli, editor):
+                        check_machine(binary, "windows")
+                    verify_icon = Path("script/verify-windows-product-icon.ps1").resolve()
+                    run(["pwsh", "-NoProfile", "-File", str(verify_icon),
+                         "-Source", str((icon_set / "app-icon.ico").resolve()),
+                         "-Installer", str(artifact), "-Editor", str(editor),
+                         "-ProductName", plan["display_name"], "-Version", version])
+                    check_groovy_provider_inventory(application)
+                check_launch(cli, editor, plan, version)
+                output = run([str(editor), "--foreground",
                               "--system-specs", "--user-data-dir", str(directory / "data")],
                              capture_output=True).stdout
                 print(output, flush=True)
+                if arguments.product == "jvm" and not output.startswith("Groovy System Specs"):
+                    raise RuntimeError("Installed editor reports a different product")
                 if not (application / "tools/auto_update_helper.exe").is_file():
                     raise RuntimeError("Installed updater is missing")
             finally:
@@ -221,7 +305,10 @@ def main():
                 if uninstaller.is_file():
                     run([str(uninstaller), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"])
 
-    if production or unsigned_download:
+        if arguments.product == "jvm" and arguments.platform != "windows":
+            check_groovy_provider_inventory(application)
+
+    if production or unsigned_download or qualification_only:
         with artifact.open("rb") as source:
             digest = hashlib.file_digest(source, "sha256").hexdigest()
         receipt = {
@@ -232,6 +319,10 @@ def main():
             "platform": arguments.platform, "artifact_name": artifact.name,
             "signing": plan["signing"], "sha256": digest, "smoke_passed": True,
         }
+        if arguments.product == "jvm":
+            receipt["product_identity_and_artwork_verified"] = True
+        if qualification_only:
+            receipt["qualification_only"] = True
         if production:
             receipt["signing_identity"] = os.environ[{
                 "macos": "MACOS_SIGNING_IDENTITY", "windows": "WINDOWS_SIGNING_PUBLISHER",
@@ -242,7 +333,8 @@ def main():
             receipt["verification"] = "Unsigned package passed installed metadata and launch checks"
         if macos_verification:
             receipt["macos_verification"] = macos_verification
-        receipt_path = artifact.parent / f"verification-{arguments.product}-{arguments.platform}-{arguments.target.split('-')[0]}.json"
+        prefix = "qualification" if arguments.groovy_qualification else "verification"
+        receipt_path = artifact.parent / f"{prefix}-{arguments.product}-{arguments.platform}-{arguments.target.split('-')[0]}.json"
         receipt_path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
     print(f"Verified {artifact.name}: packaged metadata, CLI version, and editor help startup", flush=True)
 

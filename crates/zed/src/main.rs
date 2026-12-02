@@ -333,7 +333,11 @@ fn main() {
             client::telemetry::os_name(),
             client::telemetry::os_version(),
         );
-        println!("Zed System Specs (from CLI):\n{}", system_specs);
+        println!(
+            "{} System Specs (from CLI):\n{}",
+            product_flavor::DISPLAY_NAME,
+            system_specs
+        );
         return;
     }
 

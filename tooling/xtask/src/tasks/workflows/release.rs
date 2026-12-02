@@ -18,11 +18,24 @@ const CURRENT_ACTION_RUN_URL: &str =
     "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}";
 
 pub(crate) fn release_copper() -> Workflow {
-    let (prepare, prepared) = prepare_release();
-    let create_tag = create_release_tag(&prepare, &prepared);
-    let preflight = signing_preflight(&prepare, &create_tag, &prepared);
+    release_pipeline("release_copper", false)
+}
+
+pub(crate) fn release_groovy() -> Workflow {
+    release_pipeline("release_groovy", true).add_env(("ZED_PRODUCT_GROOVY_PREVIEW_PACKAGE", "1"))
+}
+
+fn release_pipeline(name: &str, groovy: bool) -> Workflow {
+    let (prepare, prepared) = prepare_release(groovy);
+    let create_tag = create_release_tag(&prepare, &prepared, groovy);
+    let mut preflight = signing_preflight(&prepare, &create_tag, &prepared);
+    if groovy {
+        preflight.job = preflight.job.cond(Expression::new(
+            "!cancelled() && needs.prepare_release.result == 'success' && needs.prepare_release.outputs.already_published != 'true' && (needs.create_release_tag.result == 'success' || (needs.prepare_release.outputs.qualification_only == 'true' && needs.create_release_tag.result == 'skipped'))",
+        ));
+    }
     let licenses = release_licenses(&prepare, &prepared);
-    let applications = application_builds(&prepare, &prepared, &licenses);
+    let applications = application_builds(&prepare, &prepared, &licenses, groovy);
     let remote_servers = remote_server_builds(&prepare, &prepared);
     let packages = product_builds(
         &prepare,
@@ -30,14 +43,17 @@ pub(crate) fn release_copper() -> Workflow {
         &licenses,
         &applications,
         &remote_servers,
+        groovy,
     );
-    let upload = upload_release(&prepare, &prepared, &packages);
+    let upload = upload_release(&prepare, &prepared, &packages, groovy);
+    let concurrency = if groovy {
+        "product-release-${{ inputs.tag || inputs.qualification_version }}"
+    } else {
+        "product-release-${{ inputs.tag }}"
+    };
     named::workflow()
-        .name("release_copper")
-        .concurrency(
-            Concurrency::new(Expression::new("product-release-${{ inputs.tag }}"))
-                .cancel_in_progress(false),
-        )
+        .name(name)
+        .concurrency(Concurrency::new(Expression::new(concurrency)).cancel_in_progress(false))
         .with_minimal_permissions()
         .add_env(("CARGO_TERM_COLOR", "always"))
         .add_env(("RUST_BACKTRACE", "1"))
@@ -74,6 +90,22 @@ pub(crate) fn release_copper_yaml(workflow: &Workflow) -> anyhow::Result<String>
               description: Include unsigned Windows and Linux downloads
               type: boolean
               default: false
+    "})?;
+    Ok(serde_yaml::to_string(&workflow)?)
+}
+
+pub(crate) fn release_groovy_yaml(workflow: &Workflow) -> anyhow::Result<String> {
+    let mut workflow = serde_yaml::to_value(workflow)?;
+    workflow["name"] = serde_yaml::Value::from("Release Groovy");
+    workflow["on"] = serde_yaml::from_str(indoc::indoc! {"
+        workflow_dispatch:
+          inputs:
+            tag:
+              description: Groovy prerelease tag for publishing, for example jvm-v0.1.0-rc.1
+              type: string
+            qualification_version:
+              description: Prerelease version for package qualification, for example 0.1.0-rc.1
+              type: string
     "})?;
     Ok(serde_yaml::to_string(&workflow)?)
 }
@@ -157,8 +189,25 @@ struct PreparedRelease {
     controller_sha: JobOutput,
 }
 
-fn prepare_release() -> (NamedJob, PreparedRelease) {
-    let resolve = named::bash(indoc::indoc! {r#"
+fn prepare_release(groovy: bool) -> (NamedJob, PreparedRelease) {
+    let resolve = if groovy {
+        named::bash(indoc::indoc! {r#"
+            if [[ -n "$RELEASE_TAG" && -z "$QUALIFICATION_VERSION" ]]; then
+                python3 script/product_release.py plan-groovy-prerelease --tag "$RELEASE_TAG"
+            elif [[ -z "$RELEASE_TAG" && -n "$QUALIFICATION_VERSION" ]]; then
+                python3 script/product_release.py contract-groovy --version "$QUALIFICATION_VERSION" --commit "$GITHUB_SHA"
+            else
+                echo "Supply exactly one of tag or qualification_version" >&2
+                exit 1
+            fi
+        "#})
+        .add_env(("RELEASE_TAG", "${{ inputs.tag }}"))
+        .add_env(("QUALIFICATION_VERSION", "${{ inputs.qualification_version }}"))
+        .add_env(("RELEASE_GATES", "${{ toJSON(vars) }}"))
+        .add_env(("GH_TOKEN", vars::GITHUB_TOKEN))
+        .id("resolve-release")
+    } else {
+        named::bash(indoc::indoc! {r#"
         options=()
         if [[ "$INCLUDE_UNSIGNED_DOWNLOADS" == true ]]; then
             options+=(--include-unsigned-downloads)
@@ -170,7 +219,9 @@ fn prepare_release() -> (NamedJob, PreparedRelease) {
     .add_env(("PUBLISH_RELEASE_TYPE", "${{ inputs.release_type || 'invalid' }}"))
     .add_env(("INCLUDE_UNSIGNED_DOWNLOADS", "${{ inputs.include_unsigned_downloads }}"))
     .add_env(("RELEASE_GATES", "${{ toJSON(vars) }}"))
-    .add_env(("GH_TOKEN", vars::GITHUB_TOKEN));
+    .add_env(("GH_TOKEN", vars::GITHUB_TOKEN))
+    };
+    let qualification_only = StepOutput::new_unchecked(&resolve, "qualification_only");
     let commit_sha = StepOutput::new_unchecked(&resolve, "commit_sha");
     let version = StepOutput::new_unchecked(&resolve, "version");
     let tag = StepOutput::new_unchecked(&resolve, "tag");
@@ -181,69 +232,75 @@ fn prepare_release() -> (NamedJob, PreparedRelease) {
     let controller_sha = StepOutput::new_unchecked(&resolve, "controller_sha");
     let signed_platforms = StepOutput::new_unchecked(&resolve, "signed_platforms");
     let already_published = StepOutput::new_unchecked(&resolve, "already_published");
-    let job = named::job(
-        Job::default()
-            .runs_on("ubuntu-22.04")
-            .timeout_minutes(20u32)
-            .permissions(
-                Permissions::default()
-                    .contents(Level::Read)
-                    .actions(Level::Read),
+    let job = Job::default()
+        .runs_on("ubuntu-22.04")
+        .timeout_minutes(20u32)
+        .permissions(
+            Permissions::default()
+                .contents(Level::Read)
+                .actions(Level::Read),
+        )
+        .add_step(
+            Step::<Use>::from(
+                steps::checkout_repo()
+                    .with_ref("${{ github.sha }}")
+                    .with_full_history()
+                    .with_fetch_tags(),
             )
-            .add_step(
-                Step::<Use>::from(
-                    steps::checkout_repo()
-                        .with_ref("${{ github.sha }}")
-                        .with_full_history()
-                        .with_fetch_tags(),
-                )
-                .add_with(("persist-credentials", false)),
-            )
-            .add_step(setup_signing_python())
-            .add_step(named::bash(
-                "CARGO_BUILD_JOBS=2 cargo build -p xtask --locked",
-            ))
-            .add_step(resolve)
-            .add_step(
-                generate_release_bundle_plans()
-                    .if_condition(Expression::new(
-                        "steps.resolve-release.outputs.already_published != 'true'",
-                    ))
-                    .add_env(("COMMIT_SHA", commit_sha.to_string()))
-                    .add_env(("RELEASE_VERSION", version.to_string()))
-                    .add_env(("ZED_RELEASE_CHANNEL", channel.to_string())),
-            )
-            .add_step(
-                Step::<Use>::from(
-                    steps::upload_artifact("release-bundle-plans", "release-bundle-plans")
-                        .if_no_files_found(IfNoFilesFound::Error),
-                )
+            .add_with(("persist-credentials", false)),
+        )
+        .add_step(setup_signing_python())
+        .add_step(named::bash(
+            "CARGO_BUILD_JOBS=2 cargo build -p xtask --locked",
+        ))
+        .add_step(resolve)
+        .add_step(
+            generate_release_bundle_plans()
                 .if_condition(Expression::new(
                     "steps.resolve-release.outputs.already_published != 'true'",
-                )),
+                ))
+                .add_env(("COMMIT_SHA", commit_sha.to_string()))
+                .add_env(("RELEASE_VERSION", version.to_string()))
+                .add_env(("ZED_RELEASE_CHANNEL", channel.to_string())),
+        )
+        .add_step(
+            Step::<Use>::from(
+                steps::upload_artifact("release-bundle-plans", "release-bundle-plans")
+                    .if_no_files_found(IfNoFilesFound::Error),
             )
-            .outputs([
-                (commit_sha.name.to_owned(), commit_sha.to_string()),
-                (version.name.to_owned(), version.to_string()),
-                (tag.name.to_owned(), tag.to_string()),
-                (product.name.to_owned(), product.to_string()),
-                (channel.name.to_owned(), channel.to_string()),
-                (matrix.name.to_owned(), matrix.to_string()),
-                (
-                    preparation_scope.name.to_owned(),
-                    preparation_scope.to_string(),
-                ),
-                (controller_sha.name.to_owned(), controller_sha.to_string()),
-                (
-                    signed_platforms.name.to_owned(),
-                    signed_platforms.to_string(),
-                ),
-                (
-                    already_published.name.to_owned(),
-                    already_published.to_string(),
-                ),
-            ]),
-    );
+            .if_condition(Expression::new(
+                "steps.resolve-release.outputs.already_published != 'true'",
+            )),
+        );
+    let mut outputs = indexmap::IndexMap::from([
+        (commit_sha.name.to_owned(), commit_sha.to_string()),
+        (version.name.to_owned(), version.to_string()),
+        (tag.name.to_owned(), tag.to_string()),
+        (product.name.to_owned(), product.to_string()),
+        (channel.name.to_owned(), channel.to_string()),
+        (matrix.name.to_owned(), matrix.to_string()),
+        (
+            preparation_scope.name.to_owned(),
+            preparation_scope.to_string(),
+        ),
+        (controller_sha.name.to_owned(), controller_sha.to_string()),
+        (
+            signed_platforms.name.to_owned(),
+            signed_platforms.to_string(),
+        ),
+        (
+            already_published.name.to_owned(),
+            already_published.to_string(),
+        ),
+    ]);
+    if groovy {
+        outputs.insert(
+            qualification_only.name.to_owned(),
+            qualification_only.to_string(),
+        );
+    }
+    let job = job.outputs(outputs);
+    let job = named::job(job);
     let prepared = PreparedRelease {
         commit_sha: commit_sha.as_job_output(&job),
         version: version.as_job_output(&job),
@@ -255,8 +312,8 @@ fn prepare_release() -> (NamedJob, PreparedRelease) {
     (job, prepared)
 }
 
-fn verified_release_step(command: &str, prepared: &PreparedRelease) -> Step<Run> {
-    named::bash(command)
+fn verified_release_step(command: &str, prepared: &PreparedRelease, groovy: bool) -> Step<Run> {
+    let step = named::bash(command)
         .add_env(("GH_TOKEN", vars::GITHUB_TOKEN))
         .add_env(("RELEASE_GATES", "${{ toJSON(vars) }}"))
         .add_env(("EXPECTED_COMMIT", prepared.commit_sha.to_string()))
@@ -265,8 +322,13 @@ fn verified_release_step(command: &str, prepared: &PreparedRelease) -> Step<Run>
         .add_env((
             "EXPECTED_SCOPE",
             "${{ needs.prepare_release.outputs.preparation_scope }}",
-        ))
-        .add_env((
+        ));
+    if groovy {
+        step.add_env(("EXPECTED_RELEASE_PRODUCT", "jvm"))
+            .add_env(("EXPECTED_RELEASE_TYPE", "prerelease"))
+            .add_env(("EXPECTED_UNSIGNED_DOWNLOADS", "true"))
+    } else {
+        step.add_env((
             "EXPECTED_RELEASE_TYPE",
             "${{ inputs.release_type || 'invalid' }}",
         ))
@@ -274,15 +336,25 @@ fn verified_release_step(command: &str, prepared: &PreparedRelease) -> Step<Run>
             "EXPECTED_UNSIGNED_DOWNLOADS",
             "${{ inputs.include_unsigned_downloads }}",
         ))
+    }
 }
 
-fn create_release_tag(prepare: &NamedJob, prepared: &PreparedRelease) -> NamedJob {
+fn create_release_tag(prepare: &NamedJob, prepared: &PreparedRelease, groovy: bool) -> NamedJob {
+    let (command, condition) = if groovy {
+        (
+            "python3 script/product_release.py create-groovy-tag",
+            "needs.prepare_release.outputs.qualification_only == 'false' && needs.prepare_release.outputs.already_published != 'true'",
+        )
+    } else {
+        (
+            "python3 script/product_release.py create-copper-tag",
+            "needs.prepare_release.outputs.already_published != 'true'",
+        )
+    };
     named::job(
         Job::default()
             .needs([prepare.name.clone()])
-            .cond(Expression::new(
-                "needs.prepare_release.outputs.already_published != 'true'",
-            ))
+            .cond(Expression::new(condition))
             .runs_on("ubuntu-22.04")
             .timeout_minutes(5u32)
             .permissions(
@@ -302,10 +374,7 @@ fn create_release_tag(prepare: &NamedJob, prepared: &PreparedRelease) -> NamedJo
                     .artifact_name("release-bundle-plans")
                     .path("release-bundle-plans"),
             )
-            .add_step(verified_release_step(
-                "python3 script/product_release.py create-copper-tag",
-                prepared,
-            )),
+            .add_step(verified_release_step(command, prepared, groovy)),
     )
 }
 
@@ -531,7 +600,20 @@ fn application_builds(
     prepare: &NamedJob,
     prepared: &PreparedRelease,
     licenses: &NamedJob,
+    groovy: bool,
 ) -> NamedJob {
+    let windows_updater_checks = named::pwsh(indoc::indoc! {r#"
+        cargo test -p auto_update_helper --locked
+        if ($LASTEXITCODE -ne 0) { throw "Windows updater tests failed" }
+        bash ./script/clippy --no-all-features -p auto_update_helper
+        if ($LASTEXITCODE -ne 0) { throw "Windows updater Clippy failed" }
+    "#})
+    .if_condition(Expression::new("matrix.platform == 'windows'"));
+    let windows_updater_checks = if groovy {
+        windows_updater_checks.add_env(("ZED_PRODUCT_ID", "rust"))
+    } else {
+        windows_updater_checks
+    };
     let job = Job::default()
         .needs([prepare.name.clone(), licenses.name.clone()])
         .runs_on("${{ matrix.runner }}")
@@ -582,15 +664,7 @@ fn application_builds(
                 .add_env(("TARGET", "${{ matrix.target }}"))
                 .add_env(("ZED_PREGENERATED_LICENSES", "1")),
         )
-        .add_step(
-            named::pwsh(indoc::indoc! {r#"
-                cargo test -p auto_update_helper --locked
-                if ($LASTEXITCODE -ne 0) { throw "Windows updater tests failed" }
-                bash ./script/clippy --no-all-features -p auto_update_helper
-                if ($LASTEXITCODE -ne 0) { throw "Windows updater Clippy failed" }
-            "#})
-                .if_condition(Expression::new("matrix.platform == 'windows'")),
-        )
+        .add_step(windows_updater_checks)
         .add_step(
             named::pwsh(indoc::indoc! {r#"
                 $env:ZED_BUNDLE_PHASE = "application"
@@ -760,7 +834,24 @@ fn product_builds(
     licenses: &NamedJob,
     applications: &NamedJob,
     remote_servers: &NamedJob,
+    groovy: bool,
 ) -> NamedJob {
+    let (unix_options, unix_arguments, windows_options, windows_arguments) = if groovy {
+        (
+            concat!(
+                "options=()\n",
+                r#"if [[ "$GROOVY_QUALIFICATION" == true ]]; then options+=(--groovy-qualification); fi"#,
+                "\n",
+            ),
+            r#" "${options[@]}""#,
+            "$options = @()
+if ($env:GROOVY_QUALIFICATION -eq 'true') { $options += '--groovy-qualification' }
+",
+            " @options",
+        )
+    } else {
+        ("", "", "", "")
+    };
     let job = Job::default()
         .needs([
             prepare.name.clone(),
@@ -870,8 +961,8 @@ fn product_builds(
                 .if_condition(Expression::new("matrix.platform == 'linux'")),
         )
         .add_step(
-            named::bash(indoc::indoc! {r#"
-                cargo xtask bundle --product "$ZED_PRODUCT_ID" --platform linux --target "$TARGET" --channel "$ZED_RELEASE_CHANNEL" --phase package --signing "$ZED_PRODUCT_SIGNING"
+            named::bash(formatdoc! {r#"
+                {unix_options}cargo xtask bundle --product "$ZED_PRODUCT_ID" --platform linux --target "$TARGET" --channel "$ZED_RELEASE_CHANNEL" --phase package --signing "$ZED_PRODUCT_SIGNING"{unix_arguments}
             "#})
                 .if_condition(Expression::new("matrix.platform == 'linux'"))
                 .add_env(("TARGET", "${{ matrix.target }}"))
@@ -882,8 +973,8 @@ fn product_builds(
                 .add_env(("LINUX_SIGNING_KEY_FINGERPRINT", "${{ matrix.signing == 'required' && secrets.LINUX_SIGNING_KEY_FINGERPRINT || '' }}")),
         )
         .add_step(
-            named::bash(indoc::indoc! {r#"
-                cargo xtask bundle --product "$ZED_PRODUCT_ID" --platform macos --target "$TARGET" --channel "$ZED_RELEASE_CHANNEL" --phase package --signing "$ZED_PRODUCT_SIGNING"
+            named::bash(formatdoc! {r#"
+                {unix_options}cargo xtask bundle --product "$ZED_PRODUCT_ID" --platform macos --target "$TARGET" --channel "$ZED_RELEASE_CHANNEL" --phase package --signing "$ZED_PRODUCT_SIGNING"{unix_arguments}
             "#})
                 .if_condition(Expression::new("matrix.platform == 'macos'"))
                 .add_env(("ARTIFACT_SUFFIX", "${{ matrix.artifact_suffix }}"))
@@ -896,9 +987,9 @@ fn product_builds(
                 .add_env(("APPLE_NOTARIZATION_ISSUER_ID", "${{ matrix.signing == 'required' && secrets.APPLE_NOTARIZATION_ISSUER_ID || '' }}")),
         )
         .add_step(
-            named::pwsh(indoc::indoc! {r#"
-                cargo xtask bundle --product $env:ZED_PRODUCT_ID --platform windows --target $env:TARGET --channel $env:ZED_RELEASE_CHANNEL --phase package --signing $env:ZED_PRODUCT_SIGNING
-                if ($LASTEXITCODE -ne 0) { throw "Product-aware Windows bundling failed" }
+            named::pwsh(&formatdoc! {r#"
+                {windows_options}cargo xtask bundle --product $env:ZED_PRODUCT_ID --platform windows --target $env:TARGET --channel $env:ZED_RELEASE_CHANNEL --phase package --signing $env:ZED_PRODUCT_SIGNING{windows_arguments}
+                if ($LASTEXITCODE -ne 0) {{ throw "Product-aware Windows bundling failed" }}
             "#})
                 .if_condition(Expression::new("matrix.platform == 'windows'"))
                 .add_env(("TARGET", "${{ matrix.target }}"))
@@ -976,14 +1067,32 @@ fn product_builds(
                 .if_condition(Expression::new("always() && matrix.platform == 'macos'")),
         );
 
+    let job = if groovy {
+        job.add_env((
+            "GROOVY_QUALIFICATION",
+            "${{ needs.prepare_release.outputs.qualification_only }}",
+        ))
+    } else {
+        job
+    };
     named::job(release_bundle_environment(job))
 }
 
-fn upload_release(prepare: &NamedJob, prepared: &PreparedRelease, build: &NamedJob) -> NamedJob {
+fn upload_release(
+    prepare: &NamedJob,
+    prepared: &PreparedRelease,
+    build: &NamedJob,
+    groovy: bool,
+) -> NamedJob {
+    let condition = if groovy {
+        "needs.prepare_release.outputs.qualification_only == 'false' && needs.product_builds.result == 'success'"
+    } else {
+        "needs.product_builds.result == 'success'"
+    };
     named::job(
         Job::default()
             .needs([prepare.name.clone(), build.name.clone()])
-            .cond(Expression::new("needs.product_builds.result == 'success'"))
+            .cond(Expression::new(condition))
             .runs_on("ubuntu-22.04")
             .timeout_minutes(20u32)
             .permissions(
@@ -1008,12 +1117,11 @@ fn upload_release(prepare: &NamedJob, prepared: &PreparedRelease, build: &NamedJ
                     .add_env(("GH_TOKEN", vars::GITHUB_TOKEN)),
             )
             .add_step(
-                verified_release_step("python3 script/product_release.py draft", prepared).add_env(
-                    (
+                verified_release_step("python3 script/product_release.py draft", prepared, groovy)
+                    .add_env((
                         "LINUX_SIGNING_KEY_FINGERPRINT",
                         "${{ secrets.LINUX_SIGNING_KEY_FINGERPRINT }}",
-                    ),
-                ),
+                    )),
             ),
     )
 }

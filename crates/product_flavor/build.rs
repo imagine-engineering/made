@@ -6,6 +6,7 @@ use std::path::Path;
 fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-env-changed=ZED_PRODUCT_ID");
     println!("cargo:rerun-if-env-changed=ZED_PRODUCT_DEV_PREVIEW");
+    println!("cargo:rerun-if-env-changed=ZED_PRODUCT_GROOVY_PREVIEW_PACKAGE");
     println!("cargo:rerun-if-env-changed=ZED_RELEASE_CHANNEL");
     println!("cargo:rerun-if-changed=../zed/RELEASE_CHANNEL");
     println!("cargo:rustc-check-cfg=cfg(product_flavor_rust)");
@@ -33,6 +34,13 @@ fn main() -> Result<(), Box<dyn Error>> {
             if env::var("ZED_PRODUCT_DEV_PREVIEW").as_deref() == Ok("1")
                 && env::var("PROFILE").as_deref() == Ok("debug")
                 && release_channel == "dev" =>
+        {
+            println!("cargo:rustc-cfg=product_flavor_jvm");
+        }
+        "jvm"
+            if env::var("ZED_PRODUCT_GROOVY_PREVIEW_PACKAGE").as_deref() == Ok("1")
+                && env::var("PROFILE").as_deref() == Ok("release")
+                && release_channel == "preview" =>
         {
             println!("cargo:rustc-cfg=product_flavor_jvm");
         }

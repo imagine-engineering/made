@@ -225,6 +225,7 @@
 - [Developing Zed](./development.md)
   - [Product Flavors](./development/product-flavors.md)
   - [Groovy JVM Product Candidate](./development/groovy.md)
+    - [Groovy Prerelease Preparation](./development/groovy-prerelease.md)
   - [macOS](./development/macos.md)
   - [Linux](./development/linux.md)
   - [Windows](./development/windows.md)

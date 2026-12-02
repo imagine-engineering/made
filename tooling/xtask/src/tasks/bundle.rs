@@ -63,6 +63,9 @@ pub struct BundleArgs {
     /// Release build phase. The generated release workflow uses this to compile components in parallel.
     #[arg(long, value_enum, default_value = "all")]
     phase: BundlePhase,
+    /// Build a local Groovy preview candidate while the shared catalog remains planned.
+    #[arg(long, conflicts_with_all = ["catalog_commit", "sim"])]
+    groovy_qualification: bool,
     /// Include the optional native Sim workflow integration and its worker.
     #[arg(long)]
     sim: bool,
@@ -95,6 +98,8 @@ struct BundlePlan<'a> {
     signing: SigningPolicy,
     phase: BundlePhase,
     signing_credentials_available: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    qualification_only: bool,
 }
 
 pub fn run(args: BundleArgs) -> Result<()> {
@@ -110,7 +115,7 @@ pub fn run(args: BundleArgs) -> Result<()> {
     };
     let product = manifest.product(&args.product)?;
     ensure!(
-        product.status == ProductStatus::Enabled,
+        args.groovy_qualification || product.status == ProductStatus::Enabled,
         "product `{}` is planned and cannot be bundled",
         product.id
     );
@@ -125,14 +130,23 @@ pub fn run(args: BundleArgs) -> Result<()> {
     let target = args.target.as_deref().unwrap_or(default_target);
     validate_target(platform, target)?;
     let target_key = target_key(platform, target);
-    ensure!(
-        product
-            .targets
-            .iter()
-            .any(|candidate| candidate == target_key),
-        "product `{}` does not support target `{target}`",
-        product.id
-    );
+    if args.groovy_qualification {
+        ensure!(
+            product.id == "jvm"
+                && product.status == ProductStatus::Planned
+                && crate::product_manifest::GROOVY_PRERELEASE_TARGETS.contains(&target_key),
+            "local Groovy qualification requires the planned Groovy product and a prerelease target"
+        );
+    } else {
+        ensure!(
+            product
+                .targets
+                .iter()
+                .any(|candidate| candidate == target_key),
+            "product `{}` does not support target `{target}`",
+            product.id
+        );
+    }
 
     let extension = match platform {
         Platform::Linux => "tar.gz",
@@ -140,20 +154,53 @@ pub fn run(args: BundleArgs) -> Result<()> {
         Platform::Windows => "exe",
     };
     let (platform_name, architecture) = target_key.split_once('-').context("invalid target key")?;
-    let version = env::var("RELEASE_VERSION").unwrap_or(
-        product
-            .initial_version
-            .clone()
-            .context("enabled product has no initial version")?,
-    );
-    semver::Version::parse(&version).context("bundle version must be a semantic version")?;
-    let artifact_name = product.render_name(
+    let version = env::var("RELEASE_VERSION")
+        .ok()
+        .or_else(|| {
+            (!args.groovy_qualification)
+                .then(|| product.initial_version.clone())
+                .flatten()
+        })
+        .context("bundle requires a release version")?;
+    let semantic_version =
+        semver::Version::parse(&version).context("bundle version must be a semantic version")?;
+    if product.id == "jvm" {
+        ensure!(
+            args.channel == "preview"
+                && !semantic_version.pre.is_empty()
+                && [
+                    semantic_version.major,
+                    semantic_version.minor,
+                    semantic_version.patch
+                ]
+                .into_iter()
+                .all(|part| part <= u16::MAX.into()),
+            "Groovy packages require a platform-compatible preview version"
+        );
+        let expected_signing = if platform == Platform::Macos {
+            SigningPolicy::Required
+        } else {
+            SigningPolicy::Off
+        };
+        ensure!(
+            args.signing == expected_signing,
+            "Groovy preview packages require macOS signing and unsigned manual-install packages on Linux and Windows"
+        );
+    }
+    let mut artifact_name = product.render_name(
         &product.artifact_name,
         &version,
         platform_name,
         architecture,
         extension,
     )?;
+    if args.groovy_qualification && platform != Platform::Macos {
+        let suffix = format!(".{extension}");
+        let stem = artifact_name
+            .strip_suffix(&suffix)
+            .context("package extension")?;
+        artifact_name = format!("{stem}-unsigned-manual-install{suffix}");
+    }
     let root = workspace_root();
     let target_dir = product_target_dir(platform, &root, &product.id);
     let display_name = channel_display_name(&product.display_name, &args.channel);
@@ -209,6 +256,7 @@ pub fn run(args: BundleArgs) -> Result<()> {
         signing: args.signing,
         phase: args.phase,
         signing_credentials_available: credentials_available,
+        qualification_only: args.groovy_qualification,
     };
     if args.dry_run {
         println!("{}", serde_json::to_string_pretty(&plan)?);
@@ -228,6 +276,10 @@ pub fn run(args: BundleArgs) -> Result<()> {
         command.env("ZED_PRODUCT_MACOS_MINIMUM_SYSTEM_VERSION", version);
     }
     command.env("ZED_PRODUCT_ID", &product.id);
+    command.env_remove("ZED_PRODUCT_GROOVY_PREVIEW_PACKAGE");
+    if product.id == "jvm" {
+        command.env("ZED_PRODUCT_GROOVY_PREVIEW_PACKAGE", "1");
+    }
     command.env("ZED_PRODUCT_DISPLAY_NAME", display_name);
     command.env("ZED_PRODUCT_EXECUTABLE", &product.executable_name);
     command.env("ZED_PRODUCT_BUNDLE_ID", bundle_identifier);

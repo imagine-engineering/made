@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare verified signed product packages and publish Copper on explicit dispatch."""
+"""Prepare and publish verified product packages on explicit dispatch."""
 import argparse
 import hashlib
 from http.client import HTTPSConnection, HTTPException
@@ -18,6 +18,7 @@ MIXED_PREVIEW_SCOPE = "macos-with-unsigned-downloads"
 MIXED_PREVIEW_TARGETS = {("macos", APPLE_SILICON_TARGET), ("linux", "x86_64-unknown-linux-gnu"),
                          ("windows", "x86_64-pc-windows-msvc")}
 PACKAGE_EXTENSIONS = {"macos": ".dmg", "linux": ".tar.gz", "windows": ".exe"}
+GROOVY_RELEASE_GATE = "GROOVY_RELEASE_ENABLED"
 UNSIGNED_DOWNLOAD_NOTE = (
     "**Windows and Linux: unsigned, manual install.** These packages passed platform smoke checks "
     "and have SHA-256 checksums. Download them here for manual installation. Automatic updates "
@@ -176,6 +177,8 @@ def check_release_ci(name, decision):
         gates = json.loads(os.environ.get("RELEASE_GATES", "{}"))
         if not variable or gates.get(variable) != "true":
             raise ValueError(f"{variable or 'product release gate'} must be configured after release qualification")
+        if decision["product_id"] == "jvm":
+            check_groovy_prerelease(decision)
     # GitHub's compare endpoint also proves both commits exist in this repository.
     main = api(f"repos/{name}/commits/main")["sha"]
     comparison = api(f"repos/{name}/compare/{decision['commit_sha']}...{main}")
@@ -205,15 +208,18 @@ def write_outputs(decision):
             signed_platforms.append(row["platform"])
         prefix = ("UNSIGNED-MANUAL-INSTALL-" if decision["preparation_scope"] == MIXED_PREVIEW_SCOPE
                   else "UNSIGNED-DEVELOPMENT-") if row["signing"] == "off" else ""
+        if decision.get("qualification_only"):
+            prefix = "QUALIFICATION-" + prefix
         row["upload_artifact"] = prefix + row["artifact"]
     Path("release-bundle-plans").mkdir(exist_ok=True)
     Path("release-bundle-plans/decision.json").write_text(json.dumps(decision, indent=2) + "\n")
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
         for key in ("commit_sha", "product_id", "version", "tag", "channel", "matrix", "preparation_scope",
-                    "controller_sha", "already_published"):
+                    "controller_sha", "already_published", "publish_release_type"):
             value = decision.get(key, "")
             output.write(f"{key}={json.dumps(value, separators=(',', ':')) if isinstance(value, dict) else value}\n")
         output.write(f"signed_platforms={json.dumps(signed_platforms)}\n")
+        output.write(f"qualification_only={str(bool(decision.get('qualification_only'))).lower()}\n")
 
 
 def resolve(tag, preparation_scope):
@@ -262,11 +268,18 @@ def check_copper_macos(decision):
 
 def check_mixed_preview(decision):
     rows = decision["matrix"]["include"]
-    if (decision["product_id"] != "rust" or decision["channel"] != "preview"
+    if (decision["product_id"] not in ("rust", "jvm") or decision["channel"] != "preview"
             or decision.get("publish_release_type") != "prerelease" or decision["prerelease"] is not True):
-        raise ValueError("unsigned Windows and Linux downloads require a Copper prerelease")
+        raise ValueError("unsigned Windows and Linux downloads require a supported prerelease")
     if len(rows) != len(MIXED_PREVIEW_TARGETS) or {(row["platform"], row["target"]) for row in rows} != MIXED_PREVIEW_TARGETS:
         raise ValueError("unsigned downloads require the Apple Silicon macOS, Windows x86_64, and Linux x86_64 catalog targets")
+
+
+def check_groovy_prerelease(decision):
+    if (decision["product_id"] != "jvm" or decision["preparation_scope"] != MIXED_PREVIEW_SCOPE
+            or decision.get("release_gate_variable") != GROOVY_RELEASE_GATE):
+        raise ValueError("Groovy requires its independent gate and the mixed prerelease package scope")
+    check_mixed_preview(decision)
 
 
 def package_signing(decision, platform):
@@ -282,13 +295,13 @@ def unsigned_download_name(filename, platform):
     return filename.removesuffix(extension) + "-unsigned-manual-install" + extension
 
 
-def dispatch_commit():
+def dispatch_commit(product_name="Copper"):
     commit = os.environ.get("GITHUB_SHA", "")
     if (os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch"
             or os.environ.get("GITHUB_REF") != "refs/heads/main"
             or not re.fullmatch(r"[0-9a-f]{40}", commit)
             or command("git", "rev-parse", "HEAD") != commit):
-        raise ValueError("run Release Copper from main at the dispatch commit")
+        raise ValueError(f"run Release {product_name} from main at the dispatch commit")
     return commit
 
 
@@ -296,7 +309,7 @@ def check_release_type(decision, release_type):
     if release_type not in ("prerelease", "stable"):
         raise ValueError("release type must be prerelease or stable")
     if decision["prerelease"] != (release_type == "prerelease"):
-        raise ValueError("tag version must match the release type (for example, copper-v0.1.2-rc.1 or copper-v0.1.2)")
+        raise ValueError("tag version must match the release type")
 
 
 def report_published(name, decision, release):
@@ -310,25 +323,38 @@ def report_published(name, decision, release):
             or not verified_release(release, product, decision["version"], decision["preparation_scope"])):
         raise ValueError("tag already has a published release with different identity or verification")
     url = f"https://github.com/{name}/releases/tag/{quote(decision['tag'], safe='')}"
-    print(f"Published Copper release: {url}")
+    print(f"Published {decision['display_name']} release: {url}")
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(summary, "a") as output:
-            output.write(f"[Published Copper {decision['version']}]({url})\n")
+            output.write(f"[Published {decision['display_name']} {decision['version']}]({url})\n")
     return True
 
 
 def plan_copper_release(tag, release_type, include_unsigned_downloads=False):
-    commit = dispatch_commit()
+    plan_product_release("rust", "Copper", tag, release_type, include_unsigned_downloads)
+
+
+def plan_groovy_prerelease(tag):
+    plan_product_release("jvm", "Groovy", tag, "prerelease", True)
+
+
+def plan_product_release(product_id, product_name, tag, release_type, include_unsigned_downloads):
+    commit = dispatch_commit(product_name)
     if include_unsigned_downloads and release_type != "prerelease":
         raise ValueError("unsigned Windows and Linux downloads require a Copper prerelease")
     catalog_scope = "full" if include_unsigned_downloads else "macos-only"
     decision = json.loads(command("target/debug/xtask", "release-version", "--tag", tag,
                                   "--preparation-scope", catalog_scope, "--plan-only"))
+    if decision["product_id"] != product_id:
+        raise ValueError(f"{product_name} release requires its own catalog tag prefix")
     check_release_type(decision, release_type)
     decision["publish_release_type"] = release_type
     if include_unsigned_downloads:
         decision["preparation_scope"] = MIXED_PREVIEW_SCOPE
-        check_mixed_preview(decision)
+        if product_id == "jvm":
+            check_groovy_prerelease(decision)
+        else:
+            check_mixed_preview(decision)
     else:
         check_copper_macos(decision)
     name = repository()
@@ -338,19 +364,27 @@ def plan_copper_release(tag, release_type, include_unsigned_downloads=False):
     decision.update(commit_sha=commit, controller_sha=commit, repository=name,
                     tag_object_sha=reference["object"]["sha"] if reference else commit,
                     create_tag=reference is None)
+    if product_id == "jvm":
+        # Check the independent gate even on the already-published recovery path.
+        decision["ci"] = check_release_ci(name, decision)
     release = existing_release(name, tag)
     if reference and report_published(name, decision, release):
         decision["already_published"] = "true"
     else:
         check_draft(release, decision)
-        decision["ci"] = check_release_ci(name, decision)
+        if "ci" not in decision:
+            decision["ci"] = check_release_ci(name, decision)
     write_outputs(decision)
 
 
 def create_copper_tag():
+    create_product_tag("rust", "Copper")
+
+
+def create_product_tag(product_id, product_name):
     decision = checked_decision()
-    if not decision.get("publish_release_type"):
-        raise ValueError("tag creation requires a Release Copper dispatch")
+    if not decision.get("publish_release_type") or decision["product_id"] != product_id:
+        raise ValueError(f"tag creation requires a Release {product_name} dispatch")
     name = repository()
     check_release_ci(name, decision)
     check_draft(existing_release(name, decision["tag"]), decision)
@@ -368,7 +402,12 @@ def bundle_plans():
     decision = load_decision()
     for row in decision["matrix"]["include"]:
         environment = dict(os.environ, RELEASE_VERSION=decision["version"])
-        catalog_arguments = ["--catalog-commit", decision["commit_sha"]] if decision["tag"] else []
+        if decision.get("qualification_only"):
+            catalog_arguments = ["--groovy-qualification"]
+        elif decision["tag"]:
+            catalog_arguments = ["--catalog-commit", decision["commit_sha"]]
+        else:
+            catalog_arguments = []
         plan = json.loads(command("target/debug/xtask", "bundle", "--product", decision["product_id"],
                                   "--platform", row["platform"], "--target", row["target"], "--channel", decision["channel"],
                                   "--signing", package_signing(decision, row["platform"]), "--dry-run", *catalog_arguments, env=environment))
@@ -396,6 +435,8 @@ def package_inventory(decision, directory):
                            "preparation_scope": decision["preparation_scope"]}.items():
             if plan.get(key) != value:
                 raise ValueError(f"bundle plan {key} does not match approved release")
+        if plan.get("qualification_only"):
+            raise ValueError("local qualification packages cannot be attached to a release")
         filename = plan["artifact_name"]
         if Path(filename).name != filename or filename != row["artifact_name"]:
             raise ValueError("package filename does not match product/version")
@@ -406,6 +447,10 @@ def package_inventory(decision, directory):
         for key, value in dict(identity(decision), platform=platform, artifact_name=filename, signing=signing).items():
             if receipt.get(key) != value:
                 raise ValueError(f"verification evidence {key} does not match approved release")
+        if decision["product_id"] == "jvm" and (
+                receipt.get("product_identity_and_artwork_verified") is not True
+                or receipt.get("qualification_only")):
+            raise ValueError("verified Groovy identity and artwork evidence is missing")
         if signing == "required" and not receipt.get("signing_identity"):
             raise ValueError("verified signing identity is missing")
         if receipt.get("sha256") != checksum(directory / filename):
@@ -496,7 +541,9 @@ def verified_release(release, product, version, scope):
     if not ownership:
         return False
     decision = json.loads(ownership[1])
-    if scope == MIXED_PREVIEW_SCOPE and (product["id"] != "rust" or release["prerelease"] is not True):
+    if scope == MIXED_PREVIEW_SCOPE and (product["id"] not in ("rust", "jvm") or release["prerelease"] is not True):
+        return False
+    if product["id"] == "jvm" and scope != MIXED_PREVIEW_SCOPE:
         return False
     if (decision.get("product_id") != product["id"] or decision.get("version") != version
             or decision.get("tag") != release["tag_name"]
@@ -548,7 +595,7 @@ def latest_release(releases, product, channel, platform=None):
         prerelease = not key[3]
         if prerelease != release.get("prerelease") or prerelease != (channel == "preview"):
             continue
-        if product.get("id") == "rust" or prerelease:
+        if product.get("id") in ("rust", "jvm") or prerelease:
             if not verified_release(release, product, version, scope):
                 continue
         elif "targets" in product:
@@ -598,8 +645,9 @@ def checked_decision():
                                  ("tag", "EXPECTED_TAG"), ("preparation_scope", "EXPECTED_SCOPE")):
         if os.environ.get(environment_key) != decision[key]:
             raise ValueError("downloaded decision differs from approved job outputs")
-    if decision.get("signing", "required") != "required" or not decision["tag"] or decision["channel"] not in ("stable", "preview"):
-        raise ValueError("development artifacts cannot be attached to a release")
+    if (decision.get("qualification_only") or decision.get("signing", "required") != "required"
+            or not decision["tag"] or decision["channel"] not in ("stable", "preview")):
+        raise ValueError("qualification or development artifacts cannot be attached to a release")
     release_type = os.environ.get("EXPECTED_RELEASE_TYPE", "")
     if decision.get("publish_release_type", "") != release_type:
         raise ValueError("downloaded decision differs from the requested release type")
@@ -607,12 +655,17 @@ def checked_decision():
     if include_unsigned_downloads != (decision["preparation_scope"] == MIXED_PREVIEW_SCOPE):
         raise ValueError("downloaded decision differs from the requested unsigned downloads")
     if release_type:
+        product_id = os.environ.get("EXPECTED_RELEASE_PRODUCT", "rust")
+        if product_id not in ("rust", "jvm") or decision["product_id"] != product_id:
+            raise ValueError("downloaded decision differs from the requested release product")
         check_release_type(decision, release_type)
-        if include_unsigned_downloads:
+        if product_id == "jvm":
+            check_groovy_prerelease(decision)
+        elif include_unsigned_downloads:
             check_mixed_preview(decision)
         else:
             check_copper_macos(decision)
-        if decision["commit_sha"] != dispatch_commit():
+        if decision["commit_sha"] != dispatch_commit(decision["display_name"]):
             raise ValueError("downloaded decision differs from the dispatch commit")
     if os.environ.get("GITHUB_EVENT_NAME") == "push" and os.environ.get("GITHUB_REF_TYPE") == "tag":
         event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
@@ -731,6 +784,33 @@ def contract(version, commit, preparation_scope, development=False):
     write_outputs(result)
 
 
+def contract_groovy(version, commit):
+    if (os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch"
+            or not re.fullmatch(r"[0-9a-f]{40}", commit)
+            or commit != os.environ.get("GITHUB_SHA")
+            or command("git", "rev-parse", "HEAD") != commit):
+        raise ValueError("Groovy qualification requires a manual run at the exact checkout commit")
+    if semver_key(version)[3]:
+        raise ValueError("Groovy qualification requires a prerelease version")
+    product = next(product for product in catalog_products() if product["id"] == "jvm")
+    result = json.loads(command("target/debug/xtask", "release-version",
+                                "--tag", product["release_tag_prefix"] + version,
+                                "--preparation-scope", "full", "--plan-only", "--groovy-qualification"))
+    if (result["product_id"] != "jvm" or result["channel"] != "preview"
+            or result.get("release_gate_variable") != GROOVY_RELEASE_GATE
+            or {(row["platform"], row["target"]) for row in result["matrix"]["include"]} != MIXED_PREVIEW_TARGETS
+            or len(result["matrix"]["include"]) != len(MIXED_PREVIEW_TARGETS)):
+        raise ValueError("Groovy qualification matrix differs from its planned catalog")
+    result.update(commit_sha=commit, controller_sha=commit, tag="", signing="required",
+                  preparation_scope=MIXED_PREVIEW_SCOPE, qualification_only=True)
+    for row in result["matrix"]["include"]:
+        if row["platform"] != "macos":
+            old_name = row["artifact_name"]
+            row["artifact_name"] = unsigned_download_name(old_name, row["platform"])
+            row["artifact_path"] = row["artifact_path"].replace(old_name, row["artifact_name"])
+    write_outputs(result)
+
+
 def latest(product_id, channel, platform):
     products = [product for product in catalog_products() if product["id"] == product_id]
     if len(products) != 1 or products[0]["status"] != "enabled":
@@ -759,6 +839,9 @@ def main():
     contract_parser.add_argument("--version", required=True)
     contract_parser.add_argument("--commit", required=True)
     contract_parser.add_argument("--preparation-scope", choices=("full", "macos-only"), default="full")
+    groovy_contract = commands.add_parser("contract-groovy")
+    groovy_contract.add_argument("--version", required=True)
+    groovy_contract.add_argument("--commit", required=True)
     latest_parser = commands.add_parser("latest")
     latest_parser.add_argument("--product", required=True)
     latest_parser.add_argument("--channel", choices=("stable", "preview"), required=True)
@@ -767,7 +850,10 @@ def main():
     copper_parser.add_argument("--tag", required=True)
     copper_parser.add_argument("--release-type", choices=("prerelease", "stable"), required=True)
     copper_parser.add_argument("--include-unsigned-downloads", action="store_true")
-    for name in ("bundle-plans", "download-packages", "draft", "resolve-tag-push", "create-copper-tag"):
+    groovy_parser = commands.add_parser("plan-groovy-prerelease")
+    groovy_parser.add_argument("--tag", required=True)
+    for name in ("bundle-plans", "download-packages", "draft", "resolve-tag-push",
+                 "create-copper-tag", "create-groovy-tag"):
         commands.add_parser(name)
     arguments = parser.parse_args()
     try:
@@ -775,6 +861,8 @@ def main():
             resolve(arguments.tag, arguments.preparation_scope)
         elif arguments.operation == "contract":
             contract(arguments.version, arguments.commit, arguments.preparation_scope, arguments.development)
+        elif arguments.operation == "contract-groovy":
+            contract_groovy(arguments.version, arguments.commit)
         elif arguments.operation == "latest":
             latest(arguments.product, arguments.channel, arguments.platform)
         elif arguments.operation == "bundle-plans":
@@ -785,8 +873,12 @@ def main():
             resolve_tag_push()
         elif arguments.operation == "plan-copper-release":
             plan_copper_release(arguments.tag, arguments.release_type, arguments.include_unsigned_downloads)
+        elif arguments.operation == "plan-groovy-prerelease":
+            plan_groovy_prerelease(arguments.tag)
         elif arguments.operation == "create-copper-tag":
             create_copper_tag()
+        elif arguments.operation == "create-groovy-tag":
+            create_product_tag("jvm", "Groovy")
         elif arguments.operation == "draft":
             draft()
     except (RuntimeError, ValueError, KeyError, OSError) as error:

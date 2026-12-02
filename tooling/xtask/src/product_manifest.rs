@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 
 pub const PRODUCT_MANIFEST_PATH: &str = "products/flavors.toml";
 
+pub const GROOVY_PRERELEASE_TARGETS: [&str; 3] =
+    ["linux-x86_64", "macos-aarch64", "windows-x86_64"];
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProductManifest {
@@ -216,12 +219,24 @@ impl ProductManifest {
                 && rust.toolchain_onboarding == "rustup",
             "Rust Phase 1 must use built-in rust-analyzer, no external defaults, and rustup onboarding"
         );
-        for planned in ["jvm", "game"] {
+        let groovy = self.product("jvm")?;
+        ensure!(
+            groovy.release_gate_variable.as_deref() == Some("GROOVY_RELEASE_ENABLED"),
+            "Groovy must keep its independent release gate"
+        );
+        if groovy.status == ProductStatus::Enabled {
             ensure!(
-                self.product(planned)?.status == ProductStatus::Planned,
-                "product `{planned}` must remain planned in Phase 1"
+                groovy.targets.len() == GROOVY_PRERELEASE_TARGETS.len()
+                    && GROOVY_PRERELEASE_TARGETS
+                        .iter()
+                        .all(|target| groovy.targets.iter().any(|candidate| candidate == target)),
+                "Groovy requires the three prerelease targets"
             );
         }
+        ensure!(
+            self.product("game")?.status == ProductStatus::Planned,
+            "product `game` must remain planned in Phase 1"
+        );
         Ok(())
     }
 

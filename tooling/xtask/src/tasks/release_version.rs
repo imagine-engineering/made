@@ -23,6 +23,9 @@ pub struct ReleaseVersionArgs {
     /// Full catalog release or explicitly limited Copper macOS preparation.
     #[arg(long, value_enum, default_value = "full")]
     preparation_scope: PreparationScope,
+    /// Resolve the private Groovy qualification matrix from a planned catalog.
+    #[arg(long, requires = "plan_only")]
+    groovy_qualification: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, ValueEnum)]
@@ -51,7 +54,12 @@ pub struct ReleaseDecision {
 
 pub fn run(args: ReleaseVersionArgs) -> Result<()> {
     let manifest = ProductManifest::load()?;
-    let mut decision = resolve_tag_for_scope(&manifest, &args.tag, args.preparation_scope)?;
+    let mut decision = resolve_tag_plan(
+        &manifest,
+        &args.tag,
+        args.preparation_scope,
+        args.groovy_qualification,
+    )?;
     if args.plan_only {
         println!("{}", serde_json::to_string(&decision)?);
         return Ok(());
@@ -104,6 +112,15 @@ pub fn resolve_tag_for_scope(
     tag: &str,
     preparation_scope: PreparationScope,
 ) -> Result<ReleaseDecision> {
+    resolve_tag_plan(manifest, tag, preparation_scope, false)
+}
+
+fn resolve_tag_plan(
+    manifest: &ProductManifest,
+    tag: &str,
+    preparation_scope: PreparationScope,
+    groovy_qualification: bool,
+) -> Result<ReleaseDecision> {
     let matches = manifest
         .products
         .iter()
@@ -118,11 +135,20 @@ pub fn resolve_tag_for_scope(
         preparation_scope == PreparationScope::Full || product.id == "rust",
         "macos-only preparation is qualified only for Copper"
     );
-    ensure!(
-        product.status == ProductStatus::Enabled && !product.targets.is_empty(),
-        "product {} is not qualified for release",
-        product.id
-    );
+    if groovy_qualification {
+        ensure!(
+            product.id == "jvm"
+                && product.status == ProductStatus::Planned
+                && preparation_scope == PreparationScope::Full,
+            "qualification planning requires the planned Groovy product and all three targets"
+        );
+    } else {
+        ensure!(
+            product.status == ProductStatus::Enabled && !product.targets.is_empty(),
+            "product {} is not qualified for release",
+            product.id
+        );
+    }
     let version = Version::parse(
         tag.strip_prefix(&product.release_tag_prefix)
             .context("tag prefix")?,
@@ -135,8 +161,17 @@ pub fn resolve_tag_for_scope(
         "version exceeds platform package numeric limits"
     );
     let prerelease = !version.pre.is_empty();
+    ensure!(
+        product.id != "jvm" || prerelease,
+        "Groovy release tags must identify a prerelease"
+    );
     let channel = if prerelease { "preview" } else { "stable" };
     let mut package_product = (*product).clone();
+    if groovy_qualification {
+        package_product.targets = crate::product_manifest::GROOVY_PRERELEASE_TARGETS
+            .map(str::to_owned)
+            .to_vec();
+    }
     package_product.display_name =
         super::bundle::channel_display_name(&product.display_name, channel);
     package_product.bundle_identifier =
