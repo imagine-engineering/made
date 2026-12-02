@@ -9478,8 +9478,11 @@ impl DoctorView {
                 let package_key = format!("{:x}", Sha256::digest(format!("{package:?}")));
                 let id = LanguageToolNodeId(format!("dependency:{package_key}"));
                 targets.insert(id.clone(), SecurityFindingTarget::Dependency(index));
-                let detail = if findings.is_empty() { package.version.clone() }
-                    else { format!("{} · {}", package.version, findings.len()) };
+                let detail = match findings.len() {
+                    0 => package.version.clone(),
+                    1 => format!("{} · 1 advisory", package.version),
+                    count => format!("{} · {count} advisories", package.version),
+                };
                 Some(node(id, package.name.clone(), Some(detail), IconName::Box, findings))
             }).collect();
             packages.sort_by_key(|package| package.children.is_empty());
@@ -9656,28 +9659,52 @@ impl DoctorView {
                 let graph = projection.graph();
                 let package = graph.nodes().get(index)?;
                 let scan = self.security.scan.as_ref().or(self.security.historical_scan.as_ref());
-                let affected = scan.into_iter().flat_map(|scan| &scan.findings)
-                    .filter(|finding| finding.node == index && finding.evidence.state == DependencyAdvisoryState::KnownAffectedDependency)
-                    .count();
+                let mut affected = 0;
+                let mut uncertain = 0;
+                let mut outside_range = 0;
+                for finding in scan.into_iter().flat_map(|scan| &scan.findings)
+                    .filter(|finding| finding.node == index)
+                {
+                    match finding.evidence.state {
+                        DependencyAdvisoryState::KnownAffectedDependency => affected += 1,
+                        DependencyAdvisoryState::UnverifiedSource
+                        | DependencyAdvisoryState::UnknownApplicability
+                        | DependencyAdvisoryState::UnknownVersionSemantics => uncertain += 1,
+                        DependencyAdvisoryState::NotAffectedByThisAdvisory => outside_range += 1,
+                        DependencyAdvisoryState::Withdrawn | DependencyAdvisoryState::Informational => {}
+                    }
+                }
                 #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
                 let affected = scan.and_then(|scan| scan.maven_artifact.as_ref())
                     .filter(|artifact| artifact.node == index)
                     .map_or(affected, |artifact| affected.max(artifact.identifiers.len()));
                 let origin_uncertain = package.source.kind() == DependencySourceKind::Unknown;
-                let version = if origin_uncertain {
-                    format!("{} · Repository origin unknown", package.version)
-                } else {
-                    package.version.clone()
-                };
                 let state = if affected > 0 {
                     format!("{affected} affected advisories recorded")
+                } else if uncertain > 0 {
+                    if origin_uncertain {
+                        "Advisory applicability is uncertain. Repository origin is unknown.".to_owned()
+                    } else {
+                        "Advisory applicability is uncertain.".to_owned()
+                    }
+                } else if outside_range > 0 {
+                    if origin_uncertain {
+                        "Version outside the recorded affected ranges. Repository origin is unknown.".to_owned()
+                    } else {
+                        "Version outside the recorded affected ranges.".to_owned()
+                    }
                 } else if scan.is_none() {
-                    "Audit the inventory to check for advisories.".to_owned()
+                    if origin_uncertain {
+                        "Repository origin is unknown. Use Audit dependencies to check this version.".to_owned()
+                    } else {
+                        "Use Audit dependencies to check this version.".to_owned()
+                    }
                 } else if origin_uncertain {
-                    "Repository origin is unknown. Advisory applicability may be incomplete.".to_owned()
+                    "No affected advisory recorded. Repository origin is unknown.".to_owned()
                 } else {
                     "No affected advisory recorded for this package".to_owned()
                 };
+                let stale = scan.is_some() && self.advisory_scan_is_stale(cx);
                 let evidence = v_flex().gap_1()
                     .child(muted(format!("Origin: {:?} · Configuration: {}", package.source.kind(), package.configuration.hex())))
                     .children(graph.introducing_paths(index).log_err().into_iter()
@@ -9694,8 +9721,8 @@ impl DoctorView {
                     },
                 );
                 detail.child(Label::new(package.name.clone()).weight(gpui::FontWeight::SEMIBOLD))
-                    .child(muted(version))
-                    .child(Label::new(state).color(if affected > 0 { Color::Warning } else { Color::Default }))
+                    .child(muted(if stale { format!("{} · Stale audit", package.version) } else { package.version.clone() }))
+                    .child(Label::new(state).color(if affected > 0 || uncertain > 0 { Color::Warning } else { Color::Default }))
                     .child(self.security_instance_action(index, cx))
                     .child(self.security_evidence(evidence, cx))
                     .into_any_element()
@@ -9947,6 +9974,8 @@ impl DoctorView {
     fn security_overview(&self, _cx: &App) -> String {
         #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
         {
+            use crate::doctor_dependencies::DependencyCoverage;
+
             if let Some(summary) = self.security_advisory_summary(_cx) {
                 return summary;
             }
@@ -9958,11 +9987,18 @@ impl DoctorView {
                 return "Audit unsupported for Gradle".to_owned();
             }
             if let Some(projection) = &self.security.projection {
-                return if projection.revalidate(&self.project, _cx).is_ok() {
-                    "Audit not run · Inventory ready".to_owned()
+                let inventory = if projection.revalidate(&self.project, _cx).is_ok() {
+                    "Inventory ready"
                 } else {
-                    "Audit not run · Inventory stale".to_owned()
+                    "Inventory stale"
                 };
+                let coverage = match projection.graph().provenance().coverage {
+                    DependencyCoverage::Complete => "",
+                    DependencyCoverage::Partial => " · Partial inventory coverage",
+                    DependencyCoverage::Unavailable => " · Inventory coverage unavailable",
+                    DependencyCoverage::Unsupported => " · Unsupported inventory coverage",
+                };
+                return format!("Audit not run · {inventory}{coverage}");
             }
         }
         "Audit not run".to_owned()
@@ -10003,7 +10039,9 @@ impl DoctorView {
         use crate::{doctor::DoctorRepairPhase, doctor_dependencies::AdvisoryRefreshRequest};
         let result = self.owner_result.as_ref()?;
         match result {
-            OwnerRepair::Dependency(review) if self.security.projection.is_none() => {
+            OwnerRepair::Dependency(review) if matches!(
+                review.phase(), DoctorRepairPhase::Incomplete | DoctorRepairPhase::Cancelled | DoctorRepairPhase::StillFailing
+            ) => {
                 let reason = review.operation_detail()?.as_str();
                 Some((format!("Inventory collection: {reason}"), SecurityPanel::Inventory))
             }
@@ -10031,7 +10069,7 @@ impl DoctorView {
             .or_else(|| self.selected_security_detail(cx));
         let details_open = self.security_detail_open;
         let has_details = details.is_some();
-        let tree = self.security_findings.render("Security findings", LanguageToolTreeOptions::default(),
+        let tree = self.security_findings.render("Security results", LanguageToolTreeOptions::default(),
             cx.listener(Self::security_tree_action));
         let scope_name = roots.iter().find(|(id, _)| Some(*id) == self.selected_worktree)
             .map(|(_, name)| name.clone()).unwrap_or_else(|| "Select a worktree".into());
@@ -10160,7 +10198,7 @@ impl DoctorView {
                             tree_pane.flex_none().h(gpui::rems((visible_rows.clamp(1, 10) as f32 + 1.) * 1.55))
                         })
                         .child(div().px_2().py_1().child(
-                            Label::new("Security findings").size(LabelSize::Small).weight(gpui::FontWeight::SEMIBOLD),
+                            Label::new("Security results").size(LabelSize::Small).weight(gpui::FontWeight::SEMIBOLD),
                         ))
                         .child(tree))
                     .when(has_details && !wide, |body| {
