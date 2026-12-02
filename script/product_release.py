@@ -282,6 +282,14 @@ def unsigned_download_name(filename, platform):
     return filename.removesuffix(extension) + "-unsigned-manual-install" + extension
 
 
+def tagged_package_names(tag, target, manual_download):
+    platform = target.split("-", 1)[0]
+    stem = f"{tag}-{target}"
+    package = stem + PACKAGE_EXTENSIONS[platform]
+    return (unsigned_download_name(package, platform) if manual_download else package,
+            f"{stem}-verification.json")
+
+
 def dispatch_commit():
     commit = os.environ.get("GITHUB_SHA", "")
     if (os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch"
@@ -385,7 +393,7 @@ def checksum(path):
 def package_inventory(decision, directory):
     expected = set()
     records = []
-    unsigned_downloads = {}
+    assets = {}
     for row in decision["matrix"]["include"]:
         platform = row["platform"]
         signing = package_signing(decision, platform)
@@ -400,23 +408,22 @@ def package_inventory(decision, directory):
         if Path(filename).name != filename or filename != row["artifact_name"]:
             raise ValueError("package filename does not match product/version")
         expected.add(filename)
+        package = directory / filename
         receipt_name = f"verification-{row['artifact']}.json"
         expected.add(receipt_name)
-        receipt = json.loads((directory / receipt_name).read_text())
+        receipt_path = directory / receipt_name
+        receipt = json.loads(receipt_path.read_text())
         for key, value in dict(identity(decision), platform=platform, artifact_name=filename, signing=signing).items():
             if receipt.get(key) != value:
                 raise ValueError(f"verification evidence {key} does not match approved release")
         if signing == "required" and not receipt.get("signing_identity"):
             raise ValueError("verified signing identity is missing")
-        if receipt.get("sha256") != checksum(directory / filename):
+        if receipt.get("sha256") != checksum(package):
             raise ValueError("verified artifact hash changed")
         if signing == "off":
             if (decision["preparation_scope"] != MIXED_PREVIEW_SCOPE or platform == "macos"
                     or receipt.get("smoke_passed") is not True or "signing_identity" in receipt):
                 raise ValueError("unsigned package requires a successful manual-download smoke receipt")
-            public_name = unsigned_download_name(filename, platform)
-            unsigned_downloads[filename] = public_name
-            receipt["release_asset_name"] = public_name
         if platform == "macos":
             verification = receipt.get("macos_verification", {})
             for kind in ("application", "dmg"):
@@ -426,18 +433,25 @@ def package_inventory(decision, directory):
                     raise ValueError("macOS notarization, ticket, timestamp or Gatekeeper evidence missing")
             if not verification["application"].get("nested_code") or not verification["application"].get("entitlements"):
                 raise ValueError("macOS nested code or entitlement evidence missing")
+        architecture = row["target"].split("-", 1)[0]
+        public_package, public_receipt = tagged_package_names(
+            decision["tag"], f"{platform}-{architecture}", signing == "off")
+        assets[public_package] = package
+        assets[public_receipt] = receipt_path
+        receipt["release_asset_name"] = public_package
+        receipt["release_receipt_name"] = public_receipt
         if platform == "linux" and signing == "required":
-            expected.update((filename + ".asc", filename + ".pub"))
-            command("python3", "script/sign-linux-archive", "--verify-only", str(directory / filename))
+            for extension in (".asc", ".pub"):
+                expected.add(filename + extension)
+                assets[public_package + extension] = directory / (filename + extension)
+            command("python3", "script/sign-linux-archive", "--verify-only", str(package))
         records.append(receipt)
     actual = {path.name for path in directory.iterdir() if path.is_file()}
     if actual != expected or any(path.is_dir() or path.is_symlink() for path in directory.iterdir()):
         raise ValueError("downloaded files do not exactly match selected product/platform inventory")
-    for filename, public_name in unsigned_downloads.items():
-        (directory / filename).rename(directory / public_name)
-        expected.remove(filename)
-        expected.add(public_name)
-    return {name: checksum(directory / name) for name in sorted(expected)}, records
+    if len(assets) != len(expected):
+        raise ValueError("selected packages map to duplicate release asset names")
+    return assets, records
 
 
 def verify_remote_assets(assets, hashes):
@@ -485,8 +499,7 @@ def published_scope(release):
     return "full"
 
 
-def verification_asset_names(product_id, version):
-    prefix = f"{product_id}-{version}"
+def verification_asset_names(prefix):
     return f"{prefix}-verification.json", f"{prefix}-SHA256SUMS"
 
 
@@ -511,21 +524,26 @@ def verified_release(release, product, version, scope):
                if scope in ("full", MIXED_PREVIEW_SCOPE) or target.startswith("macos-")]
     if not targets:
         return False
-    required = set(verification_asset_names(product["id"], version))
+    required = set(verification_asset_names(release["tag_name"]))
+    # Historical releases use the build filenames in their published checksums and download URLs.
+    historical = set(verification_asset_names(f"{product['id']}-{version}"))
     for target in targets:
         system, architecture = target.split("-", 1)
         extension = PACKAGE_EXTENSIONS[system].removeprefix(".")
         package = product["artifact_name"].format(product=product["id"], version=version,
                                                   platform=system, arch=architecture, extension=extension)
         manual_download = scope == MIXED_PREVIEW_SCOPE and system != "macos"
-        required.update((unsigned_download_name(package, system) if manual_download else package,
-                         f"verification-{product['id']}-{target}.json"))
+        tagged_package, tagged_receipt = tagged_package_names(release["tag_name"], target, manual_download)
+        required.update((tagged_package, tagged_receipt))
+        historical.update((unsigned_download_name(package, system) if manual_download else package,
+                           f"verification-{product['id']}-{target}.json"))
         if system == "linux" and not manual_download:
-            required.update((package + ".asc", package + ".pub"))
+            required.update((tagged_package + ".asc", tagged_package + ".pub"))
+            historical.update((package + ".asc", package + ".pub"))
     assets = release.get("assets", [])
     names = {asset["name"] for asset in assets
              if asset.get("state") == "uploaded" and re.fullmatch(r"sha256:[0-9a-f]{64}", asset.get("digest") or "")}
-    return required == names and len(assets) == len(required)
+    return len(assets) == len(names) and names in (required, historical)
 
 
 def latest_release(releases, product, channel, platform=None):
@@ -600,6 +618,8 @@ def checked_decision():
             raise ValueError("downloaded decision differs from approved job outputs")
     if decision.get("signing", "required") != "required" or not decision["tag"] or decision["channel"] not in ("stable", "preview"):
         raise ValueError("development artifacts cannot be attached to a release")
+    if not re.fullmatch(r"[a-z0-9-]+-v[0-9A-Za-z.+-]+", decision["tag"]):
+        raise ValueError("release tag cannot be used as an asset filename prefix")
     release_type = os.environ.get("EXPECTED_RELEASE_TYPE", "")
     if decision.get("publish_release_type", "") != release_type:
         raise ValueError("downloaded decision differs from the requested release type")
@@ -631,13 +651,16 @@ def draft():
             return
     name, evidence = guard(decision)
     directory = Path("release-artifacts")
-    hashes, records = package_inventory(decision, directory)
+    assets, records = package_inventory(decision, directory)
+    hashes = {filename: checksum(path) for filename, path in assets.items()}
     notes = release_notes(decision, name)
-    manifest_name, checksum_name = verification_asset_names(decision["product_id"], decision["version"])
-    (directory / manifest_name).write_text(json.dumps({**identity(decision), "packages": records, "sha256": hashes}, indent=2, sort_keys=True) + "\n")
-    hashes[manifest_name] = checksum(directory / manifest_name)
-    (directory / checksum_name).write_text("".join(f"{digest}  {filename}\n" for filename, digest in sorted(hashes.items())))
-    hashes[checksum_name] = checksum(directory / checksum_name)
+    manifest_name, checksum_name = verification_asset_names(decision["tag"])
+    assets[manifest_name] = directory / manifest_name
+    assets[checksum_name] = directory / checksum_name
+    assets[manifest_name].write_text(json.dumps({**identity(decision), "packages": records, "sha256": hashes}, indent=2, sort_keys=True) + "\n")
+    hashes[manifest_name] = checksum(assets[manifest_name])
+    assets[checksum_name].write_text("".join(f"{digest}  {filename}\n" for filename, digest in sorted(hashes.items())))
+    hashes[checksum_name] = checksum(assets[checksum_name])
     run_url = f"https://github.com/{name}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
     mixed_preview = decision["preparation_scope"] == MIXED_PREVIEW_SCOPE
     verification = ("All packages passed platform smoke verification. The macOS package passed signing and notarization verification. "
@@ -670,7 +693,7 @@ def draft():
         check_draft(release, decision, release_id)
         present = verify_remote_assets(release["assets"], hashes)
         if filename not in present:
-            upload_asset(name, release, directory / filename)
+            upload_asset(name, release, assets[filename], filename)
     guard(decision)
     release = api(f"repos/{name}/releases/{release_id}")
     check_draft(release, decision, release_id)
@@ -696,7 +719,7 @@ def draft():
         print(f"Verified draft ready for human review: https://github.com/{name}/releases")
 
 
-def upload_asset(name, release, path):
+def upload_asset(name, release, path, filename):
     # Keep the write token on GitHub's uploads host and stream the package.
     endpoint = f"/repos/{name}/releases/{release['id']}/assets"
     if release.get("upload_url", "").split("{", 1)[0] != "https://uploads.github.com" + endpoint:
@@ -704,7 +727,7 @@ def upload_asset(name, release, path):
     connection = HTTPSConnection("uploads.github.com", timeout=120)
     try:
         with path.open("rb") as source:
-            connection.request("POST", endpoint + "?" + urlencode({"name": path.name}), source, {
+            connection.request("POST", endpoint + "?" + urlencode({"name": filename}), source, {
                 "Authorization": "Bearer " + os.environ["GH_TOKEN"],
                 "Content-Type": "application/octet-stream",
                 "Content-Length": str(path.stat().st_size),
@@ -712,11 +735,11 @@ def upload_asset(name, release, path):
             })
             status = connection.getresponse().status
     except (OSError, HTTPException):
-        raise RuntimeError(f"upload interrupted for {path.name}; retry the upload job with the same build artifacts") from None
+        raise RuntimeError(f"upload interrupted for {filename}; retry the upload job with the same build artifacts") from None
     finally:
         connection.close()
     if status != 201:
-        raise RuntimeError(f"upload failed for {path.name} (HTTP {status}); check release immutability, asset conflicts and token permissions")
+        raise RuntimeError(f"upload failed for {filename} (HTTP {status}); check release immutability, asset conflicts and token permissions")
 
 
 def contract(version, commit, preparation_scope, development=False):
