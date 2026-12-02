@@ -2168,6 +2168,7 @@ impl CargoConfigurationProbe for UnavailableCargoConfigurationProbe {
 #[derive(Clone, Debug)]
 pub enum CargoWorkspaceStoreEvent {
     Invalidated,
+    ReviewedMetadataAdmitted,
 }
 
 impl EventEmitter<CargoWorkspaceStoreEvent> for CargoWorkspaceStore {}
@@ -6217,7 +6218,9 @@ impl CargoWorkspaceStore {
             } = task.await?;
             validate_cargo_snapshot_bounds(&snapshot)?;
             this.update(cx, |store, cx| {
+                // A reviewed import that finished during this refresh owns its current cache.
                 if store.revision == generation
+                    && store.cached_generation != generation
                     && !store.disconnected
                     && (!snapshot.workspaces.is_empty()
                         || snapshot.failures.is_empty()
@@ -9996,6 +9999,9 @@ impl CargoWorkspaceStore {
                     store.revision.wrapping_sub(1)
                 };
                 store.cached_scope = None;
+                if retained_scope_current {
+                    cx.emit(CargoWorkspaceStoreEvent::ReviewedMetadataAdmitted);
+                }
                 cx.notify();
                 Ok(workspace)
             })?

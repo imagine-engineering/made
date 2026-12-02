@@ -397,76 +397,11 @@ impl RustupAction {
             2 * 1024 * 1024,
         )
         .await?;
-        let manifest: toml::Value = toml::from_str(
-            std::str::from_utf8(&bytes)
-                .map_err(|_| anyhow::anyhow!("Installed manifest encoding is invalid"))?,
-        )
-        .map_err(|_| anyhow::anyhow!("Installed toolchain manifest cannot be parsed"))?;
-        ensure!(
-            manifest
-                .get("manifest-version")
-                .and_then(toml::Value::as_str)
-                == Some("2"),
-            "Unsupported installed channel manifest"
-        );
-        let compiler = manifest
-            .get("pkg")
-            .and_then(|packages| packages.get("rustc"))
-            .and_then(|compiler| compiler.get("version"))
-            .and_then(toml::Value::as_str)
-            .context("Installed compiler version is absent from the channel manifest")?;
-        ensure!(
-            compiler.len() <= 160
-                && compiler.bytes().all(|byte| byte.is_ascii_alphanumeric()
-                    || matches!(byte, b'.' | b'-' | b' ' | b'(' | b')')),
-            "Invalid installed compiler identity"
-        );
-        if let Some((channel, date)) = dated_channel(self.request.version()) {
-            ensure!(
-                manifest.get("date").and_then(toml::Value::as_str) == Some(date)
-                    && compiler
-                        .split_whitespace()
-                        .next()
-                        .is_some_and(|version| version.ends_with(&format!("-{channel}"))),
-                "Installed channel date or compiler kind differs from the reviewed pin"
-            );
-        } else {
-            ensure!(
-                compiler.split_whitespace().next() == Some(self.request.version()),
-                "Installed compiler release differs from the reviewed pin"
-            );
-        }
-        Ok(compiler.into())
+        compiler_version(&channel_manifest(&bytes)?, self.request.version())
     }
 
     async fn inventory_state(&self, filesystem: &dyn fs::Fs) -> Result<Option<RustupInventory>> {
-        let directory = self.destination();
-        if filesystem.metadata(&directory).await?.is_none() {
-            return Ok(None);
-        }
-        ensure!(
-            filesystem
-                .canonicalize(&directory)
-                .await?
-                .starts_with(&self.snapshot.rustup_home),
-            "Toolchain escapes the selected manager home"
-        );
-        Ok(Some(RustupInventory {
-            components: confined_file(
-                filesystem,
-                &self.snapshot.rustup_home,
-                &directory.join("lib/rustlib/components"),
-                64 * 1024,
-            )
-            .await?,
-            manifest: confined_file(
-                filesystem,
-                &self.snapshot.rustup_home,
-                &directory.join("lib/rustlib/multirust-channel-manifest.toml"),
-                2 * 1024 * 1024,
-            )
-            .await?,
-        }))
+        read_inventory(filesystem, &self.snapshot.rustup_home, &self.destination()).await
     }
 
     async fn inventory(&self, filesystem: &dyn fs::Fs, observed_at: u64) -> Result<DoctorCheck> {
@@ -499,11 +434,7 @@ impl RustupAction {
                 .toolchain
                 .strip_prefix(&format!("{}-", self.request.version()))
                 .context("Invalid reviewed toolchain")?;
-            components.lines().any(|component| {
-                component == wanted
-                    || component == format!("{wanted}-{host}")
-                    || component == format!("{wanted}-preview-{host}")
-            })
+            observes_component(components, &wanted, host)
         };
         if available {
             self.compiler_version(filesystem).await?;
@@ -607,6 +538,94 @@ impl RustupAction {
     }
 }
 
+fn observes_component(components: &str, wanted: &str, host: &str) -> bool {
+    let host_component = format!("{wanted}-{host}");
+    let preview_component = format!("{wanted}-preview-{host}");
+    components.lines().any(|component| {
+        component == wanted || component == host_component || component == preview_component
+    })
+}
+
+fn channel_manifest(bytes: &[u8]) -> Result<toml::Value> {
+    let manifest: toml::Value = toml::from_str(
+        std::str::from_utf8(bytes)
+            .map_err(|_| anyhow::anyhow!("Installed manifest encoding is invalid"))?,
+    )
+    .map_err(|_| anyhow::anyhow!("Installed toolchain manifest cannot be parsed"))?;
+    ensure!(
+        manifest
+            .get("manifest-version")
+            .and_then(toml::Value::as_str)
+            == Some("2"),
+        "Unsupported installed channel manifest"
+    );
+    Ok(manifest)
+}
+
+fn compiler_version(manifest: &toml::Value, version: &str) -> Result<String> {
+    let compiler = manifest
+        .get("pkg")
+        .and_then(|packages| packages.get("rustc"))
+        .and_then(|compiler| compiler.get("version"))
+        .and_then(toml::Value::as_str)
+        .context("Installed compiler version is absent from the channel manifest")?;
+    ensure!(
+        compiler.len() <= 160
+            && compiler.bytes().all(|byte| byte.is_ascii_alphanumeric()
+                || matches!(byte, b'.' | b'-' | b' ' | b'(' | b')')),
+        "Invalid installed compiler identity"
+    );
+    if let Some((channel, date)) = dated_channel(version) {
+        ensure!(
+            manifest.get("date").and_then(toml::Value::as_str) == Some(date)
+                && compiler
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(|version| version.ends_with(&format!("-{channel}"))),
+            "Installed channel date or compiler kind differs from the reviewed pin"
+        );
+    } else {
+        ensure!(
+            compiler.split_whitespace().next() == Some(version),
+            "Installed compiler release differs from the reviewed pin"
+        );
+    }
+    Ok(compiler.into())
+}
+
+async fn read_inventory(
+    filesystem: &dyn fs::Fs,
+    root: &Path,
+    directory: &Path,
+) -> Result<Option<RustupInventory>> {
+    if filesystem.metadata(directory).await?.is_none() {
+        return Ok(None);
+    }
+    ensure!(
+        filesystem
+            .canonicalize(directory)
+            .await?
+            .starts_with(root),
+        "Toolchain escapes the selected manager home"
+    );
+    Ok(Some(RustupInventory {
+        components: confined_file(
+            filesystem,
+            root,
+            &directory.join("lib/rustlib/components"),
+            64 * 1024,
+        )
+        .await?,
+        manifest: confined_file(
+            filesystem,
+            root,
+            &directory.join("lib/rustlib/multirust-channel-manifest.toml"),
+            2 * 1024 * 1024,
+        )
+        .await?,
+    }))
+}
+
 fn local_host_triple() -> Result<&'static str> {
     match (std::env::consts::ARCH, std::env::consts::OS) {
         ("aarch64", "macos") => Ok("aarch64-apple-darwin"),
@@ -616,6 +635,71 @@ fn local_host_triple() -> Result<&'static str> {
         ("x86_64", "windows") => Ok("x86_64-pc-windows-msvc"),
         _ => anyhow::bail!("Native Rustup host adapter is unavailable on this platform"),
     }
+}
+
+pub(crate) async fn observe_declared_components(
+    filesystem: &dyn fs::Fs,
+    user_home: &Path,
+    project_root: &Path,
+    toolchain: &project::cargo_workspace::CargoToolchainModel,
+) -> Result<Vec<String>> {
+    let version = toolchain
+        .channel
+        .as_deref()
+        .context("No exact Rust channel was declared")?;
+    RustupInstallRequest::Toolchain {
+        version: version.to_owned(),
+    }.validate()?;
+    let host = local_host_triple()?;
+    let user_home = filesystem.canonicalize(user_home).await?;
+    let rustup_home = filesystem.canonicalize(&user_home.join(".rustup")).await?;
+    let project_root = filesystem.canonicalize(project_root).await?;
+    ensure!(
+        rustup_home.starts_with(&user_home) && !rustup_home.starts_with(&project_root),
+        "The Rustup inventory must be in the user scope outside the project"
+    );
+    let directory = rustup_home.join("toolchains").join(format!("{version}-{host}"));
+    ensure!(
+        filesystem.canonicalize(&directory).await? == directory,
+        "The pinned toolchain directory is unavailable or redirects to another location"
+    );
+    let inventory = read_inventory(filesystem, &directory, &directory)
+        .await?
+        .context("The exact pinned toolchain inventory is unavailable")?;
+    let manifest = channel_manifest(&inventory.manifest.1)?;
+    compiler_version(&manifest, version)?;
+    let packages = manifest.get("pkg")
+        .and_then(toml::Value::as_table)
+        .context("The pinned inventory has no package table")?;
+    let aliases = manifest.get("renames").and_then(toml::Value::as_table);
+    let recorded = std::str::from_utf8(&inventory.components.1)?;
+    ensure!(
+        observes_component(recorded, "rustc", host),
+        "The pinned inventory has no compiler record"
+    );
+    let mut missing = Vec::new();
+    for component in &toolchain.components {
+        ensure!(
+            !component.is_empty() && component.bytes().all(|byte|
+                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')),
+            "A declared component name is invalid"
+        );
+        let package = aliases
+            .and_then(|aliases| aliases.get(component))
+            .and_then(|entry| entry.get("to"))
+            .and_then(toml::Value::as_str)
+            .unwrap_or(component);
+        ensure!(
+            packages.contains_key(package),
+            "A declared component is unknown to the pinned channel manifest"
+        );
+        if !observes_component(recorded, component, host)
+            && !observes_component(recorded, package, host)
+        {
+            missing.push(component.clone());
+        }
+    }
+    Ok(missing)
 }
 
 pub fn prepare_rustup_inspection(
@@ -810,6 +894,47 @@ pub(crate) mod tests {
     use project::trusted_worktrees::{self, DbTrustedPaths, PathTrust, TrustedWorktrees};
     use std::sync::Arc;
     use util::{rel_path::RelPath, test::TempTree};
+
+    #[gpui::test]
+    async fn doctor_reads_declared_rustup_components_from_the_exact_pinned_inventory(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use fs::Fs as _;
+        let host = local_host_triple().expect("Qualified host");
+        let directory = format!("1.90.0-{host}");
+        let filesystem = fs::FakeFs::new(cx.executor());
+        let manifest = "manifest-version = \"2\"\n[pkg.rustc]\nversion = \"1.90.0 (fixture)\"\n[pkg.clippy-preview]\n[pkg.rustfmt-preview]\n[renames.clippy]\nto = \"clippy-preview\"\n[renames.rustfmt]\nto = \"rustfmt-preview\"\n";
+        filesystem.insert_tree("/fixture", serde_json::json!({
+            "project": {},
+            "user": {".rustup": {"toolchains": {(&directory): {"lib": {"rustlib": {
+                "components": format!("rustc-{host}\nclippy-preview-{host}\n"),
+                "multirust-channel-manifest.toml": manifest,
+            }}}}}}
+        })).await;
+        let source = ProjectPath {
+            worktree_id: project::WorktreeId::from_usize(1),
+            path: RelPath::from_unix_str("rust-toolchain.toml").expect("Fixture path").into(),
+        };
+        let mut toolchain = project::cargo_workspace::parse_rust_toolchain(
+            source, "[toolchain]\nchannel = \"1.90.0\"\ncomponents = [\"clippy\", \"rustfmt\"]",
+        ).expect("Pin fixture");
+        let observe = |toolchain: project::cargo_workspace::CargoToolchainModel| {
+            let filesystem = filesystem.clone();
+            async move {
+                observe_declared_components(
+                    filesystem.as_ref(), Path::new("/fixture/user"), Path::new("/fixture/project"), &toolchain,
+                ).await
+            }
+        };
+        assert_eq!(observe(toolchain.clone()).await.expect("Stored inventory"), ["rustfmt"]);
+        toolchain.components.retain(|component| component == "clippy");
+        assert!(observe(toolchain.clone()).await.expect("Installed alias").is_empty());
+        let manifest_path = Path::new("/fixture/user/.rustup/toolchains").join(directory)
+            .join("lib/rustlib/multirust-channel-manifest.toml");
+        filesystem.atomic_write(manifest_path, manifest.replace("1.90.0", "1.89.0"))
+            .await.expect("Replace the observed compiler version");
+        assert!(observe(toolchain).await.is_err());
+    }
 
     const MANAGER_FIXTURE: &str = r#"
 #include <stdio.h>

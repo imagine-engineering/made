@@ -26,6 +26,8 @@ pub mod prettier_store;
 pub mod profile_results;
 pub mod profile_results_store;
 pub mod profile_results_wire;
+pub mod project_diagnostics;
+pub mod project_diagnostics_sarif;
 pub mod project_search;
 pub mod project_settings;
 #[cfg(feature = "cargo-workspace")]

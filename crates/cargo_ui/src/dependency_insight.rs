@@ -72,7 +72,7 @@ fn projection(
         .map(|(index, resolved)| {
             let lock = lock_label(resolved.lock_status);
             let source = source_label(resolved.source_kind);
-            let node_id = id(parent, &format!("resolved-{index}"));
+            let node_id = resolved_dependency_row_id(parent, index);
             let local_path = resolved
                 .workspace_member
                 .clone()
@@ -226,6 +226,13 @@ fn fact_node(
         enabled: false,
         activation_label: None,
     }
+}
+
+pub(crate) fn resolved_dependency_row_id(
+    parent: &LanguageToolNodeId,
+    index: usize,
+) -> LanguageToolNodeId {
+    id(parent, &format!("resolved-{index}"))
 }
 
 fn id(parent: &LanguageToolNodeId, discriminator: &str) -> LanguageToolNodeId {

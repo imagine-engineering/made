@@ -24,6 +24,8 @@ With an LLM provider or External Agent configured, type in the message editor an
 Expand the editor with {#kb agent::ExpandMessageEditor} if you need more room.
 
 Responses stream in with indicators showing [which tools](./tools.md) the model is using.
+In Copper and Groovy, enter `/diagnostics` in a built-in agent conversation to open or focus **Project Diagnostics**. The agent acknowledges the open in that conversation. Start checks from the Diagnostics tab.
+
 The sections below cover what you can do from here.
 
 > Note that some Agent Panel features may not be available for every External Agent. Restoring threads from history, checkpoints, token usage display, and similar features depend on the agent integration.

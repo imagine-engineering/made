@@ -40,7 +40,9 @@ use crate::{
         CargoMessageDecoder, CargoPackageModel, CargoSnapshotCompleteness, CargoTargetKind,
         CargoWorkspaceErrorCategory, CargoWorkspaceModel, CargoWorkspaceSnapshot,
     },
-    cargo_workspace_store::{CargoWorkspaceStore, prevent_passive_rust_downloads},
+    cargo_workspace_store::{
+        CargoWorkspaceStore, CargoWorkspaceStoreEvent, prevent_passive_rust_downloads,
+    },
     lsp_store::{
         LanguageServerToQuery, LspStore, LspStoreEvent,
         lsp_ext_command::{GetLspRunnables, RustSemanticRunnable},
@@ -150,6 +152,60 @@ impl RustTestActionPlan {
                 _ => &[],
             },
         }
+    }
+}
+
+#[cfg(unix)]
+#[derive(Clone)]
+pub struct RustSelectedCaseReport {
+    file: Arc<tempfile::NamedTempFile>,
+    case: String,
+}
+
+#[cfg(unix)]
+impl RustSelectedCaseReport {
+    pub fn case_name(&self) -> &str {
+        &self.case
+    }
+
+    fn matches_owned_file(&self) -> Result<std::fs::Metadata> {
+        use std::os::unix::fs::MetadataExt as _;
+        let owned = self.file.as_file().metadata()?;
+        let destination = self.file.path().symlink_metadata()?;
+        anyhow::ensure!(
+            destination.is_file()
+                && destination.dev() == owned.dev()
+                && destination.ino() == owned.ino()
+                && destination.nlink() == 1,
+            "The selected Rust harness report destination changed"
+        );
+        Ok(owned)
+    }
+
+    pub fn validate_unstarted(&self) -> Result<()> {
+        anyhow::ensure!(self.matches_owned_file()?.len() == 0, "The selected Rust harness report already contains data");
+        Ok(())
+    }
+
+    pub fn read_outcome(&self, exit_code: Option<i32>) -> Result<Option<bool>> {
+        use std::os::unix::fs::FileExt as _;
+        let before = self.matches_owned_file()?;
+        let maximum = self.case.len() + "failed \n".len();
+        let length = usize::try_from(before.len()).context("Rust harness report length is invalid")?;
+        if length == 0 || length > maximum {
+            return Ok(None);
+        }
+        let mut bytes = vec![0; length];
+        self.file.as_file().read_exact_at(&mut bytes, 0)?;
+        let after = self.matches_owned_file()?;
+        anyhow::ensure!(before.len() == after.len() && before.modified()? == after.modified()?, "Rust harness report changed during capture");
+        let passed = format!("ok {}\n", self.case);
+        let failed = format!("failed {}\n", self.case);
+        Ok(match exit_code {
+            Some(0) if bytes == passed.as_bytes() => Some(true),
+            Some(101) if bytes == failed.as_bytes() => Some(false),
+            _ => None,
+        })
     }
 }
 
@@ -1418,8 +1474,11 @@ impl RustTestProviderStore {
         runner: Arc<dyn RustTestDiscoveryRunner>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let cargo_subscription = cx.subscribe(&cargo_store, |store, _, _, cx| {
-            store.schedule_invalidation(cx)
+        let cargo_subscription = cx.subscribe(&cargo_store, |store, _, event, cx| {
+            // Test discovery refreshes Cargo and would supersede the reviewed import.
+            if matches!(event, CargoWorkspaceStoreEvent::Invalidated) {
+                store.schedule_invalidation(cx);
+            }
         });
         let worktree_subscription = cx.subscribe(&worktree_store, |store, _, event, cx| {
             if rust_test_input_changed(event) {
@@ -2051,6 +2110,52 @@ impl RustTestProviderStore {
             bail!("The selected Rust test is restricted. Trust the worktree and refresh Tests");
         }
         Ok(())
+    }
+
+    #[cfg(unix)]
+    pub fn prepare_local_case_report(
+        &self,
+        plan: &RustTestActionPlan,
+    ) -> Result<Option<(TaskTemplate, RustSelectedCaseReport)>> {
+        if !matches!(self.mode, RustTestProviderStoreMode::Local { .. }) {
+            return Ok(None);
+        }
+        let RustTestActionPlan::Task { discovery_generation, scope_node_ids, template, .. } = plan else {
+            return Ok(None);
+        };
+        let [node] = scope_node_ids.as_slice() else {
+            return Ok(None);
+        };
+        let Some(descriptor) = self.actions.get(node) else {
+            return Ok(None);
+        };
+        if *discovery_generation != self.generation()
+            || descriptor.scope != RustTestActionScope::Case
+            || !matches!(descriptor.target_kind, Some(
+                RustTestTargetKind::Unit | RustTestTargetKind::Integration | RustTestTargetKind::Binary
+            ))
+            || *template != rust_test_task_template(descriptor)
+        {
+            return Ok(None);
+        }
+        let [case, exact, flags @ ..] = descriptor.executable_args.as_slice() else {
+            return Ok(None);
+        };
+        if case != &descriptor.label
+            || case.starts_with('-')
+            || case.is_empty()
+            || case.chars().any(char::is_control)
+            || exact != "--exact"
+            || flags.iter().any(|flag| !matches!(flag.as_str(), "--nocapture" | "--include-ignored"))
+        {
+            return Ok(None);
+        }
+        let file = tempfile::Builder::new().prefix("made-rust-test-").tempfile()
+            .context("Could not reserve the selected Rust test report")?;
+        let destination = file.path().to_str().context("Rust test report path is not UTF-8")?;
+        let mut template = template.clone();
+        template.args.extend(["--logfile".to_owned(), destination.to_owned()]);
+        Ok(Some((template, RustSelectedCaseReport { file: Arc::new(file), case: case.clone() })))
     }
 
     pub fn register_run_handle(
@@ -4489,6 +4594,38 @@ mod tests {
     use util::rel_path::RelPath;
 
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn rust_selected_case_report_requires_exact_harness_output_and_exit() -> Result<()> {
+        use std::os::unix::fs::FileExt as _;
+        let report = RustSelectedCaseReport {
+            file: Arc::new(tempfile::NamedTempFile::new()?),
+            case: "cases::selected".into(),
+        };
+        report.validate_unstarted()?;
+        let file = report.file.as_file();
+        for (data, exit_code, expected) in [
+            ("", Some(0), None),
+            ("ok cases::selected\n", Some(0), Some(true)),
+            ("failed cases::selected\n", Some(101), Some(false)),
+            ("failed cases::selected\n", Some(0), None),
+            ("ignored cases::selected\n", Some(0), None),
+            ("ok cases::selected\n", None, None),
+            ("ok cases::another\n", Some(0), None),
+            ("ok cases::selected\nok unrelated\n", Some(0), None),
+        ] {
+            file.set_len(0)?;
+            file.write_all_at(data.as_bytes(), 0)?;
+            assert_eq!(report.read_outcome(exit_code)?, expected, "{data:?}");
+        }
+        assert!(report.validate_unstarted().is_err());
+        let replacement = tempfile::NamedTempFile::new()?;
+        std::fs::remove_file(report.file.path())?;
+        std::os::unix::fs::symlink(replacement.path(), report.file.path())?;
+        assert!(report.read_outcome(Some(0)).is_err());
+        Ok(())
+    }
 
     struct FixtureRunner;
 

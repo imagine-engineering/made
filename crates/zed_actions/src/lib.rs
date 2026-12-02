@@ -35,6 +35,21 @@ pub struct ChangeKeybinding {
     pub action: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordedTestTarget {
+    pub provider: String,
+    pub generation: u64,
+    pub run: String,
+    pub node: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Action)]
+#[action(namespace = test_explorer, no_json, no_register)]
+pub struct OpenRecordedTest {
+    pub worktree: u64,
+    pub target: Option<RecordedTestTarget>,
+}
+
 actions!(
     zed,
     [
