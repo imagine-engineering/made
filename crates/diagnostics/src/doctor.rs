@@ -1892,6 +1892,7 @@ pub(crate) struct MavenTestArchiveEvidence {
     pub(crate) graph: crate::doctor_dependencies::DependencyIdentity,
     pub(crate) node: usize,
     pub(crate) sha256: String,
+    pub(crate) receipt: uuid::Uuid,
 }
 
 impl DoctorInvestigation {
@@ -2035,7 +2036,18 @@ impl DoctorComparisonSnapshot {
         cx: &gpui::App,
     ) -> Option<&MavenTestArchiveEvidence> {
         self.revalidate_current(project, cx).ok()?;
-        self.maven_archive.as_ref()
+        let archive = self.maven_archive.as_ref()?;
+        let task = format!("task:{}", archive.receipt);
+        self.evidence()
+            .iter()
+            .any(|evidence| {
+                evidence.owner == DoctorEvidenceOwner::Test
+                    && evidence.classification == DoctorEvidenceClass::Observed
+                    && !evidence.historical
+                    && evidence.owner_reference.as_str() == task
+                    && matches!(evidence.observation, DoctorEvidenceObservation::FunctionalSuccess { .. })
+            })
+            .then_some(archive)
     }
 
     #[cfg(any(test, feature = "rust-tools", feature = "jvm-tools"))]
@@ -4264,6 +4276,7 @@ pub fn run_reproduction(
                                                         graph: archive.projection.graph().identity(),
                                                         node: archive.node,
                                                         sha256,
+                                                        receipt,
                                                     });
                                                 }
                                                 detail

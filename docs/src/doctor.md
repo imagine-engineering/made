@@ -66,7 +66,10 @@ For a dependency with unknown origin, first confirm its exact public coordinate.
 The approved request hashes the public JAR and discards its bytes without
 installing it. When the same resolved occurrence has a current passing test
 with a local JAR observation, Diagnostics shows whether the hashes match.
-The origin of the local JAR and the advisory verification remain separate.
+With that match in place, **Audit dependencies** previews a separate applicability
+evaluation for the tested JAR against the retained OSV Maven data. Select the
+dependency or advisory to inspect the match and its test receipt. The whole-project
+coverage and the local JAR's repository origin remain separate.
 
 To recheck a reviewed removal, record its baseline through **Review removal…**,
 make the edit, collect a fresh graph for the same scope, then choose **Verify

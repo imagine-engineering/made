@@ -3835,6 +3835,8 @@ mod advisory_fetch {
         source_inputs: Option<(usize, Vec<String>)>,
         #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
         pub(super) projection: Option<Arc<DoctorDependencyProjection>>,
+        #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+        maven_artifact: Option<MavenArtifactAdvisoryInput>,
     }
 
     impl AdvisoryRefreshAction {
@@ -3868,6 +3870,10 @@ mod advisory_fetch {
                 if let Some(query) = self.request.registry_query() {
                     query.revalidate_graph(projection.graph())?;
                 }
+                #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+                if let Some(artifact) = &self.maven_artifact {
+                    artifact.revalidate(projection, project, cx)?;
+                }
             }
             if let Some((scan_id, buffers)) = &self.source_inputs {
                 ensure!(
@@ -3894,11 +3900,16 @@ mod advisory_fetch {
                 let projection = self.projection.as_ref().ok_or_else(|| {
                     anyhow::anyhow!("Current selected dependency evidence is missing")
                 })?;
-                return Ok(vec![
+                let preview = vec![
                     format!("Evaluate selected {dataset:?} retained public advisory data at {:?}; exact cache revision {}; selected graph {} and coverage {:?}", self.cache.root_for_preview().join(dataset.filename()), self.expected_revision.as_ref().map(DependencyIdentity::hex).unwrap_or_else(|| "absent".into()), projection.graph().identity().hex(), projection.graph().provenance().coverage),
                     "Local selected-host evaluation only. No network, dependency fetch/resolution, subprocesses, source/lock/settings/credential changes or permission/scheduling consent. Public cache retention still expires data after thirty days on access.".into(),
                     "Sixty-second total deadline, bounded findings, cooperative cancellation and current Project/graph/cache checks through late admission. Missing/replaced/corrupt data is incomplete; stale/publication-unknown/partial coverage stays uncertain. No findings never proves security or application exploitability. Only redacted bounded summaries and receipts persist; full graphs and advisory bodies remain transient.".into(),
-                ]);
+                ];
+                #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+                let preview = preview.into_iter()
+                    .chain(self.maven_artifact.iter().map(MavenArtifactAdvisoryInput::summary))
+                    .collect();
+                return Ok(preview);
             }
             if let AdvisoryRefreshRequest::Clear { dataset } = &self.request {
                 return Ok(vec![format!("Clear selected {dataset:?} public advisory data at {:?}; reviewed revision {}", self.cache.root_for_preview().join(dataset.filename()), self.expected_revision.as_ref().map(DependencyIdentity::hex).unwrap_or_else(|| "absent".into())),
@@ -4008,7 +4019,10 @@ mod advisory_fetch {
                 _ => ("Selected official advisory data", "No current reviewed retrieval/recheck has been observed. Cached data may be absent, stale or incomplete"),
             };
             DoctorRepairReview::new(
-                AdvisoryRefreshAction { request, cache, expected_revision, source_inputs, #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))] projection: None },
+                AdvisoryRefreshAction { request, cache, expected_revision, source_inputs,
+                    #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))] projection: None,
+                    #[cfg(all(feature = "jvm-tools", target_os = "macos"))] maven_artifact: None,
+                },
                 binding,
                 DoctorCheck::new(&format!("dependency.advisory.refresh.{identity}"), title, CheckOutcome::Untested, before, now),
                 effects,
@@ -4116,6 +4130,25 @@ mod advisory_fetch {
             let identity = DependencyIdentity::from_fields(&[review.before().id.as_str(), &graph_revision])?.hex();
             DoctorRepairReview::new(action, review.binding().clone(), DoctorCheck::new(&format!("dependency.advisory.match.{identity}"), "Selected retained advisory evaluation", CheckOutcome::Untested, "No current reviewed match is admitted; retained source and graph coverage/freshness remain explicit", now), review.effects().clone())
         })
+    }
+
+    #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+    pub(crate) fn link_maven_artifact_to_audit(
+        review: DoctorRepairReview<AdvisoryRefreshAction>,
+        artifact: MavenArtifactAdvisoryInput,
+        now: u64,
+    ) -> Result<DoctorRepairReview<AdvisoryRefreshAction>> {
+        let mut action = review.action().clone();
+        let detail = artifact.summary();
+        let identity = DependencyIdentity::from_fields(&[review.before().id.as_str(), &detail])?.hex();
+        action.maven_artifact = Some(artifact);
+        DoctorRepairReview::new(
+            action,
+            review.binding().clone(),
+            DoctorCheck::new(&format!("dependency.advisory.match.{identity}"),
+                "Selected retained advisory evaluation", CheckOutcome::Untested, &detail, now),
+            review.effects().clone(),
+        )
     }
 
     enum Retrieval {
@@ -4401,7 +4434,7 @@ mod advisory_fetch {
                 .projection
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("Current selected graph is missing"))?;
-            let scan = match_advisories(projection.graph(), &snapshot, observed_at, || {
+            let check_cancelled = || {
                 ensure!(
                     !cancelled.is_closed()
                         && cancelled.is_empty()
@@ -4409,7 +4442,16 @@ mod advisory_fetch {
                     "Retained advisory matching cancelled or timed out; remaining records unevaluated"
                 );
                 Ok(())
-            })?;
+            };
+            let scan = match_advisories(projection.graph(), &snapshot, observed_at, check_cancelled)?;
+            #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+            let scan = {
+                let mut scan = scan;
+                scan.maven_artifact = action.maven_artifact.as_ref()
+                    .map(|artifact| artifact.match_retained(projection.graph(), &snapshot, observed_at, check_cancelled))
+                    .transpose()?;
+                scan
+            };
             progress(
                 sender,
                 "Bounded local matching finished; revalidating graph/cache before admission",
@@ -4655,8 +4697,15 @@ mod advisory_fetch {
                         candidate.upstream_freshness = retained_snapshot.upstream_freshness(admission_at);
                         if candidate.freshness != AdvisoryFreshness::Fresh || candidate.upstream_freshness != Some(AdvisoryFreshness::Fresh) {
                             candidate.incomplete("Retained publication/download age is stale or uncertain at admission");
+                            #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+                            if let Some(artifact) = candidate.maven_artifact.as_mut() {
+                                artifact.complete = false;
+                            }
                         }
                         let detail = format!("{} Selected graph {}, advisory {}, download freshness {:?}, publication freshness {:?}. Local retained evaluation only; no network/dependency/source effects", candidate.conclusion().as_str(), candidate.graph_revision.hex(), candidate.advisory_revision.hex(), candidate.freshness, candidate.upstream_freshness);
+                        #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+                        let detail = candidate.maven_artifact.as_ref().map_or_else(
+                            || detail.clone(), |artifact| format!("{} {detail}", artifact.summary()));
                         snapshot = Some(retained_snapshot);
                         scan = Some(candidate);
                         Ok(detail)
@@ -4729,7 +4778,11 @@ mod advisory_fetch {
                 Ok(detail) => {
                     let check = if registry_metadata.as_ref().is_some_and(|metadata| metadata.coverage != DependencyCoverage::Complete || metadata.freshness(observed_at) != Some(AdvisoryFreshness::Fresh)) { CheckOutcome::Untested } else { CheckOutcome::Ready };
                     let check = if let Some(scan) = &scan {
-                        if scan.findings.iter().any(|finding| finding.evidence.state == DependencyAdvisoryState::KnownAffectedDependency) { CheckOutcome::Warning }
+                        #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+                        let artifact_affected = scan.maven_artifact.as_ref().is_some_and(|artifact| !artifact.identifiers.is_empty());
+                        #[cfg(not(all(feature = "jvm-tools", target_os = "macos")))]
+                        let artifact_affected = false;
+                        if artifact_affected || scan.findings.iter().any(|finding| finding.evidence.state == DependencyAdvisoryState::KnownAffectedDependency) { CheckOutcome::Warning }
                         else if scan.coverage != DependencyCoverage::Complete || scan.freshness != AdvisoryFreshness::Fresh || scan.upstream_freshness != Some(AdvisoryFreshness::Fresh) { CheckOutcome::Untested }
                         else { CheckOutcome::Ready }
                     } else { check };
@@ -6195,6 +6248,8 @@ mod advisory_match {
         pub coverage: DependencyCoverage,
         pub findings: Vec<AdvisoryFinding>,
         pub limitations: Vec<DiagnosticText>,
+        #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+        pub(crate) maven_artifact: Option<super::registry_updates::MavenArtifactAdvisories>,
     }
 
     impl AdvisoryScan {
@@ -7297,6 +7352,8 @@ mod advisory_match {
                 coverage: graph.provenance.coverage,
                 findings: Vec::new(),
                 limitations: graph.provenance.limitations.clone(),
+                #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+                maven_artifact: None,
             },
         };
         if matcher.scan.freshness != AdvisoryFreshness::Fresh {
@@ -8180,6 +8237,8 @@ pub use registry_updates::{
 };
 #[cfg(feature = "jvm-tools")]
 pub use registry_updates::MavenArchiveReference;
+#[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+pub(crate) use registry_updates::MavenArtifactAdvisoryInput;
 
 #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
 mod registry_updates {
@@ -8385,6 +8444,125 @@ mod registry_updates {
                 "Maven Central reference for {} {}. SHA-256 {}. {} bytes observed at {} UTC Unix seconds. Local JAR origin remains unverified.",
                 package.name, package.version, self.sha256.hex(), self.bytes, self.observed_at,
             )
+        }
+    }
+
+    #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+    #[derive(Clone)]
+    pub(crate) struct MavenArtifactAdvisoryInput {
+        reference: MavenArchiveReference,
+        test: crate::doctor::DoctorComparisonSnapshot,
+        receipt: uuid::Uuid,
+    }
+
+    #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+    impl MavenArtifactAdvisoryInput {
+        pub(crate) fn new(
+            reference: &MavenArchiveReference,
+            test: &crate::doctor::DoctorComparisonSnapshot,
+            projection: &super::DoctorDependencyProjection,
+            project: &gpui::Entity<project::Project>,
+            cx: &gpui::App,
+        ) -> Option<Self> {
+            test.verify_dependency_inputs_current(&projection.inputs, project, cx).ok()?;
+            reference.query().revalidate_graph(projection.graph()).ok()?;
+            let observation = test.maven_archive(project, cx)?;
+            (reference.compare(observation) == Some(true)).then(|| Self {
+                reference: reference.clone(),
+                test: test.clone(),
+                receipt: observation.receipt,
+            })
+        }
+
+        pub(super) fn revalidate(
+            &self,
+            projection: &super::DoctorDependencyProjection,
+            project: &gpui::Entity<project::Project>,
+            cx: &gpui::App,
+        ) -> Result<()> {
+            ensure!(
+                Self::new(&self.reference, &self.test, projection, project, cx)
+                    .is_some_and(|current| current.receipt == self.receipt),
+                "The reviewed Maven artifact or its passing test receipt changed"
+            );
+            Ok(())
+        }
+
+        pub(super) fn summary(&self) -> String {
+            format!(
+                "Also evaluate the exact Maven JAR observed by passing test receipt {} against the retained public advisories. Its SHA-256 {} matched a separately reviewed Maven Central release. Repository origin and whole-project coverage are unchanged.",
+                self.receipt,
+                self.reference.sha256.hex(),
+            )
+        }
+
+        pub(super) fn match_retained(
+            &self,
+            graph: &DependencyGraph,
+            snapshot: &AdvisorySnapshot,
+            now: u64,
+            check_cancelled: impl Fn() -> Result<()>,
+        ) -> Result<MavenArtifactAdvisories> {
+            self.reference.match_content(graph, self.receipt, snapshot, now, check_cancelled)
+        }
+    }
+
+    #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+    #[derive(Clone)]
+    pub(crate) struct MavenArtifactAdvisories {
+        pub(crate) node: usize,
+        pub(crate) identifiers: Vec<String>,
+        pub(crate) complete: bool,
+        pub(crate) receipt: uuid::Uuid,
+        digest: DependencyIdentity,
+    }
+
+    #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+    impl MavenArtifactAdvisories {
+        pub(crate) fn summary(&self) -> String {
+            let count = self.identifiers.len();
+            let coverage = if self.complete { "complete for this JAR" } else { "incomplete" };
+            format!(
+                "Tested JAR matches Maven Central · {count} affected advisory matches · retained OSV Maven coverage {coverage}. Test receipt {} · SHA-256 {}. Repository origin is recorded separately.",
+                self.receipt,
+                self.digest.hex(),
+            )
+        }
+    }
+
+    #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+    impl MavenArchiveReference {
+        fn match_content(
+            &self,
+            graph: &DependencyGraph,
+            receipt: uuid::Uuid,
+            snapshot: &AdvisorySnapshot,
+            now: u64,
+            check_cancelled: impl Fn() -> Result<()>,
+        ) -> Result<MavenArtifactAdvisories> {
+            ensure!(snapshot.dataset == AdvisoryDataset::OsvMaven, "The selected JAR requires the OSV Maven dataset");
+            self.query.revalidate_graph(graph)?;
+            let mut package = self.query.package().clone();
+            // Only this content-matched JAR is a public advisory subject. The project graph
+            // still records its original repository provenance and path coverage.
+            package.source = DependencySource::public_registry(DependencyEcosystem::Maven);
+            let mut provenance = graph.provenance().clone();
+            provenance.coverage = DependencyCoverage::Complete;
+            provenance.limitations.clear();
+            let selected = DependencyGraph::new(provenance, vec![package], vec![], vec![0])?;
+            let scan = match_advisories(&selected, snapshot, now, check_cancelled)?;
+            Ok(MavenArtifactAdvisories {
+                node: self.query.node(),
+                identifiers: scan.findings.into_iter()
+                    .filter(|finding| finding.evidence.state == DependencyAdvisoryState::KnownAffectedDependency)
+                    .map(|finding| finding.evidence.identifier.as_str().to_owned())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect(),
+                complete: scan.coverage == DependencyCoverage::Complete,
+                receipt,
+                digest: self.sha256.clone(),
+            })
         }
     }
 
@@ -9011,6 +9189,7 @@ mod registry_updates {
                     graph: resolved.identity(),
                     node: 1,
                     sha256: digest,
+                    receipt: uuid::Uuid::new_v4(),
                 };
                 assert_eq!(reference.compare(&observed), Some(true));
                 observed.sha256 = format!("{:x}", Sha256::digest(b"altered contents"));
@@ -9021,6 +9200,59 @@ mod registry_updates {
                 observed.graph = graph(DependencyEcosystem::Maven, "1.2.4", None).identity();
                 assert_eq!(reference.compare(&observed), None);
             }
+            Ok(())
+        }
+
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn maven_tested_archive_match_leaves_owner_origin_and_coverage_unchanged() -> Result<()> {
+            const NOW: u64 = 1791187200;
+            let resolved = graph(DependencyEcosystem::Maven, "1.2.3", None);
+            let mut nodes = resolved.nodes().to_vec();
+            nodes.get_mut(1).context("Selected fixture package")?.source =
+                DependencySource::non_public(DependencySourceKind::Unknown, "test")?;
+            let mut provenance = resolved.provenance().clone();
+            provenance.coverage = DependencyCoverage::Partial;
+            let resolved = DependencyGraph::new(
+                provenance, nodes, resolved.edges().to_vec(), resolved.roots().to_vec(),
+            )?;
+            let query = RegistryQuery::for_confirmed_public_catalog(&resolved, 1, "org.example:library")?;
+            let reference = MavenArchiveReference::from_body(query, b"PK\x03\x04example", NOW)?;
+            let snapshot = super::super::advisory_cache::matching_fixture(
+                AdvisoryDataset::OsvMaven, vec![AdvisoryRecord {
+                    kind: AdvisoryArchiveKind::OsvMaven,
+                    identifier: "GHSA-test-mavn-test".into(),
+                    document: serde_json::json!({
+                        "id": "GHSA-test-mavn-test", "modified": "2026-10-01T00:00:00Z",
+                        "affected": [{
+                            "package": {"ecosystem": "Maven", "name": "org.example:library"},
+                            "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "1.2.4"}]}],
+                        }],
+                    }).to_string(),
+                }], NOW,
+            );
+            let generic = match_advisories(&resolved, &snapshot, NOW, || Ok(()))?;
+            let finding = generic.findings.first().context("Advisory observed in owner inventory")?;
+            assert_eq!(finding.evidence.state, DependencyAdvisoryState::UnverifiedSource);
+            assert_eq!(generic.coverage, DependencyCoverage::Partial);
+            let receipt = uuid::Uuid::new_v4();
+            let matched = reference.match_content(&resolved, receipt, &snapshot, NOW, || Ok(()))?;
+            assert_eq!(matched.node, 1);
+            assert_eq!(matched.identifiers, ["GHSA-test-mavn-test"]);
+            assert!(matched.complete);
+            assert!(matched.summary().contains(&receipt.to_string()));
+            assert_eq!(
+                resolved.nodes().get(1).context("Selected fixture package")?.source.kind(),
+                DependencySourceKind::Unknown,
+            );
+            assert_eq!(resolved.provenance().coverage, DependencyCoverage::Partial);
+            let stale = reference.match_content(&resolved, receipt, &snapshot, NOW + 86_400, || Ok(()))?;
+            assert!(!stale.complete);
+            let other = graph(DependencyEcosystem::Maven, "1.2.4", None);
+            assert!(reference.match_content(&other, receipt, &snapshot, NOW, || Ok(())).is_err());
+            assert!(reference.match_content(&resolved, receipt, &snapshot, NOW, || {
+                anyhow::bail!("Cancelled before matching")
+            }).is_err());
             Ok(())
         }
 
@@ -9436,6 +9668,8 @@ mod registry_updates {
 
 #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
 pub use advisory_fetch::{prepare_project_advisory_scan, prepare_project_registry_query};
+#[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+pub(crate) use advisory_fetch::link_maven_artifact_to_audit;
 
 #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
 pub use owner_projection::{
@@ -9476,7 +9710,7 @@ mod owner_projection {
     pub struct DoctorDependencyProjection {
         graph: DependencyGraph,
         binding: DoctorRepairBinding,
-        inputs: DoctorInvestigationInputIdentity,
+        pub(super) inputs: DoctorInvestigationInputIdentity,
         owner: OwnerRevision,
     }
 

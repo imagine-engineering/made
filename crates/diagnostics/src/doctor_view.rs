@@ -1184,16 +1184,29 @@ impl DoctorView {
                     now,
                     cx,
                 ),
-                SecurityAction::Scan => prepare_project_advisory_scan(
-                    &self.project,
-                    self.security.projection.clone().ok_or_else(|| {
-                        anyhow::anyhow!("Inspect a current owner inventory first")
-                    })?,
-                    self.security.dataset(),
-                    self.generation,
-                    now,
-                    cx,
-                ),
+                SecurityAction::Scan => {
+                    let projection = self.security.projection.clone()
+                        .context("Inspect a current owner inventory first")?;
+                    let dataset = self.security.dataset();
+                    #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+                    let artifact = self.security.maven_archive_reference.as_ref()
+                        .filter(|reference| dataset == AdvisoryDataset::OsvMaven
+                            && Some(reference.query().node()) == self.security.selected)
+                        .zip(self.current_comparison.as_ref())
+                        .and_then(|(reference, test)| MavenArtifactAdvisoryInput::new(
+                            reference, test, &projection, &self.project, cx,
+                        ));
+                    let review = prepare_project_advisory_scan(
+                        &self.project, projection, dataset, self.generation, now, cx,
+                    );
+                    #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+                    if let Some(artifact) = artifact {
+                        return Ok(cx.spawn(async move |_, _| {
+                            link_maven_artifact_to_audit(review.await?, artifact, now)
+                        }));
+                    }
+                    review
+                }
                 SecurityAction::Query { confirmed_catalog } => {
                     let projection = self.security.projection.clone().ok_or_else(|| {
                         anyhow::anyhow!("Inspect current resolved dependencies first")
@@ -9497,9 +9510,32 @@ impl DoctorView {
             SecurityFindingTarget::Dependency(index) => {
                 let graph = self.security.projection.as_ref()?.graph();
                 let package = graph.nodes().get(index)?;
-                detail.child(Label::new(package.name.clone()).weight(gpui::FontWeight::SEMIBOLD))
-                    .child(muted(format!("{} · {:?} origin", package.version, package.source.kind())))
-                    .children(graph.introducing_paths(index).log_err().into_iter()
+                let detail = detail.child(Label::new(package.name.clone()).weight(gpui::FontWeight::SEMIBOLD))
+                    .child(muted(format!("{} · {:?} origin", package.version, package.source.kind())));
+                #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+                let detail = detail.when_some(
+                    self.security.scan.as_ref().and_then(|scan| scan.maven_artifact.as_ref())
+                        .filter(|artifact| artifact.node == index),
+                    |detail, artifact| {
+                        let label = if self.advisory_scan_is_stale(cx) {
+                            format!("Stale · {}", artifact.summary())
+                        } else {
+                            artifact.summary()
+                        };
+                        let receipt_id = artifact.receipt.to_string();
+                        detail.child(muted(label)).child(
+                            Button::new("diagnostics-maven-advisory-test-receipt", "View test receipt")
+                                .size(ButtonSize::Compact)
+                                .tab_index(0_isize)
+                                .on_click(move |_, window, cx| {
+                                    window.dispatch_action(Box::new(crate::OpenDoctorReceipt {
+                                        receipt_id: receipt_id.clone(),
+                                    }), cx);
+                                }),
+                        )
+                    },
+                );
+                detail.children(graph.introducing_paths(index).log_err().into_iter()
                         .flat_map(|paths| paths.paths.into_iter().take(8))
                         .map(|path| muted(path.nodes.iter().filter_map(|index| graph.nodes().get(*index))
                             .map(|package| package.name.as_str()).collect::<Vec<_>>().join(" › "))))
@@ -9511,7 +9547,23 @@ impl DoctorView {
             SecurityFindingTarget::Advisory(index) => {
                 let scan = self.security.scan.as_ref().or(self.security.historical_scan.as_ref())?;
                 let finding = scan.findings.get(index)?;
-                detail.child(Label::new(finding.evidence.identifier.as_str().to_owned()).weight(gpui::FontWeight::SEMIBOLD))
+                let detail = detail.child(Label::new(finding.evidence.identifier.as_str().to_owned()).weight(gpui::FontWeight::SEMIBOLD));
+                #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+                let detail = detail.when_some(
+                    scan.maven_artifact.as_ref().filter(|artifact| {
+                        artifact.node == finding.node
+                            && artifact.identifiers.iter().any(|id| id == finding.evidence.identifier.as_str())
+                    }),
+                    |detail, artifact| {
+                        let label = if self.advisory_scan_is_stale(cx) || !artifact.complete {
+                            "Affected version matched the tested JAR · stale or incomplete"
+                        } else {
+                            "Affected version matched the tested JAR"
+                        };
+                        detail.child(Label::new(label).color(Color::Warning)).child(muted(artifact.summary()))
+                    },
+                );
+                detail
                     .child(muted(format!("{} {} · {:?}", finding.evidence.package.name, finding.evidence.package.version, finding.evidence.state)))
                     .child(Label::new(format!("Affected: {}", finding.evidence.affected_versions.as_str())))
                     .child(self.security_instance_action(finding.node, cx))
