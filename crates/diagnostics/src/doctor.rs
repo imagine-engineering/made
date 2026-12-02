@@ -3262,6 +3262,12 @@ impl DoctorReproductionAction {
     pub fn task(&self) -> &task::ResolvedTask {
         &self.task
     }
+    #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
+    pub(crate) fn is_dependency_test(&self) -> bool {
+        self.selection.scope == DoctorInvestigationScope::Development
+            && self.selection.problem == DoctorInvestigationProblem::Dependencies
+            && self.dependency_test_case.is_some()
+    }
     pub fn exact_preview(&self) -> Vec<String> {
         let launch = &self.task.resolved;
         let mut keys = launch.env.keys().cloned().collect::<Vec<_>>();

@@ -6436,7 +6436,13 @@ impl DoctorView {
             }
             controls = controls.child(Label::new(if baseline { "Baseline: explicitly select functional evidence and any elapsed samples" } else { "Verification: explicitly select relevant functional evidence and any elapsed samples" }));
             for (index, row) in snapshot.evidence().iter().enumerate() {
-                if dependency_tests && !matches!(row.observation, crate::doctor::DoctorEvidenceObservation::FunctionalSuccess { .. }) {
+                if dependency_tests
+                    && !matches!(
+                        row.observation,
+                        crate::doctor::DoctorEvidenceObservation::FunctionalSuccess { .. }
+                            | crate::doctor::DoctorEvidenceObservation::FunctionalFailure { .. }
+                    )
+                {
                     continue;
                 }
                 let identifier = row.id;
@@ -6665,6 +6671,32 @@ impl DoctorView {
         }
         let operation = match review {
             OwnerRepair::Reproduction(review) => {
+                #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
+                if review.action().is_dependency_test() {
+                    self.current_comparison = None;
+                    self.verification_comparison = None;
+                    self.comparison_form.after_functional = None;
+                    self.comparison_form.after_measurements.clear();
+                    if self
+                        .security
+                        .baseline
+                        .as_ref()
+                        .is_some_and(|baseline| !baseline.is_removal())
+                        && let Some(previous) = self.security.verification.take()
+                        && let Some(report) = self.report.as_mut()
+                    {
+                        let mut pending = previous.report_check();
+                        pending.outcome = CheckOutcome::Untested;
+                        pending.detail = DiagnosticText::new(
+                            "A replacement test was approved. Select its current result and verify the dependency change again.",
+                        );
+                        pending.observed_at = now;
+                        if let Err(error) = report.record_observation(pending) {
+                            self.error = Some(DiagnosticText::new(error.to_string()));
+                        }
+                        self.saved_generation = None;
+                    }
+                }
                 #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
                 let selected_project = self.project.clone();
                 #[cfg(feature = "jvm-tools")]
@@ -16481,6 +16513,88 @@ int main(int count, char **arguments) {
             launches.is_empty(),
             "Comparison, history and navigation cannot replay work"
         );
+
+        let provider = project
+            .read_with(&visual, |project, _| project.jvm_test_provider_store().cloned())
+            .expect("Existing discovery owner");
+        for failure in [false, true] {
+            let discovery = provider
+                .update(&mut visual, |provider, cx| provider.refresh(cx))
+                .await
+                .expect("Refresh the selected test through its owner");
+            let node = discovery
+                .nodes
+                .iter()
+                .find(|node| node.label == "messageIsAvailable")
+                .expect("Selected method");
+            view.update_in(&mut visual, |view, window, cx| {
+                view.investigation.scope = DoctorInvestigationScope::Development;
+                view.investigation.problem = DoctorInvestigationProblem::Dependencies;
+                view.review_investigation(
+                    InvestigationAction::Test {
+                        provider: discovery.provider_id.clone(),
+                        node: node.id.clone(),
+                        discovery: discovery.discovery_generation,
+                    },
+                    window,
+                    cx,
+                );
+            });
+            visual
+                .condition(&view, |view, _| view.preparation.is_none())
+                .await;
+            view.read_with(&visual, |view, _| {
+                let Some(OwnerRepair::Reproduction(review)) = &view.proposal else {
+                    panic!("Expected a proposed dependency test: {:?}", view.error);
+                };
+                assert!(review.action().is_dependency_test());
+                if failure {
+                    assert!(view.comparison_form.after_functional.is_some());
+                }
+            });
+            assert!(launches.is_empty(), "Review leaves the current evidence intact");
+            view.update(&mut visual, |view, cx| view.approve_repair(cx));
+            let _task = launches.recv().await.expect("Approved rerun");
+            view.read_with(&visual, |view, _| {
+                assert!(view.current_comparison.is_none());
+                assert!(view.verification_comparison.is_none());
+                assert!(view.comparison_form.after_functional.is_none());
+            });
+            let outcome = if failure { "<failure/>" } else { "" };
+            filesystem
+                .atomic_write(
+                    std::path::PathBuf::from(
+                        "/doctor-restart/target/surefire-reports/TEST-GreetingTest.xml",
+                    ),
+                    format!(
+                        "<testsuite><testcase classname=\"GreetingTest\" name=\"messageIsAvailable\">{outcome}</testcase></testsuite>"
+                    ),
+                )
+                .await
+                .expect("Fresh fixture result");
+            completion.send(0).await.expect("Completed test Task");
+            visual.run_until_parked();
+            visual.executor().advance_clock(std::time::Duration::from_millis(200));
+            visual.condition(&view, |view, _| view.repair_task.is_none()).await;
+            view.update(&mut visual, |view, cx| {
+                view.select_comparison_series(false, false, cx);
+                let evidence = view
+                    .verification_comparison
+                    .as_ref()
+                    .expect("Current result")
+                    .evidence()
+                    .iter()
+                    .find(|row| match row.observation {
+                        DoctorEvidenceObservation::FunctionalFailure { .. } => failure,
+                        DoctorEvidenceObservation::FunctionalSuccess { .. } => !failure,
+                        _ => false,
+                    })
+                    .expect("Relevant functional result from the latest test");
+                if !failure {
+                    view.comparison_form.after_functional = Some(evidence.id);
+                }
+            });
+        }
     }
 
     #[gpui::test]
