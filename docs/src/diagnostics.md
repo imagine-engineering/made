@@ -41,13 +41,20 @@ Maven/OSV Maven graphs on the local host. **Open dependency audit** in
 Cargo or Dependencies carries the selected scope and any uniquely matched
 resolved occurrence into Security. Opening Security leaves the current work
 alone. Use the separate controls to review an audit, collect a graph, or
-refresh advisories. Gradle graph inspection remains in Dependencies. Use **More security actions** to review an advisory
-refresh, manage the cache, or import or export SARIF. During a refresh,
-the progress and **Cancel** controls appear above existing findings.
+refresh advisories. The scope bar shows whether the audit ran, its finding
+counts, and any coverage or freshness limits. The dependency inventory shows
+resolved packages separately. Select a finding for its status and actions.
+Press Enter to open dependency evidence. Press Enter again to close it with
+the same row selected. **Show evidence** reveals source revisions, paths, and provenance.
 
-If the selected Maven module lacks a reviewed inventory, open
-**Security actions and history** from the same menu, enter a new report
-path within the worktree, and choose **Review Maven inventory collection…**.
+Under **More security actions**, you can review an advisory refresh, manage
+the cache, import or export SARIF, open retained history, or verify a repair.
+During a refresh, the progress and **Cancel** controls appear above existing
+findings. Gradle graph inspection remains in Dependencies.
+
+If the selected Maven module lacks a reviewed inventory, choose **Review
+inventory…**, enter a new report path within the worktree, and choose
+**Review Maven inventory collection…**.
 The preview shows the exact Maven command and output. Collection
 uses the installed Maven and cached dependencies with normal host permissions.
 Project Maven options, extensions, and POMs that require effective-mode proof

@@ -1589,482 +1589,465 @@ impl DoctorView {
         if !self.security.open {
             return controls.into_any_element();
         }
-        controls = controls.child(Label::new("Local owner evidence remains available without GitHub. No hidden resolution, downloads, updates or source upload. An empty or incomplete scan never proves security. Select an existing worktree root; nested Gradle module/configuration is explicit."));
-        let kinds = vec![
-            #[cfg(feature = "rust-tools")]
-            (SecurityKind::Cargo, "Cargo workspace"),
-            #[cfg(feature = "jvm-tools")]
-            (SecurityKind::Maven, "Maven selected tree"),
-            #[cfg(feature = "jvm-tools")]
-            (SecurityKind::Gradle, "Gradle selected configuration"),
-        ];
-        controls = controls.child(
-            h_flex().gap_2().flex_wrap().children(
-                kinds
-                    .into_iter()
-                    .enumerate()
-                    .filter(|(_, (kind, _))| {
-                        #[cfg(feature = "jvm-tools")]
-                        if self.project_checks && *kind == SecurityKind::Gradle {
-                            return false;
-                        }
-                        let _ = kind;
-                        true
-                    })
-                    .map(|(index, (kind, label))| {
-                        Button::new(("doctor-security-kind", index), label)
-                            .toggle_state(self.security.kind == kind)
-                            .disabled(busy)
-                            .tab_index(0_isize)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.cancel_repair(cx);
-                                this.security.clear_all();
-                                this.audit_scope = None;
-                                this.audit_selection = None;
-                                this.security.kind = kind;
-                                cx.notify();
-                            }))
-                    }),
-            ),
-        );
-        #[cfg(feature = "jvm-tools")]
-        if self.project_checks && self.selected_product == DoctorProduct::Groovy {
-            controls = controls.child(Label::new("Gradle audit is unsupported in Project Diagnostics. Use Dependencies to inspect its graph.").color(Color::Muted));
-        }
-        if let Some(root) = &self.audit_scope {
+        let show = |panel| !self.project_checks || self.security_panel == Some(panel);
+        if show(SecurityPanel::Inventory) {
+            if !self.project_checks {
+                controls = controls.child(Label::new("Select the worktree and dependency scope to collect."));
+            }
+            let kinds = vec![
+                #[cfg(feature = "rust-tools")]
+                (SecurityKind::Cargo, "Cargo workspace"),
+                #[cfg(feature = "jvm-tools")]
+                (SecurityKind::Maven, "Maven selected tree"),
+                #[cfg(feature = "jvm-tools")]
+                (SecurityKind::Gradle, "Gradle selected configuration"),
+            ];
             controls = controls.child(
-                Label::new(format!(
-                    "Audit scope: {}",
-                    if root.path.as_std_path().as_os_str().is_empty() {
-                        "worktree root"
-                    } else {
-                        root.path.as_unix_str()
-                    }
-                ))
-                .size(LabelSize::Small),
+                h_flex().gap_2().flex_wrap().children(
+                    kinds
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, (kind, label))| {
+                            Button::new(("doctor-security-kind", index), label)
+                                .toggle_state(self.security.kind == kind)
+                                .disabled(busy)
+                                .tab_index(0_isize)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.cancel_repair(cx);
+                                    this.security.clear_all();
+                                    this.audit_scope = None;
+                                    this.audit_selection = None;
+                                    this.security.kind = kind;
+                                    cx.notify();
+                                }))
+                        }),
+                ),
             );
-        }
-        if self.project_checks && !self.project.read(cx).is_local() {
-            return controls
-                .child(
-                    Label::new("Dependency auditing is unsupported on this project host.")
-                        .color(Color::Warning),
-                )
-                .into_any_element();
-        }
-        #[cfg(feature = "rust-tools")]
-        let review_cargo_inventory = self.project_checks && self.security.kind == SecurityKind::Cargo;
-        #[cfg(not(feature = "rust-tools"))]
-        let review_cargo_inventory = false;
-        if !busy && (!self.project_checks || review_maven_inventory || review_cargo_inventory) {
             #[cfg(feature = "jvm-tools")]
-            if self.security.kind == SecurityKind::Gradle {
-                controls = controls
-                    .child(Label::new("Selected Gradle project and configuration"))
+            if self.project_checks && self.security.kind == SecurityKind::Gradle {
+                return controls
+                    .child(Label::new("Audit unsupported for Gradle. Inspect the resolved graph in Dependencies.").color(Color::Muted))
+                    .when_some(cx.build_action("groovy_dependencies_panel::ShowGradle", None).log_err(), |controls, action| {
+                        controls.child(Button::new("security-open-gradle", "Open Gradle Dependencies")
+                            .size(ButtonSize::Compact).tab_index(0_isize)
+                            .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx)))
+                    })
+                    .into_any_element();
+            }
+            if let Some(root) = &self.audit_scope {
+                controls = controls.child(
+                    Label::new(format!(
+                        "Audit scope: {}",
+                        if root.path.as_std_path().as_os_str().is_empty() {
+                            "worktree root"
+                        } else {
+                            root.path.as_unix_str()
+                        }
+                    ))
+                    .size(LabelSize::Small),
+                );
+            }
+            if self.project_checks && !self.project.read(cx).is_local() {
+                return controls
                     .child(
-                        div()
-                            .id("doctor-security-module")
-                            .aria_label("Gradle project path")
-                            .child(self.security.module.clone()),
+                        Label::new("Dependency auditing is unsupported on this project host.")
+                            .color(Color::Warning),
                     )
+                    .into_any_element();
+            }
+            #[cfg(feature = "rust-tools")]
+            let review_cargo_inventory = self.project_checks && self.security.kind == SecurityKind::Cargo;
+            #[cfg(not(feature = "rust-tools"))]
+            let review_cargo_inventory = false;
+            if !busy && (!self.project_checks || review_maven_inventory || review_cargo_inventory) {
+                #[cfg(feature = "jvm-tools")]
+                if self.security.kind == SecurityKind::Gradle {
+                    controls = controls
+                        .child(Label::new("Selected Gradle project and configuration"))
+                        .child(
+                            div()
+                                .id("doctor-security-module")
+                                .aria_label("Gradle project path")
+                                .child(self.security.module.clone()),
+                        )
+                        .child(
+                            div()
+                                .id("doctor-security-configuration")
+                                .aria_label("Gradle configuration")
+                                .child(self.security.configuration.clone()),
+                        );
+                }
+                controls = controls
+                    .child(Label::new(
+                        "New report output path; existing files cannot be overwritten",
+                    ))
                     .child(
                         div()
-                            .id("doctor-security-configuration")
-                            .aria_label("Gradle configuration")
-                            .child(self.security.configuration.clone()),
+                            .id("doctor-security-output")
+                            .aria_label("New contained dependency report path")
+                            .child(self.security.output.clone()),
                     );
             }
-            controls = controls
-                .child(Label::new(
-                    "New report output path; existing files cannot be overwritten",
-                ))
-                .child(
-                    div()
-                        .id("doctor-security-output")
-                        .aria_label("New contained dependency report path")
-                        .child(self.security.output.clone()),
+            #[cfg(feature = "jvm-tools")]
+            if review_maven_inventory {
+                controls = controls.child(
+                    Label::new("Review a new inventory for the selected POM. Maven requires the plugin and dependencies in its local cache and runs offline with normal host permissions. Project Maven overrides are unsupported.")
+                        .color(Color::Muted),
                 );
-        }
-        #[cfg(feature = "jvm-tools")]
-        if review_maven_inventory {
+            }
+            if review_cargo_inventory {
+                controls = controls.child(
+                    Label::new("Review locked, offline Cargo metadata for the worktree root. It uses the installed toolchain and existing local cache.")
+                        .color(Color::Muted),
+                );
+            }
             controls = controls.child(
-                Label::new("Review a new inventory for the selected POM. Maven requires the plugin and dependencies in its local cache and runs offline with normal host permissions. Project Maven overrides are unsupported.")
-                    .color(Color::Muted),
-            );
-        }
-        if review_cargo_inventory {
-            controls = controls.child(
-                Label::new("Review locked, offline Cargo metadata for the worktree root. It uses the installed toolchain and existing local cache.")
-                    .color(Color::Muted),
-            );
-        }
-        controls = controls.child(
-            h_flex()
-                .gap_2()
-                .flex_wrap()
-                .child(
-                    div()
-                        .debug_selector(|| "doctor-security-inventory".into())
-                        .child(
-                            Button::new(
-                                "doctor-security-inventory",
-                                "Inspect existing owner inventory",
-                            )
-                            .disabled(busy || self.report.is_none())
-                            .tab_index(0_isize)
-                            .on_click(cx.listener(|this, _, _, cx| this.inspect_dependencies(cx))),
-                        ),
-                )
-                .when(!self.project_checks, |controls| {
-                    controls.child(
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
                         div()
-                            .debug_selector(|| "doctor-security-collect".into())
+                            .debug_selector(|| "doctor-security-inventory".into())
                             .child(
                                 Button::new(
-                                    "doctor-security-collect",
-                                    "Review exact dependency collection Task…",
+                                    "doctor-security-inventory",
+                                    "Inspect existing owner inventory",
                                 )
                                 .disabled(busy || self.report.is_none())
                                 .tab_index(0_isize)
+                                .on_click(cx.listener(|this, _, _, cx| this.inspect_dependencies(cx))),
+                            ),
+                    )
+                    .when(!self.project_checks, |controls| {
+                        controls.child(
+                            div()
+                                .debug_selector(|| "doctor-security-collect".into())
+                                .child(
+                                    Button::new(
+                                        "doctor-security-collect",
+                                        "Review exact dependency collection Task…",
+                                    )
+                                    .disabled(busy || self.report.is_none())
+                                    .tab_index(0_isize)
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| {
+                                            this.review_dependency_collection(window, cx)
+                                        },
+                                    )),
+                                ),
+                        )
+                    })
+                    .when(review_cargo_inventory, |controls| {
+                        controls.child(
+                            Button::new("diagnostics-review-cargo-inventory", "Review Cargo inventory collection…")
+                                .disabled(busy || self.report.is_none()).tab_index(0_isize)
+                                .on_click(cx.listener(|this, _, window, cx| this.review_dependency_inventory(window, cx))),
+                        )
+                    })
+                    .when(review_maven_inventory, |controls| {
+                        #[cfg(feature = "jvm-tools")]
+                        return controls.child(
+                            div().debug_selector(|| "diagnostics-review-maven-inventory".into()).child(
+                                Button::new("diagnostics-review-maven-inventory", "Review Maven inventory collection…")
+                                    .disabled(busy || self.report.is_none())
+                                    .tab_index(0_isize)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.review_dependency_inventory(window, cx)
+                                    })),
+                            ),
+                        );
+                        #[cfg(not(feature = "jvm-tools"))]
+                        controls
+                    }),
+            );
+            controls = controls.when(!self.project_checks, |controls| controls.child(Label::new("Collection accepts at most eight MiB through the existing dependency owner. It uses the investigation's explicit Project development / Dependencies scope, relevant validation target, deadline and development effects. Existing Cargo/Maven/Gradle commands can execute project build scripts and write caches; review exact effects. Missing installed/cache prerequisites stay blocked.")));
+            if self.project_checks {
+                return controls.into_any_element();
+            }
+        }
+        if show(SecurityPanel::AdvisoryData) {
+            #[cfg(feature = "rust-tools")]
+            if self.security.kind == SecurityKind::Cargo {
+                if !busy {
+                    controls = controls.child(Label::new("Exact RustSec revision (lookup and archive download are separate approvals)"))
+                    .child(div().id("doctor-security-commit")
+                                .aria_label("RustSec archive commit").child(self.security.rustsec_commit.clone()));
+                }
+                controls = controls
+                    .child(
+                        Button::new(
+                            "doctor-security-revision",
+                            "Review official RustSec revision lookup…",
+                        )
+                        .disabled(busy || self.report.is_none())
+                        .tab_index(0_isize)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.review_security(
+                                SecurityAction::Refresh(AdvisoryRefreshRequest::ResolveRustSecRevision),
+                                window,
+                                cx,
+                            )
+                        })),
+                    )
+                    .child(
+                        Button::new(
+                            "doctor-security-rustsec-refresh",
+                            "Review exact RustSec archive refresh…",
+                        )
+                        .disabled(busy || self.report.is_none())
+                        .tab_index(0_isize)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let commit = this
+                                .security
+                                .rustsec_commit
+                                .read(cx)
+                                .text(cx)
+                                .trim()
+                                .to_owned();
+                            this.review_security(
+                                SecurityAction::Refresh(AdvisoryRefreshRequest::RustSec { commit }),
+                                window,
+                                cx,
+                            );
+                        }))
+                        .map(|button| {
+                            div()
+                                .debug_selector(|| "doctor-security-rustsec-refresh".into())
+                                .child(button)
+                        }),
+                    );
+                if let Some(revision) = self.security.observed_rustsec_revision.clone() {
+                    controls = controls.child(Label::new(format!("Observed official revision: {}. Lookup has not downloaded the dataset.", revision.commit())))
+                        .child(Button::new("doctor-security-resolved-archive", "Review archive at the observed revision…").disabled(busy).tab_index(0_isize)
+                            .on_click(cx.listener(move |this, _, window, cx| this.review_security(SecurityAction::Refresh(AdvisoryRefreshRequest::RustSecObserved(revision.clone())), window, cx))));
+                }
+            }
+            #[cfg(feature = "jvm-tools")]
+            if matches!(
+                self.security.kind,
+                SecurityKind::Maven | SecurityKind::Gradle
+            ) {
+                controls = controls.child(
+                    Button::new(
+                        "doctor-security-osv-refresh",
+                        "Review official OSV Maven archive refresh…",
+                    )
+                    .disabled(busy || self.report.is_none())
+                    .tab_index(0_isize)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.review_security(
+                            SecurityAction::Refresh(AdvisoryRefreshRequest::OsvMaven),
+                            window,
+                            cx,
+                        )
+                    }))
+                    .map(|button| {
+                        div()
+                            .debug_selector(|| "doctor-security-osv-refresh".into())
+                            .child(button)
+                    }),
+                );
+            }
+            controls = controls.when(!self.project_checks, |controls| controls.child(
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .debug_selector(|| "doctor-security-scan".into())
+                            .child(
+                                Button::new(
+                                    "doctor-security-scan",
+                                    "Review local retained advisory evaluation…",
+                                )
+                                .disabled(busy || self.security.projection.is_none())
+                                .tab_index(0_isize)
                                 .on_click(cx.listener(
                                     |this, _, window, cx| {
-                                        this.review_dependency_collection(window, cx)
+                                        this.review_security(SecurityAction::Scan, window, cx)
                                     },
                                 )),
                             ),
                     )
-                })
-                .when(review_cargo_inventory, |controls| {
-                    controls.child(
-                        Button::new("diagnostics-review-cargo-inventory", "Review Cargo inventory collection…")
-                            .disabled(busy || self.report.is_none()).tab_index(0_isize)
-                            .on_click(cx.listener(|this, _, window, cx| this.review_dependency_inventory(window, cx))),
-                    )
-                })
-                .when(review_maven_inventory, |controls| {
-                    #[cfg(feature = "jvm-tools")]
-                    return controls.child(
-                        div().debug_selector(|| "diagnostics-review-maven-inventory".into()).child(
-                            Button::new("diagnostics-review-maven-inventory", "Review Maven inventory collection…")
-                                .disabled(busy || self.report.is_none())
-                                .tab_index(0_isize)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.review_dependency_inventory(window, cx)
-                                })),
-                        ),
-                    );
-                    #[cfg(not(feature = "jvm-tools"))]
-                    controls
-                }),
-        );
-        controls = controls.when(!self.project_checks, |controls| controls.child(Label::new("Collection accepts at most eight MiB through the existing dependency owner. It uses the investigation's explicit Project development / Dependencies scope, relevant validation target, deadline and development effects. Existing Cargo/Maven/Gradle commands can execute project build scripts and write caches; review exact effects. Missing installed/cache prerequisites stay blocked.")));
-        #[cfg(feature = "rust-tools")]
-        if self.security.kind == SecurityKind::Cargo {
-            if !busy {
-                controls = controls.child(Label::new("Exact RustSec revision (lookup and archive download are separate approvals)"))
-                .child(div().id("doctor-security-commit")
-                            .aria_label("RustSec archive commit").child(self.security.rustsec_commit.clone()));
-            }
-            controls = controls
-                .child(
-                    Button::new(
-                        "doctor-security-revision",
-                        "Review official RustSec revision lookup…",
-                    )
-                    .disabled(busy || self.report.is_none())
-                    .tab_index(0_isize)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.review_security(
-                            SecurityAction::Refresh(AdvisoryRefreshRequest::ResolveRustSecRevision),
-                            window,
-                            cx,
+                    .child(
+                        Button::new(
+                            "doctor-security-clear",
+                            "Review clearing this shared host dataset…",
                         )
-                    })),
-                )
-                .child(
-                    Button::new(
-                        "doctor-security-rustsec-refresh",
-                        "Review exact RustSec archive refresh…",
-                    )
-                    .disabled(busy || self.report.is_none())
-                    .tab_index(0_isize)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        let commit = this
-                            .security
-                            .rustsec_commit
-                            .read(cx)
-                            .text(cx)
-                            .trim()
-                            .to_owned();
-                        this.review_security(
-                            SecurityAction::Refresh(AdvisoryRefreshRequest::RustSec { commit }),
-                            window,
-                            cx,
-                        );
-                    }))
-                    .map(|button| {
-                        div()
-                            .debug_selector(|| "doctor-security-rustsec-refresh".into())
-                            .child(button)
-                    }),
-                );
-            if let Some(revision) = self.security.observed_rustsec_revision.clone() {
-                controls = controls.child(Label::new(format!("Observed official revision: {}. Lookup has not downloaded the dataset.", revision.commit())))
-                    .child(Button::new("doctor-security-resolved-archive", "Review archive at the observed revision…").disabled(busy).tab_index(0_isize)
-                        .on_click(cx.listener(move |this, _, window, cx| this.review_security(SecurityAction::Refresh(AdvisoryRefreshRequest::RustSecObserved(revision.clone())), window, cx))));
-            }
-        }
-        #[cfg(feature = "jvm-tools")]
-        if matches!(
-            self.security.kind,
-            SecurityKind::Maven | SecurityKind::Gradle
-        ) {
-            controls = controls.child(
-                Button::new(
-                    "doctor-security-osv-refresh",
-                    "Review official OSV Maven archive refresh…",
-                )
-                .disabled(busy || self.report.is_none())
-                .tab_index(0_isize)
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.review_security(
-                        SecurityAction::Refresh(AdvisoryRefreshRequest::OsvMaven),
-                        window,
-                        cx,
-                    )
-                }))
-                .map(|button| {
-                    div()
-                        .debug_selector(|| "doctor-security-osv-refresh".into())
-                        .child(button)
-                }),
-            );
-        }
-        controls = controls.when(!self.project_checks, |controls| controls.child(
-            h_flex()
-                .gap_2()
-                .flex_wrap()
-                .child(
-                    div()
-                        .debug_selector(|| "doctor-security-scan".into())
-                        .child(
-                            Button::new(
-                                "doctor-security-scan",
-                                "Review local retained advisory evaluation…",
+                        .disabled(busy || self.report.is_none())
+                        .tab_index(0_isize)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.review_security(
+                                SecurityAction::Refresh(AdvisoryRefreshRequest::Clear {
+                                    dataset: this.security.dataset(),
+                                }),
+                                window,
+                                cx,
                             )
-                            .disabled(busy || self.security.projection.is_none())
-                            .tab_index(0_isize)
-                            .on_click(cx.listener(
-                                |this, _, window, cx| {
-                                    this.review_security(SecurityAction::Scan, window, cx)
-                                },
-                            )),
-                        ),
-                )
-                .child(
-                    Button::new(
-                        "doctor-security-clear",
-                        "Review clearing this shared host dataset…",
-                    )
-                    .disabled(busy || self.report.is_none())
-                    .tab_index(0_isize)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.review_security(
-                            SecurityAction::Refresh(AdvisoryRefreshRequest::Clear {
-                                dataset: this.security.dataset(),
-                            }),
-                            window,
-                            cx,
-                        )
-                    })),
-                ),
-        ));
-        controls = controls.child(Label::new("Manual refresh only; data older than 24 hours is stale. Shared host cache expires after 30 days and is capped at 256 MiB. Current graph, retained revision, trust, permissions and host must remain valid. Remote advisory cache operations are unsupported; no local substitution."));
+                        })),
+                    ),
+            ));
+            controls = controls.child(Label::new("Manual refresh only; data older than 24 hours is stale. Shared host cache expires after 30 days and is capped at 256 MiB. Current graph, retained revision, trust, permissions and host must remain valid. Remote advisory cache operations are unsupported; no local substitution."));
+            if self.project_checks {
+                return controls.into_any_element();
+            }
+        }
         let Some(projection) = self.security.projection.as_ref() else {
             return controls.into_any_element();
         };
         let current = projection.revalidate(&self.project, cx).is_ok();
         let graph = projection.graph();
-        controls = controls
-            .child(Label::new(format!(
-                "Inventory: {} instances; {:?} coverage; observed at {}. {}",
-                graph.nodes().len(),
-                graph.provenance().coverage,
-                graph.provenance().observed_at,
-                if current {
-                    "Current owner evidence"
-                } else {
-                    "Stale authority: inspect or review new collection before any action"
-                }
-            )))
-            .children(
-                graph
-                    .provenance()
-                    .limitations
-                    .iter()
-                    .map(|detail| Label::new(detail.as_str().to_owned())),
-            );
-        let count = graph.nodes().len();
-        let start = self.security.page.saturating_mul(20);
-        for (index, node) in graph.nodes().iter().enumerate().skip(start).take(20) {
+        if !self.project_checks {
+            controls = controls
+                .child(Label::new(format!(
+                    "Inventory: {} instances; {:?} coverage; observed at {}. {}",
+                    graph.nodes().len(),
+                    graph.provenance().coverage,
+                    graph.provenance().observed_at,
+                    if current {
+                        "Current owner evidence"
+                    } else {
+                        "Stale authority: inspect or review new collection before any action"
+                    }
+                )))
+                .children(
+                    graph
+                        .provenance()
+                        .limitations
+                        .iter()
+                        .map(|detail| Label::new(detail.as_str().to_owned())),
+                );
+            let count = graph.nodes().len();
+            let start = self.security.page.saturating_mul(20);
+            for (index, node) in graph.nodes().iter().enumerate().skip(start).take(20) {
+                controls = controls.child(
+                    Button::new(
+                        ("doctor-security-instance", index),
+                        format!(
+                            "{} {} — {:?}; configuration {}; classifier {}",
+                            DiagnosticText::new(&node.name).as_str(),
+                            DiagnosticText::new(&node.version).as_str(),
+                            node.source.kind(),
+                            node.configuration.hex(),
+                            node.classifier.as_deref().unwrap_or("none")
+                        ),
+                    )
+                    .toggle_state(self.security.selected == Some(index))
+                    .disabled(busy || !current)
+                    .tab_index(0_isize)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.cancel_repair(cx);
+                        this.security.selected = Some(index);
+                        this.security.metadata = None;
+                        this.security.recommendations.clear();
+                        cx.notify();
+                    }))
+                    .map(|button| {
+                        div()
+                            .debug_selector(move || format!("doctor-security-instance-{index}"))
+                            .child(button)
+                    }),
+                );
+            }
             controls = controls.child(
-                Button::new(
-                    ("doctor-security-instance", index),
-                    format!(
-                        "{} {} — {:?}; configuration {}; classifier {}",
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("doctor-security-previous", "Previous instances")
+                            .disabled(busy || self.security.page == 0)
+                            .tab_index(0_isize)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.security.page = this.security.page.saturating_sub(1);
+                                cx.notify();
+                            })),
+                    )
+                    .child(Label::new(format!(
+                        "Instances {}–{} of {count}",
+                        start.saturating_add(1).min(count),
+                        start.saturating_add(20).min(count)
+                    )))
+                    .child(
+                        Button::new("doctor-security-next", "Next instances")
+                            .disabled(busy || start.saturating_add(20) >= count)
+                            .tab_index(0_isize)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.security.page = this.security.page.saturating_add(1);
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        if show(SecurityPanel::Dependency) {
+            if let Some(node) = self
+                .security
+                .selected
+                .and_then(|index| graph.nodes().get(index))
+            {
+                let index = self.security.selected.unwrap_or_default();
+                if !self.project_checks {
+                    controls = controls.child(Label::new(format!(
+                        "Selected {} {} — source {:?}; configuration {}. {}",
                         DiagnosticText::new(&node.name).as_str(),
                         DiagnosticText::new(&node.version).as_str(),
                         node.source.kind(),
                         node.configuration.hex(),
-                        node.classifier.as_deref().unwrap_or("none")
-                    ),
-                )
-                .toggle_state(self.security.selected == Some(index))
-                .disabled(busy || !current)
-                .tab_index(0_isize)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.cancel_repair(cx);
-                    this.security.selected = Some(index);
-                    this.security.metadata = None;
-                    this.security.recommendations.clear();
-                    cx.notify();
-                }))
-                .map(|button| {
-                    div()
-                        .debug_selector(move || format!("doctor-security-instance-{index}"))
-                        .child(button)
-                }),
-            );
-        }
-        controls = controls.child(
-            h_flex()
-                .gap_2()
-                .child(
-                    Button::new("doctor-security-previous", "Previous instances")
-                        .disabled(busy || self.security.page == 0)
-                        .tab_index(0_isize)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.security.page = this.security.page.saturating_sub(1);
-                            cx.notify();
-                        })),
-                )
-                .child(Label::new(format!(
-                    "Instances {}–{} of {count}",
-                    start.saturating_add(1).min(count),
-                    start.saturating_add(20).min(count)
-                )))
-                .child(
-                    Button::new("doctor-security-next", "Next instances")
-                        .disabled(busy || start.saturating_add(20) >= count)
-                        .tab_index(0_isize)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.security.page = this.security.page.saturating_add(1);
-                            cx.notify();
-                        })),
-                ),
-        );
-        if let Some(node) = self
-            .security
-            .selected
-            .and_then(|index| graph.nodes().get(index))
-        {
-            let index = self.security.selected.unwrap_or_default();
-            controls = controls.child(Label::new(format!(
-                "Selected {} {} — source {:?}; configuration {}. {}",
-                DiagnosticText::new(&node.name).as_str(),
-                DiagnosticText::new(&node.version).as_str(),
-                node.source.kind(),
-                node.configuration.hex(),
-                if graph.roots().contains(&index) {
-                    "Workspace/root instance"
-                } else {
-                    "Resolved direct or transitive instance"
-                }
-            )));
-            match graph.introducing_paths(index) {
-                Ok(paths) => {
-                    for (path_index, path) in paths.paths.iter().enumerate().take(32) {
-                        let labels = path
-                            .nodes
-                            .iter()
-                            .filter_map(|index| graph.nodes().get(*index))
-                            .map(|node| {
-                                format!(
-                                    "{} {}",
-                                    DiagnosticText::new(&node.name).as_str(),
-                                    DiagnosticText::new(&node.version).as_str()
-                                )
-                            })
-                            .collect::<Vec<_>>();
-                        controls = controls.child(Label::new(format!(
-                            "Introducing path {}: {}",
-                            path_index + 1,
-                            labels.join(" → ")
-                        )));
-                        for edge in path
-                            .edges
-                            .iter()
-                            .filter_map(|index| graph.edges().get(*index))
-                        {
-                            controls = controls.child(Label::new(format!("Declared alias {}; constraint {}; scope {}; target {}; workspace inherited {}", DiagnosticText::new(&edge.alias).as_str(), DiagnosticText::new(edge.requirement.as_deref().unwrap_or("unknown")).as_str(), DiagnosticText::new(&edge.scope).as_str(), DiagnosticText::new(edge.target.as_deref().unwrap_or("all / unknown")).as_str(), edge.workspace_inherited)));
+                        if graph.roots().contains(&index) {
+                            "Workspace/root instance"
+                        } else {
+                            "Resolved direct or transitive instance"
+                        }
+                    )));
+                    match graph.introducing_paths(index) {
+                        Ok(paths) => {
+                            for (path_index, path) in paths.paths.iter().enumerate().take(32) {
+                                let labels = path
+                                    .nodes
+                                    .iter()
+                                    .filter_map(|index| graph.nodes().get(*index))
+                                    .map(|node| {
+                                        format!(
+                                            "{} {}",
+                                            DiagnosticText::new(&node.name).as_str(),
+                                            DiagnosticText::new(&node.version).as_str()
+                                        )
+                                    })
+                                    .collect::<Vec<_>>();
+                                controls = controls.child(Label::new(format!(
+                                    "Introducing path {}: {}",
+                                    path_index + 1,
+                                    labels.join(" → ")
+                                )));
+                                for edge in path
+                                    .edges
+                                    .iter()
+                                    .filter_map(|index| graph.edges().get(*index))
+                                {
+                                    controls = controls.child(Label::new(format!("Declared alias {}; constraint {}; scope {}; target {}; workspace inherited {}", DiagnosticText::new(&edge.alias).as_str(), DiagnosticText::new(edge.requirement.as_deref().unwrap_or("unknown")).as_str(), DiagnosticText::new(&edge.scope).as_str(), DiagnosticText::new(edge.target.as_deref().unwrap_or("all / unknown")).as_str(), edge.workspace_inherited)));
+                                }
+                            }
+                            if paths.truncated || paths.cycle_observed {
+                                controls = controls.child(Label::new("Introducing paths are incomplete or cyclic; omitted paths remain unknown."));
+                            }
+                        }
+                        Err(error) => {
+                            controls = controls.child(
+                                Label::new(DiagnosticText::new(error.to_string()).as_str().to_owned())
+                                    .color(Color::Warning),
+                            )
                         }
                     }
-                    if paths.truncated || paths.cycle_observed {
-                        controls = controls.child(Label::new("Introducing paths are incomplete or cyclic; omitted paths remain unknown."));
-                    }
-                }
-                Err(error) => {
-                    controls = controls.child(
-                        Label::new(DiagnosticText::new(error.to_string()).as_str().to_owned())
-                            .color(Color::Warning),
-                    )
-                }
-            }
-            controls = controls.child(
-                Button::new(
-                    "doctor-security-query",
-                    "Review public source version request…",
-                )
-                .disabled(busy || !current || !node.source.is_public_registry())
-                .tab_index(0_isize)
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.review_security(
-                        SecurityAction::Query {
-                            confirmed_catalog: false,
-                        },
-                        window,
-                        cx,
-                    )
-                }))
-                .map(|button| {
-                    div()
-                        .debug_selector(|| "doctor-security-query".into())
-                        .child(button)
-                }),
-            );
-            if node.ecosystem == DependencyEcosystem::Maven
-                && node.source.kind() == DependencySourceKind::Unknown
-            {
-                controls = controls.child(Label::new("Repository origin is unknown. Confirm the exact public coordinate before reviewing a Maven Central request. The local artifact retains its original provenance."));
-                if !busy {
-                    controls = controls.child(
-                        div()
-                            .id("doctor-security-public-coordinate")
-                            .aria_label("Exact public Maven coordinate confirmation")
-                            .child(self.security.public_coordinate.clone()),
-                    );
                 }
                 controls = controls.child(
                     Button::new(
-                        "doctor-security-public-catalog",
-                        "I confirm the exact coordinate is public: review catalog request…",
+                        "doctor-security-query",
+                        "Review public source version request…",
                     )
-                    .disabled(busy || !current)
+                    .disabled(busy || !current || !node.source.is_public_registry())
                     .tab_index(0_isize)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.review_security(
                             SecurityAction::Query {
-                                confirmed_catalog: true,
+                                confirmed_catalog: false,
                             },
                             window,
                             cx,
@@ -2072,263 +2055,303 @@ impl DoctorView {
                     }))
                     .map(|button| {
                         div()
-                            .debug_selector(|| "doctor-security-public-catalog".into())
+                            .debug_selector(|| "doctor-security-query".into())
                             .child(button)
                     }),
                 );
-            }
-            #[cfg(feature = "jvm-tools")]
-            if node.ecosystem == DependencyEcosystem::Maven
-                && node.classifier.is_none()
-                && matches!(node.source.kind(), DependencySourceKind::MavenCentral | DependencySourceKind::Unknown)
-                && projection.is_maven_jar(index, &self.project, cx)
-            {
-                controls = controls.child(
-                    Button::new("doctor-security-maven-reference", "Review Maven Central JAR reference…")
+                if node.ecosystem == DependencyEcosystem::Maven
+                    && node.source.kind() == DependencySourceKind::Unknown
+                {
+                    controls = controls.child(Label::new("Repository origin is unknown. Confirm the exact public coordinate before reviewing a Maven Central request. The local artifact retains its original provenance."));
+                    if !busy {
+                        controls = controls.child(
+                            div()
+                                .id("doctor-security-public-coordinate")
+                                .aria_label("Exact public Maven coordinate confirmation")
+                                .child(self.security.public_coordinate.clone()),
+                        );
+                    }
+                    controls = controls.child(
+                        Button::new(
+                            "doctor-security-public-catalog",
+                            "I confirm the exact coordinate is public: review catalog request…",
+                        )
                         .disabled(busy || !current)
                         .tab_index(0_isize)
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.review_security(SecurityAction::MavenArchiveReference, window, cx);
-                        })),
-                );
-                if let Some(reference) = self.security.maven_archive_reference.as_ref()
-                    && self.security.selected == Some(reference.query().node())
-                    && reference.query().revalidate_graph(projection.graph()).is_ok()
+                            this.review_security(
+                                SecurityAction::Query {
+                                    confirmed_catalog: true,
+                                },
+                                window,
+                                cx,
+                            )
+                        }))
+                        .map(|button| {
+                            div()
+                                .debug_selector(|| "doctor-security-public-catalog".into())
+                                .child(button)
+                        }),
+                    );
+                }
+                #[cfg(feature = "jvm-tools")]
+                if node.ecosystem == DependencyEcosystem::Maven
+                    && node.classifier.is_none()
+                    && matches!(node.source.kind(), DependencySourceKind::MavenCentral | DependencySourceKind::Unknown)
+                    && projection.is_maven_jar(index, &self.project, cx)
                 {
-                    let summary = if current { reference.summary() } else { format!("Stale · {}", reference.summary()) };
-                    controls = controls.child(Label::new(summary).color(if current { Color::Default } else { Color::Muted }));
-                    #[cfg(target_os = "macos")]
-                    if current
-                        && let Some(observation) = self.current_comparison.as_ref()
-                            .and_then(|comparison| comparison.maven_archive(&self.project, cx))
-                        && let Some(matches) = reference.compare(observation)
+                    controls = controls.child(
+                        Button::new("doctor-security-maven-reference", "Review Maven Central JAR reference…")
+                            .disabled(busy || !current)
+                            .tab_index(0_isize)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.review_security(SecurityAction::MavenArchiveReference, window, cx);
+                            })),
+                    );
+                    if let Some(reference) = self.security.maven_archive_reference.as_ref()
+                        && self.security.selected == Some(reference.query().node())
+                        && reference.query().revalidate_graph(projection.graph()).is_ok()
                     {
-                        let outcome = if matches {
-                            "The JAR observed by the passing JUnit case matches the Maven Central reference."
-                        } else {
-                            "The JAR observed by the passing JUnit case differs from the Maven Central reference."
-                        };
-                        controls = controls.child(Label::new(outcome).color(if matches { Color::Default } else { Color::Warning }));
+                        let summary = if current { reference.summary() } else { format!("Stale · {}", reference.summary()) };
+                        controls = controls.child(Label::new(summary).color(if current { Color::Default } else { Color::Muted }));
+                        #[cfg(target_os = "macos")]
+                        if current
+                            && let Some(observation) = self.current_comparison.as_ref()
+                                .and_then(|comparison| comparison.maven_archive(&self.project, cx))
+                            && let Some(matches) = reference.compare(observation)
+                        {
+                            let outcome = if matches {
+                                "The JAR observed by the passing JUnit case matches the Maven Central reference."
+                            } else {
+                                "The JAR observed by the passing JUnit case differs from the Maven Central reference."
+                            };
+                            controls = controls.child(Label::new(outcome).color(if matches { Color::Default } else { Color::Warning }));
+                        }
                     }
                 }
             }
-        }
-        if let Some(scan) = &self.security.scan {
-            let (download_freshness, publication_freshness) = self.security.advisory_freshness();
-            controls = controls.child(Label::new(format!("{} Graph {}; advisory {}; downloaded {}; observed {}; current download freshness {:?}; current publication freshness {:?}; observed match coverage {:?}.", scan.conclusion().as_str(), scan.graph_revision.hex(), scan.advisory_revision.hex(), scan.fetched_at, scan.observed_at, download_freshness, publication_freshness, scan.coverage)))
-                .children(scan.limitations.iter().map(|detail| Label::new(detail.as_str().to_owned())))
-                .child(h_flex().gap_2().flex_wrap().children(["All findings", "Known affected", "Withdrawn", "Uncertain / informational", "Stale / uncertain data", "Incomplete coverage"].into_iter().enumerate().map(|(index, label)| Button::new(("doctor-security-finding-filter", index), label).toggle_state(self.security.finding_filter == index).tab_index(0_isize)
-                    .on_click(cx.listener(move |this, _, _, cx| { this.security.finding_filter = index; this.security.finding_page = 0; cx.notify(); })))));
-            for (index, finding) in scan
-                .findings
-                .iter()
-                .enumerate()
-                .filter(|(_, finding)| self.security.finding_visible(finding))
-                .skip(self.security.finding_page.saturating_mul(32))
-                .take(32)
-            {
-                controls = controls.child(
-                    v_flex()
-                        .gap_1()
-                        .p_2()
-                        .border_1()
-                        .border_color(cx.theme().colors().border)
-                        .child(Label::new(format!(
-                            "{} — {:?}; severity {}; source {:?}; {}",
-                            finding.evidence.identifier.as_str(),
-                            finding.evidence.state,
+            if !self.project_checks {
+                if let Some(scan) = &self.security.scan {
+                    let (download_freshness, publication_freshness) = self.security.advisory_freshness();
+                    controls = controls.child(Label::new(format!("{} Graph {}; advisory {}; downloaded {}; observed {}; current download freshness {:?}; current publication freshness {:?}; observed match coverage {:?}.", scan.conclusion().as_str(), scan.graph_revision.hex(), scan.advisory_revision.hex(), scan.fetched_at, scan.observed_at, download_freshness, publication_freshness, scan.coverage)))
+                        .children(scan.limitations.iter().map(|detail| Label::new(detail.as_str().to_owned())))
+                        .child(h_flex().gap_2().flex_wrap().children(["All findings", "Known affected", "Withdrawn", "Uncertain / informational", "Stale / uncertain data", "Incomplete coverage"].into_iter().enumerate().map(|(index, label)| Button::new(("doctor-security-finding-filter", index), label).toggle_state(self.security.finding_filter == index).tab_index(0_isize)
+                            .on_click(cx.listener(move |this, _, _, cx| { this.security.finding_filter = index; this.security.finding_page = 0; cx.notify(); })))));
+                    for (index, finding) in scan
+                        .findings
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, finding)| self.security.finding_visible(finding))
+                        .skip(self.security.finding_page.saturating_mul(32))
+                        .take(32)
+                    {
+                        controls = controls.child(
+                            v_flex()
+                                .gap_1()
+                                .p_2()
+                                .border_1()
+                                .border_color(cx.theme().colors().border)
+                                .child(Label::new(format!(
+                                    "{} — {:?}; severity {}; source {:?}; {}",
+                                    finding.evidence.identifier.as_str(),
+                                    finding.evidence.state,
+                                    finding
+                                        .evidence
+                                        .severity
+                                        .as_ref()
+                                        .map(DiagnosticText::as_str)
+                                        .unwrap_or("not provided"),
+                                    finding.evidence.authority,
+                                    finding.source_url
+                                )))
+                                .child(Label::new(format!(
+                                    "Affected: {}; fixed: {}; modified {:?}; withdrawn {:?}",
+                                    finding.evidence.affected_versions.as_str(),
+                                    finding
+                                        .evidence
+                                        .fixed_versions
+                                        .iter()
+                                        .map(DiagnosticText::as_str)
+                                        .collect::<Vec<_>>()
+                                        .join(", "),
+                                    finding.modified_at,
+                                    finding.withdrawn_at
+                                )))
+                                .child(Label::new(finding.evidence.application_exploitability()))
+                                .children(
+                                    finding
+                                        .conditions
+                                        .iter()
+                                        .map(|detail| Label::new(detail.as_str().to_owned())),
+                                )
+                                .child(
+                                    Button::new(
+                                        ("doctor-security-finding-instance", index),
+                                        "Inspect affected instance and introducing paths",
+                                    )
+                                    .disabled(busy || !current)
+                                    .tab_index(0_isize)
+                                    .on_click(cx.listener({
+                                        let node = finding.node;
+                                        move |this, _, _, cx| {
+                                            this.cancel_repair(cx);
+                                            this.security.selected = Some(node);
+                                            this.security.page = node / 20;
+                                            this.security.metadata = None;
+                                            this.security.recommendations.clear();
+                                            cx.notify();
+                                        }
+                                    })),
+                                ),
+                        );
+                    }
+                    let filtered = scan
+                        .findings
+                        .iter()
+                        .filter(|finding| self.security.finding_visible(finding))
+                        .count();
+                    let finding_start = self.security.finding_page.saturating_mul(32);
+                    let mut severities = scan
+                        .findings
+                        .iter()
+                        .map(|finding| {
                             finding
                                 .evidence
                                 .severity
                                 .as_ref()
                                 .map(DiagnosticText::as_str)
-                                .unwrap_or("not provided"),
-                            finding.evidence.authority,
-                            finding.source_url
-                        )))
-                        .child(Label::new(format!(
-                            "Affected: {}; fixed: {}; modified {:?}; withdrawn {:?}",
-                            finding.evidence.affected_versions.as_str(),
-                            finding
-                                .evidence
-                                .fixed_versions
-                                .iter()
-                                .map(DiagnosticText::as_str)
-                                .collect::<Vec<_>>()
-                                .join(", "),
-                            finding.modified_at,
-                            finding.withdrawn_at
-                        )))
-                        .child(Label::new(finding.evidence.application_exploitability()))
-                        .children(
-                            finding
-                                .conditions
-                                .iter()
-                                .map(|detail| Label::new(detail.as_str().to_owned())),
+                                .unwrap_or("not provided")
+                                .to_owned()
+                        })
+                        .collect::<Vec<_>>();
+                    severities.sort();
+                    severities.dedup();
+                    controls = controls
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .flex_wrap()
+                                .child(
+                                    Button::new("doctor-security-severity-all", "All severities")
+                                        .toggle_state(self.security.severity.is_none())
+                                        .tab_index(0_isize)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.security.severity = None;
+                                            this.security.finding_page = 0;
+                                            cx.notify();
+                                        })),
+                                )
+                                .children(severities.into_iter().enumerate().map(|(index, severity)| {
+                                    Button::new(("doctor-security-severity", index), severity.clone())
+                                        .toggle_state(self.security.severity.as_ref() == Some(&severity))
+                                        .tab_index(0_isize)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.security.severity = Some(severity.clone());
+                                            this.security.finding_page = 0;
+                                            cx.notify();
+                                        }))
+                                })),
                         )
                         .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Button::new("doctor-security-finding-previous", "Previous findings")
+                                        .disabled(self.security.finding_page == 0)
+                                        .tab_index(0_isize)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.security.finding_page =
+                                                this.security.finding_page.saturating_sub(1);
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(Label::new(format!(
+                                    "Findings {}–{} of {filtered}",
+                                    finding_start.saturating_add(1).min(filtered),
+                                    finding_start.saturating_add(32).min(filtered)
+                                )))
+                                .child(
+                                    Button::new("doctor-security-finding-next", "Next findings")
+                                        .disabled(finding_start.saturating_add(32) >= filtered)
+                                        .tab_index(0_isize)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.security.finding_page =
+                                                this.security.finding_page.saturating_add(1);
+                                            cx.notify();
+                                        })),
+                                ),
+                        );
+                    controls = controls.child(Label::new("Known dependency findings are not proof of application exploitability. Missing paths, unknown versions, stale publication and incomplete graph/data coverage remain explicit."));
+                }
+            }
+            if let Some(metadata) = &self.security.metadata {
+                controls = controls.child(Label::new(format!("Catalog response {}: fetched {}; freshness {:?}; coverage {:?}; catalog-only {}.", metadata.body_identity.hex(), metadata.fetched_at, Self::now().ok().and_then(|now| metadata.freshness(now)), metadata.coverage, metadata.query.is_catalog_only())))
+                    .children(metadata.limitations.iter().map(|detail| Label::new(detail.as_str().to_owned())))
+                    .child(h_flex().gap_2().flex_wrap().children(["All updates", "Advisory fixes", "Constraint compatible", "Potentially breaking", "Unknown compatibility"].into_iter().enumerate().map(|(index, label)| Button::new(("doctor-security-update-filter", index), label).toggle_state(self.security.update_filter == index).tab_index(0_isize)
+                        .on_click(cx.listener(move |this, _, _, cx| { this.security.update_filter = index; cx.notify(); })))));
+                for (_index, choice) in self
+                    .security
+                    .recommendations
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, choice)| self.security.update_visible(choice))
+                {
+                    controls = controls.child(Label::new(format!("Candidate {} {} — {:?}; constraint {:?}; catalog-only {}; required Rust {}", choice.evidence.candidate.name, choice.evidence.candidate.version, choice.evidence.kind, choice.constraint_compatibility, choice.catalog_only, choice.required_rust.as_ref().map(DiagnosticText::as_str).unwrap_or("unknown"))))
+                        .children(choice.limitations.iter().map(|detail| Label::new(detail.as_str().to_owned())));
+                    #[cfg(feature = "agentic")]
+                    {
+                        controls = controls.child(
                             Button::new(
-                                ("doctor-security-finding-instance", index),
-                                "Inspect affected instance and introducing paths",
+                                ("doctor-security-fix", _index),
+                                "Select this alternative and review exact native repair proposal…",
                             )
                             .disabled(busy || !current)
                             .tab_index(0_isize)
-                            .on_click(cx.listener({
-                                let node = finding.node;
-                                move |this, _, _, cx| {
-                                    this.cancel_repair(cx);
-                                    this.security.selected = Some(node);
-                                    this.security.page = node / 20;
-                                    this.security.metadata = None;
-                                    this.security.recommendations.clear();
-                                    cx.notify();
-                                }
-                            })),
-                        ),
-                );
-            }
-            let filtered = scan
-                .findings
-                .iter()
-                .filter(|finding| self.security.finding_visible(finding))
-                .count();
-            let finding_start = self.security.finding_page.saturating_mul(32);
-            let mut severities = scan
-                .findings
-                .iter()
-                .map(|finding| {
-                    finding
-                        .evidence
-                        .severity
-                        .as_ref()
-                        .map(DiagnosticText::as_str)
-                        .unwrap_or("not provided")
-                        .to_owned()
-                })
-                .collect::<Vec<_>>();
-            severities.sort();
-            severities.dedup();
-            controls = controls
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .flex_wrap()
-                        .child(
-                            Button::new("doctor-security-severity-all", "All severities")
-                                .toggle_state(self.security.severity.is_none())
-                                .tab_index(0_isize)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.security.severity = None;
-                                    this.security.finding_page = 0;
-                                    cx.notify();
-                                })),
-                        )
-                        .children(severities.into_iter().enumerate().map(|(index, severity)| {
-                            Button::new(("doctor-security-severity", index), severity.clone())
-                                .toggle_state(self.security.severity.as_ref() == Some(&severity))
-                                .tab_index(0_isize)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.security.severity = Some(severity.clone());
-                                    this.security.finding_page = 0;
-                                    cx.notify();
-                                }))
-                        })),
-                )
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .child(
-                            Button::new("doctor-security-finding-previous", "Previous findings")
-                                .disabled(self.security.finding_page == 0)
-                                .tab_index(0_isize)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.security.finding_page =
-                                        this.security.finding_page.saturating_sub(1);
-                                    cx.notify();
-                                })),
-                        )
-                        .child(Label::new(format!(
-                            "Findings {}–{} of {filtered}",
-                            finding_start.saturating_add(1).min(filtered),
-                            finding_start.saturating_add(32).min(filtered)
-                        )))
-                        .child(
-                            Button::new("doctor-security-finding-next", "Next findings")
-                                .disabled(finding_start.saturating_add(32) >= filtered)
-                                .tab_index(0_isize)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.security.finding_page =
-                                        this.security.finding_page.saturating_add(1);
-                                    cx.notify();
-                                })),
-                        ),
-                );
-            controls = controls.child(Label::new("Known dependency findings are not proof of application exploitability. Missing paths, unknown versions, stale publication and incomplete graph/data coverage remain explicit."));
-        }
-        if let Some(metadata) = &self.security.metadata {
-            controls = controls.child(Label::new(format!("Catalog response {}: fetched {}; freshness {:?}; coverage {:?}; catalog-only {}.", metadata.body_identity.hex(), metadata.fetched_at, Self::now().ok().and_then(|now| metadata.freshness(now)), metadata.coverage, metadata.query.is_catalog_only())))
-                .children(metadata.limitations.iter().map(|detail| Label::new(detail.as_str().to_owned())))
-                .child(h_flex().gap_2().flex_wrap().children(["All updates", "Advisory fixes", "Constraint compatible", "Potentially breaking", "Unknown compatibility"].into_iter().enumerate().map(|(index, label)| Button::new(("doctor-security-update-filter", index), label).toggle_state(self.security.update_filter == index).tab_index(0_isize)
-                    .on_click(cx.listener(move |this, _, _, cx| { this.security.update_filter = index; cx.notify(); })))));
-            for (_index, choice) in self
-                .security
-                .recommendations
-                .iter()
-                .enumerate()
-                .filter(|(_, choice)| self.security.update_visible(choice))
-            {
-                controls = controls.child(Label::new(format!("Candidate {} {} — {:?}; constraint {:?}; catalog-only {}; required Rust {}", choice.evidence.candidate.name, choice.evidence.candidate.version, choice.evidence.kind, choice.constraint_compatibility, choice.catalog_only, choice.required_rust.as_ref().map(DiagnosticText::as_str).unwrap_or("unknown"))))
-                    .children(choice.limitations.iter().map(|detail| Label::new(detail.as_str().to_owned())));
-                #[cfg(feature = "agentic")]
-                {
-                    controls = controls.child(
-                        Button::new(
-                            ("doctor-security-fix", _index),
-                            "Select this alternative and review exact native repair proposal…",
-                        )
-                        .disabled(busy || !current)
-                        .tab_index(0_isize)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.review_security_fix(Some(_index), window, cx)
-                        }))
-                        .map(|button| {
-                            div()
-                                .debug_selector(move || format!("doctor-security-fix-{_index}"))
-                                .child(button)
-                        }),
-                    );
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.review_security_fix(Some(_index), window, cx)
+                            }))
+                            .map(|button| {
+                                div()
+                                    .debug_selector(move || format!("doctor-security-fix-{_index}"))
+                                    .child(button)
+                            }),
+                        );
+                    }
                 }
             }
-        }
-        #[cfg(feature = "agentic")]
-        {
-            controls = controls.child(Label::new("Replacement requests explicitly select crates.io or Maven Central in the same ecosystem. They are unverified alternatives; availability, API/runtime compatibility and resolution require review and relevant verification. Repository configuration changes require separate review."));
-            if !busy {
-                controls = controls
-                    .child(
-                        div()
-                            .id("doctor-security-replacement-name")
-                            .aria_label("Explicit replacement package")
-                            .child(self.security.replacement_name.clone()),
+            #[cfg(feature = "agentic")]
+            {
+                controls = controls.child(Label::new("Replacement requests explicitly select crates.io or Maven Central in the same ecosystem. They are unverified alternatives; availability, API/runtime compatibility and resolution require review and relevant verification. Repository configuration changes require separate review."));
+                if !busy {
+                    controls = controls
+                        .child(
+                            div()
+                                .id("doctor-security-replacement-name")
+                                .aria_label("Explicit replacement package")
+                                .child(self.security.replacement_name.clone()),
+                        )
+                        .child(
+                            div()
+                                .id("doctor-security-replacement-version")
+                                .aria_label("Exact replacement version")
+                                .child(self.security.replacement_version.clone()),
+                        );
+                }
+                controls = controls.child(
+                    Button::new(
+                        "doctor-security-replacement",
+                        "Select replacement and review native repair proposal…",
                     )
-                    .child(
-                        div()
-                            .id("doctor-security-replacement-version")
-                            .aria_label("Exact replacement version")
-                            .child(self.security.replacement_version.clone()),
-                    );
+                    .disabled(busy || !current || self.security.selected.is_none())
+                    .tab_index(0_isize)
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.review_security_fix(None, window, cx)),
+                    ),
+                );
             }
-            controls = controls.child(
-                Button::new(
-                    "doctor-security-replacement",
-                    "Select replacement and review native repair proposal…",
-                )
-                .disabled(busy || !current || self.security.selected.is_none())
-                .tab_index(0_isize)
-                .on_click(
-                    cx.listener(|this, _, window, cx| this.review_security_fix(None, window, cx)),
-                ),
-            );
+            if self.project_checks {
+                return controls.into_any_element();
+            }
         }
         #[cfg(feature = "jvm-tools")]
         if self.security.kind == SecurityKind::Maven
@@ -3254,6 +3277,31 @@ impl DoctorView {
 
 pub struct DoctorEvidenceUpdated;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SecurityPanel {
+    Inventory,
+    AdvisoryData,
+    Dependency,
+    Verification,
+    History,
+    #[cfg(feature = "agentic")]
+    GitHub,
+}
+
+impl SecurityPanel {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Inventory => "Dependency inventory",
+            Self::AdvisoryData => "Advisory data",
+            Self::Dependency => "Dependency actions",
+            Self::Verification => "Repair verification",
+            Self::History => "Retained history",
+            #[cfg(feature = "agentic")]
+            Self::GitHub => "GitHub security evidence",
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum SecurityFindingTarget {
     Source { report: usize, finding: usize },
@@ -3279,7 +3327,8 @@ pub struct DoctorView {
     project_findings: FindingsTree,
     security_findings: FindingsTree,
     security_targets: std::collections::HashMap<LanguageToolNodeId, SecurityFindingTarget>,
-    security_options_open: bool,
+    security_panel: Option<SecurityPanel>,
+    security_evidence_open: bool,
     security_test_evidence_open: bool,
     security_detail_open: bool,
     findings_wide: bool,
@@ -3743,7 +3792,8 @@ impl DoctorView {
             project_findings: FindingsTree::new(cx.focus_handle()),
             security_findings: FindingsTree::new(cx.focus_handle()),
             security_targets: std::collections::HashMap::new(),
-            security_options_open: false,
+            security_panel: None,
+            security_evidence_open: false,
             security_test_evidence_open: false,
             security_detail_open: true,
             findings_wide: false,
@@ -7219,7 +7269,7 @@ impl DoctorView {
                 };
                 let (updates, progress) = async_channel::bounded(32);
                 if compact_refresh.is_some() {
-                    self.security_options_open = false;
+                    self.security_panel = None;
                 }
                 let selected_project = self.project.clone();
                 let projection = self.security.projection.clone();
@@ -9407,16 +9457,14 @@ impl DoctorView {
             let id = LanguageToolNodeId(format!("dependency-module:{}", scope.unwrap_or(module)));
             targets.insert(id.clone(), SecurityFindingTarget::Module);
             roots.push(node(id, scope.unwrap_or(module).to_owned(),
-                Some(match self.security_advisory_summary(_cx) {
-                    Some(summary) => format!("{summary} · {} resolved", packages.len()),
-                    None => format!("{} resolved", packages.len()),
-                }), IconName::Folder, packages));
+                Some(format!("Dependency inventory · {} resolved", packages.len())), IconName::Folder, packages));
         }
         self.security_targets = targets;
         self.security_findings.replace(roots);
     }
 
     fn security_tree_action(&mut self, action: &TreeAction, window: &mut Window, cx: &mut Context<Self>) {
+        let previous = self.security_findings.selected().cloned();
         let activate = match action {
             TreeAction::Click(id, clicks) => {
                 self.security_findings.select(id.clone());
@@ -9436,21 +9484,63 @@ impl DoctorView {
                 matches!(key, TreeKey::Activate)
             }
         };
+        if previous.as_ref() != self.security_findings.selected() {
+            self.security_evidence_open = false;
+            if self.repair_task.is_none() {
+                self.security_panel = None;
+            }
+        }
         self.security_detail_open = true;
         if activate {
             match self.security_findings.selected().and_then(|id| self.security_targets.get(id)).copied() {
                 Some(SecurityFindingTarget::Source { report, finding }) => self.open_source_finding(report, finding, window, cx),
                 None | Some(SecurityFindingTarget::SourceFile(_)) => self.security_findings.activate_branch(),
-                _ => {}
+                _ => {
+                    self.security_panel = None;
+                    self.security_evidence_open = !self.security_evidence_open;
+                }
             }
         }
         cx.notify();
     }
 
+    fn return_to_security_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.security_panel = None;
+        self.security_evidence_open = false;
+        self.security_test_evidence_open = false;
+        self.security_findings.focus(window, cx);
+        cx.notify();
+    }
+
+    fn security_evidence(
+        &self,
+        evidence: impl IntoElement,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let open = self.security_evidence_open;
+        v_flex().gap_1().min_w_0()
+            .child(Button::new("security-show-evidence", if open { "Hide evidence" } else { "Show evidence" })
+                .size(ButtonSize::Compact).toggle_state(open).tab_index(0_isize)
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.security_evidence_open = !open;
+                    cx.notify();
+                })))
+            .when(open, |panel| panel.child(
+                v_flex().id("security-evidence")
+                    .debug_selector(|| "security-evidence".into())
+                    .role(gpui::Role::Group).aria_label("Selected Security evidence").tab_index(0_isize)
+                    .gap_2().min_w_0()
+                    .child(evidence)
+                    .child(Button::new("security-evidence-return", "Back to findings")
+                        .size(ButtonSize::Compact).tab_index(0_isize)
+                        .on_click(cx.listener(|view, _, window, cx| view.return_to_security_tree(window, cx)))),
+            ))
+    }
+
     fn selected_security_detail(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let selected = self.security_findings.selected()?;
         let target = *self.security_targets.get(selected)?;
-        let detail = v_flex().p_2().gap_1().min_w_0();
+        let detail = v_flex().p_2().gap_2().min_w_0();
         let muted = |text: String| Label::new(text).color(Color::Muted).size(LabelSize::Small);
         Some(match target {
             SecurityFindingTarget::Source { report: report_index, finding: index } => {
@@ -9460,10 +9550,11 @@ impl DoctorView {
                 let recheck_available = self.selected_worktree == Some(report.path.worktree_id)
                     && self.directory(cx).is_some()
                     && self.project.read(cx).is_local();
+                let path = report.path.path.as_std_path();
+                let filename = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
                 detail.child(Label::new(finding.message.clone()).weight(gpui::FontWeight::SEMIBOLD))
-                    .child(muted(format!("{}:{} · {}", report.path.path.as_unix_str(), finding.line,
+                    .child(muted(format!("{filename}:{} · {}", finding.line,
                         if stale { "Stale" } else if report.complete { "Saved-file check" } else { "Partial coverage" })))
-                    .child(muted(finding.rule.clone()))
                     .child(h_flex().gap_1().flex_wrap()
                         .child(Button::new("open-diagnostics-source", "Open source").style(ButtonStyle::Filled)
                             .size(ButtonSize::Compact).disabled(stale).tab_index(0_isize)
@@ -9471,113 +9562,167 @@ impl DoctorView {
                         .child(Button::new("recheck-diagnostics-source", "Recheck")
                             .size(ButtonSize::Compact).disabled(self.is_busy() || !recheck_available).tab_index(0_isize)
                             .on_click(cx.listener(move |this, _, _, cx| this.check_source(Some((report_index, index)), cx)))))
+                    .child(self.security_evidence(v_flex().gap_1()
+                        .child(muted(format!("{}:{}", report.path.path.as_unix_str(), finding.line)))
+                        .child(muted(finding.rule.clone())), cx))
                     .into_any_element()
             }
             SecurityFindingTarget::SourceFile(index) => {
                 let report = self.source_results.get(index)?;
-                let coverage = if self.stale_source_paths.contains(&report.path) {
-                    "Stale"
-                } else if report.complete {
-                    "Completed"
-                } else {
-                    "Partial coverage"
-                };
-                let observed_at = report.observed_at.duration_since(UNIX_EPOCH)
+                let stale = self.stale_source_paths.contains(&report.path);
+                let status = if stale { "Stale" } else if report.complete { "Check complete" } else { "Partial coverage" };
+                let path = report.path.path.as_std_path();
+                let filename = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
+                let observed = report.observed_at.duration_since(UNIX_EPOCH)
                     .map(|duration| Self::timestamp(duration.as_secs()))
                     .unwrap_or_else(|_| "Observation timestamp unavailable".into());
-                detail.child(Label::new(report.path.path.as_unix_str().to_owned()))
-                    .child(muted(format!("{coverage} · {observed_at}")))
+                detail.child(Label::new(filename).weight(gpui::FontWeight::SEMIBOLD))
+                    .child(muted(format!("{status} · {} findings", report.findings.len())))
+                    .child(self.security_evidence(v_flex().gap_1()
+                        .child(muted(report.path.path.as_unix_str().to_owned()))
+                        .child(muted(format!("Checked {observed}"))), cx))
                     .into_any_element()
             }
             SecurityFindingTarget::Imported(index) => {
                 let finding = self.imported_sarif.get(index)?;
-                detail.child(Label::new(finding.message.clone()))
-                    .child(muted(format!("{}:{} · External report", finding.path.display(), finding.line)))
-                    .child(muted(format!("{} · {}", finding.tool, finding.rule)))
+                let filename = finding.path.file_name().unwrap_or(finding.path.as_os_str()).to_string_lossy();
+                detail.child(Label::new(finding.message.clone()).weight(gpui::FontWeight::SEMIBOLD))
+                    .child(muted(format!("{filename}:{} · External report", finding.line)))
+                    .child(self.security_evidence(v_flex().gap_1()
+                        .child(muted(format!("{}:{}", finding.path.display(), finding.line)))
+                        .child(muted(format!("{} · {}", finding.tool, finding.rule))), cx))
                     .into_any_element()
             }
             #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
             SecurityFindingTarget::Module => {
-                let graph = self.security.projection.as_ref()?.graph();
-                let provenance = graph.provenance();
-                detail.child(Label::new("Resolved inventory").weight(gpui::FontWeight::SEMIBOLD))
-                    .child(muted(format!("{:?} coverage · {}", provenance.coverage, Self::timestamp(provenance.observed_at))))
-                    .child(muted(provenance.provider.as_str().to_owned()))
-                    .children(provenance.limitations.iter().map(|limit| muted(limit.as_str().to_owned())))
+                let projection = self.security.projection.as_ref()?;
+                let provenance = projection.graph().provenance();
+                let next = if projection.revalidate(&self.project, cx).is_ok() {
+                    "Select a dependency to inspect its findings."
+                } else {
+                    "Inventory is stale. Review a fresh collection."
+                };
+                detail.child(Label::new("Resolved dependency inventory").weight(gpui::FontWeight::SEMIBOLD))
+                    .child(Label::new(next))
+                    .child(Button::new("security-review-inventory", "Review inventory…")
+                        .size(ButtonSize::Compact).tab_index(0_isize)
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.security_panel = Some(SecurityPanel::Inventory);
+                            cx.notify();
+                        })))
+                    .child(self.security_evidence(v_flex().gap_1()
+                        .child(muted(format!("{:?} coverage · {}", provenance.coverage, Self::timestamp(provenance.observed_at))))
+                        .child(muted(provenance.provider.as_str().to_owned()))
+                        .children(provenance.limitations.iter().map(|limit| muted(limit.as_str().to_owned()))), cx))
                     .into_any_element()
             }
             #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
             SecurityFindingTarget::Dependency(index) => {
-                let graph = self.security.projection.as_ref()?.graph();
+                use crate::doctor_dependencies::{DependencyAdvisoryState, DependencySourceKind};
+                let projection = self.security.projection.as_ref()?;
+                let graph = projection.graph();
                 let package = graph.nodes().get(index)?;
-                let detail = detail.child(Label::new(package.name.clone()).weight(gpui::FontWeight::SEMIBOLD))
-                    .child(muted(format!("{} · {:?} origin", package.version, package.source.kind())));
+                let scan = self.security.scan.as_ref().or(self.security.historical_scan.as_ref());
+                let affected = scan.into_iter().flat_map(|scan| &scan.findings)
+                    .filter(|finding| finding.node == index && finding.evidence.state == DependencyAdvisoryState::KnownAffectedDependency)
+                    .count();
                 #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
-                let detail = detail.when_some(
-                    self.security.scan.as_ref().and_then(|scan| scan.maven_artifact.as_ref())
-                        .filter(|artifact| artifact.node == index),
-                    |detail, artifact| {
-                        let label = if self.advisory_scan_is_stale(cx) {
-                            format!("Stale · {}", artifact.summary())
-                        } else {
-                            artifact.summary()
-                        };
-                        let receipt_id = artifact.receipt.to_string();
-                        detail.child(muted(label)).child(
-                            Button::new("diagnostics-maven-advisory-test-receipt", "View test receipt")
-                                .size(ButtonSize::Compact)
-                                .tab_index(0_isize)
-                                .on_click(move |_, window, cx| {
-                                    window.dispatch_action(Box::new(crate::OpenDoctorReceipt {
-                                        receipt_id: receipt_id.clone(),
-                                    }), cx);
-                                }),
-                        )
-                    },
-                );
-                detail.children(graph.introducing_paths(index).log_err().into_iter()
+                let affected = scan.and_then(|scan| scan.maven_artifact.as_ref())
+                    .filter(|artifact| artifact.node == index)
+                    .map_or(affected, |artifact| affected.max(artifact.identifiers.len()));
+                let origin_uncertain = package.source.kind() == DependencySourceKind::Unknown;
+                let version = if origin_uncertain {
+                    format!("{} · Repository origin unknown", package.version)
+                } else {
+                    package.version.clone()
+                };
+                let state = if affected > 0 {
+                    format!("{affected} affected advisories recorded")
+                } else if scan.is_none() {
+                    "Audit the inventory to check for advisories.".to_owned()
+                } else if origin_uncertain {
+                    "Repository origin is unknown. Advisory applicability may be incomplete.".to_owned()
+                } else {
+                    "No affected advisory recorded for this package".to_owned()
+                };
+                let evidence = v_flex().gap_1()
+                    .child(muted(format!("Origin: {:?} · Configuration: {}", package.source.kind(), package.configuration.hex())))
+                    .children(graph.introducing_paths(index).log_err().into_iter()
                         .flat_map(|paths| paths.paths.into_iter().take(8))
                         .map(|path| muted(path.nodes.iter().filter_map(|index| graph.nodes().get(*index))
-                            .map(|package| package.name.as_str()).collect::<Vec<_>>().join(" › "))))
-                    .child(muted(format!("Configuration {}", package.configuration.hex())))
+                            .map(|package| package.name.as_str()).collect::<Vec<_>>().join(" › "))));
+                #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+                let evidence = evidence.when_some(
+                    scan.and_then(|scan| scan.maven_artifact.as_ref()).filter(|artifact| artifact.node == index),
+                    |evidence, artifact| {
+                        let receipt_id = artifact.receipt.to_string();
+                        evidence.child(muted(artifact.summary()))
+                            .child(self.security_test_receipt(receipt_id))
+                    },
+                );
+                detail.child(Label::new(package.name.clone()).weight(gpui::FontWeight::SEMIBOLD))
+                    .child(muted(version))
+                    .child(Label::new(state).color(if affected > 0 { Color::Warning } else { Color::Default }))
                     .child(self.security_instance_action(index, cx))
+                    .child(self.security_evidence(evidence, cx))
                     .into_any_element()
             }
             #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
             SecurityFindingTarget::Advisory(index) => {
+                use crate::doctor_dependencies::DependencyAdvisoryState;
                 let scan = self.security.scan.as_ref().or(self.security.historical_scan.as_ref())?;
                 let finding = scan.findings.get(index)?;
-                let detail = detail.child(Label::new(finding.evidence.identifier.as_str().to_owned()).weight(gpui::FontWeight::SEMIBOLD));
+                let stale = self.advisory_scan_is_stale(cx);
                 #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
-                let detail = detail.when_some(
-                    scan.maven_artifact.as_ref().filter(|artifact| {
-                        artifact.node == finding.node
-                            && artifact.identifiers.iter().any(|id| id == finding.evidence.identifier.as_str())
-                    }),
-                    |detail, artifact| {
-                        let label = if self.advisory_scan_is_stale(cx) || !artifact.complete {
-                            "Affected version matched the tested JAR · stale or incomplete"
-                        } else {
-                            "Affected version matched the tested JAR"
-                        };
-                        detail.child(Label::new(label).color(Color::Warning)).child(muted(artifact.summary()))
-                    },
-                );
-                detail
-                    .child(muted(format!("{} {} · {:?}", finding.evidence.package.name, finding.evidence.package.version, finding.evidence.state)))
-                    .child(Label::new(format!("Affected: {}", finding.evidence.affected_versions.as_str())))
-                    .child(self.security_instance_action(finding.node, cx))
-                    .child(Label::new(finding.source_url.clone()).color(Color::Muted))
-                    .when(self.advisory_scan_is_stale(cx), |detail| {
-                        detail.child(Label::new("Stale · Audit the current advisory revision").color(Color::Warning))
-                    })
-                    .child(muted(format!("Observed {} · {:?} coverage · download freshness at observation: {:?}",
-                        Self::timestamp(scan.observed_at), scan.coverage, scan.freshness)))
+                let artifact = scan.maven_artifact.as_ref().filter(|artifact| {
+                    artifact.node == finding.node && artifact.identifiers.iter().any(|id| id == finding.evidence.identifier.as_str())
+                });
+                #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+                let affected_by_tested_jar = artifact.is_some_and(|artifact| artifact.complete);
+                #[cfg(not(all(feature = "jvm-tools", target_os = "macos")))]
+                let affected_by_tested_jar = false;
+                let (status, color) = if affected_by_tested_jar {
+                    ("Affected version matched the tested JAR", Color::Warning)
+                } else {
+                    match finding.evidence.state {
+                        DependencyAdvisoryState::KnownAffectedDependency => ("Affected version", Color::Error),
+                        DependencyAdvisoryState::UnverifiedSource => ("Version matches, package origin unverified", Color::Warning),
+                        DependencyAdvisoryState::Withdrawn => ("Advisory withdrawn", Color::Muted),
+                        DependencyAdvisoryState::NotAffectedByThisAdvisory => ("Version outside the affected range", Color::Muted),
+                        DependencyAdvisoryState::Informational => ("Informational advisory", Color::Muted),
+                        _ => ("Advisory applicability is uncertain", Color::Warning),
+                    }
+                };
+                let evidence = v_flex().gap_1()
+                    .child(muted(format!("Affected releases: {}", finding.evidence.affected_versions.as_str())))
+                    .child(muted(finding.source_url.clone()))
+                    .child(muted(format!("Observed {} · {:?} coverage", Self::timestamp(scan.observed_at), scan.coverage)))
                     .child(muted(format!("Graph {} · Advisory {}", scan.graph_revision.hex(), scan.advisory_revision.hex())))
-                    .children(finding.conditions.iter().map(|condition| muted(condition.as_str().to_owned())))
+                    .children(finding.conditions.iter().map(|condition| muted(condition.as_str().to_owned())));
+                #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+                let evidence = evidence.when_some(artifact, |evidence, artifact| {
+                    evidence.child(muted(artifact.summary())).child(self.security_test_receipt(artifact.receipt.to_string()))
+                });
+                detail.child(Label::new(finding.evidence.package.name.clone()).weight(gpui::FontWeight::SEMIBOLD))
+                    .child(muted(format!("{} · {}", finding.evidence.package.version, finding.evidence.identifier.as_str())))
+                    .child(Label::new(if stale { format!("{status} · Stale") } else { status.to_owned() }).color(color))
+                    .child(self.security_instance_action(finding.node, cx))
+                    .child(self.security_evidence(evidence, cx))
                     .into_any_element()
             }
         })
+    }
+
+    #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+    fn security_test_receipt(&self, receipt_id: String) -> Button {
+        Button::new("diagnostics-maven-advisory-test-receipt", "View test receipt")
+            .size(ButtonSize::Compact)
+            .tab_index(0_isize)
+            .on_click(move |_, window, cx| {
+                window.dispatch_action(Box::new(crate::OpenDoctorReceipt {
+                    receipt_id: receipt_id.clone(),
+                }), cx);
+            })
     }
 
     #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
@@ -9586,7 +9731,9 @@ impl DoctorView {
             .size(ButtonSize::Compact).tab_index(0_isize)
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.select_dependency_instance(index);
-                this.security_options_open = true;
+                this.security_panel = Some(SecurityPanel::Dependency);
+                this.security_detail_open = true;
+                this.security_test_evidence_open = false;
                 cx.notify();
             }))
     }
@@ -9663,12 +9810,53 @@ impl DoctorView {
                                 })
                         })
                     };
-                    menu.separator().entry("Security actions and history…", None, move |_, cx| {
+                    let menu = menu.separator()
+                        .entry("Retained history…", None, {
+                            let entity = entity.clone();
+                            move |_, cx| {
+                                entity.update(cx, |view, cx| {
+                                    view.security_panel = Some(SecurityPanel::History);
+                                view.security_detail_open = true;
+                                    view.load_history(cx);
+                                }).log_err();
+                            }
+                        });
+                    #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
+                    let menu = menu
+                        .entry("Dependency inventory…", None, {
+                            let entity = entity.clone();
+                            move |_, cx| { entity.update(cx, |view, cx| {
+                                view.security_panel = Some(SecurityPanel::Inventory);
+                                view.security_detail_open = true;
+                                cx.notify();
+                            }).log_err(); }
+                        })
+                        .entry("Advisory data…", None, {
+                            let entity = entity.clone();
+                            move |_, cx| { entity.update(cx, |view, cx| {
+                                view.security_panel = Some(SecurityPanel::AdvisoryData);
+                                view.security_detail_open = true;
+                                cx.notify();
+                            }).log_err(); }
+                        })
+                        .entry("Repair verification…", None, {
+                            let entity = entity.clone();
+                            move |_, cx| { entity.update(cx, |view, cx| {
+                                view.security_panel = Some(SecurityPanel::Verification);
+                                view.security_detail_open = true;
+                                view.security_test_evidence_open = false;
+                                cx.notify();
+                            }).log_err(); }
+                        });
+                    #[cfg(feature = "agentic")]
+                    let menu = menu.entry("GitHub security evidence…", None, move |_, cx| {
                         entity.update(cx, |view, cx| {
-                            view.security_options_open = true;
+                            view.security_panel = Some(SecurityPanel::GitHub);
+                                view.security_detail_open = true;
                             cx.notify();
                         }).log_err();
-                    })
+                    });
+                    menu
                 }))
             })
     }
@@ -9687,7 +9875,7 @@ impl DoctorView {
 
     #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
     fn security_advisory_summary(&self, cx: &App) -> Option<String> {
-        use crate::doctor_dependencies::DependencyCoverage;
+        use crate::doctor_dependencies::{DependencyAdvisoryState, DependencyCoverage};
         let scan = self.security.scan.as_ref().or(self.security.historical_scan.as_ref())?;
         let coverage = match scan.coverage {
             DependencyCoverage::Complete => "Complete coverage",
@@ -9695,26 +9883,110 @@ impl DoctorView {
             DependencyCoverage::Unavailable => "Coverage unavailable",
             DependencyCoverage::Unsupported => "Unsupported coverage",
         };
-        let count = scan.findings.len();
-        let noun = if count == 1 { "advisory observation" } else { "advisory observations" };
-        let freshness = if self.advisory_scan_is_stale(cx) { " · Stale" } else { "" };
-        Some(format!("{coverage}{freshness} · {count} {noun}"))
-    }
-
-    fn security_overview(&self, _cx: &App) -> Option<&'static str> {
-        #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
-        {
-            if self.security.projection.is_some() {
-                if self.security.scan.is_some() || self.security.historical_scan.is_some() {
-                    return None;
-                }
-                return Some("Dependency audit not run · Inventory available");
-            }
-            if !self.project.read(_cx).is_local() {
-                return Some("Dependency audit unsupported on this host");
+        let mut affected = 0;
+        let mut uncertain = 0;
+        for finding in &scan.findings {
+            let known = finding.evidence.state == DependencyAdvisoryState::KnownAffectedDependency;
+            #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+            let known = known || scan.maven_artifact.as_ref().is_some_and(|artifact| {
+                artifact.complete && artifact.node == finding.node
+                    && artifact.identifiers.iter().any(|id| id == finding.evidence.identifier.as_str())
+            });
+            if known {
+                affected += 1;
+            } else if matches!(
+                finding.evidence.state,
+                DependencyAdvisoryState::UnverifiedSource | DependencyAdvisoryState::UnknownApplicability
+                    | DependencyAdvisoryState::UnknownVersionSemantics
+            ) {
+                uncertain += 1;
             }
         }
-        Some("Dependency audit not run")
+        let freshness = if self.advisory_scan_is_stale(cx) { " · Stale" } else { "" };
+        let result = if affected == 0 && uncertain == 0 && coverage == "Complete coverage" {
+            "0 affected findings".to_owned()
+        } else {
+            format!("{affected} affected · {uncertain} uncertain")
+        };
+        Some(format!("Audit ran · {result} · {coverage}{freshness}"))
+    }
+
+    fn security_overview(&self, _cx: &App) -> String {
+        #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
+        {
+            if let Some(summary) = self.security_advisory_summary(_cx) {
+                return summary;
+            }
+            if !self.project.read(_cx).is_local() {
+                return "Audit unsupported on this host".to_owned();
+            }
+            #[cfg(feature = "jvm-tools")]
+            if self.security.kind == SecurityKind::Gradle {
+                return "Audit unsupported for Gradle".to_owned();
+            }
+            if let Some(projection) = &self.security.projection {
+                return if projection.revalidate(&self.project, _cx).is_ok() {
+                    "Audit not run · Inventory ready".to_owned()
+                } else {
+                    "Audit not run · Inventory stale".to_owned()
+                };
+            }
+        }
+        "Audit not run".to_owned()
+    }
+
+    fn security_action_panel(&self, panel: SecurityPanel, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let content = v_flex().gap_2().p_2().min_w_0()
+            .child(h_flex().gap_2().flex_wrap()
+                .child(Label::new(panel.title()).weight(gpui::FontWeight::SEMIBOLD))
+                .child(Button::new("close-security-options", "Back to findings").size(ButtonSize::Compact).tab_index(0_isize)
+                    .on_click(cx.listener(|view, _, window, cx| view.return_to_security_tree(window, cx)))));
+        match panel {
+            SecurityPanel::History => content
+                .child(self.history_controls(cx))
+                .when(self.proposal.is_none() && self.repair_task.is_none(), |content| {
+                    content.child(self.reviewed_action_controls(cx))
+                }),
+            #[cfg(feature = "agentic")]
+            SecurityPanel::GitHub => content.child(self.github_controls(cx)),
+            _ => {
+                #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
+                {
+                    let tests = matches!(panel, SecurityPanel::Dependency | SecurityPanel::Verification);
+                    content.when(tests, |content| content.child(self.investigation_controls(true, cx)))
+                        .when(!tests || !self.security_test_evidence_open, |content| {
+                            content.child(self.security_controls(cx))
+                        })
+                }
+                #[cfg(not(any(feature = "rust-tools", feature = "jvm-tools")))]
+                content
+            }
+        }
+        .into_any_element()
+    }
+
+    #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
+    fn security_operation_notice(&self) -> Option<(String, SecurityPanel)> {
+        use crate::{doctor::DoctorRepairPhase, doctor_dependencies::AdvisoryRefreshRequest};
+        let result = self.owner_result.as_ref()?;
+        match result {
+            OwnerRepair::Dependency(review) if self.security.projection.is_none() => {
+                let reason = review.operation_detail()?.as_str();
+                Some((format!("Inventory collection: {reason}"), SecurityPanel::Inventory))
+            }
+            OwnerRepair::Advisory(review) if matches!(
+                review.phase(), DoctorRepairPhase::Incomplete | DoctorRepairPhase::Cancelled | DoctorRepairPhase::StillFailing
+            ) => {
+                if matches!(review.action().request(), AdvisoryRefreshRequest::MatchRetained { .. })
+                    && self.security.scan.is_some()
+                {
+                    return None;
+                }
+                let reason = review.operation_detail()?.as_str();
+                Some((reason.to_owned(), SecurityPanel::AdvisoryData))
+            }
+            _ => None,
+        }
     }
 
     fn security_findings_view(&mut self, roots: Vec<(WorktreeId, String)>, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -9722,7 +9994,8 @@ impl DoctorView {
         let busy = self.is_busy();
         let wide = self.findings_wide;
         let entity = cx.weak_entity();
-        let details = self.selected_security_detail(cx);
+        let details = self.security_panel.map(|panel| self.security_action_panel(panel, cx))
+            .or_else(|| self.selected_security_detail(cx));
         let details_open = self.security_detail_open;
         let has_details = details.is_some();
         let tree = self.security_findings.render("Security findings", LanguageToolTreeOptions::default(),
@@ -9730,6 +10003,9 @@ impl DoctorView {
         let scope_name = roots.iter().find(|(id, _)| Some(*id) == self.selected_worktree)
             .map(|(_, name)| name.clone()).unwrap_or_else(|| "Select a worktree".into());
         let overview = self.security_overview(cx);
+        #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
+        let inventory_current = self.security.projection.as_ref()
+            .is_some_and(|projection| projection.revalidate(&self.project, cx).is_ok());
         let source_supported = self.project.read(cx).is_local() && project::project_diagnostics::source_check_available();
         let security_toolbar = h_flex().w_full().min_w_0().flex_wrap().flex_shrink_0().gap_1().px_2().py_1()
             .when(roots.len() <= 1, |bar| bar.child(Label::new(scope_name).weight(gpui::FontWeight::SEMIBOLD)))
@@ -9740,9 +10016,7 @@ impl DoctorView {
                         if Some(id) != view.selected_worktree { view.select_worktree(id, cx); }
                     }))
             })))
-            .when_some(overview, |bar, overview| {
-                bar.child(Label::new(overview).size(LabelSize::Small).color(Color::Muted))
-            })
+            .child(Label::new(overview).size(LabelSize::Small).color(Color::Muted))
             .child(h_flex().flex_1())
             .when(self.report.is_none(), |bar| bar.child(
                 Button::new("security-collect-readiness", "Collect project checks")
@@ -9753,12 +10027,25 @@ impl DoctorView {
                 .size(ButtonSize::Compact).disabled(busy || !source_supported || self.selected_worktree.is_none())
                 .tab_index(0_isize).on_click(cx.listener(|view, _, _, cx| view.check_source(None, cx))));
         #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
-        let security_toolbar = security_toolbar.child(
+        let security_toolbar = security_toolbar
+            .when(self.report.is_some() && self.project.read(cx).is_local()
+                && !inventory_current,
+                |bar| bar.child(Button::new("security-open-inventory", "Review inventory…")
+                    .size(ButtonSize::Compact).disabled(busy).tab_index(0_isize)
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.security_panel = Some(SecurityPanel::Inventory);
+                        view.security_detail_open = true;
+                        cx.notify();
+                    }))))
+            .child(
             Button::new("doctor-security-scan", "Audit dependencies").style(ButtonStyle::Filled)
-                .size(ButtonSize::Compact).disabled(busy || self.security.projection.is_none()).tab_index(0_isize)
+                .size(ButtonSize::Compact).disabled(busy || !inventory_current).tab_index(0_isize)
                 .on_click(cx.listener(|view, _, window, cx| view.review_security(SecurityAction::Scan, window, cx)))
         );
         let security_toolbar = security_toolbar.child(self.security_actions(cx));
+        #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
+        let notice = (!busy).then(|| self.security_operation_notice()).flatten();
+        let visible_rows = self.security_findings.visible_row_count();
         v_flex().size_full().min_h_0().min_w_0()
             .on_children_prepainted(move |bounds, window, cx| {
                 let Some(bar) = bounds.first() else { return };
@@ -9774,6 +10061,12 @@ impl DoctorView {
                 }
             })
             .id("project-security").track_focus(&self.focus_handle)
+            .when(self.security_evidence_open || self.security_panel.is_some(), |view| {
+                view.key_context("ProjectDiagnosticsSecurityEvidence")
+                    .on_action(cx.listener(|view, _: &crate::DismissSecurityEvidence, window, cx| {
+                        view.return_to_security_tree(window, cx);
+                    }))
+            })
             .child(security_toolbar)
             .when(self.repair_task.is_some() || self.source_task.is_some() || self.collection.is_some(), |view| {
                 let status = if self.repair_task.is_some() {
@@ -9800,16 +10093,26 @@ impl DoctorView {
             .when(self.repair_task.is_none() && self.source_task.is_none(), |view| {
                 view.when_some(self.source_status.as_ref(), |view, status| {
                     view.child(Label::new(format!("Source · {status}")).size(LabelSize::Small).color(Color::Muted))
-                }).when_some(self.owner_result.as_ref(), |view, result| {
-                    #[cfg(feature = "jvm-tools")]
-                    if let OwnerRepair::Advisory(review) = result
-                        && matches!(review.action().request(), crate::doctor_dependencies::AdvisoryRefreshRequest::MavenArchiveReference(_))
-                        && matches!(review.phase(), crate::doctor::DoctorRepairPhase::Verified)
-                    {
-                        return view.child(Label::new("Maven Central JAR reference available").size(LabelSize::Small).color(Color::Muted));
-                    }
-                    view.child(Label::new(format!("Last reviewed operation · {:?}", result.phase())).size(LabelSize::Small).color(Color::Muted))
                 })
+            })
+            .map(|view| {
+                #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
+                let view = view.when_some(notice, |view, (reason, panel)| {
+                    view.child(h_flex().gap_2().px_2().py_1().min_w_0()
+                        .child(div().id("security-operation-notice").flex_1().min_w_0()
+                            .tooltip(ui::Tooltip::text(reason.clone()))
+                            .child(Label::new(reason).size(LabelSize::Small).color(Color::Warning).truncate()))
+                        .child(Button::new("security-operation-next", match panel {
+                            SecurityPanel::Inventory => "Review inventory…",
+                            _ => "Review advisory data…",
+                        }).size(ButtonSize::Compact).tab_index(0_isize)
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.security_panel = Some(panel);
+                                view.security_detail_open = true;
+                                cx.notify();
+                            }))))
+                });
+                view
             })
             .when_some(self.error.as_ref(), |view, error| view.child(Label::new(error.as_str().to_owned()).color(Color::Error)))
             .when_some(self.sarif_status.as_ref(), |view, status| view.child(Label::new(status.clone()).size(LabelSize::Small).color(Color::Muted)))
@@ -9819,7 +10122,14 @@ impl DoctorView {
             ))
             .child(
                 v_flex().flex_1().min_h_0().when(wide, |body| body.flex_row())
-                    .child(v_flex().flex_1().min_h_0().min_w_0().child(tree))
+                    .child(v_flex().flex_1().min_h_0().min_w_0()
+                        .when(!wide && has_details && details_open, |tree_pane| {
+                            tree_pane.flex_none().h(gpui::rems((visible_rows.clamp(1, 10) as f32 + 1.) * 1.55))
+                        })
+                        .child(div().px_2().py_1().child(
+                            Label::new("Security findings").size(LabelSize::Small).weight(gpui::FontWeight::SEMIBOLD),
+                        ))
+                        .child(tree))
                     .when(has_details && !wide, |body| {
                         body.child(Button::new("toggle-security-detail", if details_open { "Hide details" } else { "Show details" })
                             .size(ButtonSize::Compact).tab_index(0_isize)
@@ -9829,39 +10139,13 @@ impl DoctorView {
                             })))
                     })
                     .when_some(details.filter(|_| wide || details_open), |body, details| {
-                        body.child(v_flex().id("security-finding-detail").overflow_y_scroll().min_h_0().min_w_0()
+                        body.child(v_flex().id("security-finding-detail")
+                            .overflow_y_scroll().min_h_0().min_w_0()
                             .when(wide, |pane| pane.w(gpui::relative(0.43)).border_l_1())
-                            .when(!wide, |pane| pane.max_h(gpui::px(260.)).border_t_1())
+                            .when(!wide, |pane| pane.flex_1().border_t_1())
                             .border_color(cx.theme().colors().border).child(details))
                     }),
             )
-            .when(self.security_options_open, |view| {
-                let options = v_flex()
-                    .id(if self.security_test_evidence_open { "security-dependency-test-evidence" } else { "security-secondary-actions" })
-                    .max_h(gpui::px(if self.security_test_evidence_open { 430. } else { 285. }))
-                    .overflow_y_scroll().min_w_0().gap_2().p_2().border_t_1().border_color(cx.theme().colors().border)
-                    .child(Button::new("close-security-options", "Back to findings").size(ButtonSize::Compact).tab_index(0_isize)
-                        .on_click(cx.listener(|view, _, window, cx| {
-                            view.security_options_open = false;
-                            view.security_findings.focus(window, cx);
-                            cx.notify();
-                        })));
-                #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
-                let options = options.child(self.investigation_controls(true, cx));
-                let options = options.when(!self.security_test_evidence_open, |options| {
-                    #[cfg(feature = "agentic")]
-                    let options = options.child(self.github_controls(cx));
-                    let options = options
-                        .when(self.proposal.is_none() && self.repair_task.is_none(), |options| {
-                            options.child(self.reviewed_action_controls(cx))
-                        })
-                        .child(self.history_controls(cx));
-                    #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
-                    let options = options.child(self.security_controls(cx));
-                    options
-                });
-                view.child(options)
-            })
             .into_any_element()
     }
 }
@@ -11300,7 +11584,7 @@ mod tests {
         {
             assert!(visual.debug_bounds("doctor-github-open").is_none());
             view.update(&mut visual, |view, cx| {
-                view.security_options_open = true;
+                view.security_panel = Some(SecurityPanel::GitHub);
                 cx.notify();
             });
             visual.refresh().expect("Render secondary Security controls");
@@ -11329,7 +11613,7 @@ mod tests {
         view.update_in(&mut visual, |view, _, cx| {
             view.project_checks = true;
             view.show_security = true;
-            view.security_options_open = true;
+            view.security_panel = Some(SecurityPanel::Dependency);
             view.investigation.scope = DoctorInvestigationScope::Development;
             view.investigation.problem = DoctorInvestigationProblem::Dependencies;
             cx.notify();
@@ -11348,6 +11632,53 @@ mod tests {
         click_investigation_control(&view, &mut visual, "doctor-investigation-form");
         assert!(!view.read_with(&visual, |view, _| view.security_test_evidence_open));
         assert!(visual.debug_bounds("doctor-investigation-target").is_none());
+    }
+
+    #[gpui::test]
+    async fn diagnostics_security_keyboard_evidence_returns_to_the_same_finding(
+        cx: &mut TestAppContext,
+    ) {
+        use project::project_diagnostics_sarif::ImportedFinding;
+        let (view, mut visual, _, _) = restart_ui(cx).await;
+        view.update_in(&mut visual, |view, window, cx| {
+            view.project_checks = true;
+            view.show_security = true;
+            view.imported_sarif = vec![ImportedFinding {
+                tool: "Local fixture".into(),
+                rule: "unchecked-input".into(),
+                path: "sample/input.rs".into(),
+                line: 14,
+                message: "Check the selected input".into(),
+            }];
+            view.security_findings.focus(window, cx);
+            cx.notify();
+        });
+        visual.refresh().expect("Render the Security findings tree");
+        visual.simulate_keystrokes("home down");
+        visual.run_until_parked();
+        let selected = view.read_with(&visual, |view, _| {
+            let selected = view.security_findings.selected().expect("Selected finding");
+            assert!(matches!(view.security_targets.get(selected), Some(SecurityFindingTarget::Imported(0))));
+            selected.clone()
+        });
+        visual.simulate_keystrokes("enter");
+        visual.run_until_parked();
+        assert!(view.read_with(&visual, |view, _| view.security_evidence_open));
+        assert!(visual.debug_bounds("security-evidence").is_some());
+        visual.simulate_keystrokes("enter");
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("security-evidence").is_none());
+        visual.simulate_keystrokes("enter");
+        visual.run_until_parked();
+        visual.simulate_keystrokes("escape");
+        visual.run_until_parked();
+        view.update_in(&mut visual, |view, window, cx| {
+            assert!(!view.security_evidence_open);
+            assert!(view.security_findings.focus_handle().is_focused(window));
+            view.rebuild_security_findings(cx);
+            assert_eq!(view.security_findings.selected(), Some(&selected));
+            assert_eq!(view.security_findings.visible_row_count(), 2);
+        });
     }
 
     #[cfg(feature = "jvm-tools")]
@@ -11377,7 +11708,7 @@ mod tests {
             view.project_checks = true;
             view.show_security = true;
             view.security.open = true;
-            view.security_options_open = true;
+            view.security_panel = Some(SecurityPanel::Inventory);
             view.security.kind = SecurityKind::Maven;
             view.select_audit_scope(module, None, cx);
             view.security.output.update(cx, |editor, cx| {

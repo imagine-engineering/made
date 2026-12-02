@@ -40,7 +40,7 @@ than 24 hours is stale. The offline host cache expires after 30 days and is
 capped at 256 MiB.
 
 For supplemental repository evidence, choose **More security actions →
-Security actions and history… → Optional GitHub security evidence**. Select an
+GitHub security evidence…**. Select an
 existing credential and the sources you want to read, then review the exact
 requests before approving. The result identifies the repository, checkout
 relevance, coverage, and freshness. The local dependency audit remains

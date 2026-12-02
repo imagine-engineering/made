@@ -48,6 +48,10 @@ impl FindingsTree {
         self.replace(Vec::new());
     }
 
+    pub(crate) fn visible_row_count(&self) -> usize {
+        self.host.visible_rows().len()
+    }
+
     pub(crate) fn selected(&self) -> Option<&LanguageToolNodeId> {
         self.host.selected()
     }

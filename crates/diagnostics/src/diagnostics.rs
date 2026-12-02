@@ -69,7 +69,9 @@ actions!(
         /// Toggles the display of warning-level diagnostics.
         ToggleWarnings,
         /// Toggles automatic refresh of diagnostics.
-        ToggleDiagnosticsRefresh
+        ToggleDiagnosticsRefresh,
+        /// Returns keyboard focus from Security evidence to the selected finding.
+        DismissSecurityEvidence
     ]
 );
 
@@ -125,6 +127,11 @@ pub(crate) struct IncludeWarnings(bool);
 impl Global for IncludeWarnings {}
 
 pub fn init(cx: &mut App) {
+    cx.bind_keys([gpui::KeyBinding::new(
+        "escape",
+        DismissSecurityEvidence,
+        Some("ProjectDiagnosticsSecurityEvidence"),
+    )]);
     editor::set_diagnostic_renderer(diagnostic_renderer::DiagnosticRenderer {}, cx);
     cx.observe_new(ProjectDiagnosticsEditor::register).detach();
     #[cfg(any(test, feature = "test-support"))]
