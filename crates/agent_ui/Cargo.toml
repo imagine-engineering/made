@@ -13,7 +13,6 @@ path = "src/agent_ui.rs"
 doctest = false
 
 [features]
-doctor-dependency-test = ["test-support", "diagnostics/agentic", "diagnostics/rust-tools", "diagnostics/jvm-tools"]
 test-support = [
     "diagnostics/test-support",
     "acp_thread/test-support",
@@ -134,7 +133,6 @@ buffer_diff = { workspace = true, features = ["test-support"] }
 client = { workspace = true, features = ["test-support"] }
 clock = { workspace = true, features = ["test-support"] }
 db = { workspace = true, features = ["test-support"] }
-diagnostics = { workspace = true, features = ["test-support", "agentic"] }
 editor = { workspace = true, features = ["test-support"] }
 eval_utils.workspace = true
 gpui = { workspace = true, "features" = ["test-support"] }

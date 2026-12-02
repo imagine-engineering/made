@@ -32,13 +32,9 @@ assert zed["target"]["cfg(target_os = \"linux\")"]["dependencies"]["native_task_
 assert all("dep:native_task_helper" not in zed["features"][feature] for feature in ["default", "sim", "jvm-tools"])
 assert diagnostics["features"]["default"] == []
 assert "project/rust-tests" in diagnostics["features"]["rust-tools"]
-assert agent_ui["dev-dependencies"]["diagnostics"]["features"] == ["test-support", "agentic"], (
-    "AgentUI Doctor fixtures require the canonical agent probe, without Rust/JVM tooling"
-)
 assert not set(agent_ui["dependencies"]["diagnostics"].get("features", [])) & {
     "agentic", "rust-tools", "jvm-tools"
-}, "Doctor fixture features must not become ordinary AgentUI dependencies"
-assert "diagnostics/rust-tools" in agent_ui["features"]["doctor-dependency-test"]
+}, "Agent UI must not enable optional Diagnostics tooling"
 assert zed["dependencies"]["cargo_ui"].get("optional") is True
 assert zed["dependencies"]["graphics_ui"].get("optional") is True
 assert "dep:graphics_ui" in zed["features"]["sim"]
@@ -128,7 +124,6 @@ terminal_coverage_tree=$(cargo tree --locked -p terminal_view --no-default-featu
 diagnostics_tree=$(cargo tree --locked -p diagnostics --no-default-features -e normal --prefix none)
 language_tools_tree=$(cargo tree --locked -p language_tools -e normal --prefix none)
 agent_ui_test_tree=$(cargo tree --locked -p agent_ui --no-default-features -e normal,dev --prefix none)
-doctor_dependency_test_tree=$(cargo tree --locked -p agent_ui --no-default-features --features doctor-dependency-test -e normal,dev --prefix none)
 
 for tree in "$zed_tree" "$zed_default_tree" "$remote_tree" "$project_tree" "$terminal_tree" "$terminal_coverage_tree" "$diagnostics_tree" "$agent_ui_test_tree"; do
     if printf '%s\n' "$tree" | grep -E '^(cargo_ui|cargo_metadata)[[:space:]]' >/dev/null; then
@@ -137,11 +132,6 @@ for tree in "$zed_tree" "$zed_default_tree" "$remote_tree" "$project_tree" "$ter
         exit 1
     fi
 done
-
-if ! printf '%s\n' "$doctor_dependency_test_tree" | grep -E '^cargo_metadata[[:space:]]' >/dev/null; then
-    printf '%s\n' "explicit Doctor dependency test graph misses its Cargo owner" >&2
-    exit 1
-fi
 
 if printf '%s\n' "$language_tools_tree" | grep -E '^(cargo_ui|cargo_metadata)[[:space:]]' >/dev/null; then
     printf '%s\n' "language_tools dependency graph contains Cargo tooling dependencies" >&2

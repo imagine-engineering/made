@@ -1,5 +1,4 @@
 use anyhow::{Result, ensure};
-use gpui::TaskExt as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt::Write as _;
 
@@ -154,7 +153,8 @@ pub struct DoctorCheck {
 }
 
 impl DoctorCheck {
-    pub(crate) fn scope(&self) -> DoctorInvestigationScope {
+    #[cfg(test)]
+    fn scope(&self) -> DoctorInvestigationScope {
         let identifier = self.id.as_str();
         if identifier.starts_with("rust.")
             || identifier.starts_with("jvm.")
@@ -177,7 +177,8 @@ impl DoctorCheck {
         }
     }
 
-    pub(crate) fn priority(&self) -> u8 {
+    #[cfg(test)]
+    fn priority(&self) -> u8 {
         if self.historical {
             return 3;
         }
@@ -192,7 +193,8 @@ impl DoctorCheck {
         }
     }
 
-    pub(crate) fn evidence_source(&self) -> &'static str {
+    #[cfg(test)]
+    fn evidence_source(&self) -> &'static str {
         let identifier = self.id.as_str();
         if identifier == "project.authority" {
             "Project trust and execution-host owner"
@@ -222,7 +224,8 @@ impl DoctorCheck {
         }
     }
 
-    pub(crate) fn next_step(&self) -> &str {
+    #[cfg(test)]
+    fn next_step(&self) -> &str {
         if self.historical {
             return "Collect checks again for the current inputs. This retained observation cannot establish current health.";
         }
@@ -4795,142 +4798,6 @@ impl<Action> DoctorRepairReview<Action> {
     }
 }
 
-pub struct DoctorNativeRepairResult {
-    pub session_id: Option<String>,
-    pub outcome: DoctorRepairOperationOutcome,
-    pub detail: DiagnosticText,
-}
-
-pub struct DoctorNativeRepairRequest {
-    origin: gpui::WeakEntity<crate::doctor_view::DoctorView>,
-    pub workspace: gpui::WeakEntity<workspace::Workspace>,
-    pub window: gpui::AnyWindowHandle,
-    pub project: gpui::Entity<project::Project>,
-    pub directory: project::ProjectPath,
-    pub prompt: String,
-    pub provider: String,
-    pub model: String,
-    pub cancelled: async_channel::Receiver<()>,
-    authority: Box<dyn Fn(&gpui::App) -> Result<()>>,
-    prompt_admission: Box<dyn Fn(&gpui::App) -> Result<()>>,
-    history: DoctorHistoryStore,
-    product: DoctorProduct,
-    receipt: uuid::Uuid,
-    claimed: std::cell::Cell<bool>,
-    completion: std::cell::RefCell<
-        Option<futures::channel::oneshot::Sender<Result<DoctorNativeRepairResult>>>,
-    >,
-}
-
-impl DoctorNativeRepairRequest {
-    #[cfg(feature = "agentic")]
-    pub(crate) fn new(
-        origin: gpui::WeakEntity<crate::doctor_view::DoctorView>,
-        workspace: gpui::WeakEntity<workspace::Workspace>,
-        window: gpui::AnyWindowHandle,
-        project: gpui::Entity<project::Project>,
-        directory: project::ProjectPath,
-        action: crate::doctor_agent::DoctorNativeRepairAction,
-        binding: DoctorRepairBinding,
-        history: DoctorHistoryStore,
-        product: DoctorProduct,
-        receipt: uuid::Uuid,
-        cancelled: async_channel::Receiver<()>,
-        completion: futures::channel::oneshot::Sender<Result<DoctorNativeRepairResult>>,
-    ) -> Self {
-        let owner = project.clone();
-        let scope = directory.clone();
-        let prompt_action = action.clone();
-        Self {
-            prompt_admission: Box::new(move |cx| prompt_action.mark_prompt_submitted(cx)),
-            origin,
-            workspace,
-            window,
-            project,
-            directory,
-            prompt: action.prompt().to_owned(),
-            provider: action.provider(),
-            model: action.model(),
-            authority: Box::new(move |cx| {
-                action.revalidate(cx)?;
-                ensure!(
-                    project_repair_binding(&owner, scope.clone(), binding.generation, cx)?
-                        == binding,
-                    "Reviewed native repair project, host, permissions or settings changed"
-                );
-                ensure!(
-                    !owner.read(cx).is_isolated_recipe_test(),
-                    "Isolated recipe tests cannot launch Doctor repair sessions"
-                );
-                Ok(())
-            }),
-            cancelled,
-            history,
-            product,
-            receipt,
-            claimed: std::cell::Cell::new(false),
-            completion: std::cell::RefCell::new(Some(completion)),
-        }
-    }
-
-    pub fn revalidate(&self, cx: &gpui::App) -> Result<()> {
-        ensure!(
-            !self.cancelled.is_closed() && self.cancelled.is_empty(),
-            "Doctor repair cancelled; no new work is authorized"
-        );
-        (self.authority)(cx)
-    }
-
-    pub fn mark_prompt_submitted(&self, cx: &gpui::App) -> Result<()> {
-        self.revalidate(cx)?;
-        (self.prompt_admission)(cx)
-    }
-
-    pub async fn record_session(
-        &self,
-        session: &str,
-        now: u64,
-        cx: &mut gpui::AsyncApp,
-    ) -> Result<()> {
-        self.history
-            .link_native_session(self.product, self.receipt, session, now)
-            .await?;
-        self.origin.update(cx, |view, cx| {
-            #[cfg(feature = "agentic")]
-            view.native_session_available(session, cx);
-            #[cfg(not(feature = "agentic"))]
-            {
-                let _ = view;
-                cx.notify();
-            }
-        })?;
-        Ok(())
-    }
-
-    pub fn claim(&self) -> bool {
-        !self.claimed.replace(true)
-    }
-
-    pub fn complete(&self, result: Result<DoctorNativeRepairResult>, cx: &mut gpui::App) {
-        if let Some(completion) = self.completion.borrow_mut().take()
-            && let Err(unobserved) = completion.send(result)
-        {
-            let history = self.history.clone();
-            let product = self.product;
-            let receipt = self.receipt;
-            cx.spawn(async move |_| {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)?
-                    .as_secs();
-                history
-                    .finish_unobserved_native_session(product, receipt, unobserved, now)
-                    .await
-            })
-            .detach_and_log_err(cx);
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DoctorProjectHandoff {
     Settings,
@@ -5133,9 +5000,6 @@ pub struct DoctorRemoteRestartAction {
 }
 
 impl DoctorRemoteRestartAction {
-    pub(crate) fn requesting_item(&self) -> Option<gpui::EntityId> {
-        self.requesting_item
-    }
     pub fn server_instance(&self) -> &str {
         &self.server.instance
     }
@@ -5929,76 +5793,6 @@ impl DoctorHistoryStore {
         .await
     }
 
-    async fn link_native_session(
-        &self,
-        product: DoctorProduct,
-        receipt: uuid::Uuid,
-        session: &str,
-        now: u64,
-    ) -> Result<()> {
-        ensure!(
-            !session.is_empty() && session.len() <= 4096 && !session.chars().any(char::is_control),
-            "Native session identity is invalid"
-        );
-        let session = DiagnosticText::new(session);
-        self.update(product, now, |snapshot| {
-            let record = snapshot
-                .records
-                .iter_mut()
-                .find(|record| record.id == receipt)
-                .ok_or_else(|| anyhow::anyhow!("Native repair receipt is unavailable"))?;
-            ensure!(
-                record.outcome.is_active(),
-                "Native repair receipt is no longer active"
-            );
-            ensure!(
-                record
-                    .session_id
-                    .as_ref()
-                    .is_none_or(|previous| previous == &session),
-                "Native repair receipt already belongs to another session"
-            );
-            record.session_id = Some(session);
-            record.updated_at = now.max(record.updated_at);
-            Ok(())
-        })
-        .await
-    }
-
-    async fn finish_unobserved_native_session(
-        &self,
-        product: DoctorProduct,
-        receipt: uuid::Uuid,
-        result: Result<DoctorNativeRepairResult>,
-        now: u64,
-    ) -> Result<()> {
-        self.update(product, now, |snapshot| {
-            let record = snapshot.records.iter_mut().find(|record| record.id == receipt)
-                .ok_or_else(|| anyhow::anyhow!("Native repair receipt is unavailable"))?;
-            if !record.outcome.is_active() {
-                return Ok(());
-            }
-            let (outcome, detail) = match result {
-                Ok(result) => {
-                    let outcome = match result.outcome {
-                        DoctorRepairOperationOutcome::Cancelled => ReceiptOutcome::Cancelled,
-                        DoctorRepairOperationOutcome::AwaitingUserAction => ReceiptOutcome::AwaitingUserAction,
-                        DoctorRepairOperationOutcome::Failed | DoctorRepairOperationOutcome::Completed => ReceiptOutcome::Incomplete,
-                    };
-                    (outcome, result.detail)
-                }
-                Err(error) => (ReceiptOutcome::Incomplete, DiagnosticText::new(error.to_string())),
-            };
-            let mut report = DoctorReport::new(record.report.scope.clone(), record.report.generation, now);
-            report.push(DoctorCheck::new("doctor.native.repair.unobserved", "Native repair view closed", CheckOutcome::Untested,
-                &format!("{}. Inspect the retained native session and reached changes; no independent verification was observed and no action will be replayed.", detail.as_str()), now))?;
-            record.report = report;
-            record.outcome = outcome;
-            record.updated_at = now.max(record.updated_at);
-            Ok(())
-        }).await
-    }
-
     pub async fn finish(
         &self,
         product: DoctorProduct,
@@ -6039,37 +5833,8 @@ impl DoctorHistoryStore {
         .await
     }
 
-    pub(crate) async fn delete_reviewed(
-        &self,
-        product: DoctorProduct,
-        expected: &DoctorHistoryRecord,
-        now: u64,
-    ) -> Result<()> {
-        self.update(product, now, |snapshot| {
-            let index = snapshot
-                .records
-                .iter()
-                .position(|record| record.id == expected.id)
-                .ok_or_else(|| anyhow::anyhow!("Doctor history record is unavailable"))?;
-            let current = snapshot
-                .records
-                .get(index)
-                .ok_or_else(|| anyhow::anyhow!("Doctor history record is unavailable"))?;
-            ensure!(
-                !current.outcome.is_active(),
-                "An active Doctor receipt cannot be deleted"
-            );
-            ensure!(
-                serde_json::to_string(current)? == serde_json::to_string(expected)?,
-                "Doctor history record changed after review"
-            );
-            snapshot.records.remove(index);
-            Ok(())
-        })
-        .await
-    }
-
-    pub async fn delete(&self, product: DoctorProduct, id: uuid::Uuid, now: u64) -> Result<()> {
+    #[cfg(test)]
+    async fn delete(&self, product: DoctorProduct, id: uuid::Uuid, now: u64) -> Result<()> {
         self.update(product, now, |snapshot| {
             let index = snapshot
                 .records
@@ -9906,103 +9671,6 @@ pub(crate) mod tests {
         .await
         .expect("Cancelled probe never spawns");
         assert_eq!(result.end, ProbeEnd::Cancelled);
-    }
-
-    #[gpui::test]
-    async fn doctor_native_repair_history_closed_view_preserves_session_without_false_verification()
-    {
-        for operation in [
-            DoctorRepairOperationOutcome::Cancelled,
-            DoctorRepairOperationOutcome::Completed,
-            DoctorRepairOperationOutcome::Failed,
-            DoctorRepairOperationOutcome::AwaitingUserAction,
-        ] {
-            let database = db::AppDatabase::test_new();
-            let store = DoctorHistoryStore::from_database(&database);
-            let receipt = store
-                .record(
-                    DoctorProduct::Copper,
-                    DoctorHistoryRecord::new(
-                        report(),
-                        Some(DiagnosticText::new("Native repair")),
-                        ReceiptOutcome::Running,
-                        10,
-                    ),
-                    10,
-                )
-                .await
-                .expect("Durable approval");
-            store
-                .link_native_session(DoctorProduct::Copper, receipt, "native-session", 11)
-                .await
-                .expect("Session persisted before prompt");
-            store
-                .finish_unobserved_native_session(
-                    DoctorProduct::Copper,
-                    receipt,
-                    Ok(DoctorNativeRepairResult {
-                        session_id: Some("native-session".into()),
-                        outcome: operation,
-                        detail: DiagnosticText::new("API_KEY=never-store-the-secret observed turn"),
-                    }),
-                    12,
-                )
-                .await
-                .expect("Caller closure receipt");
-            let records = store
-                .records(DoctorProduct::Copper, 12)
-                .await
-                .expect("Existing history owner");
-            let record = records.first().expect("Terminal record");
-            assert_eq!(
-                record.session_id.as_ref().map(DiagnosticText::as_str),
-                Some("native-session")
-            );
-            assert_eq!(
-                record.outcome,
-                match operation {
-                    DoctorRepairOperationOutcome::Cancelled => ReceiptOutcome::Cancelled,
-                    DoctorRepairOperationOutcome::AwaitingUserAction =>
-                        ReceiptOutcome::AwaitingUserAction,
-                    _ => ReceiptOutcome::Incomplete,
-                }
-            );
-            assert!(
-                !serde_json::to_string(record)
-                    .expect("Bounded report")
-                    .contains("never-store-the-secret")
-            );
-            store
-                .finish_unobserved_native_session(
-                    DoctorProduct::Copper,
-                    receipt,
-                    Err(anyhow::anyhow!("Repeated reply")),
-                    13,
-                )
-                .await
-                .expect("Repeated reply cannot rewrite terminal outcome");
-            assert_eq!(
-                store
-                    .records(DoctorProduct::Copper, 13)
-                    .await
-                    .expect("Terminal remains")
-                    .first()
-                    .expect("Record")
-                    .outcome,
-                record.outcome
-            );
-            let reopened = DoctorHistoryStore::from_database(&database);
-            assert_eq!(
-                reopened
-                    .records(DoctorProduct::Copper, 14)
-                    .await
-                    .expect("Restart observes terminal receipt without replay")
-                    .first()
-                    .expect("Record")
-                    .outcome,
-                record.outcome
-            );
-        }
     }
 
     #[cfg(feature = "jvm-tools")]

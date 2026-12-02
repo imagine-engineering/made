@@ -362,14 +362,6 @@ actions!(
     ]
 );
 
-/// Opens an existing native session referenced by Doctor history.
-#[derive(Clone, PartialEq, Deserialize, JsonSchema, Action)]
-#[action(namespace = agent)]
-#[serde(deny_unknown_fields)]
-pub struct OpenDoctorSession {
-    pub session_id: String,
-}
-
 /// Action to authorize a tool call with a specific permission option.
 /// This is used by the permission granularity dropdown to authorize tool calls.
 #[derive(Clone, PartialEq, Deserialize, JsonSchema, Action)]
