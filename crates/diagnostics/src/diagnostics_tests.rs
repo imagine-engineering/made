@@ -35,6 +35,41 @@ fn init_logger() {
     zlog::init_test();
 }
 
+#[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
+#[gpui::test]
+async fn dependency_audit_opens_security_when_the_requested_scope_is_gone(cx: &mut TestAppContext) {
+    init_test(cx);
+    let filesystem = FakeFs::new(cx.executor());
+    filesystem.insert_tree(path!("/test"), json!({})).await;
+    let project = Project::test(filesystem, [path!("/test").as_ref()], cx).await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let mut visual = VisualTestContext::from_window(window.into(), cx);
+    let workspace = window
+        .read_with(&visual, |container, _| container.workspace().clone())
+        .expect("Project workspace");
+
+    visual.dispatch_action(OpenDependencyAudit {
+        worktree: u64::MAX,
+        root: String::new(),
+        selection: None,
+    });
+    visual.run_until_parked();
+
+    workspace.read_with(&visual, |workspace, cx| {
+        let diagnostics = workspace
+            .item_of_type::<ProjectDiagnosticsEditor>(cx)
+            .expect("Audit opens Project Diagnostics even if its worktree disappeared");
+        assert_eq!(
+            workspace.active_item(cx).expect("Focused tab").item_id(),
+            diagnostics.entity_id()
+        );
+        let diagnostics = diagnostics.read(cx);
+        assert!(diagnostics.section == DiagnosticsSection::Security);
+        let checks = diagnostics.project_checks.as_ref().expect("Security view");
+        assert!(!checks.read(cx).is_busy());
+    });
+}
+
 #[gpui::test]
 async fn equal_source_ranges_in_diagnostics_keep_distinct_copy_buttons(cx: &mut TestAppContext) {
     init_test(cx);

@@ -581,43 +581,35 @@ impl ProjectDiagnosticsEditor {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
+        let Some(checks) = Self::reveal_section(workspace, DiagnosticsSection::Security, window, cx)
+        else {
+            return;
+        };
         let worktree_id = settings::WorktreeId::from_proto(action.worktree);
-        let Ok(root) = util::rel_path::RelPath::from_unix_str(&action.root) else {
+        let worktree = workspace.project().read(cx).worktree_for_id(worktree_id, cx);
+        let scope = match util::rel_path::RelPath::from_unix_str(&action.root) {
+            Ok(root) if worktree.is_some() => Ok(ProjectPath {
+                worktree_id,
+                path: Arc::from(root),
+            }),
+            Ok(_) => Err("The selected dependency worktree is no longer available."),
+            Err(_) => Err("The selected dependency scope is invalid."),
+        };
+        let result = checks.update(cx, |checks, cx| {
+            let result =
+                scope.map(|root| checks.select_audit_scope(root, action.selection.clone(), cx));
+            checks.focus_selected_finding(window, cx);
+            result
+        });
+        if let Err(message) = result {
             workspace.show_toast(
                 workspace::Toast::new(
                     workspace::notifications::NotificationId::unique::<OpenDependencyAudit>(),
-                    "The selected dependency scope is invalid.",
+                    message,
                 )
                 .autohide(),
                 cx,
             );
-            return;
-        };
-        if workspace
-            .project()
-            .read(cx)
-            .worktree_for_id(worktree_id, cx)
-            .is_none()
-        {
-            workspace.show_toast(
-                workspace::Toast::new(
-                    workspace::notifications::NotificationId::unique::<OpenDependencyAudit>(),
-                    "The selected dependency worktree is no longer available.",
-                )
-                .autohide(),
-                cx,
-            );
-            return;
-        }
-        let root = ProjectPath {
-            worktree_id,
-            path: Arc::from(root),
-        };
-        if let Some(checks) = Self::reveal_section(workspace, DiagnosticsSection::Security, window, cx) {
-            checks.update(cx, |checks, cx| {
-                checks.select_audit_scope(root, action.selection.clone(), cx);
-                checks.focus_selected_finding(window, cx);
-            });
         }
     }
 
