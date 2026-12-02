@@ -1,11 +1,8 @@
 use gh_workflow::{
-    Concurrency, Event, Expression, Job, Level, Permissions, Push, Run, Step, Strategy, Use,
-    Workflow, WorkflowCall, WorkflowDispatch,
+    Concurrency, Expression, Job, Level, Permissions, Run, Step, Strategy, Use, Workflow,
 };
 use indoc::formatdoc;
 use serde_json::{Value, json};
-
-use crate::product_manifest::ProductManifest;
 
 use crate::tasks::workflows::{
     run_bundling::upload_artifact,
@@ -14,36 +11,16 @@ use crate::tasks::workflows::{
         self, CommonPermissionSets, DownloadArtifactStep, IfNoFilesFound, NamedJob, dependant_job,
         named,
     },
-    vars::{self, JobOutput, StepOutput, WorkflowInput, assets},
+    vars::{self, JobOutput, StepOutput, assets},
 };
 
 const CURRENT_ACTION_RUN_URL: &str =
     "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}";
 
-pub(crate) fn release_prepare() -> Workflow {
-    let manifest = ProductManifest::load().expect("product catalog must be valid");
-    let copper = manifest.product("rust").expect("Copper product");
-    let initial_version = copper
-        .initial_version
-        .as_deref()
-        .expect("Copper initial version");
-    let tag = WorkflowInput::string("release_tag", Some(String::new()))
-        .description("Existing catalog tag for draft preparation; leave empty for qualification");
-    let version = WorkflowInput::string("version", Some(initial_version.to_owned()))
-        .description("Exact package version for qualification without a tag");
-    let sign_artifacts = WorkflowInput::bool("sign_artifacts", Some(false)).description(
-        "Sign qualification packages; false builds labelled unsigned CI artifacts only",
-    );
-    let scope = preparation_scope_input();
-    let (prepare, prepared) = prepare_release(initial_version);
+pub(crate) fn release_copper() -> Workflow {
+    let (prepare, prepared) = prepare_release();
     let create_tag = create_release_tag(&prepare, &prepared);
-    let mut preflight = signing_preflight(&prepare, &prepared);
-    preflight.job = preflight
-        .job
-        .needs([prepare.name.clone(), create_tag.name.clone()])
-        .cond(Expression::new(
-            "${{ !cancelled() && needs.prepare_release.result == 'success' && needs.prepare_release.outputs.already_published != 'true' && ((inputs.publish_release_type != '' && needs.create_release_tag.result == 'success') || (inputs.publish_release_type == '' && ((github.event_name == 'push' && github.ref_type == 'tag') || github.event_name == 'workflow_dispatch'))) }}",
-        ));
+    let preflight = signing_preflight(&prepare, &create_tag, &prepared);
     let licenses = release_licenses(&prepare, &prepared);
     let applications = application_builds(&prepare, &prepared, &licenses);
     let remote_servers = remote_server_builds(&prepare, &prepared);
@@ -55,50 +32,10 @@ pub(crate) fn release_prepare() -> Workflow {
         &remote_servers,
     );
     let upload = upload_release(&prepare, &prepared, &packages);
-    let preparation_push = Push::default()
-        .add_tag(format!("{}*", copper.release_tag_prefix))
-        .add_branch("codex/**")
-        .add_branch("main")
-        .add_path(".github/workflows/release_copper.yml")
-        .add_path(".github/workflows/release_prepare.yml")
-        .add_path("tooling/xtask/src/tasks/workflows/release.rs")
-        .add_path("tooling/xtask/src/tasks/release_version.rs")
-        .add_path("products/flavors.toml")
-        .add_path("script/bundle-*")
-        .add_path("script/smoke-product-bundle")
-        .add_path("script/product_release.py")
-        .add_path("script/test_product_release.py")
-        .add_path("script/check-signing-environment")
-        .add_path("script/test-production-signing")
-        .add_path("script/verify-macos-signature")
-        .add_path("script/sign-linux-archive")
-        .add_path("script/lib/macos-signing.sh")
-        .add_path("crates/auto_update_helper/**");
     named::workflow()
-        .name("release_prepare")
-        .on(Event::default()
-            .push(preparation_push)
-            .workflow_dispatch(
-                WorkflowDispatch::default()
-                    .add_input(tag.name, tag.input())
-                    .add_input(version.name, version.input())
-                    .add_input(sign_artifacts.name, sign_artifacts.input())
-                    .add_input(scope.name, scope.input()),
-            )
-            .workflow_call(
-                WorkflowCall::default()
-                    .add_input(tag.name, WorkflowInput::string(tag.name, None).call_input())
-                    .add_input(
-                        "publish_release_type",
-                        WorkflowInput::string("publish_release_type", None).call_input(),
-                    )
-                    .add_input(
-                        "include_unsigned_downloads",
-                        WorkflowInput::bool("include_unsigned_downloads", None).call_input(),
-                    ),
-            ))
+        .name("release_copper")
         .concurrency(
-            Concurrency::new(Expression::new("product-release-${{ github.ref_type == 'tag' && github.ref_name || inputs.release_tag || 'qualification' }}"))
+            Concurrency::new(Expression::new("product-release-${{ inputs.tag }}"))
                 .cancel_in_progress(false),
         )
         .with_minimal_permissions()
@@ -114,10 +51,31 @@ pub(crate) fn release_prepare() -> Workflow {
         .add_job(upload.name, upload.job)
 }
 
-fn preparation_scope_input() -> WorkflowInput {
-    WorkflowInput::string("preparation_scope", Some("full".to_owned())).description(
-        "full (all catalog targets, default) or macos-only (Copper macOS only; explicitly limited draft)",
-    )
+pub(crate) fn release_copper_yaml(workflow: &Workflow) -> anyhow::Result<String> {
+    // gh-workflow's dispatch inputs cannot serialize choice options.
+    let mut workflow = serde_yaml::to_value(workflow)?;
+    workflow["name"] = serde_yaml::Value::from("Release Copper");
+    workflow["on"] = serde_yaml::from_str(indoc::indoc! {"
+        workflow_dispatch:
+          inputs:
+            tag:
+              description: Copper tag (for example, copper-v0.1.2-rc.1 or copper-v0.1.2)
+              required: true
+              type: string
+            release_type:
+              description: Release type
+              required: true
+              type: choice
+              default: prerelease
+              options:
+                - prerelease
+                - stable
+            include_unsigned_downloads:
+              description: Include unsigned Windows and Linux downloads
+              type: boolean
+              default: false
+    "})?;
+    Ok(serde_yaml::to_string(&workflow)?)
 }
 
 fn setup_signing_python() -> Step<Use> {
@@ -129,9 +87,13 @@ fn setup_signing_python() -> Step<Use> {
     .add_with(("python-version", "3.12"))
 }
 
-fn signing_preflight(prepare: &NamedJob, prepared: &PreparedRelease) -> NamedJob {
+fn signing_preflight(
+    prepare: &NamedJob,
+    create_tag: &NamedJob,
+    prepared: &PreparedRelease,
+) -> NamedJob {
     let mut job = Job::default()
-        .needs([prepare.name.clone()])
+        .needs([prepare.name.clone(), create_tag.name.clone()])
         .runs_on("ubuntu-22.04")
         .timeout_minutes(5u32)
         .permissions(Permissions::default().contents(Level::Read))
@@ -195,38 +157,18 @@ struct PreparedRelease {
     controller_sha: JobOutput,
 }
 
-fn prepare_release(initial_version: &str) -> (NamedJob, PreparedRelease) {
+fn prepare_release() -> (NamedJob, PreparedRelease) {
     let resolve = named::bash(indoc::indoc! {r#"
-        if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_TYPE" == tag ]]; then
-            python3 script/product_release.py resolve-tag-push
-        elif [[ -n "$PUBLISH_RELEASE_TYPE" ]]; then
-            options=()
-            if [[ "$INCLUDE_UNSIGNED_DOWNLOADS" == true ]]; then
-                options+=(--include-unsigned-downloads)
-            fi
-            python3 script/product_release.py plan-copper-release --tag "$RELEASE_TAG" --release-type "$PUBLISH_RELEASE_TYPE" "${options[@]}"
-        elif [[ -n "$RELEASE_TAG" ]]; then
-            if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || "$GITHUB_REF" != refs/heads/main ]]; then
-                echo "Draft preparation must be manually dispatched from main" >&2
-                exit 1
-            fi
-            python3 script/product_release.py resolve --tag "$RELEASE_TAG" --preparation-scope "$PREPARATION_SCOPE"
-        else
-            target/debug/xtask release-version --help >/dev/null
-            options=()
-            if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$SIGN_ARTIFACTS" != true ]]; then
-                options+=(--development)
-            fi
-            python3 script/product_release.py contract --version "$VERSION" --commit "$GITHUB_SHA" --preparation-scope "$PREPARATION_SCOPE" "${options[@]}"
+        options=()
+        if [[ "$INCLUDE_UNSIGNED_DOWNLOADS" == true ]]; then
+            options+=(--include-unsigned-downloads)
         fi
+        python3 script/product_release.py plan-copper-release --tag "$RELEASE_TAG" --release-type "$PUBLISH_RELEASE_TYPE" "${options[@]}"
     "#})
     .id("resolve-release")
-    .add_env(("RELEASE_TAG", "${{ inputs.release_tag }}"))
-    .add_env(("PUBLISH_RELEASE_TYPE", "${{ inputs.publish_release_type }}"))
+    .add_env(("RELEASE_TAG", "${{ inputs.tag }}"))
+    .add_env(("PUBLISH_RELEASE_TYPE", "${{ inputs.release_type || 'invalid' }}"))
     .add_env(("INCLUDE_UNSIGNED_DOWNLOADS", "${{ inputs.include_unsigned_downloads }}"))
-    .add_env(("SIGN_ARTIFACTS", "${{ inputs.sign_artifacts }}"))
-    .add_env(("PREPARATION_SCOPE", "${{ inputs.preparation_scope || 'full' }}"))
-    .add_env(("VERSION", format!("${{{{ inputs.version || '{initial_version}' }}}}")))
     .add_env(("RELEASE_GATES", "${{ toJSON(vars) }}"))
     .add_env(("GH_TOKEN", vars::GITHUB_TOKEN));
     let commit_sha = StepOutput::new_unchecked(&resolve, "commit_sha");
@@ -249,21 +191,24 @@ fn prepare_release(initial_version: &str) -> (NamedJob, PreparedRelease) {
                     .actions(Level::Read),
             )
             .add_step(
-                Step::<Use>::from(steps::checkout_repo()
-                    .with_ref("${{ github.event_name == 'push' && github.ref_type == 'tag' && 'refs/heads/main' || github.sha }}")
-                    .with_full_history()
-                    .with_fetch_tags())
-                    .add_with(("persist-credentials", false)),
+                Step::<Use>::from(
+                    steps::checkout_repo()
+                        .with_ref("${{ github.sha }}")
+                        .with_full_history()
+                        .with_fetch_tags(),
+                )
+                .add_with(("persist-credentials", false)),
             )
             .add_step(setup_signing_python())
-            .add_step(named::bash("CARGO_BUILD_JOBS=2 cargo build -p xtask --locked"))
-            .add_step(resolve)
             .add_step(named::bash(
-                "python3 script/check-repository-inputs && python3 script/test-repository-inputs.py && python3 script/test-production-signing && python3 -m unittest discover -s script -p test_product_release.py && cargo test -p xtask --locked",
-            ).if_condition(Expression::new("(github.event_name == 'push' && github.ref_type == 'branch') || (github.event_name == 'workflow_dispatch' && inputs.release_tag == '')")))
+                "CARGO_BUILD_JOBS=2 cargo build -p xtask --locked",
+            ))
+            .add_step(resolve)
             .add_step(
                 generate_release_bundle_plans()
-                    .if_condition(Expression::new("steps.resolve-release.outputs.already_published != 'true'"))
+                    .if_condition(Expression::new(
+                        "steps.resolve-release.outputs.already_published != 'true'",
+                    ))
                     .add_env(("COMMIT_SHA", commit_sha.to_string()))
                     .add_env(("RELEASE_VERSION", version.to_string()))
                     .add_env(("ZED_RELEASE_CHANNEL", channel.to_string())),
@@ -273,7 +218,9 @@ fn prepare_release(initial_version: &str) -> (NamedJob, PreparedRelease) {
                     steps::upload_artifact("release-bundle-plans", "release-bundle-plans")
                         .if_no_files_found(IfNoFilesFound::Error),
                 )
-                .if_condition(Expression::new("steps.resolve-release.outputs.already_published != 'true'")),
+                .if_condition(Expression::new(
+                    "steps.resolve-release.outputs.already_published != 'true'",
+                )),
             )
             .outputs([
                 (commit_sha.name.to_owned(), commit_sha.to_string()),
@@ -282,10 +229,19 @@ fn prepare_release(initial_version: &str) -> (NamedJob, PreparedRelease) {
                 (product.name.to_owned(), product.to_string()),
                 (channel.name.to_owned(), channel.to_string()),
                 (matrix.name.to_owned(), matrix.to_string()),
-                (preparation_scope.name.to_owned(), preparation_scope.to_string()),
+                (
+                    preparation_scope.name.to_owned(),
+                    preparation_scope.to_string(),
+                ),
                 (controller_sha.name.to_owned(), controller_sha.to_string()),
-                (signed_platforms.name.to_owned(), signed_platforms.to_string()),
-                (already_published.name.to_owned(), already_published.to_string()),
+                (
+                    signed_platforms.name.to_owned(),
+                    signed_platforms.to_string(),
+                ),
+                (
+                    already_published.name.to_owned(),
+                    already_published.to_string(),
+                ),
             ]),
     );
     let prepared = PreparedRelease {
@@ -312,7 +268,7 @@ fn verified_release_step(command: &str, prepared: &PreparedRelease) -> Step<Run>
         ))
         .add_env((
             "EXPECTED_RELEASE_TYPE",
-            "${{ inputs.publish_release_type }}",
+            "${{ inputs.release_type || 'invalid' }}",
         ))
         .add_env((
             "EXPECTED_UNSIGNED_DOWNLOADS",
@@ -325,7 +281,7 @@ fn create_release_tag(prepare: &NamedJob, prepared: &PreparedRelease) -> NamedJo
         Job::default()
             .needs([prepare.name.clone()])
             .cond(Expression::new(
-                "inputs.publish_release_type != '' && needs.prepare_release.outputs.already_published != 'true'",
+                "needs.prepare_release.outputs.already_published != 'true'",
             ))
             .runs_on("ubuntu-22.04")
             .timeout_minutes(5u32)
@@ -335,8 +291,10 @@ fn create_release_tag(prepare: &NamedJob, prepared: &PreparedRelease) -> NamedJo
                     .actions(Level::Read),
             )
             .add_step(
-                Step::<Use>::from(steps::checkout_repo().with_ref(prepared.controller_sha.to_string()))
-                    .add_with(("persist-credentials", false)),
+                Step::<Use>::from(
+                    steps::checkout_repo().with_ref(prepared.controller_sha.to_string()),
+                )
+                .add_with(("persist-credentials", false)),
             )
             .add_step(setup_signing_python())
             .add_step(
@@ -1025,9 +983,7 @@ fn upload_release(prepare: &NamedJob, prepared: &PreparedRelease, build: &NamedJ
     named::job(
         Job::default()
             .needs([prepare.name.clone(), build.name.clone()])
-            .cond(Expression::new(
-                "needs.product_builds.result == 'success' && ((github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != ''))",
-            ))
+            .cond(Expression::new("needs.product_builds.result == 'success'"))
             .runs_on("ubuntu-22.04")
             .timeout_minutes(20u32)
             .permissions(
@@ -1036,8 +992,10 @@ fn upload_release(prepare: &NamedJob, prepared: &PreparedRelease, build: &NamedJ
                     .actions(Level::Read),
             )
             .add_step(
-                Step::<Use>::from(steps::checkout_repo().with_ref(prepared.controller_sha.to_string()))
-                    .add_with(("persist-credentials", false)),
+                Step::<Use>::from(
+                    steps::checkout_repo().with_ref(prepared.controller_sha.to_string()),
+                )
+                .add_with(("persist-credentials", false)),
             )
             .add_step(setup_signing_python())
             .add_step(
@@ -1050,11 +1008,12 @@ fn upload_release(prepare: &NamedJob, prepared: &PreparedRelease, build: &NamedJ
                     .add_env(("GH_TOKEN", vars::GITHUB_TOKEN)),
             )
             .add_step(
-                verified_release_step("python3 script/product_release.py draft", prepared)
-                    .add_env((
+                verified_release_step("python3 script/product_release.py draft", prepared).add_env(
+                    (
                         "LINUX_SIGNING_KEY_FINGERPRINT",
                         "${{ secrets.LINUX_SIGNING_KEY_FINGERPRINT }}",
-                    )),
+                    ),
+                ),
             ),
     )
 }
@@ -1064,36 +1023,15 @@ mod release_workflow_tests {
     use super::*;
 
     #[test]
-    fn release_modes_share_the_verified_package_pipeline() -> anyhow::Result<()> {
-        let workflow = serde_json::to_value(release_prepare())?;
-        let events = workflow["on"].as_object().expect("events");
-        assert_eq!(events.len(), 3);
-        assert!(events.get("release").is_none());
-        assert_eq!(events["push"]["tags"], json!(["copper-v*"]));
-        assert!(events["push"].is_object());
-        assert_eq!(
-            events["workflow_dispatch"]["inputs"]
-                .as_object()
-                .expect("inputs")
-                .len(),
-            4
-        );
-        assert!(events["workflow_dispatch"]["inputs"]["release_tag"].is_object());
-        assert_eq!(
-            events["workflow_dispatch"]["inputs"]["preparation_scope"]["default"],
-            "full"
-        );
-        assert_eq!(
-            events["workflow_call"]["inputs"]["publish_release_type"]["required"],
-            true
-        );
+    fn release_copper_runs_the_verified_package_pipeline() -> anyhow::Result<()> {
+        let yaml = release_copper_yaml(&release_copper())?;
+        let workflow: Value = serde_yaml::from_str(&yaml)?;
         let jobs = &workflow["jobs"];
         assert_eq!(jobs.as_object().expect("jobs").len(), 8);
         assert_eq!(
             jobs["upload_release"]["needs"],
             json!(["prepare_release", "product_builds"])
         );
-        let yaml = release_prepare().to_string().expect("yaml");
         for forbidden in [
             "git tag -a",
             "git push",
@@ -1123,8 +1061,8 @@ mod release_workflow_tests {
     }
 
     #[test]
-    fn signing_and_upload_are_gated_by_event_and_job_dependencies() -> anyhow::Result<()> {
-        let workflow = serde_json::to_value(release_prepare())?;
+    fn signing_and_upload_are_gated_by_job_dependencies() -> anyhow::Result<()> {
+        let workflow = serde_json::to_value(release_copper())?;
         let jobs = &workflow["jobs"];
         let prepare = &jobs["prepare_release"];
         assert!(prepare["if"].is_null());
@@ -1137,12 +1075,7 @@ mod release_workflow_tests {
             preflight["needs"],
             json!(["prepare_release", "create_release_tag"])
         );
-        assert!(
-            preflight["if"]
-                .as_str()
-                .expect("signing condition")
-                .contains("workflow_dispatch")
-        );
+        assert!(preflight["if"].is_null());
         for name in ["release_licenses", "remote_server_builds"] {
             assert!(
                 jobs[name]["needs"]
@@ -1159,14 +1092,8 @@ mod release_workflow_tests {
                 .expect("upload condition")
                 .contains("needs.product_builds.result == 'success'")
         );
-        assert!(
-            upload["if"]
-                .as_str()
-                .expect("upload condition")
-                .contains("inputs.release_tag != ''")
-        );
-        let yaml = release_prepare().to_string().expect("yaml");
-        assert!(yaml.contains("product_release.py resolve-tag-push"));
+        let yaml = release_copper_yaml(&release_copper())?;
+        assert!(!yaml.contains("product_release.py resolve-tag-push"));
         assert!(yaml.contains("product_release.py plan-copper-release"));
         assert!(yaml.contains("product_release.py create-copper-tag"));
         assert!(yaml.contains("product_release.py draft"));
@@ -1176,17 +1103,20 @@ mod release_workflow_tests {
             yaml.contains("contains(needs.prepare_release.outputs.signed_platforms, '\"macos\"')")
         );
         assert!(yaml.contains("--signing \"$ZED_PRODUCT_SIGNING\""));
-        assert!(yaml.contains("product_release.py contract"));
-        assert!(yaml.contains("script/test-production-signing"));
+        assert!(!yaml.contains("product_release.py contract"));
         assert!(yaml.contains("persist-credentials: false"));
         Ok(())
     }
 
     #[test]
     fn release_copper_dispatch_exposes_tag_and_release_type() -> anyhow::Result<()> {
-        let workflow: serde_yaml::Value = serde_yaml::from_str(include_str!(
+        let checked_in: serde_yaml::Value = serde_yaml::from_str(include_str!(
             "../../../../../.github/workflows/release_copper.yml"
         ))?;
+        let workflow: serde_yaml::Value =
+            serde_yaml::from_str(&release_copper_yaml(&release_copper())?)?;
+        assert_eq!(workflow, checked_in);
+        assert_eq!(workflow["name"], "Release Copper");
         let events = &workflow["on"];
         assert_eq!(events.as_mapping().map(|events| events.len()), Some(1));
         let inputs = &events["workflow_dispatch"]["inputs"];
@@ -1198,12 +1128,9 @@ mod release_workflow_tests {
         assert_eq!(inputs["release_type"]["options"][1], "stable");
         assert_eq!(inputs["include_unsigned_downloads"]["type"], "boolean");
         assert_eq!(inputs["include_unsigned_downloads"]["default"], false);
-        let release = &workflow["jobs"]["release"];
-        assert_eq!(release["uses"], "./.github/workflows/release_prepare.yml");
-        assert_eq!(release["with"]["release_tag"], "${{ inputs.tag }}");
         assert_eq!(
-            release["with"]["include_unsigned_downloads"],
-            "${{ inputs.include_unsigned_downloads }}"
+            workflow["concurrency"]["group"],
+            "product-release-${{ inputs.tag }}"
         );
         Ok(())
     }

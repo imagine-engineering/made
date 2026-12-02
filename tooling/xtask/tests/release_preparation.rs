@@ -243,18 +243,23 @@ fn existing_annotated_and_lightweight_tags_require_main_ancestry() -> Result<()>
 #[test]
 fn generated_release_workflow_preserves_permission_and_trigger_boundaries() -> Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    for name in ["release", "release_promotion", "release_signing_check"] {
+    for name in [
+        "release",
+        "release_prepare",
+        "release_promotion",
+        "release_signing_check",
+    ] {
         assert!(!root.join(format!(".github/workflows/{name}.yml")).exists());
     }
     let workflow: Value = serde_yaml::from_str(&fs::read_to_string(
-        root.join(".github/workflows/release_prepare.yml"),
+        root.join(".github/workflows/release_copper.yml"),
     )?)?;
-    assert!(workflow["on"]["release"].is_null());
     assert_eq!(
-        workflow["on"]["push"]["tags"],
-        serde_json::json!(["copper-v*"])
+        workflow["on"].as_object().context("release events")?.len(),
+        1
     );
-    assert!(workflow["on"]["workflow_dispatch"]["inputs"]["release_tag"].is_object());
+    assert!(workflow["on"]["workflow_dispatch"]["inputs"]["tag"].is_object());
+    assert_eq!(workflow["permissions"]["contents"], "read");
     for (name, job) in workflow["jobs"].as_object().context("jobs")? {
         assert_eq!(
             job["permissions"]["contents"],
@@ -283,12 +288,6 @@ fn only_release_jobs_have_release_write_permissions() -> Result<()> {
             continue;
         }
         let workflow: Value = serde_yaml::from_str(&fs::read_to_string(&path)?)?;
-        if path
-            .file_name()
-            .is_some_and(|name| name == "release_prepare.yml")
-        {
-            continue;
-        }
         assert_ne!(
             workflow["permissions"]["contents"],
             "write",
@@ -299,10 +298,9 @@ fn only_release_jobs_have_release_write_permissions() -> Result<()> {
             if path
                 .file_name()
                 .is_some_and(|filename| filename == "release_copper.yml")
-                && name == "release"
+                && matches!(name.as_str(), "upload_release" | "create_release_tag")
             {
                 assert_eq!(job["permissions"]["contents"], "write");
-                assert_eq!(job["uses"], "./.github/workflows/release_prepare.yml");
                 continue;
             }
             assert_ne!(

@@ -121,7 +121,9 @@ def main():
             if production:
                 run(["python3", "script/sign-linux-archive", "--verify-only", str(artifact)])
             run(["tar", "-xzf", str(artifact), "-C", str(directory)])
-            application = directory / f"{executable}.app"
+            channel = plan["channel"]
+            suffix = "" if channel == "stable" else f"-{channel}"
+            application = directory / f"{executable}{suffix}.app"
             desktop = application / "share/applications" / f"{plan['bundle_identifier']}.desktop"
             contents = desktop.read_text()
             for entry in [f"Name={plan['display_name']}", f"Exec={executable} %U"]:
