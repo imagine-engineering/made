@@ -71,7 +71,10 @@ The origin of the local JAR and the advisory verification remain separate.
 To recheck a reviewed removal, record its baseline through **Review removal…**,
 make the edit, collect a fresh graph for the same scope, then choose **Verify
 removal**. Verification requires complete resolved coverage and absence of the
-selected coordinate. Partial Maven data leaves this unverified.
+selected coordinate. In Groovy, select the module in **Dependencies** and use
+**Collect offline graph**, then review a fresh Maven selected tree in Diagnostics
+at each revision. The two sources must agree on the selected resolutions.
+Origin and advisory coverage remain separate.
 
 ## Retained history
 

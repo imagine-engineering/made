@@ -2317,6 +2317,19 @@ impl DoctorView {
                 ),
             );
         }
+        #[cfg(feature = "jvm-tools")]
+        if self.security.kind == SecurityKind::Maven
+            && let Some(action) = cx
+                .build_action("groovy_dependencies_panel::ShowMaven", None)
+                .log_err()
+        {
+            controls = controls
+                .child(Label::new("For Maven removal verification, collect the module’s offline graph in Dependencies, then review a fresh selected tree here. Repeat after editing.")
+                    .color(Color::Muted))
+                .child(Button::new("doctor-security-open-dependencies", "Open Dependencies")
+                    .tab_index(0_isize)
+                    .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx)));
+        }
         controls = controls.child(
             Button::new("doctor-review-dependency-removal", "Review removal…")
                 .disabled(busy || !current || self.security.selected.is_none())

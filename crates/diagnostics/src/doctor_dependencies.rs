@@ -354,6 +354,17 @@ impl DependencyGraph {
     }
 
     pub fn introducing_paths(&self, target: usize) -> Result<DependencyIntroducingPaths> {
+        self.introducing_paths_with_coverage(
+            target,
+            self.provenance.coverage == DependencyCoverage::Complete,
+        )
+    }
+
+    fn introducing_paths_with_coverage(
+        &self,
+        target: usize,
+        structure_complete: bool,
+    ) -> Result<DependencyIntroducingPaths> {
         ensure!(target < self.nodes.len(), "Unknown dependency instance");
         let mut incoming = BTreeMap::<usize, Vec<usize>>::new();
         for (index, edge) in self.edges.iter().enumerate() {
@@ -411,8 +422,7 @@ impl DependencyGraph {
                 queue.push_back(next);
             }
         }
-        result.truncated |=
-            self.provenance.coverage != DependencyCoverage::Complete || result.paths.is_empty();
+        result.truncated |= !structure_complete || result.paths.is_empty();
         Ok(result)
     }
 
@@ -9488,6 +9498,39 @@ mod owner_projection {
         }
 
         #[cfg(feature = "jvm-tools")]
+        fn maven_structure(
+            &self,
+            project: &Entity<Project>,
+            cx: &App,
+        ) -> Result<Option<std::sync::Arc<project::jvm_project::MavenDependencyGraph>>> {
+            use project::jvm_project::JvmReviewedDependencyFormat;
+            let (root, format, report) = match &self.owner {
+                OwnerRevision::Jvm { root, format, report } => (root, format, report),
+                #[cfg(feature = "rust-tools")]
+                OwnerRevision::Cargo { .. } => return Ok(None),
+            };
+            if *format != JvmReviewedDependencyFormat::MavenSelectedTree {
+                return Ok(None);
+            }
+            ensure!(project.read(cx).is_local(), "Maven path verification requires the local Maven owner");
+            let store = project.read(cx).lsp_store().read(cx);
+            let reviewed = store.reviewed_jvm_dependency_snapshot(root, format, cx)
+                .filter(|graph| graph.report_identity == *report)
+                .context("Collect the current reviewed Maven selected tree")?;
+            let (snapshot, _) = store.jdtls_project_snapshot(root.worktree_id)
+                .filter(|(_, current)| *current)
+                .context("Collect the current Maven graph for this module in Dependencies")?;
+            let graph = snapshot.projects.iter().find_map(|module| {
+                let maven = module.maven.as_ref()?;
+                let parent = maven.pom.path.parent().unwrap_or(util::rel_path::RelPath::empty());
+                (maven.pom.worktree_id == root.worktree_id && parent == root.path.as_ref())
+                    .then_some(maven.dependency_graph.as_ref()?)
+            }).context("Collect the current Maven graph for this module in Dependencies")?;
+            reconcile_maven_structure(graph, reviewed)?;
+            Ok(Some(graph.clone()))
+        }
+
+        #[cfg(feature = "jvm-tools")]
         pub(crate) fn is_maven_jar(&self, node: usize, project: &Entity<Project>, cx: &App) -> bool {
             let (root, format, report) = match &self.owner {
                 OwnerRevision::Jvm { root, format, report } => (root, format, report),
@@ -9956,6 +9999,8 @@ mod owner_projection {
         node: usize,
         observed_at: u64,
         intent: DependencyVerificationIntent,
+        #[cfg(feature = "jvm-tools")]
+        maven_removal_structure: Option<std::sync::Arc<project::jvm_project::MavenDependencyGraph>>,
     }
 
     #[derive(Clone)]
@@ -10111,7 +10156,16 @@ mod owner_projection {
         }
 
         pub(crate) fn revalidate_baseline(&self, project: &Entity<Project>, cx: &App) -> Result<()> {
-            self.projection.revalidate(project, cx)
+            self.projection.revalidate(project, cx)?;
+            #[cfg(feature = "jvm-tools")]
+            if let Some(reviewed) = &self.maven_removal_structure {
+                ensure!(
+                    self.projection.maven_structure(project, cx)?
+                        .is_some_and(|current| std::sync::Arc::ptr_eq(reviewed, &current)),
+                    "The reviewed Maven structure changed before baseline admission"
+                );
+            }
+            Ok(())
         }
 
         pub(crate) fn capture_removal(
@@ -10124,15 +10178,20 @@ mod owner_projection {
             projection.revalidate(project, cx)?;
             ensure!(project.read(cx).is_local(), "Dependency removal verification requires the local owning host");
             let graph = projection.graph();
+            #[cfg(feature = "jvm-tools")]
+            let maven_removal_structure = projection.maven_structure(project, cx)?;
+            let complete = graph.provenance().coverage == DependencyCoverage::Complete;
+            #[cfg(feature = "jvm-tools")]
+            let complete = complete || maven_removal_structure.is_some();
             ensure!(
-                graph.provenance().coverage == DependencyCoverage::Complete,
+                complete,
                 "The dependency owner did not establish complete resolved coverage for this scope"
             );
             ensure!(
                 !graph.roots().contains(&node),
                 "Select a resolved dependency, rather than a workspace root"
             );
-            let paths = graph.introducing_paths(node)?;
+            let paths = graph.introducing_paths_with_coverage(node, complete)?;
             ensure!(
                 !paths.truncated && !paths.cycle_observed,
                 "The owner did not establish the selected dependency's introducing paths"
@@ -10142,6 +10201,8 @@ mod owner_projection {
                 node,
                 observed_at,
                 intent: DependencyVerificationIntent::Removal,
+                #[cfg(feature = "jvm-tools")]
+                maven_removal_structure,
             })
         }
 
@@ -10200,6 +10261,8 @@ mod owner_projection {
                 projection: proposal.projection,
                 node: proposal.node,
                 observed_at,
+                #[cfg(feature = "jvm-tools")]
+                maven_removal_structure: None,
                 intent: DependencyVerificationIntent::Advisory(DependencyAdvisoryVerification {
                     validation: validation.clone(),
                     candidate: proposal.candidate,
@@ -10286,8 +10349,27 @@ mod owner_projection {
                 } else {
                     (None, None)
                 };
+                #[cfg(feature = "jvm-tools")]
+                let maven_structure = if baseline.maven_removal_structure.is_some() {
+                    Some(cx.update(|cx| current.maven_structure(&project, cx))?
+                        .context("Collect complete Maven resolution for the reviewed module")?)
+                } else {
+                    None
+                };
+                #[cfg(feature = "jvm-tools")]
+                let maven_removal_complete = maven_structure.is_some();
+                #[cfg(not(feature = "jvm-tools"))]
+                let maven_removal_complete = false;
                 let validate_current = |cx: &App| {
                     current.revalidate(&project, cx)?;
+                    #[cfg(feature = "jvm-tools")]
+                    if let Some(reviewed) = &maven_structure {
+                        ensure!(
+                            current.maven_structure(&project, cx)?
+                                .is_some_and(|graph| std::sync::Arc::ptr_eq(reviewed, &graph)),
+                            "The current Maven structure changed during verification"
+                        );
+                    }
                     match (&baseline.intent, &tests) {
                         (DependencyVerificationIntent::Advisory(expected), Some((tests, evidence_id))) => {
                             tests.verify_dependency_inputs_current(&current.inputs, &project, cx)?;
@@ -10306,7 +10388,7 @@ mod owner_projection {
                 let matching_at = observed_at.saturating_add(executor.now().duration_since(started).as_secs());
                 let result = executor.spawn({
                     let baseline = baseline.clone(); let current = current.clone(); let stop = stop.clone(); let change = change.clone();
-                    async move { baseline.evaluate_guarded(current.graph(), advisory.as_ref(), functional, detail, evidence_id, change, matching_at, &stop) }
+                    async move { baseline.evaluate_guarded(current.graph(), advisory.as_ref(), functional, detail, evidence_id, change, matching_at, maven_removal_complete, &stop) }
                 });
                 let deadline = async {
                     futures::future::select(Box::pin(cancelled.recv()), Box::pin(executor.timer(std::time::Duration::from_secs(60)))).await
@@ -10359,6 +10441,7 @@ mod owner_projection {
                 Some(evidence_id),
                 change,
                 observed_at,
+                false,
                 &cancelled,
             )
         }
@@ -10372,6 +10455,7 @@ mod owner_projection {
             evidence_id: Option<uuid::Uuid>,
             change: crate::doctor::DoctorReviewedChange,
             observed_at: u64,
+            maven_removal_complete: bool,
             cancelled: &std::sync::atomic::AtomicBool,
         ) -> Result<DoctorDependencyVerification> {
             use crate::doctor::DoctorComparisonOutcome as Outcome;
@@ -10415,7 +10499,8 @@ mod owner_projection {
                 || current.provenance().host != before.provenance().host
                 || current.provenance().inputs == before.provenance().inputs
                 || current.identity() == before.identity()
-                || current.provenance().coverage != DependencyCoverage::Complete
+                || (current.provenance().coverage != DependencyCoverage::Complete
+                    && !(self.is_removal() && maven_removal_complete))
             {
                 result.detail = DiagnosticText::new(
                     "Incomplete: the current resolved graph is partial, stale, unchanged or belongs to another host",
@@ -10755,6 +10840,98 @@ mod owner_projection {
             .map(|root| usize::try_from(*root).map_err(Into::into))
             .collect::<Result<Vec<_>>>()?;
         DependencyGraph::new(provenance, nodes, edges, roots)
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    fn reconcile_maven_structure(
+        owner: &project::jvm_project::MavenDependencyGraph,
+        reviewed: &project::jvm_project::JvmDependencyGraph,
+    ) -> Result<()> {
+        use project::jvm_project::JvmDependencyBuildSystem;
+        ensure!(
+            owner.occurrences_known
+                && owner.offline
+                && owner.cached_only
+                && owner.collection_complete
+                && owner.structural_coverage_known
+                && owner.problem.is_none()
+                && owner.unavailable_descriptors.is_empty()
+                && owner.cycle_count == 0
+                && owner.cycles.is_empty()
+                && reviewed.build_system == JvmDependencyBuildSystem::Maven
+                && reviewed.selected_versions_known
+                && reviewed.unresolved_dependencies == 0,
+            "The two Maven owners did not establish complete, acyclic resolution"
+        );
+        let [reviewed_root] = reviewed.roots.as_slice() else {
+            anyhow::bail!("The reviewed Maven report must contain one selected module root");
+        };
+        let components: BTreeMap<_, _> = owner.components.iter()
+            .map(|component| (component.id.as_str(), component))
+            .collect();
+        let root = components.get(owner.root_component.as_str())
+            .context("The Maven graph has no selected module coordinates")?;
+        let reviewed_root_node = reviewed.nodes.get(*reviewed_root as usize)
+            .context("The reviewed Maven tree has no selected module coordinates")?;
+        ensure!(
+            root.group_id == reviewed_root_node.group_id
+                && root.artifact_id == reviewed_root_node.artifact_id
+                && root.version == reviewed_root_node.version,
+            "The Maven graph and reviewed tree describe different modules"
+        );
+        let mut by_parent = BTreeMap::<_, Vec<_>>::new();
+        for edge in &owner.edges {
+            if !edge.omitted {
+                ensure!(edge.target_node == edge.selected_node, "Uncertain Maven conflict winner");
+                by_parent.entry(edge.from_node.as_str()).or_default().push(edge);
+            }
+        }
+        let mut reviewed_edges = BTreeMap::new();
+        for (index, edge) in reviewed.edges.iter().enumerate() {
+            let package = reviewed.nodes.get(edge.child as usize).context("Unknown reviewed Maven node")?;
+            ensure!(
+                reviewed_edges.insert((
+                    edge.parent, edge.scope.as_str(), edge.optional,
+                    package.group_id.as_str(), package.artifact_id.as_str(),
+                    package.version.as_str(), package.artifact_type.as_deref(),
+                    package.classifier.as_deref().unwrap_or(""),
+                ), (index, edge.child)).is_none(),
+                "Ambiguous resolved Maven edge in the reviewed tree"
+            );
+        }
+        let mut pending = vec![(owner.root_node.as_str(), *reviewed_root)];
+        let mut selected = BTreeMap::new();
+        let mut matched_edges = BTreeSet::new();
+        let mut matched_nodes = BTreeSet::new();
+        while let Some((parent, reviewed_parent)) = pending.pop() {
+            ensure!(selected.insert(parent, reviewed_parent).is_none(),
+                "Ambiguous selected Maven occurrence");
+            matched_nodes.insert(reviewed_parent);
+            for edge in by_parent.get(parent).into_iter().flatten() {
+                let package = components.get(edge.component.as_str()).context("Unknown Maven owner component")?;
+                let (index, child) = reviewed_edges.get(&(
+                    reviewed_parent, edge.scope.as_str(), Some(edge.optional),
+                    package.group_id.as_str(), package.artifact_id.as_str(),
+                    package.version.as_str(), Some(package.extension.as_str()),
+                    package.classifier.as_str(),
+                )).context("The Maven graph and reviewed tree disagree on a selected introducing edge")?;
+                ensure!(
+                    matched_edges.insert(*index),
+                    "The Maven graph repeats a resolved edge from the reviewed tree"
+                );
+                pending.push((edge.target_node.as_str(), *child));
+            }
+        }
+        ensure!(
+            matched_nodes.len() == reviewed.nodes.len()
+                && matched_edges.len() == reviewed.edges.len()
+                && owner.edges.iter().all(|edge| {
+                    selected.contains_key(edge.from_node.as_str())
+                        && selected.contains_key(edge.selected_node.as_str())
+                }),
+            "The Maven graph and reviewed tree disagree on selected occurrences or conflict winners"
+        );
+        Ok(())
     }
 
     #[cfg(feature = "jvm-tools")]
@@ -11220,6 +11397,82 @@ mod owner_projection {
                 *different.edges.get_mut(edge_index).expect("Edge to branch") = different_edge;
                 assert_eq!(maven_audit_occurrence(&owner, selected, &different), None);
             }
+        }
+
+        #[cfg(feature = "jvm-tools")]
+        #[test]
+        fn maven_removal_requires_agreement_with_the_complete_occurrence_owner() -> Result<()> {
+            use project::jvm_project::*;
+            let mut owner: MavenDependencyGraph = serde_json::from_str(include_str!(
+                "../../project/test_data/groovy_jvm_maven/dependency-graph-v2.json"
+            ))?;
+            let tree = |artifact, version, scope, optional, children| serde_json::json!({
+                "groupId": "dev.made.groovy.fixture.graph",
+                "artifactId": artifact,
+                "version": version,
+                "type": if artifact == "library" { "pom" } else { "jar" },
+                "scope": scope,
+                "optional": optional,
+                "classifier": "",
+                "children": children,
+            });
+            let leaf = |artifact, version, scope| tree(artifact, version, scope, "false", vec![]);
+            let compile = |artifact| leaf(artifact, "1", "compile");
+            let root = tree("application", "1", "", "false", vec![
+                tree("left", "1", "compile", "false", vec![
+                    compile("shared"),
+                    leaf("managed", "2", "compile"),
+                    tree("branch", "1", "compile", "false", vec![compile("leaf")]),
+                ]),
+                compile("right"),
+                tree("cycle-a", "1", "compile", "false", vec![compile("cycle-b")]),
+                tree("optional", "1", "compile", "true", vec![]),
+                leaf("provided", "1", "provided"),
+                leaf("test", "1", "test"),
+                compile("library"),
+            ]);
+            let mode = MavenDependencyReportMode {
+                plugin_version: "3.7.0".into(),
+                verbose: false,
+                scope: None,
+                includes: vec![],
+                excludes: vec![],
+            };
+            let reviewed = parse_maven_dependency_report(root.to_string().as_bytes(), path(""), &mode)?;
+            assert!(reconcile_maven_structure(&owner, &reviewed).is_err(), "Cut cycles leave path coverage incomplete");
+            owner.cycle_count = 0;
+            owner.cycles.clear();
+            reconcile_maven_structure(&owner, &reviewed)?;
+            let audit = project_jvm(&reviewed, evidence())?;
+            assert_eq!(audit.provenance().coverage, DependencyCoverage::Partial);
+            let mut duplicate = owner.clone();
+            let mut extra = duplicate
+                .edges
+                .iter()
+                .find(|edge| edge.scope == "provided")
+                .context("Missing provided edge")?
+                .clone();
+            extra.target_node = format!("node:{:064x}", 0);
+            extra.selected_node = extra.target_node.clone();
+            extra.position = duplicate
+                .edges
+                .iter()
+                .filter(|edge| edge.from_node == extra.from_node)
+                .count();
+            duplicate.nodes.push(MavenDependencyNode {
+                id: extra.target_node.clone(),
+                component: extra.component.clone(),
+            });
+            duplicate.edges.push(extra);
+            assert!(reconcile_maven_structure(&duplicate, &reviewed).is_err());
+            let mut wrong = reviewed.clone();
+            let edge = wrong.edges.iter_mut().find(|edge| edge.scope == "provided").context("Missing test edge")?;
+            edge.scope = "runtime".into();
+            assert!(reconcile_maven_structure(&owner, &wrong).is_err());
+            let omitted = owner.edges.iter_mut().find(|edge| edge.omitted).context("Missing conflict fixture")?;
+            omitted.selected_node = "missing winner".into();
+            assert!(reconcile_maven_structure(&owner, &reviewed).is_err());
+            Ok(())
         }
 
         #[cfg(feature = "jvm-tools")]
