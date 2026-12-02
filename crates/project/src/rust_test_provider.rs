@@ -40,7 +40,9 @@ use crate::{
         CargoMessageDecoder, CargoPackageModel, CargoSnapshotCompleteness, CargoTargetKind,
         CargoWorkspaceErrorCategory, CargoWorkspaceModel, CargoWorkspaceSnapshot,
     },
-    cargo_workspace_store::{CargoWorkspaceStore, prevent_passive_rust_downloads},
+    cargo_workspace_store::{
+        CargoWorkspaceStore, CargoWorkspaceStoreEvent, prevent_passive_rust_downloads,
+    },
     lsp_store::{
         LanguageServerToQuery, LspStore, LspStoreEvent,
         lsp_ext_command::{GetLspRunnables, RustSemanticRunnable},
@@ -1472,8 +1474,11 @@ impl RustTestProviderStore {
         runner: Arc<dyn RustTestDiscoveryRunner>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let cargo_subscription = cx.subscribe(&cargo_store, |store, _, _, cx| {
-            store.schedule_invalidation(cx)
+        let cargo_subscription = cx.subscribe(&cargo_store, |store, _, event, cx| {
+            // Test discovery refreshes Cargo and would supersede the reviewed import.
+            if matches!(event, CargoWorkspaceStoreEvent::Invalidated) {
+                store.schedule_invalidation(cx);
+            }
         });
         let worktree_subscription = cx.subscribe(&worktree_store, |store, _, event, cx| {
             if rust_test_input_changed(event) {
