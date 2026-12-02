@@ -61,6 +61,13 @@ loading a class from that JAR and the archive stays unchanged during the test.
 Diagnostics retains the digest with the test result. This observation leaves
 registry provenance and dependency verification pending.
 
+Use **Review Maven Central JAR reference…** to review one exact release download.
+For a dependency with unknown origin, first confirm its exact public coordinate.
+The approved request hashes the public JAR and discards its bytes without
+installing it. When the same resolved occurrence has a current passing test
+with a local JAR observation, Diagnostics shows whether the hashes match.
+The origin of the local JAR and the advisory verification remain separate.
+
 To recheck a reviewed removal, record its baseline through **Review removal…**,
 make the edit, collect a fresh graph for the same scope, then choose **Verify
 removal**. Verification requires complete resolved coverage and absence of the

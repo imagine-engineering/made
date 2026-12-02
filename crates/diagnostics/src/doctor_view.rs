@@ -326,10 +326,14 @@ impl OwnerRepair {
     fn target(&self) -> String {
         match self {
             #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
-            Self::Advisory(review) => format!(
-                "Selected dependency evidence: {:?}",
-                review.action().request()
-            ),
+            Self::Advisory(review) => {
+                let request = review.action().request();
+                #[cfg(feature = "jvm-tools")]
+                if let crate::doctor_dependencies::AdvisoryRefreshRequest::MavenArchiveReference(query) = request {
+                    return format!("Maven Central JAR reference · {} {}", query.package().name, query.package().version);
+                }
+                format!("Selected dependency evidence: {request:?}")
+            }
             Self::Reproduction(review) => format!(
                 "Reproduce selected target: {}",
                 review.action().selection().validation_target.as_str()
@@ -523,6 +527,8 @@ struct SecurityObservation {
     observed_rustsec_revision: Option<crate::doctor_dependencies::ObservedRustSecRevision>,
     snapshot: Option<crate::doctor_dependencies::AdvisorySnapshot>,
     registry_metadata: Option<crate::doctor_dependencies::RegistryMetadata>,
+    #[cfg(feature = "jvm-tools")]
+    maven_archive_reference: Option<crate::doctor_dependencies::MavenArchiveReference>,
     cleared_dataset: Option<crate::doctor_dependencies::AdvisoryDataset>,
     scan: Option<crate::doctor_dependencies::AdvisoryScan>,
 }
@@ -609,6 +615,8 @@ struct DependencySecurityForm {
     scan: Option<crate::doctor_dependencies::AdvisoryScan>,
     historical_scan: Option<crate::doctor_dependencies::AdvisoryScan>,
     metadata: Option<crate::doctor_dependencies::RegistryMetadata>,
+    #[cfg(feature = "jvm-tools")]
+    maven_archive_reference: Option<crate::doctor_dependencies::MavenArchiveReference>,
     recommendations: Vec<crate::doctor_dependencies::UpdateRecommendation>,
     baseline: Option<crate::doctor_dependencies::DoctorDependencyVerificationBaseline>,
     verification: Option<crate::doctor_dependencies::DoctorDependencyVerification>,
@@ -662,6 +670,8 @@ impl DependencySecurityForm {
             scan: None,
             historical_scan: None,
             metadata: None,
+            #[cfg(feature = "jvm-tools")]
+            maven_archive_reference: None,
             recommendations: Vec::new(),
             baseline: None,
             verification: None,
@@ -683,6 +693,10 @@ impl DependencySecurityForm {
         self.scan = None;
         self.historical_scan = None;
         self.metadata = None;
+        #[cfg(feature = "jvm-tools")]
+        {
+            self.maven_archive_reference = None;
+        }
         self.recommendations.clear();
         self.selected = None;
         self.page = 0;
@@ -819,6 +833,10 @@ impl DependencySecurityForm {
             self.metadata = Some(metadata);
             self.recommendations = recommendations;
         }
+        #[cfg(feature = "jvm-tools")]
+        if let Some(reference) = result.maven_archive_reference {
+            self.maven_archive_reference = Some(reference);
+        }
     }
     fn advisory_freshness(
         &self,
@@ -884,6 +902,8 @@ enum SecurityAction {
     Refresh(crate::doctor_dependencies::AdvisoryRefreshRequest),
     Scan,
     Query { confirmed_catalog: bool },
+    #[cfg(feature = "jvm-tools")]
+    MavenArchiveReference,
 }
 
 #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
@@ -1199,6 +1219,20 @@ impl DoctorView {
                         now,
                         cx,
                     )
+                }
+                #[cfg(feature = "jvm-tools")]
+                SecurityAction::MavenArchiveReference => {
+                    let projection = self.security.projection.clone().context("Inspect current resolved Maven dependencies first")?;
+                    let index = self.security.selected.context("Select a resolved Maven dependency")?;
+                    let package = projection.graph().nodes().get(index).context("The selected dependency is unavailable")?;
+                    let query = if package.source.kind() == DependencySourceKind::Unknown {
+                        RegistryQuery::for_confirmed_public_catalog(
+                            projection.graph(), index, self.security.public_coordinate.read(cx).text(cx).trim(),
+                        )?
+                    } else {
+                        RegistryQuery::for_resolved(projection.graph(), index)?
+                    };
+                    prepare_project_maven_archive_reference(&self.project, projection, query, self.generation, now, cx)
                 }
             };
             Ok::<_, anyhow::Error>(operation)
@@ -1998,12 +2032,12 @@ impl DoctorView {
             if node.ecosystem == DependencyEcosystem::Maven
                 && node.source.kind() == DependencySourceKind::Unknown
             {
-                controls = controls.child(Label::new("Repository origin is unknown. Separately confirm this exact coordinate is public before a Maven Central catalog request. Candidates remain unverified for this artifact; origin never changes."));
+                controls = controls.child(Label::new("Repository origin is unknown. Confirm the exact public coordinate before reviewing a Maven Central request. The local artifact retains its original provenance."));
                 if !busy {
                     controls = controls.child(
                         div()
                             .id("doctor-security-public-coordinate")
-                            .aria_label("Exact public Maven catalog coordinate confirmation")
+                            .aria_label("Exact public Maven coordinate confirmation")
                             .child(self.security.public_coordinate.clone()),
                     );
                 }
@@ -2029,6 +2063,41 @@ impl DoctorView {
                             .child(button)
                     }),
                 );
+            }
+            #[cfg(feature = "jvm-tools")]
+            if node.ecosystem == DependencyEcosystem::Maven
+                && node.classifier.is_none()
+                && matches!(node.source.kind(), DependencySourceKind::MavenCentral | DependencySourceKind::Unknown)
+                && projection.is_maven_jar(index, &self.project, cx)
+            {
+                controls = controls.child(
+                    Button::new("doctor-security-maven-reference", "Review Maven Central JAR reference…")
+                        .disabled(busy || !current)
+                        .tab_index(0_isize)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.review_security(SecurityAction::MavenArchiveReference, window, cx);
+                        })),
+                );
+                if let Some(reference) = self.security.maven_archive_reference.as_ref()
+                    && self.security.selected == Some(reference.query().node())
+                    && reference.query().revalidate_graph(projection.graph()).is_ok()
+                {
+                    let summary = if current { reference.summary() } else { format!("Stale · {}", reference.summary()) };
+                    controls = controls.child(Label::new(summary).color(if current { Color::Default } else { Color::Muted }));
+                    #[cfg(target_os = "macos")]
+                    if current
+                        && let Some(observation) = self.current_comparison.as_ref()
+                            .and_then(|comparison| comparison.maven_archive(&self.project, cx))
+                        && let Some(matches) = reference.compare(observation)
+                    {
+                        let outcome = if matches {
+                            "The JAR observed by the passing JUnit case matches the Maven Central reference."
+                        } else {
+                            "The JAR observed by the passing JUnit case differs from the Maven Central reference."
+                        };
+                        controls = controls.child(Label::new(outcome).color(if matches { Color::Default } else { Color::Warning }));
+                    }
+                }
             }
         }
         if let Some(scan) = &self.security.scan {
@@ -5624,7 +5693,7 @@ impl DoctorView {
     fn maven_test_archive(
         &self,
         cx: &App,
-    ) -> anyhow::Result<Option<(project::ProjectPath, std::path::PathBuf)>> {
+    ) -> anyhow::Result<Option<(crate::doctor_dependencies::DoctorDependencyProjection, usize, std::path::PathBuf)>> {
         if !self.show_security
             || !self.security_test_evidence_open
             || self.security.kind != SecurityKind::Maven
@@ -5646,10 +5715,8 @@ impl DoctorView {
             .as_ref()
             .context("Inspect current resolved Maven dependencies")?;
         projection.revalidate(&self.project, cx)?;
-        let selected = self
-            .security
-            .selected
-            .and_then(|index| projection.graph().nodes().get(index))
+        let index = self.security.selected.context("Select the resolved Maven dependency to observe")?;
+        let selected = projection.graph().nodes().get(index)
             .context("Select the resolved Maven dependency to observe")?;
         let (group, artifact) = selected
             .name
@@ -5683,7 +5750,7 @@ impl DoctorView {
             archive.ends_with(suffix),
             "The local JAR path does not match the selected Maven dependency and version"
         );
-        Ok(Some((projection.audit_scope().clone(), archive)))
+        Ok(Some((projection.clone(), index, archive)))
     }
 
     fn review_investigation(
@@ -7195,7 +7262,10 @@ impl DoctorView {
                     }
                     let mut observed = OwnerRepairResult::observed(OwnerRepair::Advisory(result.review));
                     observed.recommendations = recommendations;
-                    observed.advisory = Some(SecurityObservation { observed_rustsec_revision: result.observed_rustsec_revision, snapshot: result.snapshot, registry_metadata: result.registry_metadata, cleared_dataset: result.cleared_dataset, scan: result.scan });
+                    observed.advisory = Some(SecurityObservation { observed_rustsec_revision: result.observed_rustsec_revision, snapshot: result.snapshot, registry_metadata: result.registry_metadata, cleared_dataset: result.cleared_dataset, scan: result.scan,
+                        #[cfg(feature = "jvm-tools")]
+                        maven_archive_reference: result.maven_archive_reference,
+                    });
                     Ok(observed)
                 })
             }
@@ -9666,6 +9736,13 @@ impl DoctorView {
                 view.when_some(self.source_status.as_ref(), |view, status| {
                     view.child(Label::new(format!("Source · {status}")).size(LabelSize::Small).color(Color::Muted))
                 }).when_some(self.owner_result.as_ref(), |view, result| {
+                    #[cfg(feature = "jvm-tools")]
+                    if let OwnerRepair::Advisory(review) = result
+                        && matches!(review.action().request(), crate::doctor_dependencies::AdvisoryRefreshRequest::MavenArchiveReference(_))
+                        && matches!(review.phase(), crate::doctor::DoctorRepairPhase::Verified)
+                    {
+                        return view.child(Label::new("Maven Central JAR reference available").size(LabelSize::Small).color(Color::Muted));
+                    }
                     view.child(Label::new(format!("Last reviewed operation · {:?}", result.phase())).size(LabelSize::Small).color(Color::Muted))
                 })
             })

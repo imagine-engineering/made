@@ -1882,6 +1882,16 @@ pub struct DoctorComparisonSnapshot {
     source_snapshot: Option<(usize, Vec<String>)>,
     source_identity: Option<DoctorInvestigationInputIdentity>,
     persisted_source: bool,
+    #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+    maven_archive: Option<MavenTestArchiveEvidence>,
+}
+
+#[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+#[derive(Clone)]
+pub(crate) struct MavenTestArchiveEvidence {
+    pub(crate) graph: crate::doctor_dependencies::DependencyIdentity,
+    pub(crate) node: usize,
+    pub(crate) sha256: String,
 }
 
 impl DoctorInvestigation {
@@ -1893,6 +1903,8 @@ impl DoctorInvestigation {
             source_snapshot: None,
             source_identity: None,
             persisted_source: false,
+            #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+            maven_archive: None,
         }
     }
 
@@ -2016,6 +2028,16 @@ pub(crate) fn comparison_source_identity_excluding(
 }
 
 impl DoctorComparisonSnapshot {
+    #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+    pub(crate) fn maven_archive(
+        &self,
+        project: &gpui::Entity<project::Project>,
+        cx: &gpui::App,
+    ) -> Option<&MavenTestArchiveEvidence> {
+        self.revalidate_current(project, cx).ok()?;
+        self.maven_archive.as_ref()
+    }
+
     #[cfg(any(test, feature = "rust-tools", feature = "jvm-tools"))]
     pub(crate) fn with_dependency_test_case(mut self, case: DoctorDependencyTestCase) -> Self {
         self.dependency_test_case = Some(case);
@@ -2718,7 +2740,7 @@ pub fn prepare_test_reproduction(
     duration_seconds: u64,
     generation: u64,
     observed_at: u64,
-    maven_archive: Option<(project::ProjectPath, std::path::PathBuf)>,
+    maven_archive: Option<(crate::doctor_dependencies::DoctorDependencyProjection, usize, std::path::PathBuf)>,
     cx: &mut gpui::App,
 ) -> gpui::Task<Result<DoctorRepairReview<DoctorReproductionAction>>> {
     cx.spawn(async move |cx| {
@@ -2844,10 +2866,6 @@ pub fn prepare_test_reproduction(
                 }
                 None => (task, None, None),
             };
-            #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
-            let archive_source = maven_archive.as_ref()
-                .map(|_| comparison_source_identity(&project, &directory, cx))
-                .transpose()?;
             let mut review = prepare_reproduction(
                 &project,
                 directory,
@@ -2879,7 +2897,10 @@ pub fn prepare_test_reproduction(
                 review.action.selection.input_identity.0
             ));
             #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
-            if let (Some((module, archive)), Some(source)) = (maven_archive, archive_source) {
+            if let Some((projection, node, archive)) = maven_archive {
+                projection.revalidate(&project, cx)?;
+                ensure!(projection.is_maven_jar(node, &project, cx), "Select a resolved Maven JAR occurrence");
+                let module = projection.audit_scope();
                 let DoctorTestPlan::Java(java) = &plan else {
                     anyhow::bail!("Archive observation requires a local Maven JUnit case");
                 };
@@ -2894,7 +2915,11 @@ pub fn prepare_test_reproduction(
                     java, &root, archive,
                 )?;
                 capture.configure_launch(&mut review.action.task.resolved)?;
-                review.action.maven_archive = Some((capture, source));
+                review.action.maven_archive = Some(MavenArchiveCapture {
+                    capture,
+                    projection,
+                    node,
+                });
             }
             review.action.test_plan = Some(plan);
             let store = project.read(cx).structured_execution_store().read(cx);
@@ -3279,10 +3304,15 @@ pub struct DoctorReproductionAction {
     #[cfg(all(feature = "rust-tools", unix))]
     rust_case_report: Option<project::rust_test_provider::RustSelectedCaseReport>,
     #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
-    maven_archive: Option<(
-        project::jvm_test_provider::MavenTestArtifactCapture,
-        DoctorInvestigationInputIdentity,
-    )>,
+    maven_archive: Option<MavenArchiveCapture>,
+}
+
+#[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+#[derive(Clone)]
+struct MavenArchiveCapture {
+    capture: project::jvm_test_provider::MavenTestArtifactCapture,
+    projection: crate::doctor_dependencies::DoctorDependencyProjection,
+    node: usize,
 }
 
 impl DoctorReproductionAction {
@@ -3319,10 +3349,10 @@ impl DoctorReproductionAction {
             preview.push(format!("Collect one bounded libtest result for {:?} in the temporary file shown in the command. Retain only the selected outcome. Missing or unsupported harness output leaves the test unverified.", report.case_name()));
         }
         #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
-        if let Some((capture, _)) = &self.maven_archive {
+        if let Some(archive) = &self.maven_archive {
             preview.push(format!(
                 "Read and hash this local JAR before and after the selected test: {}. Collect temporary JVM class-load logs and retain only the SHA-256 if the same test JVM reported this JAR as a class source. This does not establish registry origin or method coverage.",
-                capture.archive().display()
+                archive.capture.archive().display()
             ));
         }
         preview
@@ -3350,6 +3380,10 @@ impl DoctorReproductionAction {
         }
         if let Some(collection) = &self.dependency_collection {
             collection.revalidate(project, directory, cx)?;
+        }
+        #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+        if let Some(archive) = &self.maven_archive {
+            archive.projection.revalidate(project, cx)?;
         }
         validate_reproduction_task(project, directory, &self.source, &self.task, cx)
     }
@@ -4004,6 +4038,8 @@ pub fn run_reproduction(
         let deadline = executor.now() + std::time::Duration::from_secs(review.action.duration_seconds);
         let mut result_task = None;
         let mut dependency_report = None;
+        #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+        let mut maven_archive = None;
         let operation: Result<(DoctorEvidenceObservation, DiagnosticText)> = async {
             ensure!(!completed.is_canceled(), "Reproduction view was closed before dispatch");
             #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
@@ -4043,7 +4079,7 @@ pub fn run_reproduction(
                 }
             }
             #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
-            let mut archive_before = if let Some((capture, _)) = review.action.maven_archive.clone() {
+            let mut archive_before = if let Some(capture) = review.action.maven_archive.as_ref().map(|archive| archive.capture.clone()) {
                 let read = executor.spawn(async move { capture.before_test() });
                 match prepare_probe_until_stop_with_limit(
                     read, cancelled.clone(), executor.clone(),
@@ -4196,10 +4232,13 @@ pub fn run_reproduction(
                                     }
                                     #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
                                     if matches!(observation.0, DoctorEvidenceObservation::FunctionalSuccess { .. } | DoctorEvidenceObservation::FunctionalFailure { .. })
-                                        && let Some((capture, source)) = review.action.maven_archive.clone()
+                                        && let Some(archive) = &review.action.maven_archive
                                         && let Some(before) = archive_before.take()
                                     {
-                                        let read = executor.spawn(async move { capture.observed_archive(before) });
+                                        let read = executor.spawn({
+                                            let capture = archive.capture.clone();
+                                            async move { capture.observed_archive(before) }
+                                        });
                                         let observed = prepare_probe_until_stop_with_limit(
                                             read, cancelled.clone(), executor.clone(),
                                             deadline.saturating_duration_since(executor.now()),
@@ -4214,11 +4253,21 @@ pub fn run_reproduction(
                                             let owner_result = selected_test_observation(plan, run, &project, exit_code, cx)?;
                                             ensure!(owner_result.as_ref().is_some_and(|(result, _)| *result == observation.0),
                                                 "The selected JUnit result changed before archive evidence admission");
-                                            Ok::<_, anyhow::Error>(comparison_source_identity(&project, &directory, cx).is_ok_and(|current| current == source))
+                                            Ok::<_, anyhow::Error>(archive.projection.revalidate(&project, cx).is_ok())
                                         })?;
                                         let detail = match (inputs_current, observed) {
                                             (false, _) => "Selected JUnit case observed. Maven archive evidence is incomplete because the indexed project inputs changed or could not be confirmed.".into(),
-                                            (true, Ok(Ok(Some(digest)))) => format!("Selected JUnit case observed. Its JVM reported a class from the selected local Maven JAR. SHA-256: {digest}. Registry origin remains unverified."),
+                                            (true, Ok(Ok(Some(sha256)))) => {
+                                                let detail = format!("Selected JUnit case observed. Its JVM reported a class from the selected local Maven JAR. SHA-256: {sha256}. Registry origin remains unverified.");
+                                                if matches!(observation.0, DoctorEvidenceObservation::FunctionalSuccess { .. }) {
+                                                    maven_archive = Some(MavenTestArchiveEvidence {
+                                                        graph: archive.projection.graph().identity(),
+                                                        node: archive.node,
+                                                        sha256,
+                                                    });
+                                                }
+                                                detail
+                                            }
                                             (true, Ok(Ok(None))) => "Selected JUnit case observed. Its JVM did not establish use of the selected local Maven JAR.".into(),
                                             _ => "Selected JUnit case observed. The temporary trace or selected local Maven JAR could not be validated.".into(),
                                         };
@@ -4271,6 +4320,8 @@ pub fn run_reproduction(
             Some(case) => comparison.with_dependency_test_case(case),
             None => comparison,
         };
+        #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+        let comparison = DoctorComparisonSnapshot { maven_archive, ..comparison };
         let mut final_report = DoctorReport::new(investigation.summary.scope.clone(), generation, finished_at);
         final_report.push(review.before.clone())?;
         final_report.set_investigation(investigation.summary().clone())?;

@@ -3642,6 +3642,8 @@ pub use advisory_fetch::{
     AdvisoryRefreshAction, AdvisoryRefreshProgress, AdvisoryRefreshRequest, AdvisoryRefreshResult,
     ObservedRustSecRevision, launch_advisory_refresh, prepare_advisory_refresh,
 };
+#[cfg(feature = "jvm-tools")]
+pub use advisory_fetch::prepare_project_maven_archive_reference;
 
 #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
 mod advisory_fetch {
@@ -3707,6 +3709,8 @@ mod advisory_fetch {
         RustSecObserved(ObservedRustSecRevision),
         OsvMaven,
         RegistryVersions(RegistryQuery),
+        #[cfg(feature = "jvm-tools")]
+        MavenArchiveReference(RegistryQuery),
         Clear { dataset: AdvisoryDataset },
         MatchRetained { dataset: AdvisoryDataset },
     }
@@ -3729,6 +3733,10 @@ mod advisory_fetch {
                 ),
                 Self::RegistryVersions(query) => {
                     query.exact_url()?;
+                }
+                #[cfg(feature = "jvm-tools")]
+                Self::MavenArchiveReference(query) => {
+                    query.exact_maven_archive_url()?;
                 }
                 Self::Clear { dataset } | Self::MatchRetained { dataset } => ensure!(
                     match dataset {
@@ -3761,6 +3769,8 @@ mod advisory_fetch {
             Ok(match self {
                 Self::Clear { .. } | Self::MatchRetained { .. } => Vec::new(),
                 Self::RegistryVersions(query) => vec![query.exact_url()?],
+                #[cfg(feature = "jvm-tools")]
+                Self::MavenArchiveReference(query) => vec![query.exact_maven_archive_url()?],
                 Self::ResolveRustSecRevision => {
                     vec!["https://api.github.com/repos/RustSec/advisory-db/commits/main".into()]
                 }
@@ -3778,10 +3788,32 @@ mod advisory_fetch {
         fn dataset(&self) -> Option<AdvisoryDataset> {
             match self {
                 Self::ResolveRustSecRevision | Self::RegistryVersions(_) => None,
+                #[cfg(feature = "jvm-tools")]
+                Self::MavenArchiveReference(_) => None,
                 Self::RustSec { .. } | Self::RustSecObserved(_) => Some(AdvisoryDataset::RustSec),
                 Self::OsvMaven => Some(AdvisoryDataset::OsvMaven),
                 Self::Clear { dataset } | Self::MatchRetained { dataset } => Some(*dataset),
             }
+        }
+
+        fn registry_query(&self) -> Option<&RegistryQuery> {
+            match self {
+                Self::RegistryVersions(query) => Some(query),
+                #[cfg(feature = "jvm-tools")]
+                Self::MavenArchiveReference(query) => Some(query),
+                _ => None,
+            }
+        }
+
+        #[cfg(feature = "jvm-tools")]
+        fn maven_archive_disclosure(&self) -> Result<Option<String>> {
+            let Self::MavenArchiveReference(query) = self else {
+                return Ok(None);
+            };
+            Ok(Some(format!(
+                "GET {}. Download one public release JAR, at most 64 MiB in sixty seconds, and compute SHA-256. Retain only the reviewed identity and digest. No credentials, redirects, project files, installation, execution or cache changes. A content reference does not establish where the project obtained its local JAR.",
+                query.exact_maven_archive_url()?
+            )))
         }
     }
 
@@ -3812,6 +3844,10 @@ mod advisory_fetch {
                     "Retained matching requires current selected owner evidence"
                 );
             }
+            #[cfg(feature = "jvm-tools")]
+            if matches!(self.request, AdvisoryRefreshRequest::MavenArchiveReference(_)) {
+                ensure!(self.projection.is_some(), "Maven content reference requires current selected owner evidence");
+            }
             #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
             if let Some(projection) = &self.projection {
                 ensure!(
@@ -3819,7 +3855,7 @@ mod advisory_fetch {
                     "Selected dependency scope changed"
                 );
                 projection.revalidate(project, cx)?;
-                if let AdvisoryRefreshRequest::RegistryVersions(query) = &self.request {
+                if let Some(query) = self.request.registry_query() {
                     query.revalidate_graph(projection.graph())?;
                 }
             }
@@ -3840,6 +3876,10 @@ mod advisory_fetch {
             Ok(())
         }
         pub fn exact_preview(&self) -> Result<Vec<String>> {
+            #[cfg(feature = "jvm-tools")]
+            if let Some(disclosure) = self.request.maven_archive_disclosure()? {
+                return Ok(vec![disclosure]);
+            }
             if let AdvisoryRefreshRequest::MatchRetained { dataset } = &self.request {
                 let projection = self.projection.as_ref().ok_or_else(|| {
                     anyhow::anyhow!("Current selected dependency evidence is missing")
@@ -3893,6 +3933,8 @@ mod advisory_fetch {
         pub observed_rustsec_revision: Option<ObservedRustSecRevision>,
         pub snapshot: Option<AdvisorySnapshot>,
         pub registry_metadata: Option<RegistryMetadata>,
+        #[cfg(feature = "jvm-tools")]
+        pub maven_archive_reference: Option<MavenArchiveReference>,
         pub cleared_dataset: Option<AdvisoryDataset>,
         pub scan: Option<AdvisoryScan>,
     }
@@ -3923,7 +3965,7 @@ mod advisory_fetch {
             identity.push(&operation);
             let revision = expected_revision.as_ref().map(DependencyIdentity::hex).unwrap_or_else(|| "absent".into());
             identity.push(&revision);
-            let query_identity = if let AdvisoryRefreshRequest::RegistryVersions(query) = &request {
+            let query_identity = if let Some(query) = request.registry_query() {
                 Some(query.identity()?.hex())
             } else { None };
             if let Some(query_identity) = &query_identity { identity.push(query_identity); }
@@ -3932,7 +3974,7 @@ mod advisory_fetch {
             });
             if let Some(publication) = &publication { identity.push(publication); }
             let identity = DependencyIdentity::from_fields(&identity)?.hex();
-            let source_inputs = if matches!(&request, AdvisoryRefreshRequest::RegistryVersions(_)) {
+            let source_inputs = if request.registry_query().is_some() {
                 Some(cx.update(|cx| {
                     let scan = project.read(cx).worktree_for_id(directory.worktree_id, cx).ok_or_else(|| anyhow::anyhow!("Selected worktree closed"))?.read(cx).scan_id();
                     Ok::<_, anyhow::Error>((scan, crate::doctor::reproduction_buffer_versions(&project, directory.worktree_id, cx)))
@@ -3945,10 +3987,20 @@ mod advisory_fetch {
             } else if let AdvisoryRefreshRequest::RegistryVersions(query) = &request {
                 DiagnosticText::new(format!("Exact GET {}; only the explicitly selected and confirmed public coordinate is disclosed. No credentials, project/source/lock data, redirects, resolution, package downloads, cache replacement or lock/repository changes. One-MiB response and sixty-second deadline, transient results with bounded redacted operation history. Catalog-only {}: resolved artifact source remains {:?}, candidates are not verified updates or security fixes. Freshness, graph/source revision and compatibility uncertainty remain explicit", query.exact_url()?, query.is_catalog_only(), query.package().source.kind()))
             } else { DiagnosticText::new("Read only the exact separately displayed official source URLs, with no credential/project upload or redirects. Sixty-second total deadline, sixteen-KiB revision metadata or 128-MiB per archive, 256-MiB expanded/retained cache cap. Validate paths/checksums/source and required withdrawals before replacing this selected host's shared Made/Copper/Groovy public advisory cache; preserve previous data on incomplete refresh. No scripts, package installation, graph resolution, source changes, permissions or schedules. Revision lookup and archive download require separate actions. Only dataset availability is rechecked; it proves neither absence of vulnerabilities nor application security.") };
+            #[cfg(feature = "jvm-tools")]
+            let effects = request.maven_archive_disclosure()?.map(DiagnosticText::new).unwrap_or(effects);
+            let (title, before) = match &request {
+                #[cfg(feature = "jvm-tools")]
+                AdvisoryRefreshRequest::MavenArchiveReference(_) => (
+                    "Maven Central JAR reference",
+                    "Awaiting approval to read and hash this exact public release.",
+                ),
+                _ => ("Selected official advisory data", "No current reviewed retrieval/recheck has been observed. Cached data may be absent, stale or incomplete"),
+            };
             DoctorRepairReview::new(
                 AdvisoryRefreshAction { request, cache, expected_revision, source_inputs, #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))] projection: None },
                 binding,
-                DoctorCheck::new(&format!("dependency.advisory.refresh.{identity}"), "Selected official advisory data", CheckOutcome::Untested, "No current reviewed retrieval/recheck has been observed. Cached data may be absent, stale or incomplete", now),
+                DoctorCheck::new(&format!("dependency.advisory.refresh.{identity}"), title, CheckOutcome::Untested, before, now),
                 effects,
             )
         })
@@ -3963,11 +4015,38 @@ mod advisory_fetch {
         now: u64,
         cx: &mut gpui::App,
     ) -> gpui::Task<Result<DoctorRepairReview<AdvisoryRefreshAction>>> {
+        prepare_bound_registry_request(project, projection, AdvisoryRefreshRequest::RegistryVersions(query), generation, now, cx)
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    pub fn prepare_project_maven_archive_reference(
+        project: &gpui::Entity<project::Project>,
+        projection: DoctorDependencyProjection,
+        query: RegistryQuery,
+        generation: u64,
+        now: u64,
+        cx: &mut gpui::App,
+    ) -> gpui::Task<Result<DoctorRepairReview<AdvisoryRefreshAction>>> {
+        if !projection.is_maven_jar(query.node(), project, cx) {
+            return gpui::Task::ready(Err(anyhow::anyhow!("The selected Maven occurrence is not a resolved release JAR")));
+        }
+        prepare_bound_registry_request(project, projection, AdvisoryRefreshRequest::MavenArchiveReference(query), generation, now, cx)
+    }
+
+    fn prepare_bound_registry_request(
+        project: &gpui::Entity<project::Project>,
+        projection: DoctorDependencyProjection,
+        request: AdvisoryRefreshRequest,
+        generation: u64,
+        now: u64,
+        cx: &mut gpui::App,
+    ) -> gpui::Task<Result<DoctorRepairReview<AdvisoryRefreshAction>>> {
         let project = project.clone();
         cx.spawn(async move |cx| {
             let directory = cx.update(|cx| {
                 projection.revalidate(&project, cx)?;
-                query.revalidate_graph(projection.graph())?;
+                request.registry_query().context("Select the bound public registry request")?
+                    .revalidate_graph(projection.graph())?;
                 let directory = projection.binding().directory().clone();
                 ensure!(
                     project_repair_binding(&project, directory.clone(), generation, cx)?
@@ -3982,7 +4061,7 @@ mod advisory_fetch {
                         &project,
                         directory,
                         generation,
-                        AdvisoryRefreshRequest::RegistryVersions(query),
+                        request,
                         now,
                         cx,
                     )
@@ -4033,6 +4112,8 @@ mod advisory_fetch {
         Revision(ObservedRustSecRevision),
         Snapshot(AdvisorySnapshot),
         Registry(RegistryMetadata),
+        #[cfg(feature = "jvm-tools")]
+        MavenArchive(MavenArchiveReference),
         Clear(AdvisoryDataset),
         Scan(AdvisoryScan),
     }
@@ -4074,6 +4155,7 @@ mod advisory_fetch {
         ensure!(
             fixed.iter().any(|approved| approved == value)
                 || registry_updates::is_metadata_url(value)
+                || registry_updates::is_maven_archive_url(value)
                 || commit.is_some_and(|commit| commit.len() == 40
                     && commit.bytes().all(|byte| byte.is_ascii_hexdigit())),
             "Unapproved advisory source destination"
@@ -4359,6 +4441,25 @@ mod advisory_fetch {
                 body.source_modified_at,
             )?));
         }
+        #[cfg(feature = "jvm-tools")]
+        if let AdvisoryRefreshRequest::MavenArchiveReference(query) = &action.request {
+            const STAGE: &str = "Reading the reviewed Maven Central release JAR";
+            progress(sender, STAGE, 0)?;
+            let body = read_official_response_with_progress(
+                &client,
+                &query.exact_maven_archive_url()?,
+                registry_updates::MAX_MAVEN_ARCHIVE_BYTES,
+                |received| {
+                    ensure!(!cancelled.is_closed() && cancelled.is_empty()
+                        && !stopped.load(std::sync::atomic::Ordering::Acquire),
+                        "Maven content reference cancelled; no reference admitted");
+                    progress(sender, STAGE, received as u64)
+                },
+            ).await?;
+            return Ok(Retrieval::MavenArchive(MavenArchiveReference::from_body(
+                query.clone(), &body.bytes, observed_at,
+            )?));
+        }
         if action.request == AdvisoryRefreshRequest::ResolveRustSecRevision {
             progress(sender, "Retrieving official RustSec commit metadata", 0)?;
             let url = requests
@@ -4515,6 +4616,8 @@ mod advisory_fetch {
             let mut observed_rustsec_revision = None;
             let mut snapshot = None;
             let mut registry_metadata = None;
+            #[cfg(feature = "jvm-tools")]
+            let mut maven_archive_reference = None;
             if result.is_err() { stopped.store(true, std::sync::atomic::Ordering::Release); }
             let mut cleared_dataset = None;
             let mut scan = None;
@@ -4565,6 +4668,12 @@ mod advisory_fetch {
                     Retrieval::Registry(metadata) => {
                         let detail = format!("Bounded public catalog metadata observed; coverage {:?}, freshness {:?}. No dependency was downloaded/resolved/updated, no lock/repository changed and no security fix was verified. Catalog-only {}; artifact source {:?}", metadata.coverage, metadata.freshness(observed_at), metadata.query.is_catalog_only(), metadata.query.package().source.kind());
                         registry_metadata = Some(metadata);
+                        Ok(detail)
+                    }
+                    #[cfg(feature = "jvm-tools")]
+                    Retrieval::MavenArchive(reference) => {
+                        let detail = reference.summary();
+                        maven_archive_reference = Some(reference);
                         Ok(detail)
                     }
                     Retrieval::Revision(revision) => { observed_rustsec_revision = Some(revision); Ok("Official exact commit metadata was observed. Archive retrieval requires a separate approval; no cache was replaced".to_owned()) }
@@ -4618,6 +4727,8 @@ mod advisory_fetch {
                 },
                 Err(error) => {
                     observed_rustsec_revision = None; snapshot = None; registry_metadata = None; cleared_dataset = None; scan = None;
+                    #[cfg(feature = "jvm-tools")]
+                    { maven_archive_reference = None; }
                     (if is_cancelled { DoctorRepairOperationOutcome::Cancelled } else { DoctorRepairOperationOutcome::Failed }, format!("Incomplete advisory operation: {error}. Previous retained data is not newly established as fresh; no absence-of-findings/security conclusion"), if is_cancelled { CheckOutcome::Cancelled } else { CheckOutcome::Untested })
                 }
             };
@@ -4631,7 +4742,10 @@ mod advisory_fetch {
             }
             review.persist_outcome(product, &history, None, observed_at).await?;
             updates.close();
-            Ok(AdvisoryRefreshResult { review, observed_rustsec_revision, snapshot, registry_metadata, cleared_dataset, scan })
+            Ok(AdvisoryRefreshResult { review, observed_rustsec_revision, snapshot, registry_metadata, cleared_dataset, scan,
+                #[cfg(feature = "jvm-tools")]
+                maven_archive_reference,
+            })
         })
     }
 
@@ -8054,10 +8168,14 @@ mod advisory_match {
 pub use registry_updates::{
     RegistryMetadata, RegistryQuery, RegistryVersion, UpdateRecommendation, recommend_updates,
 };
+#[cfg(feature = "jvm-tools")]
+pub use registry_updates::MavenArchiveReference;
 
 #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
 mod registry_updates {
     use super::*;
+    #[cfg(feature = "jvm-tools")]
+    use anyhow::Context as _;
     use std::cmp::Ordering;
 
     pub(crate) const MAX_REGISTRY_BYTES: usize = 1024 * 1024;
@@ -8163,6 +8281,100 @@ mod registry_updates {
                 "Public version queries require a proven public registry and an unclassified artifact"
             );
             metadata_url(self.package.ecosystem, &self.package.name)
+        }
+
+        #[cfg(feature = "jvm-tools")]
+        pub fn exact_maven_archive_url(&self) -> Result<String> {
+            ensure!(
+                self.package.ecosystem == DependencyEcosystem::Maven,
+                "Select a public Maven release JAR"
+            );
+            self.exact_url()?;
+            maven_archive_url(&self.package.name, &self.package.version)
+        }
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    pub(super) const MAX_MAVEN_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
+
+    #[cfg(feature = "jvm-tools")]
+    fn maven_archive_url(coordinate: &str, version: &str) -> Result<String> {
+        let metadata = metadata_url(DependencyEcosystem::Maven, coordinate)?;
+        let base = metadata.strip_suffix("/maven-metadata.xml").context("Invalid Maven release path")?;
+        let (_, artifact) = coordinate.split_once(':').context("Select a public Maven coordinate")?;
+        ensure!(
+            !matches!(version, "" | "." | "..")
+                && version.len() <= 128
+                && version.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+                && !version.to_ascii_lowercase().contains("snapshot"),
+            "Maven content reference requires an exact non-snapshot release version"
+        );
+        Ok(format!("{base}/{version}/{artifact}-{version}.jar"))
+    }
+
+    pub(super) fn is_maven_archive_url(value: &str) -> bool {
+        #[cfg(feature = "jvm-tools")]
+        {
+            let parsed = value.strip_prefix("https://repo.maven.apache.org/maven2/")
+                .and_then(|path| path.rsplit_once('/'))
+                .and_then(|(path, _)| path.rsplit_once('/'))
+                .and_then(|(path, version)| path.rsplit_once('/').map(|(group, artifact)| (group, artifact, version)));
+            return parsed.is_some_and(|(group, artifact, version)| {
+                maven_archive_url(&format!("{}:{artifact}", group.replace('/', ".")), version)
+                    .is_ok_and(|url| url == value)
+            });
+        }
+        #[cfg(not(feature = "jvm-tools"))]
+        {
+            let _ = value;
+            false
+        }
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    #[derive(Clone, Debug)]
+    pub struct MavenArchiveReference {
+        query: RegistryQuery,
+        sha256: DependencyIdentity,
+        bytes: usize,
+        observed_at: u64,
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    impl MavenArchiveReference {
+        pub(super) fn from_body(query: RegistryQuery, bytes: &[u8], observed_at: u64) -> Result<Self> {
+            query.exact_maven_archive_url()?;
+            ensure!(
+                bytes.starts_with(b"PK\x03\x04") && bytes.len() <= MAX_MAVEN_ARCHIVE_BYTES,
+                "The exact Maven Central response was not a bounded JAR body"
+            );
+            Ok(Self {
+                query,
+                sha256: DependencyIdentity(Sha256::digest(bytes).into()),
+                bytes: bytes.len(),
+                observed_at,
+            })
+        }
+
+        pub fn query(&self) -> &RegistryQuery {
+            &self.query
+        }
+
+        #[cfg(target_os = "macos")]
+        pub(crate) fn compare(
+            &self,
+            observed: &crate::doctor::MavenTestArchiveEvidence,
+        ) -> Option<bool> {
+            (self.query.graph_revision() == &observed.graph && self.query.node() == observed.node)
+                .then(|| self.sha256.hex() == observed.sha256)
+        }
+
+        pub fn summary(&self) -> String {
+            let package = self.query.package();
+            format!(
+                "Maven Central reference for {} {}. SHA-256 {}. {} bytes observed at {} UTC Unix seconds. Local JAR origin remains unverified.",
+                package.name, package.version, self.sha256.hex(), self.bytes, self.observed_at,
+            )
         }
     }
 
@@ -8760,6 +8972,48 @@ mod registry_updates {
     #[cfg(all(test, feature = "rust-tools", feature = "jvm-tools"))]
     mod tests {
         use super::*;
+
+        #[test]
+        fn maven_archive_reference_matches_only_exact_public_release_and_occurrence() -> Result<()> {
+            let resolved = graph(DependencyEcosystem::Maven, "1.2.3", None);
+            let query = RegistryQuery::for_resolved(&resolved, 1)?;
+            let url = query.exact_maven_archive_url()?;
+            assert_eq!(url, "https://repo.maven.apache.org/maven2/org/example/library/1.2.3/library-1.2.3.jar");
+            assert!(is_maven_archive_url(&url));
+            for rejected in [
+                "https://repo.maven.apache.org/maven2/org/example/library/1.2.3/other-1.2.3.jar",
+                "https://repo.maven.apache.org/maven2/org/example/library/1.2.3/library-1.2.3.jar?redirect=elsewhere",
+                "https://repo.maven.apache.org/maven2/org/example/library/1.2.3-SNAPSHOT/library-1.2.3-SNAPSHOT.jar",
+                "https://repo.maven.apache.org/maven2/org/example/library/../library-1.2.3.jar",
+                "https://elsewhere.invalid/maven2/org/example/library/1.2.3/library-1.2.3.jar",
+            ] {
+                assert!(!is_maven_archive_url(rejected), "{rejected}");
+            }
+            assert!(MavenArchiveReference::from_body(query.clone(), b"<html>proxy</html>", 1000).is_err());
+            let fixture = b"PK\x03\x04REFERENCE_BYTES_NEVER_RETAINED";
+            let reference = MavenArchiveReference::from_body(query, fixture, 1000)?;
+            let digest = format!("{:x}", Sha256::digest(fixture));
+            assert!(reference.summary().contains(&digest));
+            assert!(!reference.summary().contains("REFERENCE_BYTES_NEVER_RETAINED"));
+            #[cfg(target_os = "macos")]
+            {
+                let mut observed = crate::doctor::MavenTestArchiveEvidence {
+                    graph: resolved.identity(),
+                    node: 1,
+                    sha256: digest,
+                };
+                assert_eq!(reference.compare(&observed), Some(true));
+                observed.sha256 = format!("{:x}", Sha256::digest(b"altered contents"));
+                assert_eq!(reference.compare(&observed), Some(false));
+                observed.node = 0;
+                assert_eq!(reference.compare(&observed), None);
+                observed.node = 1;
+                observed.graph = graph(DependencyEcosystem::Maven, "1.2.4", None).identity();
+                assert_eq!(reference.compare(&observed), None);
+            }
+            Ok(())
+        }
+
         fn graph(
             ecosystem: DependencyEcosystem,
             version: &str,
@@ -9231,6 +9485,28 @@ mod owner_projection {
                 #[cfg(feature = "jvm-tools")]
                 OwnerRevision::Jvm { root, .. } => root,
             }
+        }
+
+        #[cfg(feature = "jvm-tools")]
+        pub(crate) fn is_maven_jar(&self, node: usize, project: &Entity<Project>, cx: &App) -> bool {
+            let (root, format, report) = match &self.owner {
+                OwnerRevision::Jvm { root, format, report } => (root, format, report),
+                #[cfg(feature = "rust-tools")]
+                OwnerRevision::Cargo { .. } => return false,
+            };
+            if *format != project::jvm_project::JvmReviewedDependencyFormat::MavenSelectedTree
+                || self.graph.roots().contains(&node)
+            {
+                return false;
+            }
+            project.read(cx).lsp_store().read(cx)
+                .reviewed_jvm_dependency_snapshot(root, format, cx)
+                .is_some_and(|resolved| {
+                    resolved.report_identity == *report
+                        && resolved.nodes.get(node).is_some_and(|dependency| {
+                            dependency.artifact_type.as_deref() == Some("jar")
+                        })
+                })
         }
 
         fn same_dependency_owner(&self, other: &Self) -> bool {
