@@ -8430,6 +8430,11 @@ mod registry_updates {
         }
 
         #[cfg(target_os = "macos")]
+        pub(super) fn sha256(&self) -> &DependencyIdentity {
+            &self.sha256
+        }
+
+        #[cfg(target_os = "macos")]
         pub(crate) fn compare(
             &self,
             observed: &crate::doctor::MavenTestArchiveEvidence,
@@ -8496,6 +8501,28 @@ mod registry_updates {
             )
         }
 
+        pub(super) fn reference(&self) -> &MavenArchiveReference {
+            &self.reference
+        }
+
+        pub(super) fn receipt(&self) -> uuid::Uuid {
+            self.receipt
+        }
+
+        pub(super) fn matches_observation(&self, observed: &MavenArtifactAdvisories) -> bool {
+            observed.complete
+                && observed.node == self.reference.query().node()
+                && observed.receipt == self.receipt
+                && observed.digest == self.reference.sha256
+        }
+
+        pub(super) fn matches_evidence(&self, evidence_id: uuid::Uuid) -> bool {
+            let task = format!("task:{}", self.receipt);
+            self.test.evidence().iter().any(|evidence| {
+                evidence.id == evidence_id && evidence.owner_reference.as_str() == task
+            })
+        }
+
         pub(super) fn match_retained(
             &self,
             graph: &DependencyGraph,
@@ -8540,17 +8567,7 @@ mod registry_updates {
             now: u64,
             check_cancelled: impl Fn() -> Result<()>,
         ) -> Result<MavenArtifactAdvisories> {
-            ensure!(snapshot.dataset == AdvisoryDataset::OsvMaven, "The selected JAR requires the OSV Maven dataset");
-            self.query.revalidate_graph(graph)?;
-            let mut package = self.query.package().clone();
-            // Only this content-matched JAR is a public advisory subject. The project graph
-            // still records its original repository provenance and path coverage.
-            package.source = DependencySource::public_registry(DependencyEcosystem::Maven);
-            let mut provenance = graph.provenance().clone();
-            provenance.coverage = DependencyCoverage::Complete;
-            provenance.limitations.clear();
-            let selected = DependencyGraph::new(provenance, vec![package], vec![], vec![0])?;
-            let scan = match_advisories(&selected, snapshot, now, check_cancelled)?;
+            let scan = self.scan_content(graph, snapshot, now, check_cancelled)?;
             Ok(MavenArtifactAdvisories {
                 node: self.query.node(),
                 identifiers: scan.findings.into_iter()
@@ -8563,6 +8580,26 @@ mod registry_updates {
                 receipt,
                 digest: self.sha256.clone(),
             })
+        }
+
+        pub(super) fn scan_content(
+            &self,
+            graph: &DependencyGraph,
+            snapshot: &AdvisorySnapshot,
+            now: u64,
+            check_cancelled: impl Fn() -> Result<()>,
+        ) -> Result<AdvisoryScan> {
+            ensure!(snapshot.dataset == AdvisoryDataset::OsvMaven, "The selected JAR requires the OSV Maven dataset");
+            self.query.revalidate_graph(graph)?;
+            let mut package = self.query.package().clone();
+            // Only this content-matched JAR is a public advisory subject. The project graph
+            // still records its original repository provenance and path coverage.
+            package.source = DependencySource::public_registry(DependencyEcosystem::Maven);
+            let mut provenance = graph.provenance().clone();
+            provenance.coverage = DependencyCoverage::Complete;
+            provenance.limitations.clear();
+            let selected = DependencyGraph::new(provenance, vec![package], vec![], vec![0])?;
+            match_advisories(&selected, snapshot, now, check_cancelled)
         }
     }
 
@@ -9240,6 +9277,27 @@ mod registry_updates {
             assert_eq!(matched.node, 1);
             assert_eq!(matched.identifiers, ["GHSA-test-mavn-test"]);
             assert!(matched.complete);
+            let mut fixed_nodes = resolved.nodes().to_vec();
+            fixed_nodes.get_mut(1).context("Selected fixture package")?.version = "1.2.4".into();
+            let fixed = DependencyGraph::new(
+                resolved.provenance().clone(), fixed_nodes,
+                resolved.edges().to_vec(), resolved.roots().to_vec(),
+            )?;
+            let fixed_query = RegistryQuery::for_confirmed_public_catalog(
+                &fixed, 1, "org.example:library",
+            )?;
+            let fixed_reference = MavenArchiveReference::from_body(
+                fixed_query, b"PK\x03\x04fixed", NOW,
+            )?;
+            assert!(reference.scan_content(&fixed, &snapshot, NOW, || Ok(())).is_err(),
+                "The old JAR reference cannot attest the changed owner graph");
+            let clearance = fixed_reference.scan_content(&fixed, &snapshot, NOW, || Ok(()))?;
+            let finding = clearance.findings.first().context("Current selected advisory")?;
+            assert!(advisory_match::is_documented_fix(&snapshot, finding, "1.2.3", "1.2.4")?);
+            assert!(!advisory_match::is_documented_fix(&snapshot, finding, "1.2.3", "1.2.3")?);
+            let stale = fixed_reference.scan_content(&fixed, &snapshot, NOW + 86400, || Ok(()))?;
+            assert_ne!(stale.freshness, AdvisoryFreshness::Fresh);
+
             assert!(matched.summary().contains(&receipt.to_string()));
             assert_eq!(
                 resolved.nodes().get(1).context("Selected fixture package")?.source.kind(),
@@ -9734,6 +9792,7 @@ mod owner_projection {
         #[cfg(feature = "jvm-tools")]
         fn maven_structure(
             &self,
+            target: Option<usize>,
             project: &Entity<Project>,
             cx: &App,
         ) -> Result<Option<std::sync::Arc<project::jvm_project::MavenDependencyGraph>>> {
@@ -9760,7 +9819,10 @@ mod owner_projection {
                 (maven.pom.worktree_id == root.worktree_id && parent == root.path.as_ref())
                     .then_some(maven.dependency_graph.as_ref()?)
             }).context("Collect the current Maven graph for this module in Dependencies")?;
-            reconcile_maven_structure(graph, reviewed)?;
+            let selected_paths = target
+                .map(|node| self.graph().introducing_paths_with_coverage(node, true))
+                .transpose()?;
+            reconcile_maven_structure(graph, reviewed, selected_paths.as_ref())?;
             Ok(Some(graph.clone()))
         }
 
@@ -10246,6 +10308,8 @@ mod owner_projection {
     #[derive(Clone)]
     struct DependencyAdvisoryVerification {
         validation: crate::doctor::DoctorComparisonSnapshot,
+        #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+        maven: Option<MavenVerificationBaseline>,
         candidate: DependencyInstance,
         catalog_only: bool,
         revision: DependencyIdentity,
@@ -10253,6 +10317,13 @@ mod owner_projection {
         dataset: AdvisoryDataset,
         affected: Vec<DiagnosticText>,
         complete: bool,
+    }
+
+    #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+    #[derive(Clone)]
+    struct MavenVerificationBaseline {
+        artifact: registry_updates::MavenArtifactAdvisoryInput,
+        structure: std::sync::Arc<project::jvm_project::MavenDependencyGraph>,
     }
 
     pub struct DoctorDependencyVerification {
@@ -10354,6 +10425,16 @@ mod owner_projection {
             matches!(self.intent, DependencyVerificationIntent::Removal)
         }
 
+        #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+        pub(crate) fn maven_upgrade_target(&self) -> Option<String> {
+            match &self.intent {
+                DependencyVerificationIntent::Advisory(advisory) if advisory.maven.is_some() => {
+                    Some(format!("{} {}", advisory.candidate.name, advisory.candidate.version))
+                }
+                _ => None,
+            }
+        }
+
         pub(crate) fn removal_target(&self) -> Option<DiagnosticText> {
             if self.is_removal() {
                 self.projection.graph().nodes().get(self.node).map(|instance| {
@@ -10394,8 +10475,19 @@ mod owner_projection {
             #[cfg(feature = "jvm-tools")]
             if let Some(reviewed) = &self.maven_removal_structure {
                 ensure!(
-                    self.projection.maven_structure(project, cx)?
+                    self.projection.maven_structure(None, project, cx)?
                         .is_some_and(|current| std::sync::Arc::ptr_eq(reviewed, &current)),
+                    "The reviewed Maven structure changed before baseline admission"
+                );
+            }
+            #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+            if let DependencyVerificationIntent::Advisory(advisory) = &self.intent
+                && let Some(maven) = &advisory.maven
+            {
+                maven.artifact.revalidate(&self.projection, project, cx)?;
+                ensure!(
+                    self.projection.maven_structure(Some(self.node), project, cx)?
+                        .is_some_and(|current| std::sync::Arc::ptr_eq(&maven.structure, &current)),
                     "The reviewed Maven structure changed before baseline admission"
                 );
             }
@@ -10413,7 +10505,7 @@ mod owner_projection {
             ensure!(project.read(cx).is_local(), "Dependency removal verification requires the local owning host");
             let graph = projection.graph();
             #[cfg(feature = "jvm-tools")]
-            let maven_removal_structure = projection.maven_structure(project, cx)?;
+            let maven_removal_structure = projection.maven_structure(None, project, cx)?;
             let complete = graph.provenance().coverage == DependencyCoverage::Complete;
             #[cfg(feature = "jvm-tools")]
             let complete = complete || maven_removal_structure.is_some();
@@ -10440,13 +10532,34 @@ mod owner_projection {
             })
         }
 
-        pub fn capture(
+        #[cfg(test)]
+        fn capture(
             proposal: DoctorDependencyRepairProposal,
             validation: &crate::doctor::DoctorComparisonSnapshot,
             advisory: &AdvisorySnapshot,
             observed_at: u64,
             project: &Entity<Project>,
             cx: &App,
+        ) -> Result<Self> {
+            Self::capture_reviewed(
+                proposal, validation, advisory, observed_at, project, cx,
+                #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+                None,
+            )
+        }
+
+        pub(crate) fn capture_reviewed(
+            proposal: DoctorDependencyRepairProposal,
+            validation: &crate::doctor::DoctorComparisonSnapshot,
+            advisory: &AdvisorySnapshot,
+            observed_at: u64,
+            project: &Entity<Project>,
+            cx: &App,
+            #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+            maven_review: Option<(
+                &registry_updates::MavenArchiveReference,
+                &registry_updates::MavenArtifactAdvisories,
+            )>,
         ) -> Result<Self> {
             Self::validate_baseline(&proposal.projection, validation, project, cx)?;
             let original = proposal
@@ -10462,15 +10575,45 @@ mod owner_projection {
                         && advisory.dataset == AdvisoryDataset::OsvMaven),
                 "Selected advisory dataset belongs to another ecosystem"
             );
-            let graph = verification_slice(proposal.projection.graph(), original)?;
-            let scan = match_advisories(&graph, advisory, observed_at, || Ok(()))?;
+            #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+            let maven = if let Some((reference, observation)) = maven_review {
+                ensure!(
+                    reference.query().node() == proposal.node
+                        && original.ecosystem == DependencyEcosystem::Maven
+                        && proposal.candidate.name == original.name
+                        && proposal.candidate.classifier == original.classifier
+                        && proposal.candidate.configuration == original.configuration,
+                    "Select an update for the exact reviewed Maven coordinate and configuration"
+                );
+                let artifact = registry_updates::MavenArtifactAdvisoryInput::new(
+                    reference, validation, &proposal.projection, project, cx,
+                ).context("Run the reviewed test against the exact Maven release before reviewing the change")?;
+                ensure!(artifact.matches_observation(observation),
+                    "Run Audit dependencies for the exact Maven JAR and current passing test before reviewing the change");
+                let structure = proposal.projection.maven_structure(Some(proposal.node), project, cx)?
+                    .context("Collect current Maven introducing paths in Dependencies")?;
+                Some(MavenVerificationBaseline { artifact, structure })
+            } else {
+                None
+            };
+            let ordinary_scan = || {
+                let graph = verification_slice(proposal.projection.graph(), original)?;
+                match_advisories(&graph, advisory, observed_at, || Ok(()))
+            };
+            #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+            let scan = match &maven {
+                Some(maven) => maven.artifact.reference().scan_content(
+                    proposal.projection.graph(), advisory, observed_at, || Ok(()),
+                )?,
+                None => ordinary_scan()?,
+            };
+            #[cfg(not(all(feature = "jvm-tools", target_os = "macos")))]
+            let scan = ordinary_scan()?;
             let affected = scan
                 .findings
                 .iter()
                 .filter(|finding| {
-                    finding.evidence.package == *original
-                        && finding.evidence.state
-                            == DependencyAdvisoryState::KnownAffectedDependency
+                    finding.evidence.state == DependencyAdvisoryState::KnownAffectedDependency
                 })
                 .map(|finding| finding.evidence.identifier.clone())
                 .collect::<Vec<_>>();
@@ -10491,6 +10634,11 @@ mod owner_projection {
             let complete = scan.coverage == DependencyCoverage::Complete
                 && scan.freshness == AdvisoryFreshness::Fresh
                 && scan.upstream_freshness == Some(AdvisoryFreshness::Fresh);
+            #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+            if maven.is_some() {
+                ensure!(complete && !affected.is_empty(),
+                    "Review fresh advisory evidence for the exact affected Maven release before capturing an advisory upgrade");
+            }
             Ok(Self {
                 projection: proposal.projection,
                 node: proposal.node,
@@ -10499,6 +10647,8 @@ mod owner_projection {
                 maven_removal_structure: None,
                 intent: DependencyVerificationIntent::Advisory(DependencyAdvisoryVerification {
                     validation: validation.clone(),
+                    #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+                    maven,
                     candidate: proposal.candidate,
                     catalog_only: proposal.catalog_only,
                     revision: scan.advisory_revision,
@@ -10510,7 +10660,8 @@ mod owner_projection {
             })
         }
 
-        pub fn verify_retained_current(
+        #[cfg(test)]
+        fn verify_retained_current(
             &self,
             current: DoctorDependencyProjection,
             tests: crate::doctor::DoctorComparisonSnapshot,
@@ -10521,8 +10672,30 @@ mod owner_projection {
             project: &Entity<Project>,
             cx: &mut App,
         ) -> gpui::Task<Result<DoctorDependencyVerification>> {
+            self.verify_reviewed_current(
+                current, tests, evidence_id, change, observed_at, cancelled, project, cx,
+                #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+                None,
+            )
+        }
+
+        pub(crate) fn verify_reviewed_current(
+            &self,
+            current: DoctorDependencyProjection,
+            tests: crate::doctor::DoctorComparisonSnapshot,
+            evidence_id: uuid::Uuid,
+            change: crate::doctor::DoctorReviewedChange,
+            observed_at: u64,
+            cancelled: async_channel::Receiver<()>,
+            project: &Entity<Project>,
+            cx: &mut App,
+            #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+            maven_reference: Option<registry_updates::MavenArchiveReference>,
+        ) -> gpui::Task<Result<DoctorDependencyVerification>> {
             self.verify_current(
                 current, Some((tests, evidence_id)), change, observed_at, cancelled, project, cx,
+                #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+                maven_reference,
             )
         }
 
@@ -10540,7 +10713,11 @@ mod owner_projection {
                 description: DiagnosticText::new("Review of the selected dependency's absence from the resolved scope"),
                 session_id: None,
             };
-            self.verify_current(current, None, change, observed_at, cancelled, project, cx)
+            self.verify_current(
+                current, None, change, observed_at, cancelled, project, cx,
+                #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+                None,
+            )
         }
 
         fn verify_current(
@@ -10552,6 +10729,8 @@ mod owner_projection {
             cancelled: async_channel::Receiver<()>,
             project: &Entity<Project>,
             cx: &mut App,
+            #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+            maven_reference: Option<registry_updates::MavenArchiveReference>,
         ) -> gpui::Task<Result<DoctorDependencyVerification>> {
             let baseline = self.clone();
             let project = project.clone();
@@ -10583,26 +10762,50 @@ mod owner_projection {
                 } else {
                     (None, None)
                 };
+                #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+                let maven_artifact = match (&baseline.intent, &tests) {
+                    (DependencyVerificationIntent::Advisory(expected), Some((tests, evidence_id)))
+                        if expected.maven.is_some() =>
+                    {
+                        let reference = maven_reference.as_ref()
+                            .context("Review the Maven Central JAR reference for the changed release")?;
+                        let artifact = cx.update(|cx| registry_updates::MavenArtifactAdvisoryInput::new(
+                            reference, tests, &current, &project, cx,
+                        )).context("Run the same reviewed test against the changed Maven JAR and match its digest")?;
+                        ensure!(artifact.matches_evidence(*evidence_id),
+                            "Select the passing test receipt that observed the exact changed Maven JAR");
+                        Some(artifact)
+                    }
+                    _ => None,
+                };
+                #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+                let maven_target = maven_artifact.as_ref().map(|artifact| artifact.reference().query().node());
+                #[cfg(all(feature = "jvm-tools", not(target_os = "macos")))]
+                let maven_target = None;
                 #[cfg(feature = "jvm-tools")]
-                let maven_structure = if baseline.maven_removal_structure.is_some() {
-                    Some(cx.update(|cx| current.maven_structure(&project, cx))?
+                let maven_structure = if baseline.maven_removal_structure.is_some() || maven_target.is_some() {
+                    Some(cx.update(|cx| current.maven_structure(maven_target, &project, cx))?
                         .context("Collect complete Maven resolution for the reviewed module")?)
                 } else {
                     None
                 };
                 #[cfg(feature = "jvm-tools")]
-                let maven_removal_complete = maven_structure.is_some();
+                let maven_structure_complete = maven_structure.is_some();
                 #[cfg(not(feature = "jvm-tools"))]
-                let maven_removal_complete = false;
+                let maven_structure_complete = false;
                 let validate_current = |cx: &App| {
                     current.revalidate(&project, cx)?;
                     #[cfg(feature = "jvm-tools")]
                     if let Some(reviewed) = &maven_structure {
                         ensure!(
-                            current.maven_structure(&project, cx)?
+                            current.maven_structure(maven_target, &project, cx)?
                                 .is_some_and(|graph| std::sync::Arc::ptr_eq(reviewed, &graph)),
                             "The current Maven structure changed during verification"
                         );
+                    }
+                    #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+                    if let Some(artifact) = &maven_artifact {
+                        artifact.revalidate(&current, &project, cx)?;
                     }
                     match (&baseline.intent, &tests) {
                         (DependencyVerificationIntent::Advisory(expected), Some((tests, evidence_id))) => {
@@ -10620,9 +10823,22 @@ mod owner_projection {
                 let evidence_id = tests.as_ref().map(|(_, id)| *id);
                 let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(cancelled.is_closed() || !cancelled.is_empty()));
                 let matching_at = observed_at.saturating_add(executor.now().duration_since(started).as_secs());
+                #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+                let current_archive = maven_artifact.as_ref()
+                    .map(|artifact| (artifact.reference().clone(), artifact.receipt()));
                 let result = executor.spawn({
-                    let baseline = baseline.clone(); let current = current.clone(); let stop = stop.clone(); let change = change.clone();
-                    async move { baseline.evaluate_guarded(current.graph(), advisory.as_ref(), functional, detail, evidence_id, change, matching_at, maven_removal_complete, &stop) }
+                    let baseline = baseline.clone();
+                    let current = current.clone();
+                    let stop = stop.clone();
+                    let change = change.clone();
+                    async move {
+                        baseline.evaluate_guarded(
+                            current.graph(), advisory.as_ref(), functional, detail, evidence_id,
+                            change, matching_at, maven_structure_complete, &stop,
+                            #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+                            current_archive.as_ref(),
+                        )
+                    }
                 });
                 let deadline = async {
                     futures::future::select(Box::pin(cancelled.recv()), Box::pin(executor.timer(std::time::Duration::from_secs(60)))).await
@@ -10677,6 +10893,8 @@ mod owner_projection {
                 observed_at,
                 false,
                 &cancelled,
+                #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+                None,
             )
         }
 
@@ -10689,8 +10907,10 @@ mod owner_projection {
             evidence_id: Option<uuid::Uuid>,
             change: crate::doctor::DoctorReviewedChange,
             observed_at: u64,
-            maven_removal_complete: bool,
+            maven_structure_complete: bool,
             cancelled: &std::sync::atomic::AtomicBool,
+            #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+            maven_archive: Option<&(registry_updates::MavenArchiveReference, uuid::Uuid)>,
         ) -> Result<DoctorDependencyVerification> {
             use crate::doctor::DoctorComparisonOutcome as Outcome;
             let advisory_revisions = match (&self.intent, advisory) {
@@ -10722,6 +10942,11 @@ mod owner_projection {
                 result.outcome = functional;
                 return Ok(result);
             }
+            #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+            let maven_upgrade = maven_archive.is_some()
+                && matches!(&self.intent, DependencyVerificationIntent::Advisory(expected) if expected.maven.is_some());
+            #[cfg(not(all(feature = "jvm-tools", target_os = "macos")))]
+            let maven_upgrade = false;
             let before = self.projection.graph();
             let original = before
                 .nodes()
@@ -10734,7 +10959,7 @@ mod owner_projection {
                 || current.provenance().inputs == before.provenance().inputs
                 || current.identity() == before.identity()
                 || (current.provenance().coverage != DependencyCoverage::Complete
-                    && !(self.is_removal() && maven_removal_complete))
+                    && !maven_structure_complete)
             {
                 result.detail = DiagnosticText::new(
                     "Incomplete: the current resolved graph is partial, stale, unchanged or belongs to another host",
@@ -10773,7 +10998,7 @@ mod owner_projection {
             let advisory = advisory.context("Current retained advisory evidence is unavailable")?;
             if advisory.dataset != expected.dataset
                 || !expected.complete
-                || expected.catalog_only
+                || (expected.catalog_only && !maven_upgrade)
                 || advisory.fetched_at < expected.fetched_at
             {
                 result.detail = DiagnosticText::new(
@@ -10781,18 +11006,31 @@ mod owner_projection {
                 );
                 return Ok(result);
             }
-            let Some(candidate_node) = current
-                .nodes()
-                .iter()
-                .position(|node| node == &expected.candidate)
+            let mut local_candidate = expected.candidate.clone();
+            if maven_upgrade {
+                local_candidate.source = original.source.clone();
+            }
+            let mut candidate_nodes = current.nodes().iter().enumerate()
+                .filter(|(_, node)| *node == &local_candidate);
+            let candidate_node = candidate_nodes.next().map(|(index, _)| index);
+            let Some(candidate_node) = candidate_node.filter(|_| !maven_upgrade || candidate_nodes.next().is_none())
             else {
                 result.detail = DiagnosticText::new(
                     "Incomplete: the exact selected candidate/source/classifier/configuration was not observed in the changed resolved graph",
                 );
                 return Ok(result);
             };
-            let previous_paths = before.introducing_paths(self.node)?;
-            let candidate_paths = current.introducing_paths(candidate_node)?;
+            #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+            if let Some((reference, _)) = maven_archive {
+                ensure!(reference.query().node() == candidate_node,
+                    "The tested Maven JAR does not belong to the exact candidate occurrence");
+            }
+            let previous_paths = before.introducing_paths_with_coverage(
+                self.node, maven_upgrade || before.provenance().coverage == DependencyCoverage::Complete,
+            )?;
+            let candidate_paths = current.introducing_paths_with_coverage(
+                candidate_node, maven_upgrade || current.provenance().coverage == DependencyCoverage::Complete,
+            )?;
             let renamed_terminal = (original.ecosystem == DependencyEcosystem::Maven
                 && original.name != expected.candidate.name)
                 .then_some((original.name.as_str(), expected.candidate.name.as_str()));
@@ -10800,6 +11038,7 @@ mod owner_projection {
                 || previous_paths.cycle_observed
                 || candidate_paths.truncated
                 || candidate_paths.cycle_observed
+                || (maven_upgrade && previous_paths.paths.len() != candidate_paths.paths.len())
                 || !previous_paths.paths.iter().all(|previous| {
                     candidate_paths
                         .paths
@@ -10831,14 +11070,24 @@ mod owner_projection {
                 );
                 return Ok(result);
             }
-            let selected = verification_slice(current, &expected.candidate)?;
-            let scan = match_advisories(&selected, advisory, observed_at, || {
+            let check_cancelled = || {
                 ensure!(
                     !cancelled.load(std::sync::atomic::Ordering::Acquire),
                     "Dependency advisory matching cancelled; remaining records are unevaluated"
                 );
                 Ok(())
-            })?;
+            };
+            let ordinary_scan = || {
+                let selected = verification_slice(current, &expected.candidate)?;
+                match_advisories(&selected, advisory, observed_at, check_cancelled)
+            };
+            #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+            let scan = match maven_archive {
+                Some((reference, _)) => reference.scan_content(current, advisory, observed_at, check_cancelled)?,
+                None => ordinary_scan()?,
+            };
+            #[cfg(not(all(feature = "jvm-tools", target_os = "macos")))]
+            let scan = ordinary_scan()?;
             if scan.coverage != DependencyCoverage::Complete
                 || scan.freshness != AdvisoryFreshness::Fresh
                 || scan.upstream_freshness != Some(AdvisoryFreshness::Fresh)
@@ -10848,7 +11097,10 @@ mod owner_projection {
                 );
                 return Ok(result);
             }
-            if current.nodes().contains(original) {
+            if current.nodes().contains(original) || (maven_upgrade && current.nodes().iter().any(|node| {
+                node.ecosystem == original.ecosystem && node.name == original.name
+                    && node.version == original.version && node.classifier == original.classifier
+            })) {
                 result.outcome = Outcome::CriterionNotMet;
                 result.detail = DiagnosticText::new(
                     "Still failing: the original selected resolved instance remains",
@@ -10867,8 +11119,7 @@ mod owner_projection {
             if original.name == expected.candidate.name {
                 for identifier in &expected.affected {
                     let finding = scan.findings.iter().find(|finding| {
-                        finding.evidence.package == expected.candidate
-                            && &finding.evidence.identifier == identifier
+                        &finding.evidence.identifier == identifier
                     });
                     let Some(finding) = finding else {
                         result.detail = DiagnosticText::new(
@@ -10901,6 +11152,17 @@ mod owner_projection {
                 return Ok(result);
             }
             result.outcome = Outcome::VerifiedSelectedTarget;
+            #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+            if let (Some(maven), Some((reference, receipt))) = (&expected.maven, maven_archive) {
+                result.verification_evidence = Some(*receipt);
+                result.detail = DiagnosticText::new(format!(
+                    "Verified selected Maven upgrade: {} {} to {} on the same introducing paths, with documented advisory fixes and the same passing JUnit case. Before: test receipt {}, SHA-256 {}. After: test receipt {}, SHA-256 {}.",
+                    original.name, original.version, expected.candidate.version,
+                    maven.artifact.receipt(), maven.artifact.reference().sha256().hex(),
+                    receipt, reference.sha256().hex(),
+                ));
+                return Ok(result);
+            }
             result.detail = DiagnosticText::new(if original.name == expected.candidate.name {
                 if expected.affected.is_empty() {
                     "Verified selected update observation: exact candidate resolved, original instances removed, current selected-package advisory matching and relevant owner-observed tests. No findings is not proof of security; overall security, exploitability and general compatibility remain unknown"
@@ -11080,6 +11342,7 @@ mod owner_projection {
     fn reconcile_maven_structure(
         owner: &project::jvm_project::MavenDependencyGraph,
         reviewed: &project::jvm_project::JvmDependencyGraph,
+        selected_paths: Option<&DependencyIntroducingPaths>,
     ) -> Result<()> {
         use project::jvm_project::JvmDependencyBuildSystem;
         ensure!(
@@ -11165,6 +11428,20 @@ mod owner_projection {
                 }),
             "The Maven graph and reviewed tree disagree on selected occurrences or conflict winners"
         );
+        if let Some(paths) = selected_paths {
+            ensure!(!paths.truncated && !paths.cycle_observed, "The reviewed Maven introducing paths are incomplete");
+            let introducing_nodes = paths.paths.iter()
+                .flat_map(|path| path.nodes.iter().copied())
+                .collect::<BTreeSet<_>>();
+            ensure!(
+                !owner.edges.iter().any(|edge| {
+                    edge.omitted
+                        && selected.get(edge.selected_node.as_str())
+                            .is_some_and(|node| introducing_nodes.contains(&(*node as usize)))
+                }),
+                "The selected dependency has a mediated introducing path that the reviewed tree omits"
+            );
+        }
         Ok(())
     }
 
@@ -11673,12 +11950,24 @@ mod owner_projection {
                 excludes: vec![],
             };
             let reviewed = parse_maven_dependency_report(root.to_string().as_bytes(), path(""), &mode)?;
-            assert!(reconcile_maven_structure(&owner, &reviewed).is_err(), "Cut cycles leave path coverage incomplete");
+            assert!(reconcile_maven_structure(&owner, &reviewed, None).is_err(), "Cut cycles leave path coverage incomplete");
             owner.cycle_count = 0;
             owner.cycles.clear();
-            reconcile_maven_structure(&owner, &reviewed)?;
+            reconcile_maven_structure(&owner, &reviewed, None)?;
             let audit = project_jvm(&reviewed, evidence())?;
             assert_eq!(audit.provenance().coverage, DependencyCoverage::Partial);
+            let paths_to = |name: &str| {
+                let target = reviewed.nodes.iter().position(|node| node.artifact_id == name)
+                    .context("Find the reviewed Maven dependency")?;
+                audit.introducing_paths_with_coverage(target, true)
+            };
+            let provided_paths = paths_to("provided")?;
+            reconcile_maven_structure(&owner, &reviewed, Some(&provided_paths))?;
+            let mediated_paths = paths_to("shared")?;
+            assert!(
+                reconcile_maven_structure(&owner, &reviewed, Some(&mediated_paths)).is_err(),
+                "An omitted Maven occurrence cannot establish complete selected paths"
+            );
             let mut duplicate = owner.clone();
             let mut extra = duplicate
                 .edges
@@ -11698,14 +11987,14 @@ mod owner_projection {
                 component: extra.component.clone(),
             });
             duplicate.edges.push(extra);
-            assert!(reconcile_maven_structure(&duplicate, &reviewed).is_err());
+            assert!(reconcile_maven_structure(&duplicate, &reviewed, None).is_err());
             let mut wrong = reviewed.clone();
             let edge = wrong.edges.iter_mut().find(|edge| edge.scope == "provided").context("Missing test edge")?;
             edge.scope = "runtime".into();
-            assert!(reconcile_maven_structure(&owner, &wrong).is_err());
+            assert!(reconcile_maven_structure(&owner, &wrong, None).is_err());
             let omitted = owner.edges.iter_mut().find(|edge| edge.omitted).context("Missing conflict fixture")?;
             omitted.selected_node = "missing winner".into();
-            assert!(reconcile_maven_structure(&owner, &reviewed).is_err());
+            assert!(reconcile_maven_structure(&owner, &reviewed, None).is_err());
             Ok(())
         }
 
@@ -12913,6 +13202,8 @@ mod owner_projection {
                 maven.projection.graph = before;
                 maven.node = 0;
                 maven.intent = DependencyVerificationIntent::Advisory(DependencyAdvisoryVerification {
+                    #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+                    maven: None,
                     dataset: AdvisoryDataset::OsvMaven,
                     revision: before_data.identity().expect("Before revision"),
                     affected: vec![DiagnosticText::new("GHSA-aaaa-bbbb-cccc")],

@@ -1387,7 +1387,15 @@ impl DoctorView {
                 DoctorDependencyRepairProposal::replacement(projection, node, package)?
             };
             let observed = Self::now()?;
-            let validation = if self.project_checks {
+            #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+            let maven_review = candidate.is_some()
+                && self.security.maven_archive_reference.as_ref()
+                    .is_some_and(|reference| reference.query().node() == node)
+                && self.security.scan.as_ref().and_then(|scan| scan.maven_artifact.as_ref())
+                    .is_some_and(|artifact| artifact.node == node && !artifact.identifiers.is_empty());
+            #[cfg(not(all(feature = "jvm-tools", target_os = "macos")))]
+            let maven_review = false;
+            let validation = if self.project_checks && !maven_review {
                 let (case, _) = self.investigation.dependency_test.as_ref()
                     .context("Choose the relevant case in Test evidence for dependency changes")?;
                 let (provider, node, discovery) = case.current_selection(&self.project, cx)?;
@@ -1410,10 +1418,11 @@ impl DoctorView {
             Ok::<_, anyhow::Error>((
                 proposal,
                 validation,
+                maven_review,
             ))
         })();
         match prepared {
-            Ok((proposal, validation)) => {
+            Ok((proposal, validation, maven_review)) => {
                 let generation = self.generation;
                 self.preparation = Some(cx.spawn_in(window, async move |view, cx| {
                     let validation = validation.await;
@@ -1426,8 +1435,24 @@ impl DoctorView {
                             let advisory = this.security.snapshot.as_ref().context(
                                 "First review retained advisory evaluation to establish the security baseline",
                             )?;
-                            let baseline = DoctorDependencyVerificationBaseline::capture(
+                            #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+                            let reviewed_maven = if maven_review {
+                                let reference = this.security.maven_archive_reference.as_ref()
+                                    .context("The reviewed Maven reference changed")?;
+                                let scan = this.security.scan.as_ref()
+                                    .context("The reviewed Maven audit changed")?;
+                                anyhow::ensure!(scan.advisory_revision == advisory.identity()?,
+                                    "The reviewed Maven audit no longer matches the selected advisory revision");
+                                Some((reference, scan.maven_artifact.as_ref().context("The tested Maven JAR audit changed")?))
+                            } else {
+                                None
+                            };
+                            #[cfg(not(all(feature = "jvm-tools", target_os = "macos")))]
+                            let _ = maven_review;
+                            let baseline = DoctorDependencyVerificationBaseline::capture_reviewed(
                                 proposal.clone(), &validation, advisory, Self::now()?, &this.project, cx,
+                                #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+                                reviewed_maven,
                             )?;
                             Ok((baseline, validation))
                         });
@@ -1507,7 +1532,7 @@ impl DoctorView {
                 description: DiagnosticText::new(description),
                 session_id,
             };
-            let operation = baseline.verify_retained_current(
+            let operation = baseline.verify_reviewed_current(
                 current,
                 tests,
                 evidence_id,
@@ -1516,6 +1541,8 @@ impl DoctorView {
                 cancelled,
                 &self.project,
                 cx,
+                #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+                self.security.maven_archive_reference.clone(),
             );
             Ok::<_, anyhow::Error>((cancel, operation))
         })();
@@ -2360,7 +2387,7 @@ impl DoctorView {
                 .log_err()
         {
             controls = controls
-                .child(Label::new("For Maven removal verification, collect the module’s offline graph in Dependencies, then review a fresh selected tree here. Repeat after editing.")
+                .child(Label::new("For Maven removal or upgrade verification, collect the module’s offline graph in Dependencies, then review a fresh selected tree here. Repeat after editing.")
                     .color(Color::Muted))
                 .child(Button::new("doctor-security-open-dependencies", "Open Dependencies")
                     .tab_index(0_isize)
@@ -2378,6 +2405,12 @@ impl DoctorView {
         } else {
             ("Select the relevant case in Test evidence for dependency changes before reviewing the change. Afterward, collect a fresh resolved graph and select the passing result from that same case.".into(), "Verify selected dependency change")
         };
+        #[cfg(all(feature = "jvm-tools", target_os = "macos"))]
+        let instruction = self.security.baseline.as_ref()
+            .and_then(|baseline| baseline.maven_upgrade_target())
+            .map_or(instruction, |target| format!(
+                "Reviewed Maven upgrade to {target}. Collect the changed graph, review the exact release JAR reference and run the same JUnit case with the new local JAR."
+            ));
         controls = controls.child(Label::new(instruction)).child(
             div().debug_selector(|| "doctor-security-verify".into()).child(
                 Button::new("doctor-security-verify", verification_label)

@@ -71,6 +71,16 @@ evaluation for the tested JAR against the retained OSV Maven data. Select the
 dependency or advisory to inspect the match and its test receipt. The whole-project
 coverage and the local JAR's repository origin remain separate.
 
+For a Maven advisory upgrade on macOS, establish the tested JAR audit before
+reviewing the version candidate. Collect the same module's offline graph in
+Dependencies and review the Maven selected tree before and after the edit.
+After editing, review the new release JAR reference, approve the same JUnit
+case with the new local JAR, and select that result in **Compare evidence**.
+**Verify selected dependency change** requires agreement on the introducing
+paths, both tested JAR matches, and current OSV Maven data documenting the
+fix. A mediated path omitted by the selected tree leaves verification
+incomplete. The result covers the selected upgrade and named test.
+
 To recheck a reviewed removal, record its baseline through **Review removal…**,
 make the edit, collect a fresh graph for the same scope, then choose **Verify
 removal**. Verification requires complete resolved coverage and absence of the
