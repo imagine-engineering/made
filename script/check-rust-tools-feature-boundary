@@ -33,11 +33,11 @@ assert all("dep:native_task_helper" not in zed["features"][feature] for feature 
 assert diagnostics["features"]["default"] == []
 assert "project/rust-tests" in diagnostics["features"]["rust-tools"]
 assert agent_ui["dev-dependencies"]["diagnostics"]["features"] == ["test-support", "agentic"], (
-    "AgentUI Doctor fixtures require the canonical agent probe, without Rust/JVM tooling"
+    "Project Diagnostics fixtures require the canonical agent probe, without Rust/JVM tooling"
 )
 assert not set(agent_ui["dependencies"]["diagnostics"].get("features", [])) & {
     "agentic", "rust-tools", "jvm-tools"
-}, "Doctor fixture features must not become ordinary AgentUI dependencies"
+}, "Project Diagnostics fixture features must not become ordinary Agent UI dependencies"
 assert "diagnostics/rust-tools" in agent_ui["features"]["doctor-dependency-test"]
 assert zed["dependencies"]["cargo_ui"].get("optional") is True
 assert zed["dependencies"]["graphics_ui"].get("optional") is True
@@ -139,7 +139,7 @@ for tree in "$zed_tree" "$zed_default_tree" "$remote_tree" "$project_tree" "$ter
 done
 
 if ! printf '%s\n' "$doctor_dependency_test_tree" | grep -E '^cargo_metadata[[:space:]]' >/dev/null; then
-    printf '%s\n' "explicit Doctor dependency test graph misses its Cargo owner" >&2
+    printf '%s\n' "explicit Project Diagnostics dependency test graph misses its Cargo owner" >&2
     exit 1
 fi
 

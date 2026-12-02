@@ -6252,7 +6252,7 @@ mod internal_tests {
         init_test(cx);
         let (connection, agent, project, thread) = setup_native_agent_session(cx).await;
         let session = thread.read_with(cx, |thread, _| thread.session_id().clone());
-        let _doctor = cx.update(|cx| {
+        let _diagnostics = cx.update(|cx| {
             cx.subscribe(&agent, |_, request: &ProjectDiagnosticsOpenRequest, _| {
                 request.complete(Ok(()))
             })
@@ -6311,6 +6311,25 @@ mod internal_tests {
                 }
             ))
         );
+        let model = Arc::new(FakeLanguageModel::default());
+        model.forbid_requests();
+        cx.update(|cx| {
+            native_thread_for_session(&agent, &session, cx)
+                .update(cx, |thread, cx| thread.set_model(model.clone(), cx));
+        });
+        assert!(thread.read_with(cx, |thread, _| {
+            thread
+                .available_commands()
+                .iter()
+                .all(|command| !RETIRED_DIAGNOSTICS_COMMAND_NAMES.contains(&command.name.as_str()))
+        }));
+        for command in ["/doctor", "/doctor collect", "/diagnostic"] {
+            let error = send_native_command_for_test(&connection, &session, command, cx)
+                .await
+                .expect_err("The stale flag cannot enable a retired Diagnostics alias");
+            assert!(error.to_string().contains("retired"), "{error}");
+        }
+        assert_eq!(model.completion_count(), 0);
         send_native_command_for_test(&connection, &session, "/diagnostics", cx)
             .await
             .expect("Project Diagnostics opens");

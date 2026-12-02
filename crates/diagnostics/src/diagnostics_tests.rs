@@ -71,6 +71,42 @@ async fn dependency_audit_opens_security_when_the_requested_scope_is_gone(cx: &m
 }
 
 #[gpui::test]
+async fn test_diagnostics_deploy_with_retired_doctor_setting(cx: &mut TestAppContext) {
+    init_test(cx);
+    cx.update(|cx| {
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store
+                .set_user_settings(r#"{"feature_flags":{"copper-doctor":"on"}}"#, cx)
+                .expect("load old user settings");
+        });
+        assert!(cx.build_action("diagnostics::Doctor", None).is_err());
+    });
+
+    let fs = FakeFs::new(cx.executor());
+    let project = Project::test(fs, [], cx).await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut VisualTestContext::from_window(window.into(), cx);
+    let workspace = window
+        .read_with(cx, |container, _| container.workspace().clone())
+        .expect("diagnostics workspace");
+
+    cx.dispatch_action(Deploy);
+    let diagnostics = workspace
+        .read_with(cx, |workspace, cx| {
+            workspace.item_of_type::<ProjectDiagnosticsEditor>(cx)
+        })
+        .expect("Project Diagnostics editor");
+
+    cx.dispatch_action(Deploy);
+    assert_eq!(
+        workspace.read_with(cx, |workspace, cx| workspace
+            .active_item(cx)
+            .map(|item| item.item_id())),
+        Some(diagnostics.entity_id()),
+    );
+}
+
+#[gpui::test]
 async fn equal_source_ranges_in_diagnostics_keep_distinct_copy_buttons(cx: &mut TestAppContext) {
     init_test(cx);
     let fs = FakeFs::new(cx.executor());
