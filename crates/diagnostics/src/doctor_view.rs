@@ -10077,7 +10077,27 @@ impl DoctorView {
         #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
         let inventory_current = self.security.projection.as_ref()
             .is_some_and(|projection| projection.revalidate(&self.project, cx).is_ok());
-        let source_supported = self.project.read(cx).is_local() && project::project_diagnostics::source_check_available();
+        let source_unavailable = if !self.project.read(cx).is_local() {
+            Some("Source checks require a local project.")
+        } else if !project::project_diagnostics::source_check_available() {
+            Some("The bundled source scanner is unavailable on this host.")
+        } else {
+            None
+        };
+        let source_button = Button::new("project-check-source", if source_unavailable.is_some() {
+            "Source checks unavailable"
+        } else {
+            "Check source…"
+        })
+        .size(ButtonSize::Compact)
+        .disabled(busy || source_unavailable.is_some() || self.selected_worktree.is_none())
+        .tab_index(0_isize)
+        .on_click(cx.listener(|view, _, _, cx| view.check_source(None, cx)));
+        let source_button = if let Some(reason) = source_unavailable {
+            source_button.aria_description(reason).tooltip(ui::Tooltip::text(reason))
+        } else {
+            source_button
+        };
         let security_toolbar = h_flex().w_full().min_w_0().flex_wrap().flex_shrink_0().gap_1().px_2().py_1()
             .when(roots.len() <= 1, |bar| bar.child(Label::new(scope_name).weight(gpui::FontWeight::SEMIBOLD)))
             .when(roots.len() > 1, |bar| bar.children(roots.into_iter().map(|(id, name)| {
@@ -10094,9 +10114,7 @@ impl DoctorView {
                     .size(ButtonSize::Compact).disabled(busy || self.selected_worktree.is_none()).tab_index(0_isize)
                     .on_click(cx.listener(|view, _, _, cx| view.refresh(cx)))
             ))
-            .child(Button::new("project-check-source", "Check source…")
-                .size(ButtonSize::Compact).disabled(busy || !source_supported || self.selected_worktree.is_none())
-                .tab_index(0_isize).on_click(cx.listener(|view, _, _, cx| view.check_source(None, cx))));
+            .child(source_button);
         #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
         let security_toolbar = security_toolbar
             .when(self.report.is_some() && self.project.read(cx).is_local()
