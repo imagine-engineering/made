@@ -2720,7 +2720,7 @@ impl DoctorView {
         if !self.github.open {
             return controls.into_any_element();
         }
-        let busy = self.repair_task.is_some() || self.preparation.is_some();
+        let busy = self.is_busy();
         controls = controls.child(Label::new("Read-only GitHub.com metadata from an explicitly selected existing credential. Local/offline diagnosis remains available. No source/SARIF/secret retrieval, new permission grants, alert changes, service enablement or workflow execution."));
         for (identifier, label, field) in [
             (
@@ -9588,6 +9588,8 @@ impl DoctorView {
                 #[cfg(any(feature = "rust-tools", feature = "jvm-tools"))]
                 let options = options.child(self.investigation_controls(true, cx));
                 let options = options.when(!self.security_test_evidence_open, |options| {
+                    #[cfg(feature = "agentic")]
+                    let options = options.child(self.github_controls(cx));
                     let options = options
                         .when(self.proposal.is_none() && self.repair_task.is_none(), |options| {
                             options.child(self.reviewed_action_controls(cx))
@@ -11032,6 +11034,27 @@ mod tests {
         visual.simulate_click(cancel.center(), gpui::Modifiers::default());
         visual.run_until_parked();
         assert!(view.read_with(&visual, |view, _| view.proposal.is_none()));
+
+        #[cfg(feature = "agentic")]
+        {
+            assert!(visual.debug_bounds("doctor-github-open").is_none());
+            view.update(&mut visual, |view, cx| {
+                view.security_options_open = true;
+                cx.notify();
+            });
+            visual.refresh().expect("Render secondary Security controls");
+            let optional = visual
+                .debug_bounds("doctor-github-open")
+                .expect("Optional GitHub evidence");
+            assert!(visual.debug_bounds("doctor-github-review").is_none());
+            visual.simulate_click(optional.center(), gpui::Modifiers::default());
+            visual.refresh().expect("Render the existing reviewed reader");
+            assert!(visual.debug_bounds("doctor-github-review").is_some());
+            assert!(visual.debug_bounds("doctor-approve-repair").is_none());
+            assert!(view.read_with(&visual, |view, _| view.github.open
+                && view.github.snapshot.is_none()
+                && view.proposal.is_none()));
+        }
         assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 

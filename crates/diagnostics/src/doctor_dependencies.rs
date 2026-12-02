@@ -9287,15 +9287,8 @@ mod owner_projection {
                         (maven.pom.worktree_id == root.worktree_id && parent == root.path.as_ref())
                             .then_some(maven.dependency_graph.as_ref()?)
                     })?;
-                    let selected_node = graph.nodes.iter().find(|candidate| candidate.id == *node)?;
-                    let component = graph.components.iter().find(|component| component.id == selected_node.component)?;
-                    if selected_node.id != graph.root_node && !graph.edges.iter().any(|edge| {
-                        !edge.omitted && edge.target_node == selected_node.id && edge.selected_node == selected_node.id
-                    }) {
-                        return None;
-                    }
                     let reviewed = store.reviewed_jvm_dependency_snapshot(root, format, cx)?;
-                    unique_maven_audit_occurrence(component, &reviewed.nodes)
+                    maven_audit_occurrence(graph, node, reviewed)
                 }
                 _ => None,
             }
@@ -10489,20 +10482,66 @@ mod owner_projection {
     }
 
     #[cfg(feature = "jvm-tools")]
-    fn unique_maven_audit_occurrence(
-        selected: &project::jvm_project::MavenDependencyComponent,
-        nodes: &[project::jvm_project::JvmDependencyNode],
+    fn maven_audit_occurrence(
+        owner: &project::jvm_project::MavenDependencyGraph,
+        selected: &str,
+        reviewed: &project::jvm_project::JvmDependencyGraph,
     ) -> Option<usize> {
-        let mut matches = nodes.iter().enumerate().filter_map(|(index, candidate)| {
-            (candidate.group_id == selected.group_id
-                && candidate.artifact_id == selected.artifact_id
-                && candidate.version == selected.version
-                && candidate.artifact_type.as_deref() == Some(selected.extension.as_str())
-                && candidate.classifier.as_deref().unwrap_or("") == selected.classifier)
-                .then_some(index)
-        });
-        let only = matches.next()?;
-        matches.next().is_none().then_some(only)
+        let mut path = Vec::new();
+        let mut current = selected;
+        while current != owner.root_node {
+            if path.len() == MAX_DEPENDENCY_PATH_DEPTH {
+                return None;
+            }
+            let mut incoming = owner.edges.iter().filter(|edge| edge.target_node == current);
+            let edge = incoming.next()?;
+            if edge.omitted || edge.selected_node != current || incoming.next().is_some() {
+                return None;
+            }
+            path.push(edge);
+            current = &edge.from_node;
+        }
+
+        let [root] = reviewed.roots.as_slice() else {
+            return None;
+        };
+        let owner_root = owner
+            .components
+            .iter()
+            .find(|component| component.id == owner.root_component)?;
+        let mut parent = *root;
+        let reviewed_root = reviewed.nodes.get(parent as usize)?;
+        // The companion represents the selected module by its POM. The tree uses its packaging type.
+        if reviewed_root.group_id != owner_root.group_id
+            || reviewed_root.artifact_id != owner_root.artifact_id
+            || reviewed_root.version != owner_root.version
+        {
+            return None;
+        }
+        for step in path.into_iter().rev() {
+            let component = owner
+                .components
+                .iter()
+                .find(|component| component.id == step.component)?;
+            let mut matching = reviewed.edges.iter().filter(|edge| {
+                edge.parent == parent
+                    && edge.scope == step.scope
+                    && edge.optional == Some(step.optional)
+                    && reviewed.nodes.get(edge.child as usize).is_some_and(|node| {
+                        node.group_id == component.group_id
+                            && node.artifact_id == component.artifact_id
+                            && node.version == component.version
+                            && node.artifact_type.as_deref() == Some(component.extension.as_str())
+                            && node.classifier.as_deref().unwrap_or("") == component.classifier
+                    })
+            });
+            let edge = matching.next()?;
+            if matching.next().is_some() {
+                return None;
+            }
+            parent = edge.child;
+        }
+        Some(parent as usize)
     }
 
     #[cfg(feature = "jvm-tools")]
@@ -10827,36 +10866,84 @@ mod owner_projection {
 
         #[cfg(feature = "jvm-tools")]
         #[test]
-        fn diagnostics_maven_handoff_requires_one_matching_version_type_and_classifier() {
+        fn diagnostics_maven_handoff_requires_the_same_selected_path() {
             use project::jvm_project::*;
-            let component = MavenDependencyComponent {
-                id: "graph-entry".into(),
-                group_id: "fixture".into(),
-                artifact_id: "library".into(),
-                extension: "jar".into(),
-                classifier: "native".into(),
-                version: "2.0".into(),
+
+            let owner: MavenDependencyGraph = serde_json::from_str(include_str!(
+                "../../project/test_data/groovy_jvm_maven/dependency-graph-v2.json"
+            ))
+            .expect("Captured provider graph");
+            let branch = owner
+                .edges
+                .iter()
+                .find(|edge| edge.omitted && edge.component.contains("\"branch\""))
+                .expect("Omitted branch occurrence");
+            let selected = branch.selected_node.as_str();
+            let module = |artifact, children| serde_json::json!({
+                "groupId": "dev.made.groovy.fixture.graph",
+                "artifactId": artifact,
+                "version": "1",
+                "type": "jar",
+                "scope": "compile",
+                "optional": "false",
+                "classifier": "",
+                "children": children,
+            });
+            let mut root = module("application", vec![
+                module("left", vec![module("branch", vec![])]),
+                module("right", vec![]),
+            ]);
+            root["scope"] = "".into();
+            let mode = MavenDependencyReportMode {
+                plugin_version: "3.7.0".into(),
+                verbose: false,
+                scope: None,
+                includes: vec![],
+                excludes: vec![],
             };
-            let exact = JvmDependencyNode {
-                identity: "reviewed-entry".into(),
-                kind: JvmDependencyComponentKind::Module,
-                group_id: component.group_id.clone(),
-                artifact_id: component.artifact_id.clone(),
-                version: component.version.clone(),
-                artifact_type: Some(component.extension.clone()),
-                classifier: Some(component.classifier.clone()),
-                project_path: None,
-                variants: Vec::new(),
-            };
-            let mut nodes = vec![
-                JvmDependencyNode { version: "1.0".into(), ..exact.clone() },
-                JvmDependencyNode { classifier: None, ..exact.clone() },
-                exact.clone(),
+            let reviewed =
+                parse_maven_dependency_report(root.to_string().as_bytes(), path(""), &mode)
+                    .expect("Reviewed selected tree");
+            let index =
+                maven_audit_occurrence(&owner, selected, &reviewed).expect("Exact selected path");
+            let exact = reviewed.nodes.get(index).expect("Branch");
+            assert_eq!(exact.artifact_id, "branch");
+            assert_eq!(
+                maven_audit_occurrence(&owner, &branch.target_node, &reviewed),
+                None
+            );
+
+            for different_node in [
+                JvmDependencyNode { version: "2".into(), ..exact.clone() },
                 JvmDependencyNode { artifact_type: Some("war".into()), ..exact.clone() },
-            ];
-            assert_eq!(unique_maven_audit_occurrence(&component, &nodes), Some(2));
-            nodes.push(JvmDependencyNode { identity: "different-scope".into(), ..exact });
-            assert_eq!(unique_maven_audit_occurrence(&component, &nodes), None);
+                JvmDependencyNode { classifier: Some("native".into()), ..exact.clone() },
+            ] {
+                let mut different = reviewed.clone();
+                *different.nodes.get_mut(index).expect("Branch") = different_node;
+                assert_eq!(maven_audit_occurrence(&owner, selected, &different), None);
+            }
+
+            let edge_index = reviewed
+                .edges
+                .iter()
+                .position(|edge| edge.child as usize == index)
+                .expect("Edge to branch");
+            let other_parent = reviewed
+                .nodes
+                .iter()
+                .position(|node| node.artifact_id == "right")
+                .expect("Other introducing dependency");
+            let other_parent = u32::try_from(other_parent).expect("Bounded node");
+            let edge = reviewed.edges.get(edge_index).expect("Edge to branch");
+            for different_edge in [
+                JvmDependencyEdge { parent: other_parent, ..edge.clone() },
+                JvmDependencyEdge { scope: "runtime".into(), ..edge.clone() },
+                JvmDependencyEdge { optional: Some(true), ..edge.clone() },
+            ] {
+                let mut different = reviewed.clone();
+                *different.edges.get_mut(edge_index).expect("Edge to branch") = different_edge;
+                assert_eq!(maven_audit_occurrence(&owner, selected, &different), None);
+            }
         }
 
         #[cfg(feature = "jvm-tools")]
