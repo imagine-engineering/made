@@ -27173,6 +27173,279 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn at_gra_raster_008_2_workspace_changes_the_f_raster_alpha_pixels(
+        cx: &mut TestAppContext,
+    ) {
+        use graphite_document_graph_storage::NoMetadata;
+        use graphite_editor::messages::portfolio::document::{
+            node_graph::document_node_definitions::{
+                resolve_network_node_type, resolve_proto_node_type,
+            },
+            utility_types::network_interface::NodeTemplate,
+        };
+        use graphite_graph_craft::application_io::resource::ResourceStorage as _;
+        use graphite_graph_craft::document::{NodeId, NodeInput, NodeNetwork, value::TaggedValue};
+        use graphite_std::{
+            raster_nodes::{adjustments::curves, std_nodes::image as raster_image},
+            transform_nodes::transform,
+        };
+
+        let extent = 8;
+        let pixels = image::RgbaImage::from_fn(extent, extent, |x, y| {
+            image::Rgba(match (x < extent / 2, y < extent / 2) {
+                (true, true) => [0, 255, 0, 127],
+                (false, true) => [255, 0, 0, 255],
+                (true, false) => [0, 0, 255, 255],
+                (false, false) => [0, 0, 0, 0],
+            })
+        });
+        let mut encoded = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut encoded, extent, extent);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .expect("F-RASTER header")
+                .write_image_data(pixels.as_raw())
+                .expect("F-RASTER RGBA samples");
+        }
+        let resource = ResourceId::from(91_u64);
+        let [image, curve, placement, layer, artboard] = [5, 7, 9, 11, 13].map(NodeId);
+        let content = |node| Some(NodeInput::node(node, 0));
+        let normalized = |mut template: NodeTemplate| {
+            template.normalize_stored_types();
+            template.into_parts().0
+        };
+        let transform_node = normalized(
+            resolve_proto_node_type(transform::IDENTIFIER)
+                .expect("pinned Transform")
+                .node_template_input_override([
+                    content(curve),
+                    None,
+                    None,
+                    Some(NodeInput::value(
+                        TaggedValue::DVec2(DVec2::splat(f64::from(extent))),
+                        false,
+                    )),
+                ]),
+        );
+        let graph = NodeNetwork {
+            nodes: [
+                (
+                    image,
+                    normalized(
+                        resolve_proto_node_type(raster_image::IDENTIFIER)
+                            .expect("pinned Image")
+                            .node_template_input_override([
+                                None,
+                                Some(NodeInput::value(TaggedValue::Resource(resource), false)),
+                            ]),
+                    ),
+                ),
+                (
+                    curve,
+                    normalized(
+                        resolve_proto_node_type(curves::IDENTIFIER)
+                            .expect("pinned Curves")
+                            .node_template_input_override([content(image)]),
+                    ),
+                ),
+                (placement, transform_node),
+                (
+                    layer,
+                    normalized(
+                        resolve_network_node_type("Merge")
+                            .expect("pinned Merge")
+                            .node_template_input_override([None, content(placement)]),
+                    ),
+                ),
+                (
+                    artboard,
+                    normalized(
+                        resolve_network_node_type("Artboard")
+                            .expect("pinned Artboard")
+                            .node_template_input_override([
+                                None,
+                                content(layer),
+                                None,
+                                Some(NodeInput::value(
+                                    TaggedValue::DVec2(DVec2::splat(f64::from(extent))),
+                                    false,
+                                )),
+                            ]),
+                    ),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            exports: vec![NodeInput::node(artboard, 0)],
+            ..Default::default()
+        };
+        let mut owner = GddV1::create_in(
+            AnyContainer::Memory(MemoryBackend::new()),
+            GddV1Layout,
+            Default::default(),
+            652,
+            "Pinned Graphite".into(),
+            "Pinned library".into(),
+        )
+        .expect("source F-RASTER GDD");
+        let resources = HashMapResourceStorage::new();
+        owner
+            .add_resource(resource, &encoded)
+            .expect("embed F-RASTER");
+        resources.store(&encoded);
+        let registry = owner
+            .registry()
+            .to_resource_registry()
+            .expect("F-RASTER resource registry");
+        owner
+            .commit_from_runtime(&graph, &NoMetadata, &registry, &resources)
+            .expect("source Image and Curves");
+        let original = owner
+            .export_to_bytes(
+                ExportFormat::Zip,
+                ExportOptions::default(),
+                &resources,
+                None,
+            )
+            .await
+            .expect("source ZIP");
+        let (workspace, window) = native_workspace(cx).await;
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let source_path = PathBuf::from("/project/f-raster-curves.gdd.zip");
+        filesystem
+            .write(&source_path, &original)
+            .await
+            .expect("F-RASTER ZIP");
+        let item = workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(source_path.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open F-RASTER")
+            .downcast::<GraphiteDocumentItem>()
+            .expect("native Graphite");
+        let contents = item.read_with(window, |item, cx| {
+            item.model
+                .read(cx)
+                .gdd_contents()
+                .expect("source GDD")
+                .clone()
+        });
+        let nodes = contents.graph_nodes().await.expect("source graph nodes");
+        let curve_index = nodes
+            .iter()
+            .position(|node| {
+                node.raster_adjustment_inputs()
+                    .iter()
+                    .any(|input| matches!(input.value, GddRasterAdjustmentValue::CurvePoints(_)))
+            })
+            .expect("registered Curves");
+        choose_copy_node(
+            window,
+            format!("GRAPHITE-GDD-NODE-COPY-ITEM-{curve_index}").leak(),
+        );
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+
+        let read_pixels = |window: &mut gpui::VisualTestContext,
+                           item: &Entity<GraphiteDocumentItem>| {
+            click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+            let pixels = item.read_with(window, |item, _| {
+                let canvas = item.scene_canvas.as_ref().expect("native F-RASTER");
+                let navigation = canvas.navigation.expect("accepted F-RASTER camera");
+                let target = canvas.target.expect("measured F-RASTER Canvas");
+                let SavedSceneFrame::Ready(frame) = &canvas.frame else {
+                    panic!("F-RASTER node graph rendered");
+                };
+                let pixels = frame.as_bytes(0).expect("native pixels").as_chunks::<4>().0;
+                let transform = navigation.document_to_pane(target.logical_size());
+                [
+                    DVec2::splat(2.),
+                    DVec2::new(6., 2.),
+                    DVec2::new(2., 6.),
+                    DVec2::splat(6.),
+                ]
+                .map(|point| {
+                    let position = (transform.transform_point2(point) * target.scale)
+                        .floor()
+                        .as_uvec2();
+                    let [blue, green, red, alpha] = *pixels
+                        .get((position.y * target.resolution.x + position.x) as usize)
+                        .expect("sample inside Canvas");
+                    [red, green, blue, alpha]
+                })
+            });
+            click(window, "GRAPHITE-GDD-CANVAS-BACK");
+            pixels
+        };
+        let before = read_pixels(window, &item);
+        assert!(
+            before[0][1] > 245 && before[0][0] > 100 && before[0][0] < 155,
+            "{before:?}"
+        );
+        click(window, "GRAPHITE-GDD-CURVES-CHANNEL");
+        click(window, "GRAPHITE-GDD-CURVES-CHANNEL-ALPHA");
+        let plot = window
+            .debug_bounds("GRAPHITE-GDD-TRANSFER-CURVE-5")
+            .expect("active Alpha plot");
+        let pointer = plot.origin + gpui::point(plot.size.width * 0.5, plot.size.height * 0.17);
+        window.simulate_click(pointer, Default::default());
+        window.run_until_parked();
+        paint(window);
+        let after = read_pixels(window, &item);
+        assert!(
+            after[0][1] > 245 && after[0][0] < before[0][0].saturating_sub(45),
+            "{before:?} to {after:?}"
+        );
+        assert_eq!(before[1..], after[1..]);
+
+        window.dispatch_action(editor::actions::Undo);
+        window.run_until_parked();
+        paint(window);
+        assert_eq!(read_pixels(window, &item), before);
+        window.dispatch_action(editor::actions::Redo);
+        window.run_until_parked();
+        paint(window);
+        assert_eq!(read_pixels(window, &item), after);
+        let destination = PathBuf::from("/project/f-raster-curves.gdd");
+        click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+        window.simulate_new_path_selection(|_| Some(destination.clone()));
+        window.run_until_parked();
+        let saved = read_graphite_folder(filesystem.as_ref(), &destination)
+            .await
+            .expect("saved adjusted F-RASTER");
+        assert!(
+            saved
+                .folder_files()
+                .expect("saved resource files")
+                .iter()
+                .any(|(_, contents)| contents == &encoded)
+        );
+        window.dispatch_action(OpenGraphiteFolder);
+        window.simulate_path_prompt_response(|_| Some(vec![destination]));
+        window.run_until_parked();
+        let reopened = workspace.read_with(window, |workspace, cx| {
+            workspace
+                .active_item_as::<GraphiteDocumentItem>(cx)
+                .expect("reopened Curves document")
+        });
+        assert_ne!(reopened, item);
+        paint(window);
+        assert_eq!(read_pixels(window, &reopened), after);
+        assert_eq!(
+            filesystem
+                .load_bytes(&source_path)
+                .await
+                .expect("unchanged F-RASTER ZIP"),
+            original
+        );
+    }
+
+    #[gpui::test]
     async fn at_gra_node_165_workspace_edits_saved_blur_parameters(cx: &mut TestAppContext) {
         use graphite_std::raster_nodes::filter::blur;
 
