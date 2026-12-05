@@ -83,6 +83,7 @@ use graphite_math_nodes::{
     angle_between, angle_to, combine_vec_2, cross_product, distance, dot_product, magnitude,
     modulo, normalize,
 };
+use graphite_raster_nodes::std_nodes::empty_image;
 use graphite_std::{
     Vector,
     application_io::{ExportFormat as SvgExportFormat, RenderConfig},
@@ -1016,6 +1017,7 @@ pub enum GddGraphLayerPreview {
 #[derive(Clone, Copy)]
 enum SavedGraphicProfile {
     Rectangle,
+    EmptyImage,
     Text,
     TextOutline,
     Path,
@@ -1576,7 +1578,7 @@ impl GddGraphNode {
             ) if self.is_document_output => LAYER_CONTENT_INPUT,
             (
                 SavedGraphicProfile::Layer(GddGraphLayerPreview::Merge),
-                SavedGraphicProfile::Text,
+                SavedGraphicProfile::Text | SavedGraphicProfile::EmptyImage,
             ) => LAYER_CONTENT_INPUT,
             (
                 target @ (SavedGraphicProfile::Fill
@@ -4604,6 +4606,7 @@ impl InspectedGddV1 {
             .map_err(|error| GddArchiveError::GraphLayerPreviewEvaluation(error.to_string()))?;
         let resources = self.saved_graph_resources(&detached)?;
         validate_saved_graphic_work(&detached, &resources)?;
+        validate_saved_raster_work(&detached, budget)?;
         validate_saved_ellipse_radius_sources(&detached).await?;
         evaluate_merge_thumbnail(&detached, configuration, budget, owner, monitor, &resources)
             .await
@@ -5208,6 +5211,7 @@ impl InspectedGddV1 {
             configuration.export_format = SvgExportFormat::Raster;
             configuration.for_export = false;
             validate_saved_graphic_work(detached, resources)?;
+            validate_saved_raster_work(detached, target.budget)?;
             validate_saved_ellipse_radius_sources(detached).await?;
             return renderer
                 .render(detached, configuration, target.budget, resources)
@@ -5227,6 +5231,7 @@ impl InspectedGddV1 {
         validate_svg_configuration(configuration, budget)
             .map_err(|error| GddArchiveError::GraphLayerPreviewEvaluation(error.to_string()))?;
         validate_saved_graphic_work(detached, resources)?;
+        validate_saved_raster_work(detached, budget)?;
         validate_saved_ellipse_radius_sources(detached).await?;
         evaluate_cpu_svg_with_resources(detached, configuration, budget, None, resources)
             .await
@@ -10967,6 +10972,54 @@ fn valid_saved_ellipse_radius_value(value: &TaggedValue) -> bool {
     }
 }
 
+fn saved_empty_image_size(node: &DocumentNode) -> Option<UVec2> {
+    let [transform, color] = node.inputs.as_slice() else {
+        return None;
+    };
+    let (Some(TaggedValue::DAffine2(transform)), Some(TaggedValue::Color(color))) =
+        (transform.as_value(), color.as_value())
+    else {
+        return None;
+    };
+    if !transform.is_finite()
+        || !color
+            .to_gamma_srgb_channels()
+            .into_iter()
+            .all(f32::is_finite)
+    {
+        return None;
+    }
+    let [width, height] =
+        [DVec2::X, DVec2::Y].map(|axis| transform.transform_vector2(axis).length());
+    if [width, height]
+        .into_iter()
+        .any(|length| !length.is_finite() || length > f64::from(u32::MAX))
+    {
+        return None;
+    }
+    Some(UVec2::new(width as u32, height as u32))
+}
+
+fn validate_saved_raster_work(
+    network: &NodeNetwork,
+    budget: CpuSvgEvaluationBudget,
+) -> Result<(), GddArchiveError> {
+    let limit = u64::from(budget.max_viewport_pixels);
+    let mut remaining = limit;
+    for node in network.nodes.values() {
+        if matches!(&node.implementation, DocumentNodeImplementation::ProtoNode(identifier) if identifier == &empty_image::IDENTIFIER)
+        {
+            let size = saved_empty_image_size(node)
+                .ok_or(GddArchiveError::UnsupportedGraphLayerPreview)?;
+            let pixels = u64::from(size.x) * u64::from(size.y);
+            remaining = remaining
+                .checked_sub(pixels)
+                .ok_or(GddArchiveError::GraphLayerPreviewBudget)?;
+        }
+    }
+    Ok(())
+}
+
 fn valid_artwork_text_dimension(size: f64) -> bool {
     size >= 1. && (size as f32).is_finite()
 }
@@ -11416,6 +11469,16 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
                 resolve_proto_node_type(rectangle::IDENTIFIER)?,
                 replacements,
                 SavedGraphicProfile::Rectangle,
+            )
+        }
+        DocumentNodeImplementation::ProtoNode(identifier)
+            if identifier == &empty_image::IDENTIFIER =>
+        {
+            saved_empty_image_size(node)?;
+            (
+                resolve_proto_node_type(empty_image::IDENTIFIER)?,
+                node.inputs.iter().enumerate().collect(),
+                SavedGraphicProfile::EmptyImage,
             )
         }
         DocumentNodeImplementation::ProtoNode(identifier)
@@ -17907,6 +17970,136 @@ mod tests {
                 archive.folder_files().expect("source files"),
                 original_files
             );
+        });
+    }
+
+    #[test]
+    fn at_gra_node_038_3_reopens_and_renders_a_bounded_empty_image() {
+        use graphite_graph_craft::document::value::RenderOutputType;
+        use graphite_resource::ResourceRegistry;
+
+        futures::executor::block_on(async {
+            let image_id = NodeId(5);
+            let merge_id = NodeId(7);
+            let board_id = NodeId(11);
+            let mut merge = merge_node_definition()
+                .expect("pinned Merge")
+                .node_template_input_override([None, Some(NodeInput::node(image_id, 0))]);
+            merge.normalize_stored_types();
+            let merge = merge.into_parts().0;
+            let mut board = artboard_node_definition()
+                .expect("pinned Artboard")
+                .node_template_input_override([
+                    None,
+                    Some(NodeInput::node(merge_id, 0)),
+                    None,
+                    Some(NodeInput::value(
+                        TaggedValue::DVec2(DVec2::splat(16.)),
+                        false,
+                    )),
+                ]);
+            board.normalize_stored_types();
+            let board = board.into_parts().0;
+            let configuration = RenderConfig {
+                viewport: Footprint {
+                    resolution: UVec2::splat(16),
+                    ..Footprint::DEFAULT
+                },
+                scale: 1.,
+                export_format: SvgExportFormat::Svg,
+                for_export: true,
+                ..Default::default()
+            };
+            let pixel_budget = CpuSvgEvaluationBudget {
+                max_viewport_pixels: 16 * 16,
+                max_output_bytes: 64 * 1024,
+            };
+            let resources = HashMapResourceStorage::new();
+            for (dimensions, in_budget) in [(DVec2::new(3., 5.), true), (DVec2::splat(64.), false)]
+            {
+                let transform = DAffine2::from_translation(DVec2::new(2., 3.))
+                    * DAffine2::from_scale(dimensions);
+                let mut image = resolve_proto_node_type(empty_image::IDENTIFIER)
+                    .expect("pinned Empty Image")
+                    .node_template_input_override([
+                        Some(NodeInput::value(TaggedValue::DAffine2(transform), false)),
+                        Some(NodeInput::value(
+                            TaggedValue::Color(Color::from_gamma_srgb_channels(0.2, 0.4, 0.8, 0.6)),
+                            false,
+                        )),
+                    ]);
+                image.normalize_stored_types();
+                let graph = NodeNetwork {
+                    nodes: [
+                        (image_id, image.into_parts().0),
+                        (merge_id, merge.clone()),
+                        (board_id, board.clone()),
+                    ]
+                    .into_iter()
+                    .collect(),
+                    exports: vec![NodeInput::node(board_id, 0)],
+                    ..Default::default()
+                };
+                let mut source = document();
+                source
+                    .commit_from_runtime(&graph, &NoMetadata, &ResourceRegistry::new(), &resources)
+                    .expect("save exact bounded raster graph");
+                let encoded: Arc<[u8]> = source
+                    .export_to_bytes(
+                        ExportFormat::Zip,
+                        ExportOptions::default(),
+                        &resources,
+                        None,
+                    )
+                    .await
+                    .expect("saved ZIP")
+                    .into();
+                let saved = open_gdd_zip(&encoded, budget())
+                    .await
+                    .expect("reopen saved raster");
+                let nodes = saved.graph_nodes().await.expect("saved raster inspection");
+                let artboard = nodes
+                    .iter()
+                    .find(|node| node.local_id == board_id)
+                    .expect("saved artboard");
+                let render = saved
+                    .render_document_layer_svg(artboard, configuration, pixel_budget)
+                    .await;
+                if !in_budget {
+                    assert!(matches!(
+                        render,
+                        Err(GddArchiveError::GraphLayerPreviewBudget)
+                    ));
+                    continue;
+                }
+                let actual = render.expect("render bounded raster from the saved document");
+                let expected = evaluate_cpu_svg(&graph, configuration, pixel_budget, None)
+                    .await
+                    .expect("render the same pinned source graph");
+                let RenderOutputType::Svg {
+                    svg: actual_svg, ..
+                } = actual.data
+                else {
+                    panic!("native SVG");
+                };
+                let RenderOutputType::Svg {
+                    svg: expected_svg, ..
+                } = expected.data
+                else {
+                    panic!("source SVG");
+                };
+                let image_element = |svg: &str| {
+                    svg.lines()
+                        .find(|line| line.trim_start().starts_with("<image "))
+                        .map(str::to_owned)
+                };
+                let actual = image_element(&actual_svg).expect("raster element in saved render");
+                let expected =
+                    image_element(&expected_svg).expect("raster element in source render");
+                assert_eq!(actual, expected);
+                assert!(actual.contains("transform=\"matrix(3,0,0,5,2,3)\""));
+                assert_eq!(saved.original_bytes(), encoded.as_ref());
+            }
         });
     }
 
