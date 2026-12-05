@@ -10258,6 +10258,32 @@ impl GraphiteDocumentItem {
                         v_flex()
                             .gap_1()
                             .child(Label::new(label.clone()))
+                            .children(match &input.value {
+                                GddRasterAdjustmentValue::CurvePoints(points)
+                                    if points.len() <= 1024
+                                        && points.iter().all(|point| {
+                                            point.cmpge(DVec2::ZERO).all()
+                                                && point.cmple(DVec2::ONE).all()
+                                        }) =>
+                                {
+                                    let curve_selector =
+                                        format!("GRAPHITE-GDD-TRANSFER-CURVE-{index}");
+                                    Some(
+                                        div()
+                                            .id(curve_selector.clone())
+                                            .debug_selector(move || curve_selector.clone())
+                                            .aria_label(format!("{name} transfer curve"))
+                                            .w(px(132.))
+                                            .h(px(132.))
+                                            .rounded_md()
+                                            .overflow_hidden()
+                                            .border_1()
+                                            .border_color(cx.theme().colors().border)
+                                            .child(crate::tools::transfer_curve_plot(points, cx)),
+                                    )
+                                }
+                                _ => None,
+                            })
                             .child(
                                 div()
                                     .id(id.clone())
@@ -26596,8 +26622,23 @@ mod tests {
             .expect("native Inspector");
         choose_copy_node(window, "GRAPHITE-GDD-NODE-COPY-ITEM-0");
         click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        assert!(
+            window
+                .debug_bounds("GRAPHITE-GDD-TRANSFER-CURVE-1")
+                .is_some()
+        );
         click(window, "GRAPHITE-GDD-CURVES-CHANNEL");
         click(window, "GRAPHITE-GDD-CURVES-CHANNEL-ALPHA");
+        assert!(
+            window
+                .debug_bounds("GRAPHITE-GDD-TRANSFER-CURVE-1")
+                .is_none()
+        );
+        assert!(
+            window
+                .debug_bounds("GRAPHITE-GDD-TRANSFER-CURVE-5")
+                .is_some()
+        );
         assert!(
             window
                 .debug_bounds("GRAPHITE-GDD-RASTER-ADJUSTMENT-INPUT-1")

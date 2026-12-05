@@ -183,6 +183,65 @@ impl BrushSamples {
     }
 }
 
+pub(crate) fn transfer_curve_plot(points: &[DVec2], cx: &App) -> impl gpui::IntoElement {
+    use gpui::{Bounds, PathBuilder, Styled as _, canvas, fill, point, px, size};
+    use theme::ActiveTheme as _;
+
+    const SAMPLE_COUNT: u32 = 128;
+    let curve = graphite_core_types::transfer_curve::TransferCurve::new(points.to_vec());
+    let evaluator = curve.evaluator();
+    let colors = cx.theme().colors();
+    let (background, identity, accent) =
+        (colors.editor_background, colors.border, colors.text_accent);
+
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let plot = Bounds {
+                origin: bounds.origin + point(px(5.), px(5.)),
+                size: size(bounds.size.width - px(10.), bounds.size.height - px(10.)),
+            };
+            let to_pixel = |position: DVec2| {
+                plot.origin
+                    + point(
+                        plot.size.width * position.x as f32,
+                        plot.size.height * (1. - position.y as f32),
+                    )
+            };
+            window.paint_quad(fill(bounds, background));
+            let mut reference = PathBuilder::stroke(px(1.));
+            reference.move_to(to_pixel(DVec2::ZERO));
+            reference.line_to(to_pixel(DVec2::ONE));
+            match reference.build() {
+                Ok(path) => window.paint_path(path, identity),
+                Err(error) => log::debug!("Unable to draw the Graphite curve reference: {error:#}"),
+            }
+            let curve_point = |x| to_pixel(DVec2::new(x, evaluator.evaluate(x).clamp(0., 1.)));
+            let mut path = PathBuilder::stroke(px(2.));
+            path.move_to(curve_point(0.));
+            for sample in 1..=SAMPLE_COUNT {
+                path.line_to(curve_point(f64::from(sample) / f64::from(SAMPLE_COUNT)));
+            }
+            match path.build() {
+                Ok(path) => window.paint_path(path, accent),
+                Err(error) => log::debug!("Unable to draw the Graphite transfer curve: {error:#}"),
+            }
+            for &control in curve.points() {
+                if control.is_finite()
+                    && control.cmpge(DVec2::ZERO).all()
+                    && control.cmple(DVec2::ONE).all()
+                {
+                    window.paint_quad(fill(
+                        Bounds::centered_at(to_pixel(control), size(px(5.), px(5.))),
+                        accent,
+                    ));
+                }
+            }
+        },
+    )
+    .size_full()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
