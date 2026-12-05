@@ -26,55 +26,92 @@ pub(crate) fn default_brush_style() -> BasicBrushStyle {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct BrushDiameter {
-    pub(crate) pixels: f64,
+pub(crate) struct BrushOptions {
+    pub(crate) style: BasicBrushStyle,
     pub(crate) scale_with_viewport: bool,
 }
 
-impl BrushDiameter {
-    pub(crate) fn apply(self, style: BasicBrushStyle, zoom: f64) -> BasicBrushStyle {
+impl BrushOptions {
+    pub(crate) fn stroke_style(self, zoom: f64) -> BasicBrushStyle {
         BasicBrushStyle {
             diameter: if self.scale_with_viewport {
-                self.pixels / zoom
+                self.style.diameter / zoom
             } else {
-                self.pixels
+                self.style.diameter
             },
-            ..style
+            ..self.style
         }
     }
 }
 
-pub(crate) struct BrushDiameterForm {
-    pub(crate) input: Entity<Editor>,
+pub(crate) struct BrushOptionsForm {
+    pub(crate) diameter: Entity<Editor>,
+    pub(crate) hardness: Entity<Editor>,
+    pub(crate) flow: Entity<Editor>,
+    pub(crate) color: Entity<Editor>,
     pub(crate) scale_with_viewport: bool,
     pub(crate) error: Option<SharedString>,
+    original_color: Color,
+    original_flow: f64,
 }
 
-impl BrushDiameterForm {
-    pub(crate) fn new(diameter: BrushDiameter, window: &mut Window, cx: &mut App) -> Self {
-        let input = cx.new(|cx| {
-            let mut editor = Editor::single_line(window, cx);
-            editor.set_text(diameter.pixels.to_string(), window, cx);
-            editor
-        });
+impl BrushOptionsForm {
+    pub(crate) fn new(options: BrushOptions, window: &mut Window, cx: &mut App) -> Self {
+        let mut edit = |text: String| {
+            cx.new(|cx| {
+                let mut editor = Editor::single_line(window, cx);
+                editor.set_text(text, window, cx);
+                editor
+            })
+        };
+        let [red, green, blue, alpha] = options.style.color.to_gamma_srgb_channels();
         Self {
-            input,
-            scale_with_viewport: diameter.scale_with_viewport,
+            diameter: edit(options.style.diameter.to_string()),
+            hardness: edit(options.style.hardness.to_string()),
+            flow: edit(options.style.flow.to_string()),
+            color: edit(format!("{red}, {green}, {blue}, {alpha}")),
+            scale_with_viewport: options.scale_with_viewport,
             error: None,
+            original_color: options.style.color,
+            original_flow: options.style.flow,
         }
     }
 
-    pub(crate) fn diameter(&self, cx: &App) -> Option<BrushDiameter> {
-        let pixels = self
-            .input
-            .read(cx)
-            .text(cx)
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .filter(|pixels| pixels.is_finite() && *pixels >= 1.)?;
-        Some(BrushDiameter {
-            pixels,
+    pub(crate) fn options(&self, cx: &App) -> Result<BrushOptions, String> {
+        let number = |input: &Entity<Editor>| {
+            input
+                .read(cx)
+                .text(cx)
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|value| value.is_finite())
+        };
+        let diameter = number(&self.diameter)
+            .filter(|pixels| *pixels >= 1.)
+            .ok_or("Enter a finite diameter of at least 1 px.")?;
+        let hardness = number(&self.hardness)
+            .filter(|value| (0. ..=100.).contains(value))
+            .ok_or("Enter a hardness from 0 to 100%.")?;
+        let flow = number(&self.flow)
+            .filter(|value| {
+                (1. ..=100.).contains(value) || (*value == 0. && self.original_flow == 0.)
+            })
+            .ok_or("Enter a flow from 1 to 100%.")?;
+        let channels = crate::session::parse_color(&self.color.read(cx).text(cx), "Brush color")?;
+        let color = if channels == self.original_color.to_gamma_srgb_channels() {
+            self.original_color
+        } else {
+            let [red, green, blue, alpha] = channels;
+            Color::from_gamma_srgb_channels(red, green, blue, alpha)
+        };
+        Ok(BrushOptions {
+            style: BasicBrushStyle {
+                color,
+                diameter,
+                hardness,
+                flow,
+            },
             scale_with_viewport: self.scale_with_viewport,
         })
     }
