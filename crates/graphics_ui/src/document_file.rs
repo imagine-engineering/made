@@ -29,8 +29,8 @@ use graphics_core::formats::{
         GddGraphPortSource, GddHistoryDirection, GddLayerBlendingChange, GddLayerGrouping,
         GddLayerOpacityKind, GddLayerOrder, GddNumericGraphEvaluator, GddNumericImportKind,
         GddNumericValue, GddPinnedNodeMove, GddRecoverySource, GddRootLayer, GddRootLayerChange,
-        GddSavedView, ImportOrExport, InspectedGddV1, StorageNodeId, create_gdd_folder,
-        inspect_gdd_folder_files, open_gdd_archive,
+        GddSavedView, GddSplitVec2Input, ImportOrExport, InspectedGddV1, StorageNodeId,
+        create_gdd_folder, inspect_gdd_folder_files, open_gdd_archive,
     },
     legacy::{LegacyDocumentSchema, PreservedLegacyDocument, inspect_legacy_document},
 };
@@ -1974,6 +1974,7 @@ enum NodeCopyChange {
     EllipseRadiusSource(GddEllipseAxis, Option<Box<GddGraphNode>>),
     SetDocumentArtboard,
     SetSplitVec2DocumentOutput(XY),
+    SplitVec2Input(GddSplitVec2Input),
     ConnectGraphicContent(Box<GddGraphNode>),
     DisconnectNumericInput,
     InsertNumericOnWire(UnaryNumericOperation),
@@ -2099,6 +2100,11 @@ impl NodeCopyChange {
             Self::SetSplitVec2DocumentOutput(axis) => {
                 archive
                     .set_split_vec2_document_output_in_copy(node, axis, ARCHIVE_BUDGET)
+                    .await
+            }
+            Self::SplitVec2Input(input) => {
+                archive
+                    .set_split_vec2_input_in_copy(node, input, ARCHIVE_BUDGET)
                     .await
             }
             Self::ConnectGraphicContent(source) => {
@@ -5490,10 +5496,13 @@ impl GraphiteDocumentItem {
             }
             form.name
                 .update(cx, |editor, cx| editor.set_text(node.name(), window, cx));
-            if let Some(value) = node.numeric_input() {
-                form.value.update(cx, |editor, cx| {
-                    editor.set_text(value.to_string(), window, cx)
-                });
+            let literal = node.numeric_input().map(ToString::to_string).or_else(|| {
+                node.split_vec2_input()
+                    .map(|input| GddNumericValue::Vector(input.components).to_string())
+            });
+            if let Some(literal) = literal {
+                form.value
+                    .update(cx, |editor, cx| editor.set_text(literal, window, cx));
             }
             if let Some([x, y]) = node.grid_position() {
                 form.position.update(cx, |editor, cx| {
@@ -7859,6 +7868,54 @@ impl GraphiteDocumentItem {
         }
     }
 
+    fn change_split_vec2_input(
+        &mut self,
+        change_exposure: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let NodeCopyPanel::Ready(form) = &self.node_copy else {
+            return;
+        };
+        let model = self.model.read(cx);
+        if self.copy_task.is_some()
+            || model.working.is_none()
+            || !Arc::ptr_eq(&model.revision, &form.revision)
+        {
+            return;
+        }
+        let Some(node) = form.selected_node() else {
+            return;
+        };
+        let Some(mut input) = node.split_vec2_input() else {
+            return;
+        };
+        if change_exposure {
+            input.exposed = !input.exposed;
+        } else {
+            let draft = form.value.read(cx).text(cx);
+            match GddNumericValue::Vector(input.components).parse_like(&draft) {
+                Ok(GddNumericValue::Vector(components)) => input.components = components,
+                _ => {
+                    self.copy_feedback = Some((
+                        GddArchiveError::InvalidGraphVector.to_string().into(),
+                        Color::Error,
+                    ));
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        self.apply_graph_edit(
+            GraphiteCopy::EditNode {
+                node: Box::new(node.clone()),
+                change: NodeCopyChange::SplitVec2Input(input),
+            },
+            window,
+            cx,
+        );
+    }
+
     fn change_combine_vec2_input(
         &mut self,
         axis: XY,
@@ -10174,6 +10231,37 @@ impl GraphiteDocumentItem {
                                     })),
                                 )
                             })
+                            .when_some(selected.split_vec2_input(), |panel, input| {
+                                let label = "Vec2 (X, Y)";
+                                panel.child(
+                                    v_flex().gap_1().child(Label::new(label))
+                                        .when(!working || input.exposed, |row| {
+                                            row.child(Label::new(GddNumericValue::Vector(input.components).to_string()))
+                                        })
+                                        .when(working && !input.exposed, |row| {
+                                            row.child(div().id("graphite-gdd-split-vec2-input").aria_label(label)
+                                                .debug_selector(|| "GRAPHITE-GDD-SPLIT-VEC2-INPUT".into())
+                                                .child(form.value.clone()))
+                                            .child(div().debug_selector(|| "GRAPHITE-GDD-APPLY-SPLIT-VEC2-INPUT".into()).child(
+                                                Button::new("graphite-gdd-apply-split-vec2-input", "Apply Vec2")
+                                                    .disabled(self.copy_task.is_some())
+                                                    .on_click(cx.listener(|item, _, window, cx| {
+                                                        item.change_split_vec2_input(false, window, cx);
+                                                    })),
+                                            ))
+                                        })
+                                        .when(working, |row| {
+                                            row.child(div().debug_selector(|| "GRAPHITE-GDD-EXPOSE-SPLIT-VEC2-INPUT".into()).child(
+                                                Button::new("graphite-gdd-expose-split-vec2-input",
+                                                    if input.exposed { "Hide Vec2 Port" } else { "Expose Vec2 Port" })
+                                                    .disabled(self.copy_task.is_some())
+                                                    .on_click(cx.listener(|item, _, window, cx| {
+                                                        item.change_split_vec2_input(true, window, cx);
+                                                    })),
+                                            ))
+                                        }),
+                                )
+                            })
                             .when_some(SavedNodePreview::for_node(selected), |panel, preview| {
                                 panel.child(Self::render_node_output_preview(&form.output_preview, preview, cx))
                             })
@@ -10616,6 +10704,7 @@ impl GraphiteDocumentItem {
                             | NodeCopyChange::BooleanInput(_)
                             | NodeCopyChange::AxisInput(_)
                             | NodeCopyChange::CombineVec2Input(_, _)
+                            | NodeCopyChange::SplitVec2Input(_)
                             | NodeCopyChange::ArtboardGeometry(_)
                             | NodeCopyChange::FillColor(_)
                             | NodeCopyChange::ArtworkFill(_)
@@ -22648,6 +22737,32 @@ mod tests {
         verify(window, XY::X, 1, 3.);
         click(window, "GRAPHITE-GDD-REDO");
         verify(window, XY::Y, 2, 4.);
+        click(window, "GRAPHITE-GDD-EXPOSE-SPLIT-VEC2-INPUT");
+        let edit_vector = |window: &mut gpui::VisualTestContext, value: &str| {
+            click(window, "GRAPHITE-GDD-SPLIT-VEC2-INPUT");
+            window.dispatch_action(editor::actions::SelectAll);
+            window.simulate_input(value);
+            window.run_until_parked();
+            paint(window);
+            click(window, "GRAPHITE-GDD-APPLY-SPLIT-VEC2-INPUT");
+        };
+        let revision = item.read_with(window, |item, cx| item.model.read(cx).revision.clone());
+        edit_vector(window, "5.25, inf");
+        item.read_with(window, |item, cx| {
+            assert!(Arc::ptr_eq(&revision, &item.model.read(cx).revision));
+            assert!(matches!(item.copy_feedback.as_ref(), Some((message, Color::Error)) if message.as_ref() == GddArchiveError::InvalidGraphVector.to_string()));
+        });
+        edit_vector(window, "5.25, -2.5");
+        verify(window, XY::Y, 2, -2.5);
+        click(window, "GRAPHITE-GDD-UNDO");
+        verify(window, XY::Y, 2, 4.);
+        click(window, "GRAPHITE-GDD-REDO");
+        verify(window, XY::Y, 2, -2.5);
+        click(window, "GRAPHITE-GDD-SPLIT-OUTPUT-X");
+        verify(window, XY::X, 1, 5.25);
+        click(window, "GRAPHITE-GDD-SPLIT-OUTPUT-Y");
+        click(window, "GRAPHITE-GDD-EXPOSE-SPLIT-VEC2-INPUT");
+        verify(window, XY::Y, 2, -2.5);
         let destination = PathBuf::from("/project/selected-secondary-output.gdd");
         click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
         window.simulate_new_path_selection(|_| Some(destination.clone()));
@@ -22665,13 +22780,16 @@ mod tests {
             .connected_export(&inspection.nodes)
             .expect("saved secondary wire");
         assert_eq!(output, 2);
+        let stored = node.split_vec2_input().expect("reopened Vec2 literal");
+        assert_eq!(stored.components, [5.25, -2.5]);
+        assert!(stored.exposed);
         let output = reopened
             .prepare_document_numeric_output(node, output)
             .await
             .expect("prepare saved Y");
         assert!(matches!(
             output.evaluate().await,
-            Ok(GddNumericValue::Number(4.))
+            Ok(GddNumericValue::Number(-2.5))
         ));
         assert_eq!(
             filesystem
