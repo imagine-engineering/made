@@ -45,9 +45,9 @@ pub enum BlurError {
     Evaluation(#[from] RasterEvaluationError),
 }
 
-struct BlurWork {
-    bytes: u64,
-    samples: u64,
+pub(crate) struct BlurWork {
+    pub(crate) bytes: u64,
+    pub(crate) samples: u64,
 }
 
 pub fn evaluate_blur_cpu(
@@ -142,7 +142,12 @@ pub(crate) fn validate_blur_work(
     Ok(())
 }
 
-fn blur_work(width: u32, height: u32, radius: f64, box_blur: bool) -> Result<BlurWork, BlurError> {
+pub(crate) fn blur_work(
+    width: u32,
+    height: u32,
+    radius: f64,
+    box_blur: bool,
+) -> Result<BlurWork, BlurError> {
     if !radius.is_finite() || radius < 0. {
         return Err(BlurError::InvalidRadius);
     }
