@@ -1599,6 +1599,7 @@ impl GddGraphNode {
             (SavedGraphicProfile::RepeatArray, SavedGraphicProfile::Text) => {
                 repeat_array::ContentInput::INDEX
             }
+            (SavedGraphicProfile::SplitChannels, SavedGraphicProfile::EmptyImage) => 0,
             (
                 SavedGraphicProfile::Fill,
                 SavedGraphicProfile::Rectangle
@@ -1658,6 +1659,30 @@ impl GddGraphNode {
             .get(index)
             .filter(|port| port.exposed && port.source.is_none())
             .map(|_| index)
+    }
+
+    pub fn graphic_content_input_from_output(&self, source: &Self, output: usize) -> Option<usize> {
+        if output == 0 {
+            return self.graphic_content_input_from(source);
+        }
+        if (1..=4).contains(&output)
+            && self.same_network_as(source)
+            && matches!(
+                self.graphic_profile,
+                Some(SavedGraphicProfile::Layer(GddGraphLayerPreview::Merge))
+            )
+            && matches!(
+                source.graphic_profile,
+                Some(SavedGraphicProfile::SplitChannels)
+            )
+        {
+            return self
+                .input_ports
+                .get(LAYER_CONTENT_INPUT)
+                .filter(|port| port.exposed && port.source.is_none())
+                .map(|_| LAYER_CONTENT_INPUT);
+        }
+        None
     }
 
     pub fn can_copy_graph_node(&self) -> bool {
@@ -5626,12 +5651,23 @@ impl InspectedGddV1 {
         source: &GddGraphNode,
         budget: GddArchiveBudget,
     ) -> Result<Self, GddArchiveError> {
+        self.connect_graphic_content_output_in_copy(node, source, 0, budget)
+            .await
+    }
+
+    pub async fn connect_graphic_content_output_in_copy(
+        &self,
+        node: &GddGraphNode,
+        source: &GddGraphNode,
+        output: usize,
+        budget: GddArchiveBudget,
+    ) -> Result<Self, GddArchiveError> {
         use graphite_document_graph_storage::attr::node::ui::{IS_LAYER, POSITION};
 
         self.check_node_edit_target(node)?;
         self.check_node_edit_target(source)?;
         let input_index = node
-            .graphic_content_input_from(source)
+            .graphic_content_input_from_output(source, output)
             .ok_or(GddArchiveError::UnsupportedGraphContentConnection)?;
         let path = node.network_path.as_slice();
         let mut interface = self.runtime_graph().await?.into_interface()?;
@@ -5644,9 +5680,9 @@ impl InspectedGddV1 {
             return Err(GddArchiveError::UnsupportedGraphContentConnection);
         }
         let layout = graph_port_edit_layout(&interface, [path])?;
-        let wire = NodeInput::node(source.local_id, 0);
+        let wire = NodeInput::node(source.local_id, output);
         interface.create_wire(
-            &OutputConnector::primary_output(source.local_id),
+            &OutputConnector::node(source.local_id, output),
             &connector,
             path,
         );
@@ -5755,8 +5791,9 @@ impl InspectedGddV1 {
                 wire_edit,
                 RegistryDelta::ChangeNodeInput {
                     id, index,
-                    new_input: graphite_document_graph_storage::NodeInput::Node { id: source_id, index: 0 },
-                } if *id == node.storage_id && usize::try_from(*index).ok() == Some(input_index) && *source_id == source.storage_id
+                    new_input: graphite_document_graph_storage::NodeInput::Node { id: source_id, index: source_output },
+                } if *id == node.storage_id && usize::try_from(*index).ok() == Some(input_index)
+                    && *source_id == source.storage_id && usize::try_from(*source_output).ok() == Some(output)
             ) || !remainder.is_empty()
                 || pairs.len() != changed.len()
                 || !pairs.iter().zip(changed).all(|(pair, expected)| {

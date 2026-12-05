@@ -1983,7 +1983,7 @@ enum NodeCopyChange {
     SetSplitVec2DocumentOutput(XY),
     SplitVec2Input(GddSplitVec2Input),
     SplitVec2Source(Option<Box<GddGraphNode>>),
-    ConnectGraphicContent(Box<GddGraphNode>),
+    ConnectGraphicContent(Box<GddGraphNode>, usize),
     DisconnectNumericInput,
     InsertNumericOnWire(UnaryNumericOperation),
     ConnectNumericInput {
@@ -2130,9 +2130,9 @@ impl NodeCopyChange {
                     .set_split_vec2_source_in_copy(node, source.as_deref(), ARCHIVE_BUDGET)
                     .await
             }
-            Self::ConnectGraphicContent(source) => {
+            Self::ConnectGraphicContent(source, output) => {
                 archive
-                    .connect_graphic_content_in_copy(node, &source, ARCHIVE_BUDGET)
+                    .connect_graphic_content_output_in_copy(node, &source, output, ARCHIVE_BUDGET)
                     .await
             }
             Self::DisconnectNumericInput => {
@@ -9026,23 +9026,37 @@ impl GraphiteDocumentItem {
             .nodes
             .iter()
             .enumerate()
-            .filter(|(_, source)| target.graphic_content_input_from(source).is_some())
+            .flat_map(|(index, source)| {
+                (0..=4).filter_map(move |output| {
+                    target.graphic_content_input_from_output(source, output)?;
+                    let label = if output == 0 {
+                        source.label().to_owned()
+                    } else {
+                        format!("{} · {}", source.label(), source.output_name(output)?)
+                    };
+                    Some((index, source, output, label))
+                })
+            })
             .collect::<Vec<_>>();
         if sources.is_empty() || self.copy_task.is_some() {
             return None;
         }
         let item = cx.entity().downgrade();
         let menu = ContextMenu::build(window, cx, |mut menu, _, _| {
-            for (index, source) in sources {
+            for (index, source, output, label) in sources {
                 let item = item.clone();
                 let target = target.clone();
                 let source = source.clone();
-                let label = SharedString::from(source.label().to_owned());
+                let label = SharedString::from(label);
                 menu = menu.custom_entry(
                     move |_, _| {
                         div()
                             .debug_selector(move || {
-                                format!("GRAPHITE-GDD-GRAPHIC-CONTENT-SOURCE-{index}")
+                                if output == 0 {
+                                    format!("GRAPHITE-GDD-GRAPHIC-CONTENT-SOURCE-{index}")
+                                } else {
+                                    format!("GRAPHITE-GDD-GRAPHIC-CONTENT-SOURCE-{index}-OUTPUT-{output}")
+                                }
                             })
                             .p_2()
                             .child(Label::new(label.clone()))
@@ -9054,9 +9068,10 @@ impl GraphiteDocumentItem {
                                 item.apply_graph_edit(
                                     GraphiteCopy::EditNode {
                                         node: Box::new(target.clone()),
-                                        change: NodeCopyChange::ConnectGraphicContent(Box::new(
-                                            source.clone(),
-                                        )),
+                                        change: NodeCopyChange::ConnectGraphicContent(
+                                            Box::new(source.clone()),
+                                            output,
+                                        ),
                                     },
                                     window,
                                     cx,
@@ -10998,7 +11013,7 @@ impl GraphiteDocumentItem {
                         ..
                     } => "Set document output in",
                     GraphiteCopy::EditNode {
-                        change: NodeCopyChange::ConnectGraphicContent(_),
+                        change: NodeCopyChange::ConnectGraphicContent(_, _),
                         ..
                     } => "Connected graphic content in",
                     GraphiteCopy::EditNode {
@@ -23451,6 +23466,207 @@ mod tests {
             5,
         )
         .await;
+    }
+
+    #[gpui::test]
+    async fn at_gra_node_287_workspace_attaches_the_saved_alpha_output(cx: &mut TestAppContext) {
+        use graphite_document_graph_storage::{NodeMetadataSource, Position};
+        use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::{
+            resolve_network_node_type, resolve_proto_node_type,
+        };
+        use graphite_graph_craft::document::{NodeId, NodeInput, NodeNetwork, value::TaggedValue};
+        use graphite_resource::ResourceRegistry;
+        use graphite_std::raster_nodes::std_nodes::empty_image;
+
+        struct RasterPosition;
+        impl NodeMetadataSource for RasterPosition {
+            fn position(&self, path: &[NodeId], id: NodeId) -> Option<Position> {
+                if !path.is_empty() {
+                    return None;
+                }
+                let point = match id {
+                    NodeId(5) => [-8, 2],
+                    NodeId(7) => [0, 2],
+                    NodeId(9) => [8, 0],
+                    NodeId(11) => [16, 0],
+                    _ => return None,
+                };
+                Some(Position::Absolute(point))
+            }
+
+            fn is_layer(&self, path: &[NodeId], id: NodeId) -> bool {
+                path.is_empty() && matches!(id, NodeId(9 | 11))
+            }
+
+            fn reference(&self, path: &[NodeId]) -> Option<&str> {
+                match path {
+                    [NodeId(7)] => Some("Split Channels"),
+                    [NodeId(9)] => Some("Merge"),
+                    [NodeId(11)] => Some("Artboard"),
+                    _ => None,
+                }
+            }
+
+            fn output_names(&self, path: &[NodeId], id: NodeId) -> Vec<String> {
+                if path.is_empty() && id == NodeId(7) {
+                    return ["", "Red", "Green", "Blue", "Alpha"]
+                        .map(str::to_owned)
+                        .into();
+                }
+                Vec::new()
+            }
+        }
+        let image = resolve_proto_node_type(empty_image::IDENTIFIER)
+            .expect("pinned Empty Image")
+            .node_template_input_override([
+                Some(NodeInput::value(
+                    TaggedValue::DAffine2(DAffine2::from_scale(DVec2::new(4., 3.))),
+                    false,
+                )),
+                Some(NodeInput::value(
+                    TaggedValue::Color(graphite_core_types::Color::from_gamma_srgb_channels(
+                        0.2, 0.4, 0.6, 0.5,
+                    )),
+                    false,
+                )),
+            ])
+            .into_parts()
+            .0;
+        let split = resolve_network_node_type("Split Channels")
+            .expect("pinned Split Channels")
+            .default_node_template()
+            .into_parts()
+            .0;
+        let merge = resolve_network_node_type("Merge")
+            .expect("pinned Merge")
+            .default_node_template()
+            .into_parts()
+            .0;
+        let board = resolve_network_node_type("Artboard")
+            .expect("pinned Artboard")
+            .node_template_input_override([
+                None,
+                Some(NodeInput::node(NodeId(9), 0)),
+                None,
+                Some(NodeInput::value(
+                    TaggedValue::DVec2(DVec2::splat(16.)),
+                    false,
+                )),
+            ])
+            .into_parts()
+            .0;
+        let graph = NodeNetwork {
+            nodes: [
+                (NodeId(5), image),
+                (NodeId(7), split),
+                (NodeId(9), merge),
+                (NodeId(11), board),
+            ]
+            .into_iter()
+            .collect(),
+            exports: vec![NodeInput::node(NodeId(11), 0)],
+            ..Default::default()
+        };
+        let mut owner = GddV1::create_in(
+            AnyContainer::Memory(MemoryBackend::new()),
+            GddV1Layout,
+            Default::default(),
+            639,
+            "Pinned Graphite".into(),
+            "Pinned library".into(),
+        )
+        .expect("saved raster layers");
+        let resources = HashMapResourceStorage::new();
+        owner
+            .commit_from_runtime(
+                &graph,
+                &RasterPosition,
+                &ResourceRegistry::new(),
+                &resources,
+            )
+            .expect("save unconnected source graph");
+        let original = owner
+            .export_to_bytes(
+                ExportFormat::Zip,
+                ExportOptions::default(),
+                &resources,
+                None,
+            )
+            .await
+            .expect("original ZIP");
+        let (workspace, window) = native_workspace(cx).await;
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let path = PathBuf::from("/project/split-channel-wires.gdd.zip");
+        filesystem
+            .write(&path, &original)
+            .await
+            .expect("source ZIP");
+        workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(path.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open Graphite document");
+        choose_copy_node(window, "GRAPHITE-GDD-NODE-COPY-ITEM-1");
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        click(window, "GRAPHITE-GDD-CONNECT-GRAPHIC-CONTENT");
+        click(window, "GRAPHITE-GDD-GRAPHIC-CONTENT-SOURCE-0");
+        click(window, "GRAPHITE-GDD-NODE-COPY-CHOOSE");
+        paint(window);
+        click(window, "GRAPHITE-GDD-NODE-COPY-ITEM-2");
+        click(window, "GRAPHITE-GDD-CONNECT-GRAPHIC-CONTENT");
+        click(window, "GRAPHITE-GDD-GRAPHIC-CONTENT-SOURCE-1-OUTPUT-4");
+        let destination = PathBuf::from("/project/connected-alpha.gdd");
+        click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+        window.simulate_new_path_selection(|_| Some(destination.clone()));
+        window.run_until_parked();
+        let saved = read_graphite_folder(filesystem.as_ref(), &destination)
+            .await
+            .expect("reopen connected raster");
+        let nodes = saved.graph_nodes().await.expect("saved nodes");
+        let split = nodes
+            .iter()
+            .find(|node| node.output_name(4) == Some("Alpha"))
+            .expect("saved Split Channels");
+        let image = nodes
+            .iter()
+            .find(|node| node.empty_image_color().is_some())
+            .expect("saved Empty Image");
+        assert!(
+            matches!(split.input_ports(), [port] if matches!(port.source,
+                Some(GddGraphPortSource::Node { storage_id, output_index: 0 }) if storage_id == image.storage_id()))
+        );
+        let attached_alpha = nodes
+            .iter()
+            .flat_map(GddGraphNode::input_ports)
+            .any(|port| {
+                matches!(port.source, Some(GddGraphPortSource::Node { storage_id, output_index: 4 })
+                if storage_id == split.storage_id())
+            });
+        assert!(attached_alpha);
+        let canvas = saved
+            .render_document_canvas_svg(
+                UVec2::splat(16),
+                1.,
+                None,
+                CpuSvgEvaluationBudget {
+                    max_viewport_pixels: 256,
+                    max_output_bytes: 64 * 1024,
+                },
+            )
+            .await
+            .expect("render connected saved Alpha");
+        assert!(matches!(
+            canvas.render.data,
+            graphite_graph_craft::document::value::RenderOutputType::Svg { svg, .. }
+                if svg.contains("data:image/png;base64,")
+        ));
+        assert_eq!(
+            filesystem.load_bytes(&path).await.expect("original ZIP"),
+            original
+        );
     }
 
     #[gpui::test]
