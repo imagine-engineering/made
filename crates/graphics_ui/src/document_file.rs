@@ -4575,7 +4575,7 @@ impl GraphiteDocumentItem {
         tool.selected = Some(target.point());
         tool.drag = Some(crate::tools::CanvasPathAnchorDrag {
             identity: Arc::new(()),
-            motion: target.motion(DVec2::ZERO, false),
+            motion: target.motion(DVec2::ZERO, event.modifiers),
             target,
             pane,
             start,
@@ -4622,7 +4622,7 @@ impl GraphiteDocumentItem {
             cx.notify();
             return false;
         }
-        drag.motion = drag.target.motion(offset, event.modifiers.alt);
+        drag.motion = drag.target.motion(offset, event.modifiers);
         self.render_scene_path_anchor_draft(window, cx);
         cx.stop_propagation();
         cx.notify();
@@ -4658,7 +4658,7 @@ impl GraphiteDocumentItem {
             && let Some(archive) = model.gdd_contents().cloned()
         {
             let revision = model.revision.clone();
-            let motion = drag.target.motion(delta, event.modifiers.alt);
+            let motion = drag.target.motion(delta, event.modifiers);
             let edit = self.prepare_scene_path_edit(drag.target, motion, cx);
             self.stage_working_snapshot(
                 revision,
@@ -4689,7 +4689,7 @@ impl GraphiteDocumentItem {
                     &artwork,
                     &handle,
                     motion.offset,
-                    motion.equidistant,
+                    motion.handle_modifiers,
                 )?;
                 Ok(CanvasPathEdit::Handle(Box::new(edit)))
             }
@@ -14361,10 +14361,10 @@ impl Render for GraphiteDocumentItem {
                         .as_mut()
                         .and_then(|canvas| canvas.path_tool.as_mut())
                         .and_then(|tool| tool.drag.as_mut())
-                        && matches!(drag.target, CanvasPathTarget::Handle(_))
-                        && drag.motion.equidistant != event.modifiers.alt
+                        && let motion = drag.target.motion(drag.motion.offset, event.modifiers)
+                        && motion != drag.motion
                     {
-                        drag.motion.equidistant = event.modifiers.alt;
+                        drag.motion = motion;
                         item.render_scene_path_anchor_draft(window, cx);
                         cx.notify();
                     }
@@ -32090,12 +32090,12 @@ mod tests {
         let offset = DVec2::new(19., -13.);
         let start = in_window(*start);
         let destination = start + gpui::point(px(offset.x as f32), px(offset.y as f32));
-        let begin_drag = |window: &mut gpui::VisualTestContext| {
+        let begin_drag = |window: &mut gpui::VisualTestContext, modifiers: gpui::Modifiers| {
             window.simulate_mouse_down(start, gpui::MouseButton::Left, Default::default());
             paint(window);
             window.simulate_mouse_move(destination, gpui::MouseButton::Left, Default::default());
             window.simulate_event(gpui::ModifiersChangedEvent {
-                modifiers: alt,
+                modifiers,
                 capslock: Default::default(),
             });
             window.run_until_parked();
@@ -32109,7 +32109,8 @@ mod tests {
                     .and_then(|tool| tool.drag.as_ref())
                     .expect("handle drag");
                 assert_eq!(drag.target.point(), *point);
-                assert!(drag.motion.equidistant);
+                assert!(drag.motion.handle_modifiers.equidistant);
+                assert_eq!(drag.motion.handle_modifiers.snap_angle, modifiers.shift);
                 assert!(drag.motion.offset.abs_diff_eq(offset, 1e-3));
                 let preview = drag.preview.as_ref().expect("rendered handle preview");
                 let handles = preview.handles.as_ref().expect("draft controls");
@@ -32117,11 +32118,21 @@ mod tests {
                     .iter()
                     .find(|handle| handle.point == *point)
                     .expect("moved handle");
-                assert!(
-                    dragged
-                        .position
-                        .abs_diff_eq(original_handles[0].1 + offset, 1e-3)
-                );
+                let cursor = original_handles[0].1 + offset;
+                if modifiers.shift {
+                    let (_, document, _) = item.scene_path_context(cx).expect("document transform");
+                    let to_document = document.metadata().document_to_viewport.inverse();
+                    let raw = to_document.transform_vector2(cursor - dragged.anchor);
+                    let snapped = to_document.transform_vector2(dragged.position - dragged.anchor);
+                    let increment = graphite_editor::consts::HANDLE_ROTATE_SNAP_ANGLE.to_radians();
+                    let steps = snapped.y.atan2(snapped.x) / increment;
+                    let nearest = (raw.y.atan2(raw.x) / increment).round();
+                    assert!((steps - nearest).abs() < 1e-5);
+                    assert!((raw - snapped).dot(snapped).abs() < 1e-3);
+                    assert!(!dragged.position.abs_diff_eq(cursor, 0.05));
+                } else {
+                    assert!(dragged.position.abs_diff_eq(cursor, 1e-3));
+                }
                 let untouched = handles
                     .iter()
                     .find(|handle| handle.point == *other)
@@ -32133,10 +32144,10 @@ mod tests {
                 let draft = preview.image.as_bytes(0).expect("draft pixels");
                 assert!(draft != saved.as_bytes(0).expect("saved pixels"));
                 assert!(!item.is_dirty(cx));
-                draft.to_vec()
+                (draft.to_vec(), dragged.position)
             })
         };
-        begin_drag(window);
+        begin_drag(window, alt);
         window.simulate_keystrokes("escape");
         window.run_until_parked();
         paint(window);
@@ -32153,18 +32164,15 @@ mod tests {
                     .is_some_and(|tool| tool.drag.is_none())
             );
         });
-        let pixels = begin_drag(window);
-        window.simulate_mouse_up(destination, gpui::MouseButton::Left, alt);
+        let shift_alt = gpui::Modifiers { shift: true, ..alt };
+        let (pixels, snapped_position) = begin_drag(window, shift_alt);
+        window.simulate_mouse_up(destination, gpui::MouseButton::Left, shift_alt);
         window.run_until_parked();
         paint(window);
         let edited = geometry(window);
         assert_eq!(edited.0, original_anchors);
         assert_eq!(edited.1[0].0, *point);
-        assert!(
-            edited.1[0]
-                .1
-                .abs_diff_eq(original_handles[0].1 + offset, 1e-3)
-        );
+        assert!(edited.1[0].1.abs_diff_eq(snapped_position, 1e-3));
         assert_eq!(edited.1[1], (*other, *other_start));
         let (target, camera, mode, layer_path) = item.read_with(window, |item, cx| {
             let canvas = item.scene_canvas.as_ref().expect("committed Canvas");

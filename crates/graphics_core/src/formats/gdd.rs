@@ -708,6 +708,12 @@ impl GddCanvasPathHandle {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq)]
+pub struct GddCanvasPathHandleModifiers {
+    pub equidistant: bool,
+    pub snap_angle: bool,
+}
+
 pub struct GddCanvasPathHandleEdit {
     snapshot: Arc<()>,
     storage_id: StorageNodeId,
@@ -6200,7 +6206,7 @@ impl InspectedGddV1 {
         selection: &GddCanvasArtworkHit,
         handle: &GddCanvasPathHandle,
         pane_delta: DVec2,
-        equidistant: bool,
+        modifiers: GddCanvasPathHandleModifiers,
     ) -> Result<GddCanvasPathHandleEdit, GddArchiveError> {
         use graphite_editor::messages::tool::common_functionality::shape_editor::ShapeState;
 
@@ -6244,6 +6250,17 @@ impl InspectedGddV1 {
             .point
             .as_handle()
             .ok_or(GddArchiveError::UnsupportedCanvasPathHandle)?;
+        let pane_delta = if modifiers.snap_angle {
+            snap_path_handle_angle(
+                handle.point,
+                &vector,
+                metadata.transform_to_document_if_feeds(layer, interface),
+                metadata.document_to_viewport,
+                pane_delta,
+            )?
+        } else {
+            pane_delta
+        };
         let opposite = vector
             .other_colinear_handle(point)
             .and_then(|other| other.to_manipulator_point().get_position(&vector));
@@ -6259,7 +6276,7 @@ impl InspectedGddV1 {
             Some(shape.opposing_handle_lengths(document)),
             document,
             pane_delta,
-            equidistant,
+            modifiers.equidistant,
             true,
             false,
             opposite,
@@ -14494,6 +14511,36 @@ fn apply_path_anchor_movement(
         return Err(GddArchiveError::InvalidPathAnchorGeometry);
     }
     Ok(edited)
+}
+
+fn snap_path_handle_angle(
+    point: ManipulatorPointId,
+    vector: &Vector,
+    layer_to_document: DAffine2,
+    document_to_viewport: DAffine2,
+    pane_delta: DVec2,
+) -> Result<DVec2, GddArchiveError> {
+    use graphite_core_types::FallibleVec2Operations;
+    use graphite_editor::consts::HANDLE_ROTATE_SNAP_ANGLE;
+
+    let handle = point
+        .get_position(vector)
+        .ok_or(GddArchiveError::UnsupportedCanvasPathHandle)?;
+    let anchor = point
+        .get_anchor_position(vector)
+        .ok_or(GddArchiveError::UnsupportedCanvasPathHandle)?;
+    let relative = layer_to_document.transform_vector2(handle - anchor);
+    let cursor = relative + document_to_viewport.inverse().transform_vector2(pane_delta);
+    let increment = HANDLE_ROTATE_SNAP_ANGLE.to_radians();
+    let angle = DVec2::X.try_angle_to(cursor).unwrap_or_default();
+    let angle = (angle / increment).round() * increment;
+    let direction = DVec2::new(angle.cos(), angle.sin());
+    let delta =
+        document_to_viewport.transform_vector2(direction * cursor.dot(direction) - relative);
+    delta
+        .is_finite()
+        .then_some(delta)
+        .ok_or(GddArchiveError::InvalidPathAnchorGeometry)
 }
 
 fn saved_path_handle_operations(
@@ -24365,13 +24412,13 @@ mod tests {
                 .transform_vector2(opposing_position - anchor_position)
                 .length();
             for equidistant in [false, true] {
+                let modifiers = GddCanvasPathHandleModifiers {
+                    equidistant,
+                    snap_angle: false,
+                };
                 let edit = original
                     .prepare_canvas_path_handle_move(
-                        &canvas,
-                        &selection,
-                        &handle,
-                        pane_delta,
-                        equidistant,
+                        &canvas, &selection, &handle, pane_delta, modifiers,
                     )
                     .expect("pinned source handle messages");
                 let changed = original
@@ -24381,11 +24428,7 @@ mod tests {
                 assert_eq!(changed.history_len(), original.history_len() + 1);
                 assert!(matches!(
                     changed.prepare_canvas_path_handle_move(
-                        &canvas,
-                        &selection,
-                        &handle,
-                        pane_delta,
-                        equidistant
+                        &canvas, &selection, &handle, pane_delta, modifiers
                     ),
                     Err(GddArchiveError::StaleGraphNode)
                 ));
@@ -24432,7 +24475,7 @@ mod tests {
                     &selection,
                     &handle,
                     DVec2::ZERO,
-                    false
+                    GddCanvasPathHandleModifiers::default()
                 ),
                 Err(GddArchiveError::UnchangedGraphInput)
             ));
@@ -24442,7 +24485,7 @@ mod tests {
                     &selection,
                     &handle,
                     DVec2::splat(f64::INFINITY),
-                    false
+                    GddCanvasPathHandleModifiers::default()
                 ),
                 Err(GddArchiveError::InvalidPathAnchorGeometry)
             ));

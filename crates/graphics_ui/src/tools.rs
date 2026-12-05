@@ -4,7 +4,8 @@ use editor::Editor;
 use gpui::{App, AppContext as _, Entity, RenderImage, SharedString, Task, Window};
 use graphics_core::evaluate::BasicBrushStyle;
 use graphics_core::formats::gdd::{
-    GddCanvasPathAnchor, GddCanvasPathHandle, GddCanvasPathHandleMarker, StorageNodeId,
+    GddCanvasPathAnchor, GddCanvasPathHandle, GddCanvasPathHandleMarker,
+    GddCanvasPathHandleModifiers, StorageNodeId,
 };
 use graphite_core_types::Color;
 use graphite_editor::consts::{BRUSH_FLOW_DEFAULT, BRUSH_HARDNESS_DEFAULT, BRUSH_SIZE_DEFAULT};
@@ -35,10 +36,14 @@ impl CanvasPathTarget {
         }
     }
 
-    pub fn motion(&self, offset: DVec2, alt: bool) -> CanvasPathMotion {
+    pub fn motion(&self, offset: DVec2, modifiers: gpui::Modifiers) -> CanvasPathMotion {
+        let is_handle = matches!(self, Self::Handle(_));
         CanvasPathMotion {
             offset,
-            equidistant: alt && matches!(self, Self::Handle(_)),
+            handle_modifiers: GddCanvasPathHandleModifiers {
+                equidistant: is_handle && modifiers.alt,
+                snap_angle: is_handle && modifiers.shift && !modifiers.control,
+            },
         }
     }
 }
@@ -46,7 +51,7 @@ impl CanvasPathTarget {
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct CanvasPathMotion {
     pub offset: DVec2,
-    pub equidistant: bool,
+    pub handle_modifiers: GddCanvasPathHandleModifiers,
 }
 
 pub(crate) struct CanvasPathPreview {
