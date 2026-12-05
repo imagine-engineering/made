@@ -960,7 +960,7 @@ impl PreparedSceneFrame {
         camera: Option<PTZ>,
         renderer: &SvgRenderer,
     ) -> Result<Self, String> {
-        let GddDocumentCanvasOutput { render, camera, document_size, artboards, can_draw_artboard, mut snapping_document } =
+        let GddDocumentCanvasOutput { render, camera, document_size, artboards, can_draw_artboard, mut snapping_document, .. } =
             futures::executor::block_on(contents.render_document_canvas(mode.target(target), camera))
             .map_err(|error| match error {
                 GddArchiveError::UnsupportedGraphLayerPreview => {

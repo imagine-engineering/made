@@ -74,7 +74,7 @@ use graphite_graph_craft::application_io::resource::{
 use graphite_graph_craft::{
     document::{
         DocumentNode, DocumentNodeImplementation, NodeId, NodeInput, NodeNetwork,
-        value::{RenderOutput, TaggedValue},
+        value::{RenderOutput, RenderOutputType, TaggedValue},
     },
     runtime_delta::RuntimeDelta,
 };
@@ -555,6 +555,7 @@ pub struct GddDocumentCanvasOutput {
     pub camera: PTZ,
     pub document_size: DVec2,
     pub artboards: Vec<GddArtboardCanvasLayer>,
+    pub brush_targets: Vec<GddCanvasBrushTarget>,
     pub can_draw_artboard: bool,
     pub snapping_document: Option<Box<DocumentMessageHandler>>,
 }
@@ -565,6 +566,24 @@ pub struct GddCanvasRenderTarget<'a> {
     pub scale: f64,
     pub budget: CpuSvgEvaluationBudget,
     pub raster: Option<(&'a CanvasGpuRenderer, RenderMode)>,
+}
+
+#[derive(Clone)]
+pub struct GddCanvasBrushTarget {
+    storage_id: StorageNodeId,
+    snapshot: Arc<()>,
+    pane_to_stroke: DAffine2,
+}
+
+impl GddCanvasBrushTarget {
+    pub fn matches_node(&self, node: &GddGraphNode) -> bool {
+        self.storage_id == node.storage_id && Arc::ptr_eq(&self.snapshot, &node.snapshot)
+    }
+
+    pub fn stroke_position(&self, pane_position: DVec2) -> Option<DVec2> {
+        let position = self.pane_to_stroke.transform_point2(pane_position);
+        position.is_finite().then_some(position)
+    }
 }
 
 pub struct GddArtboardCanvasLayer {
@@ -5472,6 +5491,7 @@ impl InspectedGddV1 {
                 can_draw_artboard,
             )
             .await?;
+            output.brush_targets = self.saved_canvas_brush_targets(&detached, &ids, &output.render);
             if can_draw_artboard {
                 output.snapping_document = Some(self.canvas_snapping_document(
                     interface,
@@ -5628,6 +5648,7 @@ impl InspectedGddV1 {
         let has_canvas_geometry = can_draw_artboard
             || artboards.iter().any(|board| board.pick_target.is_some())
             || artboard_draft;
+        let brush_targets = self.saved_canvas_brush_targets(&detached, &ids, &render);
         Ok(GddDocumentCanvasOutput {
             snapping_document: has_canvas_geometry
                 .then(|| self.canvas_snapping_document(interface, &render, camera, logical_size)),
@@ -5636,6 +5657,7 @@ impl InspectedGddV1 {
             document_size: size,
             artboards,
             can_draw_artboard,
+            brush_targets,
         })
     }
 
@@ -5698,9 +5720,69 @@ impl InspectedGddV1 {
             camera,
             document_size,
             artboards: Vec::new(),
+            brush_targets: Vec::new(),
             can_draw_artboard,
             snapping_document: None,
         })
+    }
+
+    fn saved_canvas_brush_targets(
+        &self,
+        network: &NodeNetwork,
+        ids: &BTreeMap<NodeId, StorageNodeId>,
+        render: &RenderOutput,
+    ) -> Vec<GddCanvasBrushTarget> {
+        if !matches!(render.data, RenderOutputType::Buffer { .. }) {
+            return Vec::new();
+        }
+        let mut targets = Vec::new();
+        let mut remaining_branches = 64;
+        for (&layer_id, layer) in &network.nodes {
+            let Some(footprint) = render.metadata.upstream_footprints.get(&layer_id) else {
+                continue;
+            };
+            let Some(brush_id) = layer
+                .inputs
+                .get(LAYER_CONTENT_INPUT)
+                .and_then(NodeInput::as_node)
+            else {
+                continue;
+            };
+            let Some(brush) = network.nodes.get(&brush_id) else {
+                continue;
+            };
+            if !matches!(&brush.implementation, DocumentNodeImplementation::ProtoNode(identifier)
+                if identifier == &basic_brush::IDENTIFIER)
+                || !matches!(
+                    checked_saved_graphic_node(layer),
+                    Some((_, SavedGraphicProfile::Layer(GddGraphLayerPreview::Merge)))
+                )
+            {
+                continue;
+            }
+            let Some(matrix2) = footprint.transform.matrix2.try_inverse() else {
+                continue;
+            };
+            let pane_to_stroke = DAffine2 {
+                matrix2,
+                translation: -(matrix2 * footprint.transform.translation),
+            };
+            if !pane_to_stroke.is_finite() {
+                continue;
+            }
+            let Ok(sources) = saved_gpu_brush_sources(network, brush, &mut remaining_branches)
+            else {
+                continue;
+            };
+            targets.extend(sources.into_iter().filter_map(|(id, _)| {
+                Some(GddCanvasBrushTarget {
+                    storage_id: *ids.get(&id)?,
+                    snapshot: self.snapshot.clone(),
+                    pane_to_stroke,
+                })
+            }));
+        }
+        targets
     }
 
     pub fn hit_test_canvas_artwork(
@@ -12135,51 +12217,60 @@ fn validate_saved_gpu_brush_work(
             .nodes
             .get(&id)
             .ok_or(GddArchiveError::UnsupportedGraphLayerPreview)?;
-        let mut pending = vec![
-            brush
-                .inputs
-                .first()
-                .and_then(NodeInput::as_node)
-                .ok_or(GddArchiveError::UnsupportedGraphLayerPreview)?,
-        ];
-        while let Some(source) = pending.pop() {
-            remaining_branches = remaining_branches
-                .checked_sub(1)
-                .ok_or(GddArchiveError::GraphLayerPreviewBudget)?;
-            let node = network
-                .nodes
-                .get(&source)
+        for (_, node) in saved_gpu_brush_sources(network, brush, &mut remaining_branches)? {
+            let (strokes, style) = saved_brush_strokes_inputs(node)
                 .ok_or(GddArchiveError::UnsupportedGraphLayerPreview)?;
-            match checked_saved_graphic_node(node) {
-                Some((_, SavedGraphicProfile::BrushStrokes)) => {
-                    let (strokes, style) = saved_brush_strokes_inputs(node)
-                        .ok_or(GddArchiveError::UnsupportedGraphLayerPreview)?;
-                    let work = crate::evaluate::validate_basic_brush_work(
-                        strokes,
-                        style,
-                        configuration,
-                        crate::evaluate::BasicBrushRenderBudget {
-                            viewport: budget,
-                            strokes: SAVED_BRUSH_STROKE_BUDGET,
-                            max_work: remaining_work,
-                        },
-                    )
-                    .map_err(|error| match error {
-                        crate::evaluate::BasicBrushRenderError::BudgetExceeded => {
-                            GddArchiveError::GraphLayerPreviewBudget
-                        }
-                        error => GddArchiveError::GraphLayerPreviewEvaluation(error.to_string()),
-                    })?;
-                    remaining_work -= work;
+            let work = crate::evaluate::validate_basic_brush_work(
+                strokes,
+                style,
+                configuration,
+                crate::evaluate::BasicBrushRenderBudget {
+                    viewport: budget,
+                    strokes: SAVED_BRUSH_STROKE_BUDGET,
+                    max_work: remaining_work,
+                },
+            )
+            .map_err(|error| match error {
+                crate::evaluate::BasicBrushRenderError::BudgetExceeded => {
+                    GddArchiveError::GraphLayerPreviewBudget
                 }
-                Some((_, SavedGraphicProfile::Layer(GddGraphLayerPreview::Merge))) => {
-                    pending.extend(node.inputs.iter().filter_map(NodeInput::as_node));
-                }
-                _ => return Err(GddArchiveError::UnsupportedGraphLayerPreview),
-            }
+                error => GddArchiveError::GraphLayerPreviewEvaluation(error.to_string()),
+            })?;
+            remaining_work -= work;
         }
     }
     Ok(())
+}
+
+fn saved_gpu_brush_sources<'a>(
+    network: &'a NodeNetwork,
+    brush: &DocumentNode,
+    remaining_branches: &mut usize,
+) -> Result<Vec<(NodeId, &'a DocumentNode)>, GddArchiveError> {
+    let input = brush
+        .inputs
+        .first()
+        .and_then(NodeInput::as_node)
+        .ok_or(GddArchiveError::UnsupportedGraphLayerPreview)?;
+    let mut pending = vec![input];
+    let mut sources = Vec::new();
+    while let Some(source) = pending.pop() {
+        *remaining_branches = remaining_branches
+            .checked_sub(1)
+            .ok_or(GddArchiveError::GraphLayerPreviewBudget)?;
+        let node = network
+            .nodes
+            .get(&source)
+            .ok_or(GddArchiveError::UnsupportedGraphLayerPreview)?;
+        match checked_saved_graphic_node(node) {
+            Some((_, SavedGraphicProfile::BrushStrokes)) => sources.push((source, node)),
+            Some((_, SavedGraphicProfile::Layer(GddGraphLayerPreview::Merge))) => {
+                pending.extend(node.inputs.iter().filter_map(NodeInput::as_node));
+            }
+            _ => return Err(GddArchiveError::UnsupportedGraphLayerPreview),
+        }
+    }
+    Ok(sources)
 }
 
 fn saved_noise_pattern_parameters(
@@ -19545,6 +19636,26 @@ mod tests {
                 seed: 23,
                 ..Stroke::default()
             };
+            let frame = source
+                .render_document_canvas(target, Some(camera))
+                .await
+                .expect("brush Canvas target frame");
+            let [brush_target] = frame.brush_targets.as_slice() else {
+                panic!("one saved Brush Strokes target");
+            };
+            let footprint = frame
+                .render
+                .metadata
+                .upstream_footprints
+                .get(&layer)
+                .expect("pinned brush layer footprint");
+            let stroke_point = DVec2::new(8., 8.);
+            let pane_point = footprint.transform.transform_point2(stroke_point);
+            assert!(brush_target.matches_node(strokes_node));
+            let mapped = brush_target
+                .stroke_position(pane_point)
+                .expect("finite brush-local position");
+            assert!(mapped.distance(stroke_point) < 1e-9);
             let history = source.history_len();
             let preview = source
                 .render_document_brush_stroke_draft(strokes_node, &tentative, target, camera)
