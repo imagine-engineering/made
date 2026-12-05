@@ -115,9 +115,10 @@ use crate::evaluate::{
 
 use crate::registry::{
     ARTBOARD_NODE_IDENTIFIER, ARTBOARD_NODE_NAME, CUSTOM_NODE_IDENTIFIER, CUSTOM_NODE_NAME,
-    MERGE_NODE_IDENTIFIER, MERGE_NODE_NAME, SPLIT_VEC2_NODE_IDENTIFIER, SPLIT_VEC2_NODE_NAME,
+    MERGE_NODE_IDENTIFIER, MERGE_NODE_NAME, SPLIT_CHANNELS_NODE_IDENTIFIER,
+    SPLIT_CHANNELS_NODE_NAME, SPLIT_VEC2_NODE_IDENTIFIER, SPLIT_VEC2_NODE_NAME,
     artboard_node_definition, custom_node_definition, merge_node_definition, path_node_definition,
-    split_vec2_node_definition,
+    split_channels_node_definition, split_vec2_node_definition,
 };
 
 mod xz;
@@ -4118,7 +4119,7 @@ impl InspectedGddV1 {
                         {
                             return Err(GddArchiveError::UnsupportedDocumentArtboard);
                         }
-                    } else if !path.is_empty() || !is_pinned_layer_template(&template) {
+                    } else if !path.is_empty() || !is_pinned_catalog_template(&template) {
                         for &child in inner.nodes.keys() {
                             check_clipboard_numeric_branch(inner, child, &node.inputs)?;
                         }
@@ -4273,8 +4274,12 @@ impl InspectedGddV1 {
         }
         let definition = catalog_copy_node_definition(identifier)
             .ok_or(GddArchiveError::UnsupportedCatalogNodeDefinition)?;
+        let ordinary_composite = matches!(
+            identifier,
+            SPLIT_VEC2_NODE_IDENTIFIER | SPLIT_CHANNELS_NODE_IDENTIFIER
+        );
         if identifier == CUSTOM_NODE_IDENTIFIER
-            || identifier == SPLIT_VEC2_NODE_IDENTIFIER
+            || ordinary_composite
             || matches!(
                 definition.node_template.node_type_metadata,
                 NodeTypePersistentMetadata::Layer(_)
@@ -4293,7 +4298,7 @@ impl InspectedGddV1 {
             }
             let mut template = definition.default_node_template();
             let position = IVec2::from_array(position);
-            template.node_type_metadata = if identifier == SPLIT_VEC2_NODE_IDENTIFIER {
+            template.node_type_metadata = if ordinary_composite {
                 NodeTypePersistentMetadata::node(position)
             } else {
                 NodeTypePersistentMetadata::layer(position)
@@ -9327,6 +9332,9 @@ fn catalog_copy_node_definition(identifier: &str) -> Option<&'static DocumentNod
     if identifier == SPLIT_VEC2_NODE_IDENTIFIER {
         return split_vec2_node_definition();
     }
+    if identifier == SPLIT_CHANNELS_NODE_IDENTIFIER {
+        return split_channels_node_definition();
+    }
     let identifier = identifier.strip_prefix("PROTONODE:")?;
     let identifier = ProtoNodeIdentifier::with_owned_string(identifier.to_owned());
     let definition = resolve_proto_node_type(identifier.clone())?;
@@ -9338,19 +9346,18 @@ fn catalog_copy_node_definition(identifier: &str) -> Option<&'static DocumentNod
     .then_some(definition)
 }
 
-fn is_pinned_layer_template(template: &NodeTemplate) -> bool {
-    if !matches!(
-        template.node_type_metadata,
-        NodeTypePersistentMetadata::Layer(_)
-    ) {
-        return false;
-    }
+fn is_pinned_catalog_template(template: &NodeTemplate) -> bool {
     let NodeTemplateImplementation::Network(network) = &template.implementation else {
         return false;
     };
-    let definition = match network.reference.as_deref() {
-        Some(MERGE_NODE_NAME) => merge_node_definition(),
-        Some(ARTBOARD_NODE_NAME) => artboard_node_definition(),
+    let definition = match (&template.node_type_metadata, network.reference.as_deref()) {
+        (NodeTypePersistentMetadata::Layer(_), Some(MERGE_NODE_NAME)) => merge_node_definition(),
+        (NodeTypePersistentMetadata::Layer(_), Some(ARTBOARD_NODE_NAME)) => {
+            artboard_node_definition()
+        }
+        (NodeTypePersistentMetadata::Node(_), Some(SPLIT_CHANNELS_NODE_NAME)) => {
+            split_channels_node_definition()
+        }
         _ => None,
     };
     definition.is_some_and(|definition| {
@@ -16041,6 +16048,84 @@ mod tests {
             assert_eq!(nested_value.network_id(), nested.id);
             assert_eq!(nested_value.nested_network(), None);
             assert_eq!(original.original_bytes(), bytes.as_ref());
+        });
+    }
+
+    #[test]
+    fn at_gra_node_287_2_preserves_the_hidden_primary_and_rgba_ports_after_reopen() {
+        use graphite_raster_nodes::adjustments::{RedGreenBlueAlpha, extract_channel};
+
+        futures::executor::block_on(async {
+            let blank = create_gdd_folder(820, 402, "Split Channels".into(), budget())
+                .await
+                .expect("empty Graphite document");
+            let copy = blank
+                .insert_root_catalog_node_in_copy(SPLIT_CHANNELS_NODE_IDENTIFIER, [5, 3], budget())
+                .await
+                .expect("insert exact source Split Channels");
+            let archive: Arc<[u8]> = copy
+                .export_archive(ArchiveFormat::Zip, budget().max_archive_bytes)
+                .expect("saved Split Channels")
+                .into();
+            let saved = open_gdd_zip(&archive, budget())
+                .await
+                .expect("reopen Split Channels");
+            let inspection = saved.graph_inspection().await.expect("saved topology");
+            let owner = inspection
+                .nodes
+                .iter()
+                .find(|node| node.network_path.is_empty())
+                .expect("root Split Channels");
+            assert_eq!(owner.output_names, ["", "Red", "Green", "Blue", "Alpha"]);
+            let nested = inspection
+                .networks
+                .iter()
+                .find(|network| Some(network.id) == owner.nested_network())
+                .expect("owned channel graph");
+            assert_eq!((nested.import_count, nested.export_count), (1, 5));
+            assert!(!nested.can_extend_ports_in_copy());
+            let graph = saved
+                .runtime_graph()
+                .await
+                .expect("pinned runtime topology");
+            let network = graph
+                .network
+                .nested_network(&[owner.local_id])
+                .expect("saved channel network");
+            assert_eq!(
+                network.exports.first(),
+                Some(&NodeInput::value(TaggedValue::None, false))
+            );
+            for (index, channel) in [
+                RedGreenBlueAlpha::Red,
+                RedGreenBlueAlpha::Green,
+                RedGreenBlueAlpha::Blue,
+                RedGreenBlueAlpha::Alpha,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let Some(NodeInput::Node {
+                    node_id,
+                    output_index: 0,
+                }) = network.exports.get(index + 1)
+                else {
+                    panic!("retained secondary channel wire");
+                };
+                let extract = network.nodes.get(node_id).expect("exact Extract Channel");
+                assert_eq!(
+                    extract.implementation,
+                    DocumentNodeImplementation::ProtoNode(extract_channel::IDENTIFIER)
+                );
+                assert!(
+                    matches!(extract.inputs.as_slice(), [NodeInput::Import { import_index: 0, .. }, NodeInput::Value { tagged_value, exposed: false }] if **tagged_value == TaggedValue::RedGreenBlueAlpha(channel))
+                );
+            }
+            let undone = saved
+                .move_history_in_copy(GddHistoryDirection::Undo, budget())
+                .await
+                .expect("undo the entire composite");
+            assert!(undone.graph_nodes().await.expect("undone graph").is_empty());
         });
     }
 

@@ -22675,11 +22675,12 @@ mod tests {
     async fn at_gra_node_281_2_workspace_adds_the_pinned_merge_from_the_catalog(
         cx: &mut TestAppContext,
     ) {
-        assert_workspace_catalog_layer(
+        assert_workspace_catalog_network(
             cx,
             "Merge",
             "GRAPHITE-NODE-CATALOG-ADD-Merge",
             &[("Base", true), ("Content", true)],
+            1,
             6,
         )
         .await;
@@ -23118,7 +23119,7 @@ mod tests {
     async fn at_gra_node_282_2_workspace_adds_the_pinned_artboard_from_the_catalog(
         cx: &mut TestAppContext,
     ) {
-        assert_workspace_catalog_layer(
+        assert_workspace_catalog_network(
             cx,
             "Artboard",
             "GRAPHITE-NODE-CATALOG-ADD-Artboard",
@@ -23130,16 +23131,31 @@ mod tests {
                 ("Background", false),
                 ("Clip", false),
             ],
+            1,
             5,
         )
         .await;
     }
 
-    async fn assert_workspace_catalog_layer(
+    #[gpui::test]
+    async fn at_gra_node_287_workspace_inserts_the_pinned_split_channels(cx: &mut TestAppContext) {
+        assert_workspace_catalog_network(
+            cx,
+            "Split Channels",
+            "GRAPHITE-NODE-CATALOG-ADD-Split Channels",
+            &[("Image", true)],
+            5,
+            4,
+        )
+        .await;
+    }
+
+    async fn assert_workspace_catalog_network(
         cx: &mut TestAppContext,
         name: &'static str,
         selector: &'static str,
         expected_ports: &[(&str, bool)],
+        expected_exports: usize,
         expected_children: usize,
     ) {
         let blank = create_gdd_folder(621, 187, "Made".into(), ARCHIVE_BUDGET)
@@ -23152,7 +23168,7 @@ mod tests {
         let filesystem = workspace.read_with(window, |workspace, cx| {
             workspace.project().read(cx).fs().clone()
         });
-        let source = PathBuf::from("/project/layer-catalog.gdd.zip");
+        let source = PathBuf::from("/project/catalog-network.gdd.zip");
         filesystem
             .write(&source, &original)
             .await
@@ -23171,7 +23187,7 @@ mod tests {
         window.run_until_parked();
         paint(window);
         click(window, selector);
-        let destination = PathBuf::from("/project/catalog-layer.gdd");
+        let destination = PathBuf::from("/project/catalog-network.gdd");
         window.simulate_new_path_selection(|_| Some(destination.clone()));
         window.run_until_parked();
         window.dispatch_action(OpenGraphiteFolder);
@@ -23181,13 +23197,13 @@ mod tests {
             .read_with(window, |workspace, cx| {
                 workspace.active_item_as::<GraphiteDocumentItem>(cx)
             })
-            .expect("reopened native layer");
+            .expect("reopened native catalog network");
         choose_copy_node(window, "GRAPHITE-GDD-NODE-COPY-ITEM-0");
         let child = item.read_with(window, |item, cx| {
             let NodeCopyPanel::Ready(form) = &item.node_copy else {
-                panic!("reopened layer graph")
+                panic!("reopened catalog graph")
             };
-            let owner = form.selected_node().expect("root layer owner");
+            let owner = form.selected_node().expect("root catalog node");
             assert_eq!(
                 owner
                     .input_ports()
@@ -23198,18 +23214,18 @@ mod tests {
             );
             assert!(owner.input_ports().iter().all(|port| port.source.is_none()));
             assert!(!item.is_dirty(cx));
-            owner.nested_network().expect("exact layer child network")
+            owner.nested_network().expect("exact nested network")
         });
         click(window, "GRAPHITE-GDD-ENTER-NETWORK");
         item.read_with(window, |item, _| {
             let NodeCopyPanel::Ready(form) = &item.node_copy else {
-                panic!("entered layer graph")
+                panic!("entered catalog graph")
             };
-            let network = form.active_network().expect("active layer child");
+            let network = form.active_network().expect("active nested network");
             assert_eq!(network.id, child);
             assert_eq!(
                 (network.import_count, network.export_count),
-                (expected_ports.len(), 1)
+                (expected_ports.len(), expected_exports)
             );
             assert_eq!(
                 form.nodes

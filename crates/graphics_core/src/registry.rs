@@ -89,6 +89,55 @@ pub(crate) const ARTBOARD_NODE_NAME: &str = "Artboard";
 pub(crate) const ARTBOARD_NODE_IDENTIFIER: &str = "NETWORK:Artboard";
 pub(crate) const SPLIT_VEC2_NODE_NAME: &str = "Split Vec2";
 pub(crate) const SPLIT_VEC2_NODE_IDENTIFIER: &str = "NETWORK:Split Vec2";
+pub(crate) const SPLIT_CHANNELS_NODE_NAME: &str = "Split Channels";
+pub(crate) const SPLIT_CHANNELS_NODE_IDENTIFIER: &str = "NETWORK:Split Channels";
+
+pub(crate) fn split_channels_node_definition() -> Option<&'static DocumentNodeDefinition> {
+    use graphite_raster_nodes::adjustments::{RedGreenBlueAlpha, extract_channel};
+    use graphite_raster_types::{CPU, Raster};
+
+    let definition = resolve_network_node_type(SPLIT_CHANNELS_NODE_NAME)?;
+    let template = &definition.node_template;
+    let NodeTemplateImplementation::Network(network) = &template.implementation else {
+        return None;
+    };
+    let channels = [
+        (NodeId(0), RedGreenBlueAlpha::Red),
+        (NodeId(1), RedGreenBlueAlpha::Green),
+        (NodeId(2), RedGreenBlueAlpha::Blue),
+        (NodeId(3), RedGreenBlueAlpha::Alpha),
+    ];
+    if template.inputs.as_slice() != [NodeInput::type_default(list!(Raster<CPU>), true)]
+        || template.output_names.as_slice() != ["", "Red", "Green", "Blue", "Alpha"]
+        || !matches!(
+            template.node_type_metadata,
+            NodeTypePersistentMetadata::Node(_)
+        )
+        || network.reference.as_deref() != Some(SPLIT_CHANNELS_NODE_NAME)
+        || !network.scope_injections.is_empty()
+        || network.nodes.len() != channels.len()
+        || network.exports.as_slice()
+            != [
+                NodeInput::value(TaggedValue::None, false),
+                NodeInput::node(NodeId(0), 0),
+                NodeInput::node(NodeId(1), 0),
+                NodeInput::node(NodeId(2), 0),
+                NodeInput::node(NodeId(3), 0),
+            ]
+    {
+        return None;
+    }
+    channels.into_iter().all(|(id, channel)| {
+        network.nodes.get(&id).is_some_and(|node| {
+            matches!(&node.implementation,
+                NodeTemplateImplementation::ProtoNode(identifier) if identifier == &extract_channel::IDENTIFIER)
+                && node.inputs.as_slice() == [
+                    NodeInput::import(list!(Raster<CPU>), 0),
+                    NodeInput::value(TaggedValue::RedGreenBlueAlpha(channel), false),
+                ]
+        })
+    }).then_some(definition)
+}
 
 pub(crate) fn split_vec2_node_definition() -> Option<&'static DocumentNodeDefinition> {
     use graphite_std::extract_xy::{XY, extract_xy};
