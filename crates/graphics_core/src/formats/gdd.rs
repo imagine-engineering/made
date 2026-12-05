@@ -87,9 +87,9 @@ use graphite_raster_nodes::{
     adjustments::{
         AdjustmentChannel, DesaturateMethod, HueSaturationRange, RedGreenBlue, RedGreenBlueAlpha,
         RelativeAbsolute, SelectiveColorChoice, TonalRange, black_and_white, brightness_contrast,
-        channel_mixer, color_balance, desaturate, exposure, extract_channel, gamma_correction,
-        gradient_map, hue_saturation, invert, levels, make_opaque, posterize, selective_color,
-        threshold, vibrance,
+        channel_mixer, color_balance, curves, desaturate, exposure, extract_channel,
+        gamma_correction, gradient_map, hue_saturation, invert, levels, make_opaque, posterize,
+        selective_color, threshold, vibrance,
     },
     blending_nodes::color_overlay,
     std_nodes::{combine_channels, empty_image},
@@ -294,6 +294,8 @@ pub enum GddArchiveError {
     UnsupportedRasterAdjustmentInput,
     #[error("Enter a value within the supported range for {0}.")]
     InvalidRasterAdjustmentInput(String),
+    #[error("Enter comma-separated x and y coordinates for each curve point.")]
+    InvalidGraphCurvePoints,
     #[error("Enter a finite artwork font size of at least 1 px.")]
     InvalidArtworkFontSize,
     #[error("Enter finite artwork bounds of at least 1 px, or leave them empty.")]
@@ -1322,7 +1324,8 @@ pub enum GddRasterAdjustmentValue {
     Scalar(GddNumericValue),
     Boolean(bool),
     Color(Color),
-    LevelsChannel(AdjustmentChannel),
+    CurvePoints(Vec<DVec2>),
+    AdjustmentChannel(AdjustmentChannel),
     DesaturateMethod(DesaturateMethod),
     BlendMode(BlendMode),
     MixerChannel(RedGreenBlue),
@@ -1346,7 +1349,8 @@ impl GddRasterAdjustmentValue {
             TaggedValue::Integer(value) => Some(Self::Scalar(GddNumericValue::Integer(*value))),
             TaggedValue::Bool(value) => Some(Self::Boolean(*value)),
             TaggedValue::Color(value) => Some(Self::Color(*value)),
-            TaggedValue::AdjustmentChannel(value) => Some(Self::LevelsChannel(*value)),
+            TaggedValue::TransferCurve(points) => Some(Self::CurvePoints(points.clone())),
+            TaggedValue::AdjustmentChannel(value) => Some(Self::AdjustmentChannel(*value)),
             TaggedValue::DesaturateMethod(value) => Some(Self::DesaturateMethod(*value)),
             TaggedValue::BlendMode(value) => Some(Self::BlendMode(*value)),
             TaggedValue::RedGreenBlue(value) => Some(Self::MixerChannel(*value)),
@@ -1363,7 +1367,13 @@ impl GddRasterAdjustmentValue {
             (Self::Scalar(first), Self::Scalar(second)) => first.same_value(second),
             (Self::Boolean(first), Self::Boolean(second)) => first == second,
             (Self::Color(first), Self::Color(second)) => first == second,
-            (Self::LevelsChannel(first), Self::LevelsChannel(second)) => first == second,
+            (Self::CurvePoints(first), Self::CurvePoints(second)) => first
+                .iter()
+                .map(|point| point.to_array().map(f64::to_bits))
+                .eq(second
+                    .iter()
+                    .map(|point| point.to_array().map(f64::to_bits))),
+            (Self::AdjustmentChannel(first), Self::AdjustmentChannel(second)) => first == second,
             (Self::DesaturateMethod(first), Self::DesaturateMethod(second)) => first == second,
             (Self::BlendMode(first), Self::BlendMode(second)) => first == second,
             (Self::MixerChannel(first), Self::MixerChannel(second)) => first == second,
@@ -1376,6 +1386,25 @@ impl GddRasterAdjustmentValue {
             _ => false,
         }
     }
+
+    pub fn parse_curve_points(text: &str) -> Result<Self, GddArchiveError> {
+        if text.split(',').take(MAX_PREVIEW_VALUES * 2 + 1).count() > MAX_PREVIEW_VALUES * 2 {
+            return Err(GddArchiveError::InvalidGraphCurvePoints);
+        }
+        let GddNumericValue::NumberList(values) = GddNumericValue::NumberList(Arc::from([]))
+            .parse_like(text)
+            .map_err(|_| GddArchiveError::InvalidGraphCurvePoints)?
+        else {
+            return Err(GddArchiveError::InvalidGraphCurvePoints);
+        };
+        let (points, remainder) = values.as_chunks::<2>();
+        if !remainder.is_empty() {
+            return Err(GddArchiveError::InvalidGraphCurvePoints);
+        }
+        Ok(Self::CurvePoints(
+            points.iter().copied().map(DVec2::from_array).collect(),
+        ))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1386,6 +1415,11 @@ pub struct GddRasterAdjustmentInput {
 }
 
 impl GddRasterAdjustmentInput {
+    pub fn is_curves_channel(&self) -> bool {
+        self.index == curves::ChannelInput::INDEX
+            && matches!(self.value, GddRasterAdjustmentValue::AdjustmentChannel(_))
+    }
+
     pub fn with_color_channels(
         &self,
         channels: [f32; 4],
@@ -1972,7 +2006,20 @@ impl GddGraphNode {
         let mut trailing_control = None;
         for input in inputs {
             let (start, end) = match input.value {
-                GddRasterAdjustmentValue::LevelsChannel(channel) => {
+                GddRasterAdjustmentValue::AdjustmentChannel(channel)
+                    if input.is_curves_channel() =>
+                {
+                    channel_picker = Some(input);
+                    let index = match channel {
+                        AdjustmentChannel::Rgb => curves::CurveInput::INDEX,
+                        AdjustmentChannel::Red => curves::RedCurveInput::INDEX,
+                        AdjustmentChannel::Green => curves::GreenCurveInput::INDEX,
+                        AdjustmentChannel::Blue => curves::BlueCurveInput::INDEX,
+                        AdjustmentChannel::Alpha => curves::AlphaCurveInput::INDEX,
+                    };
+                    (index, index)
+                }
+                GddRasterAdjustmentValue::AdjustmentChannel(channel) => {
                     channel_picker = Some(input);
                     match channel {
                         AdjustmentChannel::Rgb => (
@@ -8316,6 +8363,10 @@ impl InspectedGddV1 {
             }
             (Boolean(_), Boolean(value)) => TaggedValue::Bool(*value),
             (
+                GddRasterAdjustmentValue::CurvePoints(_),
+                GddRasterAdjustmentValue::CurvePoints(points),
+            ) => TaggedValue::TransferCurve(points.clone()),
+            (
                 GddRasterAdjustmentValue::HueSaturationRange(_),
                 GddRasterAdjustmentValue::HueSaturationRange(value),
             ) => TaggedValue::HueSaturationRange(*value),
@@ -8344,8 +8395,8 @@ impl InspectedGddV1 {
                 GddRasterAdjustmentValue::DesaturateMethod(value),
             ) => TaggedValue::DesaturateMethod(*value),
             (
-                GddRasterAdjustmentValue::LevelsChannel(_),
-                GddRasterAdjustmentValue::LevelsChannel(value),
+                GddRasterAdjustmentValue::AdjustmentChannel(_),
+                GddRasterAdjustmentValue::AdjustmentChannel(value),
             ) => TaggedValue::AdjustmentChannel(*value),
             (GddRasterAdjustmentValue::Color(_), GddRasterAdjustmentValue::Color(value)) => {
                 TaggedValue::Color(*value)
@@ -11795,6 +11846,7 @@ fn is_saved_raster_adjustment(identifier: &ProtoNodeIdentifier) -> bool {
         channel_mixer::IDENTIFIER,
         color_balance::IDENTIFIER,
         color_overlay::IDENTIFIER,
+        curves::IDENTIFIER,
         desaturate::IDENTIFIER,
         exposure::IDENTIFIER,
         gamma_correction::IDENTIFIER,
@@ -11922,6 +11974,16 @@ fn valid_saved_raster_adjustment_parameters(
                 && matches!(tone.as_value(), Some(TaggedValue::TonalRange(_)))
                 && adjustments.len() == 9
                 && adjustments.iter().all(|input| in_range(input, -100., 100.))
+        }
+        [curves @ .., channel] if identifier == &curves::IDENTIFIER => {
+            matches!(channel, NodeInput::Value { exposed: false, .. })
+                && matches!(channel.as_value(), Some(TaggedValue::AdjustmentChannel(_)))
+                && curves.len() == 5
+                && curves.iter().all(|input| {
+                    matches!(input.as_value(), Some(TaggedValue::TransferCurve(points))
+                        if points.len() <= MAX_PREVIEW_VALUES && points.iter().all(|point|
+                            point.to_array().into_iter().all(|coordinate| (0. ..=1.).contains(&coordinate))))
+                })
         }
         [
             hue,
@@ -18049,6 +18111,40 @@ mod tests {
                 ],
             )
         }));
+    }
+
+    #[test]
+    fn at_gra_node_159_3_renders_saved_transfer_curves() {
+        let mut parameters = default_raster_adjustment_parameters(curves::IDENTIFIER);
+        for (index, value) in [
+            (
+                curves::CurveInput::INDEX,
+                TaggedValue::TransferCurve(vec![DVec2::new(0.6, 0.8), DVec2::ZERO, DVec2::ONE]),
+            ),
+            (
+                curves::RedCurveInput::INDEX,
+                TaggedValue::TransferCurve(vec![DVec2::ZERO, DVec2::new(0.55, 0.38), DVec2::ONE]),
+            ),
+            (
+                curves::BlueCurveInput::INDEX,
+                TaggedValue::TransferCurve(vec![DVec2::ZERO, DVec2::new(1., 0.77)]),
+            ),
+            (
+                curves::AlphaCurveInput::INDEX,
+                TaggedValue::TransferCurve(vec![
+                    DVec2::new(0., 0.1),
+                    DVec2::new(0.5, 0.7),
+                    DVec2::ONE,
+                ]),
+            ),
+            (
+                curves::ChannelInput::INDEX,
+                TaggedValue::AdjustmentChannel(AdjustmentChannel::Alpha),
+            ),
+        ] {
+            *parameters.get_mut(index - 1).expect("pinned curve index") = value;
+        }
+        assert_saved_raster_adjustment_parameters([(curves::IDENTIFIER, parameters)]);
     }
 
     #[test]

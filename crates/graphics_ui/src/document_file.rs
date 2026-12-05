@@ -5606,6 +5606,7 @@ impl GraphiteDocumentItem {
                             input.value,
                             GddRasterAdjustmentValue::Scalar(_)
                                 | GddRasterAdjustmentValue::Color(_)
+                                | GddRasterAdjustmentValue::CurvePoints(_)
                         )
                 })
             });
@@ -5616,6 +5617,10 @@ impl GraphiteDocumentItem {
                         let [red, green, blue, alpha] = color.to_gamma_srgb_channels();
                         format!("{red}, {green}, {blue}, {alpha}")
                     }
+                    GddRasterAdjustmentValue::CurvePoints(points) => GddNumericValue::NumberList(
+                        points.iter().flat_map(|point| point.to_array()).collect(),
+                    )
+                    .to_string(),
                     GddRasterAdjustmentValue::Boolean(_)
                     | GddRasterAdjustmentValue::BlendMode(_)
                     | GddRasterAdjustmentValue::DesaturateMethod(_)
@@ -5624,7 +5629,7 @@ impl GraphiteDocumentItem {
                     | GddRasterAdjustmentValue::SelectiveColorMode(_)
                     | GddRasterAdjustmentValue::ColorBalanceTone(_)
                     | GddRasterAdjustmentValue::HueSaturationRange(_)
-                    | GddRasterAdjustmentValue::LevelsChannel(_) => continue,
+                    | GddRasterAdjustmentValue::AdjustmentChannel(_) => continue,
                 };
                 form.raster_adjustment_values
                     .entry(input.index)
@@ -8025,6 +8030,10 @@ impl GraphiteDocumentItem {
                         .with_color_channels(channels)
                         .map_err(|error| error.to_string())
                 }),
+            GddRasterAdjustmentValue::CurvePoints(_) => {
+                GddRasterAdjustmentValue::parse_curve_points(&draft)
+                    .map_err(|error| error.to_string())
+            }
             GddRasterAdjustmentValue::Boolean(_)
             | GddRasterAdjustmentValue::BlendMode(_)
             | GddRasterAdjustmentValue::DesaturateMethod(_)
@@ -8033,7 +8042,7 @@ impl GraphiteDocumentItem {
             | GddRasterAdjustmentValue::SelectiveColorMode(_)
             | GddRasterAdjustmentValue::ColorBalanceTone(_)
             | GddRasterAdjustmentValue::HueSaturationRange(_)
-            | GddRasterAdjustmentValue::LevelsChannel(_) => {
+            | GddRasterAdjustmentValue::AdjustmentChannel(_) => {
                 return;
             }
         };
@@ -9090,14 +9099,20 @@ impl GraphiteDocumentItem {
                 let id = format!("GRAPHITE-GDD-RASTER-ADJUSTMENT-INPUT-{index}");
                 let disabled = self.copy_task.is_some();
                 Some(match &input.value {
-                    GddRasterAdjustmentValue::Scalar(_) | GddRasterAdjustmentValue::Color(_) => {
+                    GddRasterAdjustmentValue::Scalar(_)
+                    | GddRasterAdjustmentValue::Color(_)
+                    | GddRasterAdjustmentValue::CurvePoints(_) => {
                         let field = form.raster_adjustment_field(index)?.clone();
                         let apply_id =
                             format!("GRAPHITE-GDD-APPLY-RASTER-ADJUSTMENT-INPUT-{index}");
-                        let label = if matches!(input.value, GddRasterAdjustmentValue::Color(_)) {
-                            SharedString::from(format!("{name} (sRGB RGBA, 0–1)"))
-                        } else {
-                            name.clone()
+                        let label = match input.value {
+                            GddRasterAdjustmentValue::Color(_) => {
+                                SharedString::from(format!("{name} (sRGB RGBA, 0–1)"))
+                            }
+                            GddRasterAdjustmentValue::CurvePoints(_) => {
+                                SharedString::from(format!("{name} (x, y pairs)"))
+                            }
+                            _ => name.clone(),
                         };
                         v_flex()
                             .gap_1()
@@ -9161,7 +9176,7 @@ impl GraphiteDocumentItem {
                                     )),
                             )
                     }
-                    GddRasterAdjustmentValue::LevelsChannel(_)
+                    GddRasterAdjustmentValue::AdjustmentChannel(_)
                     | GddRasterAdjustmentValue::MixerChannel(_)
                     | GddRasterAdjustmentValue::SelectiveColorGroup(_)
                     | GddRasterAdjustmentValue::ColorBalanceTone(_)
@@ -9185,27 +9200,34 @@ impl GraphiteDocumentItem {
         cx: &mut Context<Self>,
     ) -> Option<gpui::Div> {
         let (label, id, selector, selected, choices) = match input.value {
-            GddRasterAdjustmentValue::LevelsChannel(current) => (
-                "Channel",
-                "graphite-gdd-levels-channel",
-                "GRAPHITE-GDD-LEVELS-CHANNEL",
-                current.to_string(),
-                AdjustmentChannel::list()
-                    .iter()
-                    .map(|group| {
-                        group
-                            .iter()
-                            .map(|(choice, option)| {
-                                (
-                                    SharedString::from(option.label),
-                                    *choice == current,
-                                    GddRasterAdjustmentValue::LevelsChannel(*choice),
-                                )
-                            })
-                            .collect()
-                    })
-                    .collect::<Vec<Vec<_>>>(),
-            ),
+            GddRasterAdjustmentValue::AdjustmentChannel(current) => {
+                let (id, selector) = if input.is_curves_channel() {
+                    ("graphite-gdd-curves-channel", "GRAPHITE-GDD-CURVES-CHANNEL")
+                } else {
+                    ("graphite-gdd-levels-channel", "GRAPHITE-GDD-LEVELS-CHANNEL")
+                };
+                (
+                    "Channel",
+                    id,
+                    selector,
+                    current.to_string(),
+                    AdjustmentChannel::list()
+                        .iter()
+                        .map(|group| {
+                            group
+                                .iter()
+                                .map(|(choice, option)| {
+                                    (
+                                        SharedString::from(option.label),
+                                        *choice == current,
+                                        GddRasterAdjustmentValue::AdjustmentChannel(*choice),
+                                    )
+                                })
+                                .collect()
+                        })
+                        .collect::<Vec<Vec<_>>>(),
+                )
+            }
             GddRasterAdjustmentValue::DesaturateMethod(current) => (
                 "Method",
                 "graphite-gdd-desaturate-method",
@@ -24852,7 +24874,7 @@ mod tests {
         ));
         assert!(matches!(
             find(26),
-            GddRasterAdjustmentValue::LevelsChannel(AdjustmentChannel::Alpha)
+            GddRasterAdjustmentValue::AdjustmentChannel(AdjustmentChannel::Alpha)
         ));
         assert_eq!(
             levels
@@ -25321,6 +25343,91 @@ mod tests {
         assert!(matches!(node.raster_adjustment_inputs(), [reverse]
             if reverse.index == gradient_map::ReverseInput::INDEX
                 && matches!(reverse.value, GddRasterAdjustmentValue::Boolean(true))));
+        assert_eq!(
+            filesystem.load_bytes(&path).await.expect("original ZIP"),
+            original
+        );
+    }
+
+    #[gpui::test]
+    async fn at_gra_node_159_workspace_edits_saved_transfer_curve_points(cx: &mut TestAppContext) {
+        use graphite_std::raster_nodes::adjustments::curves;
+
+        let original = raster_adjustment_source_zip(curves::IDENTIFIER, 650).await;
+        let (workspace, window) = native_workspace(cx).await;
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let path = PathBuf::from("/project/curves.gdd.zip");
+        filesystem
+            .write(&path, &original)
+            .await
+            .expect("source Curves document");
+        let item = workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(path.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open source")
+            .downcast::<GraphiteDocumentItem>()
+            .expect("native Inspector");
+        choose_copy_node(window, "GRAPHITE-GDD-NODE-COPY-ITEM-0");
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        click(window, "GRAPHITE-GDD-CURVES-CHANNEL");
+        click(window, "GRAPHITE-GDD-CURVES-CHANNEL-ALPHA");
+        assert!(
+            window
+                .debug_bounds("GRAPHITE-GDD-RASTER-ADJUSTMENT-INPUT-1")
+                .is_none()
+        );
+        let edit = |window: &mut gpui::VisualTestContext, draft: &str| {
+            click(window, "GRAPHITE-GDD-RASTER-ADJUSTMENT-INPUT-5");
+            window.dispatch_action(editor::actions::SelectAll);
+            window.simulate_input(draft);
+            window.run_until_parked();
+            paint(window);
+            click(window, "GRAPHITE-GDD-APPLY-RASTER-ADJUSTMENT-INPUT-5");
+        };
+        let revision = item.read_with(window, |item, cx| item.model.read(cx).revision.clone());
+        edit(window, "0, 0.1, 0.5");
+        item.read_with(window, |item, cx| {
+            assert!(Arc::ptr_eq(&revision, &item.model.read(cx).revision));
+            assert!(
+                matches!(item.copy_feedback.as_ref(), Some((message, Color::Error))
+                if message.as_ref() == GddArchiveError::InvalidGraphCurvePoints.to_string())
+            );
+        });
+        edit(window, "0, 0.1, 0.5, 0.7, 1, 1");
+        let edited_path = PathBuf::from("/project/edited-curves.gdd");
+        click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+        window.simulate_new_path_selection(|_| Some(edited_path.clone()));
+        window.run_until_parked();
+        let saved = read_graphite_folder(filesystem.as_ref(), &edited_path)
+            .await
+            .expect("reopen edited Curves");
+        let nodes = saved.graph_nodes().await.expect("saved graph");
+        let [node] = nodes.as_slice() else {
+            panic!("reopened Curves");
+        };
+        let [composite, _, _, _, alpha, channel] = node.raster_adjustment_inputs() else {
+            panic!("saved curves and channel");
+        };
+        assert!(
+            matches!(&composite.value, GddRasterAdjustmentValue::CurvePoints(points) if points == &[DVec2::ZERO, DVec2::ONE])
+        );
+        assert!(
+            matches!(&alpha.value, GddRasterAdjustmentValue::CurvePoints(points) if points == &[DVec2::new(0., 0.1), DVec2::new(0.5, 0.7), DVec2::ONE])
+        );
+        assert!(matches!(
+            channel.value,
+            GddRasterAdjustmentValue::AdjustmentChannel(AdjustmentChannel::Alpha)
+        ));
+        assert_eq!(
+            node.visible_raster_adjustment_inputs()
+                .map(|input| input.index)
+                .collect::<Vec<_>>(),
+            [6, 5],
+        );
         assert_eq!(
             filesystem.load_bytes(&path).await.expect("original ZIP"),
             original
