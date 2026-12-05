@@ -108,6 +108,8 @@ actions!(
         SwapCanvasPathHandle,
         /// Breaks the saved Path at the selected anchor.
         BreakCanvasPath,
+        /// Closes the selected open Path contour.
+        CloseCanvasPath,
         /// Toggles snapping for the active Graphite Canvas.
         ToggleCanvasSnapping,
         /// Toggles the document grid for the active Graphite Canvas.
@@ -121,7 +123,17 @@ actions!(
 
 pub(crate) fn init(cx: &mut App) {
     workspace::register_project_item::<GraphiteDocumentItem>(cx);
+    let close_path_key = if cfg!(target_os = "macos") {
+        "cmd-j"
+    } else {
+        "ctrl-j"
+    };
     cx.bind_keys([
+        gpui::KeyBinding::new(
+            close_path_key,
+            CloseCanvasPath,
+            Some("GraphiteCanvasPathTool"),
+        ),
         gpui::KeyBinding::new(
             "escape",
             CancelTransferCurveDrag,
@@ -4920,7 +4932,38 @@ impl GraphiteDocumentItem {
             revision,
             async move {
                 archive
-                    .break_canvas_path_in_copy(&edit?, ARCHIVE_BUDGET)
+                    .edit_canvas_path_topology_in_copy(&edit?, ARCHIVE_BUDGET)
+                    .await
+            },
+            window,
+            cx,
+        );
+        true
+    }
+
+    fn close_scene_path(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(tool) = self
+            .scene_canvas
+            .as_ref()
+            .and_then(|canvas| canvas.path_tool.as_ref())
+            .filter(|tool| tool.drag.is_none() && tool.selection_press.is_none())
+        else {
+            return false;
+        };
+        let Some((archive, document, artwork)) = self.scene_path_context(cx) else {
+            return false;
+        };
+        let edit = archive.prepare_canvas_path_close(document, &artwork, &tool.selected);
+        let model = self.model.read(cx);
+        let Some(archive) = model.gdd_contents().cloned() else {
+            return false;
+        };
+        let revision = model.revision.clone();
+        self.stage_working_snapshot(
+            revision,
+            async move {
+                archive
+                    .edit_canvas_path_topology_in_copy(&edit?, ARCHIVE_BUDGET)
                     .await
             },
             window,
@@ -14646,6 +14689,13 @@ impl Render for GraphiteDocumentItem {
             }))
             .on_action(cx.listener(|item, _: &BreakCanvasPath, window, cx| {
                 if item.break_scene_path(window, cx) {
+                    cx.stop_propagation();
+                } else {
+                    cx.propagate();
+                }
+            }))
+            .on_action(cx.listener(|item, _: &CloseCanvasPath, window, cx| {
+                if item.close_scene_path(window, cx) {
                     cx.stop_propagation();
                 } else {
                     cx.propagate();
@@ -32987,6 +33037,17 @@ mod tests {
     async fn at_gra_path_010_2_workspace_breaks_and_reopens_the_selected_path(
         cx: &mut TestAppContext,
     ) {
+        check_native_path_topology_edit(cx, false).await;
+    }
+
+    #[gpui::test]
+    async fn at_gra_path_011_2_workspace_closes_only_the_selected_open_contour(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_path_topology_edit(cx, true).await;
+    }
+
+    async fn check_native_path_topology_edit(cx: &mut TestAppContext, close: bool) {
         let SavedVectorFixture {
             original,
             origin,
@@ -32998,7 +33059,7 @@ mod tests {
         let filesystem = workspace.read_with(window, |workspace, cx| {
             workspace.project().read(cx).fs().clone()
         });
-        let source = PathBuf::from("/project/break-source-path.gdd.zip");
+        let source = PathBuf::from("/project/topology-source-path.gdd.zip");
         filesystem
             .write(&source, &original)
             .await
@@ -33055,21 +33116,23 @@ mod tests {
         let [endpoint, joining, ..] = before.point_domain.ids() else {
             panic!("open cubic contour");
         };
-        let (endpoint_pos, joining_pos) = item.read_with(window, |item, cx| {
-            let (archive, document, artwork) =
-                item.scene_path_context(cx).expect("selected source Path");
-            let anchors = archive
-                .canvas_path_anchor_positions(document, &artwork)
-                .expect("source anchor markers");
-            let position = |target| {
-                anchors
-                    .iter()
-                    .find(|(id, _)| id == target)
+        let anchor_position = |window: &gpui::VisualTestContext, id| {
+            item.read_with(window, |item, cx| {
+                let (archive, document, artwork) =
+                    item.scene_path_context(cx).expect("selected source Path");
+                archive
+                    .canvas_path_anchor_positions(document, &artwork)
+                    .expect("source anchors")
+                    .into_iter()
+                    .find(|(point, _)| *point == id)
                     .expect("visible anchor")
                     .1
-            };
-            (position(endpoint), position(joining))
-        });
+            })
+        };
+        let choose_point = |window: &mut gpui::VisualTestContext, id| {
+            let point = anchor_position(window, id);
+            pick(window, point);
+        };
         let baseline = item.read_with(window, |item, cx| {
             let model = item.model.read(cx);
             (
@@ -33077,56 +33140,130 @@ mod tests {
                 model.gdd_contents().expect("source archive").history_len(),
             )
         });
-        pick(window, endpoint_pos);
-        window.simulate_keystrokes("shift-backspace");
-        window.run_until_parked();
-        paint(window);
-        assert_eq!(saved_vector(window), before);
-        item.read_with(window, |item, cx| {
-            assert!(Arc::ptr_eq(&item.model.read(cx).revision, &baseline.0));
-            assert!(!item.is_dirty(cx));
-        });
+        let edited = if close {
+            let mut open_contours =
+                before
+                    .build_stroke_path_iter()
+                    .filter_map(|(anchors, closed)| {
+                        if closed {
+                            return None;
+                        }
+                        Some([anchors.first()?.id, anchors.last()?.id])
+                    });
+            let [start, end] = open_contours.next().expect("first open contour");
+            let [_, unrelated] = open_contours.next().expect("unrelated open contour");
+            let close_path_key = if cfg!(target_os = "macos") {
+                "cmd-j"
+            } else {
+                "ctrl-j"
+            };
+            let add = |window: &mut gpui::VisualTestContext, position: DVec2| {
+                click_graph_point(
+                    window,
+                    pane.origin + gpui::point(px(position.x as f32), px(position.y as f32)),
+                    gpui::MouseButton::Left,
+                    gpui::Modifiers {
+                        shift: true,
+                        ..Default::default()
+                    },
+                );
+            };
+            choose_point(window, start);
+            add(window, anchor_position(window, unrelated));
+            window.simulate_keystrokes(close_path_key);
+            window.run_until_parked();
+            paint(window);
+            assert_eq!(saved_vector(window), before);
+            item.read_with(window, |item, cx| {
+                assert!(Arc::ptr_eq(&item.model.read(cx).revision, &baseline.0));
+                assert!(!item.is_dirty(cx));
+            });
 
-        pick(window, joining_pos);
-        window.simulate_keystrokes("shift-backspace");
-        window.run_until_parked();
-        paint(window);
-        let broken = saved_vector(window);
-        assert_eq!(
-            broken.point_domain.ids().len(),
-            before.point_domain.ids().len() + 1
-        );
-        assert_eq!(broken.segment_domain.ids(), before.segment_domain.ids());
-        assert_eq!(
-            broken.segment_domain.handles(),
-            before.segment_domain.handles()
-        );
-        let duplicate = *broken
-            .point_domain
-            .ids()
-            .iter()
-            .find(|id| !before.point_domain.ids().contains(id))
-            .expect("new endpoint identity");
-        assert_eq!(
-            broken.point_domain.position_from_id(duplicate),
-            before.point_domain.position_from_id(*joining)
-        );
-        assert_eq!(broken.connected_count(*joining), 1);
-        assert_eq!(broken.connected_count(duplicate), 1);
-        assert_eq!(
+            choose_point(window, start);
+            add(window, anchor_position(window, end));
+            window.simulate_keystrokes(close_path_key);
+            window.run_until_parked();
+            paint(window);
+            let closed = saved_vector(window);
+            assert_eq!(closed.point_domain, before.point_domain);
+            assert_eq!(
+                closed.segment_domain.ids().len(),
+                before.segment_domain.ids().len() + 1
+            );
+            for (id, geometry, first, last) in before.segment_iter() {
+                assert_eq!(
+                    closed.segment_points_from_id(id),
+                    Some((first, last, geometry))
+                );
+            }
+            assert_eq!(
+                closed
+                    .build_stroke_path_iter()
+                    .filter(|(_, closed)| !closed)
+                    .count(),
+                1
+            );
+            assert_eq!(
+                closed
+                    .build_stroke_path_iter()
+                    .filter(|(_, closed)| *closed)
+                    .count(),
+                2
+            );
+            closed
+        } else {
+            choose_point(window, *endpoint);
+            window.simulate_keystrokes("shift-backspace");
+            window.run_until_parked();
+            paint(window);
+            assert_eq!(saved_vector(window), before);
+            item.read_with(window, |item, cx| {
+                assert!(Arc::ptr_eq(&item.model.read(cx).revision, &baseline.0));
+                assert!(!item.is_dirty(cx));
+            });
+
+            choose_point(window, *joining);
+            window.simulate_keystrokes("shift-backspace");
+            window.run_until_parked();
+            paint(window);
+            let broken = saved_vector(window);
+            assert_eq!(
+                broken.point_domain.ids().len(),
+                before.point_domain.ids().len() + 1
+            );
+            assert_eq!(broken.segment_domain.ids(), before.segment_domain.ids());
+            assert_eq!(
+                broken.segment_domain.handles(),
+                before.segment_domain.handles()
+            );
+            let duplicate = *broken
+                .point_domain
+                .ids()
+                .iter()
+                .find(|id| !before.point_domain.ids().contains(id))
+                .expect("new endpoint identity");
+            assert_eq!(
+                broken.point_domain.position_from_id(duplicate),
+                before.point_domain.position_from_id(*joining)
+            );
+            assert_eq!(broken.connected_count(*joining), 1);
+            assert_eq!(broken.connected_count(duplicate), 1);
+            assert_eq!(
+                broken
+                    .build_stroke_path_iter()
+                    .filter(|(_, closed)| !closed)
+                    .count(),
+                3
+            );
+            assert_eq!(
+                broken
+                    .build_stroke_path_iter()
+                    .filter(|(_, closed)| *closed)
+                    .count(),
+                1
+            );
             broken
-                .build_stroke_path_iter()
-                .filter(|(_, closed)| !closed)
-                .count(),
-            3
-        );
-        assert_eq!(
-            broken
-                .build_stroke_path_iter()
-                .filter(|(_, closed)| *closed)
-                .count(),
-            1
-        );
+        };
         let (target, camera, mode, layer_path) = item.read_with(window, |item, cx| {
             assert_eq!(
                 item.model
@@ -33157,9 +33294,9 @@ mod tests {
         window.dispatch_action(editor::actions::Redo);
         window.run_until_parked();
         paint(window);
-        assert_eq!(saved_vector(window), broken);
+        assert_eq!(saved_vector(window), edited);
         click(window, "GRAPHITE-GDD-CANVAS-BACK");
-        let destination = PathBuf::from("/project/broken-source-path.gdd");
+        let destination = PathBuf::from("/project/edited-source-path-topology.gdd");
         click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
         window.simulate_new_path_selection(|_| Some(destination.clone()));
         window.run_until_parked();
@@ -33174,7 +33311,7 @@ mod tests {
         let artwork = reopened
             .restore_canvas_artwork_selection(&document, &layer_path)
             .expect("same saved layer");
-        assert_eq!(selected_f_path_vector(&document, &artwork), broken);
+        assert_eq!(selected_f_path_vector(&document, &artwork), edited);
         assert_eq!(
             filesystem.load_bytes(&source).await.expect("original ZIP"),
             original.as_ref()
