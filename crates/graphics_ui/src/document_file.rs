@@ -19490,6 +19490,190 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn at_gra_text_010_2_native_refresh_reports_an_unavailable_imported_font(
+        cx: &mut TestAppContext,
+    ) {
+        use graphite_core_types::NodeParameter as _;
+        use graphite_document_graph_storage::NoMetadata;
+        use graphite_editor::messages::portfolio::document::{
+            node_graph::document_node_definitions::{
+                resolve_network_node_type, resolve_proto_node_type,
+            },
+            utility_types::network_interface::NodeTemplate,
+        };
+        use graphite_graph_craft::document::{NodeId, NodeInput, NodeNetwork, value::TaggedValue};
+        use graphite_resource::{DataSource, ResourceHash, ResourceRegistry};
+        use graphite_std::{text::text, text::text_to_vector, vector_nodes::fill};
+
+        let font = ResourceId::from(75_u64);
+        let [layer, text, outline, fill] = [2, 4, 6, 8].map(NodeId);
+        let connect = |id| Some(NodeInput::node(id, 0));
+        let normalized = |mut template: NodeTemplate| {
+            template.normalize_stored_types();
+            template.into_parts().0
+        };
+        let mut text_node = resolve_proto_node_type(text::IDENTIFIER)
+            .expect("pinned Text")
+            .default_node_template();
+        text_node.normalize_stored_types();
+        let mut text_node = text_node.into_parts().0;
+        text_node.inputs[text::TextInput::INDEX] =
+            NodeInput::value(TaggedValue::String("Imported font".into()), false);
+        text_node.inputs[text::FontInput::INDEX] =
+            NodeInput::value(TaggedValue::Resource(font), false);
+        let graph = NodeNetwork {
+            nodes: [
+                (
+                    layer,
+                    normalized(
+                        resolve_network_node_type("Merge")
+                            .expect("pinned Merge")
+                            .node_template_input_override([None, connect(fill)]),
+                    ),
+                ),
+                (text, text_node),
+                (
+                    outline,
+                    normalized(
+                        resolve_proto_node_type(text_to_vector::IDENTIFIER)
+                            .expect("pinned Text to Vector")
+                            .node_template_input_override([connect(text)]),
+                    ),
+                ),
+                (
+                    fill,
+                    normalized(
+                        resolve_proto_node_type(fill::IDENTIFIER)
+                            .expect("pinned Fill")
+                            .node_template_input_override([
+                                connect(outline),
+                                Some(NodeInput::value(
+                                    TaggedValue::Color(graphite_core_types::Color::BLACK),
+                                    false,
+                                )),
+                            ]),
+                    ),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            exports: vec![NodeInput::node(layer, 0)],
+            ..Default::default()
+        };
+        let storage = HashMapResourceStorage::new();
+        let mut registry = ResourceRegistry::new();
+        registry.push_source_back(
+            &font,
+            DataSource::Font {
+                family: "IBM Plex Sans".into(),
+                style: Some("Regular (400)".into()),
+            },
+        );
+        registry.resolve(
+            &font,
+            ResourceHash::from(&b"an unavailable author font"[..]),
+        );
+        let mut document = GddV1::create_in(
+            AnyContainer::Memory(MemoryBackend::new()),
+            GddV1Layout,
+            Default::default(),
+            711,
+            "Pinned Graphite".into(),
+            "Pinned library".into(),
+        )
+        .expect("source artwork GDD");
+        document
+            .commit_from_runtime(&graph, &NoMetadata, &registry, &storage)
+            .expect("save named imported font reference");
+        let original = document
+            .export_to_bytes(ExportFormat::Zip, ExportOptions::default(), &storage, None)
+            .await
+            .expect("source font archive");
+        let (workspace, window) = native_workspace(cx).await;
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let path = PathBuf::from("/project/missing-font.gdd.zip");
+        filesystem
+            .write(&path, &original)
+            .await
+            .expect("source font ZIP");
+        let item = workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(path.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open authored Text")
+            .downcast::<GraphiteDocumentItem>()
+            .expect("native text Inspector");
+        let contents = item.read_with(window, |item, cx| {
+            item.model
+                .read(cx)
+                .gdd_contents()
+                .expect("saved source GDD")
+                .clone()
+        });
+        let nodes = contents
+            .graph_nodes()
+            .await
+            .expect("native inspected Text graph");
+        let index = nodes
+            .iter()
+            .position(|node| node.artwork_font_resource() == Some(font))
+            .expect("missing Font on Text");
+        choose_copy_node(
+            window,
+            format!("GRAPHITE-GDD-NODE-COPY-ITEM-{index}").leak(),
+        );
+        let refresh = "GRAPHITE-GDD-REFRESH-ARTWORK-FONT";
+        assert!(window.debug_bounds(refresh).is_none());
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        click(window, "GRAPHITE-GDD-ARTWORK-TEXT");
+        window.dispatch_action(editor::actions::SelectAll);
+        window.simulate_input("Draft café");
+        window.run_until_parked();
+        paint(window);
+        let revision = item.read_with(window, |item, cx| item.model.read(cx).revision.clone());
+        click(window, refresh);
+        item.read_with(window, |item, cx| {
+            let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                panic!("native Text editor");
+            };
+            assert!(
+                matches!(&form.artwork_font_preview, NodeOutputPreview::Failed(error)
+                if error.as_ref() == GddArchiveError::ArtworkFontUnavailable(font).to_string())
+            );
+            assert_eq!(form.artwork_text.read(cx).text(cx), "Draft café");
+            assert_eq!(form.artwork_font, Some(font));
+            assert_eq!(
+                form.selected_node().and_then(GddGraphNode::artwork_text),
+                Some("Imported font")
+            );
+            assert!(Arc::ptr_eq(&item.model.read(cx).revision, &revision));
+            assert!(!item.is_dirty(cx));
+        });
+        click(window, "GRAPHITE-GDD-ARTWORK-TEXT-CANCEL");
+        item.read_with(window, |item, cx| {
+            let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                panic!("native Text editor");
+            };
+            assert!(matches!(
+                form.artwork_font_preview,
+                NodeOutputPreview::Hidden
+            ));
+            assert_eq!(form.artwork_text.read(cx).text(cx), "Imported font");
+            assert!(Arc::ptr_eq(&item.model.read(cx).revision, &revision));
+        });
+        assert_eq!(
+            filesystem
+                .load_bytes(&path)
+                .await
+                .expect("unchanged source ZIP"),
+            original
+        );
+    }
+
+    #[gpui::test]
     async fn at_r14_1_at_gra_text_003_at_gra_text_006_at_gra_text_007_at_gra_node_195_workspace_edits_saved_artwork_text(
         cx: &mut TestAppContext,
     ) {
