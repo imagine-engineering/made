@@ -22,14 +22,14 @@ use graphics_core::evaluate::{
 use graphics_core::formats::{
     gdd::{
         ArchiveFormat, GddArchiveBudget, GddArchiveError, GddArtboardCanvasLayer,
-        GddArtboardCanvasPick, GddArtboardGeometry, GddArtworkFill, GddArtworkTextLayout,
-        GddCanvasArtworkHit, GddCanvasRenderTarget, GddDocumentCanvasOutput, GddEllipseAxis,
-        GddExportContent, GddGraphGeometry, GddGraphInspection, GddGraphLayerPreview,
-        GddGraphNetwork, GddGraphNode, GddGraphPortSource, GddHistoryDirection,
-        GddLayerBlendingChange, GddLayerGrouping, GddLayerOpacityKind, GddLayerOrder,
-        GddNumericGraphEvaluator, GddNumericImportKind, GddNumericValue, GddPinnedNodeMove,
-        GddRecoverySource, GddRootLayer, GddRootLayerChange, GddSavedView, ImportOrExport,
-        InspectedGddV1, StorageNodeId, create_gdd_folder, inspect_gdd_folder_files,
+        GddArtboardCanvasPick, GddArtboardGeometry, GddArtworkFill, GddArtworkFont,
+        GddArtworkTextLayout, GddCanvasArtworkHit, GddCanvasRenderTarget, GddDocumentCanvasOutput,
+        GddEllipseAxis, GddExportContent, GddGraphGeometry, GddGraphInspection,
+        GddGraphLayerPreview, GddGraphNetwork, GddGraphNode, GddGraphPortSource,
+        GddHistoryDirection, GddLayerBlendingChange, GddLayerGrouping, GddLayerOpacityKind,
+        GddLayerOrder, GddNumericGraphEvaluator, GddNumericImportKind, GddNumericValue,
+        GddPinnedNodeMove, GddRecoverySource, GddRootLayer, GddRootLayerChange, GddSavedView,
+        ImportOrExport, InspectedGddV1, StorageNodeId, create_gdd_folder, inspect_gdd_folder_files,
         open_gdd_archive,
     },
     legacy::{LegacyDocumentSchema, PreservedLegacyDocument, inspect_legacy_document},
@@ -8865,17 +8865,27 @@ impl GraphiteDocumentItem {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let font = node.artwork_font().map(|font| match font {
+            GddArtworkFont::BundledFallback => "Source Sans Pro (bundled fallback)".to_owned(),
+            GddArtworkFont::Resource {
+                id,
+                authored,
+                embedded,
+            } => {
+                let name = authored.as_ref().map_or_else(
+                    || format!("Font resource {id}"),
+                    |font| format!("{}, {}", font.font_family, font.font_style),
+                );
+                let status = if *embedded { "embedded" } else { "unavailable" };
+                format!("{name} ({status})")
+            }
+        });
         v_flex()
             .gap_2()
             .child(Label::new("Artwork text"))
-            .child(
-                Label::new(if node.artwork_font_resource().is_some() {
-                    "Saved font resource"
-                } else {
-                    "Source default font"
-                })
-                .color(Color::Muted),
-            )
+            .when_some(font, |column, font| {
+                column.child(Label::new(font).color(Color::Muted))
+            })
             .child(
                 h_flex().gap_2().child(Label::new("Font size (px)")).child(
                     div()

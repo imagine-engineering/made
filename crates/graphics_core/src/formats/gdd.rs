@@ -86,7 +86,7 @@ use graphite_std::{
     blending_nodes::{blend_mode, clipping_mask, opacity},
     graphic::item_at_index,
     repeat_nodes::repeat_array,
-    text::{text as artwork_text, text_to_vector, text_to_vector_glyphs},
+    text::{Font, text as artwork_text, text_to_vector, text_to_vector_glyphs},
     text_nodes::TextAlign,
     transform::Footprint,
     transform_nodes::transform,
@@ -394,6 +394,8 @@ pub enum GddArchiveError {
     UnresolvedResource,
     #[error("A linked Graphite resource has no recorded content hash.")]
     UnresolvedLinkedResource,
+    #[error("Graphite artwork font resource {0} is unavailable in this document.")]
+    ArtworkFontUnavailable(ResourceId),
     #[error("No selected file matches the linked Graphite resource {0}.")]
     MissingApprovedResource(ResourceHash),
     #[error("The selected file with hash {0} does not match a missing linked Graphite resource.")]
@@ -1057,6 +1059,16 @@ pub struct GddArtworkTextLayout {
     pub alignment: TextAlign,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GddArtworkFont {
+    BundledFallback,
+    Resource {
+        id: ResourceId,
+        authored: Option<Font>,
+        embedded: bool,
+    },
+}
+
 enum SavedColorInput {
     ArtboardBackground,
     Fill,
@@ -1169,7 +1181,7 @@ pub struct GddGraphNode {
     boolean_input: Option<GddGraphBooleanInput>,
     artwork_text: Option<String>,
     artwork_text_layout: Option<GddArtworkTextLayout>,
-    artwork_font: Option<ResourceId>,
+    artwork_font: Option<GddArtworkFont>,
     artboard_geometry: Option<GddArtboardGeometry>,
     artboard_background: Option<Color>,
     fill_color: Option<Color>,
@@ -1419,7 +1431,14 @@ impl GddGraphNode {
     }
 
     pub fn artwork_font_resource(&self) -> Option<ResourceId> {
-        self.artwork_font
+        match self.artwork_font.as_ref()? {
+            GddArtworkFont::Resource { id, .. } => Some(*id),
+            GddArtworkFont::BundledFallback => None,
+        }
+    }
+
+    pub fn artwork_font(&self) -> Option<&GddArtworkFont> {
+        self.artwork_font.as_ref()
     }
 
     pub fn fill_color(&self) -> Option<Color> {
@@ -2191,7 +2210,10 @@ impl InspectedGddV1 {
                 {
                     node.artwork_text = Some(text.to_owned());
                     node.artwork_text_layout = Some(layout);
-                    node.artwork_font = saved_artwork_font_reference(document);
+                    node.artwork_font = Some(
+                        saved_artwork_font_reference(document)
+                            .map_or(GddArtworkFont::BundledFallback, |id| self.artwork_font(id)),
+                    );
                 }
                 node.can_preview_merge_thumbnail = acyclic
                     && matches!(
@@ -4913,14 +4935,38 @@ impl InspectedGddV1 {
         document
     }
 
+    fn artwork_font(&self, id: ResourceId) -> GddArtworkFont {
+        let entry = self.document.registry().resources.get(&id);
+        let authored = entry
+            .into_iter()
+            .flat_map(|entry| &entry.sources)
+            .find_map(|(_, value)| {
+                match graphite_document_graph_storage::from_value(&value.source) {
+                    Ok(DataSource::Font { family, style }) => Some(match style {
+                        Some(style) => Font::new(family, style),
+                        None => Font::new_with_default_style(family),
+                    }),
+                    _ => None,
+                }
+            });
+        GddArtworkFont::Resource {
+            id,
+            authored,
+            embedded: entry
+                .is_some_and(|entry| entry.hash.is_some() && entry.has_embedded_source()),
+        }
+    }
+
     fn load_saved_artwork_font(&self, id: ResourceId) -> Result<Resource, GddArchiveError> {
-        let entry = self
+        let hash = self
             .document
             .registry()
             .resources
             .get(&id)
-            .ok_or(GddArchiveError::UnresolvedResource)?;
-        read_embedded_artwork_font(&self.entries, entry.hash, entry.has_embedded_source())
+            .filter(|entry| entry.has_embedded_source())
+            .and_then(|entry| entry.hash)
+            .ok_or(GddArchiveError::ArtworkFontUnavailable(id))?;
+        read_embedded_artwork_font(&self.entries, hash)
     }
 
     fn saved_graph_resources(
@@ -10047,15 +10093,13 @@ struct StagedLayerResources<'a> {
 
 impl StagedLayerResources<'_> {
     fn load_font(&self, id: ResourceId) -> Result<Resource, GddArchiveError> {
-        let entry = self
+        let hash = self
             .registry
             .info(&id)
-            .ok_or(GddArchiveError::UnresolvedResource)?;
-        read_embedded_artwork_font(
-            self.archive,
-            entry.hash.copied(),
-            entry.sources.contains(&DataSource::Embedded),
-        )
+            .filter(|entry| entry.sources.contains(&DataSource::Embedded))
+            .and_then(|entry| entry.hash.copied())
+            .ok_or(GddArchiveError::ArtworkFontUnavailable(id))?;
+        read_embedded_artwork_font(self.archive, hash)
     }
 }
 
@@ -10365,13 +10409,8 @@ fn saved_artwork_font_reference(node: &DocumentNode) -> Option<ResourceId> {
 
 fn read_embedded_artwork_font(
     archive: &StagedArchive,
-    hash: Option<ResourceHash>,
-    embedded: bool,
+    hash: ResourceHash,
 ) -> Result<Resource, GddArchiveError> {
-    if !embedded {
-        return Err(GddArchiveError::UnresolvedLinkedResource);
-    }
-    let hash = hash.ok_or(GddArchiveError::UnresolvedResource)?;
     let bytes = archive
         .working
         .read(&GddV1Layout.resource_path(&hash))
@@ -17141,6 +17180,7 @@ mod tests {
     async fn saved_artwork_text_with_font(
         font_id: ResourceId,
         font: Option<&[u8]>,
+        named_source: Option<(&Font, ResourceHash)>,
     ) -> PreservedGddV1 {
         struct TextLayerMetadata;
         impl NodeMetadataSource for TextLayerMetadata {
@@ -17165,7 +17205,7 @@ mod tests {
             .0;
         text.inputs[artwork_text::TextInput::INDEX] =
             NodeInput::value(TaggedValue::String("Made".into()), false);
-        if font.is_some() {
+        if font.is_some() || named_source.is_some() {
             text.inputs[artwork_text::FontInput::INDEX] =
                 NodeInput::value(TaggedValue::Resource(font_id), false);
         }
@@ -17189,10 +17229,20 @@ mod tests {
                 .expect("embedded font source");
             storage.store(font);
         }
-        let registry = document
+        let mut registry = document
             .registry()
             .to_resource_registry()
             .expect("font registry");
+        if let Some((source, hash)) = named_source {
+            registry.push_source_back(
+                &font_id,
+                DataSource::Font {
+                    family: source.font_family.clone(),
+                    style: Some(source.font_style.clone()),
+                },
+            );
+            registry.resolve(&font_id, hash);
+        }
         document
             .commit_from_runtime(&network, &TextLayerMetadata, &registry, &storage)
             .expect("persist pinned text graph");
@@ -17235,8 +17285,16 @@ mod tests {
                 assert!(svg.contains("<path"));
                 svg
             };
-            let fallback = saved_artwork_text_with_font(font_id, None).await;
-            let embedded = saved_artwork_text_with_font(font_id, Some(embedded_font)).await;
+            let fallback = saved_artwork_text_with_font(font_id, None, None).await;
+            assert!(
+                fallback
+                    .graph_nodes()
+                    .await
+                    .expect("source Text")
+                    .iter()
+                    .any(|node| node.artwork_font() == Some(&GddArtworkFont::BundledFallback))
+            );
+            let embedded = saved_artwork_text_with_font(font_id, Some(embedded_font), None).await;
             let original = svg(&embedded).await;
             assert_ne!(original, svg(&fallback).await);
             let nodes = embedded
@@ -17274,7 +17332,8 @@ mod tests {
             );
             assert_ne!(svg(&reopened).await, original);
 
-            let invalid = saved_artwork_text_with_font(font_id, Some(b"invalid font data")).await;
+            let invalid =
+                saved_artwork_text_with_font(font_id, Some(b"invalid font data"), None).await;
             assert!(matches!(
                 invalid
                     .render_document_canvas_svg(
@@ -17290,6 +17349,100 @@ mod tests {
     }
 
     #[test]
+    fn at_r14_saved_font_identity_survives_explicit_embedding() {
+        use graphite_graph_craft::document::value::RenderOutputType;
+
+        futures::executor::block_on(async {
+            let id = ResourceId::from(17_u64);
+            let bytes =
+                include_bytes!("../../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
+            let hash = ResourceHash::from(bytes.as_slice());
+            let font = Font::new("IBM Plex Sans".into(), "Regular (400)".into());
+            let linked = saved_artwork_text_with_font(id, None, Some((&font, hash))).await;
+            let expected = |embedded| GddArtworkFont::Resource {
+                id,
+                authored: Some(font.clone()),
+                embedded,
+            };
+            let nodes = linked
+                .graph_nodes()
+                .await
+                .expect("read the linked font identity");
+            let text = nodes
+                .iter()
+                .find(|node| node.artwork_font_resource() == Some(id))
+                .expect("editable Text with a linked font");
+            assert_eq!(text.artwork_font(), Some(&expected(false)));
+            let target = GddCanvasRenderTarget {
+                resolution: UVec2::new(500, 400),
+                scale: 1.,
+                budget: CpuSvgEvaluationBudget {
+                    max_viewport_pixels: 500 * 400,
+                    max_output_bytes: 64 * 1024,
+                },
+                raster: None,
+            };
+            assert!(matches!(
+                linked.render_document_canvas(target, None).await,
+                Err(GddArchiveError::ArtworkFontUnavailable(unavailable)) if unavailable == id
+            ));
+            assert!(matches!(
+                linked.set_graph_artwork_text_in_copy(text, "Élan".into(), budget()).await,
+                Err(GddArchiveError::ArtworkFontUnavailable(unavailable)) if unavailable == id
+            ));
+            assert!(matches!(
+                linked
+                    .with_embedded_linked_resources(
+                        GddExportContent::default(),
+                        vec![b"wrong font".to_vec()],
+                        budget()
+                    )
+                    .await,
+                Err(GddArchiveError::UnexpectedApprovedResource(_))
+            ));
+            let embedded = linked
+                .with_embedded_linked_resources(
+                    GddExportContent::default(),
+                    vec![bytes.to_vec()],
+                    budget(),
+                )
+                .await
+                .expect("embed the explicitly matched font file");
+            let archive: Arc<[u8]> = embedded
+                .export_archive(ArchiveFormat::Zip, budget().max_archive_bytes)
+                .expect("save a copy with the font")
+                .into();
+            let reopened = open_gdd_zip(&archive, budget())
+                .await
+                .expect("reopen embedded copy");
+            let nodes = reopened
+                .graph_nodes()
+                .await
+                .expect("read saved font identity");
+            let text = nodes
+                .iter()
+                .find(|node| node.artwork_font_resource() == Some(id))
+                .expect("same saved Font input");
+            assert_eq!(text.artwork_font(), Some(&expected(true)));
+            assert_eq!(
+                reopened
+                    .load_saved_artwork_font(id)
+                    .expect("verified font")
+                    .hash(),
+                hash
+            );
+            let output = reopened
+                .render_document_canvas(target, None)
+                .await
+                .expect("render with the embedded font");
+            assert!(
+                matches!(output.render.data, RenderOutputType::Svg { svg, .. } if svg.contains("<path"))
+            );
+            assert_eq!(linked.artwork_font(id), expected(false));
+        });
+    }
+
+    #[test]
     fn at_gra_layer_032_1_canvas_paste_centers_text_with_a_new_embedded_font() {
         futures::executor::block_on(async {
             let font_id = ResourceId::from(17_u64);
@@ -17299,7 +17452,7 @@ mod tests {
                 max_entry_bytes: 512 * 1024,
                 ..budget()
             };
-            let source = saved_artwork_text_with_font(font_id, Some(font)).await;
+            let source = saved_artwork_text_with_font(font_id, Some(font), None).await;
             let nodes = source.graph_nodes().await.expect("source text layer");
             let layer = nodes
                 .iter()
