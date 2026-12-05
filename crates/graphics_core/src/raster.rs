@@ -377,24 +377,36 @@ pub enum RasterPatternError {
 
 pub fn evaluate_mandelbrot_cpu(
     context: Context<'static>,
-    budget: RasterPatternBudget,
+    mut budget: RasterPatternBudget,
 ) -> Result<Item<Raster<CPU>>, RasterPatternError> {
     let footprint = context
         .try_footprint()
         .ok_or(RasterPatternError::InvalidFootprint)?;
-    let dimensions = raster_pattern_dimensions(footprint, &AxisAlignedBbox::ONE)?;
-    let pixels = u64::from(dimensions.x) * u64::from(dimensions.y);
-    // The pinned escape loop can run all 255 iterations at each sample.
-    let steps = pixels
-        .checked_mul(255)
-        .ok_or(RasterPatternError::BudgetExceeded)?
-        .max(u64::from(dimensions.y));
-    if pixels > u64::from(budget.max_pixels) || steps > budget.max_steps {
-        return Err(RasterPatternError::BudgetExceeded);
-    }
+    budget.charge_mandelbrot(footprint)?;
     let node = MandelbrotNode::new();
     futures::executor::block_on(AssertUnwindSafe(node.eval(context)).catch_unwind())
         .map_err(|_| RasterPatternError::Evaluation(RasterEvaluationError))
+}
+
+impl RasterPatternBudget {
+    pub(crate) fn charge_mandelbrot(
+        &mut self,
+        footprint: &Footprint,
+    ) -> Result<(), RasterPatternError> {
+        let dimensions = raster_pattern_dimensions(footprint, &AxisAlignedBbox::ONE)?;
+        let pixels = dimensions
+            .x
+            .checked_mul(dimensions.y)
+            .ok_or(RasterPatternError::BudgetExceeded)?;
+        // The pinned escape loop can run all 255 iterations at each sample.
+        let steps = (u64::from(pixels) * 255).max(u64::from(dimensions.y));
+        if pixels > self.max_pixels || steps > self.max_steps {
+            return Err(RasterPatternError::BudgetExceeded);
+        }
+        self.max_pixels -= pixels;
+        self.max_steps -= steps;
+        Ok(())
+    }
 }
 
 fn raster_pattern_dimensions(

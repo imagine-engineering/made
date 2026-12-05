@@ -94,7 +94,7 @@ use graphite_raster_nodes::{
     blending_nodes::color_overlay,
     dehaze::dehaze,
     filter::{blur, median_filter},
-    std_nodes::{combine_channels, empty_image},
+    std_nodes::{combine_channels, empty_image, mandelbrot},
 };
 use graphite_std::{
     Vector,
@@ -1069,6 +1069,7 @@ pub enum GddGraphLayerPreview {
 enum SavedGraphicProfile {
     Rectangle,
     EmptyImage,
+    Mandelbrot,
     SplitChannels,
     CombineChannels,
     ExtractChannel(RedGreenBlueAlpha),
@@ -5132,6 +5133,7 @@ impl InspectedGddV1 {
         let resources = self.saved_graph_resources(&detached)?;
         validate_saved_graphic_work(&detached, &resources)?;
         validate_saved_raster_work(&detached, budget)?;
+        validate_saved_mandelbrot_work(&detached, configuration, budget)?;
         validate_saved_ellipse_radius_sources(&detached).await?;
         evaluate_merge_thumbnail(&detached, configuration, budget, owner, monitor, &resources)
             .await
@@ -5737,6 +5739,7 @@ impl InspectedGddV1 {
             configuration.for_export = false;
             validate_saved_graphic_work(detached, resources)?;
             validate_saved_raster_work(detached, target.budget)?;
+            validate_saved_mandelbrot_work(detached, configuration, target.budget)?;
             validate_saved_ellipse_radius_sources(detached).await?;
             return renderer
                 .render(detached, configuration, target.budget, resources)
@@ -5757,6 +5760,7 @@ impl InspectedGddV1 {
             .map_err(|error| GddArchiveError::GraphLayerPreviewEvaluation(error.to_string()))?;
         validate_saved_graphic_work(detached, resources)?;
         validate_saved_raster_work(detached, budget)?;
+        validate_saved_mandelbrot_work(detached, configuration, budget)?;
         validate_saved_ellipse_radius_sources(detached).await?;
         evaluate_cpu_svg_with_resources(detached, configuration, budget, None, resources)
             .await
@@ -11776,6 +11780,160 @@ fn saved_empty_image_size(node: &DocumentNode) -> Option<UVec2> {
     Some(UVec2::new(width as u32, height as u32))
 }
 
+fn validate_saved_mandelbrot_work(
+    network: &NodeNetwork,
+    configuration: RenderConfig,
+    budget: CpuSvgEvaluationBudget,
+) -> Result<(), GddArchiveError> {
+    let mut pending: Vec<_> = network
+        .nodes
+        .iter()
+        .filter_map(|(&id, node)| {
+            matches!(&node.implementation, DocumentNodeImplementation::ProtoNode(identifier)
+            if identifier == &mandelbrot::IDENTIFIER)
+            .then_some(id)
+        })
+        .collect();
+    if pending.is_empty() {
+        return Ok(());
+    }
+    // SVG supplies one viewport footprint. Vello introduces tile footprints after this boundary.
+    if configuration.export_format != SvgExportFormat::Svg {
+        return Err(GddArchiveError::UnsupportedGraphLayerPreview);
+    }
+    let mut branches = BTreeSet::new();
+    while let Some(child) = pending.pop() {
+        if branches.insert(child) {
+            pending.extend(network.nodes.iter().filter_map(|(&id, node)| {
+                node.inputs
+                    .iter()
+                    .any(|input| input.as_node() == Some(child))
+                    .then_some(id)
+            }));
+        }
+    }
+
+    let mut footprint = configuration.viewport;
+    footprint.transform =
+        DAffine2::from_scale(DVec2::splat(configuration.scale)) * footprint.transform;
+    let mut remaining = crate::raster::RasterPatternBudget {
+        max_pixels: budget.max_viewport_pixels,
+        max_steps: (u64::from(budget.max_viewport_pixels) * 255).min(96 * 1024 * 1024),
+    };
+    let mut remaining_visits = 64_usize;
+    for export in network.exports.iter().filter_map(NodeInput::as_node) {
+        charge_saved_mandelbrot_branch(
+            network,
+            export,
+            footprint,
+            &branches,
+            &mut remaining,
+            &mut remaining_visits,
+        )?;
+    }
+    Ok(())
+}
+
+fn charge_saved_mandelbrot_branch(
+    network: &NodeNetwork,
+    id: NodeId,
+    footprint: Footprint,
+    branches: &BTreeSet<NodeId>,
+    remaining: &mut crate::raster::RasterPatternBudget,
+    remaining_visits: &mut usize,
+) -> Result<(), GddArchiveError> {
+    if !branches.contains(&id) {
+        return Ok(());
+    }
+    *remaining_visits = remaining_visits
+        .checked_sub(1)
+        .ok_or(GddArchiveError::GraphLayerPreviewBudget)?;
+    let node = network
+        .nodes
+        .get(&id)
+        .ok_or(GddArchiveError::UnsupportedGraphLayerPreview)?;
+    if !node.visible && matches!(&node.implementation, DocumentNodeImplementation::Network(_)) {
+        if let Some(base) = node.inputs.first().and_then(NodeInput::as_node) {
+            charge_saved_mandelbrot_branch(
+                network,
+                base,
+                footprint,
+                branches,
+                remaining,
+                remaining_visits,
+            )?;
+        }
+        return Ok(());
+    }
+    let (_, profile) =
+        checked_saved_graphic_node(node).ok_or(GddArchiveError::UnsupportedGraphLayerPreview)?;
+    let mut content_footprint = footprint;
+    match profile {
+        SavedGraphicProfile::Mandelbrot => {
+            return remaining
+                .charge_mandelbrot(&footprint)
+                .map_err(|error| match error {
+                    crate::raster::RasterPatternError::BudgetExceeded => {
+                        GddArchiveError::GraphLayerPreviewBudget
+                    }
+                    error => GddArchiveError::GraphLayerPreviewEvaluation(error.to_string()),
+                });
+        }
+        SavedGraphicProfile::Layer(GddGraphLayerPreview::Merge) => {}
+        SavedGraphicProfile::Layer(GddGraphLayerPreview::Artboard { .. }) => {
+            let Some(TaggedValue::DVec2(location)) = node
+                .inputs
+                .get(ARTBOARD_LOCATION_INPUT)
+                .and_then(NodeInput::as_value)
+            else {
+                return Err(GddArchiveError::UnsupportedGraphLayerPreview);
+            };
+            content_footprint.transform =
+                DAffine2::from_translation(*location) * footprint.transform;
+        }
+        SavedGraphicProfile::Transform => {
+            let Some(TaggedValue::DVec2(skew)) = node
+                .inputs
+                .get(transform::SkewInput::INDEX)
+                .and_then(NodeInput::as_value)
+            else {
+                return Err(GddArchiveError::UnsupportedGraphLayerPreview);
+            };
+            if skew.abs().max_element() > 89.9 {
+                return Err(GddArchiveError::UnsupportedGraphLayerPreview);
+            }
+            content_footprint.transform *= get_current_transform(&node.inputs);
+        }
+        _ => return Err(GddArchiveError::UnsupportedGraphLayerPreview),
+    }
+    let content_index = if matches!(profile, SavedGraphicProfile::Transform) {
+        transform::ContentInput::INDEX
+    } else {
+        LAYER_CONTENT_INPUT
+    };
+    for (index, child) in node
+        .inputs
+        .iter()
+        .enumerate()
+        .filter_map(|(index, input)| input.as_node().map(|child| (index, child)))
+    {
+        let child_footprint = if index == content_index {
+            content_footprint
+        } else {
+            footprint
+        };
+        charge_saved_mandelbrot_branch(
+            network,
+            child,
+            child_footprint,
+            branches,
+            remaining,
+            remaining_visits,
+        )?;
+    }
+    Ok(())
+}
+
 fn validate_saved_raster_work(
     network: &NodeNetwork,
     budget: CpuSvgEvaluationBudget,
@@ -12613,6 +12771,15 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
                 resolve_proto_node_type(rectangle::IDENTIFIER)?,
                 replacements,
                 SavedGraphicProfile::Rectangle,
+            )
+        }
+        DocumentNodeImplementation::ProtoNode(identifier)
+            if identifier == &mandelbrot::IDENTIFIER =>
+        {
+            (
+                resolve_proto_node_type(mandelbrot::IDENTIFIER)?,
+                Vec::new(),
+                SavedGraphicProfile::Mandelbrot,
             )
         }
         DocumentNodeImplementation::ProtoNode(identifier)
@@ -18262,6 +18429,117 @@ mod tests {
             *parameters.get_mut(index - 1).expect("pinned curve index") = value;
         }
         assert_saved_raster_adjustment_parameters([(curves::IDENTIFIER, parameters)]);
+    }
+
+    #[test]
+    fn at_gra_node_168_3_renders_saved_mandelbrot_at_viewport_and_export_resolution() {
+        use graphite_resource::ResourceRegistry;
+
+        futures::executor::block_on(async {
+            let [pattern, transform_id, merge, board] = [5, 7, 9, 11].map(NodeId);
+            let mut graph = raster_adjustment_artboard([pattern, merge, board], Some(transform_id));
+            for (id, mut template) in [
+                (
+                    pattern,
+                    resolve_proto_node_type(mandelbrot::IDENTIFIER)
+                        .expect("pinned Mandelbrot")
+                        .default_node_template(),
+                ),
+                (
+                    transform_id,
+                    resolve_proto_node_type(transform::IDENTIFIER)
+                        .expect("pinned Transform")
+                        .node_template_input_override([
+                            Some(NodeInput::node(pattern, 0)),
+                            Some(NodeInput::value(
+                                TaggedValue::DVec2(DVec2::new(1., 2.)),
+                                false,
+                            )),
+                            None,
+                            Some(NodeInput::value(
+                                TaggedValue::DVec2(DVec2::new(12., 9.)),
+                                false,
+                            )),
+                        ]),
+                ),
+            ] {
+                template.normalize_stored_types();
+                graph.nodes.insert(id, template.into_parts().0);
+            }
+            let artboard = graph.nodes.get_mut(&board).expect("fixture Artboard");
+            artboard.inputs[ARTBOARD_LOCATION_INPUT] =
+                NodeInput::value(TaggedValue::DVec2(DVec2::new(3., 4.)), false);
+            let resources = HashMapResourceStorage::new();
+            let mut owner = document();
+            owner
+                .commit_from_runtime(&graph, &NoMetadata, &ResourceRegistry::new(), &resources)
+                .expect("saved original scene");
+            let original: Arc<[u8]> = owner
+                .export_to_bytes(
+                    ExportFormat::Zip,
+                    ExportOptions::default(),
+                    &resources,
+                    None,
+                )
+                .await
+                .expect("original archive")
+                .into();
+            let source = open_gdd_zip(&original, budget())
+                .await
+                .expect("reopen original scene");
+            let nodes = source.graph_nodes().await.expect("saved nodes");
+            let board = nodes
+                .iter()
+                .find(|node| node.local_id == board)
+                .expect("saved Artboard");
+            let limits = CpuSvgEvaluationBudget {
+                max_viewport_pixels: 32 * 32,
+                max_output_bytes: 64 * 1024,
+            };
+            let preview = canvas_render_configuration(UVec2::splat(32), 2., DAffine2::IDENTITY);
+            let preview_actual = source
+                .render_document_layer_svg(board, preview, limits)
+                .await
+                .expect("saved zoomed preview");
+            let preview_expected = evaluate_cpu_svg(&graph, preview, limits, None)
+                .await
+                .expect("pinned zoomed preview");
+            let preview_pixels = saved_raster_image_element(preview_actual);
+            assert_eq!(preview_pixels, saved_raster_image_element(preview_expected));
+
+            let exported = source
+                .export_document_artboard_svg(board, limits)
+                .await
+                .expect("saved artboard export");
+            let export_view = canvas_render_configuration(
+                UVec2::splat(16),
+                1.,
+                DAffine2::from_translation(DVec2::new(-3., -4.)),
+            );
+            let export_expected = evaluate_cpu_svg(&graph, export_view, limits, None)
+                .await
+                .expect("pinned artboard export");
+            let export_pixels = saved_raster_image_element(exported);
+            assert_eq!(export_pixels, saved_raster_image_element(export_expected));
+            assert_ne!(preview_pixels, export_pixels);
+            assert_eq!(source.original_bytes(), original.as_ref());
+
+            let small = CpuSvgEvaluationBudget {
+                max_viewport_pixels: 107,
+                ..limits
+            };
+            let one_sample = canvas_render_configuration(UVec2::ONE, 1., DAffine2::IDENTITY);
+            assert!(validate_saved_mandelbrot_work(&graph, one_sample, small).is_ok());
+            let large = canvas_render_configuration(
+                UVec2::splat(16),
+                1.,
+                DAffine2::from_translation(DVec2::new(-3., -4.)),
+            );
+            assert!(matches!(
+                validate_saved_mandelbrot_work(&graph, large, small),
+                Err(GddArchiveError::GraphLayerPreviewBudget)
+            ));
+        });
     }
 
     #[test]
