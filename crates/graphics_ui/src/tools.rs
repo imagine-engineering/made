@@ -1,7 +1,7 @@
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 
 use editor::Editor;
-use gpui::{App, AppContext as _, Entity, SharedString, Window};
+use gpui::{App, AppContext as _, Entity, RenderImage, SharedString, Task, Window};
 use graphics_core::evaluate::BasicBrushStyle;
 use graphics_core::formats::gdd::StorageNodeId;
 use graphite_core_types::Color;
@@ -17,10 +17,15 @@ pub(crate) struct CanvasPathTool {
 }
 
 pub(crate) struct CanvasPathAnchorDrag {
-    pub anchor: graphics_core::formats::gdd::GddCanvasPathAnchor,
+    pub identity: Arc<()>,
+    pub anchor: Arc<graphics_core::formats::gdd::GddCanvasPathAnchor>,
     pub pane: gpui::Bounds<gpui::Pixels>,
     pub start: DVec2,
     pub offset: DVec2,
+    pub preview: Option<(DVec2, Arc<RenderImage>)>,
+    pub preview_attempted: Option<DVec2>,
+    pub preview_task: Option<Task<()>>,
+    pub preview_error: Option<SharedString>,
 }
 
 pub(crate) fn paint_canvas_path_anchors(
