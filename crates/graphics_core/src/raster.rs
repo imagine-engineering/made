@@ -10,7 +10,7 @@ use graphite_core_types::{
 use graphite_raster_nodes::adjustments::{
     ExtractChannelNode, ExtractChannelNodeMapped, RedGreenBlueAlpha,
 };
-use graphite_raster_nodes::filter::BlurNode;
+use graphite_raster_nodes::filter::{BlurNode, BlurNodeMapped};
 use graphite_raster_nodes::std_nodes::{CombineChannelsNode, CombineChannelsNodeMapped};
 use graphite_raster_types::{CPU, Raster};
 use graphite_std::{Graphic, graphic::FlattenRasterNode};
@@ -45,6 +45,11 @@ pub enum BlurError {
     Evaluation(#[from] RasterEvaluationError),
 }
 
+struct BlurWork {
+    bytes: u64,
+    samples: u64,
+}
+
 pub fn evaluate_blur_cpu(
     input: Item<Raster<CPU>>,
     radius: f64,
@@ -52,12 +57,8 @@ pub fn evaluate_blur_cpu(
     gamma: bool,
     budget: BlurBudget,
 ) -> Result<Item<Raster<CPU>>, BlurError> {
-    let image = input.element().data();
-    let pixels = u64::from(image.width) * u64::from(image.height);
-    if usize::try_from(pixels) != Ok(image.data.len()) {
-        return Err(BlurError::InvalidImage);
-    }
-    validate_blur_work(image.width, image.height, radius, box_blur, budget)?;
+    let (width, height) = blur_image_dimensions(input.element())?;
+    validate_blur_work(width, height, radius, box_blur, budget)?;
     let node = BlurNode::new(
         FutureWrapperNode::new(ClonedNode::new(input)),
         FutureWrapperNode::new(ClonedNode::new(Item::new_from_element(radius))),
@@ -68,6 +69,65 @@ pub fn evaluate_blur_cpu(
         .map_err(|_| BlurError::Evaluation(RasterEvaluationError))
 }
 
+pub fn evaluate_blur_cpu_list(
+    images: List<Raster<CPU>>,
+    radii: List<f64>,
+    box_blurs: List<bool>,
+    gammas: List<bool>,
+    budget: BlurBudget,
+) -> Result<List<Raster<CPU>>, BlurError> {
+    let lengths = [images.len(), radii.len(), box_blurs.len(), gammas.len()];
+    let frames = if lengths.contains(&0) {
+        0
+    } else {
+        lengths.into_iter().max().unwrap_or_default()
+    };
+    let frame_bytes = (frames as u64)
+        .checked_mul(std::mem::size_of::<Item<Raster<CPU>>>() as u64)
+        .ok_or(BlurError::BudgetExceeded)?;
+    let mut bytes = budget
+        .max_bytes
+        .checked_sub(frame_bytes)
+        .ok_or(BlurError::BudgetExceeded)?;
+    let mut samples = budget.max_samples;
+    // The pinned mapped node repeats a short list's final item for the remaining frames.
+    for frame in 0..frames {
+        let [image_index, radius_index, box_index, _] = lengths.map(|length| frame.min(length - 1));
+        let image = images.element(image_index).ok_or(BlurError::InvalidImage)?;
+        let radius = *radii
+            .element(radius_index)
+            .ok_or(BlurError::InvalidRadius)?;
+        let box_blur = *box_blurs
+            .element(box_index)
+            .ok_or(BlurError::InvalidImage)?;
+        let (width, height) = blur_image_dimensions(image)?;
+        let work = blur_work(width, height, radius, box_blur)?;
+        bytes = bytes
+            .checked_sub(work.bytes)
+            .ok_or(BlurError::BudgetExceeded)?;
+        samples = samples
+            .checked_sub(work.samples)
+            .ok_or(BlurError::BudgetExceeded)?;
+    }
+    let node = BlurNodeMapped::new(
+        FutureWrapperNode::new(ClonedNode::new(images)),
+        FutureWrapperNode::new(ClonedNode::new(radii)),
+        FutureWrapperNode::new(ClonedNode::new(box_blurs)),
+        FutureWrapperNode::new(ClonedNode::new(gammas)),
+    );
+    futures::executor::block_on(AssertUnwindSafe(node.eval(())).catch_unwind())
+        .map_err(|_| BlurError::Evaluation(RasterEvaluationError))
+}
+
+fn blur_image_dimensions(input: &Raster<CPU>) -> Result<(u32, u32), BlurError> {
+    let image = input.data();
+    let pixels = u64::from(image.width) * u64::from(image.height);
+    if usize::try_from(pixels) != Ok(image.data.len()) {
+        return Err(BlurError::InvalidImage);
+    }
+    Ok((image.width, image.height))
+}
+
 pub(crate) fn validate_blur_work(
     width: u32,
     height: u32,
@@ -75,6 +135,14 @@ pub(crate) fn validate_blur_work(
     box_blur: bool,
     budget: BlurBudget,
 ) -> Result<(), BlurError> {
+    let work = blur_work(width, height, radius, box_blur)?;
+    if work.bytes > budget.max_bytes || work.samples > budget.max_samples {
+        return Err(BlurError::BudgetExceeded);
+    }
+    Ok(())
+}
+
+fn blur_work(width: u32, height: u32, radius: f64, box_blur: bool) -> Result<BlurWork, BlurError> {
     if !radius.is_finite() || radius < 0. {
         return Err(BlurError::InvalidRadius);
     }
@@ -83,9 +151,10 @@ pub(crate) fn validate_blur_work(
     let pixels = width * height;
     let pixel_bytes = std::mem::size_of::<Color>() as u64;
     if radius < 0.1 {
-        return (pixels <= budget.max_bytes / pixel_bytes)
-            .then_some(())
-            .ok_or(BlurError::BudgetExceeded);
+        let bytes = pixels
+            .checked_mul(pixel_bytes)
+            .ok_or(BlurError::BudgetExceeded)?;
+        return Ok(BlurWork { bytes, samples: 0 });
     }
     let index_limit = i32::MAX as u64;
     let half_kernel = if box_blur {
@@ -116,10 +185,7 @@ pub(crate) fn validate_blur_work(
         .checked_mul(samples_per_pixel)
         .and_then(|samples| samples.checked_add(kernel_samples))
         .ok_or(BlurError::BudgetExceeded)?;
-    if bytes > budget.max_bytes || samples > budget.max_samples {
-        return Err(BlurError::BudgetExceeded);
-    }
-    Ok(())
+    Ok(BlurWork { bytes, samples })
 }
 
 pub fn evaluate_flatten_raster(
@@ -856,6 +922,71 @@ mod tests {
             evaluate_blur_cpu(malformed, 1., false, false, exact_gaussian),
             Err(BlurError::InvalidImage)
         ));
+    }
+
+    #[test]
+    fn at_gra_node_165_2_mapped_blur_preserves_source_slots_and_budgets_all_frames() {
+        let first = image_item(3, 3, &[[0.2, 0.4, 0.6, 0.75]; 9])
+            .with_attribute("image-name", String::from("first frame"));
+        let second = image_item(3, 1, &[[1., 0., 0., 1.], [0., 1., 0., 0.5], [0.; 4]])
+            .with_attribute("image-name", String::from("second frame"));
+        let images: List<_> = [first.clone(), second.clone()].into_iter().collect();
+        let radii: List<_> = [0., 1., 2.]
+            .map(Item::new_from_element)
+            .into_iter()
+            .collect();
+        let boxes = List::new_from_element(true);
+        let gammas: List<_> = [false, true]
+            .map(Item::new_from_element)
+            .into_iter()
+            .collect();
+        let budget = BlurBudget {
+            max_bytes: 8192,
+            max_samples: 24,
+        };
+        let output = evaluate_blur_cpu_list(
+            images.clone(),
+            radii.clone(),
+            boxes.clone(),
+            gammas.clone(),
+            budget,
+        )
+        .expect("exact aggregate work budget");
+        assert_eq!(output.len(), 3);
+        for (actual, (input, radius, gamma)) in output.into_iter().zip([
+            (first, 0., false),
+            (second.clone(), 1., true),
+            (second, 2., true),
+        ]) {
+            let expected = evaluate_blur_cpu(input, radius, true, gamma, budget)
+                .expect("pinned scalar result for mapped frame");
+            assert_eq!(actual, expected);
+        }
+        assert!(matches!(
+            evaluate_blur_cpu_list(
+                images.clone(),
+                radii,
+                boxes.clone(),
+                gammas,
+                BlurBudget {
+                    max_samples: 23,
+                    ..budget
+                }
+            ),
+            Err(BlurError::BudgetExceeded)
+        ));
+        let empty = evaluate_blur_cpu_list(
+            images,
+            List::new_from_element(f64::NAN),
+            boxes,
+            List::new(),
+            BlurBudget {
+                max_bytes: 0,
+                max_samples: 0,
+            },
+        )
+        .expect("an empty source argument produces no frames");
+        assert!(empty.is_empty());
     }
 
     #[test]
