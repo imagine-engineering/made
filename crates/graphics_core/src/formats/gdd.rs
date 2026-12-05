@@ -92,7 +92,7 @@ use graphite_raster_nodes::{
         selective_color, threshold, vibrance,
     },
     blending_nodes::color_overlay,
-    filter::blur,
+    filter::{blur, median_filter},
     std_nodes::{combine_channels, empty_image},
 };
 use graphite_std::{
@@ -11780,8 +11780,8 @@ fn validate_saved_raster_work(
     budget: CpuSvgEvaluationBudget,
 ) -> Result<(), GddArchiveError> {
     let mut remaining = u64::from(budget.max_viewport_pixels);
-    // Separable filter passes can visit the same raster many times.
-    let mut remaining_blur_samples =
+    // Raster kernels can visit each pixel many times.
+    let mut remaining_filter_samples =
         (u64::from(budget.max_viewport_pixels) * 64).min(64 * 1024 * 1024);
     let mut dimensions = BTreeMap::new();
     for (&id, node) in &network.nodes {
@@ -11804,20 +11804,36 @@ fn validate_saved_raster_work(
         let size = bounded_channel_raster_size(network, id, output, &mut dimensions)
             .ok_or(GddArchiveError::UnsupportedGraphLayerPreview)?;
         let area = u64::from(size.x) * u64::from(size.y);
-        let pixels = if let DocumentNodeImplementation::ProtoNode(identifier) = &node.implementation
-            && identifier == &blur::IDENTIFIER
-        {
-            let [_, radius, mode, _] = node.inputs.as_slice() else {
-                return Err(GddArchiveError::UnsupportedGraphLayerPreview);
-            };
-            let (Some(TaggedValue::Number(radius)), Some(TaggedValue::Bool(box_blur))) =
-                (radius.as_value(), mode.as_value())
-            else {
-                return Err(GddArchiveError::UnsupportedGraphLayerPreview);
-            };
-            let work = crate::raster::blur_work(size.x, size.y, *radius, *box_blur)
-                .map_err(|_| GddArchiveError::GraphLayerPreviewBudget)?;
-            remaining_blur_samples = remaining_blur_samples
+        let work = match &node.implementation {
+            DocumentNodeImplementation::ProtoNode(identifier)
+                if identifier == &blur::IDENTIFIER =>
+            {
+                let [_, radius, mode, _] = node.inputs.as_slice() else {
+                    return Err(GddArchiveError::UnsupportedGraphLayerPreview);
+                };
+                let (Some(TaggedValue::Number(radius)), Some(TaggedValue::Bool(box_blur))) =
+                    (radius.as_value(), mode.as_value())
+                else {
+                    return Err(GddArchiveError::UnsupportedGraphLayerPreview);
+                };
+                Some(crate::raster::blur_work(size.x, size.y, *radius, *box_blur))
+            }
+            DocumentNodeImplementation::ProtoNode(identifier)
+                if identifier == &median_filter::IDENTIFIER =>
+            {
+                let [_, radius] = node.inputs.as_slice() else {
+                    return Err(GddArchiveError::UnsupportedGraphLayerPreview);
+                };
+                let Some(TaggedValue::Number(radius)) = radius.as_value() else {
+                    return Err(GddArchiveError::UnsupportedGraphLayerPreview);
+                };
+                Some(crate::raster::median_filter_work(size.x, size.y, *radius))
+            }
+            _ => None,
+        };
+        let pixels = if let Some(work) = work {
+            let work = work.map_err(|_| GddArchiveError::GraphLayerPreviewBudget)?;
+            remaining_filter_samples = remaining_filter_samples
                 .checked_sub(work.samples)
                 .ok_or(GddArchiveError::GraphLayerPreviewBudget)?;
             // The raster source already paid for the input buffer.
@@ -11909,6 +11925,7 @@ fn is_saved_raster_adjustment(identifier: &ProtoNodeIdentifier) -> bool {
         gradient_map::IDENTIFIER,
         hue_saturation::IDENTIFIER,
         levels::IDENTIFIER,
+        median_filter::IDENTIFIER,
         posterize::IDENTIFIER,
         selective_color::IDENTIFIER,
         threshold::IDENTIFIER,
@@ -12017,6 +12034,7 @@ fn valid_saved_raster_adjustment_parameters(
                 && matches!(mode.as_value(), Some(TaggedValue::BlendMode(_)))
                 && in_range(opacity, 0., 100.)
         }
+        [radius] if identifier == &median_filter::IDENTIFIER => number(radius).is_some_and(|radius| radius >= 0.),
         [radius, box_blur, gamma] if identifier == &blur::IDENTIFIER => {
             number(radius).is_some_and(|radius| radius >= 0.)
                 && matches!(box_blur.as_value(), Some(TaggedValue::Bool(_)))
@@ -18251,6 +18269,34 @@ mod tests {
             .node_template_input_override([
                 Some(NodeInput::node(image, 0)),
                 Some(NodeInput::value(TaggedValue::Number(20.), false)),
+            ]);
+        template.normalize_stored_types();
+        graph.nodes.insert(adjustment, template.into_parts().0);
+        assert!(matches!(
+            validate_saved_raster_work(
+                &graph,
+                CpuSvgEvaluationBudget {
+                    max_viewport_pixels: 64,
+                    max_output_bytes: 64 * 1024,
+                }
+            ),
+            Err(GddArchiveError::GraphLayerPreviewBudget),
+        ));
+    }
+
+    #[test]
+    fn at_gra_node_167_3_renders_and_budgets_saved_median_filter() {
+        assert_saved_raster_adjustment_parameters(
+            [0.49, 1.25, 2.]
+                .map(|radius| (median_filter::IDENTIFIER, vec![TaggedValue::Number(radius)])),
+        );
+        let [image, adjustment, merge, board] = [5, 7, 9, 11].map(NodeId);
+        let mut graph = raster_adjustment_artboard([image, merge, board], Some(adjustment));
+        let mut template = resolve_proto_node_type(median_filter::IDENTIFIER)
+            .expect("pinned Median Filter")
+            .node_template_input_override([
+                Some(NodeInput::node(image, 0)),
+                Some(NodeInput::value(TaggedValue::Number(10.), false)),
             ]);
         template.normalize_stored_types();
         graph.nodes.insert(adjustment, template.into_parts().0);

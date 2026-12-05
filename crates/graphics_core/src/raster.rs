@@ -10,7 +10,9 @@ use graphite_core_types::{
 use graphite_raster_nodes::adjustments::{
     ExtractChannelNode, ExtractChannelNodeMapped, RedGreenBlueAlpha,
 };
-use graphite_raster_nodes::filter::{BlurNode, BlurNodeMapped};
+use graphite_raster_nodes::filter::{
+    BlurNode, BlurNodeMapped, MedianFilterNode, MedianFilterNodeMapped,
+};
 use graphite_raster_nodes::std_nodes::{CombineChannelsNode, CombineChannelsNodeMapped};
 use graphite_raster_types::{CPU, Raster};
 use graphite_std::{Graphic, graphic::FlattenRasterNode};
@@ -28,24 +30,24 @@ impl fmt::Display for RasterEvaluationError {
 impl std::error::Error for RasterEvaluationError {}
 
 #[derive(Clone, Copy, Debug)]
-pub struct BlurBudget {
+pub struct RasterFilterBudget {
     pub max_bytes: u64,
     pub max_samples: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum BlurError {
-    #[error("Enter a finite, nonnegative blur radius.")]
+pub enum RasterFilterError {
+    #[error("Enter a finite, nonnegative filter radius.")]
     InvalidRadius,
     #[error("The raster data does not match its image dimensions.")]
     InvalidImage,
-    #[error("The blur exceeds the raster memory or work budget.")]
+    #[error("The filter exceeds the raster memory or work budget.")]
     BudgetExceeded,
     #[error(transparent)]
     Evaluation(#[from] RasterEvaluationError),
 }
 
-pub(crate) struct BlurWork {
+pub(crate) struct RasterFilterWork {
     pub(crate) bytes: u64,
     pub(crate) samples: u64,
 }
@@ -55,10 +57,10 @@ pub fn evaluate_blur_cpu(
     radius: f64,
     box_blur: bool,
     gamma: bool,
-    budget: BlurBudget,
-) -> Result<Item<Raster<CPU>>, BlurError> {
-    let (width, height) = blur_image_dimensions(input.element())?;
-    validate_blur_work(width, height, radius, box_blur, budget)?;
+    mut budget: RasterFilterBudget,
+) -> Result<Item<Raster<CPU>>, RasterFilterError> {
+    let (width, height) = filter_image_dimensions(input.element())?;
+    budget.charge(blur_work(width, height, radius, box_blur)?)?;
     let node = BlurNode::new(
         FutureWrapperNode::new(ClonedNode::new(input)),
         FutureWrapperNode::new(ClonedNode::new(Item::new_from_element(radius))),
@@ -66,7 +68,7 @@ pub fn evaluate_blur_cpu(
         FutureWrapperNode::new(ClonedNode::new(Item::new_from_element(gamma))),
     );
     futures::executor::block_on(AssertUnwindSafe(node.eval(())).catch_unwind())
-        .map_err(|_| BlurError::Evaluation(RasterEvaluationError))
+        .map_err(|_| RasterFilterError::Evaluation(RasterEvaluationError))
 }
 
 pub fn evaluate_blur_cpu_list(
@@ -74,8 +76,8 @@ pub fn evaluate_blur_cpu_list(
     radii: List<f64>,
     box_blurs: List<bool>,
     gammas: List<bool>,
-    budget: BlurBudget,
-) -> Result<List<Raster<CPU>>, BlurError> {
+    budget: RasterFilterBudget,
+) -> Result<List<Raster<CPU>>, RasterFilterError> {
     let lengths = [images.len(), radii.len(), box_blurs.len(), gammas.len()];
     let frames = if lengths.contains(&0) {
         0
@@ -84,30 +86,26 @@ pub fn evaluate_blur_cpu_list(
     };
     let frame_bytes = (frames as u64)
         .checked_mul(std::mem::size_of::<Item<Raster<CPU>>>() as u64)
-        .ok_or(BlurError::BudgetExceeded)?;
-    let mut bytes = budget
-        .max_bytes
-        .checked_sub(frame_bytes)
-        .ok_or(BlurError::BudgetExceeded)?;
-    let mut samples = budget.max_samples;
+        .ok_or(RasterFilterError::BudgetExceeded)?;
+    let mut remaining = budget;
+    remaining.charge(RasterFilterWork {
+        bytes: frame_bytes,
+        samples: 0,
+    })?;
     // The pinned mapped node repeats a short list's final item for the remaining frames.
     for frame in 0..frames {
         let [image_index, radius_index, box_index, _] = lengths.map(|length| frame.min(length - 1));
-        let image = images.element(image_index).ok_or(BlurError::InvalidImage)?;
+        let image = images
+            .element(image_index)
+            .ok_or(RasterFilterError::InvalidImage)?;
         let radius = *radii
             .element(radius_index)
-            .ok_or(BlurError::InvalidRadius)?;
+            .ok_or(RasterFilterError::InvalidRadius)?;
         let box_blur = *box_blurs
             .element(box_index)
-            .ok_or(BlurError::InvalidImage)?;
-        let (width, height) = blur_image_dimensions(image)?;
-        let work = blur_work(width, height, radius, box_blur)?;
-        bytes = bytes
-            .checked_sub(work.bytes)
-            .ok_or(BlurError::BudgetExceeded)?;
-        samples = samples
-            .checked_sub(work.samples)
-            .ok_or(BlurError::BudgetExceeded)?;
+            .ok_or(RasterFilterError::InvalidImage)?;
+        let (width, height) = filter_image_dimensions(image)?;
+        remaining.charge(blur_work(width, height, radius, box_blur)?)?;
     }
     let node = BlurNodeMapped::new(
         FutureWrapperNode::new(ClonedNode::new(images)),
@@ -116,30 +114,27 @@ pub fn evaluate_blur_cpu_list(
         FutureWrapperNode::new(ClonedNode::new(gammas)),
     );
     futures::executor::block_on(AssertUnwindSafe(node.eval(())).catch_unwind())
-        .map_err(|_| BlurError::Evaluation(RasterEvaluationError))
+        .map_err(|_| RasterFilterError::Evaluation(RasterEvaluationError))
 }
 
-fn blur_image_dimensions(input: &Raster<CPU>) -> Result<(u32, u32), BlurError> {
+impl RasterFilterBudget {
+    fn charge(&mut self, work: RasterFilterWork) -> Result<(), RasterFilterError> {
+        if work.bytes > self.max_bytes || work.samples > self.max_samples {
+            return Err(RasterFilterError::BudgetExceeded);
+        }
+        self.max_bytes -= work.bytes;
+        self.max_samples -= work.samples;
+        Ok(())
+    }
+}
+
+fn filter_image_dimensions(input: &Raster<CPU>) -> Result<(u32, u32), RasterFilterError> {
     let image = input.data();
     let pixels = u64::from(image.width) * u64::from(image.height);
     if usize::try_from(pixels) != Ok(image.data.len()) {
-        return Err(BlurError::InvalidImage);
+        return Err(RasterFilterError::InvalidImage);
     }
     Ok((image.width, image.height))
-}
-
-pub(crate) fn validate_blur_work(
-    width: u32,
-    height: u32,
-    radius: f64,
-    box_blur: bool,
-    budget: BlurBudget,
-) -> Result<(), BlurError> {
-    let work = blur_work(width, height, radius, box_blur)?;
-    if work.bytes > budget.max_bytes || work.samples > budget.max_samples {
-        return Err(BlurError::BudgetExceeded);
-    }
-    Ok(())
 }
 
 pub(crate) fn blur_work(
@@ -147,9 +142,9 @@ pub(crate) fn blur_work(
     height: u32,
     radius: f64,
     box_blur: bool,
-) -> Result<BlurWork, BlurError> {
+) -> Result<RasterFilterWork, RasterFilterError> {
     if !radius.is_finite() || radius < 0. {
-        return Err(BlurError::InvalidRadius);
+        return Err(RasterFilterError::InvalidRadius);
     }
     let width = u64::from(width);
     let height = u64::from(height);
@@ -158,8 +153,8 @@ pub(crate) fn blur_work(
     if radius < 0.1 {
         let bytes = pixels
             .checked_mul(pixel_bytes)
-            .ok_or(BlurError::BudgetExceeded)?;
-        return Ok(BlurWork { bytes, samples: 0 });
+            .ok_or(RasterFilterError::BudgetExceeded)?;
+        return Ok(RasterFilterWork { bytes, samples: 0 });
     }
     let index_limit = i32::MAX as u64;
     let half_kernel = if box_blur {
@@ -169,11 +164,11 @@ pub(crate) fn blur_work(
     };
     let maximum_offset = index_limit
         .checked_sub(width.max(height))
-        .ok_or(BlurError::BudgetExceeded)?
+        .ok_or(RasterFilterError::BudgetExceeded)?
         .min(index_limit / 2);
     // The pinned kernels use signed offsets, including the full Gaussian tap index.
     if half_kernel > maximum_offset as f64 {
-        return Err(BlurError::BudgetExceeded);
+        return Err(RasterFilterError::BudgetExceeded);
     }
     let taps = 2 * half_kernel as u64 + 1;
     let (samples_per_pixel, kernel_samples, kernel_bytes) = if box_blur {
@@ -185,12 +180,97 @@ pub(crate) fn blur_work(
     let bytes = pixels
         .checked_mul(4 * pixel_bytes)
         .and_then(|bytes| bytes.checked_add(kernel_bytes))
-        .ok_or(BlurError::BudgetExceeded)?;
+        .ok_or(RasterFilterError::BudgetExceeded)?;
     let samples = pixels
         .checked_mul(samples_per_pixel)
         .and_then(|samples| samples.checked_add(kernel_samples))
-        .ok_or(BlurError::BudgetExceeded)?;
-    Ok(BlurWork { bytes, samples })
+        .ok_or(RasterFilterError::BudgetExceeded)?;
+    Ok(RasterFilterWork { bytes, samples })
+}
+
+pub fn evaluate_median_filter_cpu(
+    input: Item<Raster<CPU>>,
+    radius: f64,
+    mut budget: RasterFilterBudget,
+) -> Result<Item<Raster<CPU>>, RasterFilterError> {
+    let (width, height) = filter_image_dimensions(input.element())?;
+    budget.charge(median_filter_work(width, height, radius)?)?;
+    let node = MedianFilterNode::new(
+        FutureWrapperNode::new(ClonedNode::new(input)),
+        FutureWrapperNode::new(ClonedNode::new(Item::new_from_element(radius))),
+    );
+    futures::executor::block_on(AssertUnwindSafe(node.eval(())).catch_unwind())
+        .map_err(|_| RasterFilterError::Evaluation(RasterEvaluationError))
+}
+
+pub fn evaluate_median_filter_cpu_list(
+    images: List<Raster<CPU>>,
+    radii: List<f64>,
+    mut budget: RasterFilterBudget,
+) -> Result<List<Raster<CPU>>, RasterFilterError> {
+    if images.is_empty() || radii.is_empty() {
+        return Ok(List::new());
+    }
+    let frames = images.len().max(radii.len());
+    let frame_bytes = (frames as u64)
+        .checked_mul(std::mem::size_of::<Item<Raster<CPU>>>() as u64)
+        .ok_or(RasterFilterError::BudgetExceeded)?;
+    budget.charge(RasterFilterWork {
+        bytes: frame_bytes,
+        samples: 0,
+    })?;
+    for frame in 0..frames {
+        let image = images
+            .element(frame.min(images.len() - 1))
+            .ok_or(RasterFilterError::InvalidImage)?;
+        let radius = *radii
+            .element(frame.min(radii.len() - 1))
+            .ok_or(RasterFilterError::InvalidRadius)?;
+        let (width, height) = filter_image_dimensions(image)?;
+        budget.charge(median_filter_work(width, height, radius)?)?;
+    }
+    let node = MedianFilterNodeMapped::new(
+        FutureWrapperNode::new(ClonedNode::new(images)),
+        FutureWrapperNode::new(ClonedNode::new(radii)),
+    );
+    futures::executor::block_on(AssertUnwindSafe(node.eval(())).catch_unwind())
+        .map_err(|_| RasterFilterError::Evaluation(RasterEvaluationError))
+}
+
+pub(crate) fn median_filter_work(
+    width: u32,
+    height: u32,
+    radius: f64,
+) -> Result<RasterFilterWork, RasterFilterError> {
+    if !radius.is_finite() || radius < 0. {
+        return Err(RasterFilterError::InvalidRadius);
+    }
+    let area = u64::from(width) * u64::from(height);
+    let pixel_bytes = std::mem::size_of::<Color>() as u64;
+    if radius < 0.5 {
+        let bytes = area
+            .checked_mul(pixel_bytes)
+            .ok_or(RasterFilterError::BudgetExceeded)?;
+        return Ok(RasterFilterWork { bytes, samples: 0 });
+    }
+    // The pinned image buffer and four reusable channel windows size their allocations in u32.
+    if radius >= f64::from(u32::MAX) || area > u64::from(u32::MAX) {
+        return Err(RasterFilterError::BudgetExceeded);
+    }
+    let diameter = (radius as u32)
+        .checked_mul(2)
+        .and_then(|width| width.checked_add(1))
+        .ok_or(RasterFilterError::BudgetExceeded)?;
+    let window = diameter
+        .checked_mul(diameter)
+        .ok_or(RasterFilterError::BudgetExceeded)?;
+    let bytes = (2 * area + u64::from(window)) * pixel_bytes;
+    let neighborhood = u64::from(width.min(diameter)) * u64::from(height.min(diameter));
+    let samples = area
+        .checked_mul(neighborhood)
+        .and_then(|visits| visits.checked_mul(5))
+        .ok_or(RasterFilterError::BudgetExceeded)?;
+    Ok(RasterFilterWork { bytes, samples })
 }
 
 pub fn evaluate_flatten_raster(
@@ -845,7 +925,7 @@ mod tests {
         use graphite_glam::{DAffine2, DVec2};
 
         let transform = DAffine2::from_translation(DVec2::new(3., -4.));
-        let budget = BlurBudget {
+        let budget = RasterFilterBudget {
             max_bytes: 4096,
             max_samples: 512,
         };
@@ -898,34 +978,34 @@ mod tests {
     #[test]
     fn at_gra_node_165_2_rejects_blur_beyond_the_memory_and_sample_budgets() {
         let image = image_item(3, 3, &[[0.2, 0.4, 0.6, 0.75]; 9]);
-        let exact_gaussian = BlurBudget {
+        let exact_gaussian = RasterFilterBudget {
             max_bytes: 632,
             max_samples: 133,
         };
         assert!(evaluate_blur_cpu(image.clone(), 1., false, false, exact_gaussian).is_ok());
         for budget in [
-            BlurBudget {
+            RasterFilterBudget {
                 max_bytes: 631,
                 ..exact_gaussian
             },
-            BlurBudget {
+            RasterFilterBudget {
                 max_samples: 132,
                 ..exact_gaussian
             },
         ] {
             assert!(matches!(
                 evaluate_blur_cpu(image.clone(), 1., false, false, budget),
-                Err(BlurError::BudgetExceeded)
+                Err(RasterFilterError::BudgetExceeded)
             ));
         }
         assert!(matches!(
             evaluate_blur_cpu(image.clone(), f64::NAN, false, false, exact_gaussian),
-            Err(BlurError::InvalidRadius)
+            Err(RasterFilterError::InvalidRadius)
         ));
         let malformed = image_item(2, 2, &[[0.; 4]; 3]);
         assert!(matches!(
             evaluate_blur_cpu(malformed, 1., false, false, exact_gaussian),
-            Err(BlurError::InvalidImage)
+            Err(RasterFilterError::InvalidImage)
         ));
     }
 
@@ -945,7 +1025,7 @@ mod tests {
             .map(Item::new_from_element)
             .into_iter()
             .collect();
-        let budget = BlurBudget {
+        let budget = RasterFilterBudget {
             max_bytes: 8192,
             max_samples: 24,
         };
@@ -973,25 +1053,133 @@ mod tests {
                 radii,
                 boxes.clone(),
                 gammas,
-                BlurBudget {
+                RasterFilterBudget {
                     max_samples: 23,
                     ..budget
                 }
             ),
-            Err(BlurError::BudgetExceeded)
+            Err(RasterFilterError::BudgetExceeded)
         ));
         let empty = evaluate_blur_cpu_list(
             images,
             List::new_from_element(f64::NAN),
             boxes,
             List::new(),
-            BlurBudget {
+            RasterFilterBudget {
                 max_bytes: 0,
                 max_samples: 0,
             },
         )
         .expect("an empty source argument produces no frames");
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn at_gra_node_167_2_filters_impulses_with_clipped_median_windows() {
+        use graphite_core_types::list::{ATTR_OPACITY, ATTR_TRANSFORM};
+        use graphite_glam::{DAffine2, DVec2};
+
+        let budget = RasterFilterBudget {
+            max_bytes: 432,
+            max_samples: 405,
+        };
+        for impulse in [0, 1, 4] {
+            let mut colors = [[0.25, 0.5, 0.75, 0.6]; 9];
+            colors[impulse] = [1., 1., 1., 1.];
+            let input = image_item(3, 3, &colors)
+                .with_attribute(
+                    ATTR_TRANSFORM,
+                    DAffine2::from_translation(DVec2::new(4., -3.)),
+                )
+                .with_attribute(ATTR_OPACITY, 0.5_f64);
+            let unchanged = evaluate_median_filter_cpu(input.clone(), 0.49, budget)
+                .expect("subpixel passthrough");
+            assert_eq!(unchanged, input);
+            let actual =
+                evaluate_median_filter_cpu(input.clone(), 1.25, budget).expect("bounded median");
+            assert_eq!(actual.attributes(), input.attributes());
+            for pixel in &actual.element().data().data {
+                assert_gamma_channels(pixel, [0.25, 0.5, 0.75, 0.6]);
+            }
+        }
+        let image = image_item(2, 1, &[[1., 0., 0., 0.25], [0., 0., 1., 0.75]]);
+        let actual =
+            evaluate_median_filter_cpu(image, 1., budget).expect("even clipped neighborhood");
+        for pixel in &actual.element().data().data {
+            assert_gamma_channels(pixel, [1., 0., 1., 0.75]);
+        }
+        let input = image_item(3, 3, &[[0.2, 0.4, 0.6, 0.75]; 9]);
+        for smaller in [
+            RasterFilterBudget {
+                max_bytes: 431,
+                ..budget
+            },
+            RasterFilterBudget {
+                max_samples: 404,
+                ..budget
+            },
+        ] {
+            assert_eq!(
+                evaluate_median_filter_cpu(input.clone(), 1., smaller),
+                Err(RasterFilterError::BudgetExceeded)
+            );
+        }
+        for invalid_radius in [-1., f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                evaluate_median_filter_cpu(input.clone(), invalid_radius, budget),
+                Err(RasterFilterError::InvalidRadius)
+            );
+        }
+        assert_eq!(
+            evaluate_median_filter_cpu(input, 50., budget),
+            Err(RasterFilterError::BudgetExceeded)
+        );
+    }
+
+    #[test]
+    fn at_gra_node_167_2_mapped_median_filters_source_slots_with_one_budget() {
+        let images: List<_> = [
+            image_item(2, 1, &[[1., 0., 0., 0.25], [0., 0., 1., 0.75]]),
+            image_item(2, 1, &[[0., 1., 0., 1.], [0., 0., 0., 0.5]])
+                .with_attribute("image-name", String::from("second frame")),
+        ]
+        .into_iter()
+        .collect();
+        let radii: List<_> = [0., 1., 2.]
+            .map(Item::new_from_element)
+            .into_iter()
+            .collect();
+        let budget = RasterFilterBudget {
+            max_bytes: 4096,
+            max_samples: 40,
+        };
+        let actual = evaluate_median_filter_cpu_list(images.clone(), radii.clone(), budget)
+            .expect("aggregate sample budget");
+        let expected = futures::executor::block_on(
+            MedianFilterNodeMapped::new(
+                FutureWrapperNode::new(ClonedNode::new(images.clone())),
+                FutureWrapperNode::new(ClonedNode::new(radii.clone())),
+            )
+            .eval(()),
+        );
+        assert_eq!(actual, expected);
+        assert_eq!(actual.len(), 3);
+        assert_eq!(
+            evaluate_median_filter_cpu_list(
+                images.clone(),
+                radii,
+                RasterFilterBudget {
+                    max_samples: 39,
+                    ..budget
+                }
+            ),
+            Err(RasterFilterError::BudgetExceeded),
+        );
+        assert!(
+            evaluate_median_filter_cpu_list(images, List::new(), budget)
+                .expect("empty mapped input")
+                .is_empty()
+        );
     }
 
     #[test]

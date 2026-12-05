@@ -25561,6 +25561,58 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn at_gra_node_167_workspace_edits_saved_median_filter_radius(cx: &mut TestAppContext) {
+        use graphite_std::raster_nodes::filter::median_filter;
+
+        let original = raster_adjustment_source_zip(median_filter::IDENTIFIER, 652).await;
+        let (workspace, window) = native_workspace(cx).await;
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let path = PathBuf::from("/project/median-filter.gdd.zip");
+        filesystem
+            .write(&path, &original)
+            .await
+            .expect("source Median Filter document");
+        workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(path.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open source");
+        choose_copy_node(window, "GRAPHITE-GDD-NODE-COPY-ITEM-0");
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        click(window, "GRAPHITE-GDD-RASTER-ADJUSTMENT-INPUT-1");
+        window.dispatch_action(editor::actions::SelectAll);
+        window.simulate_input("1.25");
+        window.run_until_parked();
+        paint(window);
+        click(window, "GRAPHITE-GDD-APPLY-RASTER-ADJUSTMENT-INPUT-1");
+        let edited_path = PathBuf::from("/project/edited-median-filter.gdd");
+        click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+        window.simulate_new_path_selection(|_| Some(edited_path.clone()));
+        window.run_until_parked();
+        let saved = read_graphite_folder(filesystem.as_ref(), &edited_path)
+            .await
+            .expect("reopen edited Median Filter");
+        let nodes = saved.graph_nodes().await.expect("saved graph");
+        let [node] = nodes.as_slice() else {
+            panic!("reopened Median Filter");
+        };
+        let [radius] = node.raster_adjustment_inputs() else {
+            panic!("reopened Median Filter parameters");
+        };
+        assert!(matches!(
+            radius.value,
+            GddRasterAdjustmentValue::Scalar(GddNumericValue::Number(1.25))
+        ));
+        assert_eq!(
+            filesystem.load_bytes(&path).await.expect("original ZIP"),
+            original
+        );
+    }
+
+    #[gpui::test]
     async fn at_gra_node_287_workspace_inserts_the_pinned_split_channels(cx: &mut TestAppContext) {
         assert_workspace_catalog_network(
             cx,

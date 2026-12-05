@@ -1757,6 +1757,61 @@ mod tests {
     }
 
     #[test]
+    fn at_gra_node_167_1_preserves_pinned_median_filter_contract() {
+        use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::resolve_proto_node_type;
+        use graphite_raster_nodes::filter::median_filter;
+
+        let identifier = median_filter::IDENTIFIER;
+        assert_eq!(
+            identifier.as_str(),
+            "raster_nodes::filter::MedianFilterNode"
+        );
+        assert_eq!(
+            [
+                median_filter::ImageFrameInput::INDEX,
+                median_filter::RadiusInput::INDEX
+            ],
+            [0, 1]
+        );
+        let registered = registered_node(identifier.as_str()).expect("pinned Median Filter");
+        assert_eq!(registered.metadata.display_name, "Median Filter");
+        assert_eq!(registered.metadata.category, "Raster: Filter");
+        assert!(registered.metadata.context_features.is_empty());
+        assert_eq!(
+            registered
+                .metadata
+                .fields
+                .iter()
+                .map(|field| field.name)
+                .collect::<Vec<_>>(),
+            ["Image Frame", "Radius"],
+        );
+        let template = resolve_proto_node_type(identifier)
+            .expect("pinned definition")
+            .default_node_template();
+        assert_eq!(
+            template.inputs,
+            [
+                NodeInput::type_default(item!(Raster<CPU>), true),
+                NodeInput::value(TaggedValue::Number(0.), false),
+            ]
+        );
+        assert_eq!(
+            registered.signatures.into_iter().collect::<HashSet<_>>(),
+            HashSet::from([
+                ranked_signature(
+                    [item!(Raster<CPU>), item!(f64)],
+                    concrete!(Item<Raster<CPU>>)
+                ),
+                ranked_signature(
+                    [list!(Raster<CPU>), list!(f64)],
+                    concrete!(List<Raster<CPU>>)
+                ),
+            ]),
+        );
+    }
+
+    #[test]
     fn at_gra_node_152_1_registry_uses_original_canonical_metadata_and_input_symbol() {
         let identifier = invert::IDENTIFIER;
         assert_eq!(identifier.as_str(), "raster_nodes::adjustments::InvertNode");
