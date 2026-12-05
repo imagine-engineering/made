@@ -1890,6 +1890,123 @@ mod tests {
     }
 
     #[test]
+    fn at_gra_node_169_1_preserves_pinned_noise_pattern_ports_defaults_and_ranks() {
+        use graphite_core_types::ContextFeature;
+        use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::resolve_proto_node_type;
+        use graphite_raster_nodes::adjustments::{
+            CellularDistanceFunction, CellularReturnType, DomainWarpType, FractalType, NoiseType,
+        };
+        use graphite_raster_nodes::std_nodes::noise_pattern;
+
+        let id = noise_pattern::IDENTIFIER;
+        assert_eq!(id.as_str(), "raster_nodes::std_nodes::NoisePatternNode");
+        let registered = registered_node(id.as_str()).expect("pinned Noise Pattern");
+        assert_eq!(registered.metadata.display_name, "Noise Pattern");
+        assert_eq!(registered.metadata.category, "Raster: Pattern");
+        assert_eq!(
+            registered.metadata.context_features,
+            [ContextFeature::ExtractFootprint]
+        );
+        assert_eq!(
+            registered
+                .metadata
+                .fields
+                .iter()
+                .skip(1)
+                .map(|field| field.name)
+                .collect::<Vec<_>>(),
+            [
+                "Clip",
+                "Seed",
+                "Scale",
+                "Noise Type",
+                "Domain Warp Type",
+                "Domain Warp Amplitude",
+                "Fractal Type",
+                "Fractal Octaves",
+                "Fractal Lacunarity",
+                "Fractal Gain",
+                "Fractal Weighted Strength",
+                "Fractal Ping Pong Strength",
+                "Cellular Distance Function",
+                "Cellular Return Type",
+                "Cellular Jitter",
+            ],
+        );
+        let template = resolve_proto_node_type(id)
+            .expect("pinned definition")
+            .default_node_template();
+        let defaults = [
+            TaggedValue::Bool(true),
+            TaggedValue::Integer(0),
+            TaggedValue::Number(10.),
+            TaggedValue::NoiseType(NoiseType::Perlin),
+            TaggedValue::DomainWarpType(DomainWarpType::None),
+            TaggedValue::Number(100.),
+            TaggedValue::FractalType(FractalType::None),
+            TaggedValue::Integer(3),
+            TaggedValue::Number(2.),
+            TaggedValue::Number(0.5),
+            TaggedValue::Number(0.),
+            TaggedValue::Number(2.),
+            TaggedValue::CellularDistanceFunction(CellularDistanceFunction::Euclidean),
+            TaggedValue::CellularReturnType(CellularReturnType::Nearest),
+            TaggedValue::Number(1.),
+        ];
+        for (input, expected) in template.inputs.iter().skip(1).zip(&defaults) {
+            assert_eq!(input.as_value(), Some(expected));
+        }
+        assert_eq!(template.inputs.len(), defaults.len() + 1);
+        assert_eq!(
+            registered.signatures.into_iter().collect::<HashSet<_>>(),
+            HashSet::from([
+                ranked_signature(
+                    [
+                        concrete!(()),
+                        item!(bool),
+                        item!(i64),
+                        item!(f64),
+                        item!(NoiseType),
+                        item!(DomainWarpType),
+                        item!(f64),
+                        item!(FractalType),
+                        item!(i64),
+                        item!(f64),
+                        item!(f64),
+                        item!(f64),
+                        item!(f64),
+                        item!(CellularDistanceFunction),
+                        item!(CellularReturnType),
+                        item!(f64),
+                    ],
+                    concrete!(Item<Raster<CPU>>)
+                ),
+                ranked_signature(
+                    [
+                        concrete!(()),
+                        list!(bool),
+                        list!(i64),
+                        list!(f64),
+                        list!(NoiseType),
+                        list!(DomainWarpType),
+                        list!(f64),
+                        list!(FractalType),
+                        list!(i64),
+                        list!(f64),
+                        list!(f64),
+                        list!(f64),
+                        list!(f64),
+                        list!(CellularDistanceFunction),
+                        list!(CellularReturnType),
+                        list!(f64),
+                    ],
+                    concrete!(List<Raster<CPU>>)
+                ),
+            ])
+        );
+    }
+
+    #[test]
     fn at_gra_node_152_1_registry_uses_original_canonical_metadata_and_input_symbol() {
         let identifier = invert::IDENTIFIER;
         assert_eq!(identifier.as_str(), "raster_nodes::adjustments::InvertNode");

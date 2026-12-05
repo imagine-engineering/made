@@ -10,16 +10,17 @@ use graphite_core_types::{
     transform::Footprint,
     value::ClonedNode,
 };
-use graphite_glam::UVec2;
+use graphite_glam::{DVec2, UVec2};
 use graphite_raster_nodes::adjustments::{
-    ExtractChannelNode, ExtractChannelNodeMapped, RedGreenBlueAlpha,
+    CellularDistanceFunction, CellularReturnType, DomainWarpType, ExtractChannelNode,
+    ExtractChannelNodeMapped, FractalType, NoiseType, RedGreenBlueAlpha,
 };
 use graphite_raster_nodes::dehaze::{DehazeNode, DehazeNodeMapped};
 use graphite_raster_nodes::filter::{
     BlurNode, BlurNodeMapped, MedianFilterNode, MedianFilterNodeMapped,
 };
 use graphite_raster_nodes::std_nodes::{
-    CombineChannelsNode, CombineChannelsNodeMapped, MandelbrotNode,
+    CombineChannelsNode, CombineChannelsNodeMapped, MandelbrotNode, noise_pattern,
 };
 use graphite_raster_types::{CPU, Raster};
 use graphite_std::{Graphic, graphic::FlattenRasterNode};
@@ -369,6 +370,8 @@ pub struct RasterPatternBudget {
 pub enum RasterPatternError {
     #[error("The raster pattern requires a valid viewport footprint.")]
     InvalidFootprint,
+    #[error("The noise settings exceed the finite range of the pinned sampler.")]
+    InvalidNoiseParameters,
     #[error("The raster pattern exceeds the pixel or evaluation budget.")]
     BudgetExceeded,
     #[error(transparent)]
@@ -393,13 +396,25 @@ impl RasterPatternBudget {
         &mut self,
         footprint: &Footprint,
     ) -> Result<(), RasterPatternError> {
-        let dimensions = raster_pattern_dimensions(footprint, &AxisAlignedBbox::ONE)?;
+        let dimensions = raster_pattern_samples(footprint, Some(&AxisAlignedBbox::ONE))?
+            .map_or(UVec2::ZERO, |(_, size)| size);
+        // The pinned escape loop can run all 255 iterations at each sample.
+        self.charge(dimensions, 255)
+    }
+
+    fn charge(
+        &mut self,
+        dimensions: UVec2,
+        steps_per_pixel: u64,
+    ) -> Result<(), RasterPatternError> {
         let pixels = dimensions
             .x
             .checked_mul(dimensions.y)
             .ok_or(RasterPatternError::BudgetExceeded)?;
-        // The pinned escape loop can run all 255 iterations at each sample.
-        let steps = (u64::from(pixels) * 255).max(u64::from(dimensions.y));
+        let steps = u64::from(pixels)
+            .checked_mul(steps_per_pixel)
+            .ok_or(RasterPatternError::BudgetExceeded)?
+            .max(u64::from(dimensions.y));
         if pixels > self.max_pixels || steps > self.max_steps {
             return Err(RasterPatternError::BudgetExceeded);
         }
@@ -409,10 +424,10 @@ impl RasterPatternBudget {
     }
 }
 
-fn raster_pattern_dimensions(
+fn raster_pattern_samples(
     footprint: &Footprint,
-    clipping_bounds: &AxisAlignedBbox,
-) -> Result<UVec2, RasterPatternError> {
+    clipping_bounds: Option<&AxisAlignedBbox>,
+) -> Result<Option<(AxisAlignedBbox, UVec2)>, RasterPatternError> {
     let transform = footprint.transform;
     if !transform.is_finite() || !transform.matrix2.determinant().is_finite() {
         return Err(RasterPatternError::InvalidFootprint);
@@ -428,15 +443,188 @@ fn raster_pattern_dimensions(
     if !viewport.start.is_finite() || !viewport.end.is_finite() {
         return Err(RasterPatternError::InvalidFootprint);
     }
-    let size = viewport.intersect(clipping_bounds).size();
+    let bounds = if let Some(clipping_bounds) = clipping_bounds {
+        viewport.intersect(clipping_bounds)
+    } else {
+        viewport
+    };
+    let size = bounds.size();
     if size.x <= 0. || size.y <= 0. {
-        return Ok(UVec2::ZERO);
+        return Ok(None);
     }
     let samples = size * footprint.scale();
     if !samples.is_finite() || samples.max_element() > f64::from(u32::MAX) {
         return Err(RasterPatternError::BudgetExceeded);
     }
-    Ok(samples.as_uvec2())
+    Ok(Some((bounds, samples.as_uvec2())))
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct NoisePatternParameters {
+    pub clip: bool,
+    pub seed: i64,
+    pub scale: f64,
+    pub noise_type: NoiseType,
+    pub domain_warp_type: DomainWarpType,
+    pub domain_warp_amplitude: f64,
+    pub fractal_type: FractalType,
+    pub fractal_octaves: i64,
+    pub fractal_lacunarity: f64,
+    pub fractal_gain: f64,
+    pub fractal_weighted_strength: f64,
+    pub fractal_ping_pong_strength: f64,
+    pub cellular_distance_function: CellularDistanceFunction,
+    pub cellular_return_type: CellularReturnType,
+    pub cellular_jitter: f64,
+}
+
+impl Default for NoisePatternParameters {
+    fn default() -> Self {
+        Self {
+            clip: true,
+            seed: 0,
+            scale: 10.,
+            noise_type: NoiseType::Perlin,
+            domain_warp_type: DomainWarpType::None,
+            domain_warp_amplitude: 100.,
+            fractal_type: FractalType::None,
+            fractal_octaves: 3,
+            fractal_lacunarity: 2.,
+            fractal_gain: 0.5,
+            fractal_weighted_strength: 0.,
+            fractal_ping_pong_strength: 2.,
+            cellular_distance_function: CellularDistanceFunction::Euclidean,
+            cellular_return_type: CellularReturnType::Nearest,
+            cellular_jitter: 1.,
+        }
+    }
+}
+
+pub fn evaluate_noise_pattern_cpu(
+    context: Context<'static>,
+    parameters: NoisePatternParameters,
+    mut budget: RasterPatternBudget,
+) -> Result<Item<Raster<CPU>>, RasterPatternError> {
+    let footprint = context
+        .try_footprint()
+        .ok_or(RasterPatternError::InvalidFootprint)?;
+    let domain = AxisAlignedBbox {
+        start: DVec2::ZERO,
+        end: DVec2::splat(100.),
+    };
+    let Some((bounds, dimensions)) =
+        raster_pattern_samples(footprint, parameters.clip.then_some(&domain))?
+    else {
+        return Ok(Item::default());
+    };
+    let steps = parameters.validate_sampling(&bounds)?;
+    budget.charge(dimensions, steps)?;
+    let result = std::panic::catch_unwind(AssertUnwindSafe(|| parameters.evaluate_source(context)))
+        .map_err(|_| RasterEvaluationError)?;
+    if result
+        .element()
+        .data()
+        .data
+        .iter()
+        .any(|pixel| !pixel.r().is_finite())
+    {
+        return Err(RasterPatternError::InvalidNoiseParameters);
+    }
+    Ok(result)
+}
+
+impl NoisePatternParameters {
+    fn validate_sampling(self, bounds: &AxisAlignedBbox) -> Result<u64, RasterPatternError> {
+        if self.seed < 0
+            || !(1..=10).contains(&self.fractal_octaves)
+            || [
+                self.scale,
+                self.domain_warp_amplitude,
+                self.fractal_lacunarity,
+                self.fractal_gain,
+                self.fractal_weighted_strength,
+                self.fractal_ping_pong_strength,
+                self.cellular_jitter,
+            ]
+            .into_iter()
+            .any(|value| !(value as f32).is_finite())
+        {
+            return Err(RasterPatternError::InvalidNoiseParameters);
+        }
+        if self.noise_type == NoiseType::WhiteNoise {
+            return Ok(2);
+        }
+
+        let noise_fractal = matches!(
+            self.fractal_type,
+            FractalType::FBm | FractalType::Ridged | FractalType::PingPong
+        );
+        let warp = self.domain_warp_type != DomainWarpType::None && self.domain_warp_amplitude > 0.;
+        let warp_fractal = warp
+            && matches!(
+                self.fractal_type,
+                FractalType::DomainWarpProgressive | FractalType::DomainWarpIndependent
+            );
+        let octaves = self.fractal_octaves as i32;
+        let coordinate_scale = if noise_fractal || warp_fractal {
+            // FastNoise Lite increments the narrowed seed once per octave.
+            if (self.seed as i32).checked_add(octaves).is_none() {
+                return Err(RasterPatternError::InvalidNoiseParameters);
+            }
+            f64::from((self.fractal_lacunarity as f32).abs().max(1.)).powi(octaves)
+        } else {
+            1.
+        };
+        let mut coordinate = bounds.start.abs().max(bounds.end.abs()).max_element();
+        if warp {
+            // Cover the simplex/grid displacement and the normalized contributions of all warp octaves.
+            coordinate += 32. * self.domain_warp_amplitude;
+        }
+        let frequency = f64::from(1. / (self.scale as f32).max(f32::EPSILON));
+        // The lattice uses signed integer cells with simplex skew and neighbor offsets.
+        let lattice_limit = f64::from(1_u32 << 30);
+        let sampled_coordinate = coordinate * frequency * coordinate_scale;
+        if !sampled_coordinate.is_finite()
+            || sampled_coordinate > lattice_limit
+            || !(bounds.size().as_vec2().is_finite() && bounds.start.as_vec2().is_finite())
+        {
+            return Err(RasterPatternError::InvalidNoiseParameters);
+        }
+        let noise_steps = match self.noise_type {
+            NoiseType::ValueCubic => 16,
+            NoiseType::Cellular => 9,
+            NoiseType::OpenSimplex2S => 8,
+            _ => 4,
+        } * if noise_fractal { octaves as u64 } else { 1 };
+        let warp_steps = if warp {
+            8 * if warp_fractal { octaves as u64 } else { 1 }
+        } else {
+            0
+        };
+        Ok(noise_steps + warp_steps + 1)
+    }
+
+    fn evaluate_source(self, context: Context<'static>) -> Item<Raster<CPU>> {
+        noise_pattern(
+            context,
+            (),
+            Item::new_from_element(self.clip),
+            Item::new_from_element(self.seed),
+            Item::new_from_element(self.scale),
+            Item::new_from_element(self.noise_type),
+            Item::new_from_element(self.domain_warp_type),
+            Item::new_from_element(self.domain_warp_amplitude),
+            Item::new_from_element(self.fractal_type),
+            Item::new_from_element(self.fractal_octaves),
+            Item::new_from_element(self.fractal_lacunarity),
+            Item::new_from_element(self.fractal_gain),
+            Item::new_from_element(self.fractal_weighted_strength),
+            Item::new_from_element(self.fractal_ping_pong_strength),
+            Item::new_from_element(self.cellular_distance_function),
+            Item::new_from_element(self.cellular_return_type),
+            Item::new_from_element(self.cellular_jitter),
+        )
+    }
 }
 
 pub fn evaluate_flatten_raster(
@@ -1545,6 +1733,145 @@ mod tests {
             assert_eq!(
                 evaluate_mandelbrot_cpu(context(base), smaller),
                 Err(RasterPatternError::BudgetExceeded)
+            );
+        }
+    }
+
+    #[test]
+    fn at_gra_node_169_2_preserves_seed_footprint_noise_and_warp_modes() {
+        use graphite_core_types::context::OwnedContextImpl;
+        use graphite_core_types::list::ATTR_TRANSFORM;
+        use graphite_glam::DAffine2;
+        use std::sync::Arc;
+
+        let footprint = Footprint {
+            resolution: UVec2::new(12, 9),
+            ..Footprint::DEFAULT
+        };
+        let context = |footprint| {
+            Some(Arc::new(
+                OwnedContextImpl::default().with_footprint(footprint),
+            ))
+        };
+        let budget = RasterPatternBudget {
+            max_pixels: 256,
+            max_steps: 16 * 1024,
+        };
+        let original = NoisePatternParameters {
+            seed: 41,
+            ..NoisePatternParameters::default()
+        };
+        for noise_type in [
+            NoiseType::Perlin,
+            NoiseType::OpenSimplex2,
+            NoiseType::OpenSimplex2S,
+            NoiseType::Cellular,
+            NoiseType::ValueCubic,
+            NoiseType::Value,
+            NoiseType::WhiteNoise,
+        ] {
+            let parameters = NoisePatternParameters {
+                noise_type,
+                fractal_type: FractalType::FBm,
+                domain_warp_type: DomainWarpType::BasicGrid,
+                ..original
+            };
+            let actual = evaluate_noise_pattern_cpu(context(footprint), parameters, budget)
+                .expect("bounded noise mode");
+            assert_eq!(actual, parameters.evaluate_source(context(footprint)));
+            assert_eq!(
+                actual,
+                evaluate_noise_pattern_cpu(context(footprint), parameters, budget)
+                    .expect("repeat fixed inputs")
+            );
+            assert_eq!(actual.element().data().data.len(), 108);
+            let changed = NoisePatternParameters {
+                seed: 42,
+                ..parameters
+            };
+            assert_ne!(
+                actual,
+                evaluate_noise_pattern_cpu(context(footprint), changed, budget).expect("new seed")
+            );
+        }
+        let translated = Footprint {
+            transform: DAffine2::from_translation(DVec2::new(5., 4.)),
+            ..footprint
+        };
+        let clipped = evaluate_noise_pattern_cpu(context(translated), original, budget)
+            .expect("clipped footprint");
+        assert_eq!((clipped.element().width, clipped.element().height), (7, 5));
+        assert_eq!(
+            clipped.attribute_cloned_or_default::<DAffine2>(ATTR_TRANSFORM),
+            DAffine2::from_scale(DVec2::new(7., 5.)),
+        );
+        let unclipped = NoisePatternParameters {
+            clip: false,
+            ..original
+        };
+        let outside = evaluate_noise_pattern_cpu(context(translated), unclipped, budget)
+            .expect("unclipped footprint");
+        assert_eq!((outside.element().width, outside.element().height), (12, 9));
+        assert_eq!(outside, unclipped.evaluate_source(context(translated)));
+    }
+
+    #[test]
+    fn at_gra_node_169_2_rejects_unrepresentable_settings_and_excess_sample_work() {
+        use graphite_core_types::context::OwnedContextImpl;
+        use std::sync::Arc;
+
+        let footprint = Footprint {
+            resolution: UVec2::new(4, 3),
+            ..Footprint::DEFAULT
+        };
+        let context = Some(Arc::new(
+            OwnedContextImpl::default().with_footprint(footprint),
+        ));
+        let parameters = NoisePatternParameters::default();
+        let budget = RasterPatternBudget {
+            max_pixels: 12,
+            max_steps: 60,
+        };
+        assert!(evaluate_noise_pattern_cpu(context.clone(), parameters, budget).is_ok());
+        for smaller in [
+            RasterPatternBudget {
+                max_steps: 59,
+                ..budget
+            },
+            RasterPatternBudget {
+                max_pixels: 11,
+                ..budget
+            },
+        ] {
+            assert_eq!(
+                evaluate_noise_pattern_cpu(context.clone(), parameters, smaller),
+                Err(RasterPatternError::BudgetExceeded)
+            );
+        }
+        for invalid in [
+            NoisePatternParameters {
+                scale: f64::NAN,
+                ..parameters
+            },
+            NoisePatternParameters {
+                fractal_octaves: 11,
+                ..parameters
+            },
+            NoisePatternParameters {
+                seed: i64::from(i32::MAX),
+                fractal_type: FractalType::FBm,
+                ..parameters
+            },
+            NoisePatternParameters {
+                scale: 0.,
+                fractal_lacunarity: 100.,
+                fractal_type: FractalType::FBm,
+                ..parameters
+            },
+        ] {
+            assert_eq!(
+                evaluate_noise_pattern_cpu(context.clone(), invalid, budget),
+                Err(RasterPatternError::InvalidNoiseParameters)
             );
         }
     }
