@@ -85,9 +85,9 @@ use graphite_math_nodes::{
 };
 use graphite_raster_nodes::{
     adjustments::{
-        AdjustmentChannel, DesaturateMethod, RedGreenBlueAlpha, black_and_white,
-        brightness_contrast, desaturate, exposure, extract_channel, gamma_correction, invert,
-        levels, make_opaque, posterize, threshold, vibrance,
+        AdjustmentChannel, DesaturateMethod, RedGreenBlue, RedGreenBlueAlpha, black_and_white,
+        brightness_contrast, channel_mixer, desaturate, exposure, extract_channel,
+        gamma_correction, invert, levels, make_opaque, posterize, threshold, vibrance,
     },
     blending_nodes::color_overlay,
     std_nodes::{combine_channels, empty_image},
@@ -1323,6 +1323,7 @@ pub enum GddRasterAdjustmentValue {
     LevelsChannel(AdjustmentChannel),
     DesaturateMethod(DesaturateMethod),
     BlendMode(BlendMode),
+    MixerChannel(RedGreenBlue),
 }
 
 impl GddRasterAdjustmentValue {
@@ -1342,6 +1343,7 @@ impl GddRasterAdjustmentValue {
             TaggedValue::AdjustmentChannel(value) => Some(Self::LevelsChannel(*value)),
             TaggedValue::DesaturateMethod(value) => Some(Self::DesaturateMethod(*value)),
             TaggedValue::BlendMode(value) => Some(Self::BlendMode(*value)),
+            TaggedValue::RedGreenBlue(value) => Some(Self::MixerChannel(*value)),
             _ => None,
         }
     }
@@ -1354,6 +1356,7 @@ impl GddRasterAdjustmentValue {
             (Self::LevelsChannel(first), Self::LevelsChannel(second)) => first == second,
             (Self::DesaturateMethod(first), Self::DesaturateMethod(second)) => first == second,
             (Self::BlendMode(first), Self::BlendMode(second)) => first == second,
+            (Self::MixerChannel(first), Self::MixerChannel(second)) => first == second,
             _ => false,
         }
     }
@@ -1936,41 +1939,78 @@ impl GddGraphNode {
     pub fn visible_raster_adjustment_inputs(
         &self,
     ) -> impl Iterator<Item = &GddRasterAdjustmentInput> {
-        let levels = self.raster_adjustment_inputs.iter().find_map(|input| {
-            let GddRasterAdjustmentValue::LevelsChannel(channel) = input.value else {
-                return None;
+        let inputs = &self.raster_adjustment_inputs;
+        let mut leading_toggle = None;
+        let mut channel_picker = None;
+        let mut visible_parameters = None;
+        for input in inputs {
+            let (start, end) = match input.value {
+                GddRasterAdjustmentValue::LevelsChannel(channel) => {
+                    channel_picker = Some(input);
+                    match channel {
+                        AdjustmentChannel::Rgb => (
+                            levels::ShadowsInput::INDEX,
+                            levels::OutputMaximumsInput::INDEX,
+                        ),
+                        AdjustmentChannel::Red => (
+                            levels::RedShadowsInput::INDEX,
+                            levels::RedOutputMaximumsInput::INDEX,
+                        ),
+                        AdjustmentChannel::Green => (
+                            levels::GreenShadowsInput::INDEX,
+                            levels::GreenOutputMaximumsInput::INDEX,
+                        ),
+                        AdjustmentChannel::Blue => (
+                            levels::BlueShadowsInput::INDEX,
+                            levels::BlueOutputMaximumsInput::INDEX,
+                        ),
+                        AdjustmentChannel::Alpha => (
+                            levels::AlphaShadowsInput::INDEX,
+                            levels::AlphaOutputMaximumsInput::INDEX,
+                        ),
+                    }
+                }
+                GddRasterAdjustmentValue::MixerChannel(channel) => {
+                    leading_toggle = inputs
+                        .iter()
+                        .find(|input| input.index == channel_mixer::MonochromeInput::INDEX);
+                    if leading_toggle.is_some_and(|input| {
+                        matches!(input.value, GddRasterAdjustmentValue::Boolean(true))
+                    }) {
+                        (
+                            channel_mixer::MonochromeRInput::INDEX,
+                            channel_mixer::MonochromeCInput::INDEX,
+                        )
+                    } else {
+                        channel_picker = Some(input);
+                        match channel {
+                            RedGreenBlue::Red => (
+                                channel_mixer::RedRInput::INDEX,
+                                channel_mixer::RedCInput::INDEX,
+                            ),
+                            RedGreenBlue::Green => (
+                                channel_mixer::GreenRInput::INDEX,
+                                channel_mixer::GreenCInput::INDEX,
+                            ),
+                            RedGreenBlue::Blue => (
+                                channel_mixer::BlueRInput::INDEX,
+                                channel_mixer::BlueCInput::INDEX,
+                            ),
+                        }
+                    }
+                }
+                _ => continue,
             };
-            let bounds = match channel {
-                AdjustmentChannel::Rgb => (
-                    levels::ShadowsInput::INDEX,
-                    levels::OutputMaximumsInput::INDEX,
-                ),
-                AdjustmentChannel::Red => (
-                    levels::RedShadowsInput::INDEX,
-                    levels::RedOutputMaximumsInput::INDEX,
-                ),
-                AdjustmentChannel::Green => (
-                    levels::GreenShadowsInput::INDEX,
-                    levels::GreenOutputMaximumsInput::INDEX,
-                ),
-                AdjustmentChannel::Blue => (
-                    levels::BlueShadowsInput::INDEX,
-                    levels::BlueOutputMaximumsInput::INDEX,
-                ),
-                AdjustmentChannel::Alpha => (
-                    levels::AlphaShadowsInput::INDEX,
-                    levels::AlphaOutputMaximumsInput::INDEX,
-                ),
-            };
-            Some((input, bounds.0..=bounds.1))
-        });
-        let channel = levels.as_ref().map(|(input, _)| *input);
-        channel
+            visible_parameters = Some(start..=end);
+            break;
+        }
+        leading_toggle
             .into_iter()
-            .chain(self.raster_adjustment_inputs.iter().filter(move |input| {
-                levels
+            .chain(channel_picker)
+            .chain(inputs.iter().filter(move |input| {
+                visible_parameters
                     .as_ref()
-                    .is_none_or(|(_, range)| range.contains(&input.index))
+                    .is_none_or(|range| range.contains(&input.index))
             }))
     }
 
@@ -8141,6 +8181,10 @@ impl InspectedGddV1 {
             }
             (Boolean(_), Boolean(value)) => TaggedValue::Bool(*value),
             (
+                GddRasterAdjustmentValue::MixerChannel(_),
+                GddRasterAdjustmentValue::MixerChannel(value),
+            ) => TaggedValue::RedGreenBlue(*value),
+            (
                 GddRasterAdjustmentValue::BlendMode(_),
                 GddRasterAdjustmentValue::BlendMode(value),
             ) => TaggedValue::BlendMode(*value),
@@ -11597,6 +11641,7 @@ fn is_saved_raster_adjustment(identifier: &ProtoNodeIdentifier) -> bool {
         make_opaque::IDENTIFIER,
         black_and_white::IDENTIFIER,
         brightness_contrast::IDENTIFIER,
+        channel_mixer::IDENTIFIER,
         color_overlay::IDENTIFIER,
         desaturate::IDENTIFIER,
         exposure::IDENTIFIER,
@@ -11686,6 +11731,16 @@ fn valid_saved_raster_adjustment_parameters(
                 if color.to_gamma_srgb_channels().into_iter().all(f32::is_finite))
                 && matches!(mode.as_value(), Some(TaggedValue::BlendMode(_)))
                 && in_range(opacity, 0., 100.)
+        }
+        [monochrome, weights @ .., channel] if identifier == &channel_mixer::IDENTIFIER => {
+            matches!(monochrome, NodeInput::Value { exposed: false, .. })
+                && matches!(monochrome.as_value(), Some(TaggedValue::Bool(_)))
+                && matches!(channel, NodeInput::Value { exposed: false, .. })
+                && matches!(channel.as_value(), Some(TaggedValue::RedGreenBlue(_)))
+                && weights.len() == 16
+                && weights.iter().all(|input| {
+                    number(input).is_some_and(|value| (value as f32 * 1024.).is_finite())
+                })
         }
         [records @ .., channel] if identifier == &levels::IDENTIFIER => {
             let (groups, extra) = records.as_chunks::<5>();
@@ -17526,14 +17581,7 @@ mod tests {
 
     #[test]
     fn at_gra_node_153_3_renders_saved_levels_records() {
-        let definition = resolve_proto_node_type(levels::IDENTIFIER).expect("pinned Levels");
-        let mut parameters = definition
-            .node_template
-            .inputs
-            .iter()
-            .skip(1)
-            .map(|input| input.as_value().expect("default Levels literal").clone())
-            .collect::<Vec<_>>();
+        let mut parameters = default_raster_adjustment_parameters(levels::IDENTIFIER);
         for (index, value) in [
             (levels::ShadowsInput::INDEX, TaggedValue::Number(9.)),
             (levels::RedMidtonesInput::INDEX, TaggedValue::Number(0.85)),
@@ -17554,6 +17602,56 @@ mod tests {
             *parameters.get_mut(index - 1).expect("pinned Levels index") = value;
         }
         assert_saved_raster_adjustment_parameters([(levels::IDENTIFIER, parameters)]);
+    }
+
+    #[test]
+    fn at_gra_node_146_3_renders_saved_channel_mixer_records() {
+        let mut color = default_raster_adjustment_parameters(channel_mixer::IDENTIFIER);
+        for (index, value) in [
+            (channel_mixer::RedGInput::INDEX, TaggedValue::Number(36.)),
+            (channel_mixer::GreenBInput::INDEX, TaggedValue::Number(-22.)),
+            (channel_mixer::BlueCInput::INDEX, TaggedValue::Number(11.)),
+            (
+                channel_mixer::OutputChannelInput::INDEX,
+                TaggedValue::RedGreenBlue(RedGreenBlue::Blue),
+            ),
+        ] {
+            *color.get_mut(index - 1).expect("pinned mixer index") = value;
+        }
+        let mut monochrome = color.clone();
+        for (index, value) in [
+            (
+                channel_mixer::MonochromeInput::INDEX,
+                TaggedValue::Bool(true),
+            ),
+            (
+                channel_mixer::MonochromeRInput::INDEX,
+                TaggedValue::Number(62.),
+            ),
+            (
+                channel_mixer::MonochromeCInput::INDEX,
+                TaggedValue::Number(-8.),
+            ),
+        ] {
+            *monochrome
+                .get_mut(index - 1)
+                .expect("pinned monochrome index") = value;
+        }
+        assert_saved_raster_adjustment_parameters([
+            (channel_mixer::IDENTIFIER, color),
+            (channel_mixer::IDENTIFIER, monochrome),
+        ]);
+    }
+
+    fn default_raster_adjustment_parameters(identifier: ProtoNodeIdentifier) -> Vec<TaggedValue> {
+        resolve_proto_node_type(identifier)
+            .expect("pinned raster adjustment")
+            .node_template
+            .inputs
+            .iter()
+            .skip(1)
+            .map(|input| input.as_value().expect("pinned adjustment literal").clone())
+            .collect()
     }
 
     #[test]

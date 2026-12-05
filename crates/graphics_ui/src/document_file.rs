@@ -50,7 +50,9 @@ use graphite_resource::ResourceId;
 use graphite_std::{
     application_io::{ExportFormat as RenderFormat, RenderConfig},
     extract_xy::XY,
-    raster_nodes::adjustments::{AdjustmentChannel, DesaturateMethod, RedGreenBlueAlpha},
+    raster_nodes::adjustments::{
+        AdjustmentChannel, DesaturateMethod, RedGreenBlue, RedGreenBlueAlpha,
+    },
     text_nodes::TextAlign,
     transform::Footprint,
     vector_types::vector::style::RenderMode,
@@ -5616,6 +5618,7 @@ impl GraphiteDocumentItem {
                     GddRasterAdjustmentValue::Boolean(_)
                     | GddRasterAdjustmentValue::BlendMode(_)
                     | GddRasterAdjustmentValue::DesaturateMethod(_)
+                    | GddRasterAdjustmentValue::MixerChannel(_)
                     | GddRasterAdjustmentValue::LevelsChannel(_) => continue,
                 };
                 form.raster_adjustment_values
@@ -8020,6 +8023,7 @@ impl GraphiteDocumentItem {
             GddRasterAdjustmentValue::Boolean(_)
             | GddRasterAdjustmentValue::BlendMode(_)
             | GddRasterAdjustmentValue::DesaturateMethod(_)
+            | GddRasterAdjustmentValue::MixerChannel(_)
             | GddRasterAdjustmentValue::LevelsChannel(_) => {
                 return;
             }
@@ -9149,6 +9153,7 @@ impl GraphiteDocumentItem {
                             )
                     }
                     GddRasterAdjustmentValue::LevelsChannel(_)
+                    | GddRasterAdjustmentValue::MixerChannel(_)
                     | GddRasterAdjustmentValue::BlendMode(_)
                     | GddRasterAdjustmentValue::DesaturateMethod(_) => {
                         self.render_raster_adjustment_choice(node, input, window, cx)?
@@ -9222,6 +9227,27 @@ impl GraphiteDocumentItem {
                                     SharedString::from(choice.to_string()),
                                     *choice == current,
                                     GddRasterAdjustmentValue::BlendMode(*choice),
+                                )
+                            })
+                            .collect()
+                    })
+                    .collect(),
+            ),
+            GddRasterAdjustmentValue::MixerChannel(current) => (
+                "Output Channel",
+                "graphite-gdd-mixer-channel",
+                "GRAPHITE-GDD-MIXER-CHANNEL",
+                current.to_string(),
+                RedGreenBlue::list()
+                    .iter()
+                    .map(|group| {
+                        group
+                            .iter()
+                            .map(|(choice, option)| {
+                                (
+                                    SharedString::from(option.label),
+                                    *choice == current,
+                                    GddRasterAdjustmentValue::MixerChannel(*choice),
                                 )
                             })
                             .collect()
@@ -24565,18 +24591,17 @@ mod tests {
         );
     }
 
-    #[gpui::test]
-    async fn at_gra_node_153_workspace_edits_distinct_saved_levels_channels(
-        cx: &mut TestAppContext,
-    ) {
+    async fn raster_adjustment_source_zip(
+        identifier: graphite_core_types::ProtoNodeIdentifier,
+        document_uuid: u64,
+    ) -> Vec<u8> {
         use graphite_document_graph_storage::NoMetadata;
         use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::resolve_proto_node_type;
         use graphite_graph_craft::document::{NodeId, NodeNetwork};
         use graphite_resource::ResourceRegistry;
-        use graphite_std::raster_nodes::adjustments::levels;
 
-        let node = resolve_proto_node_type(levels::IDENTIFIER)
-            .expect("pinned Levels")
+        let node = resolve_proto_node_type(identifier)
+            .expect("pinned raster adjustment")
             .default_node_template()
             .into_parts()
             .0;
@@ -24588,16 +24613,16 @@ mod tests {
             AnyContainer::Memory(MemoryBackend::new()),
             GddV1Layout,
             Default::default(),
-            643,
+            document_uuid,
             "Pinned Graphite".into(),
             "Pinned library".into(),
         )
-        .expect("source Levels");
+        .expect("source raster adjustment");
         let resources = HashMapResourceStorage::new();
         owner
             .commit_from_runtime(&graph, &NoMetadata, &ResourceRegistry::new(), &resources)
-            .expect("save the original Levels controls");
-        let original = owner
+            .expect("save the original adjustment");
+        owner
             .export_to_bytes(
                 ExportFormat::Zip,
                 ExportOptions::default(),
@@ -24605,7 +24630,16 @@ mod tests {
                 None,
             )
             .await
-            .expect("source ZIP");
+            .expect("source ZIP")
+    }
+
+    #[gpui::test]
+    async fn at_gra_node_153_workspace_edits_distinct_saved_levels_channels(
+        cx: &mut TestAppContext,
+    ) {
+        use graphite_std::raster_nodes::adjustments::levels;
+
+        let original = raster_adjustment_source_zip(levels::IDENTIFIER, 643).await;
         let (workspace, window) = native_workspace(cx).await;
         let filesystem = workspace.read_with(window, |workspace, cx| {
             workspace.project().read(cx).fs().clone()
@@ -24703,43 +24737,9 @@ mod tests {
     #[gpui::test]
     async fn at_gra_node_154_workspace_sets_the_saved_desaturate_method(cx: &mut TestAppContext) {
         use graphite_core_types::NodeParameter;
-        use graphite_document_graph_storage::NoMetadata;
-        use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::resolve_proto_node_type;
-        use graphite_graph_craft::document::{NodeId, NodeNetwork};
-        use graphite_resource::ResourceRegistry;
         use graphite_std::raster_nodes::adjustments::desaturate;
 
-        let node = resolve_proto_node_type(desaturate::IDENTIFIER)
-            .expect("pinned Desaturate")
-            .default_node_template()
-            .into_parts()
-            .0;
-        let graph = NodeNetwork {
-            nodes: [(NodeId(5), node)].into_iter().collect(),
-            ..Default::default()
-        };
-        let mut owner = GddV1::create_in(
-            AnyContainer::Memory(MemoryBackend::new()),
-            GddV1Layout,
-            Default::default(),
-            644,
-            "Pinned Graphite".into(),
-            "Pinned library".into(),
-        )
-        .expect("source Desaturate");
-        let resources = HashMapResourceStorage::new();
-        owner
-            .commit_from_runtime(&graph, &NoMetadata, &ResourceRegistry::new(), &resources)
-            .expect("save the original Desaturate method");
-        let original = owner
-            .export_to_bytes(
-                ExportFormat::Zip,
-                ExportOptions::default(),
-                &resources,
-                None,
-            )
-            .await
-            .expect("source ZIP");
+        let original = raster_adjustment_source_zip(desaturate::IDENTIFIER, 644).await;
         let (workspace, window) = native_workspace(cx).await;
         let filesystem = workspace.read_with(window, |workspace, cx| {
             workspace.project().read(cx).fs().clone()
@@ -24774,6 +24774,103 @@ mod tests {
             if method.index == desaturate::MethodInput::INDEX
                 && matches!(method.value,
                     GddRasterAdjustmentValue::DesaturateMethod(DesaturateMethod::LightnessHsl))));
+        assert_eq!(
+            filesystem.load_bytes(&path).await.expect("original ZIP"),
+            original
+        );
+    }
+
+    #[gpui::test]
+    async fn at_gra_node_146_workspace_edits_saved_channel_mixer_records(cx: &mut TestAppContext) {
+        use graphite_std::raster_nodes::adjustments::channel_mixer;
+
+        let original = raster_adjustment_source_zip(channel_mixer::IDENTIFIER, 645).await;
+        let (workspace, window) = native_workspace(cx).await;
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let path = PathBuf::from("/project/channel-mixer.gdd.zip");
+        filesystem
+            .write(&path, &original)
+            .await
+            .expect("source Channel Mixer document");
+        workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(path.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open source");
+        choose_copy_node(window, "GRAPHITE-GDD-NODE-COPY-ITEM-0");
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        click(window, "GRAPHITE-GDD-MIXER-CHANNEL");
+        click(window, "GRAPHITE-GDD-MIXER-CHANNEL-BLUE");
+        let edit_parameter = |window: &mut gpui::VisualTestContext, field, apply, value: &str| {
+            click(window, field);
+            window.dispatch_action(editor::actions::SelectAll);
+            window.simulate_input(value);
+            window.run_until_parked();
+            paint(window);
+            click(window, apply);
+        };
+        edit_parameter(
+            window,
+            "GRAPHITE-GDD-RASTER-ADJUSTMENT-INPUT-17",
+            "GRAPHITE-GDD-APPLY-RASTER-ADJUSTMENT-INPUT-17",
+            "11",
+        );
+        click(window, "GRAPHITE-GDD-RASTER-ADJUSTMENT-INPUT-1");
+        assert!(window.debug_bounds("GRAPHITE-GDD-MIXER-CHANNEL").is_none());
+        assert!(
+            window
+                .debug_bounds("GRAPHITE-GDD-RASTER-ADJUSTMENT-INPUT-17")
+                .is_none()
+        );
+        edit_parameter(
+            window,
+            "GRAPHITE-GDD-RASTER-ADJUSTMENT-INPUT-2",
+            "GRAPHITE-GDD-APPLY-RASTER-ADJUSTMENT-INPUT-2",
+            "62",
+        );
+        let edited_path = PathBuf::from("/project/edited-channel-mixer.gdd");
+        click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+        window.simulate_new_path_selection(|_| Some(edited_path.clone()));
+        window.run_until_parked();
+        let saved = read_graphite_folder(filesystem.as_ref(), &edited_path)
+            .await
+            .expect("reopen edited Channel Mixer");
+        let nodes = saved.graph_nodes().await.expect("saved graph");
+        let [mixer] = nodes.as_slice() else {
+            panic!("reopened Channel Mixer");
+        };
+        let parameters = mixer.raster_adjustment_inputs();
+        assert_eq!(parameters.len(), 18);
+        let find = |index| {
+            &parameters
+                .iter()
+                .find(|input| input.index == index)
+                .expect("saved mixer parameter")
+                .value
+        };
+        assert!(matches!(find(1), GddRasterAdjustmentValue::Boolean(true)));
+        assert!(matches!(
+            find(2),
+            GddRasterAdjustmentValue::Scalar(GddNumericValue::Number(62.))
+        ));
+        assert!(matches!(
+            find(17),
+            GddRasterAdjustmentValue::Scalar(GddNumericValue::Number(11.))
+        ));
+        assert!(matches!(
+            find(18),
+            GddRasterAdjustmentValue::MixerChannel(RedGreenBlue::Blue)
+        ));
+        assert_eq!(
+            mixer
+                .visible_raster_adjustment_inputs()
+                .map(|input| input.index)
+                .collect::<Vec<_>>(),
+            [1, 2, 3, 4, 5],
+        );
         assert_eq!(
             filesystem.load_bytes(&path).await.expect("original ZIP"),
             original
