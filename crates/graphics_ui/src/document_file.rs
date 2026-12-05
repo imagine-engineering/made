@@ -98,6 +98,8 @@ actions!(
         CancelArtboardCanvasPan,
         /// Cancels the current Artboard gesture on the Canvas.
         CancelArtboardCanvasEdit,
+        /// Cancels a transfer curve point drag in Graphite properties.
+        CancelTransferCurveDrag,
         /// Toggles snapping for the active Graphite Canvas.
         ToggleCanvasSnapping,
         /// Toggles the document grid for the active Graphite Canvas.
@@ -111,6 +113,11 @@ actions!(
 
 pub(crate) fn init(cx: &mut App) {
     workspace::register_project_item::<GraphiteDocumentItem>(cx);
+    cx.bind_keys([gpui::KeyBinding::new(
+        "escape",
+        CancelTransferCurveDrag,
+        Some("GraphiteTransferCurveDrag"),
+    )]);
     cx.observe_new(|workspace: &mut Workspace, _, _cx| {
         workspace.register_action(|workspace, _: &OpenGraphiteFolder, window, cx| {
             open_graphite_folder(workspace, window, cx);
@@ -867,6 +874,14 @@ pub(crate) struct GraphiteDocumentItem {
     node_catalog: NodeCatalogPanel,
     node_copy: NodeCopyPanel,
     node_insert: Option<NodeInsertForm>,
+    transfer_curve_drag: Option<PendingTransferCurveDrag>,
+}
+
+struct PendingTransferCurveDrag {
+    index: usize,
+    field: EntityId,
+    bounds: gpui::Bounds<gpui::Pixels>,
+    drag: crate::tools::TransferCurveDrag,
 }
 
 struct SavedSceneCanvas {
@@ -2512,6 +2527,7 @@ impl GraphiteDocumentItem {
             node_catalog: NodeCatalogPanel::Closed,
             node_copy: NodeCopyPanel::Closed,
             node_insert: None,
+            transfer_curve_drag: None,
         }
     }
 
@@ -10366,6 +10382,13 @@ impl GraphiteDocumentItem {
         let bounds = Rc::new(Cell::new(None));
         let left_bounds = bounds.clone();
         let right_bounds = bounds.clone();
+        let press_bounds = bounds.clone();
+        let control = cx.weak_entity();
+        let points = self
+            .transfer_curve_drag
+            .as_ref()
+            .filter(|pending| pending.index == index && pending.field == field)
+            .map_or(points, |pending| pending.drag.points());
         div()
             .id(selector.clone())
             .debug_selector(move || selector.clone())
@@ -10378,6 +10401,21 @@ impl GraphiteDocumentItem {
             .border_color(cx.theme().colors().border)
             .when(editable, |plot| {
                 plot.cursor(gpui::CursorStyle::Crosshair)
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(move |item, event: &gpui::MouseDownEvent, window, cx| {
+                            if let Some(bounds) = press_bounds.get() {
+                                item.begin_transfer_curve_drag(
+                                    index,
+                                    field,
+                                    bounds,
+                                    event.position,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }),
+                    )
                     .on_click(
                         cx.listener(move |item, event: &gpui::ClickEvent, window, cx| {
                             if let Some(bounds) = left_bounds.get() {
@@ -10408,7 +10446,46 @@ impl GraphiteDocumentItem {
                         }),
                     )
             })
-            .child(crate::tools::transfer_curve_plot(points, bounds, cx))
+            .child(crate::tools::transfer_curve_plot(
+                points,
+                bounds,
+                move |bounds, window| {
+                    if editable {
+                        Self::capture_transfer_curve_drag(control, field, bounds, window);
+                    }
+                },
+                cx,
+            ))
+    }
+
+    fn transfer_curve_input(
+        &self,
+        index: usize,
+        field: EntityId,
+        cx: &App,
+    ) -> Option<(&GddGraphNode, &[DVec2])> {
+        let NodeCopyPanel::Ready(form) = &self.node_copy else {
+            return None;
+        };
+        let model = self.model.read(cx);
+        if self.copy_task.is_some()
+            || model.working.is_none()
+            || !Arc::ptr_eq(&model.revision, &form.revision)
+            || form.raster_adjustment_field(index).map(Entity::entity_id) != Some(field)
+        {
+            return None;
+        }
+        let node = form.selected_node()?;
+        let GddRasterAdjustmentInput {
+            value: GddRasterAdjustmentValue::CurvePoints(points),
+            ..
+        } = node
+            .visible_raster_adjustment_inputs()
+            .find(|input| input.index == index && input.enabled)?
+        else {
+            return None;
+        };
+        Some((node, points.as_slice()))
     }
 
     fn edit_transfer_curve_at(
@@ -10420,43 +10497,149 @@ impl GraphiteDocumentItem {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let NodeCopyPanel::Ready(form) = &self.node_copy else {
-            return;
-        };
-        let model = self.model.read(cx);
-        if self.copy_task.is_some()
-            || model.working.is_none()
-            || !Arc::ptr_eq(&model.revision, &form.revision)
-            || form.raster_adjustment_field(index).map(Entity::entity_id) != Some(field)
-        {
-            return;
-        }
-        let Some(node) = form.selected_node() else {
-            return;
-        };
-        let Some(GddRasterAdjustmentInput {
-            value: GddRasterAdjustmentValue::CurvePoints(points),
-            ..
-        }) = node
-            .visible_raster_adjustment_inputs()
-            .find(|input| input.index == index && input.enabled)
-        else {
+        let Some((_, points)) = self.transfer_curve_input(index, field, cx) else {
             return;
         };
         if let Some(points) = crate::tools::transfer_curve_click(points, bounds, position, button) {
-            self.focus_handle.focus(window, cx);
-            self.apply_graph_edit(
-                GraphiteCopy::EditNode {
-                    node: Box::new(node.clone()),
-                    change: NodeCopyChange::RasterAdjustmentInput(
-                        index,
-                        GddRasterAdjustmentValue::CurvePoints(points),
-                    ),
-                },
-                window,
-                cx,
-            );
+            self.commit_transfer_curve(index, field, points, window, cx);
         }
+    }
+
+    fn commit_transfer_curve(
+        &mut self,
+        index: usize,
+        field: EntityId,
+        points: Vec<DVec2>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((node, _)) = self.transfer_curve_input(index, field, cx) else {
+            return;
+        };
+        let node = Box::new(node.clone());
+        self.focus_handle.focus(window, cx);
+        self.apply_graph_edit(
+            GraphiteCopy::EditNode {
+                node,
+                change: NodeCopyChange::RasterAdjustmentInput(
+                    index,
+                    GddRasterAdjustmentValue::CurvePoints(points),
+                ),
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn begin_transfer_curve_drag(
+        &mut self,
+        index: usize,
+        field: EntityId,
+        bounds: gpui::Bounds<gpui::Pixels>,
+        position: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((_, points)) = self.transfer_curve_input(index, field, cx)
+            && let Some(drag) = crate::tools::TransferCurveDrag::start(points, bounds, position)
+        {
+            self.transfer_curve_drag = Some(PendingTransferCurveDrag {
+                index,
+                field,
+                bounds,
+                drag,
+            });
+            self.focus_handle.focus(window, cx);
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
+    fn cancel_transfer_curve_drag(&mut self, cx: &mut Context<Self>) -> bool {
+        let cancelled = self.transfer_curve_drag.take().is_some();
+        if cancelled {
+            cx.notify();
+        }
+        cancelled
+    }
+
+    fn capture_transfer_curve_drag(
+        control: WeakEntity<Self>,
+        field: EntityId,
+        bounds: gpui::Bounds<gpui::Pixels>,
+        window: &mut Window,
+    ) {
+        let moving = control.clone();
+        window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, _, cx| {
+            if phase == gpui::DispatchPhase::Capture
+                && let Err(error) = moving.update(cx, |item, cx| {
+                    let Some(pending) = item
+                        .transfer_curve_drag
+                        .as_ref()
+                        .filter(|pending| pending.field == field)
+                    else {
+                        return;
+                    };
+                    if event.pressed_button != Some(gpui::MouseButton::Left)
+                        || pending.bounds != bounds
+                        || item
+                            .transfer_curve_input(pending.index, field, cx)
+                            .is_none()
+                    {
+                        item.cancel_transfer_curve_drag(cx);
+                        return;
+                    }
+                    if let Some(pending) = item.transfer_curve_drag.as_mut()
+                        && pending.drag.update(bounds, event.position)
+                    {
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                })
+            {
+                log::debug!("Graphite curve closed while moving a point: {error:#}");
+            }
+        });
+        let release = control.clone();
+        window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, window, cx| {
+            if phase == gpui::DispatchPhase::Capture
+                && event.button == gpui::MouseButton::Left
+                && let Err(error) = release.update(cx, |item, cx| {
+                    let Some(pending) = item
+                        .transfer_curve_drag
+                        .take_if(|pending| pending.field == field)
+                    else {
+                        return;
+                    };
+                    if pending.bounds == bounds
+                        && let Some(points) = pending.drag.finish()
+                    {
+                        item.commit_transfer_curve(pending.index, field, points, window, cx);
+                    }
+                    cx.notify();
+                    cx.stop_propagation();
+                })
+            {
+                log::debug!("Graphite curve closed before the point was released: {error:#}");
+            }
+        });
+        window.on_mouse_event(move |event: &gpui::MouseDownEvent, phase, _, cx| {
+            if phase == gpui::DispatchPhase::Capture
+                && event.button == gpui::MouseButton::Right
+                && let Err(error) = control.update(cx, |item, cx| {
+                    if item
+                        .transfer_curve_drag
+                        .as_ref()
+                        .is_some_and(|pending| pending.field == field)
+                        && item.cancel_transfer_curve_drag(cx)
+                    {
+                        cx.stop_propagation();
+                    }
+                })
+            {
+                log::debug!("Graphite curve closed before cancellation: {error:#}");
+            }
+        });
     }
 
     fn render_raster_adjustment_choice(
@@ -13389,6 +13572,7 @@ impl EventEmitter<ItemEvent> for GraphiteDocumentItem {}
 impl Item for GraphiteDocumentItem {
     fn deactivated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.finish_scene_pan(true, window, cx);
+        self.cancel_transfer_curve_drag(cx);
     }
 
     type Event = ItemEvent;
@@ -13520,6 +13704,9 @@ impl Render for GraphiteDocumentItem {
                     "GraphiteGdd GraphiteCanvas GraphiteCanvasArtboardEdit"
                 }
                 Some(_) => "GraphiteGdd GraphiteCanvas",
+                None if self.transfer_curve_drag.is_some() => {
+                    "GraphiteGdd GraphiteTransferCurveDrag"
+                }
                 _ => "GraphiteGdd",
             })
             .on_modifiers_changed(cx.listener(
@@ -13602,6 +13789,13 @@ impl Render for GraphiteDocumentItem {
                     }
                 }),
             )
+            .on_action(cx.listener(|item, _: &CancelTransferCurveDrag, _, cx| {
+                if item.cancel_transfer_curve_drag(cx) {
+                    cx.stop_propagation();
+                } else {
+                    cx.propagate();
+                }
+            }))
             .on_action(cx.listener(|item, _: &editor::actions::Undo, window, cx| {
                 item.route_working_history(GddHistoryDirection::Undo, window, cx);
             }))
@@ -26862,6 +27056,52 @@ mod tests {
             (middle.x - 0.5).abs() < 0.025 && middle.y > 0.75,
             "{middle:?}"
         );
+
+        let begin = position(window);
+        let destination = begin + gpui::point(px(24.), px(13.));
+        let move_point = |window: &mut gpui::VisualTestContext| {
+            window.simulate_mouse_down(begin, gpui::MouseButton::Left, Default::default());
+            paint(window);
+            window.simulate_mouse_move(destination, gpui::MouseButton::Left, Default::default());
+            window.run_until_parked();
+            paint(window);
+            item.read_with(window, |item, _| {
+                let draft = item
+                    .transfer_curve_drag
+                    .as_ref()
+                    .expect("active Curves draft");
+                let point = draft
+                    .drag
+                    .points()
+                    .get(1)
+                    .expect("moving the interior point");
+                assert!(point.x > 0.65 && point.y < middle.y, "{point:?}");
+            });
+        };
+        let revision = item.read_with(window, |item, cx| item.model.read(cx).revision.clone());
+        move_point(window);
+        assert_eq!(points(window), edited);
+        window.simulate_keystrokes("escape");
+        window.simulate_mouse_up(destination, gpui::MouseButton::Left, Default::default());
+        window.run_until_parked();
+        paint(window);
+        assert_eq!(points(window), edited);
+        item.read_with(window, |item, cx| {
+            assert!(item.transfer_curve_drag.is_none());
+            assert!(Arc::ptr_eq(&item.model.read(cx).revision, &revision));
+        });
+
+        move_point(window);
+        window.simulate_mouse_up(destination, gpui::MouseButton::Left, Default::default());
+        window.run_until_parked();
+        paint(window);
+        let moved = points(window);
+        assert_eq!(moved.len(), edited.len());
+        assert!(moved[1].x > 0.65 && moved[1].y < middle.y, "{moved:?}");
+        window.dispatch_action(editor::actions::Undo);
+        window.run_until_parked();
+        paint(window);
+        assert_eq!(points(window), edited);
 
         let remove = position(window);
         window.update(|window, cx| {
