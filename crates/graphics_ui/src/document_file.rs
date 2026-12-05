@@ -10380,7 +10380,6 @@ impl GraphiteDocumentItem {
     ) -> gpui::Stateful<gpui::Div> {
         let selector = format!("GRAPHITE-GDD-TRANSFER-CURVE-{index}");
         let bounds = Rc::new(Cell::new(None));
-        let left_bounds = bounds.clone();
         let right_bounds = bounds.clone();
         let press_bounds = bounds.clone();
         let control = cx.weak_entity();
@@ -10416,29 +10415,14 @@ impl GraphiteDocumentItem {
                             }
                         }),
                     )
-                    .on_click(
-                        cx.listener(move |item, event: &gpui::ClickEvent, window, cx| {
-                            if let Some(bounds) = left_bounds.get() {
-                                item.edit_transfer_curve_at(
-                                    index,
-                                    field,
-                                    (bounds, event.position()),
-                                    gpui::MouseButton::Left,
-                                    window,
-                                    cx,
-                                );
-                            }
-                        }),
-                    )
                     .on_mouse_down(
                         gpui::MouseButton::Right,
                         cx.listener(move |item, event: &gpui::MouseDownEvent, window, cx| {
                             if let Some(bounds) = right_bounds.get() {
-                                item.edit_transfer_curve_at(
+                                item.remove_transfer_curve_point(
                                     index,
                                     field,
                                     (bounds, event.position),
-                                    gpui::MouseButton::Right,
                                     window,
                                     cx,
                                 );
@@ -10488,19 +10472,18 @@ impl GraphiteDocumentItem {
         Some((node, points.as_slice()))
     }
 
-    fn edit_transfer_curve_at(
+    fn remove_transfer_curve_point(
         &mut self,
         index: usize,
         field: EntityId,
         (bounds, position): (gpui::Bounds<gpui::Pixels>, gpui::Point<gpui::Pixels>),
-        button: gpui::MouseButton,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some((_, points)) = self.transfer_curve_input(index, field, cx) else {
             return;
         };
-        if let Some(points) = crate::tools::transfer_curve_click(points, bounds, position, button) {
+        if let Some(points) = crate::tools::remove_transfer_curve_point(points, bounds, position) {
             self.commit_transfer_curve(index, field, points, window, cx);
         }
     }
@@ -27024,6 +27007,45 @@ mod tests {
         assert!(window.debug_bounds(plot).is_none());
         item.read_with(window, |item, cx| assert!(!item.is_dirty(cx)));
         click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        let insert = position(window);
+        let dragged_insert = insert + gpui::point(px(24.), px(12.));
+        let insert_draft = |window: &mut gpui::VisualTestContext| {
+            window.simulate_mouse_down(insert, gpui::MouseButton::Left, Default::default());
+            paint(window);
+            window.simulate_mouse_move(dragged_insert, gpui::MouseButton::Left, Default::default());
+            window.run_until_parked();
+            paint(window);
+            item.read_with(window, |item, cx| {
+                let draft = item.transfer_curve_drag.as_ref().expect("new draft point");
+                let [first, point, last] = draft.drag.points() else {
+                    panic!("three points in the draft");
+                };
+                assert_eq!((*first, *last), (DVec2::ZERO, DVec2::ONE));
+                assert!(
+                    point.x > 0.65 && (0.65..0.75).contains(&point.y),
+                    "{point:?}"
+                );
+                assert!(!item.is_dirty(cx));
+            });
+        };
+        insert_draft(window);
+        window.simulate_keystrokes("escape");
+        window.simulate_mouse_up(dragged_insert, gpui::MouseButton::Left, Default::default());
+        window.run_until_parked();
+        paint(window);
+        item.read_with(window, |item, cx| {
+            assert!(item.transfer_curve_drag.is_none());
+            assert!(!item.is_dirty(cx));
+        });
+
+        insert_draft(window);
+        window.simulate_mouse_up(dragged_insert, gpui::MouseButton::Left, Default::default());
+        window.run_until_parked();
+        paint(window);
+        item.read_with(window, |item, cx| assert!(item.is_dirty(cx)));
+        window.dispatch_action(editor::actions::Undo);
+        window.run_until_parked();
+        paint(window);
         let insert = position(window);
         window.simulate_click(insert, Default::default());
         window.run_until_parked();
