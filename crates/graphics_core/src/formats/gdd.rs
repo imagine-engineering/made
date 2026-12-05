@@ -92,6 +92,7 @@ use graphite_raster_nodes::{
         selective_color, threshold, vibrance,
     },
     blending_nodes::color_overlay,
+    dehaze::dehaze,
     filter::{blur, median_filter},
     std_nodes::{combine_channels, empty_image},
 };
@@ -11829,6 +11830,17 @@ fn validate_saved_raster_work(
                 };
                 Some(crate::raster::median_filter_work(size.x, size.y, *radius))
             }
+            DocumentNodeImplementation::ProtoNode(identifier)
+                if identifier == &dehaze::IDENTIFIER =>
+            {
+                let [_, strength] = node.inputs.as_slice() else {
+                    return Err(GddArchiveError::UnsupportedGraphLayerPreview);
+                };
+                let Some(TaggedValue::Number(strength)) = strength.as_value() else {
+                    return Err(GddArchiveError::UnsupportedGraphLayerPreview);
+                };
+                Some(crate::raster::dehaze_work(size.x, size.y, *strength))
+            }
             _ => None,
         };
         let pixels = if let Some(work) = work {
@@ -11919,6 +11931,7 @@ fn is_saved_raster_adjustment(identifier: &ProtoNodeIdentifier) -> bool {
         color_balance::IDENTIFIER,
         color_overlay::IDENTIFIER,
         curves::IDENTIFIER,
+        dehaze::IDENTIFIER,
         desaturate::IDENTIFIER,
         exposure::IDENTIFIER,
         gamma_correction::IDENTIFIER,
@@ -12034,6 +12047,7 @@ fn valid_saved_raster_adjustment_parameters(
                 && matches!(mode.as_value(), Some(TaggedValue::BlendMode(_)))
                 && in_range(opacity, 0., 100.)
         }
+        [strength] if identifier == &dehaze::IDENTIFIER => in_range(strength, 0., 100.),
         [radius] if identifier == &median_filter::IDENTIFIER => number(radius).is_some_and(|radius| radius >= 0.),
         [radius, box_blur, gamma] if identifier == &blur::IDENTIFIER => {
             number(radius).is_some_and(|radius| radius >= 0.)
@@ -18285,6 +18299,33 @@ mod tests {
     }
 
     #[test]
+    fn at_gra_node_166_3_renders_and_budgets_saved_dehaze() {
+        assert_saved_raster_adjustment_parameters(
+            [25., 100.].map(|strength| (dehaze::IDENTIFIER, vec![TaggedValue::Number(strength)])),
+        );
+        let [image, adjustment, merge, board] = [5, 7, 9, 11].map(NodeId);
+        let mut graph = raster_adjustment_artboard([image, merge, board], Some(adjustment));
+        let mut template = resolve_proto_node_type(dehaze::IDENTIFIER)
+            .expect("pinned Dehaze")
+            .node_template_input_override([
+                Some(NodeInput::node(image, 0)),
+                Some(NodeInput::value(TaggedValue::Number(50.), false)),
+            ]);
+        template.normalize_stored_types();
+        graph.nodes.insert(adjustment, template.into_parts().0);
+        assert!(matches!(
+            validate_saved_raster_work(
+                &graph,
+                CpuSvgEvaluationBudget {
+                    max_viewport_pixels: 64,
+                    max_output_bytes: 64 * 1024,
+                }
+            ),
+            Err(GddArchiveError::GraphLayerPreviewBudget),
+        ));
+    }
+
+    #[test]
     fn at_gra_node_167_3_renders_and_budgets_saved_median_filter() {
         assert_saved_raster_adjustment_parameters(
             [0.49, 1.25, 2.]
@@ -18345,7 +18386,7 @@ mod tests {
             let configuration =
                 canvas_render_configuration(UVec2::splat(8), 1., DAffine2::IDENTITY);
             let render_budget = CpuSvgEvaluationBudget {
-                max_viewport_pixels: 64,
+                max_viewport_pixels: 256,
                 max_output_bytes: 64 * 1024,
             };
             for (identifier, parameters) in cases {

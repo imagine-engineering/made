@@ -25562,18 +25562,45 @@ mod tests {
 
     #[gpui::test]
     async fn at_gra_node_167_workspace_edits_saved_median_filter_radius(cx: &mut TestAppContext) {
-        use graphite_std::raster_nodes::filter::median_filter;
+        assert_workspace_edits_saved_raster_filter_number(
+            cx,
+            graphite_std::raster_nodes::filter::median_filter::IDENTIFIER,
+            652,
+            "1.25",
+            1.25,
+        )
+        .await;
+    }
 
-        let original = raster_adjustment_source_zip(median_filter::IDENTIFIER, 652).await;
+    #[gpui::test]
+    async fn at_gra_node_166_workspace_edits_saved_dehaze_strength(cx: &mut TestAppContext) {
+        assert_workspace_edits_saved_raster_filter_number(
+            cx,
+            graphite_std::raster_nodes::dehaze::dehaze::IDENTIFIER,
+            653,
+            "35",
+            35.,
+        )
+        .await;
+    }
+
+    async fn assert_workspace_edits_saved_raster_filter_number(
+        cx: &mut TestAppContext,
+        identifier: graphite_core_types::ProtoNodeIdentifier,
+        document_uuid: u64,
+        entered_value: &str,
+        expected_value: f64,
+    ) {
+        let original = raster_adjustment_source_zip(identifier, document_uuid).await;
         let (workspace, window) = native_workspace(cx).await;
         let filesystem = workspace.read_with(window, |workspace, cx| {
             workspace.project().read(cx).fs().clone()
         });
-        let path = PathBuf::from("/project/median-filter.gdd.zip");
+        let path = PathBuf::from("/project/raster-filter.gdd.zip");
         filesystem
             .write(&path, &original)
             .await
-            .expect("source Median Filter document");
+            .expect("source raster filter document");
         workspace
             .update_in(window, |workspace, window, cx| {
                 workspace.open_abs_path(path.clone(), Default::default(), window, cx)
@@ -25584,27 +25611,27 @@ mod tests {
         click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
         click(window, "GRAPHITE-GDD-RASTER-ADJUSTMENT-INPUT-1");
         window.dispatch_action(editor::actions::SelectAll);
-        window.simulate_input("1.25");
+        window.simulate_input(entered_value);
         window.run_until_parked();
         paint(window);
         click(window, "GRAPHITE-GDD-APPLY-RASTER-ADJUSTMENT-INPUT-1");
-        let edited_path = PathBuf::from("/project/edited-median-filter.gdd");
+        let edited_path = PathBuf::from("/project/edited-raster-filter.gdd");
         click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
         window.simulate_new_path_selection(|_| Some(edited_path.clone()));
         window.run_until_parked();
         let saved = read_graphite_folder(filesystem.as_ref(), &edited_path)
             .await
-            .expect("reopen edited Median Filter");
+            .expect("reopen edited raster filter");
         let nodes = saved.graph_nodes().await.expect("saved graph");
         let [node] = nodes.as_slice() else {
-            panic!("reopened Median Filter");
+            panic!("reopened raster filter");
         };
-        let [radius] = node.raster_adjustment_inputs() else {
-            panic!("reopened Median Filter parameters");
+        let [parameter] = node.raster_adjustment_inputs() else {
+            panic!("reopened raster filter parameters");
         };
         assert!(matches!(
-            radius.value,
-            GddRasterAdjustmentValue::Scalar(GddNumericValue::Number(1.25))
+            parameter.value,
+            GddRasterAdjustmentValue::Scalar(GddNumericValue::Number(value)) if value == expected_value
         ));
         assert_eq!(
             filesystem.load_bytes(&path).await.expect("original ZIP"),

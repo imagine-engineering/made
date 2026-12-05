@@ -10,6 +10,7 @@ use graphite_core_types::{
 use graphite_raster_nodes::adjustments::{
     ExtractChannelNode, ExtractChannelNodeMapped, RedGreenBlueAlpha,
 };
+use graphite_raster_nodes::dehaze::{DehazeNode, DehazeNodeMapped};
 use graphite_raster_nodes::filter::{
     BlurNode, BlurNodeMapped, MedianFilterNode, MedianFilterNodeMapped,
 };
@@ -39,6 +40,8 @@ pub struct RasterFilterBudget {
 pub enum RasterFilterError {
     #[error("Enter a finite, nonnegative filter radius.")]
     InvalidRadius,
+    #[error("Enter a dehaze strength between 0% and 100%.")]
+    InvalidStrength,
     #[error("The raster data does not match its image dimensions.")]
     InvalidImage,
     #[error("The filter exceeds the raster memory or work budget.")]
@@ -84,14 +87,8 @@ pub fn evaluate_blur_cpu_list(
     } else {
         lengths.into_iter().max().unwrap_or_default()
     };
-    let frame_bytes = (frames as u64)
-        .checked_mul(std::mem::size_of::<Item<Raster<CPU>>>() as u64)
-        .ok_or(RasterFilterError::BudgetExceeded)?;
     let mut remaining = budget;
-    remaining.charge(RasterFilterWork {
-        bytes: frame_bytes,
-        samples: 0,
-    })?;
+    remaining.charge_frame_slots(frames)?;
     // The pinned mapped node repeats a short list's final item for the remaining frames.
     for frame in 0..frames {
         let [image_index, radius_index, box_index, _] = lengths.map(|length| frame.min(length - 1));
@@ -118,6 +115,13 @@ pub fn evaluate_blur_cpu_list(
 }
 
 impl RasterFilterBudget {
+    fn charge_frame_slots(&mut self, frames: usize) -> Result<(), RasterFilterError> {
+        let bytes = (frames as u64)
+            .checked_mul(std::mem::size_of::<Item<Raster<CPU>>>() as u64)
+            .ok_or(RasterFilterError::BudgetExceeded)?;
+        self.charge(RasterFilterWork { bytes, samples: 0 })
+    }
+
     fn charge(&mut self, work: RasterFilterWork) -> Result<(), RasterFilterError> {
         if work.bytes > self.max_bytes || work.samples > self.max_samples {
             return Err(RasterFilterError::BudgetExceeded);
@@ -206,35 +210,46 @@ pub fn evaluate_median_filter_cpu(
 pub fn evaluate_median_filter_cpu_list(
     images: List<Raster<CPU>>,
     radii: List<f64>,
-    mut budget: RasterFilterBudget,
+    budget: RasterFilterBudget,
 ) -> Result<List<Raster<CPU>>, RasterFilterError> {
-    if images.is_empty() || radii.is_empty() {
-        return Ok(List::new());
-    }
-    let frames = images.len().max(radii.len());
-    let frame_bytes = (frames as u64)
-        .checked_mul(std::mem::size_of::<Item<Raster<CPU>>>() as u64)
-        .ok_or(RasterFilterError::BudgetExceeded)?;
-    budget.charge(RasterFilterWork {
-        bytes: frame_bytes,
-        samples: 0,
-    })?;
-    for frame in 0..frames {
-        let image = images
-            .element(frame.min(images.len() - 1))
-            .ok_or(RasterFilterError::InvalidImage)?;
-        let radius = *radii
-            .element(frame.min(radii.len() - 1))
-            .ok_or(RasterFilterError::InvalidRadius)?;
-        let (width, height) = filter_image_dimensions(image)?;
-        budget.charge(median_filter_work(width, height, radius)?)?;
-    }
+    validate_mapped_raster_filter(
+        &images,
+        &radii,
+        budget,
+        RasterFilterError::InvalidRadius,
+        median_filter_work,
+    )?;
     let node = MedianFilterNodeMapped::new(
         FutureWrapperNode::new(ClonedNode::new(images)),
         FutureWrapperNode::new(ClonedNode::new(radii)),
     );
     futures::executor::block_on(AssertUnwindSafe(node.eval(())).catch_unwind())
         .map_err(|_| RasterFilterError::Evaluation(RasterEvaluationError))
+}
+
+fn validate_mapped_raster_filter(
+    images: &List<Raster<CPU>>,
+    parameters: &List<f64>,
+    mut budget: RasterFilterBudget,
+    invalid_parameter: RasterFilterError,
+    work: impl Fn(u32, u32, f64) -> Result<RasterFilterWork, RasterFilterError>,
+) -> Result<(), RasterFilterError> {
+    if images.is_empty() || parameters.is_empty() {
+        return Ok(());
+    }
+    let frames = images.len().max(parameters.len());
+    budget.charge_frame_slots(frames)?;
+    for frame in 0..frames {
+        let image = images
+            .element(frame.min(images.len() - 1))
+            .ok_or(RasterFilterError::InvalidImage)?;
+        let parameter = *parameters
+            .element(frame.min(parameters.len() - 1))
+            .ok_or(invalid_parameter)?;
+        let (width, height) = filter_image_dimensions(image)?;
+        budget.charge(work(width, height, parameter)?)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn median_filter_work(
@@ -270,6 +285,71 @@ pub(crate) fn median_filter_work(
         .checked_mul(neighborhood)
         .and_then(|visits| visits.checked_mul(5))
         .ok_or(RasterFilterError::BudgetExceeded)?;
+    Ok(RasterFilterWork { bytes, samples })
+}
+
+pub fn evaluate_dehaze_cpu(
+    input: Item<Raster<CPU>>,
+    strength: f64,
+    mut budget: RasterFilterBudget,
+) -> Result<Item<Raster<CPU>>, RasterFilterError> {
+    let (width, height) = filter_image_dimensions(input.element())?;
+    budget.charge(dehaze_work(width, height, strength)?)?;
+    let node = DehazeNode::new(
+        FutureWrapperNode::new(ClonedNode::new(input)),
+        FutureWrapperNode::new(ClonedNode::new(Item::new_from_element(strength))),
+    );
+    futures::executor::block_on(AssertUnwindSafe(node.eval(())).catch_unwind())
+        .map_err(|_| RasterFilterError::Evaluation(RasterEvaluationError))
+}
+
+pub fn evaluate_dehaze_cpu_list(
+    images: List<Raster<CPU>>,
+    strengths: List<f64>,
+    budget: RasterFilterBudget,
+) -> Result<List<Raster<CPU>>, RasterFilterError> {
+    validate_mapped_raster_filter(
+        &images,
+        &strengths,
+        budget,
+        RasterFilterError::InvalidStrength,
+        dehaze_work,
+    )?;
+    let node = DehazeNodeMapped::new(
+        FutureWrapperNode::new(ClonedNode::new(images)),
+        FutureWrapperNode::new(ClonedNode::new(strengths)),
+    );
+    futures::executor::block_on(AssertUnwindSafe(node.eval(())).catch_unwind())
+        .map_err(|_| RasterFilterError::Evaluation(RasterEvaluationError))
+}
+
+pub(crate) fn dehaze_work(
+    width: u32,
+    height: u32,
+    strength: f64,
+) -> Result<RasterFilterWork, RasterFilterError> {
+    if !(0. ..=100.).contains(&strength) {
+        return Err(RasterFilterError::InvalidStrength);
+    }
+    // The pinned guided filter uses signed coordinates with a 60-pixel offset.
+    let coordinate_limit = i32::MAX as u32 - 60;
+    if width.max(height) > coordinate_limit {
+        return Err(RasterFilterError::BudgetExceeded);
+    }
+    let area = u64::from(
+        width
+            .checked_mul(height)
+            .ok_or(RasterFilterError::BudgetExceeded)?,
+    );
+    let border = u64::from(width) + u64::from(height) + 1;
+    // Cover the guided-filter arrays, padded integral image, source and conversion buffers,
+    // and the atmospheric-light sort and its temporary storage.
+    let bytes = area * (21 * std::mem::size_of::<f64>() as u64 + 64)
+        + border * std::mem::size_of::<f64>() as u64;
+    // The dark-channel erosion always visits a 15-by-15 window. Budget additional image
+    // passes and the comparison work for sorting pixels to estimate atmospheric light.
+    let sort_depth = u64::from(u64::BITS - area.leading_zeros());
+    let samples = area * (15 * 15 + 64 + 2 * sort_depth) + border;
     Ok(RasterFilterWork { bytes, samples })
 }
 
@@ -1177,6 +1257,103 @@ mod tests {
         );
         assert!(
             evaluate_median_filter_cpu_list(images, List::new(), budget)
+                .expect("empty mapped input")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn at_gra_node_166_2_dehazes_varied_alpha_with_pinned_cpu_filter() {
+        use graphite_core_types::list::ATTR_OPACITY;
+
+        let bands = [
+            [0.94, 0.83, 0.76, 0.6],
+            [0.7, 0.68, 0.6, 0.7],
+            [0.54, 0.57, 0.65, 0.4],
+            [0.62, 0.7, 0.72, 1.],
+            [0.45, 0.5, 0.6, 0.25],
+            [0.3, 0.43, 0.56, 0.],
+        ];
+        let input = image_item(3, 2, &bands).with_attribute(ATTR_OPACITY, 0.8_f64);
+        let budget = RasterFilterBudget {
+            max_bytes: 8 * 1024,
+            max_samples: 8192,
+        };
+        for strength in [0., 35., 100.] {
+            let actual =
+                evaluate_dehaze_cpu(input.clone(), strength, budget).expect("bounded dehaze");
+            let expected = futures::executor::block_on(
+                DehazeNode::new(
+                    FutureWrapperNode::new(ClonedNode::new(input.clone())),
+                    FutureWrapperNode::new(ClonedNode::new(Item::new_from_element(strength))),
+                )
+                .eval(()),
+            );
+            assert_eq!(actual, expected);
+            assert_eq!(actual.attributes(), input.attributes());
+        }
+        for invalid in [-1., 100.1, f64::NAN] {
+            assert_eq!(
+                evaluate_dehaze_cpu(input.clone(), invalid, budget),
+                Err(RasterFilterError::InvalidStrength)
+            );
+        }
+        let exact = dehaze_work(3, 2, 35.).expect("known work");
+        for smaller in [
+            RasterFilterBudget {
+                max_bytes: exact.bytes - 1,
+                max_samples: exact.samples,
+            },
+            RasterFilterBudget {
+                max_bytes: exact.bytes,
+                max_samples: exact.samples - 1,
+            },
+        ] {
+            assert_eq!(
+                evaluate_dehaze_cpu(input.clone(), 35., smaller),
+                Err(RasterFilterError::BudgetExceeded)
+            );
+        }
+    }
+
+    #[test]
+    fn at_gra_node_166_2_mapped_dehaze_repeats_source_frames_with_one_budget() {
+        let image = image_item(2, 1, &[[0.7, 0.65, 0.6, 1.], [0.3, 0.4, 0.5, 0.5]])
+            .with_attribute("image-name", String::from("atmospheric bands"));
+        let images: List<_> = std::iter::once(image).collect();
+        let strengths: List<_> = [0., 25., 100.]
+            .map(Item::new_from_element)
+            .into_iter()
+            .collect();
+        let samples = 3 * dehaze_work(2, 1, 0.).expect("one frame").samples;
+        let budget = RasterFilterBudget {
+            max_bytes: 8192,
+            max_samples: samples,
+        };
+        let actual = evaluate_dehaze_cpu_list(images.clone(), strengths.clone(), budget)
+            .expect("aggregate budget");
+        let expected = futures::executor::block_on(
+            DehazeNodeMapped::new(
+                FutureWrapperNode::new(ClonedNode::new(images.clone())),
+                FutureWrapperNode::new(ClonedNode::new(strengths.clone())),
+            )
+            .eval(()),
+        );
+        assert_eq!(actual, expected);
+        assert_eq!(actual.len(), 3);
+        assert_eq!(
+            evaluate_dehaze_cpu_list(
+                images.clone(),
+                strengths,
+                RasterFilterBudget {
+                    max_samples: samples - 1,
+                    ..budget
+                }
+            ),
+            Err(RasterFilterError::BudgetExceeded),
+        );
+        assert!(
+            evaluate_dehaze_cpu_list(images, List::new(), budget)
                 .expect("empty mapped input")
                 .is_empty()
         );
