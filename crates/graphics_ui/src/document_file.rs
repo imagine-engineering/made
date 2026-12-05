@@ -5599,18 +5599,22 @@ impl GraphiteDocumentItem {
             form.raster_adjustment_values.retain(|index, _| {
                 node.raster_adjustment_inputs().iter().any(|input| {
                     input.index == *index
-                        && matches!(input.value, GddRasterAdjustmentValue::Scalar(_))
+                        && !matches!(input.value, GddRasterAdjustmentValue::Boolean(_))
                 })
             });
             for input in node.raster_adjustment_inputs() {
-                if let GddRasterAdjustmentValue::Scalar(value) = &input.value {
-                    form.raster_adjustment_values
-                        .entry(input.index)
-                        .or_insert_with(|| cx.new(|cx| Editor::single_line(window, cx)))
-                        .update(cx, |editor, cx| {
-                            editor.set_text(value.to_string(), window, cx)
-                        });
-                }
+                let value = match &input.value {
+                    GddRasterAdjustmentValue::Scalar(value) => value.to_string(),
+                    GddRasterAdjustmentValue::Color(color) => {
+                        let [red, green, blue, alpha] = color.to_gamma_srgb_channels();
+                        format!("{red}, {green}, {blue}, {alpha}")
+                    }
+                    GddRasterAdjustmentValue::Boolean(_) => continue,
+                };
+                form.raster_adjustment_values
+                    .entry(input.index)
+                    .or_insert_with(|| cx.new(|cx| Editor::single_line(window, cx)))
+                    .update(cx, |editor, cx| editor.set_text(value, window, cx));
             }
             if let Some(radii) = node.ellipse_radii() {
                 for (field, radius) in form.ellipse_radii.iter().zip(radii) {
@@ -7991,25 +7995,34 @@ impl GraphiteDocumentItem {
         else {
             return;
         };
-        let (GddRasterAdjustmentValue::Scalar(value), Some(field)) =
-            (&input.value, form.raster_adjustment_field(index))
-        else {
+        let Some(field) = form.raster_adjustment_field(index) else {
             return;
         };
-        match value.parse_like(&field.read(cx).text(cx)) {
+        let draft = field.read(cx).text(cx);
+        let value = match &input.value {
+            GddRasterAdjustmentValue::Scalar(value) => value
+                .parse_like(&draft)
+                .map(GddRasterAdjustmentValue::Scalar)
+                .map_err(|error| error.to_string()),
+            GddRasterAdjustmentValue::Color(_) => crate::session::parse_color(&draft, &input.name)
+                .and_then(|channels| {
+                    input
+                        .with_color_channels(channels)
+                        .map_err(|error| error.to_string())
+                }),
+            GddRasterAdjustmentValue::Boolean(_) => return,
+        };
+        match value {
             Ok(value) => self.apply_graph_edit(
                 GraphiteCopy::EditNode {
                     node: Box::new(node.clone()),
-                    change: NodeCopyChange::RasterAdjustmentInput(
-                        index,
-                        GddRasterAdjustmentValue::Scalar(value),
-                    ),
+                    change: NodeCopyChange::RasterAdjustmentInput(index, value),
                 },
                 window,
                 cx,
             ),
             Err(error) => {
-                self.copy_feedback = Some((error.to_string().into(), Color::Error));
+                self.copy_feedback = Some((error.into(), Color::Error));
                 cx.notify();
             }
         }
@@ -9051,17 +9064,22 @@ impl GraphiteDocumentItem {
                 let id = format!("GRAPHITE-GDD-RASTER-ADJUSTMENT-INPUT-{index}");
                 let disabled = self.copy_task.is_some();
                 Some(match &input.value {
-                    GddRasterAdjustmentValue::Scalar(_) => {
+                    GddRasterAdjustmentValue::Scalar(_) | GddRasterAdjustmentValue::Color(_) => {
                         let field = form.raster_adjustment_field(index)?.clone();
                         let apply_id =
                             format!("GRAPHITE-GDD-APPLY-RASTER-ADJUSTMENT-INPUT-{index}");
+                        let label = if matches!(input.value, GddRasterAdjustmentValue::Color(_)) {
+                            SharedString::from(format!("{name} (sRGB RGBA, 0–1)"))
+                        } else {
+                            name.clone()
+                        };
                         v_flex()
                             .gap_1()
-                            .child(Label::new(name.clone()))
+                            .child(Label::new(label.clone()))
                             .child(
                                 div()
                                     .id(id.clone())
-                                    .aria_label(name.clone())
+                                    .aria_label(label)
                                     .debug_selector(move || id.clone())
                                     .child(field),
                             )
@@ -24140,7 +24158,7 @@ mod tests {
         use graphite_graph_craft::document::{NodeId, NodeNetwork};
         use graphite_resource::ResourceRegistry;
         use graphite_std::raster_nodes::adjustments::{
-            brightness_contrast, gamma_correction, posterize,
+            black_and_white, brightness_contrast, gamma_correction, posterize,
         };
 
         let graph = NodeNetwork {
@@ -24148,6 +24166,7 @@ mod tests {
                 (NodeId(5), gamma_correction::IDENTIFIER),
                 (NodeId(7), posterize::IDENTIFIER),
                 (NodeId(9), brightness_contrast::IDENTIFIER),
+                (NodeId(11), black_and_white::IDENTIFIER),
             ]
             .into_iter()
             .map(|(id, identifier)| {
@@ -24269,6 +24288,34 @@ mod tests {
             "GRAPHITE-GDD-APPLY-RASTER-ADJUSTMENT-INPUT-4",
             "150",
         );
+        click(window, "GRAPHITE-GDD-NODE-COPY-CHOOSE");
+        paint(window);
+        click(window, "GRAPHITE-GDD-NODE-COPY-ITEM-3");
+        click(window, "GRAPHITE-GDD-RASTER-ADJUSTMENT-INPUT-1");
+        let revision = item.read_with(window, |item, cx| item.model.read(cx).revision.clone());
+        edit_parameter(
+            window,
+            "GRAPHITE-GDD-RASTER-ADJUSTMENT-INPUT-2",
+            "GRAPHITE-GDD-APPLY-RASTER-ADJUSTMENT-INPUT-2",
+            "0.2, 0.4, 0.6, 1.5",
+        );
+        item.read_with(window, |item, cx| {
+            assert!(Arc::ptr_eq(&revision, &item.model.read(cx).revision));
+            assert!(matches!(item.copy_feedback.as_ref(), Some((message, Color::Error))
+                if message.as_ref() == GddArchiveError::InvalidRasterAdjustmentInput("Tint".into()).to_string()));
+        });
+        edit_parameter(
+            window,
+            "GRAPHITE-GDD-RASTER-ADJUSTMENT-INPUT-2",
+            "GRAPHITE-GDD-APPLY-RASTER-ADJUSTMENT-INPUT-2",
+            "0.2, 0.4, 0.6, 0.8",
+        );
+        edit_parameter(
+            window,
+            "GRAPHITE-GDD-RASTER-ADJUSTMENT-INPUT-3",
+            "GRAPHITE-GDD-APPLY-RASTER-ADJUSTMENT-INPUT-3",
+            "75",
+        );
         let edited_path = PathBuf::from("/project/edited-raster-adjustments.gdd");
         click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
         window.simulate_new_path_selection(|_| Some(edited_path.clone()));
@@ -24277,8 +24324,8 @@ mod tests {
             .await
             .expect("reopen edited adjustments");
         let nodes = saved.graph_nodes().await.expect("saved nodes");
-        let [gamma, posterize, brightness_contrast] = nodes.as_slice() else {
-            panic!("reopened Gamma Correction, Posterize, and Brightness/Contrast")
+        let [gamma, posterize, brightness_contrast, black_and_white] = nodes.as_slice() else {
+            panic!("reopened Gamma Correction, Posterize, Brightness/Contrast and Black & White")
         };
         let [value, inverse] = gamma.raster_adjustment_inputs() else {
             panic!("reopened gamma and inverse");
@@ -24303,6 +24350,23 @@ mod tests {
         assert!(matches!(
             pivot.value,
             GddRasterAdjustmentValue::Scalar(GddNumericValue::Number(150.))
+        ));
+        let [use_tint, tint, reds, other_weights @ ..] = black_and_white.raster_adjustment_inputs()
+        else {
+            panic!("reopened Black & White tint and weights");
+        };
+        assert_eq!(other_weights.len(), 5);
+        assert!(matches!(
+            use_tint.value,
+            GddRasterAdjustmentValue::Boolean(true)
+        ));
+        assert!(
+            matches!(tint.value, GddRasterAdjustmentValue::Color(value) if value ==
+            graphite_core_types::Color::from_gamma_srgb_channels(0.2, 0.4, 0.6, 0.8))
+        );
+        assert!(matches!(
+            reds.value,
+            GddRasterAdjustmentValue::Scalar(GddNumericValue::Number(75.))
         ));
         assert_eq!(
             filesystem.load_bytes(&path).await.expect("source ZIP"),

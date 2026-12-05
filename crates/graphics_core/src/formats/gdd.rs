@@ -85,8 +85,8 @@ use graphite_math_nodes::{
 };
 use graphite_raster_nodes::{
     adjustments::{
-        RedGreenBlueAlpha, brightness_contrast, exposure, extract_channel, gamma_correction,
-        invert, make_opaque, posterize, threshold, vibrance,
+        RedGreenBlueAlpha, black_and_white, brightness_contrast, exposure, extract_channel,
+        gamma_correction, invert, make_opaque, posterize, threshold, vibrance,
     },
     std_nodes::{combine_channels, empty_image},
 };
@@ -1317,6 +1317,7 @@ pub struct GddGraphBooleanInput {
 pub enum GddRasterAdjustmentValue {
     Scalar(GddNumericValue),
     Boolean(bool),
+    Color(Color),
 }
 
 impl GddRasterAdjustmentValue {
@@ -1332,6 +1333,7 @@ impl GddRasterAdjustmentValue {
             TaggedValue::Number(value) => Some(Self::Scalar(GddNumericValue::Number(*value))),
             TaggedValue::Integer(value) => Some(Self::Scalar(GddNumericValue::Integer(*value))),
             TaggedValue::Bool(value) => Some(Self::Boolean(*value)),
+            TaggedValue::Color(value) => Some(Self::Color(*value)),
             _ => None,
         }
     }
@@ -1340,6 +1342,7 @@ impl GddRasterAdjustmentValue {
         match (self, other) {
             (Self::Scalar(first), Self::Scalar(second)) => first.same_value(second),
             (Self::Boolean(first), Self::Boolean(second)) => first == second,
+            (Self::Color(first), Self::Color(second)) => first == second,
             _ => false,
         }
     }
@@ -1350,6 +1353,20 @@ pub struct GddRasterAdjustmentInput {
     pub index: usize,
     pub name: String,
     pub value: GddRasterAdjustmentValue,
+}
+
+impl GddRasterAdjustmentInput {
+    pub fn with_color_channels(
+        &self,
+        channels: [f32; 4],
+    ) -> Result<GddRasterAdjustmentValue, GddArchiveError> {
+        let GddRasterAdjustmentValue::Color(original) = self.value else {
+            return Err(GddArchiveError::GraphInputTypeChanged);
+        };
+        apply_graph_color_channels(original, channels)
+            .map(GddRasterAdjustmentValue::Color)
+            .ok_or_else(|| GddArchiveError::InvalidRasterAdjustmentInput(self.name.clone()))
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -8071,6 +8088,9 @@ impl InspectedGddV1 {
                 TaggedValue::Integer(*value)
             }
             (Boolean(_), Boolean(value)) => TaggedValue::Bool(*value),
+            (GddRasterAdjustmentValue::Color(_), GddRasterAdjustmentValue::Color(value)) => {
+                TaggedValue::Color(*value)
+            }
             _ => return Err(GddArchiveError::GraphInputTypeChanged),
         };
         let path = &node.network_path;
@@ -8730,28 +8750,7 @@ impl InspectedGddV1 {
         let Some(original) = original else {
             return Err(unsupported);
         };
-        let current = original.to_gamma_srgb_channels();
-        let changed: [bool; 4] = std::array::from_fn(|index| current[index] != channels[index]);
-        if changed
-            .into_iter()
-            .zip(channels)
-            .any(|(changed, channel)| changed && !(0.0..=1.0).contains(&channel))
-        {
-            return Err(invalid);
-        }
-        let [red, green, blue, alpha] = channels;
-        let entered = Color::from_gamma_srgb_channels(red, green, blue, alpha);
-        let original_linear = [original.r(), original.g(), original.b(), original.a()];
-        let entered_linear = [entered.r(), entered.g(), entered.b(), entered.a()];
-        // Decoding an unchanged display value can change the saved linear RGB bits.
-        let [red, green, blue, alpha] = std::array::from_fn(|index| {
-            if changed[index] {
-                entered_linear[index]
-            } else {
-                original_linear[index]
-            }
-        });
-        let color = Color::from_rgbaf32_unchecked(red, green, blue, alpha);
+        let color = apply_graph_color_channels(original, channels).ok_or(invalid)?;
         if color == original {
             return Err(GddArchiveError::UnchangedGraphInput);
         }
@@ -11532,6 +11531,7 @@ fn is_saved_raster_adjustment(identifier: &ProtoNodeIdentifier) -> bool {
     [
         invert::IDENTIFIER,
         make_opaque::IDENTIFIER,
+        black_and_white::IDENTIFIER,
         brightness_contrast::IDENTIFIER,
         exposure::IDENTIFIER,
         gamma_correction::IDENTIFIER,
@@ -11599,6 +11599,12 @@ fn valid_saved_raster_adjustment_parameters(
                 && in_range(contrast, -100., 100.)
                 && matches!(classic.as_value(), Some(TaggedValue::Bool(_)))
                 && number(pivot).is_some()
+        }
+        [use_tint, tint, weights @ ..] if identifier == &black_and_white::IDENTIFIER => {
+            matches!(use_tint.as_value(), Some(TaggedValue::Bool(_)))
+                && matches!(tint.as_value(), Some(TaggedValue::Color(color)) if color.to_gamma_srgb_channels().into_iter().all(f32::is_finite))
+                && weights.len() == 6
+                && weights.iter().all(|input| number(input).is_some())
         }
         [exposure, offset, gamma] if identifier == &exposure::IDENTIFIER => {
             number(exposure).is_some_and(|stops| 2_f32.powf(stops as f32).is_finite())
@@ -12833,6 +12839,31 @@ fn combine_vec2_literal(document: &DocumentNode, axis: XY) -> Option<GddCombineV
         }),
         _ => None,
     }
+}
+
+fn apply_graph_color_channels(original: Color, channels: [f32; 4]) -> Option<Color> {
+    let current = original.to_gamma_srgb_channels();
+    let changed: [bool; 4] = std::array::from_fn(|index| current[index] != channels[index]);
+    if changed
+        .into_iter()
+        .zip(channels)
+        .any(|(changed, channel)| changed && !(0.0..=1.0).contains(&channel))
+    {
+        return None;
+    }
+    let [red, green, blue, alpha] = channels;
+    let entered = Color::from_gamma_srgb_channels(red, green, blue, alpha);
+    let original_linear = [original.r(), original.g(), original.b(), original.a()];
+    let entered_linear = [entered.r(), entered.g(), entered.b(), entered.a()];
+    // Decoding an unchanged display value can change the saved linear RGB bits.
+    let [red, green, blue, alpha] = std::array::from_fn(|index| {
+        if changed[index] {
+            entered_linear[index]
+        } else {
+            original_linear[index]
+        }
+    });
+    Some(Color::from_rgbaf32_unchecked(red, green, blue, alpha))
 }
 
 fn hidden_graph_color(document: &DocumentNode, index: usize) -> Option<Color> {
@@ -17383,6 +17414,23 @@ mod tests {
                 vec![TaggedValue::Number(36.), TaggedValue::Number(-23.)],
             ),
         ]);
+    }
+
+    #[test]
+    fn at_gra_node_144_3_renders_saved_black_and_white_with_tint() {
+        assert_saved_raster_adjustment_parameters([(
+            black_and_white::IDENTIFIER,
+            vec![
+                TaggedValue::Bool(true),
+                TaggedValue::Color(Color::from_gamma_srgb_channels(0.2, 0.4, 0.6, 0.8)),
+                TaggedValue::Number(75.),
+                TaggedValue::Number(48.),
+                TaggedValue::Number(53.),
+                TaggedValue::Number(80.),
+                TaggedValue::Number(18.),
+                TaggedValue::Number(47.),
+            ],
+        )]);
     }
 
     fn assert_saved_raster_adjustment_parameters(
