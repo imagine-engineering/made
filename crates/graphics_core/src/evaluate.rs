@@ -1572,12 +1572,12 @@ impl CanvasGpuRenderer {
     }
 }
 
-fn validate_basic_brush_work(
+pub(crate) fn validate_basic_brush_work(
     strokes: &[Stroke],
     style: BasicBrushStyle,
     configuration: RenderConfig,
     budget: BasicBrushRenderBudget,
-) -> Result<(), BasicBrushRenderError> {
+) -> Result<u64, BasicBrushRenderError> {
     let footprint = configuration.viewport;
     let transform = DAffine2::from_scale(DVec2::splat(configuration.scale)) * footprint.transform;
     let x_axis = transform.matrix2.x_axis;
@@ -1647,14 +1647,14 @@ fn validate_basic_brush_work(
         .map(|stroke| stroke.len() as u64)
         .sum::<u64>();
     // Each stylus segment can expand to at most 64 edges in the pinned pipeline.
-    let work = pixels.and_then(|pixels| {
-        samples
-            .checked_mul(64)
-            .and_then(|edges| pixels.checked_add(edges))
-    });
-    if work.is_none_or(|work| work > budget.max_work) {
-        return Err(BasicBrushRenderError::BudgetExceeded);
-    }
+    let work = pixels
+        .and_then(|pixels| {
+            samples
+                .checked_mul(64)
+                .and_then(|edges| pixels.checked_add(edges))
+        })
+        .filter(|&work| work <= budget.max_work)
+        .ok_or(BasicBrushRenderError::BudgetExceeded)?;
     for (index, stroke) in strokes.iter().enumerate() {
         if stroke.position.iter().any(|&point| {
             let device = transform.transform_point2(point);
@@ -1664,7 +1664,7 @@ fn validate_basic_brush_work(
             return Err(crate::raster::BrushStrokesError::InvalidStroke { index }.into());
         }
     }
-    Ok(())
+    Ok(work)
 }
 
 fn basic_brush_network(
