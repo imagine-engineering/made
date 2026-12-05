@@ -4,7 +4,7 @@ use std::{
     io::{self, Cursor, Read, Seek, SeekFrom, Write},
     ops::{Bound, Deref},
     path::PathBuf,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use graphite_core_types::Type;
@@ -58,6 +58,24 @@ use graphite_editor::messages::portfolio::document::{
     },
 };
 use graphite_editor::{
+    application::{Editor, Environment, Host, Platform},
+    messages::{
+        input_mapper::utility_types::keyboard::Key,
+        prelude::{
+            DocumentId, DocumentMessage, FontsMessageHandler, GraphOperationMessage,
+            InputPreprocessorMessageHandler, Message, MessageHandler, PathToolMessage,
+            PortfolioMessage, PreferencesMessageHandler, ToolMessage, ViewportMessage,
+            ViewportMessageHandler,
+        },
+        tool::{
+            common_functionality::shape_editor::ShapeState,
+            tool_messages::path_tool::{PathOptionsUpdate, PathOverlayMode, PathTool},
+            utility_types::{DocumentToolData, ToolActionMessageContext},
+        },
+    },
+    node_graph_executor::NodeGraphExecutor,
+};
+use graphite_editor::{
     consts::VIEWPORT_ZOOM_TO_FIT_PADDING_SCALE_FACTOR,
     messages::{
         clipboard::utility_types::{
@@ -70,6 +88,8 @@ use graphite_editor::{
     },
 };
 use graphite_glam::{DAffine2, DVec2, IVec2, UVec2};
+
+use graphite_graph_craft::application_io::PlatformApplicationIo;
 use graphite_graph_craft::application_io::resource::{
     DataSource, HashMapResourceStorage, Resource, ResourceHash, ResourceId, ResourceStorage,
 };
@@ -718,7 +738,12 @@ pub struct GddCanvasPathHandleEdit {
     snapshot: Arc<()>,
     storage_id: StorageNodeId,
     source_vector: Vector,
-    modifications: Vec<VectorModificationType>,
+    changes: GddCanvasPathHandleChanges,
+}
+
+enum GddCanvasPathHandleChanges {
+    Operations(Vec<VectorModificationType>),
+    Input(Box<VectorModification>),
 }
 
 impl GddCanvasPathHandleEdit {
@@ -738,8 +763,23 @@ impl GddCanvasPathHandleEdit {
         }
         let (_, original) = saved_path_inputs(interface, node)?;
         let before = apply_bounded_path_modification(original, self.source_vector.clone())?;
-        for operation in &self.modifications {
-            interface.vector_modify(&node.local_id, operation.clone());
+        match &self.changes {
+            GddCanvasPathHandleChanges::Operations(operations) => {
+                for operation in operations {
+                    interface.vector_modify(&node.local_id, operation.clone());
+                }
+            }
+            GddCanvasPathHandleChanges::Input(input) => {
+                let exposed = interface
+                    .document_node(&node.local_id, &[])
+                    .and_then(|node| node.inputs.get(1))
+                    .is_some_and(|input| matches!(input, NodeInput::Value { exposed: true, .. }));
+                interface.set_input(
+                    &InputConnector::node_at_index(node.local_id, 1),
+                    NodeInput::value(TaggedValue::VectorModification(input.clone()), exposed),
+                    &[],
+                );
+            }
         }
         let (_, edited) = saved_path_inputs(interface, node)?;
         let edited = edited.clone();
@@ -756,6 +796,211 @@ impl GddCanvasPathHandleEdit {
         }
         Ok(edited)
     }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct GddCanvasPathPointer {
+    pub position: DVec2,
+    pub alt: bool,
+    pub control: bool,
+    pub shift: bool,
+}
+
+pub struct GddCanvasPathHandleGesture {
+    snapshot: Arc<()>,
+    storage_id: StorageNodeId,
+    layer: LayerNodeIdentifier,
+    path: NodeId,
+    source_vector: Vector,
+    original_input: VectorModification,
+    document: Box<DocumentMessageHandler>,
+    input: InputPreprocessorMessageHandler,
+    viewport: ViewportMessageHandler,
+    tool: PathTool,
+    shape: ShapeState,
+    last_pointer: GddCanvasPathPointer,
+}
+
+impl GddCanvasPathHandleGesture {
+    fn dispatch(
+        &mut self,
+        message: PathToolMessage,
+        pointer: GddCanvasPathPointer,
+    ) -> Result<(), GddArchiveError> {
+        if !pointer.position.is_finite() {
+            return Err(GddArchiveError::InvalidPathAnchorGeometry);
+        }
+        let input = &mut self.input;
+        input.mouse.position = pointer.position;
+        input.keyboard = Default::default();
+        for (key, pressed) in [
+            (Key::Alt, pointer.alt),
+            (Key::Control, pointer.control),
+            (Key::Shift, pointer.shift),
+        ] {
+            if pressed {
+                input.keyboard.set(key as usize);
+            }
+        }
+        let mut responses = VecDeque::new();
+        let executor = source_path_tool_executor()?.lock().map_err(|_| {
+            GddArchiveError::GraphLayerPreviewEvaluation(
+                "The source Graphite Path tool runtime is unavailable.".into(),
+            )
+        })?;
+        self.tool.process_message(
+            ToolMessage::Path(message),
+            &mut responses,
+            &mut ToolActionMessageContext {
+                document: &mut self.document,
+                document_id: DocumentId(0),
+                global_tool_data: &DocumentToolData {
+                    primary_color: Color::BLACK,
+                    secondary_color: Color::WHITE,
+                },
+                input,
+                fonts: &FontsMessageHandler::default(),
+                shape_editor: &mut self.shape,
+                node_graph: &executor,
+                preferences: &PreferencesMessageHandler::default(),
+                viewport: &self.viewport,
+            },
+        );
+        drop(executor);
+
+        let modifications =
+            responses
+                .into_iter()
+                .filter_map(|message| match message {
+                    Message::Portfolio(PortfolioMessage::Document(
+                        DocumentMessage::GraphOperation(operation),
+                    )) => Some(operation),
+                    _ => None,
+                })
+                .map(|operation| match operation {
+                    GraphOperationMessage::Vector {
+                        layer,
+                        modification_type:
+                            modification @ (VectorModificationType::SetPrimaryHandle {
+                                relative_position,
+                                ..
+                            }
+                            | VectorModificationType::SetEndHandle {
+                                relative_position,
+                                ..
+                            }),
+                    } if layer == self.layer && relative_position.is_finite() => Ok(modification),
+                    GraphOperationMessage::Vector {
+                        layer,
+                        modification_type:
+                            modification @ VectorModificationType::SetG1Continuous { .. },
+                    } if layer == self.layer => Ok(modification),
+                    _ => Err(GddArchiveError::UnsupportedCanvasPathHandle),
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+        for modification in modifications {
+            self.document
+                .network_interface
+                .vector_modify(&self.path, modification);
+        }
+        self.last_pointer = pointer;
+        Ok(())
+    }
+
+    pub fn move_pointer(&mut self, pointer: GddCanvasPathPointer) -> Result<(), GddArchiveError> {
+        if self.last_pointer != pointer {
+            self.dispatch(
+                PathToolMessage::PointerMove {
+                    toggle_colinear: Key::KeyC,
+                    equidistant: Key::Alt,
+                    move_anchor_with_handles: Key::Space,
+                    snap_angle: Key::Shift,
+                    lock_angle: Key::Control,
+                    delete_segment: Key::Alt,
+                    break_colinear_molding: Key::Alt,
+                    segment_editing_modifier: Key::Control,
+                },
+                pointer,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn finish(
+        mut self,
+        pointer: GddCanvasPathPointer,
+    ) -> Result<Option<GddCanvasPathHandleEdit>, GddArchiveError> {
+        self.move_pointer(pointer)?;
+        self.dispatch(
+            PathToolMessage::DragStop {
+                extend_selection: Key::Shift,
+                shrink_selection: Key::Alt,
+            },
+            pointer,
+        )?;
+        self.edit()
+    }
+
+    pub fn edit(&self) -> Result<Option<GddCanvasPathHandleEdit>, GddArchiveError> {
+        let input = path_handle_gesture_input(&self.document.network_interface, self.path)?;
+        Ok(
+            (input != &self.original_input).then(|| GddCanvasPathHandleEdit {
+                snapshot: self.snapshot.clone(),
+                storage_id: self.storage_id,
+                source_vector: self.source_vector.clone(),
+                changes: GddCanvasPathHandleChanges::Input(Box::new(input.clone())),
+            }),
+        )
+    }
+}
+
+fn source_path_tool_executor() -> Result<&'static Mutex<NodeGraphExecutor>, GddArchiveError> {
+    // The source tool's hints read the editor environment. A new executor replaces the global
+    // node runtime, so initialize the tool's executor once for all detached gestures.
+    static EXECUTOR: OnceLock<Result<Mutex<NodeGraphExecutor>, &'static str>> = OnceLock::new();
+    EXECUTOR
+        .get_or_init(|| {
+            std::panic::catch_unwind(|| {
+                let host = if cfg!(target_os = "macos") {
+                    Host::Mac
+                } else if cfg!(target_os = "windows") {
+                    Host::Windows
+                } else {
+                    Host::Linux
+                };
+                let _editor = Editor::new(
+                    Environment {
+                        platform: Platform::Desktop,
+                        host,
+                    },
+                    42,
+                    Arc::new(HashMapResourceStorage::new()),
+                    Arc::new(graphite_document_container::store::MemoryStore::default()),
+                    PlatformApplicationIo::default(),
+                    Arc::new(|| {}),
+                );
+                Mutex::new(NodeGraphExecutor::default())
+            })
+            .map_err(
+                |_| "The source Graphite Path tool could not initialize its native environment.",
+            )
+        })
+        .as_ref()
+        .map_err(|message| GddArchiveError::GraphLayerPreviewEvaluation((*message).into()))
+}
+
+fn path_handle_gesture_input(
+    interface: &NodeNetworkInterface,
+    path: NodeId,
+) -> Result<&VectorModification, GddArchiveError> {
+    let Some(TaggedValue::VectorModification(modification)) = interface
+        .document_node(&path, &[])
+        .and_then(|node| node.inputs.get(1))
+        .and_then(|input| input.as_value())
+    else {
+        return Err(GddArchiveError::UnsupportedCanvasPathHandle);
+    };
+    Ok(modification)
 }
 
 pub struct GddCanvasPathHandleMarker {
@@ -6288,8 +6533,112 @@ impl InspectedGddV1 {
             snapshot: handle.snapshot.clone(),
             storage_id: handle.storage_id,
             source_vector: source_vector.clone(),
-            modifications,
+            changes: GddCanvasPathHandleChanges::Operations(modifications),
         })
+    }
+
+    pub fn start_canvas_path_handle_gesture(
+        &self,
+        document: &DocumentMessageHandler,
+        selection: &GddCanvasArtworkHit,
+        handle: &GddCanvasPathHandle,
+        size: DVec2,
+        scale: f64,
+        pointer: GddCanvasPathPointer,
+    ) -> Result<GddCanvasPathHandleGesture, GddArchiveError> {
+        if !Arc::ptr_eq(&handle.snapshot, &self.snapshot) {
+            return Err(GddArchiveError::StaleGraphNode);
+        }
+        if !pointer.position.is_finite()
+            || !size.is_finite()
+            || size.min_element() <= 0.
+            || !scale.is_finite()
+            || scale <= 0.
+        {
+            return Err(GddArchiveError::InvalidPathAnchorGeometry);
+        }
+        let (layer, path) = self
+            .canvas_path_layer(document, selection)
+            .ok_or(GddArchiveError::UnsupportedCanvasPathHandle)?;
+        if StorageMetadataView::new(&document.network_interface).storage_node_id(&[], path)
+            != Some(handle.storage_id)
+        {
+            return Err(GddArchiveError::StaleGraphNode);
+        }
+        let metadata = document.metadata();
+        let source_vector = metadata
+            .vector_modify
+            .get(&path)
+            .ok_or(GddArchiveError::UnsupportedCanvasPathHandle)?
+            .clone();
+        let original_input = path_handle_gesture_input(&document.network_interface, path)?.clone();
+        let mut detached = Box::new(document.clone());
+        let interface = &mut detached.network_interface;
+        load_root_layer_structure(interface)?;
+        interface.set_document_to_viewport_transform(metadata.document_to_viewport);
+        interface.update_transforms(
+            metadata.upstream_footprints.clone(),
+            metadata.local_transforms.clone(),
+        );
+        interface.update_first_element_source_id(metadata.first_element_source_ids.clone());
+        interface.update_click_targets(metadata.click_targets.clone());
+        interface.update_clip_targets(metadata.clip_targets.clone());
+        interface.update_outlines(metadata.outlines.clone());
+        interface.update_vector_modify(metadata.vector_modify.clone());
+        interface.update_vector_data(metadata.layer_vector_data.clone());
+        interface.update_appearance_attributes(metadata.layer_appearance_attributes.clone());
+        interface
+            .selected_nodes_mut(&[])
+            .ok_or(GddArchiveError::UnsupportedCanvasPathHandle)?
+            .0 = vec![layer.to_node()];
+        let mut viewport = ViewportMessageHandler::default();
+        viewport.process_message(
+            ViewportMessage::Update {
+                x: 0.,
+                y: 0.,
+                width: size.x,
+                height: size.y,
+                scale,
+            },
+            &mut VecDeque::new(),
+            (),
+        );
+        let mut shape = ShapeState::default();
+        shape.set_selected_layers(vec![layer]);
+        let mut gesture = GddCanvasPathHandleGesture {
+            snapshot: self.snapshot.clone(),
+            storage_id: handle.storage_id,
+            layer,
+            path,
+            source_vector,
+            original_input,
+            document: detached,
+            input: InputPreprocessorMessageHandler::default(),
+            viewport,
+            tool: PathTool::default(),
+            shape,
+            last_pointer: pointer,
+        };
+        gesture.dispatch(
+            PathToolMessage::UpdateOptions {
+                options: PathOptionsUpdate::OverlayModeType(PathOverlayMode::AllHandles),
+            },
+            pointer,
+        )?;
+        gesture.dispatch(
+            PathToolMessage::MouseDown {
+                extend_selection: Key::Shift,
+                lasso_select: Key::Control,
+                handle_drag_from_anchor: Key::Alt,
+                drag_restore_handle: Key::Control,
+                segment_editing_modifier: Key::Control,
+            },
+            pointer,
+        )?;
+        if !gesture.shape.selected_points().copied().eq([handle.point]) {
+            return Err(GddArchiveError::UnsupportedCanvasPathHandle);
+        }
+        Ok(gesture)
     }
 
     pub fn canvas_path_handles_collinear(
@@ -6349,7 +6698,7 @@ impl InspectedGddV1 {
             snapshot: self.snapshot.clone(),
             storage_id,
             source_vector: source_vector.clone(),
-            modifications,
+            changes: GddCanvasPathHandleChanges::Operations(modifications),
         })
     }
 
@@ -24233,6 +24582,16 @@ mod tests {
 
     #[test]
     fn at_r12_1_uses_the_source_opposing_handle_constraints() {
+        check_saved_opposing_handle_constraints(false);
+    }
+
+    #[test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    fn at_r12_1_native_source_path_tool_locks_handle_angles() {
+        check_saved_opposing_handle_constraints(true);
+    }
+
+    fn check_saved_opposing_handle_constraints(check_source_tool: bool) {
         use graphite_resource::ResourceRegistry;
         use graphite_std::{vector::HandleId, vector_types::kurbo::BezPath};
 
@@ -24498,6 +24857,90 @@ mod tests {
                     )
                     .is_none()
             );
+            if check_source_tool {
+                let start = GddCanvasPathPointer {
+                    position: transform.transform_point2(moving_position),
+                    alt: false,
+                    shift: false,
+                    control: false,
+                };
+                let mut gesture = original
+                    .start_canvas_path_handle_gesture(
+                        &canvas,
+                        &selection,
+                        &handle,
+                        DVec2::splat(256.),
+                        1.,
+                        start,
+                    )
+                    .expect("pinned source pointer press");
+                assert!(gesture.edit().expect("press edit").is_none());
+                let first = GddCanvasPathPointer {
+                    position: start.position + DVec2::new(-18., 11.),
+                    control: true,
+                    ..start
+                };
+                gesture.move_pointer(first).expect("source lock angle");
+                let first_position = {
+                    let interface = &gesture.document.network_interface;
+                    let vector = interface
+                        .compute_modified_vector(layer)
+                        .expect("first locked position");
+                    moving.get_position(&vector).expect("first handle")
+                };
+                let second = GddCanvasPathPointer {
+                    position: start.position + DVec2::new(-34., 22.),
+                    ..first
+                };
+                gesture
+                    .move_pointer(second)
+                    .expect("continue the locked source drag");
+                let second_position = {
+                    let interface = &gesture.document.network_interface;
+                    let vector = interface
+                        .compute_modified_vector(layer)
+                        .expect("continued locked position");
+                    moving.get_position(&vector).expect("continued handle")
+                };
+                let first_radius =
+                    layer_to_document.transform_vector2(first_position - anchor_position);
+                let second_radius =
+                    layer_to_document.transform_vector2(second_position - anchor_position);
+                assert!((first_radius - second_radius).length() > 1.);
+                assert!(
+                    first_radius
+                        .normalize()
+                        .perp_dot(second_radius.normalize())
+                        .abs()
+                        < 1e-8
+                );
+                let edit = gesture
+                    .finish(second)
+                    .expect("source release")
+                    .expect("one source edit");
+                let changed = original
+                    .move_canvas_path_handle_in_copy(&node, &edit, budget())
+                    .await
+                    .expect("save the pinned source gesture");
+                assert_eq!(changed.history_len(), original.history_len() + 1);
+                let edited = changed
+                    .runtime_graph()
+                    .await
+                    .expect("rebuild locked path")
+                    .into_interface()
+                    .expect("reopen locked handle input");
+                let path = bounded_saved_path_vector(
+                    standalone_path_modification(&edited, &node).expect("saved Path delta"),
+                )
+                .expect("saved geometry");
+                assert!(
+                    moving
+                        .get_position(&path)
+                        .expect("saved locked handle")
+                        .abs_diff_eq(second_position, 1e-9)
+                );
+            }
+
             assert_eq!(
                 original
                     .folder_files()
