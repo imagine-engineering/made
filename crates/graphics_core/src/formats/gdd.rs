@@ -80,12 +80,14 @@ use graphite_graph_craft::{
 };
 use graphite_interpreted_executor::node_registry::NODE_REGISTRY;
 use graphite_math_nodes::{
-    angle_between, cross_product, distance, dot_product, magnitude, modulo, normalize,
+    angle_between, angle_to, combine_vec_2, cross_product, distance, dot_product, magnitude,
+    modulo, normalize,
 };
 use graphite_std::{
     Vector,
     application_io::{ExportFormat as SvgExportFormat, RenderConfig},
     blending_nodes::{blend_mode, clipping_mask, opacity},
+    extract_xy::extract_xy,
     graphic::item_at_index,
     repeat_nodes::repeat_array,
     text::{Font, text as artwork_text, text_to_vector, text_to_vector_glyphs},
@@ -11339,12 +11341,8 @@ fn collect_numeric_preview_node(
     let inputs =
         numeric_preview_inputs(document).ok_or(GddArchiveError::UnsupportedGraphNumericPreview)?;
     let mut resolved = Vec::with_capacity(inputs.len());
-    let (boolean_input, vector_inputs) = match &document.implementation {
-        DocumentNodeImplementation::ProtoNode(identifier) => (
-            numeric_boolean_port(identifier).map(|(index, _)| index),
-            vector_numeric_proto_input_count(identifier).is_some(),
-        ),
-        _ => (None, false),
+    let DocumentNodeImplementation::ProtoNode(identifier) = &document.implementation else {
+        return Err(GddArchiveError::UnsupportedGraphNumericPreview);
     };
     for (index, input) in inputs.iter().enumerate() {
         let input = match input {
@@ -11357,15 +11355,7 @@ fn collect_numeric_preview_node(
         };
         match input {
             NodeInput::Value { tagged_value, .. } => {
-                let is_boolean_port = boolean_input == Some(index);
-                let is_boolean = is_boolean_port && matches!(**tagged_value, TaggedValue::Bool(_));
-                let is_vector = !is_boolean_port && matches!(**tagged_value, TaggedValue::DVec2(_));
-                if vector_inputs && !(is_boolean || is_vector) {
-                    return Err(GddArchiveError::UnsupportedGraphNumericPreview);
-                }
-                if !is_boolean {
-                    preview_numeric_value(tagged_value)?;
-                }
+                validate_numeric_preview_literal(identifier, index, tagged_value)?;
             }
             NodeInput::Node {
                 node_id,
@@ -11382,6 +11372,39 @@ fn collect_numeric_preview_node(
     document.inputs = resolved;
     detached.nodes.insert(node_id, document);
     Ok(())
+}
+
+fn validate_numeric_preview_literal(
+    identifier: &ProtoNodeIdentifier,
+    index: usize,
+    value: &TaggedValue,
+) -> Result<(), GddArchiveError> {
+    let boolean_port = numeric_boolean_port(identifier).is_some_and(|(port, _)| port == index);
+    if boolean_port && matches!(value, TaggedValue::Bool(_)) {
+        return Ok(());
+    }
+    let valid = if identifier == &combine_vec_2::IDENTIFIER {
+        if index > 0 && matches!(value, TaggedValue::Number(_) | TaggedValue::Numbers(_)) {
+            return preview_numeric_value(value).map(drop);
+        }
+        index == 0 && matches!(value, TaggedValue::None)
+    } else if identifier == &extract_xy::IDENTIFIER && index == extract_xy::AxisInput::INDEX {
+        matches!(value, TaggedValue::XY(_))
+    } else if vector_numeric_proto_input_count(identifier).is_some() {
+        !boolean_port
+            && match value {
+                TaggedValue::DVec2(vector) => vector.is_finite(),
+                TaggedValue::DAffine2(transform) if identifier == &angle_to::IDENTIFIER => {
+                    transform.is_finite()
+                }
+                _ => false,
+            }
+    } else {
+        return preview_numeric_value(value).map(drop);
+    };
+    valid
+        .then_some(())
+        .ok_or(GddArchiveError::UnsupportedGraphNumericPreview)
 }
 
 fn numeric_preview_inputs(document: &DocumentNode) -> Option<&[NodeInput]> {
@@ -11423,7 +11446,7 @@ fn numeric_proto_input_count(identifier: &ProtoNodeIdentifier) -> Option<usize> 
         || is_trigonometric_proto(identifier)
     {
         Some(2)
-    } else if identifier == &modulo::IDENTIFIER {
+    } else if identifier == &modulo::IDENTIFIER || identifier == &combine_vec_2::IDENTIFIER {
         Some(3)
     } else {
         vector_numeric_proto_input_count(identifier)
@@ -11433,9 +11456,11 @@ fn numeric_proto_input_count(identifier: &ProtoNodeIdentifier) -> Option<usize> 
 fn vector_numeric_proto_input_count(identifier: &ProtoNodeIdentifier) -> Option<usize> {
     [
         (angle_between::IDENTIFIER, 3),
+        (angle_to::IDENTIFIER, 3),
         (cross_product::IDENTIFIER, 2),
         (distance::IDENTIFIER, 2),
         (dot_product::IDENTIFIER, 3),
+        (extract_xy::IDENTIFIER, 2),
         (magnitude::IDENTIFIER, 1),
         (normalize::IDENTIFIER, 1),
     ]
@@ -11514,6 +11539,8 @@ fn numeric_boolean_port(identifier: &ProtoNodeIdentifier) -> Option<(usize, &'st
         Some((TRIGONOMETRIC_RADIANS_INDEX, "Radians"))
     } else if identifier == &angle_between::IDENTIFIER {
         Some((angle_between::RadiansInput::INDEX, "Radians"))
+    } else if identifier == &angle_to::IDENTIFIER {
+        Some((angle_to::RadiansInput::INDEX, "Radians"))
     } else if identifier == &dot_product::IDENTIFIER {
         Some((dot_product::NormalizeInput::INDEX, "Normalize"))
     } else if identifier == &modulo::IDENTIFIER {
@@ -19299,6 +19326,187 @@ mod tests {
                 ));
                 assert_eq!(graph_boolean_literal(document), original);
             }
+        });
+    }
+
+    #[test]
+    fn at_gra_vec2_components_keep_position_types_and_component_order_on_reopen() {
+        use graphite_document_graph_storage::NoMetadata;
+        use graphite_std::extract_xy::XY;
+
+        futures::executor::block_on(async {
+            let mut vector_graph = NodeNetwork::default();
+            let combine = resolve_proto_node_type(combine_vec_2::IDENTIFIER)
+                .expect("pinned Combine Vec2")
+                .node_template_input_override([
+                    None,
+                    Some(NodeInput::value(TaggedValue::Number(3.), true)),
+                    Some(NodeInput::value(TaggedValue::Number(-4.), true)),
+                ])
+                .into_parts()
+                .0;
+            vector_graph.nodes.insert(NodeId(1), combine);
+            let extract =
+                resolve_proto_node_type(extract_xy::IDENTIFIER).expect("pinned Extract XY");
+            for (id, axis) in [(NodeId(2), XY::X), (NodeId(3), XY::Y)] {
+                let node = extract
+                    .node_template_input_override([
+                        Some(NodeInput::node(NodeId(1), 0)),
+                        Some(NodeInput::value(TaggedValue::XY(axis), false)),
+                    ])
+                    .into_parts()
+                    .0;
+                vector_graph.nodes.insert(id, node);
+            }
+            let left = DVec2::new(3., 4.);
+            let right = DVec2::new(3., 1.);
+            let transform = |position| {
+                DAffine2::from_scale_angle_translation(DVec2::new(4., 2.), 0.3, position)
+            };
+            let angle = resolve_proto_node_type(angle_to::IDENTIFIER).expect("pinned Angle To");
+            for (index, (from, to)) in [
+                (TaggedValue::DVec2(left), TaggedValue::DVec2(right)),
+                (
+                    TaggedValue::DVec2(left),
+                    TaggedValue::DAffine2(transform(right)),
+                ),
+                (
+                    TaggedValue::DAffine2(transform(left)),
+                    TaggedValue::DVec2(right),
+                ),
+                (
+                    TaggedValue::DAffine2(transform(left)),
+                    TaggedValue::DAffine2(transform(right)),
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let node = angle
+                    .node_template_input_override([
+                        Some(NodeInput::value(from, false)),
+                        Some(NodeInput::value(to, true)),
+                        None,
+                    ])
+                    .into_parts()
+                    .0;
+                vector_graph.nodes.insert(NodeId(4 + index as u64), node);
+            }
+            let wrong_axis = extract
+                .node_template_input_override([
+                    Some(NodeInput::node(NodeId(1), 0)),
+                    Some(NodeInput::value(TaggedValue::Number(1.), false)),
+                ])
+                .into_parts()
+                .0;
+            vector_graph.nodes.insert(NodeId(8), wrong_axis);
+            let mapped_vec2 = resolve_proto_node_type(combine_vec_2::IDENTIFIER)
+                .expect("pinned mapped Combine Vec2")
+                .node_template_input_override([
+                    None,
+                    Some(NodeInput::value(
+                        TaggedValue::Numbers(vec![1., 0., -1.]),
+                        true,
+                    )),
+                    Some(NodeInput::value(
+                        TaggedValue::Numbers(vec![0., 1., 0.]),
+                        true,
+                    )),
+                ])
+                .into_parts()
+                .0;
+            vector_graph.nodes.insert(NodeId(9), mapped_vec2);
+            let mapped_y = extract
+                .node_template_input_override([
+                    Some(NodeInput::node(NodeId(9), 0)),
+                    Some(NodeInput::value(TaggedValue::XY(XY::Y), false)),
+                ])
+                .into_parts()
+                .0;
+            vector_graph.nodes.insert(NodeId(10), mapped_y);
+            let mapped_angles = angle
+                .node_template_input_override([
+                    Some(NodeInput::value(TaggedValue::DVec2(DVec2::ZERO), false)),
+                    Some(NodeInput::node(NodeId(9), 0)),
+                    None,
+                ])
+                .into_parts()
+                .0;
+            vector_graph.nodes.insert(NodeId(11), mapped_angles);
+            vector_graph.exports = vec![NodeInput::node(NodeId(7), 0)];
+            let mut owner = document();
+            let resources = HashMapResourceStorage::new();
+            owner
+                .commit_from_runtime(
+                    &vector_graph,
+                    &NoMetadata,
+                    &graphite_resource::ResourceRegistry::new(),
+                    &resources,
+                )
+                .expect("save exact Vec2 definitions");
+            let archive: Arc<[u8]> = owner
+                .export_to_bytes(
+                    ExportFormat::Zip,
+                    ExportOptions::default(),
+                    &resources,
+                    None,
+                )
+                .await
+                .expect("export typed position graph")
+                .into();
+            let saved = open_gdd_zip(&archive, budget())
+                .await
+                .expect("reopen typed graph");
+            let nodes = saved.graph_nodes().await.expect("saved nodes");
+            for node in &nodes {
+                let value = saved.preview_graph_numeric_output(node).await;
+                let expected = match node.local_id {
+                    NodeId(1) => GddNumericValue::Vector([3., -4.]),
+                    NodeId(2) => GddNumericValue::Number(3.),
+                    NodeId(3) => GddNumericValue::Number(-4.),
+                    NodeId(4..=7) => GddNumericValue::Number(-90.),
+                    NodeId(8) => {
+                        assert!(matches!(
+                            value,
+                            Err(GddArchiveError::UnsupportedGraphNumericPreview)
+                        ));
+                        continue;
+                    }
+                    NodeId(9) => continue,
+                    NodeId(10) => GddNumericValue::NumberList(vec![0., 1., 0.].into()),
+                    NodeId(11) => GddNumericValue::NumberList(vec![0., 90., 180.].into()),
+                    _ => panic!("known fixture node"),
+                };
+                assert!(value.expect("source graph output").same_value(&expected));
+            }
+            let output = nodes
+                .iter()
+                .find(|node| node.local_id == NodeId(7))
+                .expect("saved affine export");
+            let radians = saved
+                .set_graph_boolean_input_in_copy(output, true, budget())
+                .await
+                .expect("set source Radians");
+            let archive: Arc<[u8]> = radians
+                .export_archive(ArchiveFormat::Zip, budget().max_archive_bytes)
+                .expect("save typed angles")
+                .into();
+            let reopened = open_gdd_zip(&archive, budget())
+                .await
+                .expect("reopen radians");
+            let nodes = reopened.graph_nodes().await.expect("same saved nodes");
+            let node = nodes
+                .iter()
+                .find(|node| node.storage_id() == output.storage_id())
+                .expect("same root export");
+            let actual = reopened
+                .prepare_document_numeric_output(node, 0)
+                .await
+                .expect("typed root")
+                .evaluate()
+                .await
+                .expect("radians from affine translations");
+            assert!(actual.same_value(&GddNumericValue::Number(-std::f64::consts::FRAC_PI_2)));
         });
     }
 

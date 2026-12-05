@@ -929,6 +929,97 @@ mod tests {
     }
 
     #[test]
+    fn at_gra_vec2_components_resolve_pinned_position_and_axis_contracts() {
+        use graphite_glam::DAffine2;
+        use graphite_math_nodes::{angle_to, combine_vec_2};
+        use graphite_std::extract_xy::{XY, extract_xy};
+
+        let angle = registered_node(angle_to::IDENTIFIER.as_str()).expect("pinned Angle To");
+        assert_eq!(angle.metadata.display_name, "Angle To");
+        assert_eq!(
+            angle
+                .metadata
+                .fields
+                .iter()
+                .map(|field| field.name)
+                .collect::<Vec<_>>(),
+            ["Position From", "Position To", "Radians"]
+        );
+        let mut signatures = HashSet::new();
+        for (positions, radians, result) in [
+            (
+                [item!(DVec2), item!(DAffine2)],
+                item!(bool),
+                concrete!(Item<f64>),
+            ),
+            (
+                [list!(DVec2), list!(DAffine2)],
+                list!(bool),
+                concrete!(List<f64>),
+            ),
+        ] {
+            for from in &positions {
+                for to in &positions {
+                    signatures.insert(ranked_signature(
+                        [from.clone(), to.clone(), radians.clone()],
+                        result.clone(),
+                    ));
+                }
+            }
+        }
+        assert_eq!(angle.signatures.len(), 8);
+        assert_eq!(
+            angle.signatures.into_iter().collect::<HashSet<_>>(),
+            signatures
+        );
+
+        let combine =
+            registered_node(combine_vec_2::IDENTIFIER.as_str()).expect("pinned Combine Vec2");
+        assert_eq!(combine.metadata.display_name, "Combine Vec2");
+        assert_eq!(
+            combine
+                .metadata
+                .fields
+                .iter()
+                .map(|field| field.name)
+                .collect::<Vec<_>>(),
+            ["Primary", "X", "Y"]
+        );
+        assert_eq!(
+            combine.signatures.into_iter().collect::<HashSet<_>>(),
+            HashSet::from([
+                ranked_signature(
+                    [concrete!(()), item!(f64), item!(f64)],
+                    concrete!(Item<DVec2>)
+                ),
+                ranked_signature(
+                    [concrete!(()), list!(f64), list!(f64)],
+                    concrete!(List<DVec2>)
+                ),
+            ])
+        );
+
+        let extract = registered_node(extract_xy::IDENTIFIER.as_str()).expect("pinned Extract XY");
+        assert_eq!(extract.metadata.display_name, "Extract XY");
+        assert_eq!(
+            extract
+                .metadata
+                .fields
+                .iter()
+                .map(|field| field.name)
+                .collect::<Vec<_>>(),
+            ["Vector", "Axis"]
+        );
+        assert_eq!(
+            extract.signatures.into_iter().collect::<HashSet<_>>(),
+            HashSet::from([
+                ranked_signature([item!(DVec2), item!(XY)], concrete!(Item<f64>)),
+                ranked_signature([list!(DVec2), list!(XY)], concrete!(List<f64>)),
+            ])
+        );
+    }
+
+    #[test]
     fn at_gra_vec2_math_resolves_exact_source_ports_and_constructor_ranks() {
         use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::resolve_proto_node_type;
         use graphite_graph_craft::document::{NodeInput, value::TaggedValue};
