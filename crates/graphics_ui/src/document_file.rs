@@ -5614,6 +5614,7 @@ impl GraphiteDocumentItem {
                         format!("{red}, {green}, {blue}, {alpha}")
                     }
                     GddRasterAdjustmentValue::Boolean(_)
+                    | GddRasterAdjustmentValue::BlendMode(_)
                     | GddRasterAdjustmentValue::DesaturateMethod(_)
                     | GddRasterAdjustmentValue::LevelsChannel(_) => continue,
                 };
@@ -8017,6 +8018,7 @@ impl GraphiteDocumentItem {
                         .map_err(|error| error.to_string())
                 }),
             GddRasterAdjustmentValue::Boolean(_)
+            | GddRasterAdjustmentValue::BlendMode(_)
             | GddRasterAdjustmentValue::DesaturateMethod(_)
             | GddRasterAdjustmentValue::LevelsChannel(_) => {
                 return;
@@ -9147,6 +9149,7 @@ impl GraphiteDocumentItem {
                             )
                     }
                     GddRasterAdjustmentValue::LevelsChannel(_)
+                    | GddRasterAdjustmentValue::BlendMode(_)
                     | GddRasterAdjustmentValue::DesaturateMethod(_) => {
                         self.render_raster_adjustment_choice(node, input, window, cx)?
                     }
@@ -9169,16 +9172,19 @@ impl GraphiteDocumentItem {
                 current.to_string(),
                 AdjustmentChannel::list()
                     .iter()
-                    .copied()
-                    .flatten()
-                    .map(|(choice, option)| {
-                        (
-                            option.label,
-                            *choice == current,
-                            GddRasterAdjustmentValue::LevelsChannel(*choice),
-                        )
+                    .map(|group| {
+                        group
+                            .iter()
+                            .map(|(choice, option)| {
+                                (
+                                    SharedString::from(option.label),
+                                    *choice == current,
+                                    GddRasterAdjustmentValue::LevelsChannel(*choice),
+                                )
+                            })
+                            .collect()
                     })
-                    .collect::<Vec<_>>(),
+                    .collect::<Vec<Vec<_>>>(),
             ),
             GddRasterAdjustmentValue::DesaturateMethod(current) => (
                 "Method",
@@ -9187,14 +9193,38 @@ impl GraphiteDocumentItem {
                 current.to_string(),
                 DesaturateMethod::list()
                     .iter()
-                    .copied()
-                    .flatten()
-                    .map(|(choice, option)| {
-                        (
-                            option.label,
-                            *choice == current,
-                            GddRasterAdjustmentValue::DesaturateMethod(*choice),
-                        )
+                    .map(|group| {
+                        group
+                            .iter()
+                            .map(|(choice, option)| {
+                                (
+                                    SharedString::from(option.label),
+                                    *choice == current,
+                                    GddRasterAdjustmentValue::DesaturateMethod(*choice),
+                                )
+                            })
+                            .collect()
+                    })
+                    .collect(),
+            ),
+            GddRasterAdjustmentValue::BlendMode(current) => (
+                "Blend Mode",
+                "graphite-gdd-color-overlay-blend",
+                "GRAPHITE-GDD-COLOR-OVERLAY-BLEND",
+                current.to_string(),
+                BlendMode::list_svg_subset()
+                    .into_iter()
+                    .map(|group| {
+                        group
+                            .iter()
+                            .map(|choice| {
+                                (
+                                    SharedString::from(choice.to_string()),
+                                    *choice == current,
+                                    GddRasterAdjustmentValue::BlendMode(*choice),
+                                )
+                            })
+                            .collect()
                     })
                     .collect(),
             ),
@@ -9203,41 +9233,46 @@ impl GraphiteDocumentItem {
         let item = cx.entity().downgrade();
         let index = input.index;
         let menu = ContextMenu::build(window, cx, |mut menu, _, _| {
-            for (name, already_selected, value) in choices {
-                let entry_selector = format!("{selector}-{}", name.to_ascii_uppercase());
-                let item = item.clone();
-                let node = Box::new(node.clone());
-                menu = menu.custom_entry(
-                    move |_, _| {
-                        div()
-                            .debug_selector({
-                                let entry_selector = entry_selector.clone();
-                                move || entry_selector.clone()
-                            })
-                            .p_2()
-                            .child(Label::new(name))
-                            .into_any_element()
-                    },
-                    move |window, cx| {
-                        if !already_selected && let Some(item) = item.upgrade() {
-                            item.update(cx, |item, cx| {
-                                if item.model.read(cx).working.is_some() {
-                                    item.apply_graph_edit(
-                                        GraphiteCopy::EditNode {
-                                            node: node.clone(),
-                                            change: NodeCopyChange::RasterAdjustmentInput(
-                                                index,
-                                                value.clone(),
-                                            ),
-                                        },
-                                        window,
-                                        cx,
-                                    );
-                                }
-                            });
-                        }
-                    },
-                );
+            for (group_index, group) in choices.into_iter().enumerate() {
+                if group_index > 0 {
+                    menu = menu.separator();
+                }
+                for (name, already_selected, value) in group {
+                    let entry_selector = format!("{selector}-{}", name.to_ascii_uppercase());
+                    let item = item.clone();
+                    let node = Box::new(node.clone());
+                    menu = menu.custom_entry(
+                        move |_, _| {
+                            div()
+                                .debug_selector({
+                                    let entry_selector = entry_selector.clone();
+                                    move || entry_selector.clone()
+                                })
+                                .p_2()
+                                .child(Label::new(name.clone()))
+                                .into_any_element()
+                        },
+                        move |window, cx| {
+                            if !already_selected && let Some(item) = item.upgrade() {
+                                item.update(cx, |item, cx| {
+                                    if item.model.read(cx).working.is_some() {
+                                        item.apply_graph_edit(
+                                            GraphiteCopy::EditNode {
+                                                node: node.clone(),
+                                                change: NodeCopyChange::RasterAdjustmentInput(
+                                                    index,
+                                                    value.clone(),
+                                                ),
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                });
+                            }
+                        },
+                    );
+                }
             }
             menu
         });
@@ -24273,6 +24308,7 @@ mod tests {
         use graphite_std::raster_nodes::adjustments::{
             black_and_white, brightness_contrast, gamma_correction, posterize,
         };
+        use graphite_std::raster_nodes::blending_nodes::color_overlay;
 
         let graph = NodeNetwork {
             nodes: [
@@ -24280,6 +24316,7 @@ mod tests {
                 (NodeId(7), posterize::IDENTIFIER),
                 (NodeId(9), brightness_contrast::IDENTIFIER),
                 (NodeId(11), black_and_white::IDENTIFIER),
+                (NodeId(13), color_overlay::IDENTIFIER),
             ]
             .into_iter()
             .map(|(id, identifier)| {
@@ -24429,6 +24466,23 @@ mod tests {
             "GRAPHITE-GDD-APPLY-RASTER-ADJUSTMENT-INPUT-3",
             "75",
         );
+        click(window, "GRAPHITE-GDD-NODE-COPY-CHOOSE");
+        paint(window);
+        click(window, "GRAPHITE-GDD-NODE-COPY-ITEM-4");
+        edit_parameter(
+            window,
+            "GRAPHITE-GDD-RASTER-ADJUSTMENT-INPUT-1",
+            "GRAPHITE-GDD-APPLY-RASTER-ADJUSTMENT-INPUT-1",
+            "0.7, 0.2, 0.3, 0.8",
+        );
+        click(window, "GRAPHITE-GDD-COLOR-OVERLAY-BLEND");
+        click(window, "GRAPHITE-GDD-COLOR-OVERLAY-BLEND-MULTIPLY");
+        edit_parameter(
+            window,
+            "GRAPHITE-GDD-RASTER-ADJUSTMENT-INPUT-3",
+            "GRAPHITE-GDD-APPLY-RASTER-ADJUSTMENT-INPUT-3",
+            "37",
+        );
         let edited_path = PathBuf::from("/project/edited-raster-adjustments.gdd");
         click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
         window.simulate_new_path_selection(|_| Some(edited_path.clone()));
@@ -24437,8 +24491,17 @@ mod tests {
             .await
             .expect("reopen edited adjustments");
         let nodes = saved.graph_nodes().await.expect("saved nodes");
-        let [gamma, posterize, brightness_contrast, black_and_white] = nodes.as_slice() else {
-            panic!("reopened Gamma Correction, Posterize, Brightness/Contrast and Black & White")
+        let [
+            gamma,
+            posterize,
+            brightness_contrast,
+            black_and_white,
+            overlay,
+        ] = nodes.as_slice()
+        else {
+            panic!(
+                "reopened Gamma Correction, Posterize, Brightness/Contrast, Black & White and Color Overlay"
+            )
         };
         let [value, inverse] = gamma.raster_adjustment_inputs() else {
             panic!("reopened gamma and inverse");
@@ -24480,6 +24543,21 @@ mod tests {
         assert!(matches!(
             reds.value,
             GddRasterAdjustmentValue::Scalar(GddNumericValue::Number(75.))
+        ));
+        let [color, blend, opacity] = overlay.raster_adjustment_inputs() else {
+            panic!("reopened overlay parameters");
+        };
+        assert!(
+            matches!(color.value, GddRasterAdjustmentValue::Color(value) if value ==
+            graphite_core_types::Color::from_gamma_srgb_channels(0.7, 0.2, 0.3, 0.8))
+        );
+        assert!(matches!(
+            blend.value,
+            GddRasterAdjustmentValue::BlendMode(BlendMode::Multiply)
+        ));
+        assert!(matches!(
+            opacity.value,
+            GddRasterAdjustmentValue::Scalar(GddNumericValue::Number(37.))
         ));
         assert_eq!(
             filesystem.load_bytes(&path).await.expect("source ZIP"),

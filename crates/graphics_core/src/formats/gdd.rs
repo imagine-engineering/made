@@ -89,6 +89,7 @@ use graphite_raster_nodes::{
         brightness_contrast, desaturate, exposure, extract_channel, gamma_correction, invert,
         levels, make_opaque, posterize, threshold, vibrance,
     },
+    blending_nodes::color_overlay,
     std_nodes::{combine_channels, empty_image},
 };
 use graphite_std::{
@@ -1321,6 +1322,7 @@ pub enum GddRasterAdjustmentValue {
     Color(Color),
     LevelsChannel(AdjustmentChannel),
     DesaturateMethod(DesaturateMethod),
+    BlendMode(BlendMode),
 }
 
 impl GddRasterAdjustmentValue {
@@ -1339,6 +1341,7 @@ impl GddRasterAdjustmentValue {
             TaggedValue::Color(value) => Some(Self::Color(*value)),
             TaggedValue::AdjustmentChannel(value) => Some(Self::LevelsChannel(*value)),
             TaggedValue::DesaturateMethod(value) => Some(Self::DesaturateMethod(*value)),
+            TaggedValue::BlendMode(value) => Some(Self::BlendMode(*value)),
             _ => None,
         }
     }
@@ -1350,6 +1353,7 @@ impl GddRasterAdjustmentValue {
             (Self::Color(first), Self::Color(second)) => first == second,
             (Self::LevelsChannel(first), Self::LevelsChannel(second)) => first == second,
             (Self::DesaturateMethod(first), Self::DesaturateMethod(second)) => first == second,
+            (Self::BlendMode(first), Self::BlendMode(second)) => first == second,
             _ => false,
         }
     }
@@ -8137,6 +8141,10 @@ impl InspectedGddV1 {
             }
             (Boolean(_), Boolean(value)) => TaggedValue::Bool(*value),
             (
+                GddRasterAdjustmentValue::BlendMode(_),
+                GddRasterAdjustmentValue::BlendMode(value),
+            ) => TaggedValue::BlendMode(*value),
+            (
                 GddRasterAdjustmentValue::DesaturateMethod(_),
                 GddRasterAdjustmentValue::DesaturateMethod(value),
             ) => TaggedValue::DesaturateMethod(*value),
@@ -11589,6 +11597,7 @@ fn is_saved_raster_adjustment(identifier: &ProtoNodeIdentifier) -> bool {
         make_opaque::IDENTIFIER,
         black_and_white::IDENTIFIER,
         brightness_contrast::IDENTIFIER,
+        color_overlay::IDENTIFIER,
         desaturate::IDENTIFIER,
         exposure::IDENTIFIER,
         gamma_correction::IDENTIFIER,
@@ -11671,6 +11680,12 @@ fn valid_saved_raster_adjustment_parameters(
             number(exposure).is_some_and(|stops| 2_f32.powf(stops as f32).is_finite())
                 && number(offset).is_some()
                 && number(gamma).is_some_and(|gamma| gamma >= 0.0001)
+        }
+        [color, mode, opacity] if identifier == &color_overlay::IDENTIFIER => {
+            matches!(color.as_value(), Some(TaggedValue::Color(color))
+                if color.to_gamma_srgb_channels().into_iter().all(f32::is_finite))
+                && matches!(mode.as_value(), Some(TaggedValue::BlendMode(_)))
+                && in_range(opacity, 0., 100.)
         }
         [records @ .., channel] if identifier == &levels::IDENTIFIER => {
             let (groups, extra) = records.as_chunks::<5>();
@@ -17557,6 +17572,25 @@ mod tests {
             (
                 desaturate::IDENTIFIER,
                 vec![TaggedValue::DesaturateMethod(method)],
+            )
+        }));
+    }
+
+    #[test]
+    fn at_gra_node_147_3_renders_saved_color_overlay_modes() {
+        let modes = BlendMode::list().into_iter().flatten().copied().chain([
+            BlendMode::Erase,
+            BlendMode::Restore,
+            BlendMode::MultiplyAlpha,
+        ]);
+        assert_saved_raster_adjustment_parameters(modes.map(|mode| {
+            (
+                color_overlay::IDENTIFIER,
+                vec![
+                    TaggedValue::Color(Color::from_gamma_srgb_channels(0.7, 0.2, 0.3, 0.8)),
+                    TaggedValue::BlendMode(mode),
+                    TaggedValue::Number(37.),
+                ],
             )
         }));
     }
