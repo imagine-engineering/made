@@ -1,5 +1,10 @@
 use std::{
-    collections::BTreeMap, fmt, future::Future, ops::Sub, panic::AssertUnwindSafe, sync::Arc,
+    collections::{BTreeMap, HashMap},
+    fmt,
+    future::Future,
+    ops::Sub,
+    panic::AssertUnwindSafe,
+    sync::Arc,
 };
 
 use futures::FutureExt as _;
@@ -32,7 +37,7 @@ use graphite_interpreted_executor::{
 use graphite_math_nodes::{NthRoot, SafeDivide};
 use graphite_raster_types::Raster;
 use graphite_std::{
-    ATTR_EDITOR_LAYER_PATH, ATTR_TRANSFORM, Artboard, Graphic,
+    ATTR_EDITOR_LAYER_PATH, ATTR_TRANSFORM, Artboard, Graphic, Vector,
     application_io::{ApplicationIo as _, ExportFormat, GetEditorPreferences, RenderConfig},
     bounds::RenderBoundingBox,
     brush::{BrushCache, Stroke, basic_brush::basic_brush, brush_strokes},
@@ -1236,6 +1241,64 @@ pub(crate) async fn evaluate_cpu_svg_with_resources(
     encoded_png: Option<(NodeId, &CpuSvgEncodedPngInput)>,
     resources: &SavedGraphResources,
 ) -> Result<RenderOutput, CpuSvgEvaluationError> {
+    execute_checked_cpu_svg(network, configuration, budget, encoded_png, resources)
+        .await
+        .map(|(output, _)| output)
+}
+
+pub(crate) struct CanvasGraphRender {
+    pub render: RenderOutput,
+    pub path_sources: HashMap<NodeId, Vector>,
+}
+
+pub(crate) async fn evaluate_cpu_canvas_with_path_sources(
+    network: &NodeNetwork,
+    configuration: RenderConfig,
+    budget: CpuSvgEvaluationBudget,
+    resources: &SavedGraphResources,
+    path_owners: &[NodeId],
+) -> Result<CanvasGraphRender, CpuSvgEvaluationError> {
+    let (render, executor) =
+        execute_checked_cpu_svg(network, configuration, budget, None, resources).await?;
+    Ok(CanvasGraphRender {
+        render,
+        path_sources: read_path_source_monitors(&executor, path_owners),
+    })
+}
+
+fn read_path_source_monitors(
+    executor: &DynamicExecutor,
+    path_owners: &[NodeId],
+) -> HashMap<NodeId, Vector> {
+    path_owners
+        .iter()
+        .filter_map(|&owner| {
+            let record = executor
+                .introspect(&[owner, crate::registry::PATH_CONTENT_MONITOR])
+                .ok()?;
+            let source = if let Some(record) =
+                record.downcast_ref::<IORecord<Context<'static>, List<Vector>>>()
+            {
+                record.output.element(0).cloned().unwrap_or_default()
+            } else {
+                record
+                    .downcast_ref::<IORecord<Context<'static>, Item<Vector>>>()?
+                    .output
+                    .element()
+                    .clone()
+            };
+            Some((owner, source))
+        })
+        .collect()
+}
+
+async fn execute_checked_cpu_svg(
+    network: &NodeNetwork,
+    configuration: RenderConfig,
+    budget: CpuSvgEvaluationBudget,
+    encoded_png: Option<(NodeId, &CpuSvgEncodedPngInput)>,
+    resources: &SavedGraphResources,
+) -> Result<(RenderOutput, DynamicExecutor), CpuSvgEvaluationError> {
     AssertUnwindSafe(async {
         // Both resource paths use memory-only proxies to keep rendering independent
         // of filesystem or host-service access.
@@ -1250,7 +1313,7 @@ pub(crate) async fn evaluate_cpu_svg_with_resources(
         } else if !resources.is_empty() {
             application_io.inject_resource_proxy(Box::new(resources.clone()));
         }
-        let (output, _) = execute_source_render(
+        let (output, executor) = execute_source_render(
             network,
             configuration,
             budget,
@@ -1268,7 +1331,7 @@ pub(crate) async fn evaluate_cpu_svg_with_resources(
         if svg.len() > budget.max_output_bytes {
             return Err(CpuSvgEvaluationError::OutputBudgetExceeded);
         }
-        Ok(output)
+        Ok((output, executor))
     })
     .catch_unwind()
     .await
@@ -1514,6 +1577,19 @@ impl CanvasGpuRenderer {
         budget: CpuSvgEvaluationBudget,
         resources: &SavedGraphResources,
     ) -> Result<RenderOutput, CanvasGpuError> {
+        self.render_with_path_sources(network, configuration, budget, resources, &[])
+            .await
+            .map(|output| output.render)
+    }
+
+    pub(crate) async fn render_with_path_sources(
+        &self,
+        network: &NodeNetwork,
+        configuration: RenderConfig,
+        budget: CpuSvgEvaluationBudget,
+        resources: &SavedGraphResources,
+        path_owners: &[NodeId],
+    ) -> Result<CanvasGraphRender, CanvasGpuError> {
         if configuration.export_format != ExportFormat::Raster
             || configuration.for_export
             || configuration.for_eyedropper
@@ -1542,7 +1618,7 @@ impl CanvasGpuRenderer {
                 application_io.inject_resource_proxy(Box::new(resources.clone()));
                 Arc::new(application_io)
             };
-            let (RenderOutput { data, metadata }, _) = execute_source_render(
+            let (RenderOutput { data, metadata }, graph) = execute_source_render(
                 network,
                 configuration,
                 budget,
@@ -1557,6 +1633,8 @@ impl CanvasGpuRenderer {
             if texture.width() != resolution.x || texture.height() != resolution.y {
                 return Err(CanvasGpuError::UnexpectedOutput);
             }
+            let path_sources = read_path_source_monitors(&graph, path_owners);
+            drop(graph);
             let raster = Raster::new_gpu(texture)
                 .convert(Footprint::BOUNDLESS, executor)
                 .await;
@@ -1567,13 +1645,16 @@ impl CanvasGpuRenderer {
             {
                 return Err(CanvasGpuError::UnexpectedOutput);
             }
-            Ok(RenderOutput {
-                data: RenderOutputType::Buffer {
-                    data,
-                    width,
-                    height,
+            Ok(CanvasGraphRender {
+                render: RenderOutput {
+                    data: RenderOutputType::Buffer {
+                        data,
+                        width,
+                        height,
+                    },
+                    metadata,
                 },
-                metadata,
+                path_sources,
             })
         })
         .catch_unwind()

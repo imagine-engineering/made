@@ -125,9 +125,10 @@ use super::{OriginalJson, legacy::PreservedLegacyDocument};
 #[cfg(test)]
 use crate::evaluate::evaluate_cpu_svg;
 use crate::evaluate::{
-    CanvasGpuRenderer, CpuSvgEvaluationBudget, NUMERIC_NETWORK_WRAPPER, NumericGraphEvaluator,
-    NumericGraphPreparationError, SavedGraphResources, UnaryNumericOperation,
-    evaluate_cpu_svg_with_resources, evaluate_merge_thumbnail, typecheck_detached_numeric_network,
+    CanvasGpuRenderer, CanvasGraphRender, CpuSvgEvaluationBudget, NUMERIC_NETWORK_WRAPPER,
+    NumericGraphEvaluator, NumericGraphPreparationError, SavedGraphResources,
+    UnaryNumericOperation, evaluate_cpu_canvas_with_path_sources, evaluate_cpu_svg_with_resources,
+    evaluate_merge_thumbnail, typecheck_detached_numeric_network,
     typecheck_detached_ranked_network, validate_svg_configuration,
 };
 
@@ -4617,7 +4618,9 @@ impl InspectedGddV1 {
             target.budget.max_viewport_pixels,
             |id, kind| resources.load(id, kind),
         )?;
-        let render = Self::render_detached_canvas(&detached, &resources, target, transform).await?;
+        let render = Self::render_detached_canvas(&detached, &resources, target, transform)
+            .await?
+            .render;
         set_canvas_layer_metadata(&mut document.network_interface, &render, transform);
         document.document_ptz = camera;
         let mut viewport = ViewportMessageHandler::default();
@@ -5565,7 +5568,7 @@ impl InspectedGddV1 {
             }
             let can_draw_artboard =
                 draft.is_none() && classify_document_artboard_source(&mut interface).is_ok();
-            let mut output = Self::render_unframed_canvas(
+            let (mut output, path_sources) = Self::render_unframed_canvas(
                 &detached,
                 &resources,
                 target,
@@ -5581,6 +5584,7 @@ impl InspectedGddV1 {
                     &output.render,
                     output.camera,
                     resolution.as_dvec2() / scale,
+                    path_sources,
                 ));
             }
             return Ok(output);
@@ -5649,7 +5653,10 @@ impl InspectedGddV1 {
         let camera = camera.unwrap_or_else(|| fit_canvas_camera(origin, size, logical_size));
         let transform = NavigationMessageHandler::default()
             .calculate_offset_transform(logical_size / 2., &camera);
-        let render = Self::render_detached_canvas(&detached, &resources, target, transform).await?;
+        let CanvasGraphRender {
+            render,
+            path_sources,
+        } = Self::render_detached_canvas(&detached, &resources, target, transform).await?;
         let pane_to_document = transform.inverse();
         let metadata = &render.metadata;
         let can_draw_artboard = draft.is_none()
@@ -5733,8 +5740,15 @@ impl InspectedGddV1 {
             || artboard_draft;
         let brush_targets = self.saved_canvas_brush_targets(&detached, &interface, &ids, &render);
         Ok(GddDocumentCanvasOutput {
-            snapping_document: has_canvas_geometry
-                .then(|| self.canvas_snapping_document(interface, &render, camera, logical_size)),
+            snapping_document: has_canvas_geometry.then(|| {
+                self.canvas_snapping_document(
+                    interface,
+                    &render,
+                    camera,
+                    logical_size,
+                    path_sources,
+                )
+            }),
             render,
             camera,
             document_size: size,
@@ -5750,7 +5764,7 @@ impl InspectedGddV1 {
         target: GddCanvasRenderTarget<'_>,
         requested_camera: Option<PTZ>,
         can_draw_artboard: bool,
-    ) -> Result<GddDocumentCanvasOutput, GddArchiveError> {
+    ) -> Result<(GddDocumentCanvasOutput, HashMap<NodeId, Vector>), GddArchiveError> {
         let logical_size = target.resolution.as_dvec2() / target.scale;
         if !logical_size.is_finite() || logical_size.min_element() <= 0. {
             return Err(GddArchiveError::GraphLayerPreviewBudget);
@@ -5761,7 +5775,7 @@ impl InspectedGddV1 {
         let mut render =
             Self::render_detached_canvas(detached, resources, target, initial_transform).await?;
         let pane_to_document = initial_transform.inverse();
-        let metadata = &render.metadata;
+        let metadata = &render.render.metadata;
         let bounds = metadata
             .click_targets
             .iter()
@@ -5798,15 +5812,18 @@ impl InspectedGddV1 {
                 }
             }
         }
-        Ok(GddDocumentCanvasOutput {
-            render,
-            camera,
-            document_size,
-            artboards: Vec::new(),
-            brush_targets: Vec::new(),
-            can_draw_artboard,
-            snapping_document: None,
-        })
+        Ok((
+            GddDocumentCanvasOutput {
+                render: render.render,
+                camera,
+                document_size,
+                artboards: Vec::new(),
+                brush_targets: Vec::new(),
+                can_draw_artboard,
+                snapping_document: None,
+            },
+            render.path_sources,
+        ))
     }
 
     fn saved_canvas_brush_targets(
@@ -5950,6 +5967,7 @@ impl InspectedGddV1 {
         render: &RenderOutput,
         camera: PTZ,
         viewport_size: DVec2,
+        path_sources: HashMap<NodeId, Vector>,
     ) -> Box<DocumentMessageHandler> {
         let mut document = self.canvas_snapping_defaults();
         document.document_ptz = camera;
@@ -5957,6 +5975,7 @@ impl InspectedGddV1 {
             .navigation_handler
             .calculate_offset_transform(viewport_size / 2., &camera);
         set_canvas_layer_metadata(&mut interface, render, transform);
+        interface.update_vector_modify(path_sources);
         document.network_interface = interface;
         document
     }
@@ -6062,9 +6081,26 @@ impl InspectedGddV1 {
         resources: &SavedGraphResources,
         target: GddCanvasRenderTarget<'_>,
         transform: DAffine2,
-    ) -> Result<RenderOutput, GddArchiveError> {
+    ) -> Result<CanvasGraphRender, GddArchiveError> {
         let mut configuration =
             canvas_render_configuration(target.resolution, target.scale, transform);
+        let path_owners = detached
+            .nodes
+            .iter()
+            .filter_map(|(&id, node)| {
+                let [_, modification] = node.inputs.as_slice() else {
+                    return None;
+                };
+                (matches!(
+                    modification.as_value(),
+                    Some(TaggedValue::VectorModification(_))
+                ) && matches!(
+                    checked_saved_graphic_node(node),
+                    Some((_, SavedGraphicProfile::Path))
+                ))
+                .then_some(id)
+            })
+            .collect::<Vec<_>>();
         if let Some((renderer, mode)) = target.raster {
             configuration.render_mode = mode;
             configuration.export_format = SvgExportFormat::Raster;
@@ -6075,12 +6111,27 @@ impl InspectedGddV1 {
             validate_saved_gpu_brush_work(detached, configuration, target.budget)?;
             validate_saved_ellipse_radius_sources(detached).await?;
             return renderer
-                .render(detached, configuration, target.budget, resources)
+                .render_with_path_sources(
+                    detached,
+                    configuration,
+                    target.budget,
+                    resources,
+                    &path_owners,
+                )
                 .await
                 .map_err(|error| GddArchiveError::GraphLayerPreviewEvaluation(error.to_string()));
         }
-        Self::render_detached_saved_layer_svg(detached, resources, configuration, target.budget)
-            .await
+        Self::validate_detached_saved_layer_svg(detached, resources, configuration, target.budget)
+            .await?;
+        evaluate_cpu_canvas_with_path_sources(
+            detached,
+            configuration,
+            target.budget,
+            resources,
+            &path_owners,
+        )
+        .await
+        .map_err(|error| GddArchiveError::GraphLayerPreviewEvaluation(error.to_string()))
     }
 
     async fn render_detached_saved_layer_svg(
@@ -6089,16 +6140,25 @@ impl InspectedGddV1 {
         configuration: RenderConfig,
         budget: CpuSvgEvaluationBudget,
     ) -> Result<RenderOutput, GddArchiveError> {
+        Self::validate_detached_saved_layer_svg(detached, resources, configuration, budget).await?;
+        evaluate_cpu_svg_with_resources(detached, configuration, budget, None, resources)
+            .await
+            .map_err(|error| GddArchiveError::GraphLayerPreviewEvaluation(error.to_string()))
+    }
+
+    async fn validate_detached_saved_layer_svg(
+        detached: &NodeNetwork,
+        resources: &SavedGraphResources,
+        configuration: RenderConfig,
+        budget: CpuSvgEvaluationBudget,
+    ) -> Result<(), GddArchiveError> {
         validate_svg_configuration(configuration, budget)
             .map_err(|error| GddArchiveError::GraphLayerPreviewEvaluation(error.to_string()))?;
         validate_saved_graphic_work(detached, resources)?;
         validate_saved_raster_work(detached, budget, resources)?;
         validate_saved_raster_pattern_work(detached, configuration, budget)?;
         validate_saved_gpu_brush_work(detached, configuration, budget)?;
-        validate_saved_ellipse_radius_sources(detached).await?;
-        evaluate_cpu_svg_with_resources(detached, configuration, budget, None, resources)
-            .await
-            .map_err(|error| GddArchiveError::GraphLayerPreviewEvaluation(error.to_string()))
+        validate_saved_ellipse_radius_sources(detached).await
     }
 
     pub async fn export_document_artboard_svg(
@@ -9115,7 +9175,8 @@ impl InspectedGddV1 {
                 self.saved_graph_resources(&detached, target.budget.max_viewport_pixels)?;
             let render =
                 Self::render_detached_canvas(&detached, &resources, target, document_to_viewport)
-                    .await?;
+                    .await?
+                    .render;
             set_canvas_layer_metadata(
                 &mut document.network_interface,
                 &render,
@@ -23197,6 +23258,237 @@ mod tests {
             validate_saved_repeat_work(&graph),
             Err(GddArchiveError::GraphLayerPreviewBudget)
         ));
+    }
+
+    async fn saved_path_monitor_fixture() -> PreservedGddV1 {
+        use graphite_resource::ResourceRegistry;
+
+        struct PathLayers;
+        impl NodeMetadataSource for PathLayers {
+            fn is_layer(&self, path: &[NodeId], id: NodeId) -> bool {
+                path.is_empty() && matches!(id, NodeId(1..=3))
+            }
+
+            fn reference(&self, path: &[NodeId]) -> Option<&str> {
+                match path {
+                    [NodeId(1)] => Some("Artboard"),
+                    [NodeId(2 | 3)] => Some("Merge"),
+                    [NodeId(4 | 5)] => Some("Path"),
+                    _ => None,
+                }
+            }
+        }
+
+        let [
+            artboard,
+            small_layer,
+            large_layer,
+            small_path,
+            large_path,
+            small_rectangle,
+            large_rectangle,
+            small_fill,
+            large_fill,
+        ] = [1, 2, 3, 4, 5, 6, 7, 8, 9].map(NodeId);
+        let connect = |id| Some(NodeInput::node(id, 0));
+        let layer = |behind, paint| {
+            merge_node_definition()
+                .expect("pinned Merge")
+                .node_template_input_override([behind, connect(paint)])
+                .into_parts()
+                .0
+        };
+        let path = |source| {
+            path_node_definition()
+                .expect("pinned Path")
+                .node_template_input_override([connect(source)])
+                .into_parts()
+                .0
+        };
+        let rectangle = |width| {
+            let mut template = resolve_proto_node_type(rectangle::IDENTIFIER)
+                .expect("pinned Rectangle")
+                .default_node_template();
+            template.inputs[rectangle::WidthInput::INDEX] =
+                NodeInput::value(TaggedValue::Number(width), false);
+            template.inputs[rectangle::HeightInput::INDEX] =
+                NodeInput::value(TaggedValue::Number(24.), false);
+            template.into_parts().0
+        };
+        let fill = |path, color| {
+            resolve_proto_node_type(fill::IDENTIFIER)
+                .expect("pinned Fill")
+                .node_template_input_override([
+                    connect(path),
+                    Some(NodeInput::value(TaggedValue::Color(color), false)),
+                ])
+                .into_parts()
+                .0
+        };
+        let network = NodeNetwork {
+            nodes: [
+                (
+                    artboard,
+                    artboard_node_definition()
+                        .expect("pinned Artboard")
+                        .node_template_input_override([
+                            None,
+                            connect(small_layer),
+                            Some(NodeInput::value(
+                                TaggedValue::DVec2(DVec2::splat(-80.)),
+                                false,
+                            )),
+                            Some(NodeInput::value(
+                                TaggedValue::DVec2(DVec2::splat(160.)),
+                                false,
+                            )),
+                        ])
+                        .into_parts()
+                        .0,
+                ),
+                (small_layer, layer(connect(large_layer), small_fill)),
+                (large_layer, layer(None, large_fill)),
+                (small_path, path(small_rectangle)),
+                (large_path, path(large_rectangle)),
+                (small_rectangle, rectangle(16.)),
+                (large_rectangle, rectangle(47.)),
+                (small_fill, fill(small_path, Color::BLUE)),
+                (large_fill, fill(large_path, Color::RED)),
+            ]
+            .into_iter()
+            .collect(),
+            exports: vec![NodeInput::node(artboard, 0)],
+            ..Default::default()
+        };
+        let mut document = document();
+        let resources = HashMapResourceStorage::new();
+        document
+            .commit_from_runtime(&network, &PathLayers, &ResourceRegistry::new(), &resources)
+            .expect("source monitor fixture");
+        let archive: Arc<[u8]> = document
+            .export_to_bytes(
+                ExportFormat::Zip,
+                ExportOptions::default(),
+                &resources,
+                None,
+            )
+            .await
+            .expect("save monitored Canvas")
+            .into();
+        open_gdd_zip(&archive, budget())
+            .await
+            .expect("reopen monitored Canvas")
+    }
+
+    fn assert_canvas_path_sources(frame: GddDocumentCanvasOutput) {
+        let source = frame.snapping_document.expect("Canvas source geometry");
+        let interface = &source.network_interface;
+        let sources = &source.metadata().vector_modify;
+        assert_eq!(sources.len(), 2);
+        let mut widths: Vec<_> = sources
+            .iter()
+            .map(|(id, vector)| {
+                let path = interface
+                    .document_node(id, &[])
+                    .expect("monitor's owning Path");
+                assert!(matches!(
+                    checked_saved_graphic_node(path),
+                    Some((_, SavedGraphicProfile::Path))
+                ));
+                let source = path
+                    .inputs
+                    .first()
+                    .and_then(NodeInput::as_node)
+                    .expect("wired Rectangle");
+                let rectangle = interface
+                    .document_node(&source, &[])
+                    .expect("monitor's source Rectangle");
+                let Some(TaggedValue::Number(width)) = rectangle
+                    .inputs
+                    .get(rectangle::WidthInput::INDEX)
+                    .and_then(NodeInput::as_value)
+                else {
+                    panic!("saved source width");
+                };
+                let [min, max] = vector
+                    .bounding_box_with_transform(DAffine2::IDENTITY)
+                    .expect("typed monitor Vector");
+                assert_eq!(max - min, DVec2::new(*width, 24.));
+                assert_eq!(vector.point_domain.ids().len(), 4);
+                *width
+            })
+            .collect();
+        widths.sort_by(f64::total_cmp);
+        assert_eq!(widths, [16., 47.]);
+    }
+
+    fn path_monitor_viewport_budget() -> CpuSvgEvaluationBudget {
+        CpuSvgEvaluationBudget {
+            max_viewport_pixels: 256 * 256,
+            max_output_bytes: 64 * 1024,
+        }
+    }
+
+    #[test]
+    fn at_gra_node_291_2_saved_canvas_keeps_each_path_monitor_source() {
+        futures::executor::block_on(async {
+            let original = saved_path_monitor_fixture().await;
+            let original_files = original.folder_files().expect("source folder");
+            let frame = original
+                .render_document_canvas_svg(
+                    UVec2::splat(256),
+                    1.,
+                    None,
+                    path_monitor_viewport_budget(),
+                )
+                .await
+                .expect("evaluate exact saved Path graphs");
+            assert!(matches!(frame.render.data, RenderOutputType::Svg { .. }));
+            assert_canvas_path_sources(frame);
+            assert_eq!(
+                original
+                    .folder_files()
+                    .expect("archive after Canvas evaluation"),
+                original_files
+            );
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires a physical Metal adapter"]
+    fn at_gra_node_291_2_metal_keeps_each_path_monitor_source() {
+        futures::executor::block_on(async {
+            let renderer = CanvasGpuRenderer::new()
+                .await
+                .expect("physical Metal renderer");
+            let adapter = renderer.metal_adapter_name().expect("Metal adapter");
+            let original = saved_path_monitor_fixture().await;
+            let frame = original
+                .render_document_canvas(
+                    GddCanvasRenderTarget {
+                        resolution: UVec2::splat(256),
+                        scale: 1.,
+                        budget: path_monitor_viewport_budget(),
+                        raster: Some((&renderer, RenderMode::Normal)),
+                    },
+                    None,
+                )
+                .await
+                .expect("render monitored paths on Metal");
+            assert!(matches!(
+                frame.render.data,
+                RenderOutputType::Buffer {
+                    width: 256,
+                    height: 256,
+                    ..
+                }
+            ));
+            assert_canvas_path_sources(frame);
+            eprintln!(
+                "Two distinct saved Path monitor sources survived the exact Canvas render on {adapter}"
+            );
+        });
     }
 
     #[test]
