@@ -3123,15 +3123,14 @@ impl GraphiteDocumentItem {
             Some((node, target))
         });
         if let Some(selected) = selected {
-            let mut selected_targets = canvas
-                .brush_targets
-                .iter()
-                .filter(|target| target.matches_node(selected));
-            if let Some(target) = selected_targets.next() {
+            let mut selected_targets = candidates
+                .clone()
+                .filter(|(_, target)| target.matches_selection(selected));
+            if let Some((node, target)) = selected_targets.next() {
                 return selected_targets
                     .next()
                     .is_none()
-                    .then(|| (selected.clone(), target.clone()));
+                    .then(|| (node.clone(), target.clone()));
             }
         }
         let (node, target) = candidates.next()?;
@@ -4578,6 +4577,7 @@ impl GraphiteDocumentItem {
         let target = canvas.target;
         let model = self.model.read(cx);
         let current = Arc::ptr_eq(&canvas.revision, &model.revision);
+        let working_copy = model.working.is_some();
         let graph_overlay_open = canvas.graph_overlay.is_some();
         let show_artwork_overlays = current && !graph_overlay_open;
         let artwork_hit = canvas.artwork_hit.as_ref().filter(|hit| {
@@ -4782,8 +4782,11 @@ impl GraphiteDocumentItem {
                     .children(view_controls)
                     .when(show_brush, |toolbar| {
                         let available = self.brush_tool_target(cx).is_some() || self.brush_new_layer_navigation(cx).is_some();
+                        let select_group = brush_enabled && !available && working_copy && !canvas.brush_targets.is_empty();
                         let label = if !brush_enabled {
                             "Brush (enable graphite.brush_tool)"
+                        } else if select_group {
+                            "Select Brush Layer"
                         } else if !available {
                             "Brush (select an editable stroke layer)"
                         } else if canvas.brush_armed {
@@ -4794,8 +4797,14 @@ impl GraphiteDocumentItem {
                         toolbar.child(
                             div().debug_selector(|| "GRAPHITE-GDD-CANVAS-BRUSH".into()).child(
                                 Button::new("graphite-gdd-canvas-brush", label)
-                                    .disabled(!brush_enabled || !available)
-                                    .on_click(cx.listener(|item, _, window, cx| item.toggle_scene_brush(window, cx)))
+                                    .disabled(!brush_enabled || (!available && !select_group))
+                                    .on_click(cx.listener(move |item, _, window, cx| {
+                                        if select_group {
+                                            item.toggle_scene_graph_overlay(window, cx);
+                                        } else {
+                                            item.toggle_scene_brush(window, cx);
+                                        }
+                                    }))
                             )
                         )
                     })
@@ -26828,6 +26837,110 @@ mod tests {
         );
         eprintln!(
             "Native Brush painted a blank Canvas, undid one action, and reopened the first stroke"
+        );
+
+        let nodes = saved.graph_nodes().await.expect("saved Brush graph");
+        let first_stroke = nodes
+            .iter()
+            .find(|node| {
+                node.raster_adjustment_inputs()
+                    .iter()
+                    .any(|input| input.name == "Diameter")
+            })
+            .expect("first Brush stroke node");
+        let blue = graphite_core_types::Color::from_gamma_srgb_channels(0.05, 0.2, 0.95, 1.);
+        let (styled, group) = saved
+            .create_brush_group_in_copy(
+                first_stroke,
+                graphics_core::evaluate::BasicBrushStyle {
+                    color: blue,
+                    ..crate::tools::default_brush_style()
+                },
+                graphite_std::brush::Stroke {
+                    position: vec![DVec2::new(-48., 42.), DVec2::new(48., 42.)],
+                    seed: 613,
+                    ..Default::default()
+                },
+                ARCHIVE_BUDGET,
+            )
+            .await
+            .expect("fixture with two editable stroke groups");
+        let style_history = styled.history_len();
+        let styled_bytes = styled
+            .export_archive(ArchiveFormat::Zip, ARCHIVE_BUDGET.max_archive_bytes)
+            .expect("save style fixture");
+        let path = PathBuf::from("/project/styled-brush.gdd.zip");
+        filesystem
+            .write(&path, &styled_bytes)
+            .await
+            .expect("write style fixture");
+        let styled_item = workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(path, Default::default(), window, cx)
+            })
+            .await
+            .expect("open style fixture")
+            .downcast::<GraphiteDocumentItem>()
+            .expect("native style fixture");
+        paint(window);
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+        styled_item.read_with(window, |item, cx| {
+            assert_eq!(
+                item.scene_canvas
+                    .as_ref()
+                    .expect("styled Canvas")
+                    .brush_targets
+                    .len(),
+                2
+            );
+            assert!(item.brush_tool_target(cx).is_none());
+        });
+        click(window, "GRAPHITE-GDD-CANVAS-BRUSH");
+        let group_index = styled_item.read_with(window, |item, _| {
+            let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                panic!("saved layer panel for Brush group selection");
+            };
+            form.nodes
+                .iter()
+                .position(|node| group.contains(&node.storage_id()))
+                .expect("styled Brush layer row")
+        });
+        click(
+            window,
+            format!("GRAPHITE-GDD-GRAPH-NODE-{group_index}").leak(),
+        );
+        click(window, "GRAPHITE-GDD-CANVAS-GRAPH-TOGGLE");
+        let selected_stroke = styled_item.read_with(window, |item, cx| {
+            let (node, _) = item
+                .brush_tool_target(cx)
+                .expect("the selected layer group resolves to its stroke node");
+            assert!(node.raster_adjustment_inputs().iter().any(|input| {
+                matches!(&input.value, GddRasterAdjustmentValue::Color(color) if *color == blue)
+            }));
+            node.storage_id()
+        });
+        paint(window);
+        click(window, "GRAPHITE-GDD-CANVAS-BRUSH");
+        drag(window);
+        release(window);
+        styled_item.read_with(window, |item, cx| {
+            assert!(item.copy_feedback.is_none(), "{:?}", item.copy_feedback);
+            let (node, _) = item
+                .brush_tool_target(cx)
+                .expect("the edited group stays selected");
+            assert_eq!(node.storage_id(), selected_stroke);
+            assert_eq!(
+                item.model
+                    .read(cx)
+                    .gdd_contents()
+                    .expect("saved group stroke")
+                    .history_len(),
+                style_history + 1
+            );
+        });
+        eprintln!(
+            "Native Brush routed the drag to the selected layer group among two saved styles"
         );
     }
 

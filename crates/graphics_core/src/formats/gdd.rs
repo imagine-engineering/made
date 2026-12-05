@@ -571,6 +571,7 @@ pub struct GddCanvasRenderTarget<'a> {
 #[derive(Clone)]
 pub struct GddCanvasBrushTarget {
     storage_id: StorageNodeId,
+    group_storage_id: Option<StorageNodeId>,
     snapshot: Arc<()>,
     pane_to_stroke: DAffine2,
 }
@@ -578,6 +579,11 @@ pub struct GddCanvasBrushTarget {
 impl GddCanvasBrushTarget {
     pub fn matches_node(&self, node: &GddGraphNode) -> bool {
         self.storage_id == node.storage_id && Arc::ptr_eq(&self.snapshot, &node.snapshot)
+    }
+
+    pub fn matches_selection(&self, node: &GddGraphNode) -> bool {
+        (self.storage_id == node.storage_id || self.group_storage_id == Some(node.storage_id))
+            && Arc::ptr_eq(&self.snapshot, &node.snapshot)
     }
 
     pub fn stroke_position(&self, pane_position: DVec2) -> Option<DVec2> {
@@ -5740,9 +5746,6 @@ impl InspectedGddV1 {
         let mut targets = Vec::new();
         let mut remaining_branches = 64;
         for (&layer_id, layer) in &network.nodes {
-            if interface.is_locked(&layer_id, &[]) {
-                continue;
-            }
             let Some(footprint) = render.metadata.upstream_footprints.get(&layer_id) else {
                 continue;
             };
@@ -5765,6 +5768,18 @@ impl InspectedGddV1 {
             {
                 continue;
             }
+            if matches!(layer_id, NodeId(0) | NodeId(u64::MAX))
+                || interface.is_locked(&layer_id, &[])
+            {
+                continue;
+            }
+            if interface.is_layer(&layer_id, &[])
+                && interface
+                    .selected_nodes()
+                    .layer_locked(LayerNodeIdentifier::new(layer_id, interface), interface)
+            {
+                continue;
+            }
             let Some(matrix2) = footprint.transform.matrix2.try_inverse() else {
                 continue;
             };
@@ -5779,9 +5794,12 @@ impl InspectedGddV1 {
             else {
                 continue;
             };
-            targets.extend(sources.into_iter().filter_map(|(id, _)| {
+            targets.extend(sources.into_iter().filter_map(|(id, source)| {
+                editable_saved_brush_strokes(source)?;
+                let group = saved_brush_group(interface, id).ok()?;
                 Some(GddCanvasBrushTarget {
                     storage_id: *ids.get(&id)?,
+                    group_storage_id: group.and_then(|group| ids.get(&group.to_node()).copied()),
                     snapshot: self.snapshot.clone(),
                     pane_to_stroke,
                 })
@@ -12217,18 +12235,7 @@ fn brush_sibling_position(
         return Err(unsupported());
     }
     let metadata = interface.document_metadata();
-    let mut groups = metadata.all_layers().filter(|layer| {
-        interface
-            .upstream_output_connector(&InputConnector::layer_secondary_input(layer.to_node()), &[])
-            == Some(OutputConnector::primary_output(strokes_id))
-    });
-    let group = groups
-        .next()
-        .filter(|_| groups.next().is_none())
-        .ok_or_else(unsupported)?;
-    if interface.selected_nodes().layer_locked(group, interface) {
-        return Err(GddArchiveError::LockedLayerStructure);
-    }
+    let group = saved_brush_group(interface, strokes_id)?.ok_or_else(unsupported)?;
     let parent = group
         .parent(metadata)
         .filter(|parent| *parent != LayerNodeIdentifier::ROOT_PARENT)
@@ -12254,6 +12261,25 @@ fn brush_sibling_position(
         .position(|child| child == group)
         .ok_or_else(unsupported)?;
     Ok((parent, index))
+}
+
+fn saved_brush_group(
+    interface: &NodeNetworkInterface,
+    strokes_id: NodeId,
+) -> Result<Option<LayerNodeIdentifier>, GddArchiveError> {
+    let mut groups = interface.document_metadata().all_layers().filter(|layer| {
+        interface
+            .upstream_output_connector(&InputConnector::layer_secondary_input(layer.to_node()), &[])
+            == Some(OutputConnector::primary_output(strokes_id))
+    });
+    let group = groups.next();
+    if groups.next().is_some() {
+        return Err(GddArchiveError::UnsupportedBrushStrokeInput);
+    }
+    if group.is_some_and(|group| interface.selected_nodes().layer_locked(group, interface)) {
+        return Err(GddArchiveError::LockedLayerStructure);
+    }
+    Ok(group)
 }
 
 fn apply_new_brush_group(
@@ -20319,7 +20345,7 @@ mod tests {
                 .into_iter()
                 .find_map(|node| node.artboard_geometry())
                 .expect("source dimensions");
-            let (painted, _) = original
+            let (painted, first_selection) = original
                 .create_brush_layer_in_copy(
                     &[],
                     crate::evaluate::BasicBrushStyle {
@@ -20387,11 +20413,16 @@ mod tests {
             eprintln!("New saved Brush layer painted {painted_pixels} pixels on {adapter}");
 
             let nodes = reopened.graph_nodes().await.expect("reopened Brush graph");
+            let first_group = nodes
+                .iter()
+                .find(|node| first_selection.contains(&node.storage_id()))
+                .expect("saved original group");
+            assert!(initial_target.matches_selection(first_group));
             let source = nodes
                 .iter()
                 .find(|node| initial_target.matches_node(node))
                 .expect("source Brush stroke");
-            let (styled, _) = reopened
+            let (styled, new_selection) = reopened
                 .create_brush_group_in_copy(
                     source,
                     crate::evaluate::BasicBrushStyle {
@@ -20437,6 +20468,42 @@ mod tests {
             eprintln!(
                 "Reopened Brush styles preserved {painted_pixels} original pixels and painted {green_pixels} new pixels on {adapter}"
             );
+            let nodes = styled.graph_nodes().await.expect("both groups");
+            let new_group = nodes
+                .iter()
+                .find(|node| new_selection.contains(&node.storage_id()))
+                .expect("new Brush group");
+            assert_eq!(
+                both.brush_targets
+                    .iter()
+                    .filter(|target| target.matches_selection(new_group))
+                    .count(),
+                1
+            );
+            assert!(
+                !both
+                    .brush_targets
+                    .iter()
+                    .any(|target| target.matches_selection(first_group))
+            );
+            let locked = styled
+                .edit_root_layer_in_copy(new_group, GddRootLayerChange::Locked(true), budget())
+                .await
+                .expect("lock the new stroke group");
+            let locked_canvas = locked
+                .render_document_canvas(target, Some(canvas.camera))
+                .await
+                .expect("locked strokes still render");
+            assert_eq!(locked_canvas.brush_targets.len(), 1);
+            let RenderOutputType::Buffer {
+                data: locked_pixels,
+                ..
+            } = locked_canvas.render.data
+            else {
+                panic!("locked pixel readback");
+            };
+            assert_eq!(locked_pixels, data);
+            eprintln!("Locked Brush group stayed visible on {adapter} with no editable target");
         });
     }
 
