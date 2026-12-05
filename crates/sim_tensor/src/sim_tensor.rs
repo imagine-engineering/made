@@ -5,7 +5,7 @@ use std::{
     fmt,
     ops::Range,
     sync::{
-        Arc,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -996,27 +996,30 @@ impl TensorId {
 
 #[derive(Debug)]
 pub struct MutationLineage {
-    epoch: AtomicU64,
+    epoch: Mutex<u64>,
 }
 
 impl MutationLineage {
     fn new() -> Self {
         Self {
-            epoch: AtomicU64::new(0),
+            epoch: Mutex::new(0),
         }
     }
 
     pub fn epoch(&self) -> u64 {
-        self.epoch.load(Ordering::Acquire)
+        *self.lock_epoch()
+    }
+
+    fn lock_epoch(&self) -> MutexGuard<'_, u64> {
+        self.epoch.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn advance(&self) -> Result<(), TensorError> {
-        self.epoch
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
-                value.checked_add(1)
-            })
-            .map(|_| ())
-            .map_err(|_| TensorError::IdentifierOverflow)
+        let mut epoch = self.lock_epoch();
+        *epoch = epoch
+            .checked_add(1)
+            .ok_or(TensorError::IdentifierOverflow)?;
+        Ok(())
     }
 }
 
@@ -1431,6 +1434,54 @@ impl Tensor {
     }
 
     pub fn commit_in_place(&mut self, staged: Self) -> Result<(), TensorError> {
+        self.validate_in_place(&staged)?;
+        self.mutation.advance()?;
+        self.publish_in_place(staged);
+        Ok(())
+    }
+
+    #[cfg(feature = "cpu")]
+    pub(crate) fn commit_in_place_batch(
+        updates: Vec<(&mut Self, Self)>,
+        cancellation: &CancellationToken,
+    ) -> Result<(), TensorError> {
+        cancellation.check()?;
+        let mut lineages = Vec::new();
+        lineages
+            .try_reserve_exact(updates.len())
+            .map_err(|_| TensorError::ShapeOverflow)?;
+        for (target, staged) in &updates {
+            target.validate_in_place(staged)?;
+            lineages.push(target.mutation.as_ref());
+        }
+
+        // Aliases share epochs, and concurrent batches must acquire their locks in the same order.
+        lineages.sort_unstable_by_key(|lineage| std::ptr::from_ref(*lineage));
+        let mut planned_epochs = Vec::new();
+        planned_epochs
+            .try_reserve_exact(lineages.len())
+            .map_err(|_| TensorError::ShapeOverflow)?;
+        for group in lineages.chunk_by(|left, right| std::ptr::eq(*left, *right)) {
+            let epoch = group[0].lock_epoch();
+            let increments =
+                u64::try_from(group.len()).map_err(|_| TensorError::IdentifierOverflow)?;
+            let next = epoch
+                .checked_add(increments)
+                .ok_or(TensorError::IdentifierOverflow)?;
+            planned_epochs.push((epoch, next));
+        }
+
+        cancellation.check()?;
+        for (mut epoch, next) in planned_epochs {
+            *epoch = next;
+        }
+        for (target, staged) in updates {
+            target.publish_in_place(staged);
+        }
+        Ok(())
+    }
+
+    fn validate_in_place(&self, staged: &Self) -> Result<(), TensorError> {
         if self.access != ViewAccess::Writable {
             return Err(TensorError::ReadOnlyView);
         }
@@ -1446,11 +1497,12 @@ impl Tensor {
                 actual: staged.descriptor.stream,
             });
         }
-        validate_storage_bounds(&staged.descriptor, staged.storage.allocation.byte_len())?;
-        self.mutation.advance()?;
+        validate_storage_bounds(&staged.descriptor, staged.storage.allocation.byte_len())
+    }
+
+    fn publish_in_place(&mut self, staged: Self) {
         self.descriptor = staged.descriptor;
         self.storage = staged.storage;
-        Ok(())
     }
 }
 
@@ -1862,6 +1914,53 @@ mod tests {
             Ok(value) => value,
             Err(error) => panic!("test descriptor failed: {error}"),
         }
+    }
+
+    #[cfg(feature = "cpu")]
+    #[test]
+    fn batch_commit_validates_shared_epoch_capacity_before_mutating() -> Result<(), TensorError> {
+        let tensor = || Tensor::from_bytes(descriptor(vec![1]), vec![0; 4]);
+        let mut first = tensor()?;
+        let mut other = tensor()?;
+        if Arc::as_ptr(&first.mutation) < Arc::as_ptr(&other.mutation) {
+            std::mem::swap(&mut first, &mut other);
+        }
+        let mut alias = first.detached_alias()?;
+        let original_storage = first.storage_id();
+        let other_storage = other.storage_id();
+        let first_staged = tensor()?;
+        let alias_staged = tensor()?;
+        let other_staged = tensor()?;
+        let cancellation = CancellationToken::default();
+
+        *first.mutation.lock_epoch() = u64::MAX - 1;
+        assert_eq!(
+            Tensor::commit_in_place_batch(
+                vec![
+                    (&mut other, other_staged),
+                    (&mut first, first_staged),
+                    (&mut alias, alias_staged),
+                ],
+                &cancellation,
+            ),
+            Err(TensorError::IdentifierOverflow),
+        );
+        assert_eq!(other.mutation_version(), 0);
+        assert_eq!(other.storage_id(), other_storage);
+        assert_eq!(first.mutation_version(), u64::MAX - 1);
+        assert_eq!(first.storage_id(), original_storage);
+        assert_eq!(alias.storage_id(), original_storage);
+
+        *first.mutation.lock_epoch() = u64::MAX - 2;
+        Tensor::commit_in_place_batch(
+            vec![(&mut first, tensor()?), (&mut alias, tensor()?)],
+            &cancellation,
+        )?;
+        assert_eq!(first.mutation_version(), u64::MAX);
+        assert_eq!(alias.mutation_version(), u64::MAX);
+        assert_ne!(first.storage_id(), original_storage);
+        assert_ne!(alias.storage_id(), original_storage);
+        Ok(())
     }
 
     #[test]

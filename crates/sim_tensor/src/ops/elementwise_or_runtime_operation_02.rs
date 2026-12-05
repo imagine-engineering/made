@@ -322,14 +322,28 @@ pub fn adamw_with_context_exact_native(
         )?);
     }
     context.check()?;
-    for (index, next) in staged.into_iter().enumerate() {
-        parameters[index].commit_in_place(next.parameter)?;
-        exponential_averages[index].commit_in_place(next.exponential_average)?;
-        exponential_average_squares[index].commit_in_place(next.exponential_average_square)?;
+    let updates_per_parameter = if amsgrad { 4 } else { 3 };
+    let update_count = parameters.len().checked_mul(updates_per_parameter).ok_or(
+        ElementwiseRuntimePartTwoError::ShapeOverflow("AdamW publication list"),
+    )?;
+    let mut updates = reserved_vec(update_count, "AdamW publication list")?;
+    let targets = parameters
+        .iter_mut()
+        .zip(exponential_averages)
+        .zip(exponential_average_squares);
+    let mut maximum_targets = maximum_exponential_average_squares.iter_mut();
+    for (((parameter, average), square), next) in targets.zip(staged) {
+        updates.push((parameter, next.parameter));
+        updates.push((average, next.exponential_average));
+        updates.push((square, next.exponential_average_square));
         if let Some(maximum) = next.maximum_exponential_average_square {
-            maximum_exponential_average_squares[index].commit_in_place(maximum)?;
+            let target = maximum_targets.next().ok_or(ElementwiseRuntimePartTwoError::Invalid(
+                "AdamW maximum moment state must match staged updates",
+            ))?;
+            updates.push((target, maximum));
         }
     }
+    Tensor::commit_in_place_batch(updates, context.cancellation)?;
     Ok(())
 }
 

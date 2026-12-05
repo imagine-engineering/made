@@ -3,7 +3,7 @@ use sim_tensor::CpuWorkspaceAuthority;
 use sim_tensor::{
     BackendCapabilityMatrix, CancellationToken, CpuBackend, DType, DecodedScalar, DeviceId,
     GENERATED_RESOLVED_OPERATION_CONTRACT_SLICES, GradientMode, Scalar, StreamId, Tensor,
-    TensorDescriptor,
+    TensorDescriptor, TensorError, ViewAccess,
     generated_elementwise_or_runtime_operation_02::{
         ElementwiseRuntimePartTwoError, acos_jvp_with_context_exact_native,
         acos_vjp_with_context_exact_native, acos_with_context_exact_native,
@@ -703,6 +703,65 @@ fn adamw_stages_parameter_and_moment_updates_before_commit()
     assert_eq!(
         values(&backend, &authority, &averages[0], &cancellation)?,
         before_first_average
+    );
+    Ok(())
+}
+
+#[test]
+fn adamw_rejects_read_only_moment_without_publishing_any_updates()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (backend, authority) = backend()?;
+    let cancellation = CancellationToken::default();
+    let scalar = |value| upload_f32(&backend, &authority, &[1], &[value], &cancellation);
+    let mut parameters = [scalar(1.0)?, scalar(2.0)?];
+    let gradients = [scalar(0.1)?, scalar(-0.2)?];
+    let mut averages = [scalar(0.0)?, scalar(0.0)?];
+    let mut squares = [scalar(0.0)?, scalar(0.0)?];
+    let maximum = scalar(0.0)?;
+    let mut maxima = [
+        scalar(0.0)?,
+        maximum.view(maximum.descriptor().clone(), ViewAccess::ReadOnly)?,
+    ];
+    let snapshot = |groups: [&[Tensor]; 4]| {
+        groups
+            .into_iter()
+            .flatten()
+            .map(|tensor| (tensor.storage_id(), tensor.mutation_version()))
+            .collect::<Vec<_>>()
+    };
+    let before = snapshot([&parameters, &averages, &squares, &maxima]);
+
+    let result = adamw_with_context_exact_native(
+        &backend,
+        &mut parameters,
+        &gradients,
+        &mut averages,
+        &mut squares,
+        &mut maxima,
+        &[1, 1],
+        true,
+        0.9,
+        0.999,
+        0.01,
+        0.01,
+        1.0e-8,
+        false,
+        &backend.execution_context(
+            StreamId::DEFAULT,
+            authority.authorize_workspace(1024 * 1024)?,
+            &cancellation,
+        ),
+    );
+
+    assert!(matches!(
+        result,
+        Err(ElementwiseRuntimePartTwoError::Tensor(
+            TensorError::ReadOnlyView
+        ))
+    ));
+    assert_eq!(
+        snapshot([&parameters, &averages, &squares, &maxima]),
+        before
     );
     Ok(())
 }
