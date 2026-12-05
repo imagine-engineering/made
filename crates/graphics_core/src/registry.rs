@@ -12,7 +12,7 @@ use graphite_editor::messages::portfolio::document::{
         utility_types::{FrontendNodeType, InputTypeConstraint},
     },
     utility_types::network_interface::{
-        NodeNetworkTemplate, NodeTemplateImplementation, NodeTypePersistentMetadata,
+        NodeNetworkTemplate, NodeTemplate, NodeTemplateImplementation, NodeTypePersistentMetadata,
     },
 };
 use graphite_graph_craft::document::{
@@ -180,13 +180,30 @@ pub(crate) fn split_vec2_node_definition() -> Option<&'static DocumentNodeDefini
         .then_some(definition)
 }
 
+pub(crate) const PATH_CONTENT_MONITOR: NodeId = NodeId(0);
+
 pub(crate) fn path_node_definition() -> Option<&'static DocumentNodeDefinition> {
     let definition = resolve_network_node_type("Path")?;
-    let template = &definition.node_template;
-    let NodeTemplateImplementation::Network(network) = &template.implementation else {
-        return None;
+    pinned_path_template(&definition.node_template).then_some(definition)
+}
+
+fn pinned_path_template(template: &NodeTemplate) -> bool {
+    use graphite_graph_craft::{document::DocumentNodeMetadata, generic};
+    use graphite_std::{
+        memo,
+        vector::{VectorModification, path_modify},
     };
-    (template.inputs.as_slice()
+
+    let NodeTemplateImplementation::Network(network) = &template.implementation else {
+        return false;
+    };
+    let (Some(monitor), Some(modify)) = (
+        network.nodes.get(&PATH_CONTENT_MONITOR),
+        network.nodes.get(&NodeId(1)),
+    ) else {
+        return false;
+    };
+    template.inputs.as_slice()
         == [
             NodeInput::type_default(item!(Vector), true),
             NodeInput::value(TaggedValue::VectorModification(Default::default()), false),
@@ -195,8 +212,21 @@ pub(crate) fn path_node_definition() -> Option<&'static DocumentNodeDefinition> 
         && network.reference.as_deref() == Some("Path")
         && network.scope_injections.is_empty()
         && network.nodes.len() == 2
-        && network.exports.as_slice() == [NodeInput::node(NodeId(1), 0)])
-    .then_some(definition)
+        && network.exports.as_slice() == [NodeInput::node(NodeId(1), 0)]
+        && monitor.implementation
+            == NodeTemplateImplementation::ProtoNode(memo::monitor::IDENTIFIER)
+        && monitor.skip_deduplication
+        && monitor.call_argument == generic!(T)
+        && monitor.inputs.as_slice() == [NodeInput::import(generic!(T), 0)]
+        && modify.implementation == NodeTemplateImplementation::ProtoNode(path_modify::IDENTIFIER)
+        && !modify.skip_deduplication
+        && modify.call_argument == generic!(T)
+        && modify.inputs.as_slice()
+            == [
+                NodeInput::node(PATH_CONTENT_MONITOR, 0),
+                NodeInput::import(graphite_core_types::concrete!(VectorModification), 1),
+                NodeInput::Reflection(DocumentNodeMetadata::DocumentNodePath),
+            ]
 }
 
 pub(crate) fn custom_node_definition() -> Option<&'static DocumentNodeDefinition> {
@@ -699,6 +729,54 @@ mod tests {
             assert_eq!(child.inputs, inputs);
             assert_eq!(child.skip_deduplication, index == 4);
         }
+    }
+
+    #[test]
+    fn at_gra_node_291_1_requires_the_pinned_path_monitor_and_document_reflection() {
+        let source = path_node_definition().expect("pinned Path");
+        let mut template = source.node_template.clone();
+        assert_eq!(
+            template
+                .input_metadata
+                .iter()
+                .map(|port| port.persistent_metadata.input_name.as_str())
+                .collect::<Vec<_>>(),
+            ["Content", "Modification"],
+        );
+        assert!(pinned_path_template(&template));
+        let alter_monitor = |template: &mut NodeTemplate, remove| {
+            let NodeTemplateImplementation::Network(network) = &mut template.implementation else {
+                panic!("Path is a network");
+            };
+            if remove {
+                network.nodes.remove(&NodeId(0)).expect("source Monitor");
+            } else {
+                network
+                    .nodes
+                    .get_mut(&NodeId(0))
+                    .expect("source Monitor")
+                    .skip_deduplication = false;
+            }
+        };
+        alter_monitor(&mut template, false);
+        assert!(!pinned_path_template(&template));
+        let mut template = source.node_template.clone();
+        alter_monitor(&mut template, true);
+        assert!(!pinned_path_template(&template));
+
+        let mut template = source.node_template.clone();
+        let NodeTemplateImplementation::Network(network) = &mut template.implementation else {
+            panic!("Path is a network");
+        };
+        let path_modify = network
+            .nodes
+            .get_mut(&NodeId(1))
+            .expect("source Path Modify");
+        path_modify
+            .inputs
+            .pop()
+            .expect("reflected document node path");
+        assert!(!pinned_path_template(&template));
     }
 
     #[test]
