@@ -1763,6 +1763,78 @@ mod tests {
     }
 
     #[test]
+    fn at_gra_node_162_1_preserves_the_pinned_combine_channels_ports() {
+        use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::resolve_proto_node_type;
+        use graphite_raster_nodes::std_nodes::combine_channels;
+
+        let identifier = combine_channels::IDENTIFIER;
+        assert_eq!(
+            identifier.as_str(),
+            "raster_nodes::std_nodes::CombineChannelsNode"
+        );
+        assert_eq!(
+            [
+                combine_channels::RedInput::INDEX,
+                combine_channels::GreenInput::INDEX,
+                combine_channels::BlueInput::INDEX,
+                combine_channels::AlphaInput::INDEX,
+            ],
+            [1, 2, 3, 4]
+        );
+        let registered = registered_node(identifier.as_str()).expect("native source registration");
+        assert_eq!(registered.metadata.display_name, "Combine Channels");
+        assert_eq!(registered.metadata.category, "Raster: Channels");
+        assert!(registered.metadata.context_features.is_empty());
+        let definition = resolve_proto_node_type(identifier).expect("pinned definition");
+        let template = definition.default_node_template();
+        let [primary, channels @ ..] = template.inputs.as_slice() else {
+            panic!("reserved primary port and RGBA channels");
+        };
+        assert_eq!(*primary, NodeInput::value(TaggedValue::None, false));
+        assert_eq!(
+            channels,
+            std::array::from_fn::<_, 4, _>(|_| NodeInput::type_default(item!(Raster<CPU>), true))
+        );
+        assert_eq!(
+            template
+                .input_metadata
+                .iter()
+                .skip(1)
+                .map(|input| input.persistent_metadata.input_name.as_str())
+                .collect::<Vec<_>>(),
+            ["Red", "Green", "Blue", "Alpha"]
+        );
+        let id = NodeId(1);
+        let graph_for_inputs = |template: graphite_editor::messages::portfolio::document::utility_types::network_interface::NodeTemplate| {
+            graphite_graph_craft::document::NodeNetwork {
+                nodes: [(id, template.into_parts().0)].into_iter().collect(),
+                exports: vec![NodeInput::node(id, 0)],
+                ..Default::default()
+            }
+        };
+        let allowed = [concrete!(Raster<CPU>)];
+        let actual = crate::evaluate::typecheck_detached_ranked_network(
+            graph_for_inputs(template),
+            &allowed,
+            "Combine Channels must return a CPU raster.",
+        )
+        .expect("original scalar CPU constructor");
+        assert_eq!(actual.output.nested_type(), &item!(Raster<CPU>));
+        let invalid = definition.node_template_input_override([
+            None,
+            Some(NodeInput::value(TaggedValue::DVec2(DVec2::ONE), true)),
+        ]);
+        assert!(
+            crate::evaluate::typecheck_detached_ranked_network(
+                graph_for_inputs(invalid),
+                &allowed,
+                "Combine Channels must return a CPU raster.",
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn at_gra_node_163_1_registry_uses_the_source_extract_channel_enum() {
         use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::resolve_proto_node_type;
         use graphite_raster_nodes::adjustments::{RedGreenBlueAlpha, extract_channel};

@@ -8,6 +8,7 @@ use graphite_core_types::{
     value::ClonedNode,
 };
 use graphite_raster_nodes::adjustments::{ExtractChannelNode, RedGreenBlueAlpha};
+use graphite_raster_nodes::std_nodes::CombineChannelsNode;
 use graphite_raster_types::{CPU, Raster};
 use graphite_std::{Graphic, graphic::FlattenRasterNode};
 use graphite_vector_types::Gradient;
@@ -139,6 +140,20 @@ pub fn evaluate_extract_channel_cpu(
     let node = ExtractChannelNode::new(
         FutureWrapperNode::new(ClonedNode::new(image)),
         FutureWrapperNode::new(ClonedNode::new(Item::new_from_element(channel))),
+    );
+    futures::executor::block_on(AssertUnwindSafe(node.eval(())).catch_unwind())
+        .map_err(|_| RasterEvaluationError)
+}
+
+pub fn evaluate_combine_channels_cpu(
+    [red, green, blue, alpha]: [Item<Raster<CPU>>; 4],
+) -> Result<Item<Raster<CPU>>, RasterEvaluationError> {
+    let node = CombineChannelsNode::new(
+        FutureWrapperNode::new(ClonedNode::new(())),
+        FutureWrapperNode::new(ClonedNode::new(red)),
+        FutureWrapperNode::new(ClonedNode::new(green)),
+        FutureWrapperNode::new(ClonedNode::new(blue)),
+        FutureWrapperNode::new(ClonedNode::new(alpha)),
     );
     futures::executor::block_on(AssertUnwindSafe(node.eval(())).catch_unwind())
         .map_err(|_| RasterEvaluationError)
@@ -1260,6 +1275,65 @@ mod tests {
         {
             assert_eq!(output.attributes(), original.attributes());
             assert_opaque_color(output.element(), original.element());
+        }
+    }
+
+    #[test]
+    fn at_gra_node_162_2_recombines_the_pinned_extracted_channels() {
+        let original = image_item(
+            3,
+            1,
+            &[
+                [0.125, 0.25, 0.875, 0.5],
+                [0.6, 0.9, 0.1, 0.25],
+                [0., 1., 0.5, 0.],
+            ],
+        )
+        .with_attribute("image-name", String::from("channel source"));
+        let channels = [
+            RedGreenBlueAlpha::Red,
+            RedGreenBlueAlpha::Green,
+            RedGreenBlueAlpha::Blue,
+            RedGreenBlueAlpha::Alpha,
+        ]
+        .map(|channel| {
+            evaluate_extract_channel_cpu(original.clone(), channel).expect("pinned extraction")
+        });
+        let result = evaluate_combine_channels_cpu(channels.clone()).expect("pinned recombination");
+        assert_eq!(result.attributes(), original.attributes());
+        assert_eq!((result.element().width, result.element().height), (3, 1));
+        for (output, source) in result.element().data.iter().zip(&original.element().data) {
+            let actual = [output.r(), output.g(), output.b(), output.a()];
+            let expected = [source.r(), source.g(), source.b(), source.a()];
+            assert!(
+                actual
+                    .into_iter()
+                    .zip(expected)
+                    .all(|(actual, expected)| (actual - expected).abs() <= 1e-6)
+            );
+        }
+        let [_, green, _, _] = channels;
+        let green = green.with_attribute("image-name", String::from("first present"));
+        let missing = evaluate_combine_channels_cpu([
+            Item::default(),
+            green.clone(),
+            Item::default(),
+            Item::default(),
+        ])
+        .expect("absent channels use pinned defaults");
+        assert_eq!(missing.attributes(), green.attributes());
+        for (output, source) in missing.element().data.iter().zip(&green.element().data) {
+            assert_eq!([output.r(), output.b(), output.a()], [0., 0., 1.]);
+            assert!((output.g() - source.g()).abs() <= 1e-6);
+        }
+        let mismatched = image_item(1, 1, &[[0.5, 0.5, 0.5, 1.]]);
+        for empty in [
+            evaluate_combine_channels_cpu(std::array::from_fn(|_| Item::default())),
+            evaluate_combine_channels_cpu([Item::default(), green, mismatched, Item::default()]),
+        ] {
+            let empty = empty.expect("source default raster");
+            assert_eq!((empty.element().width, empty.element().height), (0, 0));
+            assert!(empty.element().data.is_empty());
         }
     }
 
