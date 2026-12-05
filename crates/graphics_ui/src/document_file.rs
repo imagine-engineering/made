@@ -49,6 +49,7 @@ use graphite_resource::ResourceId;
 use graphite_std::{
     application_io::{ExportFormat as RenderFormat, RenderConfig},
     extract_xy::XY,
+    raster_nodes::adjustments::RedGreenBlueAlpha,
     text_nodes::TextAlign,
     transform::Footprint,
     vector_types::vector::style::RenderMode,
@@ -1957,6 +1958,7 @@ enum NetworkPortChange {
 enum NodeCopyChange {
     Rename(String),
     AxisInput(XY),
+    ExtractChannel(RedGreenBlueAlpha),
     CombineVec2Input(XY, GddCombineVec2Input),
     ArtworkText {
         text: String,
@@ -2012,6 +2014,11 @@ impl NodeCopyChange {
             Self::AxisInput(axis) => {
                 archive
                     .set_graph_axis_input_in_copy(node, axis, ARCHIVE_BUDGET)
+                    .await
+            }
+            Self::ExtractChannel(channel) => {
+                archive
+                    .set_extract_channel_in_copy(node, channel, ARCHIVE_BUDGET)
                     .await
             }
             Self::CombineVec2Input(axis, input) => {
@@ -10441,6 +10448,33 @@ impl GraphiteDocumentItem {
                                             )
                                     })))
                             })
+                            .when_some(selected.extract_channel(), |panel, current| {
+                                panel.child(h_flex().id("graphite-gdd-extract-channel").gap_2().role(gpui::Role::RadioGroup)
+                                    .aria_label("Channel")
+                                    .child(Label::new("Channel"))
+                                    .children(RedGreenBlueAlpha::list().iter().copied().flatten().map(|(channel, option)| {
+                                        let channel = *channel;
+                                        let node = Box::new(selected.clone());
+                                        let name = option.label;
+                                        let selector = format!("GRAPHITE-GDD-EXTRACT-CHANNEL-{}", name.to_ascii_uppercase());
+                                        div().debug_selector(move || selector.clone())
+                                            .child(
+                                                Button::new(format!("graphite-gdd-extract-channel-{name}"), name)
+                                                    .aria_role(gpui::Role::RadioButton)
+                                                    .toggle_state(channel == current)
+                                                    .tab_index(0isize)
+                                                    .disabled(!working || self.copy_task.is_some())
+                                                    .on_click(cx.listener(move |item, _, window, cx| {
+                                                        if channel != current && item.model.read(cx).working.is_some() {
+                                                            item.apply_graph_edit(GraphiteCopy::EditNode {
+                                                                node: node.clone(),
+                                                                change: NodeCopyChange::ExtractChannel(channel),
+                                                            }, window, cx);
+                                                        }
+                                                    }))
+                                            )
+                                    })))
+                            })
                             .when([XY::X, XY::Y].into_iter().any(|axis| selected.combine_vec2_input(axis).is_some()), |panel| {
                                 panel.child(self.render_combine_vec2_inputs(form, selected, working, cx))
                             })
@@ -11027,6 +11061,7 @@ impl GraphiteDocumentItem {
                             NodeCopyChange::NumericInput(_)
                             | NodeCopyChange::BooleanInput(_)
                             | NodeCopyChange::AxisInput(_)
+                            | NodeCopyChange::ExtractChannel(_)
                             | NodeCopyChange::CombineVec2Input(_, _)
                             | NodeCopyChange::SplitVec2Input(_)
                             | NodeCopyChange::SplitVec2Source(_)
@@ -23782,6 +23817,149 @@ mod tests {
             graphite_graph_craft::document::value::RenderOutputType::Svg { svg, .. }
                 if svg.contains("data:image/png;base64,")
         ));
+        assert_eq!(
+            filesystem.load_bytes(&path).await.expect("original ZIP"),
+            original
+        );
+    }
+
+    #[gpui::test]
+    async fn at_gra_node_163_workspace_edits_saved_extract_channel(cx: &mut TestAppContext) {
+        use graphite_document_graph_storage::NoMetadata;
+        use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::{
+            resolve_network_node_type, resolve_proto_node_type,
+        };
+        use graphite_graph_craft::document::{NodeId, NodeInput, NodeNetwork, value::TaggedValue};
+        use graphite_resource::ResourceRegistry;
+        use graphite_std::raster_nodes::{adjustments::extract_channel, std_nodes::empty_image};
+
+        let image = resolve_proto_node_type(empty_image::IDENTIFIER)
+            .expect("pinned Empty Image")
+            .node_template_input_override([
+                Some(NodeInput::value(
+                    TaggedValue::DAffine2(DAffine2::from_scale(DVec2::new(4., 3.))),
+                    false,
+                )),
+                Some(NodeInput::value(
+                    TaggedValue::Color(graphite_core_types::Color::from_gamma_srgb_channels(
+                        0.2, 0.4, 0.6, 0.5,
+                    )),
+                    false,
+                )),
+            ])
+            .into_parts()
+            .0;
+        let extract = resolve_proto_node_type(extract_channel::IDENTIFIER)
+            .expect("pinned Extract Channel")
+            .default_node_template()
+            .into_parts()
+            .0;
+        let merge = resolve_network_node_type("Merge")
+            .expect("pinned Merge")
+            .default_node_template()
+            .into_parts()
+            .0;
+        let board = resolve_network_node_type("Artboard")
+            .expect("pinned Artboard")
+            .node_template_input_override([
+                None,
+                Some(NodeInput::node(NodeId(9), 0)),
+                None,
+                Some(NodeInput::value(
+                    TaggedValue::DVec2(DVec2::splat(16.)),
+                    false,
+                )),
+            ])
+            .into_parts()
+            .0;
+        let graph = NodeNetwork {
+            nodes: [
+                (NodeId(5), image),
+                (NodeId(7), extract),
+                (NodeId(9), merge),
+                (NodeId(11), board),
+            ]
+            .into_iter()
+            .collect(),
+            exports: vec![NodeInput::node(NodeId(11), 0)],
+            ..Default::default()
+        };
+        let mut owner = GddV1::create_in(
+            AnyContainer::Memory(MemoryBackend::new()),
+            GddV1Layout,
+            Default::default(),
+            641,
+            "Pinned Graphite".into(),
+            "Pinned library".into(),
+        )
+        .expect("saved raster");
+        let resources = HashMapResourceStorage::new();
+        owner
+            .commit_from_runtime(&graph, &NoMetadata, &ResourceRegistry::new(), &resources)
+            .expect("unconnected Extract Channel fixture");
+        let original = owner
+            .export_to_bytes(
+                ExportFormat::Zip,
+                ExportOptions::default(),
+                &resources,
+                None,
+            )
+            .await
+            .expect("original ZIP");
+        let (workspace, window) = native_workspace(cx).await;
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let path = PathBuf::from("/project/extract-channel.gdd.zip");
+        filesystem
+            .write(&path, &original)
+            .await
+            .expect("source ZIP");
+        workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(path.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open Graphite document");
+        choose_copy_node(window, "GRAPHITE-GDD-NODE-COPY-ITEM-1");
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        click(window, "GRAPHITE-GDD-CONNECT-GRAPHIC-CONTENT");
+        click(window, "GRAPHITE-GDD-GRAPHIC-CONTENT-SOURCE-0");
+        click(window, "GRAPHITE-GDD-EXTRACT-CHANNEL-ALPHA");
+        click(window, "GRAPHITE-GDD-NODE-COPY-CHOOSE");
+        paint(window);
+        click(window, "GRAPHITE-GDD-NODE-COPY-ITEM-2");
+        click(window, "GRAPHITE-GDD-CONNECT-GRAPHIC-CONTENT");
+        click(window, "GRAPHITE-GDD-GRAPHIC-CONTENT-SOURCE-1");
+        let destination = PathBuf::from("/project/edited-extract-channel.gdd");
+        click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+        window.simulate_new_path_selection(|_| Some(destination.clone()));
+        window.run_until_parked();
+        let saved = read_graphite_folder(filesystem.as_ref(), &destination)
+            .await
+            .expect("reopen edited raster");
+        let nodes = saved.graph_nodes().await.expect("saved nodes");
+        assert!(
+            nodes
+                .iter()
+                .any(|node| node.extract_channel() == Some(RedGreenBlueAlpha::Alpha))
+        );
+        let result = saved
+            .render_document_canvas_svg(
+                UVec2::splat(16),
+                1.,
+                None,
+                CpuSvgEvaluationBudget {
+                    max_viewport_pixels: 256,
+                    max_output_bytes: 64 * 1024,
+                },
+            )
+            .await
+            .expect("render the edited saved channel");
+        assert!(
+            matches!(result.render.data, RenderOutputType::Svg { svg, .. }
+            if svg.contains("data:image/png;base64,"))
+        );
         assert_eq!(
             filesystem.load_bytes(&path).await.expect("original ZIP"),
             original
