@@ -2632,6 +2632,11 @@
     //    "typescript": "deno"
     // }
   },
+  // Native Graphite authoring settings.
+  "graphite": {
+    // Show the Brush tool when the current Canvas supports brush strokes.
+    "brush_tool": false,
+  },
   // REPL settings.
   "repl": {
     // Maximum number of columns to keep in REPL's scrollback buffer.

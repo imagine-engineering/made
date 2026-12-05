@@ -39,6 +39,7 @@ agentic-tools = [
 ]
 sim = [
     "dep:graphics_ui",
+    "settings_ui/graphite",
     "dep:clock",
     "dep:sim_api",
     "dep:sim_model",

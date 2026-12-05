@@ -26372,17 +26372,19 @@ mod tests {
                     .brush_armed
             );
         });
-        window.update(|_, cx| {
-            let result = settings::SettingsStore::update_global(cx, |settings, cx| {
-                settings.set_user_settings(r#"{"graphite":{"brush_tool":true}}"#, cx)
+        let set_brush_preference = |window: &mut gpui::VisualTestContext, enabled| {
+            window.update(|_, cx| {
+                let text = format!(r#"{{"graphite":{{"brush_tool":{enabled}}}}}"#);
+                settings::SettingsStore::update_global(cx, |settings, cx| {
+                    settings.set_user_settings(&text, cx)
+                })
+                .expect("load the Brush preference");
+                assert_eq!(crate::tools::brush_tool_enabled(cx), enabled);
             });
-            assert!(
-                crate::tools::brush_tool_enabled(cx),
-                "{:?}",
-                result.parse_status
-            );
-        });
-        paint(window);
+            window.run_until_parked();
+            paint(window);
+        };
+        set_brush_preference(window, true);
         click(window, "GRAPHITE-GDD-CANVAS-BRUSH");
         item.read_with(window, |item, _| {
             assert!(
@@ -26473,6 +26475,25 @@ mod tests {
                 history
             );
         });
+        drag(window);
+        set_brush_preference(window, false);
+        item.read_with(window, |item, cx| {
+            let canvas = item.scene_canvas.as_ref().expect("brush Canvas");
+            assert!(!canvas.brush_armed && canvas.brush_stroke.is_none());
+            assert_eq!(
+                item.model
+                    .read(cx)
+                    .gdd_contents()
+                    .expect("working brush")
+                    .history_len(),
+                history
+            );
+        });
+        eprintln!(
+            "Disabling the native Brush preference disarmed the Canvas and discarded the draft"
+        );
+        set_brush_preference(window, true);
+        click(window, "GRAPHITE-GDD-CANVAS-BRUSH");
         drag(window);
         window.update(|window, cx| {
             window.dispatch_event(

@@ -108,6 +108,25 @@ fn developer_page(cx: &App) -> SettingsPage {
         }));
     }
 
+    #[cfg(feature = "graphite")]
+    items.extend([
+        SettingsPageItem::SectionHeader("Graphite"),
+        SettingsPageItem::SettingItem(SettingItem {
+            title: "Brush Tool",
+            description: "Enable the Brush tool in the Graphite Canvas for editable brush stroke layers.",
+            field: Box::new(SettingField {
+                organization_override: None,
+                json_path: Some("graphite.brush_tool"),
+                pick: |settings_content| settings_content.graphite.as_ref()?.brush_tool.as_ref(),
+                write: |settings_content, value, _| {
+                    settings_content.graphite.get_or_insert_default().brush_tool = value;
+                },
+            }),
+            metadata: None,
+            files: USER,
+        }),
+    ]);
+
     items.push(SettingsPageItem::SectionHeader("Instrumentation"));
     items.push(SettingsPageItem::SettingItem(SettingItem {
         title: "Performance Profiler",
@@ -10754,6 +10773,89 @@ mod tests {
         let page = developer_page(cx);
         assert!(page.items.iter().any(|item| matches!(item, SettingsPageItem::SubPageLink(link)
             if link.title.as_ref() == "Feature Flags" && link.json_path == Some("feature_flags") && link.in_json)));
+    }
+
+    #[cfg(feature = "graphite")]
+    #[gpui::test]
+    async fn at_gra_raster_002_graphite_brush_preference_persists_as_a_user_setting(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use settings::RootUserSettings as _;
+
+        let field = cx.update(|cx| {
+            let page = developer_page(cx);
+            let item = page
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    SettingsPageItem::SettingItem(item)
+                        if item.field.json_path() == Some("graphite.brush_tool") =>
+                    {
+                        Some(item)
+                    }
+                    _ => None,
+                })
+                .expect("Graphite Brush Tool setting");
+            assert_eq!(item.title, "Brush Tool");
+            assert_eq!(item.files, USER);
+            let field = *item
+                .field
+                .as_any()
+                .downcast_ref::<SettingField<bool>>()
+                .expect("native toggle");
+            let store = settings::SettingsStore::new(cx, &settings::default_settings());
+            assert_eq!((field.pick)(store.raw_default_settings()), Some(&false));
+            cx.set_global(store);
+            field
+        });
+        let filesystem = fs::FakeFs::new(cx.executor());
+        let path = paths::settings_file();
+        let parent = path.parent().expect("user settings directory");
+        let filename = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("user settings filename");
+        filesystem
+            .insert_tree(
+                parent,
+                serde_json::json!({ filename: r#"{"relative_line_numbers":"enabled"}"# }),
+            )
+            .await;
+        let updated = cx.update(|cx| {
+            cx.global::<settings::SettingsStore>()
+                .update_settings_file_with_completion(filesystem.clone(), move |content, cx| {
+                    (field.write)(content, Some(true), cx)
+                })
+        });
+        updated
+            .await
+            .expect("settings writer completed")
+            .expect("persisted Brush preference");
+        cx.update(|cx| {
+            let store = cx.global::<settings::SettingsStore>();
+            assert_eq!((field.pick)(store.merged_settings()), Some(&true));
+        });
+        let saved = fs::Fs::load(filesystem.as_ref(), path)
+            .await
+            .expect("read saved setting");
+        let saved = settings::UserSettingsContent::parse_json_with_comments(&saved)
+            .expect("valid saved settings");
+        assert_eq!((field.pick)(&saved.content), Some(&true));
+        assert!(saved.content.editor.relative_line_numbers.is_some());
+        let reset = cx.update(|cx| {
+            cx.global::<settings::SettingsStore>()
+                .update_settings_file_with_completion(filesystem.clone(), move |content, cx| {
+                    (field.write)(content, None, cx)
+                })
+        });
+        reset
+            .await
+            .expect("settings writer completed")
+            .expect("reset Brush preference");
+        cx.update(|cx| {
+            let store = cx.global::<settings::SettingsStore>();
+            assert_eq!((field.pick)(store.merged_settings()), Some(&false));
+        });
     }
 
     #[test]

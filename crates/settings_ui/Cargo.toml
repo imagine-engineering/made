@@ -21,6 +21,7 @@ agentic = [
     "dep:language_model",
     "zed_actions/agentic",
 ]
+graphite = []
 test-support = []
 
 [dependencies]
