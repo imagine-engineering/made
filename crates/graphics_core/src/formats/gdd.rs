@@ -322,6 +322,8 @@ pub enum GddArchiveError {
     UnsupportedCanvasPathBreak,
     #[error("Select both endpoints of the same open Graphite Path contour.")]
     UnsupportedCanvasPathClose,
+    #[error("Select two unambiguous endpoints on the same saved Graphite Path.")]
+    UnsupportedCanvasPathConnection,
     #[error("The source Graphite Path tool could not initialize its native environment.")]
     SourcePathToolUnavailable,
     #[error("This Graphite Path point movement would produce invalid geometry.")]
@@ -850,31 +852,14 @@ impl GddCanvasPathHandleGesture {
                 input.keyboard.set(key as usize);
             }
         }
-        let mut responses = VecDeque::new();
-        let executor = source_path_tool_executor()?.lock().map_err(|_| {
-            GddArchiveError::GraphLayerPreviewEvaluation(
-                "The source Graphite Path tool runtime is unavailable.".into(),
-            )
-        })?;
-        self.tool.process_message(
-            ToolMessage::Path(message),
-            &mut responses,
-            &mut ToolActionMessageContext {
-                document: &mut self.document,
-                document_id: DocumentId(0),
-                global_tool_data: &DocumentToolData {
-                    primary_color: Color::BLACK,
-                    secondary_color: Color::WHITE,
-                },
-                input,
-                fonts: &FontsMessageHandler::default(),
-                shape_editor: &mut self.shape,
-                node_graph: &executor,
-                preferences: &PreferencesMessageHandler::default(),
-                viewport: &self.viewport,
-            },
-        );
-        drop(executor);
+        let responses = dispatch_source_path_tool(
+            &mut self.tool,
+            &mut self.document,
+            input,
+            &mut self.shape,
+            &self.viewport,
+            message,
+        )?;
 
         let modifications =
             responses
@@ -962,6 +947,42 @@ impl GddCanvasPathHandleGesture {
     }
 }
 
+fn dispatch_source_path_tool(
+    tool: &mut PathTool,
+    document: &mut DocumentMessageHandler,
+    input: &InputPreprocessorMessageHandler,
+    shape: &mut ShapeState,
+    viewport: &ViewportMessageHandler,
+    message: PathToolMessage,
+) -> Result<VecDeque<Message>, GddArchiveError> {
+    let mut responses = VecDeque::new();
+    let executor = source_path_tool_executor()?.lock().map_err(|_| {
+        GddArchiveError::GraphLayerPreviewEvaluation(
+            "The source Graphite Path tool runtime is unavailable.".into(),
+        )
+    })?;
+    tool.process_message(
+        ToolMessage::Path(message),
+        &mut responses,
+        &mut ToolActionMessageContext {
+            document,
+            document_id: DocumentId(0),
+            global_tool_data: &DocumentToolData {
+                primary_color: Color::BLACK,
+                secondary_color: Color::WHITE,
+            },
+            input,
+            fonts: &FontsMessageHandler::default(),
+            shape_editor: shape,
+            node_graph: &executor,
+            preferences: &PreferencesMessageHandler::default(),
+            viewport,
+        },
+    );
+    drop(executor);
+    Ok(responses)
+}
+
 fn source_path_tool_executor() -> Result<&'static Mutex<NodeGraphExecutor>, GddArchiveError> {
     // The source tool's hints read the editor environment. A new executor replaces the global
     // node runtime, so initialize the tool's executor once for all detached gestures.
@@ -995,6 +1016,28 @@ fn source_path_tool_executor() -> Result<&'static Mutex<NodeGraphExecutor>, GddA
         .ok_or(GddArchiveError::SourcePathToolUnavailable)
 }
 
+fn detached_canvas_path_document(
+    document: &DocumentMessageHandler,
+) -> Result<Box<DocumentMessageHandler>, GddArchiveError> {
+    let metadata = document.metadata();
+    let mut detached = Box::new(document.clone());
+    let interface = &mut detached.network_interface;
+    load_root_layer_structure(interface)?;
+    interface.set_document_to_viewport_transform(metadata.document_to_viewport);
+    interface.update_transforms(
+        metadata.upstream_footprints.clone(),
+        metadata.local_transforms.clone(),
+    );
+    interface.update_first_element_source_id(metadata.first_element_source_ids.clone());
+    interface.update_click_targets(metadata.click_targets.clone());
+    interface.update_clip_targets(metadata.clip_targets.clone());
+    interface.update_outlines(metadata.outlines.clone());
+    interface.update_vector_modify(metadata.vector_modify.clone());
+    interface.update_vector_data(metadata.layer_vector_data.clone());
+    interface.update_appearance_attributes(metadata.layer_appearance_attributes.clone());
+    Ok(detached)
+}
+
 fn path_handle_gesture_input(
     interface: &NodeNetworkInterface,
     path: NodeId,
@@ -1007,6 +1050,13 @@ fn path_handle_gesture_input(
         return Err(GddArchiveError::UnsupportedCanvasPathHandle);
     };
     Ok(modification)
+}
+
+struct CanvasPathConnection {
+    layer: LayerNodeIdentifier,
+    path: NodeId,
+    endpoints: [PointId; 2],
+    positions: [DVec2; 2],
 }
 
 pub struct GddCanvasPathTopologyEdit {
@@ -1023,6 +1073,10 @@ enum CanvasPathTopologyChange {
         duplicate: PointId,
     },
     Close {
+        segment: SegmentId,
+        endpoints: [PointId; 2],
+    },
+    Connect {
         segment: SegmentId,
         endpoints: [PointId; 2],
     },
@@ -6605,21 +6659,8 @@ impl InspectedGddV1 {
             .ok_or(GddArchiveError::UnsupportedCanvasPathHandle)?
             .clone();
         let original_input = path_handle_gesture_input(&document.network_interface, path)?.clone();
-        let mut detached = Box::new(document.clone());
+        let mut detached = detached_canvas_path_document(document)?;
         let interface = &mut detached.network_interface;
-        load_root_layer_structure(interface)?;
-        interface.set_document_to_viewport_transform(metadata.document_to_viewport);
-        interface.update_transforms(
-            metadata.upstream_footprints.clone(),
-            metadata.local_transforms.clone(),
-        );
-        interface.update_first_element_source_id(metadata.first_element_source_ids.clone());
-        interface.update_click_targets(metadata.click_targets.clone());
-        interface.update_clip_targets(metadata.clip_targets.clone());
-        interface.update_outlines(metadata.outlines.clone());
-        interface.update_vector_modify(metadata.vector_modify.clone());
-        interface.update_vector_data(metadata.layer_vector_data.clone());
-        interface.update_appearance_attributes(metadata.layer_appearance_attributes.clone());
         interface
             .selected_nodes_mut(&[])
             .ok_or(GddArchiveError::UnsupportedCanvasPathHandle)?
@@ -6769,6 +6810,148 @@ impl InspectedGddV1 {
             source_vector: source_vector.clone(),
             change: CanvasPathTopologyChange::Break { anchor, duplicate },
             modifications,
+        })
+    }
+
+    pub fn canvas_path_can_connect_points(
+        &self,
+        document: &DocumentMessageHandler,
+        selection: &GddCanvasArtworkHit,
+        points: &[ManipulatorPointId],
+    ) -> bool {
+        self.canvas_path_connection_positions(document, selection, points)
+            .is_some()
+    }
+
+    pub fn prepare_canvas_path_connection(
+        &self,
+        document: &DocumentMessageHandler,
+        selection: &GddCanvasArtworkHit,
+        points: &[ManipulatorPointId],
+    ) -> Result<GddCanvasPathTopologyEdit, GddArchiveError> {
+        let CanvasPathConnection {
+            layer,
+            path,
+            endpoints,
+            positions: [start_position, end_position],
+        } = self
+            .canvas_path_connection_positions(document, selection, points)
+            .ok_or(GddArchiveError::UnsupportedCanvasPathConnection)?;
+        let interface = &document.network_interface;
+        let storage_id = StorageMetadataView::new(interface)
+            .storage_node_id(&[], path)
+            .ok_or(GddArchiveError::StaleGraphNode)?;
+        let source_vector = document
+            .metadata()
+            .vector_modify
+            .get(&path)
+            .ok_or(GddArchiveError::UnsupportedCanvasPathConnection)?;
+        let mut detached = detached_canvas_path_document(document)?;
+        let mut shape = ShapeState::default();
+        shape.set_selected_layers(vec![layer]);
+        let responses = dispatch_source_path_tool(
+            &mut PathTool::default(),
+            &mut detached,
+            &InputPreprocessorMessageHandler::default(),
+            &mut shape,
+            &ViewportMessageHandler::default(),
+            PathToolMessage::ConnectPointsByPosition {
+                layer,
+                start_position,
+                end_position,
+            },
+        )?;
+        let mut operations = responses.into_iter().filter_map(|response| match response {
+            Message::Portfolio(PortfolioMessage::Document(DocumentMessage::GraphOperation(
+                operation,
+            ))) => Some(operation),
+            _ => None,
+        });
+        let Some(GraphOperationMessage::Vector {
+            layer: target,
+            modification_type:
+                operation @ VectorModificationType::InsertSegment {
+                    id,
+                    points: [start, end],
+                    handles: [None, None],
+                },
+        }) = operations.next()
+        else {
+            return Err(GddArchiveError::UnsupportedCanvasPathConnection);
+        };
+        if operations.next().is_some()
+            || target != layer
+            || start == end
+            || !endpoints.contains(&start)
+            || !endpoints.contains(&end)
+        {
+            return Err(GddArchiveError::UnsupportedCanvasPathConnection);
+        }
+        Ok(GddCanvasPathTopologyEdit {
+            snapshot: self.snapshot.clone(),
+            storage_id,
+            source_vector: source_vector.clone(),
+            change: CanvasPathTopologyChange::Connect {
+                segment: id,
+                endpoints: [start, end],
+            },
+            modifications: vec![operation],
+        })
+    }
+
+    fn canvas_path_connection_positions(
+        &self,
+        document: &DocumentMessageHandler,
+        selection: &GddCanvasArtworkHit,
+        points: &[ManipulatorPointId],
+    ) -> Option<CanvasPathConnection> {
+        let [
+            ManipulatorPointId::Anchor(first),
+            ManipulatorPointId::Anchor(second),
+        ] = points
+        else {
+            return None;
+        };
+        let (layer, path) = self.canvas_path_layer(document, selection)?;
+        let current = document.network_interface.compute_modified_vector(layer)?;
+        if first == second
+            || current.connected_count(*first) != 1
+            || current.connected_count(*second) != 1
+        {
+            return None;
+        }
+        let transform = document.metadata().transform_to_document(layer);
+        let [Some(start), Some(end)] = [first, second].map(|id| {
+            current
+                .point_domain
+                .position_from_id(*id)
+                .map(|position| transform.transform_point2(position))
+        }) else {
+            return None;
+        };
+        if !start.is_finite() || !end.is_finite() {
+            return None;
+        }
+
+        // The pinned position-based command takes the first match inside this tolerance.
+        let is_unambiguous = |position: DVec2| {
+            current
+                .point_domain
+                .positions()
+                .iter()
+                .filter(|local| transform.transform_point2(**local).distance(position) < 1e-6)
+                .take(2)
+                .count()
+                == 1
+        };
+        if !is_unambiguous(start) || !is_unambiguous(end) {
+            return None;
+        }
+        Some(CanvasPathConnection {
+            layer,
+            path,
+            endpoints: [*first, *second],
+            positions: [start, end],
         })
     }
 
@@ -8381,9 +8564,14 @@ impl InspectedGddV1 {
                 return Err(GddArchiveError::UnsupportedCanvasPathBreak);
             }
             CanvasPathTopologyChange::Close { segment, endpoints }
-                if !path_close_preserves_vector(&before, &after, segment, endpoints) =>
+                if !path_connection_preserves_vector(&before, &after, segment, endpoints) =>
             {
                 return Err(GddArchiveError::UnsupportedCanvasPathClose);
+            }
+            CanvasPathTopologyChange::Connect { segment, endpoints }
+                if !path_connection_preserves_vector(&before, &after, segment, endpoints) =>
+            {
+                return Err(GddArchiveError::UnsupportedCanvasPathConnection);
             }
             _ => {}
         }
@@ -15151,7 +15339,7 @@ fn apply_path_anchor_movement(
     Ok(edited)
 }
 
-fn path_close_preserves_vector(
+fn path_connection_preserves_vector(
     before: &Vector,
     after: &Vector,
     segment: SegmentId,

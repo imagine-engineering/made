@@ -4972,6 +4972,36 @@ impl GraphiteDocumentItem {
         true
     }
 
+    fn connect_scene_path_points(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tool) = self
+            .scene_canvas
+            .as_ref()
+            .and_then(|canvas| canvas.path_tool.as_ref())
+            .filter(|tool| tool.drag.is_none() && tool.selection_press.is_none())
+        else {
+            return;
+        };
+        let Some((archive, document, artwork)) = self.scene_path_context(cx) else {
+            return;
+        };
+        let edit = archive.prepare_canvas_path_connection(document, &artwork, &tool.selected);
+        let model = self.model.read(cx);
+        let Some(archive) = model.gdd_contents().cloned() else {
+            return;
+        };
+        let revision = model.revision.clone();
+        self.stage_working_snapshot(
+            revision,
+            async move {
+                archive
+                    .edit_canvas_path_topology_in_copy(&edit?, ARCHIVE_BUDGET)
+                    .await
+            },
+            window,
+            cx,
+        );
+    }
+
     fn set_scene_path_handles_collinear(
         &mut self,
         collinear: bool,
@@ -5933,6 +5963,20 @@ impl GraphiteDocumentItem {
                     .filter(|_| tool.drag.is_none() && tool.selection_press.is_none())?;
                 archive.canvas_path_handles_collinear(document, artwork, point)
             });
+        let can_connect_points =
+            path_context
+                .as_ref()
+                .is_some_and(|(archive, document, artwork)| {
+                    canvas.path_tool.as_ref().is_some_and(|tool| {
+                        tool.drag.is_none()
+                            && tool.selection_press.is_none()
+                            && archive.canvas_path_can_connect_points(
+                                document,
+                                artwork,
+                                &tool.selected,
+                            )
+                    })
+                });
         let path_points = path_context
             .as_ref()
             .and_then(|(archive, document, artwork)| {
@@ -6489,6 +6533,17 @@ canvas.resize_armed = !canvas.resize_armed;
                                     item.toggle_scene_path_tool(window, cx);
                                 })))
                         ))
+                        .when(can_connect_points, |controls| {
+                            controls.child(
+                                div().debug_selector(|| "GRAPHITE-GDD-CANVAS-PATH-CONNECT".into())
+                                    .child(
+                                        Button::new("graphite-gdd-canvas-path-connect", "Connect points")
+                                            .on_click(cx.listener(|item, _, window, cx| {
+                                                item.connect_scene_path_points(window, cx);
+                                            })),
+                                    ),
+                            )
+                        })
                         .when_some(handle_constraint, |controls, collinear| {
                             controls.child(
                                 div().debug_selector(|| "GRAPHITE-GDD-CANVAS-PATH-COLLINEAR".into())
@@ -33037,17 +33092,34 @@ mod tests {
     async fn at_gra_path_010_2_workspace_breaks_and_reopens_the_selected_path(
         cx: &mut TestAppContext,
     ) {
-        check_native_path_topology_edit(cx, false).await;
+        check_native_path_topology_edit(cx, NativePathTopologyTest::Break).await;
     }
 
     #[gpui::test]
     async fn at_gra_path_011_2_workspace_closes_only_the_selected_open_contour(
         cx: &mut TestAppContext,
     ) {
-        check_native_path_topology_edit(cx, true).await;
+        check_native_path_topology_edit(cx, NativePathTopologyTest::Close).await;
     }
 
-    async fn check_native_path_topology_edit(cx: &mut TestAppContext, close: bool) {
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_path_012_2_native_workspace_connects_selected_points_by_position(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_path_topology_edit(cx, NativePathTopologyTest::Connect).await;
+    }
+
+    enum NativePathTopologyTest {
+        Break,
+        Close,
+        Connect,
+    }
+
+    async fn check_native_path_topology_edit(
+        cx: &mut TestAppContext,
+        edit: NativePathTopologyTest,
+    ) {
         let SavedVectorFixture {
             original,
             origin,
@@ -33140,7 +33212,7 @@ mod tests {
                 model.gdd_contents().expect("source archive").history_len(),
             )
         });
-        let edited = if close {
+        let edited = if matches!(edit, NativePathTopologyTest::Close) {
             let mut open_contours =
                 before
                     .build_stroke_path_iter()
@@ -33211,6 +33283,80 @@ mod tests {
                 2
             );
             closed
+        } else if matches!(edit, NativePathTopologyTest::Connect) {
+            let mut open_contours =
+                before
+                    .build_stroke_path_iter()
+                    .filter_map(|(anchors, closed)| {
+                        if closed {
+                            return None;
+                        }
+                        Some([anchors.first()?.id, anchors.last()?.id])
+                    });
+            let [start, _] = open_contours.next().expect("first open contour");
+            let [coincident, end] = open_contours.next().expect("unrelated contour");
+            let connect = "GRAPHITE-GDD-CANVAS-PATH-CONNECT";
+            let shift_click = |window: &mut gpui::VisualTestContext, id| {
+                let position = anchor_position(window, id);
+                click_graph_point(
+                    window,
+                    pane.origin + gpui::point(px(position.x as f32), px(position.y as f32)),
+                    gpui::MouseButton::Left,
+                    gpui::Modifiers {
+                        shift: true,
+                        ..Default::default()
+                    },
+                );
+            };
+            choose_point(window, start);
+            assert!(window.debug_bounds(connect).is_none());
+            shift_click(window, coincident);
+            assert!(window.debug_bounds(connect).is_none());
+            assert_eq!(saved_vector(window), before);
+            item.read_with(window, |item, cx| {
+                assert!(Arc::ptr_eq(&item.model.read(cx).revision, &baseline.0));
+                assert!(!item.is_dirty(cx));
+            });
+
+            choose_point(window, start);
+            shift_click(window, end);
+            click(window, connect);
+            let connected = saved_vector(window);
+            assert_eq!(connected.point_domain, before.point_domain);
+            assert_eq!(
+                connected.segment_domain.ids().len(),
+                before.segment_domain.ids().len() + 1
+            );
+            let (_, geometry, first, last) = connected
+                .segment_iter()
+                .find(|(id, ..)| !before.segment_domain.ids().contains(id))
+                .expect("new source segment");
+            assert!([first, last] == [start, end] || [first, last] == [end, start]);
+            assert!(matches!(
+                geometry,
+                graphite_std::vector_types::kurbo::PathSeg::Line(_)
+            ));
+            for (id, geometry, first, last) in before.segment_iter() {
+                assert_eq!(
+                    connected.segment_points_from_id(id),
+                    Some((first, last, geometry))
+                );
+            }
+            assert_eq!(
+                connected
+                    .build_stroke_path_iter()
+                    .filter(|(_, closed)| !closed)
+                    .count(),
+                1
+            );
+            assert_eq!(
+                connected
+                    .build_stroke_path_iter()
+                    .filter(|(_, closed)| *closed)
+                    .count(),
+                1
+            );
+            connected
         } else {
             choose_point(window, *endpoint);
             window.simulate_keystrokes("shift-backspace");
