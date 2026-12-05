@@ -716,12 +716,18 @@ pub struct GddCanvasPathHandleEdit {
 }
 
 impl GddCanvasPathHandleEdit {
+    pub fn matches_node(&self, node: &GddGraphNode) -> bool {
+        Arc::ptr_eq(&self.snapshot, &node.snapshot)
+            && node.network_path.is_empty()
+            && self.storage_id == node.storage_id
+    }
+
     fn apply(
         &self,
         interface: &mut NodeNetworkInterface,
         node: &GddGraphNode,
     ) -> Result<VectorModification, GddArchiveError> {
-        if !Arc::ptr_eq(&node.snapshot, &self.snapshot) || node.storage_id != self.storage_id {
+        if !self.matches_node(node) {
             return Err(GddArchiveError::StaleGraphNode);
         }
         let (_, original) = saved_path_inputs(interface, node)?;
@@ -6196,10 +6202,7 @@ impl InspectedGddV1 {
         pane_delta: DVec2,
         equidistant: bool,
     ) -> Result<GddCanvasPathHandleEdit, GddArchiveError> {
-        use graphite_editor::messages::{
-            prelude::{DocumentMessage, GraphOperationMessage, Message, PortfolioMessage},
-            tool::common_functionality::shape_editor::ShapeState,
-        };
+        use graphite_editor::messages::tool::common_functionality::shape_editor::ShapeState;
 
         if !Arc::ptr_eq(&handle.snapshot, &self.snapshot) {
             return Err(GddArchiveError::StaleGraphNode);
@@ -6263,43 +6266,87 @@ impl InspectedGddV1 {
             false,
             &mut responses,
         );
-        let mut modifications = Vec::new();
-        for response in responses {
-            let Message::Portfolio(PortfolioMessage::Document(DocumentMessage::GraphOperation(
-                GraphOperationMessage::Vector {
-                    layer: target,
-                    modification_type,
-                },
-            ))) = response
-            else {
-                return Err(GddArchiveError::UnsupportedCanvasPathHandle);
-            };
-            if target != layer {
-                return Err(GddArchiveError::UnsupportedCanvasPathHandle);
-            }
-            let relative_position = match modification_type {
-                VectorModificationType::SetPrimaryHandle {
-                    relative_position, ..
-                }
-                | VectorModificationType::SetEndHandle {
-                    relative_position, ..
-                } => relative_position,
-                _ => return Err(GddArchiveError::UnsupportedCanvasPathHandle),
-            };
-            if !relative_position.is_finite() {
-                return Err(GddArchiveError::InvalidPathAnchorGeometry);
-            }
-            modifications.push(modification_type);
-        }
-        if modifications.is_empty() {
-            return Err(GddArchiveError::UnsupportedCanvasPathHandle);
-        }
+        let modifications = saved_path_handle_operations(layer, responses, None)?;
         Ok(GddCanvasPathHandleEdit {
             snapshot: handle.snapshot.clone(),
             storage_id: handle.storage_id,
             source_vector: source_vector.clone(),
             modifications,
         })
+    }
+
+    pub fn canvas_path_handles_collinear(
+        &self,
+        document: &DocumentMessageHandler,
+        selection: &GddCanvasArtworkHit,
+        point: ManipulatorPointId,
+    ) -> Option<bool> {
+        let (_, _, vector) =
+            self.canvas_path_handle_constraint_target(document, selection, point)?;
+        Some(vector.colinear(point))
+    }
+
+    pub fn prepare_canvas_path_handle_constraint(
+        &self,
+        document: &DocumentMessageHandler,
+        selection: &GddCanvasArtworkHit,
+        point: ManipulatorPointId,
+        collinear: bool,
+    ) -> Result<GddCanvasPathHandleEdit, GddArchiveError> {
+        use graphite_editor::messages::tool::common_functionality::shape_editor::ShapeState;
+
+        let (layer, path, vector) = self
+            .canvas_path_handle_constraint_target(document, selection, point)
+            .ok_or(GddArchiveError::UnsupportedCanvasPathHandle)?;
+        if vector.colinear(point) == collinear {
+            return Err(GddArchiveError::UnchangedGraphInput);
+        }
+        let interface = &document.network_interface;
+        if !document
+            .metadata()
+            .transform_to_document_if_feeds(layer, interface)
+            .inverse()
+            .is_finite()
+        {
+            return Err(GddArchiveError::InvalidPathAnchorGeometry);
+        }
+        let storage_id = StorageMetadataView::new(interface)
+            .storage_node_id(&[], path)
+            .ok_or(GddArchiveError::StaleGraphNode)?;
+        let source_vector = document
+            .metadata()
+            .vector_modify
+            .get(&path)
+            .ok_or(GddArchiveError::UnsupportedCanvasPathHandle)?;
+        let mut shape = ShapeState::default();
+        shape.set_selected_layers(vec![layer]);
+        shape.select_point_by_layer_and_id(point, layer);
+        let mut responses = VecDeque::new();
+        if collinear {
+            shape.convert_selected_manipulators_to_colinear_handles(&mut responses, document);
+        } else {
+            shape.disable_colinear_handles_state_on_selected(interface, &mut responses);
+        }
+        let modifications = saved_path_handle_operations(layer, responses, Some(collinear))?;
+        Ok(GddCanvasPathHandleEdit {
+            snapshot: self.snapshot.clone(),
+            storage_id,
+            source_vector: source_vector.clone(),
+            modifications,
+        })
+    }
+
+    fn canvas_path_handle_constraint_target(
+        &self,
+        document: &DocumentMessageHandler,
+        selection: &GddCanvasArtworkHit,
+        point: ManipulatorPointId,
+    ) -> Option<(LayerNodeIdentifier, NodeId, Vector)> {
+        let (layer, path) = self.canvas_path_layer(document, selection)?;
+        let vector = document.network_interface.compute_modified_vector(layer)?;
+        let anchor = point.get_anchor(&vector)?;
+        point.get_handle_pair(&vector)?;
+        (vector.all_connected(anchor).count() <= 2).then_some((layer, path, vector))
     }
 
     pub fn canvas_path_handle_markers(
@@ -14447,6 +14494,56 @@ fn apply_path_anchor_movement(
         return Err(GddArchiveError::InvalidPathAnchorGeometry);
     }
     Ok(edited)
+}
+
+fn saved_path_handle_operations(
+    layer: LayerNodeIdentifier,
+    responses: VecDeque<graphite_editor::messages::prelude::Message>,
+    constraint: Option<bool>,
+) -> Result<Vec<VectorModificationType>, GddArchiveError> {
+    use graphite_editor::messages::prelude::{
+        DocumentMessage, GraphOperationMessage, Message, PortfolioMessage,
+    };
+
+    let mut modifications = Vec::new();
+    let mut has_constraint = false;
+    for response in responses {
+        let Message::Portfolio(PortfolioMessage::Document(DocumentMessage::GraphOperation(
+            GraphOperationMessage::Vector {
+                layer: target,
+                modification_type,
+            },
+        ))) = response
+        else {
+            return Err(GddArchiveError::UnsupportedCanvasPathHandle);
+        };
+        if target != layer {
+            return Err(GddArchiveError::UnsupportedCanvasPathHandle);
+        }
+        match modification_type {
+            VectorModificationType::SetPrimaryHandle {
+                relative_position, ..
+            }
+            | VectorModificationType::SetEndHandle {
+                relative_position, ..
+            } if constraint != Some(false) => {
+                if !relative_position.is_finite() {
+                    return Err(GddArchiveError::InvalidPathAnchorGeometry);
+                }
+            }
+            VectorModificationType::SetG1Continuous { enabled, .. }
+                if constraint == Some(enabled) =>
+            {
+                has_constraint = true;
+            }
+            _ => return Err(GddArchiveError::UnsupportedCanvasPathHandle),
+        }
+        modifications.push(modification_type);
+    }
+    if modifications.is_empty() || (constraint.is_some() && !has_constraint) {
+        return Err(GddArchiveError::UnsupportedCanvasPathHandle);
+    }
+    Ok(modifications)
 }
 
 fn saved_path_inputs<'graph>(

@@ -25,7 +25,7 @@ use graphics_core::formats::{
         ArchiveFormat, GddArchiveBudget, GddArchiveError, GddArtboardCanvasLayer,
         GddArtboardCanvasPick, GddArtboardGeometry, GddArtworkFill, GddArtworkFont,
         GddArtworkTextLayout, GddCanvasArtworkHit, GddCanvasBrushTarget, GddCanvasPathAnchor,
-        GddCanvasPathHandle, GddCanvasPathHandleEdit, GddCanvasRenderTarget, GddCombineVec2Input,
+        GddCanvasPathHandleEdit, GddCanvasRenderTarget, GddCombineVec2Input,
         GddDocumentCanvasOutput, GddEllipseAxis, GddExportContent, GddGraphGeometry,
         GddGraphInputPort, GddGraphInspection, GddGraphLayerPreview, GddGraphNetwork, GddGraphNode,
         GddGraphPortSource, GddHistoryDirection, GddLayerBlendingChange, GddLayerGrouping,
@@ -900,7 +900,7 @@ struct PendingTransferCurveDrag {
 
 enum CanvasPathEdit {
     Anchor(Arc<GddCanvasPathAnchor>, DVec2),
-    Handle(Arc<GddCanvasPathHandle>, Box<GddCanvasPathHandleEdit>),
+    Handle(Box<GddCanvasPathHandleEdit>),
 }
 
 impl CanvasPathEdit {
@@ -912,7 +912,7 @@ impl CanvasPathEdit {
                     .move_canvas_path_anchor_in_copy(&node, &anchor, offset, ARCHIVE_BUDGET)
                     .await
             }
-            Self::Handle(_, edit) => {
+            Self::Handle(edit) => {
                 archive
                     .move_canvas_path_handle_in_copy(&node, &edit, ARCHIVE_BUDGET)
                     .await
@@ -933,7 +933,7 @@ impl CanvasPathEdit {
                     .render_document_path_anchor_draft(&node, &anchor, offset, target, camera)
                     .await
             }
-            Self::Handle(_, edit) => {
+            Self::Handle(edit) => {
                 archive
                     .render_document_path_handle_draft(&node, &edit, target, camera)
                     .await
@@ -948,7 +948,7 @@ impl CanvasPathEdit {
             .into_iter()
             .find(|node| match self {
                 Self::Anchor(anchor, _) => anchor.matches_node(node),
-                Self::Handle(handle, _) => handle.matches_node(node),
+                Self::Handle(edit) => edit.matches_node(node),
             })
             .ok_or(GddArchiveError::StaleGraphNode)
     }
@@ -4691,9 +4691,45 @@ impl GraphiteDocumentItem {
                     motion.offset,
                     motion.equidistant,
                 )?;
-                Ok(CanvasPathEdit::Handle(handle, Box::new(edit)))
+                Ok(CanvasPathEdit::Handle(Box::new(edit)))
             }
         }
+    }
+
+    fn set_scene_path_handles_collinear(
+        &mut self,
+        collinear: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(point) = self
+            .scene_canvas
+            .as_ref()
+            .and_then(|canvas| canvas.path_tool.as_ref())
+            .filter(|tool| tool.drag.is_none())
+            .and_then(|tool| tool.selected)
+        else {
+            return;
+        };
+        let Some((archive, document, artwork)) = self.scene_path_context(cx) else {
+            return;
+        };
+        if archive.canvas_path_handles_collinear(document, &artwork, point) != Some(!collinear) {
+            return;
+        }
+        let edit =
+            archive.prepare_canvas_path_handle_constraint(document, &artwork, point, collinear);
+        let model = self.model.read(cx);
+        let Some(archive) = model.gdd_contents().cloned() else {
+            return;
+        };
+        let revision = model.revision.clone();
+        self.stage_working_snapshot(
+            revision,
+            async move { CanvasPathEdit::Handle(Box::new(edit?)).save(&archive).await },
+            window,
+            cx,
+        );
     }
 
     fn render_scene_path_anchor_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -5594,6 +5630,13 @@ impl GraphiteDocumentItem {
             .then(|| self.render_scene_mode_control(canvas, window, cx));
         let path_active = canvas.path_tool.is_some();
         let path_context = self.scene_path_context(cx);
+        let handle_constraint = path_context
+            .as_ref()
+            .and_then(|(archive, document, artwork)| {
+                let tool = canvas.path_tool.as_ref()?;
+                let point = tool.selected.filter(|_| tool.drag.is_none())?;
+                archive.canvas_path_handles_collinear(document, artwork, point)
+            });
         let path_points = path_context
             .as_ref()
             .and_then(|(archive, document, artwork)| {
@@ -6150,6 +6193,18 @@ canvas.resize_armed = !canvas.resize_armed;
                                     item.toggle_scene_path_tool(window, cx);
                                 })))
                         ))
+                        .when_some(handle_constraint, |controls, collinear| {
+                            controls.child(
+                                div().debug_selector(|| "GRAPHITE-GDD-CANVAS-PATH-COLLINEAR".into())
+                                    .child(
+                                        Checkbox::new("graphite-gdd-canvas-path-collinear", ToggleState::from(collinear))
+                                            .label("Collinear handles")
+                                            .on_click(cx.listener(|item, choice: &ToggleState, window, cx| {
+                                                item.set_scene_path_handles_collinear(choice.selected(), window, cx);
+                                            })),
+                                    ),
+                            )
+                        })
                         .child(
                             div().debug_selector(|| "GRAPHITE-GDD-CANVAS-INSERT-IMAGE".into())
                                 .child(Button::new("graphite-gdd-canvas-insert-image", "Insert Image")
@@ -31458,6 +31513,14 @@ mod tests {
         visibility: Option<OverlaysVisibilitySettings>,
         extra_artboard: Option<GddArtboardGeometry>,
     ) -> SavedVectorFixture {
+        saved_vector_fixture_with_joined_curve(visibility, extra_artboard, false).await
+    }
+
+    async fn saved_vector_fixture_with_joined_curve(
+        visibility: Option<OverlaysVisibilitySettings>,
+        extra_artboard: Option<GddArtboardGeometry>,
+        joined: bool,
+    ) -> SavedVectorFixture {
         use graphite_core_types::Color;
         use graphite_document_graph_storage::NodeMetadataSource;
         use graphite_editor::messages::portfolio::document::{
@@ -31491,6 +31554,9 @@ mod tests {
         let mut curve = BezPath::new();
         curve.move_to((0., 30.));
         curve.curve_to((14., 0.), (56., 60.), (70., 30.));
+        if joined {
+            curve.curve_to((86., 45.), (102., 15.), (118., 30.));
+        }
         let curve = VectorModification::create_from_vector(&Vector::from_bezpath(curve));
         let path = resolve_network_node_type("Path")
             .expect("pinned Path")
@@ -32170,6 +32236,232 @@ mod tests {
                 .load_bytes(&source)
                 .await
                 .expect("untouched source ZIP"),
+            original.as_ref()
+        );
+    }
+
+    #[gpui::test]
+    async fn at_gra_path_005_006_007_workspace_changes_saved_opposing_handle_constraints(
+        cx: &mut TestAppContext,
+    ) {
+        let SavedVectorFixture {
+            original,
+            origin,
+            curve_to_artboard,
+            ..
+        } = saved_vector_fixture_with_joined_curve(None, None, true).await;
+        let (workspace, window) = native_workspace(cx).await;
+        window.simulate_resize(gpui::size(px(1400.), px(1050.)));
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let source = PathBuf::from("/project/opposing-path-handles.gdd.zip");
+        filesystem
+            .write(&source, &original)
+            .await
+            .expect("save source ZIP");
+        let item = workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(source.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open saved curves")
+            .downcast::<GraphiteDocumentItem>()
+            .expect("native Graphite document");
+        paint(window);
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+        let pane = window
+            .debug_bounds("GRAPHITE-GDD-DOCUMENT-CANVAS")
+            .expect("Canvas pane");
+        let curve_point = origin + curve_to_artboard.transform_point2(DVec2::new(35., 30.));
+        let pane_point = item.read_with(window, |item, _| {
+            let canvas = item.scene_canvas.as_ref().expect("Canvas");
+            canvas
+                .navigation
+                .expect("scene camera")
+                .document_to_pane(canvas.target.expect("Canvas target").logical_size())
+                .transform_point2(curve_point)
+        });
+        let in_window =
+            |point: DVec2| pane.origin + gpui::point(px(point.x as f32), px(point.y as f32));
+        let pick = |window: &mut gpui::VisualTestContext, point| {
+            click_graph_point(
+                window,
+                in_window(point),
+                gpui::MouseButton::Left,
+                Default::default(),
+            );
+        };
+        pick(window, pane_point);
+        click(window, "GRAPHITE-GDD-CANVAS-PATH-POINTS");
+        let control = "GRAPHITE-GDD-CANVAS-PATH-COLLINEAR";
+        assert!(window.debug_bounds(control).is_none());
+        let geometry = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, cx| {
+                let (archive, document, artwork) =
+                    item.scene_path_context(cx).expect("selected curve");
+                let anchors = archive
+                    .canvas_path_anchor_positions(document, &artwork)
+                    .expect("source anchors");
+                let handles = archive
+                    .canvas_path_handle_markers(document, &artwork)
+                    .expect("source handles")
+                    .into_iter()
+                    .map(|handle| (handle.point, handle.position, handle.anchor))
+                    .collect::<Vec<_>>();
+                (anchors, handles, archive.history_len())
+            })
+        };
+        let (anchors, original_handles, history) = geometry(window);
+        let [
+            (.., endpoint, _),
+            (selected, incoming, join),
+            (opposite, outgoing, other_join),
+            ..,
+        ] = original_handles.as_slice()
+        else {
+            panic!("expected two cubic segments");
+        };
+        assert_eq!(join, other_join);
+        pick(window, *endpoint);
+        assert!(window.debug_bounds(control).is_none());
+        pick(window, *incoming);
+        assert!(window.debug_bounds(control).is_some());
+        let is_collinear = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, cx| {
+                let (archive, document, artwork) =
+                    item.scene_path_context(cx).expect("selected curve");
+                archive
+                    .canvas_path_handles_collinear(document, &artwork, *selected)
+                    .expect("handle pair")
+            })
+        };
+        assert!(!is_collinear(window));
+        assert_eq!(geometry(window).2, history);
+        let assert_opposing =
+            |handles: &[(graphite_std::vector::misc::ManipulatorPointId, DVec2, DVec2)]| {
+                let [(_, first, first_anchor), (_, second, second_anchor)] =
+                    [handles[1], handles[2]];
+                assert_eq!(first_anchor, second_anchor);
+                let first = first - first_anchor;
+                let second = second - second_anchor;
+                assert!(first.normalize().perp_dot(second.normalize()).abs() < 1e-8);
+                assert!(first.dot(second) < 0.);
+                (first.length(), second.length())
+            };
+        click(window, control);
+        let (collinear_anchors, collinear_handles, collinear_history) = geometry(window);
+        assert_eq!(collinear_history, history + 1);
+        assert_eq!(collinear_anchors, anchors);
+        assert_eq!(collinear_handles[1].0, *selected);
+        assert_eq!(collinear_handles[2].0, *opposite);
+        assert_eq!(collinear_handles[1].1, *incoming);
+        assert!(collinear_handles[2].1 != *outgoing);
+        let (_, opposing_length) = assert_opposing(&collinear_handles);
+        assert!((opposing_length - outgoing.distance(*join)).abs() < 1e-8);
+        assert!(is_collinear(window));
+
+        let destination = in_window(*incoming + DVec2::new(-14., -17.));
+        window.simulate_mouse_down(
+            in_window(*incoming),
+            gpui::MouseButton::Left,
+            Default::default(),
+        );
+        let alt = gpui::Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        window.simulate_mouse_move(destination, gpui::MouseButton::Left, alt);
+        window.run_until_parked();
+        paint(window);
+        let preview_pair = item.read_with(window, |item, _| {
+            let path_tool = item
+                .scene_canvas
+                .as_ref()
+                .and_then(|canvas| canvas.path_tool.as_ref())
+                .expect("Path tool");
+            let drag = path_tool.drag.as_ref().expect("coupled handle drag");
+            let preview = drag.preview.as_ref().expect("equidistant artwork draft");
+            let handles = preview.handles.as_ref().expect("equidistant controls");
+            handles
+                .iter()
+                .map(|handle| (handle.point, handle.position, handle.anchor))
+                .collect::<Vec<_>>()
+        });
+        let (first, second) = assert_opposing(&preview_pair);
+        assert!((first - second).abs() < 1e-8);
+        window.simulate_mouse_up(destination, gpui::MouseButton::Left, alt);
+        window.run_until_parked();
+        paint(window);
+        let (after_anchors, equidistant_handles, equidistant_history) = geometry(window);
+        assert_eq!(equidistant_history, history + 2);
+        assert_eq!(after_anchors, anchors);
+        assert_eq!(equidistant_handles, preview_pair);
+        click(window, control);
+        assert!(!is_collinear(window));
+        let freed = geometry(window);
+        assert_eq!(
+            freed,
+            (anchors.clone(), equidistant_handles.clone(), history + 3)
+        );
+        window.dispatch_action(editor::actions::Undo);
+        window.run_until_parked();
+        paint(window);
+        assert!(is_collinear(window));
+        assert_eq!(geometry(window).1, equidistant_handles);
+        window.dispatch_action(editor::actions::Redo);
+        window.run_until_parked();
+        paint(window);
+        assert!(!is_collinear(window));
+        assert_eq!(geometry(window).1, equidistant_handles);
+
+        let (target, camera, mode, layer_path) = item.read_with(window, |item, _| {
+            let canvas = item.scene_canvas.as_ref().expect("edited Canvas");
+            (
+                canvas.target.expect("viewport"),
+                canvas.navigation.expect("camera").camera,
+                item.canvas_render_mode.clone(),
+                canvas
+                    .path_tool
+                    .as_ref()
+                    .expect("Path tool")
+                    .layer_path
+                    .clone(),
+            )
+        });
+        click(window, "GRAPHITE-GDD-CANVAS-BACK");
+        let destination = PathBuf::from("/project/opposing-path-handles.gdd");
+        click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+        window.simulate_new_path_selection(|_| Some(destination.clone()));
+        window.run_until_parked();
+        let reopened = read_graphite_folder(filesystem.as_ref(), &destination)
+            .await
+            .expect("reopen edited folder");
+        let output = reopened
+            .render_document_canvas(mode.target(target), Some(camera))
+            .await
+            .expect("render reopened curve");
+        let document = output.snapping_document.expect("reopened controls");
+        let artwork = reopened
+            .restore_canvas_artwork_selection(&document, &layer_path)
+            .expect("same source curve");
+        assert_eq!(
+            reopened.canvas_path_handles_collinear(&document, &artwork, *selected),
+            Some(false)
+        );
+        let reopened_handles = reopened
+            .canvas_path_handle_markers(&document, &artwork)
+            .expect("reopened handles");
+        assert_eq!(
+            reopened_handles
+                .into_iter()
+                .map(|handle| (handle.point, handle.position, handle.anchor))
+                .collect::<Vec<_>>(),
+            equidistant_handles
+        );
+        assert_eq!(
+            filesystem.load_bytes(&source).await.expect("original ZIP"),
             original.as_ref()
         );
     }
