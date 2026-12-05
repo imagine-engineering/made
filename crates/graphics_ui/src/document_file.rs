@@ -41,7 +41,11 @@ use graphite_editor::messages::portfolio::document::{
     overlays::utility_types::OverlaysVisibilitySettings,
     utility_types::misc::{PTZ, SnappingState},
 };
+use graphite_editor::messages::portfolio::fonts::utility_types::{
+    FontCatalogFamily, FontCatalogStyle,
+};
 use graphite_graph_craft::document::value::{DAffine2, DVec2, RenderOutputType, UVec2};
+use graphite_resource::ResourceId;
 use graphite_std::{
     application_io::{ExportFormat as RenderFormat, RenderConfig},
     text_nodes::TextAlign,
@@ -1292,6 +1296,7 @@ struct NodeCopyForm {
     artwork_text: Entity<Editor>,
     artwork_bounds: [Entity<Editor>; 2],
     artwork_alignment: TextAlign,
+    artwork_font: Option<ResourceId>,
     retained_artwork_fill: Option<(StorageNodeId, graphite_core_types::Color)>,
     color: Entity<Editor>,
     ellipse_radii: [Entity<Editor>; 2],
@@ -1347,6 +1352,7 @@ impl NodeCopyForm {
                 })
             }),
             artwork_alignment: TextAlign::default(),
+            artwork_font: None,
             retained_artwork_fill: None,
             color: cx.new(|cx| Editor::single_line(window, cx)),
             ellipse_radii: std::array::from_fn(|_| cx.new(|cx| Editor::single_line(window, cx))),
@@ -1404,11 +1410,13 @@ impl NodeCopyForm {
         let (Some(text), Some(layout)) = (node.artwork_text(), node.artwork_text_layout()) else {
             return;
         };
+        let font = node.artwork_font_resource();
         self.artwork_text.update(cx, |editor, cx| {
             gpui::EntityInputHandler::unmark_text(editor, window, cx);
             editor.set_text(text, window, cx);
         });
         self.artwork_alignment = layout.alignment;
+        self.artwork_font = font;
         self.value.update(cx, |editor, cx| {
             editor.set_text(layout.size.to_string(), window, cx);
         });
@@ -1916,6 +1924,7 @@ enum NodeCopyChange {
     ArtworkText {
         text: String,
         layout: GddArtworkTextLayout,
+        font: Option<ResourceId>,
     },
     DuplicateNumeric,
     DeleteIsolated,
@@ -1953,9 +1962,15 @@ impl NodeCopyChange {
                     .rename_graph_node_in_copy(node, name, ARCHIVE_BUDGET)
                     .await
             }
-            Self::ArtworkText { text, layout } => {
+            Self::ArtworkText { text, layout, font } => {
                 archive
-                    .set_graph_artwork_text_layout_in_copy(node, text, layout, ARCHIVE_BUDGET)
+                    .set_graph_artwork_text_layout_and_font_in_copy(
+                        node,
+                        text,
+                        layout,
+                        font,
+                        ARCHIVE_BUDGET,
+                    )
                     .await
             }
             Self::DuplicateNumeric => {
@@ -8794,6 +8809,7 @@ impl GraphiteDocumentItem {
                         max_height,
                         alignment: form.artwork_alignment,
                     },
+                    font: form.artwork_font,
                 },
             },
             window,
@@ -8858,6 +8874,163 @@ impl GraphiteDocumentItem {
         )
     }
 
+    fn render_artwork_font_menus(
+        &self,
+        form: &NodeCopyForm,
+        node: &GddGraphNode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        let fonts = form.snapshot.embedded_artwork_fonts();
+        if fonts.is_empty() {
+            return None;
+        }
+        let selected_font = fonts
+            .iter()
+            .find_map(|(id, font)| (Some(*id) == form.artwork_font).then_some(font));
+        let authored = selected_font.or_else(|| match node.artwork_font() {
+            Some(GddArtworkFont::Resource { authored, .. })
+                if form.artwork_font == node.artwork_font_resource() =>
+            {
+                authored.as_ref()
+            }
+            _ => None,
+        });
+        let desired =
+            FontCatalogStyle::from_named_style(authored.map_or("", |font| &font.font_style), "");
+        let mut families = BTreeMap::<&str, Vec<(ResourceId, FontCatalogStyle)>>::new();
+        for (id, font) in &fonts {
+            families.entry(&font.font_family).or_default().push((
+                *id,
+                FontCatalogStyle::from_named_style(&font.font_style, ""),
+            ));
+        }
+        let mut family_entries = vec![("Bundled Source Sans Pro".to_owned(), None)];
+        for (name, variants) in families {
+            let family = FontCatalogFamily {
+                name: name.to_owned(),
+                styles: variants.iter().map(|(_, style)| style.clone()).collect(),
+            };
+            let nearest = family.closest_style(desired.weight, desired.italic);
+            let id = variants
+                .iter()
+                .find_map(|(id, style)| (style == nearest).then_some(*id));
+            if let Some(id) = id {
+                family_entries.push((family.name, Some(id)));
+            }
+        }
+        let item = cx.entity().downgrade();
+        let node_id = node.storage_id();
+        let menu = |id,
+                    label,
+                    selected: &str,
+                    entries: Vec<(String, Option<ResourceId>)>,
+                    window: &mut Window,
+                    cx: &mut Context<Self>| {
+            let menu = ContextMenu::build(window, cx, |mut menu, _, _| {
+                for (name, font_id) in entries {
+                    let item = item.clone();
+                    let revision = form.revision.clone();
+                    menu = menu.toggleable_entry(
+                        name,
+                        form.artwork_font == font_id,
+                        IconPosition::Start,
+                        None,
+                        move |_, cx| {
+                            if let Some(item) = item.upgrade() {
+                                item.update(cx, |item, cx| {
+                                    if item.copy_task.is_none()
+                                        && item.model.read(cx).working.is_some()
+                                        && let NodeCopyPanel::Ready(form) = &mut item.node_copy
+                                        && Arc::ptr_eq(&form.revision, &revision)
+                                        && form
+                                            .selected_node()
+                                            .is_some_and(|node| node.storage_id() == node_id)
+                                    {
+                                        form.artwork_font = font_id;
+                                        cx.notify();
+                                    }
+                                });
+                            }
+                        },
+                    );
+                }
+                menu
+            });
+            DropdownMenu::new(id, selected.to_owned(), menu)
+                .aria_label(label)
+                .disabled(self.copy_task.is_some())
+        };
+        let family_label = authored.map_or_else(
+            || {
+                if form.artwork_font.is_none() {
+                    "Bundled Source Sans Pro"
+                } else {
+                    "Saved font"
+                }
+            },
+            |font| font.font_family.as_str(),
+        );
+        let family_menu = menu(
+            "graphite-gdd-artwork-font-family",
+            "Artwork font family",
+            family_label,
+            family_entries,
+            window,
+            cx,
+        );
+        let style_menu = selected_font.map(|selected| {
+            let styles = fonts
+                .iter()
+                .filter(|(_, font)| font.font_family == selected.font_family);
+            let entries = styles
+                .clone()
+                .map(|(id, font)| {
+                    let duplicated = styles
+                        .clone()
+                        .filter(|(_, other)| other.font_style == font.font_style)
+                        .take(2)
+                        .count()
+                        > 1;
+                    let label = if duplicated {
+                        format!("{} ({id})", font.font_style)
+                    } else {
+                        font.font_style.clone()
+                    };
+                    (label, Some(*id))
+                })
+                .collect();
+            menu(
+                "graphite-gdd-artwork-font-style",
+                "Artwork font style",
+                &selected.font_style,
+                entries,
+                window,
+                cx,
+            )
+        });
+        Some(
+            v_flex()
+                .gap_2()
+                .child(
+                    h_flex().gap_2().child(Label::new("Font family")).child(
+                        div()
+                            .debug_selector(|| "GRAPHITE-GDD-ARTWORK-FONT-FAMILY".into())
+                            .child(family_menu),
+                    ),
+                )
+                .when_some(style_menu, |column, menu| {
+                    column.child(
+                        h_flex().gap_2().child(Label::new("Font style")).child(
+                            div()
+                                .debug_selector(|| "GRAPHITE-GDD-ARTWORK-FONT-STYLE".into())
+                                .child(menu),
+                        ),
+                    )
+                }),
+        )
+    }
+
     fn render_saved_artwork_text(
         &self,
         form: &NodeCopyForm,
@@ -8880,12 +9053,14 @@ impl GraphiteDocumentItem {
                 format!("{name} ({status})")
             }
         });
+        let font_menus = self.render_artwork_font_menus(form, node, window, cx);
         v_flex()
             .gap_2()
             .child(Label::new("Artwork text"))
             .when_some(font, |column, font| {
                 column.child(Label::new(font).color(Color::Muted))
             })
+            .when_some(font_menus, |column, menus| column.child(menus))
             .child(
                 h_flex().gap_2().child(Label::new("Font size (px)")).child(
                     div()
@@ -16243,6 +16418,166 @@ mod tests {
                 .load_bytes(&source_path)
                 .await
                 .expect("original archive"),
+            original
+        );
+    }
+
+    #[gpui::test]
+    async fn at_gra_text_004_005_workspace_chooses_embedded_family_and_style(
+        cx: &mut TestAppContext,
+    ) {
+        use graphite_core_types::NodeParameter as _;
+        use graphite_document_graph_storage::NoMetadata;
+        use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::resolve_proto_node_type;
+        use graphite_graph_craft::document::{NodeId, NodeInput, NodeNetwork, value::TaggedValue};
+        use graphite_resource::{DataSource, ResourceRegistry, ResourceStorage};
+
+        let fonts: [(&str, &str, &[u8]); 4] = [
+            (
+                "IBM Plex Sans",
+                "Regular (400)",
+                include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf"),
+            ),
+            (
+                "IBM Plex Sans",
+                "Regular Italic (400)",
+                include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Italic.ttf"),
+            ),
+            (
+                "Lilex",
+                "Regular (400)",
+                include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf"),
+            ),
+            (
+                "Lilex",
+                "Regular Italic (400)",
+                include_bytes!("../../../assets/fonts/lilex/Lilex-Italic.ttf"),
+            ),
+        ];
+        let mut owner = GddV1::create_in(
+            AnyContainer::Memory(MemoryBackend::new()),
+            GddV1Layout,
+            Default::default(),
+            301,
+            "Pinned Graphite".into(),
+            "Pinned library".into(),
+        )
+        .expect("pinned working-copy fixture");
+        let mut registry = ResourceRegistry::new();
+        let storage = HashMapResourceStorage::new();
+        for (index, (family, style, bytes)) in fonts.into_iter().enumerate() {
+            let id = ResourceId::from(17 + index as u64);
+            owner
+                .add_resource(id, bytes)
+                .expect("embed licensed source bytes");
+            registry.push_source_back(&id, DataSource::Embedded);
+            registry.push_source_back(
+                &id,
+                DataSource::Font {
+                    family: family.into(),
+                    style: Some(style.into()),
+                },
+            );
+            registry.resolve(&id, storage.store(bytes));
+        }
+        let text = resolve_proto_node_type(graphite_std::text::text::IDENTIFIER)
+            .expect("pinned Text")
+            .node_template_input_override([])
+            .into_parts()
+            .0;
+        let mut network = NodeNetwork {
+            nodes: [(NodeId(1), text.clone())].into_iter().collect(),
+            ..Default::default()
+        };
+        for id in 17..=20 {
+            let mut reference = text.clone();
+            reference.inputs[graphite_std::text::text::FontInput::INDEX] =
+                NodeInput::value(TaggedValue::Resource(ResourceId::from(id)), false);
+            network.nodes.insert(NodeId(id), reference);
+        }
+        owner
+            .commit_from_runtime(&network, &NoMetadata, &registry, &storage)
+            .expect("save source and named embedded fonts");
+        let original = owner
+            .export_to_bytes(ExportFormat::Zip, ExportOptions::default(), &storage, None)
+            .await
+            .expect("source artwork archive");
+
+        let (workspace, window) = native_workspace(cx).await;
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let path = PathBuf::from("/project/artwork-fonts.gdd.zip");
+        filesystem
+            .write(&path, &original)
+            .await
+            .expect("source artwork");
+        let item = workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(path.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open source")
+            .downcast::<GraphiteDocumentItem>()
+            .expect("native inspector");
+        choose_copy_node(window, "GRAPHITE-GDD-NODE-COPY-ITEM-0");
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        item.update_in(window, |item, window, cx| {
+            let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                panic!("working-copy Text inspector");
+            };
+            assert_eq!(form.snapshot.embedded_artwork_fonts().len(), 4);
+            let index = form
+                .nodes
+                .iter()
+                .position(|node| {
+                    node.artwork_text().is_some() && node.artwork_font_resource().is_none()
+                })
+                .expect("editable Text with the bundled fallback");
+            item.select_copy_node(index, window, cx);
+        });
+        paint(window);
+        let state = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, _| {
+                let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                    panic!("native Text inspector")
+                };
+                (
+                    form.artwork_font,
+                    form.selected_node()
+                        .expect("selected Text")
+                        .artwork_font_resource(),
+                )
+            })
+        };
+        let family = "GRAPHITE-GDD-ARTWORK-FONT-FAMILY";
+        let style = "GRAPHITE-GDD-ARTWORK-FONT-STYLE";
+        assert_eq!(state(window), (None, None));
+        click(window, family);
+        click(window, "MENU_ITEM-IBM Plex Sans");
+        assert_eq!(state(window), (Some(ResourceId::from(17_u64)), None));
+        click(window, style);
+        click(window, "MENU_ITEM-Regular Italic (400)");
+        click(window, family);
+        click(window, "MENU_ITEM-Lilex");
+        let selected = Some(ResourceId::from(20_u64));
+        assert_eq!(state(window), (selected, None));
+        click(window, "GRAPHITE-GDD-ARTWORK-TEXT-CANCEL");
+        assert_eq!(state(window), (None, None));
+        click(window, family);
+        click(window, "MENU_ITEM-Lilex");
+        click(window, style);
+        click(window, "MENU_ITEM-Regular Italic (400)");
+        click(window, "GRAPHITE-GDD-ARTWORK-TEXT-APPLY");
+        assert_eq!(state(window), (selected, selected));
+        window.dispatch_action(editor::actions::Undo);
+        window.run_until_parked();
+        assert_eq!(state(window), (None, None));
+        window.dispatch_action(editor::actions::Redo);
+        window.run_until_parked();
+        assert_eq!(state(window), (selected, selected));
+        assert_eq!(
+            filesystem.load_bytes(&path).await.expect("original file"),
             original
         );
     }

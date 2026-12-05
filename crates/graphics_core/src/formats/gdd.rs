@@ -4935,6 +4935,31 @@ impl InspectedGddV1 {
         document
     }
 
+    pub fn embedded_artwork_fonts(&self) -> Vec<(ResourceId, Font)> {
+        let mut fonts = self
+            .document
+            .registry()
+            .resources
+            .keys()
+            .filter_map(|&id| match self.artwork_font(id) {
+                GddArtworkFont::Resource {
+                    authored: Some(font),
+                    embedded: true,
+                    ..
+                } => Some((id, font)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        fonts.sort_by(|(left_id, left), (right_id, right)| {
+            (&left.font_family, &left.font_style, left_id).cmp(&(
+                &right.font_family,
+                &right.font_style,
+                right_id,
+            ))
+        });
+        fonts
+    }
+
     fn artwork_font(&self, id: ResourceId) -> GddArtworkFont {
         let entry = self.document.registry().resources.get(&id);
         let authored = entry
@@ -5823,6 +5848,24 @@ impl InspectedGddV1 {
         layout: GddArtworkTextLayout,
         budget: GddArchiveBudget,
     ) -> Result<Self, GddArchiveError> {
+        self.set_graph_artwork_text_layout_and_font_in_copy(
+            node,
+            text,
+            layout,
+            node.artwork_font_resource(),
+            budget,
+        )
+        .await
+    }
+
+    pub async fn set_graph_artwork_text_layout_and_font_in_copy(
+        &self,
+        node: &GddGraphNode,
+        text: String,
+        layout: GddArtworkTextLayout,
+        font_resource: Option<ResourceId>,
+        budget: GddArchiveBudget,
+    ) -> Result<Self, GddArchiveError> {
         self.check_node_edit_target(node)?;
         if !matches!(node.graphic_profile, Some(SavedGraphicProfile::Text)) {
             return Err(GddArchiveError::UnsupportedGraphArtworkText);
@@ -5840,7 +5883,7 @@ impl InspectedGddV1 {
         {
             return Err(GddArchiveError::InvalidArtworkTextBounds);
         }
-        let font = match node.artwork_font_resource() {
+        let font = match font_resource {
             Some(id) => self.load_saved_artwork_font(id)?,
             None => graphite_std::text::FALLBACK_FONT_RESOURCE.clone(),
         };
@@ -5871,9 +5914,9 @@ impl InspectedGddV1 {
             ),
             TaggedValue::TextAlign(layout.alignment),
         ];
-        let mut edits = Vec::with_capacity(values.len());
+        let mut edits = Vec::with_capacity(values.len() + 1);
         let mut changed_indices = BTreeSet::new();
-        let inputs = ARTWORK_TEXT_INPUTS
+        let mut inputs = ARTWORK_TEXT_INPUTS
             .into_iter()
             .zip(values)
             .map(|(index, value)| {
@@ -5881,6 +5924,28 @@ impl InspectedGddV1 {
                 (index, connector, NodeInput::value(value, false))
             })
             .collect::<Vec<_>>();
+        if font_resource != node.artwork_font_resource() {
+            let index = artwork_text::FontInput::INDEX;
+            let input = match font_resource {
+                Some(id) => NodeInput::value(TaggedValue::Resource(id), false),
+                None => resolve_proto_node_type(artwork_text::IDENTIFIER)
+                    .and_then(|definition| {
+                        definition
+                            .node_template_input_override([])
+                            .into_parts()
+                            .0
+                            .inputs
+                            .into_iter()
+                            .nth(index)
+                    })
+                    .ok_or(GddArchiveError::UnsupportedGraphArtworkText)?,
+            };
+            inputs.push((
+                index,
+                InputConnector::node_at_index(node.local_id, index),
+                input,
+            ));
+        }
         for (index, connector, input) in &inputs {
             if interface.input_from_connector(connector, path) != Some(input) {
                 interface.set_input(connector, input.clone(), path);
@@ -17439,6 +17504,104 @@ mod tests {
                 matches!(output.render.data, RenderOutputType::Svg { svg, .. } if svg.contains("<path"))
             );
             assert_eq!(linked.artwork_font(id), expected(false));
+        });
+    }
+
+    #[test]
+    fn at_gra_text_004_005_reuses_a_saved_embedded_font_in_one_text_edit() {
+        futures::executor::block_on(async {
+            let id = ResourceId::from(17_u64);
+            let bytes =
+                include_bytes!("../../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
+            let hash = ResourceHash::from(bytes.as_slice());
+            let font = Font::new("IBM Plex Sans".into(), "Regular (400)".into());
+            let source = saved_artwork_text_with_font(id, Some(bytes), Some((&font, hash))).await;
+            assert_eq!(source.embedded_artwork_fonts(), [(id, font.clone())]);
+            let text = async |document: &InspectedGddV1| {
+                document
+                    .graph_nodes()
+                    .await
+                    .expect("read saved nodes")
+                    .into_iter()
+                    .find(|node| node.artwork_text().is_some())
+                    .expect("saved Text")
+            };
+            let original = text(&source).await;
+            let layout = original
+                .artwork_text_layout()
+                .expect("editable text layout");
+            let fallback = source
+                .set_graph_artwork_text_layout_and_font_in_copy(
+                    &original,
+                    original.artwork_text().expect("saved text").to_owned(),
+                    layout,
+                    None,
+                    budget(),
+                )
+                .await
+                .expect("explicitly restore the source fallback");
+            let fallback_node = text(&fallback).await;
+            assert_eq!(
+                fallback_node.artwork_font(),
+                Some(&GddArtworkFont::BundledFallback)
+            );
+            assert_eq!(fallback_node.artwork_text(), original.artwork_text());
+            assert_eq!(fallback.embedded_artwork_fonts(), [(id, font)]);
+            assert!(matches!(
+                fallback
+                    .set_graph_artwork_text_layout_and_font_in_copy(
+                        &fallback_node,
+                        "Élan".into(),
+                        layout,
+                        Some(ResourceId::from(99_u64)),
+                        budget(),
+                    )
+                    .await,
+                Err(GddArchiveError::ArtworkFontUnavailable(_))
+            ));
+            let changed = fallback
+                .set_graph_artwork_text_layout_and_font_in_copy(
+                    &fallback_node,
+                    "Élan".into(),
+                    layout,
+                    Some(id),
+                    budget(),
+                )
+                .await
+                .expect("apply the selected font and string");
+            let node = text(&changed).await;
+            assert_eq!(node.storage_id(), original.storage_id());
+            assert_eq!(node.artwork_text(), Some("Élan"));
+            assert_eq!(node.artwork_font_resource(), Some(id));
+            assert_eq!(node.artwork_text_layout(), Some(layout));
+            let undone = changed
+                .move_history_in_copy(GddHistoryDirection::Undo, budget())
+                .await
+                .expect("undo both fields");
+            let node = text(&undone).await;
+            assert_eq!(node.artwork_text(), fallback_node.artwork_text());
+            assert_eq!(node.artwork_font(), Some(&GddArtworkFont::BundledFallback));
+            let redone = undone
+                .move_history_in_copy(GddHistoryDirection::Redo, budget())
+                .await
+                .expect("redo both fields");
+            let archive: Arc<[u8]> = redone
+                .export_archive(ArchiveFormat::Zip, budget().max_archive_bytes)
+                .expect("save font choice")
+                .into();
+            let reopened = open_gdd_zip(&archive, budget())
+                .await
+                .expect("reopen edited artwork");
+            let node = text(&reopened).await;
+            assert_eq!(node.artwork_text(), Some("Élan"));
+            assert_eq!(node.artwork_font_resource(), Some(id));
+            assert_eq!(
+                reopened
+                    .load_saved_artwork_font(id)
+                    .expect("verified selected font")
+                    .hash(),
+                hash
+            );
         });
     }
 
