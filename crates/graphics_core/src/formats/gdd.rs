@@ -767,6 +767,7 @@ enum DocumentCanvasDraft<'a> {
     ),
     ArtworkText(&'a GddGraphNode, Option<ResourceId>, Option<&'a str>),
     BrushStroke(&'a GddGraphNode, &'a Stroke),
+    PathAnchor(&'a GddGraphNode, &'a GddCanvasPathAnchor, DVec2),
 }
 
 pub struct GddNetworkView {
@@ -5514,6 +5515,29 @@ impl InspectedGddV1 {
         .await
     }
 
+    pub async fn render_document_path_anchor_draft(
+        &self,
+        node: &GddGraphNode,
+        anchor: &GddCanvasPathAnchor,
+        pane_delta: DVec2,
+        target: GddCanvasRenderTarget<'_>,
+        camera: PTZ,
+    ) -> Result<GddDocumentCanvasOutput, GddArchiveError> {
+        self.check_node_edit_target(node)?;
+        if !anchor.matches_node(node) {
+            return Err(GddArchiveError::StaleGraphNode);
+        }
+        let delta = anchor
+            .path_delta(pane_delta)
+            .ok_or(GddArchiveError::InvalidPathAnchorGeometry)?;
+        self.render_canvas(
+            target,
+            Some(camera),
+            Some(DocumentCanvasDraft::PathAnchor(node, anchor, delta)),
+        )
+        .await
+    }
+
     async fn render_canvas(
         &self,
         target: GddCanvasRenderTarget<'_>,
@@ -5550,6 +5574,15 @@ impl InspectedGddV1 {
         let mut interface = graph.into_interface()?;
         if let Some(DocumentCanvasDraft::Resize(node, pick, geometry)) = draft {
             apply_document_artboard_resize(&mut interface, node, pick, geometry)?;
+        }
+        if let Some(DocumentCanvasDraft::PathAnchor(node, anchor, delta)) = draft {
+            apply_path_anchor_movement(
+                &mut interface,
+                node,
+                anchor.point,
+                delta,
+                &anchor.source_vector,
+            )?;
         }
         let (_, mut detached) = saved_canvas_network(interface.document_network())?;
         if let Some(DocumentCanvasDraft::ArtworkText(node, font, draft_text)) = draft {
@@ -7360,64 +7393,7 @@ impl InspectedGddV1 {
         source_vector: &Vector,
         budget: GddArchiveBudget,
     ) -> Result<Self, GddArchiveError> {
-        use graphite_std::{vector::misc::point_to_dvec2, vector_types::kurbo::PathSeg};
-
-        let (_, modification) = saved_path_inputs(&interface, node)?;
-        let original = apply_bounded_path_modification(modification, source_vector.clone())?;
-        let point_index = original
-            .point_domain
-            .resolve_id(point)
-            .ok_or(GddArchiveError::UnknownPathAnchor)?;
-        let position = original
-            .point_domain
-            .positions()
-            .get(point_index)
-            .copied()
-            .ok_or(GddArchiveError::InvalidPathAnchorGeometry)?;
-        let moved_position = position + delta;
-        if !moved_position.is_finite() {
-            return Err(GddArchiveError::InvalidPathAnchorGeometry);
-        }
-        if moved_position == position {
-            return Err(GddArchiveError::UnchangedGraphInput);
-        }
-        interface.vector_modify(
-            &node.local_id,
-            VectorModificationType::ApplyPointDelta { point, delta },
-        );
-        for segment in original.end_connected(point) {
-            let Some((start, _, outline)) = original.segment_points_from_id(segment) else {
-                return Err(GddArchiveError::InvalidPathAnchorGeometry);
-            };
-            if start != point
-                && let PathSeg::Quad(outline) = outline
-            {
-                // The quadratic handle is stored relative to the other endpoint.
-                let relative_position =
-                    point_to_dvec2(outline.p1) - point_to_dvec2(outline.p0) + delta;
-                if !relative_position.is_finite() {
-                    return Err(GddArchiveError::InvalidPathAnchorGeometry);
-                }
-                interface.vector_modify(
-                    &node.local_id,
-                    VectorModificationType::SetPrimaryHandle {
-                        segment,
-                        relative_position,
-                    },
-                );
-            }
-        }
-        let (_, edited) = saved_path_inputs(&interface, node)?;
-        let edited = edited.clone();
-        let updated = apply_bounded_path_modification(&edited, source_vector.clone())?;
-        if updated.point_domain.ids() != original.point_domain.ids()
-            || updated.segment_domain.ids() != original.segment_domain.ids()
-            || updated.segment_domain.start_point() != original.segment_domain.start_point()
-            || updated.segment_domain.end_point() != original.segment_domain.end_point()
-            || updated.point_domain.positions().get(point_index) != Some(&moved_position)
-        {
-            return Err(GddArchiveError::InvalidPathAnchorGeometry);
-        }
+        let edited = apply_path_anchor_movement(&mut interface, node, point, delta, source_vector)?;
         let copy = self
             .finish_graph_input(node, interface, 1, None, budget)
             .await?;
@@ -14075,6 +14051,73 @@ fn validate_artwork_text_layout(
         )
     })?
     .map_err(|error| GddArchiveError::GraphLayerPreviewEvaluation(error.to_string()))
+}
+
+fn apply_path_anchor_movement(
+    interface: &mut NodeNetworkInterface,
+    node: &GddGraphNode,
+    point: PointId,
+    delta: DVec2,
+    source_vector: &Vector,
+) -> Result<VectorModification, GddArchiveError> {
+    use graphite_std::{vector::misc::point_to_dvec2, vector_types::kurbo::PathSeg};
+
+    let (_, modification) = saved_path_inputs(interface, node)?;
+    let original = apply_bounded_path_modification(modification, source_vector.clone())?;
+    let point_index = original
+        .point_domain
+        .resolve_id(point)
+        .ok_or(GddArchiveError::UnknownPathAnchor)?;
+    let position = original
+        .point_domain
+        .positions()
+        .get(point_index)
+        .copied()
+        .ok_or(GddArchiveError::InvalidPathAnchorGeometry)?;
+    let moved_position = position + delta;
+    if !moved_position.is_finite() {
+        return Err(GddArchiveError::InvalidPathAnchorGeometry);
+    }
+    if moved_position == position {
+        return Err(GddArchiveError::UnchangedGraphInput);
+    }
+    interface.vector_modify(
+        &node.local_id,
+        VectorModificationType::ApplyPointDelta { point, delta },
+    );
+    for segment in original.end_connected(point) {
+        let Some((start, _, outline)) = original.segment_points_from_id(segment) else {
+            return Err(GddArchiveError::InvalidPathAnchorGeometry);
+        };
+        if start != point
+            && let PathSeg::Quad(outline) = outline
+        {
+            // The quadratic handle is stored relative to the other endpoint.
+            let relative_position = point_to_dvec2(outline.p1) - point_to_dvec2(outline.p0) + delta;
+            if !relative_position.is_finite() {
+                return Err(GddArchiveError::InvalidPathAnchorGeometry);
+            }
+            interface.vector_modify(
+                &node.local_id,
+                VectorModificationType::SetPrimaryHandle {
+                    segment,
+                    relative_position,
+                },
+            );
+        }
+    }
+    let (_, edited) = saved_path_inputs(interface, node)?;
+    let edited = edited.clone();
+    let updated = apply_bounded_path_modification(&edited, source_vector.clone())?;
+    if updated.point_domain.ids() != original.point_domain.ids()
+        || updated.segment_domain.ids() != original.segment_domain.ids()
+        || updated.segment_domain.start_point() != original.segment_domain.start_point()
+        || updated.segment_domain.end_point() != original.segment_domain.end_point()
+        || updated.point_domain.positions().get(point_index) != Some(&moved_position)
+    {
+        return Err(GddArchiveError::InvalidPathAnchorGeometry);
+    }
+    Ok(edited)
 }
 
 fn saved_path_inputs<'graph>(
@@ -23783,11 +23826,64 @@ mod tests {
 
             let delta = DVec2::new(5., -4.);
             let pane_delta = path_to_pane.transform_vector2(delta);
+            let camera = canvas.document_ptz;
+            let viewport = GddCanvasRenderTarget {
+                resolution: UVec2::splat(256),
+                scale: 1.,
+                budget: path_monitor_viewport_budget(),
+                raster: None,
+            };
+            let original_history = original.history_len();
+            let canvas_paths = |render: &RenderOutput| {
+                let RenderOutputType::Svg { svg, .. } = &render.data else {
+                    panic!("Graphite Canvas SVG");
+                };
+                svg.split(" d=\"")
+                    .skip(1)
+                    .map(|attribute| {
+                        attribute
+                            .split_once('"')
+                            .expect("path command attribute")
+                            .0
+                            .to_owned()
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let saved_render = original
+                .render_document_canvas(viewport, Some(camera))
+                .await
+                .expect("saved Path Canvas before dragging");
+            let draft = original
+                .render_document_path_anchor_draft(&path, &anchor, pane_delta, viewport, camera)
+                .await
+                .expect("draft moves the Path in the rendered Canvas");
+            let saved_commands = canvas_paths(&saved_render.render);
+            let draft_commands = canvas_paths(&draft.render);
+            assert!(!saved_commands.is_empty());
+            assert_eq!(saved_commands.len(), draft_commands.len());
+            assert!(
+                saved_commands
+                    .iter()
+                    .zip(&draft_commands)
+                    .any(|(before, after)| before != after)
+            );
+            assert_eq!(original.history_len(), original_history);
+            assert_eq!(
+                original
+                    .folder_files()
+                    .expect("unchanged original after preview"),
+                original_files
+            );
             let changed = original
                 .move_canvas_path_anchor_in_copy(&path, &anchor, pane_delta, budget())
                 .await
                 .expect("one saved anchor movement");
             assert_eq!(changed.history_len(), original.history_len() + 1);
+            let committed_render = changed
+                .render_document_canvas(viewport, Some(camera))
+                .await
+                .expect("same Canvas after committing the movement");
+            assert_eq!(canvas_paths(&committed_render.render), draft_commands);
             let edited_canvas = render(&changed).await;
             let (edited_path_id, edited_layer) = small_monitored_path_layer(&edited_canvas);
             assert_eq!(edited_path_id, path_id);
@@ -23894,6 +23990,104 @@ mod tests {
                 original.folder_files().expect("original after copy edit"),
                 original_files
             );
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires a physical Metal adapter"]
+    fn at_r12_1_metal_canvas_path_anchor_draft_matches_the_committed_pixels() {
+        futures::executor::block_on(async {
+            let renderer = CanvasGpuRenderer::new()
+                .await
+                .expect("physical Metal renderer");
+            let adapter = renderer.metal_adapter_name().expect("Metal adapter");
+            let original = saved_path_monitor_fixture().await;
+            let viewport = GddCanvasRenderTarget {
+                resolution: UVec2::splat(256),
+                scale: 1.,
+                budget: path_monitor_viewport_budget(),
+                raster: Some((&renderer, RenderMode::Normal)),
+            };
+            let before = original
+                .render_document_canvas(viewport, None)
+                .await
+                .expect("saved Canvas before the drag");
+            let camera = before.camera;
+            let document = before.snapping_document.as_ref().expect("Canvas geometry");
+            let (path_id, layer) = small_monitored_path_layer(document);
+            let interface = &document.network_interface;
+            let layer_to_pane = document
+                .metadata()
+                .transform_to_viewport_if_feeds(layer, interface);
+            let geometry = interface
+                .compute_modified_vector(layer)
+                .expect("source Path geometry");
+            let bounds = geometry
+                .bounding_box_with_transform(DAffine2::IDENTITY)
+                .expect("geometry bounds");
+            let artwork = original
+                .hit_test_canvas_artwork(
+                    document,
+                    layer_to_pane.transform_point2((bounds[0] + bounds[1]) / 2.),
+                )
+                .expect("selected saved Path artwork");
+            let first_anchor = geometry
+                .point_domain
+                .positions()
+                .first()
+                .expect("source anchor");
+            let anchor = original
+                .pick_canvas_path_anchor(
+                    document,
+                    &artwork,
+                    layer_to_pane.transform_point2(*first_anchor),
+                )
+                .expect("pick exact source anchor");
+            let node = original
+                .graph_nodes()
+                .await
+                .expect("saved nodes")
+                .into_iter()
+                .find(|node| node.local_id == path_id && anchor.matches_node(node))
+                .expect("saved Path");
+            let pane_delta = DVec2::new(10., 12.);
+            let files = original
+                .folder_files()
+                .expect("original working-copy files");
+            let history = original.history_len();
+            let draft = original
+                .render_document_path_anchor_draft(&node, &anchor, pane_delta, viewport, camera)
+                .await
+                .expect("render Path anchor draft");
+            assert_eq!(
+                original.folder_files().expect("original after draft"),
+                files
+            );
+            assert_eq!(original.history_len(), history);
+            let committed = original
+                .move_canvas_path_anchor_in_copy(&node, &anchor, pane_delta, budget())
+                .await
+                .expect("commit the same anchor movement in a copy");
+            let after = committed
+                .render_document_canvas(viewport, Some(camera))
+                .await
+                .expect("render saved Path movement");
+            match (before.render.data, draft.render.data, after.render.data) {
+                (
+                    RenderOutputType::Buffer { data: before, .. },
+                    RenderOutputType::Buffer { data: draft, .. },
+                    RenderOutputType::Buffer { data: after, .. },
+                ) => {
+                    assert!(before != draft, "the rendered draft must move the artwork");
+                    assert!(
+                        draft == after,
+                        "committing preserves the exact draft pixels"
+                    );
+                }
+                _ => panic!("physical Metal Canvas buffers"),
+            }
+            eprintln!("The Path anchor draft matched committed artwork pixels on {adapter}");
         });
     }
 
