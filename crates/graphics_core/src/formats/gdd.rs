@@ -69,7 +69,7 @@ use graphite_editor::{
 };
 use graphite_glam::{DAffine2, DVec2, IVec2, UVec2};
 use graphite_graph_craft::application_io::resource::{
-    HashMapResourceStorage, Resource, ResourceHash, ResourceId, ResourceStorage,
+    DataSource, HashMapResourceStorage, Resource, ResourceHash, ResourceId, ResourceStorage,
 };
 use graphite_graph_craft::{
     document::{
@@ -3506,8 +3506,6 @@ impl InspectedGddV1 {
             portfolio::document::utility_types::network_interface::collect_template_resources,
             prelude::*,
         };
-        use graphite_graph_craft::application_io::resource::DataSource;
-
         if nodes.len() > budget.max_entries {
             return Err(GddArchiveError::BudgetExceeded);
         }
@@ -3646,7 +3644,7 @@ impl InspectedGddV1 {
         selected: &[GddGraphNode],
         budget: GddArchiveBudget,
     ) -> Result<(Self, Vec<StorageNodeId>), GddArchiveError> {
-        self.paste_root_layers(clipboard, selected, async |_, _| Ok(()), budget)
+        self.paste_root_layers(clipboard, selected, async |_, _, _| Ok(()), budget)
             .await
     }
 
@@ -3661,9 +3659,8 @@ impl InspectedGddV1 {
         self.paste_root_layers(
             clipboard,
             selected,
-            async |document, layers| {
-                self.center_pasted_canvas_layers(document, layers, target, camera)
-                    .await
+            async |document, layers, resources| {
+                Self::center_pasted_canvas_layers(document, layers, resources, target, camera).await
             },
             budget,
         )
@@ -3677,6 +3674,7 @@ impl InspectedGddV1 {
         position: impl AsyncFnOnce(
             &mut DocumentMessageHandler,
             &[LayerNodeIdentifier],
+            StagedLayerResources<'_>,
         ) -> Result<(), GddArchiveError>,
         budget: GddArchiveBudget,
     ) -> Result<(Self, Vec<StorageNodeId>), GddArchiveError> {
@@ -3719,7 +3717,7 @@ impl InspectedGddV1 {
         }
         self.finish_root_layer_edit_with_resources(
             &mut document,
-            async |document| {
+            async |document, resources| {
                 let applied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     if document
                         .network_interface
@@ -3742,7 +3740,7 @@ impl InspectedGddV1 {
                 {
                     return Err(GddArchiveError::IncompleteGraphNodeEdit);
                 }
-                position(document, layers).await
+                position(document, layers, resources).await
             },
             resources,
             budget,
@@ -3751,9 +3749,9 @@ impl InspectedGddV1 {
     }
 
     async fn center_pasted_canvas_layers(
-        &self,
         document: &mut DocumentMessageHandler,
         layers: &[LayerNodeIdentifier],
+        resources: StagedLayerResources<'_>,
         target: GddCanvasRenderTarget<'_>,
         camera: PTZ,
     ) -> Result<(), GddArchiveError> {
@@ -3771,7 +3769,7 @@ impl InspectedGddV1 {
             return Err(GddArchiveError::GraphLayerPreviewBudget);
         }
         let (_, detached) = saved_canvas_network(document.network_interface.document_network())?;
-        let resources = self.saved_graph_resources(&detached).await?;
+        let resources = collect_saved_graph_resources(&detached, |id| resources.load_font(id))?;
         let render = Self::render_detached_canvas(&detached, &resources, target, transform).await?;
         set_canvas_layer_metadata(&mut document.network_interface, &render, transform);
         document.document_ptz = camera;
@@ -4443,7 +4441,7 @@ impl InspectedGddV1 {
         let configuration = canvas_render_configuration(resolution, 1., DAffine2::IDENTITY);
         validate_svg_configuration(configuration, budget)
             .map_err(|error| GddArchiveError::GraphLayerPreviewEvaluation(error.to_string()))?;
-        let resources = self.saved_graph_resources(&detached).await?;
+        let resources = self.saved_graph_resources(&detached)?;
         validate_saved_graphic_work(&detached, &resources)?;
         validate_saved_ellipse_radius_sources(&detached).await?;
         evaluate_merge_thumbnail(&detached, configuration, budget, owner, monitor, &resources)
@@ -4591,7 +4589,7 @@ impl InspectedGddV1 {
             apply_document_artboard_resize(&mut interface, node, pick, geometry)?;
         }
         let (_, mut detached) = saved_canvas_network(interface.document_network())?;
-        let resources = self.saved_graph_resources(&detached).await?;
+        let resources = self.saved_graph_resources(&detached)?;
         let saved = detached
             .nodes
             .get(&root)
@@ -4915,43 +4913,21 @@ impl InspectedGddV1 {
         document
     }
 
-    async fn load_saved_artwork_font(&self, id: ResourceId) -> Result<Resource, GddArchiveError> {
+    fn load_saved_artwork_font(&self, id: ResourceId) -> Result<Resource, GddArchiveError> {
         let entry = self
             .document
             .registry()
             .resources
             .get(&id)
             .ok_or(GddArchiveError::UnresolvedResource)?;
-        if !entry.has_embedded_source() {
-            return Err(GddArchiveError::UnresolvedLinkedResource);
-        }
-        let hash = entry.hash.ok_or(GddArchiveError::UnresolvedResource)?;
-        let bytes = self
-            .document
-            .read_resource(&hash)
-            .await
-            .map_err(|_| GddArchiveError::InvalidResource(hash))?;
-        let resource = Resource::new(bytes);
-        if resource.hash() != hash {
-            return Err(GddArchiveError::InvalidResource(hash));
-        }
-        Ok(resource)
+        read_embedded_artwork_font(&self.entries, entry.hash, entry.has_embedded_source())
     }
 
-    async fn saved_graph_resources(
+    fn saved_graph_resources(
         &self,
         detached: &NodeNetwork,
     ) -> Result<SavedGraphResources, GddArchiveError> {
-        let ids = detached
-            .nodes
-            .values()
-            .filter_map(saved_artwork_font_reference)
-            .collect::<BTreeSet<_>>();
-        let mut resources = SavedGraphResources::default();
-        for id in ids {
-            resources.insert(id, self.load_saved_artwork_font(id).await?);
-        }
-        Ok(resources)
+        collect_saved_graph_resources(detached, |id| self.load_saved_artwork_font(id))
     }
 
     async fn render_saved_layer_svg(
@@ -4966,7 +4942,7 @@ impl InspectedGddV1 {
             ..Default::default()
         };
         collect_layer_preview_node(network, selected, &mut detached, &mut BTreeSet::new())?;
-        let resources = self.saved_graph_resources(&detached).await?;
+        let resources = self.saved_graph_resources(&detached)?;
         Self::render_detached_saved_layer_svg(&detached, &resources, configuration, budget).await
     }
 
@@ -5819,7 +5795,7 @@ impl InspectedGddV1 {
             return Err(GddArchiveError::InvalidArtworkTextBounds);
         }
         let font = match node.artwork_font_resource() {
-            Some(id) => self.load_saved_artwork_font(id).await?,
+            Some(id) => self.load_saved_artwork_font(id)?,
             None => graphite_std::text::FALLBACK_FONT_RESOURCE.clone(),
         };
         validate_artwork_text_layout(&text, layout, &font)?;
@@ -6905,7 +6881,7 @@ impl InspectedGddV1 {
     ) -> Result<(Self, Vec<StorageNodeId>), GddArchiveError> {
         self.finish_root_layer_edit_with_resources(
             document,
-            async |document| edit(document),
+            async |document, _| edit(document),
             Vec::new(),
             budget,
         )
@@ -6915,7 +6891,10 @@ impl InspectedGddV1 {
     async fn finish_root_layer_edit_with_resources(
         &self,
         document: &mut DocumentMessageHandler,
-        edit: impl AsyncFnOnce(&mut DocumentMessageHandler) -> Result<(), GddArchiveError>,
+        edit: impl AsyncFnOnce(
+            &mut DocumentMessageHandler,
+            StagedLayerResources<'_>,
+        ) -> Result<(), GddArchiveError>,
         imported: Vec<ClipboardResource>,
         budget: GddArchiveBudget,
     ) -> Result<(Self, Vec<StorageNodeId>), GddArchiveError> {
@@ -6942,7 +6921,14 @@ impl InspectedGddV1 {
         let imported_bytes = collect_layer_clipboard_resources(&mut resources, imported)?;
         staged.store_declarations(&imported_bytes, &budget)?;
         let collapsed = document.collapsed.clone();
-        edit(document).await?;
+        edit(
+            document,
+            StagedLayerResources {
+                archive: &staged,
+                registry: &resources,
+            },
+        )
+        .await?;
         if collapsed != document.collapsed {
             let mut settings = owner.view_settings().clone();
             settings.insert(
@@ -8269,7 +8255,7 @@ impl InspectedGddV1 {
                 &mut detached,
                 &mut BTreeSet::new(),
             )?;
-            let resources = self.saved_graph_resources(&detached).await?;
+            let resources = self.saved_graph_resources(&detached)?;
             validate_saved_graphic_work(&detached, &resources)?;
         }
         self.finish_graph_numeric_input(
@@ -10054,11 +10040,29 @@ fn valid_pasted_layer_network(network: &NodeNetwork, import_count: usize) -> boo
         && network.is_acyclic()
 }
 
+struct StagedLayerResources<'a> {
+    archive: &'a StagedArchive,
+    registry: &'a graphite_resource::ResourceRegistry,
+}
+
+impl StagedLayerResources<'_> {
+    fn load_font(&self, id: ResourceId) -> Result<Resource, GddArchiveError> {
+        let entry = self
+            .registry
+            .info(&id)
+            .ok_or(GddArchiveError::UnresolvedResource)?;
+        read_embedded_artwork_font(
+            self.archive,
+            entry.hash.copied(),
+            entry.sources.contains(&DataSource::Embedded),
+        )
+    }
+}
+
 fn collect_layer_clipboard_resources(
     registry: &mut graphite_resource::ResourceRegistry,
     resources: Vec<ClipboardResource>,
 ) -> Result<from_runtime::DeclarationBytes, GddArchiveError> {
-    use graphite_graph_craft::application_io::resource::DataSource;
     let mut bytes = HashMap::new();
     for resource in resources {
         if resource.hash.is_none() && resource.sources.is_empty() {
@@ -10357,6 +10361,42 @@ fn saved_artwork_font_reference(node: &DocumentNode) -> Option<ResourceId> {
         TaggedValue::Resource(id) => Some(*id),
         _ => None,
     }
+}
+
+fn read_embedded_artwork_font(
+    archive: &StagedArchive,
+    hash: Option<ResourceHash>,
+    embedded: bool,
+) -> Result<Resource, GddArchiveError> {
+    if !embedded {
+        return Err(GddArchiveError::UnresolvedLinkedResource);
+    }
+    let hash = hash.ok_or(GddArchiveError::UnresolvedResource)?;
+    let bytes = archive
+        .working
+        .read(&GddV1Layout.resource_path(&hash))
+        .map_err(|_| GddArchiveError::InvalidResource(hash))?;
+    let resource = Resource::new(bytes);
+    if resource.hash() != hash {
+        return Err(GddArchiveError::InvalidResource(hash));
+    }
+    Ok(resource)
+}
+
+fn collect_saved_graph_resources(
+    detached: &NodeNetwork,
+    load: impl Fn(ResourceId) -> Result<Resource, GddArchiveError>,
+) -> Result<SavedGraphResources, GddArchiveError> {
+    let ids = detached
+        .nodes
+        .values()
+        .filter_map(saved_artwork_font_reference)
+        .collect::<BTreeSet<_>>();
+    let mut resources = SavedGraphResources::default();
+    for id in ids {
+        resources.insert(id, load(id)?);
+    }
+    Ok(resources)
 }
 
 fn saved_artwork_text_literals(node: &DocumentNode) -> Option<(&str, GddArtworkTextLayout)> {
@@ -17098,10 +17138,10 @@ mod tests {
         });
     }
 
-    #[test]
-    fn at_r14_embedded_font_renders_and_survives_saved_text_edits() {
-        use graphite_graph_craft::document::value::RenderOutputType;
-
+    async fn saved_artwork_text_with_font(
+        font_id: ResourceId,
+        font: Option<&[u8]>,
+    ) -> PreservedGddV1 {
         struct TextLayerMetadata;
         impl NodeMetadataSource for TextLayerMetadata {
             fn is_layer(&self, path: &[NodeId], node: NodeId) -> bool {
@@ -17113,6 +17153,63 @@ mod tests {
             }
         }
 
+        let layer = merge_node_definition()
+            .expect("pinned Merge")
+            .node_template_input_override([None, Some(NodeInput::node(NodeId(3), 0))])
+            .into_parts()
+            .0;
+        let mut text = resolve_proto_node_type(artwork_text::IDENTIFIER)
+            .expect("pinned Text")
+            .node_template_input_override([])
+            .into_parts()
+            .0;
+        text.inputs[artwork_text::TextInput::INDEX] =
+            NodeInput::value(TaggedValue::String("Made".into()), false);
+        if font.is_some() {
+            text.inputs[artwork_text::FontInput::INDEX] =
+                NodeInput::value(TaggedValue::Resource(font_id), false);
+        }
+        let outline = resolve_proto_node_type(text_to_vector::IDENTIFIER)
+            .expect("pinned Text to Vector")
+            .node_template_input_override([Some(NodeInput::node(NodeId(2), 0))])
+            .into_parts()
+            .0;
+        let network = NodeNetwork {
+            exports: vec![NodeInput::node(NodeId(1), 0)],
+            nodes: [(NodeId(1), layer), (NodeId(2), text), (NodeId(3), outline)]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        let mut document = document();
+        let storage = HashMapResourceStorage::new();
+        if let Some(font) = font {
+            document
+                .add_resource(font_id, font)
+                .expect("embedded font source");
+            storage.store(font);
+        }
+        let registry = document
+            .registry()
+            .to_resource_registry()
+            .expect("font registry");
+        document
+            .commit_from_runtime(&network, &TextLayerMetadata, &registry, &storage)
+            .expect("persist pinned text graph");
+        let bytes: Arc<[u8]> = document
+            .export_to_bytes(ExportFormat::Zip, ExportOptions::default(), &storage, None)
+            .await
+            .expect("export text archive")
+            .into();
+        open_gdd_zip(&bytes, budget())
+            .await
+            .expect("reopen text archive")
+    }
+
+    #[test]
+    fn at_r14_embedded_font_renders_and_survives_saved_text_edits() {
+        use graphite_graph_craft::document::value::RenderOutputType;
+
         let font_id = ResourceId::from(17_u64);
         let embedded_font =
             include_bytes!("../../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
@@ -17121,59 +17218,6 @@ mod tests {
             max_output_bytes: 64 * 1024,
         };
         futures::executor::block_on(async {
-            let save = |font: Option<&'static [u8]>| async move {
-                let layer = merge_node_definition()
-                    .expect("pinned Merge")
-                    .node_template_input_override([None, Some(NodeInput::node(NodeId(3), 0))])
-                    .into_parts()
-                    .0;
-                let mut text = resolve_proto_node_type(artwork_text::IDENTIFIER)
-                    .expect("pinned Text")
-                    .node_template_input_override([])
-                    .into_parts()
-                    .0;
-                text.inputs[artwork_text::TextInput::INDEX] =
-                    NodeInput::value(TaggedValue::String("Made".into()), false);
-                if font.is_some() {
-                    text.inputs[artwork_text::FontInput::INDEX] =
-                        NodeInput::value(TaggedValue::Resource(font_id), false);
-                }
-                let outline = resolve_proto_node_type(text_to_vector::IDENTIFIER)
-                    .expect("pinned Text to Vector")
-                    .node_template_input_override([Some(NodeInput::node(NodeId(2), 0))])
-                    .into_parts()
-                    .0;
-                let network = NodeNetwork {
-                    exports: vec![NodeInput::node(NodeId(1), 0)],
-                    nodes: [(NodeId(1), layer), (NodeId(2), text), (NodeId(3), outline)]
-                        .into_iter()
-                        .collect(),
-                    ..Default::default()
-                };
-                let mut document = document();
-                let storage = HashMapResourceStorage::new();
-                if let Some(font) = font {
-                    document
-                        .add_resource(font_id, font)
-                        .expect("embedded font source");
-                    storage.store(font);
-                }
-                let registry = document
-                    .registry()
-                    .to_resource_registry()
-                    .expect("font registry");
-                document
-                    .commit_from_runtime(&network, &TextLayerMetadata, &registry, &storage)
-                    .expect("persist pinned text graph");
-                let bytes: Arc<[u8]> = document
-                    .export_to_bytes(ExportFormat::Zip, ExportOptions::default(), &storage, None)
-                    .await
-                    .expect("export text archive")
-                    .into();
-                open_gdd_zip(&bytes, budget())
-                    .await
-                    .expect("reopen text archive")
-            };
             let svg = async |document: &InspectedGddV1| {
                 let output = document
                     .render_document_canvas_svg(
@@ -17191,8 +17235,8 @@ mod tests {
                 assert!(svg.contains("<path"));
                 svg
             };
-            let fallback = save(None).await;
-            let embedded = save(Some(embedded_font)).await;
+            let fallback = saved_artwork_text_with_font(font_id, None).await;
+            let embedded = saved_artwork_text_with_font(font_id, Some(embedded_font)).await;
             let original = svg(&embedded).await;
             assert_ne!(original, svg(&fallback).await);
             let nodes = embedded
@@ -17224,14 +17268,13 @@ mod tests {
             assert_eq!(
                 reopened
                     .load_saved_artwork_font(font_id)
-                    .await
                     .expect("same embedded bytes")
                     .hash(),
                 ResourceHash::from(embedded_font.as_slice())
             );
             assert_ne!(svg(&reopened).await, original);
 
-            let invalid = save(Some(b"invalid font data")).await;
+            let invalid = saved_artwork_text_with_font(font_id, Some(b"invalid font data")).await;
             assert!(matches!(
                 invalid
                     .render_document_canvas_svg(
@@ -17243,6 +17286,160 @@ mod tests {
                     .await,
                 Err(GddArchiveError::GraphLayerPreviewEvaluation(_))
             ));
+        });
+    }
+
+    #[test]
+    fn at_gra_layer_032_1_canvas_paste_centers_text_with_a_new_embedded_font() {
+        futures::executor::block_on(async {
+            let font_id = ResourceId::from(17_u64);
+            let font =
+                include_bytes!("../../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
+            let archive_budget = GddArchiveBudget {
+                max_entry_bytes: 512 * 1024,
+                ..budget()
+            };
+            let source = saved_artwork_text_with_font(font_id, Some(font)).await;
+            let nodes = source.graph_nodes().await.expect("source text layer");
+            let layer = nodes
+                .iter()
+                .find(|node| node.network_path.is_empty() && node.local_id == NodeId(1))
+                .expect("source Merge");
+            let clipboard = source
+                .copy_root_layers_to_clipboard(std::slice::from_ref(layer), None, archive_budget)
+                .await
+                .expect("copy editable text and its embedded font");
+            let original = export(&document(), None).await;
+            let destination = open_gdd_zip(&original, archive_budget)
+                .await
+                .expect("blank destination GDD");
+            let target = GddCanvasRenderTarget {
+                resolution: UVec2::new(800, 600),
+                scale: 2.,
+                budget: CpuSvgEvaluationBudget {
+                    max_viewport_pixels: 800 * 600,
+                    max_output_bytes: 64 * 1024,
+                },
+                raster: None,
+            };
+            let mut camera = PTZ::default();
+            camera.pan = DVec2::new(1000., 700.);
+            assert!(
+                !destination
+                    .document
+                    .registry()
+                    .resources
+                    .contains_key(&font_id)
+            );
+
+            let mut invalid: Vec<ClipboardItem> =
+                serde_json::from_str(clipboard.strip_prefix("graphite: ").expect("envelope"))
+                    .expect("source clipboard");
+            let [ClipboardItem::Layer(_), ClipboardItem::Resource(resource)] =
+                invalid.as_mut_slice()
+            else {
+                panic!("one editable layer and its font");
+            };
+            let hash = ResourceHash::from(font.as_slice());
+            assert_eq!(resource.hash, Some(hash));
+            resource.hash = Some(ResourceHash::from(b"different font bytes".as_slice()));
+            let invalid_clipboard = format!(
+                "graphite: {}",
+                serde_json::to_string(&invalid).expect("clipboard with a mismatched font hash")
+            );
+            assert!(matches!(
+                destination
+                    .paste_root_layers_in_canvas_copy(&invalid_clipboard, &[], target, camera, archive_budget)
+                    .await,
+                Err(GddArchiveError::InvalidResource(actual)) if actual == hash
+            ));
+
+            let (pasted, selection) = destination
+                .paste_root_layers_in_canvas_copy(&clipboard, &[], target, camera, archive_budget)
+                .await
+                .expect("center from the staged outlines before committing");
+            let rendered = pasted
+                .render_document_canvas(target, Some(camera))
+                .await
+                .expect("render pasted text");
+            let nodes = pasted.graph_nodes().await.expect("editable pasted nodes");
+            let pasted_layer = nodes
+                .iter()
+                .find(|node| node.is_document_output && selection.contains(&node.storage_id))
+                .expect("selected layer");
+            let metadata = rendered.render.metadata;
+            let targets = metadata
+                .click_targets
+                .get(&pasted_layer.local_id)
+                .expect("pasted outlines");
+            let center = target.resolution.as_dvec2() / (2. * target.scale);
+            let transform =
+                NavigationMessageHandler::default().calculate_offset_transform(center, &camera);
+            let upstream = metadata
+                .upstream_footprints
+                .get(&pasted_layer.local_id)
+                .map_or(transform, |footprint| footprint.transform);
+            let local = metadata
+                .local_transforms
+                .get(&pasted_layer.local_id)
+                .copied()
+                .unwrap_or_default();
+            let [minimum, maximum] =
+                canvas_target_bounds(targets, upstream * local).expect("finite pasted bounds");
+            assert!(((minimum + maximum) / 2.).distance(center) <= 1.);
+
+            let undone = pasted
+                .move_history_in_copy(GddHistoryDirection::Undo, archive_budget)
+                .await
+                .expect("undo layer and resource together");
+            assert!(!undone.document.registry().resources.contains_key(&font_id));
+            assert!(
+                undone
+                    .graph_nodes()
+                    .await
+                    .expect("undone graph")
+                    .iter()
+                    .all(|node| !selection.contains(&node.storage_id))
+            );
+            let redone = undone
+                .move_history_in_copy(GddHistoryDirection::Redo, archive_budget)
+                .await
+                .expect("redo layer and resource together");
+            assert!(
+                redone
+                    .document
+                    .registry()
+                    .value_equal(pasted.document.registry())
+            );
+            let bytes: Arc<[u8]> = redone
+                .export_archive(ArchiveFormat::Zip, archive_budget.max_archive_bytes)
+                .expect("save pasted artwork")
+                .into();
+            let reopened = open_gdd_zip(&bytes, archive_budget)
+                .await
+                .expect("reopen artwork");
+            assert!(
+                reopened
+                    .graph_nodes()
+                    .await
+                    .expect("saved nodes")
+                    .iter()
+                    .any(|node| node.artwork_font_resource() == Some(font_id))
+            );
+            assert_eq!(
+                reopened
+                    .load_saved_artwork_font(font_id)
+                    .expect("saved font")
+                    .hash(),
+                hash
+            );
+            assert!(
+                !destination
+                    .document
+                    .registry()
+                    .resources
+                    .contains_key(&font_id)
+            );
         });
     }
 
