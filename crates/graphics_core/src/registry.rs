@@ -929,6 +929,66 @@ mod tests {
     }
 
     #[test]
+    fn at_gra_node_131_1_resolves_pinned_angle_between_ports_and_ranks() {
+        use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::resolve_proto_node_type;
+        use graphite_graph_craft::document::{NodeInput, value::TaggedValue};
+        use graphite_math_nodes::angle_between;
+
+        let identifier = angle_between::IDENTIFIER;
+        assert_eq!(identifier.as_str(), "math_nodes::AngleBetweenNode");
+        let registered = registered_node(identifier.as_str()).expect("pinned Angle Between");
+        assert_eq!(registered.metadata.display_name, "Angle Between");
+        assert_eq!(registered.metadata.category, "Math: Vec2");
+        assert_eq!(registered.metadata.properties, None);
+        assert!(registered.metadata.context_features.is_empty());
+        let [from, to, radians] = registered.metadata.fields.as_slice() else {
+            panic!("three ordered source ports");
+        };
+        assert_eq!(
+            [from.name, to.name, radians.name],
+            ["Direction From", "Direction To", "Radians"]
+        );
+        for field in [from, to, radians] {
+            assert!(matches!(
+                field.widget_override,
+                RegistryWidgetOverride::None
+            ));
+        }
+        let template = resolve_proto_node_type(identifier.clone())
+            .expect("pinned template")
+            .default_node_template();
+        assert_eq!(
+            template.implementation,
+            NodeTemplateImplementation::ProtoNode(identifier)
+        );
+        assert_eq!(
+            template.inputs,
+            [
+                NodeInput::value(TaggedValue::DVec2(DVec2::ZERO), true),
+                NodeInput::value(TaggedValue::DVec2(DVec2::X), false),
+                NodeInput::value(TaggedValue::Bool(false), false),
+            ]
+        );
+        assert_eq!(
+            registered.signatures.into_iter().collect::<HashSet<_>>(),
+            HashSet::from([
+                ranked_signature(
+                    [item!(DVec2), item!(DVec2), item!(bool)],
+                    concrete!(Item<f64>)
+                ),
+                ranked_signature(
+                    [list!(DVec2), list!(DVec2), list!(bool)],
+                    concrete!(List<f64>)
+                ),
+            ])
+        );
+        assert!(matches!(
+            registered_node("Angle Between"),
+            Err(RegistryError::MissingSourceNode)
+        ));
+    }
+
+    #[test]
     fn at_gra_node_125_to_130_1_resolves_trigonometric_ports_and_overloads() {
         use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::resolve_proto_node_type;
         use graphite_graph_craft::document::{NodeInput, value::TaggedValue};

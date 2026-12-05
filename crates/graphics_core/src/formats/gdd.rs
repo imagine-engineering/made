@@ -79,7 +79,7 @@ use graphite_graph_craft::{
     runtime_delta::RuntimeDelta,
 };
 use graphite_interpreted_executor::node_registry::NODE_REGISTRY;
-use graphite_math_nodes::modulo;
+use graphite_math_nodes::{angle_between, modulo};
 use graphite_std::{
     Vector,
     application_io::{ExportFormat as SvgExportFormat, RenderConfig},
@@ -11337,6 +11337,10 @@ fn collect_numeric_preview_node(
     let inputs =
         numeric_preview_inputs(document).ok_or(GddArchiveError::UnsupportedGraphNumericPreview)?;
     let mut resolved = Vec::with_capacity(inputs.len());
+    let angle_between = matches!(
+        &document.implementation,
+        DocumentNodeImplementation::ProtoNode(identifier) if identifier == &angle_between::IDENTIFIER
+    );
     let boolean_input = match &document.implementation {
         DocumentNodeImplementation::ProtoNode(identifier) => {
             numeric_boolean_port(identifier).map(|(index, _)| index)
@@ -11354,6 +11358,18 @@ fn collect_numeric_preview_node(
         };
         match input {
             NodeInput::Value { tagged_value, .. } => {
+                if angle_between
+                    && !matches!(
+                        (index, &**tagged_value),
+                        (
+                            angle_between::DirectionFromInput::INDEX
+                                | angle_between::DirectionToInput::INDEX,
+                            TaggedValue::DVec2(_)
+                        ) | (angle_between::RadiansInput::INDEX, TaggedValue::Bool(_))
+                    )
+                {
+                    return Err(GddArchiveError::UnsupportedGraphNumericPreview);
+                }
                 if !(boolean_input == Some(index) && matches!(**tagged_value, TaggedValue::Bool(_)))
                 {
                     preview_numeric_value(tagged_value)?;
@@ -11415,7 +11431,7 @@ fn numeric_proto_input_count(identifier: &ProtoNodeIdentifier) -> Option<usize> 
         || is_trigonometric_proto(identifier)
     {
         Some(2)
-    } else if identifier == &modulo::IDENTIFIER {
+    } else if identifier == &modulo::IDENTIFIER || identifier == &angle_between::IDENTIFIER {
         Some(3)
     } else {
         None
@@ -11491,6 +11507,8 @@ fn hidden_graph_boolean(
 fn numeric_boolean_port(identifier: &ProtoNodeIdentifier) -> Option<(usize, &'static str)> {
     if is_trigonometric_proto(identifier) {
         Some((TRIGONOMETRIC_RADIANS_INDEX, "Radians"))
+    } else if identifier == &angle_between::IDENTIFIER {
+        Some((angle_between::RadiansInput::INDEX, "Radians"))
     } else if identifier == &modulo::IDENTIFIER {
         Some((modulo::AlwaysPositiveInput::INDEX, "Always Positive"))
     } else {
@@ -19274,6 +19292,208 @@ mod tests {
                 ));
                 assert_eq!(graph_boolean_literal(document), original);
             }
+        });
+    }
+
+    #[test]
+    fn at_gra_node_131_2_saved_angle_between_keeps_signed_source_results() {
+        use graphite_core_types::{Context, Node, list::Item};
+        use graphite_document_graph_storage::NoMetadata;
+        use graphite_math_nodes::AngleBetweenNode;
+
+        futures::executor::block_on(async {
+            let mut source = NodeNetwork::default();
+            let mut expected = BTreeMap::new();
+            let vectors = [
+                (DVec2::new(3., 4.), DVec2::X),
+                (DVec2::ZERO, DVec2::Y),
+                (DVec2::X, DVec2::ZERO),
+                (DVec2::X, DVec2::Y),
+                (DVec2::Y, DVec2::X),
+                (DVec2::X, -DVec2::X),
+            ];
+            let definition =
+                resolve_proto_node_type(angle_between::IDENTIFIER).expect("pinned Angle Between");
+            for radians in [false, true] {
+                for (from, to) in vectors {
+                    let id = NodeId(source.nodes.len() as u64 + 1);
+                    let node = definition
+                        .node_template_input_override([
+                            Some(NodeInput::value(TaggedValue::DVec2(from), true)),
+                            Some(NodeInput::value(TaggedValue::DVec2(to), false)),
+                            Some(NodeInput::value(TaggedValue::Bool(radians), false)),
+                        ])
+                        .into_parts()
+                        .0;
+                    source.nodes.insert(id, node);
+                    let value = AngleBetweenNode::new(
+                        crate::Input(Item::new_from_element(from)),
+                        crate::Input(Item::new_from_element(to)),
+                        crate::Input(Item::new_from_element(radians)),
+                    )
+                    .eval(Context::default())
+                    .await
+                    .into_element();
+                    expected.insert(id, value);
+                }
+            }
+            assert_eq!(expected.get(&NodeId(2)), Some(&0.));
+            assert_eq!(expected.get(&NodeId(4)), Some(&90.));
+            assert_eq!(expected.get(&NodeId(5)), Some(&-90.));
+            let wrong_type = NodeId(13);
+            source.nodes.insert(
+                wrong_type,
+                definition
+                    .node_template_input_override([
+                        None,
+                        Some(NodeInput::value(TaggedValue::Number(1.), false)),
+                    ])
+                    .into_parts()
+                    .0,
+            );
+            let chosen = NodeId(4);
+            source.exports = vec![NodeInput::node(chosen, 0)];
+            let mut owner = document();
+            let resources = HashMapResourceStorage::new();
+            owner
+                .commit_from_runtime(
+                    &source,
+                    &NoMetadata,
+                    &graphite_resource::ResourceRegistry::new(),
+                    &resources,
+                )
+                .expect("save the original node definitions");
+            let archive: Arc<[u8]> = owner
+                .export_to_bytes(
+                    ExportFormat::Zip,
+                    ExportOptions::default(),
+                    &resources,
+                    None,
+                )
+                .await
+                .expect("export the saved Angle Between declarations")
+                .into();
+            let saved = open_gdd_zip(&archive, budget())
+                .await
+                .expect("reopen the pinned arithmetic graph");
+            let nodes = saved.graph_nodes().await.expect("addressable saved nodes");
+            for node in &nodes {
+                let value = saved.preview_graph_numeric_output(node).await;
+                if node.local_id == wrong_type {
+                    assert!(
+                        matches!(value, Err(GddArchiveError::UnsupportedGraphNumericPreview)),
+                        "{value:?}"
+                    );
+                } else {
+                    assert!(value.expect("source scalar result").same_value(
+                        &GddNumericValue::Number(
+                            *expected.get(&node.local_id).expect("source result")
+                        )
+                    ));
+                }
+            }
+            let chosen = nodes
+                .iter()
+                .find(|node| node.local_id == chosen)
+                .expect("saved export");
+            assert_eq!(
+                chosen.boolean_input(),
+                Some(GddGraphBooleanInput {
+                    index: angle_between::RadiansInput::INDEX,
+                    name: "Radians",
+                    value: false,
+                })
+            );
+            let radians = saved
+                .set_graph_boolean_input_in_copy(chosen, true, budget())
+                .await
+                .expect("write the original Radians slot");
+            let archive: Arc<[u8]> = radians
+                .export_archive(ArchiveFormat::Zip, budget().max_archive_bytes)
+                .expect("save the radians interaction")
+                .into();
+            let reopened = open_gdd_zip(&archive, budget())
+                .await
+                .expect("reopen the interaction");
+            let nodes = reopened.graph_nodes().await.expect("reopened addresses");
+            let node = nodes
+                .iter()
+                .find(|node| node.storage_id() == chosen.storage_id())
+                .expect("preserved source identity");
+            let actual = reopened
+                .prepare_document_numeric_output(node, 0)
+                .await
+                .expect("root source export")
+                .evaluate()
+                .await
+                .expect("radians output");
+            assert!(actual.same_value(&GddNumericValue::Number(std::f64::consts::FRAC_PI_2)));
+            assert!(matches!(
+                reopened
+                    .set_graph_boolean_input_in_copy(chosen, true, budget())
+                    .await,
+                Err(GddArchiveError::StaleGraphNode)
+            ));
+            let undone = reopened
+                .move_history_in_copy(GddHistoryDirection::Undo, budget())
+                .await
+                .expect("one-step undo for the unit switch");
+            assert!(
+                undone
+                    .document
+                    .registry()
+                    .value_equal(saved.document.registry())
+            );
+        });
+    }
+
+    #[test]
+    fn at_gra_node_131_3_pinned_mapped_angle_between_keeps_order_and_attributes() {
+        use graphite_core_types::{
+            Context, Node,
+            list::{Item, List},
+        };
+        use graphite_math_nodes::AngleBetweenNodeMapped;
+
+        futures::executor::block_on(async {
+            let from = [DVec2::X, DVec2::Y, DVec2::ZERO]
+                .into_iter()
+                .zip([1_u32, 2, 3])
+                .map(|(direction, index)| {
+                    Item::new_from_element(direction).with_attribute("fixture:index", index)
+                })
+                .collect::<List<_>>();
+            let to = [DVec2::Y, DVec2::X, DVec2::X]
+                .into_iter()
+                .map(Item::new_from_element)
+                .collect::<List<_>>();
+            let units = [false, true, false]
+                .into_iter()
+                .map(Item::new_from_element)
+                .collect::<List<_>>();
+            let result = AngleBetweenNodeMapped::new(
+                crate::Input(from),
+                crate::Input(to),
+                crate::Input(units),
+            )
+            .eval(Context::default())
+            .await
+            .into_iter()
+            .map(|item| {
+                (
+                    *item.element(),
+                    item.attribute::<u32>("fixture:index").copied(),
+                )
+            })
+            .collect::<Vec<_>>();
+            assert_eq!(
+                result,
+                [
+                    (90., Some(1)),
+                    (-std::f64::consts::FRAC_PI_2, Some(2)),
+                    (0., Some(3))
+                ]
+            );
         });
     }
 
