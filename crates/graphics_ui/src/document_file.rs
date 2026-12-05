@@ -25,7 +25,7 @@ use graphics_core::formats::{
         GddArtboardCanvasPick, GddArtboardGeometry, GddArtworkFill, GddArtworkFont,
         GddArtworkTextLayout, GddCanvasArtworkHit, GddCanvasRenderTarget, GddCombineVec2Input,
         GddDocumentCanvasOutput, GddEllipseAxis, GddExportContent, GddGraphGeometry,
-        GddGraphInspection, GddGraphLayerPreview, GddGraphNetwork, GddGraphNode,
+        GddGraphInputPort, GddGraphInspection, GddGraphLayerPreview, GddGraphNetwork, GddGraphNode,
         GddGraphPortSource, GddHistoryDirection, GddLayerBlendingChange, GddLayerGrouping,
         GddLayerOpacityKind, GddLayerOrder, GddNumericGraphEvaluator, GddNumericImportKind,
         GddNumericValue, GddPinnedNodeMove, GddRecoverySource, GddRootLayer, GddRootLayerChange,
@@ -1984,6 +1984,11 @@ enum NodeCopyChange {
     SplitVec2Input(GddSplitVec2Input),
     SplitVec2Source(Option<Box<GddGraphNode>>),
     ConnectGraphicContent(Box<GddGraphNode>, usize),
+    ConnectCombineChannel {
+        input: usize,
+        source: Box<GddGraphNode>,
+        output: usize,
+    },
     DisconnectNumericInput,
     InsertNumericOnWire(UnaryNumericOperation),
     ConnectNumericInput {
@@ -2133,6 +2138,15 @@ impl NodeCopyChange {
             Self::ConnectGraphicContent(source, output) => {
                 archive
                     .connect_graphic_content_output_in_copy(node, &source, output, ARCHIVE_BUDGET)
+                    .await
+            }
+            Self::ConnectCombineChannel {
+                input,
+                source,
+                output,
+            } => {
+                archive
+                    .connect_combine_channel_in_copy(node, input, &source, output, ARCHIVE_BUDGET)
                     .await
             }
             Self::DisconnectNumericInput => {
@@ -9019,16 +9033,28 @@ impl GraphiteDocumentItem {
         &self,
         form: &NodeCopyForm,
         target: &GddGraphNode,
+        channel: Option<&GddGraphInputPort>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement> {
+    ) -> Option<impl IntoElement + use<>> {
+        let input = channel.map(|port| port.index);
         let sources = form
             .nodes
             .iter()
             .enumerate()
             .flat_map(|(index, source)| {
                 (0..=4).filter_map(move |output| {
-                    target.graphic_content_input_from_output(source, output)?;
+                    let eligible = match input {
+                        Some(input) => {
+                            target.can_connect_combine_channel_from(input, source, output)
+                        }
+                        None => target
+                            .graphic_content_input_from_output(source, output)
+                            .is_some(),
+                    };
+                    if !eligible {
+                        return None;
+                    }
                     let label = if output == 0 {
                         source.label().to_owned()
                     } else {
@@ -9068,10 +9094,12 @@ impl GraphiteDocumentItem {
                                 item.apply_graph_edit(
                                     GraphiteCopy::EditNode {
                                         node: Box::new(target.clone()),
-                                        change: NodeCopyChange::ConnectGraphicContent(
-                                            Box::new(source.clone()),
-                                            output,
-                                        ),
+                                        change: match input {
+                                            Some(input) => NodeCopyChange::ConnectCombineChannel {
+                                                input, source: Box::new(source.clone()), output,
+                                            },
+                                            None => NodeCopyChange::ConnectGraphicContent(Box::new(source.clone()), output),
+                                        },
                                     },
                                     window,
                                     cx,
@@ -9083,19 +9111,24 @@ impl GraphiteDocumentItem {
             }
             menu
         });
+        let name = channel
+            .and_then(|port| port.name.as_deref())
+            .unwrap_or("Content");
         let label = if self.model.read(cx).working.is_some() {
-            "Attach Content"
+            format!("Attach {name}")
         } else {
-            "Attach Content in a Copy"
+            format!("Attach {name} in a Copy")
         };
+        let selector = input
+            .map(|input| format!("GRAPHITE-GDD-CONNECT-COMBINE-CHANNEL-{input}"))
+            .unwrap_or_else(|| "GRAPHITE-GDD-CONNECT-GRAPHIC-CONTENT".to_owned());
+        let menu_id = input
+            .map(|input| format!("graphite-gdd-connect-combine-channel-{input}"))
+            .unwrap_or_else(|| "graphite-gdd-connect-graphic-content".to_owned());
         Some(
             div()
-                .debug_selector(|| "GRAPHITE-GDD-CONNECT-GRAPHIC-CONTENT".into())
-                .child(DropdownMenu::new(
-                    "graphite-gdd-connect-graphic-content",
-                    label,
-                    menu,
-                )),
+                .debug_selector(move || selector.clone())
+                .child(DropdownMenu::new(menu_id, label, menu)),
         )
     }
 
@@ -10477,7 +10510,10 @@ impl GraphiteDocumentItem {
                             )
                             .children(self.render_numeric_connection_menu(form, selected, window, cx))
                             .children(working.then(|| self.render_split_vec2_source(form, selected, window, cx)).flatten())
-                            .children(self.render_graphic_content_menu(form, selected, window, cx))
+                            .children(self.render_graphic_content_menu(form, selected, None, window, cx))
+                            .children(selected.combine_channel_input_ports().iter().filter_map(|port| {
+                                self.render_graphic_content_menu(form, selected, Some(port), window, cx)
+                            }))
                             .when(selected.can_set_document_artboard(), |panel| {
                                 let node = Box::new(selected.clone());
                                 panel.child(
@@ -11013,7 +11049,9 @@ impl GraphiteDocumentItem {
                         ..
                     } => "Set document output in",
                     GraphiteCopy::EditNode {
-                        change: NodeCopyChange::ConnectGraphicContent(_, _),
+                        change:
+                            NodeCopyChange::ConnectGraphicContent(_, _)
+                            | NodeCopyChange::ConnectCombineChannel { .. },
                         ..
                     } => "Connected graphic content in",
                     GraphiteCopy::EditNode {
@@ -23470,13 +23508,22 @@ mod tests {
 
     #[gpui::test]
     async fn at_gra_node_287_workspace_attaches_the_saved_alpha_output(cx: &mut TestAppContext) {
+        assert_workspace_channel_wires(cx, false).await;
+    }
+
+    #[gpui::test]
+    async fn at_gra_node_162_workspace_connects_saved_combine_channels(cx: &mut TestAppContext) {
+        assert_workspace_channel_wires(cx, true).await;
+    }
+
+    async fn assert_workspace_channel_wires(cx: &mut TestAppContext, recombine: bool) {
         use graphite_document_graph_storage::{NodeMetadataSource, Position};
         use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::{
             resolve_network_node_type, resolve_proto_node_type,
         };
         use graphite_graph_craft::document::{NodeId, NodeInput, NodeNetwork, value::TaggedValue};
         use graphite_resource::ResourceRegistry;
-        use graphite_std::raster_nodes::std_nodes::empty_image;
+        use graphite_std::raster_nodes::std_nodes::{combine_channels, empty_image};
 
         struct RasterPosition;
         impl NodeMetadataSource for RasterPosition {
@@ -23489,6 +23536,7 @@ mod tests {
                     NodeId(7) => [0, 2],
                     NodeId(9) => [8, 0],
                     NodeId(11) => [16, 0],
+                    NodeId(13) => [0, -5],
                     _ => return None,
                 };
                 Some(Position::Absolute(point))
@@ -23555,7 +23603,7 @@ mod tests {
             ])
             .into_parts()
             .0;
-        let graph = NodeNetwork {
+        let mut graph = NodeNetwork {
             nodes: [
                 (NodeId(5), image),
                 (NodeId(7), split),
@@ -23567,6 +23615,14 @@ mod tests {
             exports: vec![NodeInput::node(NodeId(11), 0)],
             ..Default::default()
         };
+        if recombine {
+            let combine = resolve_proto_node_type(combine_channels::IDENTIFIER)
+                .expect("pinned Combine Channels")
+                .default_node_template()
+                .into_parts()
+                .0;
+            graph.nodes.insert(NodeId(13), combine);
+        }
         let mut owner = GddV1::create_in(
             AnyContainer::Memory(MemoryBackend::new()),
             GddV1Layout,
@@ -23613,12 +23669,45 @@ mod tests {
         click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
         click(window, "GRAPHITE-GDD-CONNECT-GRAPHIC-CONTENT");
         click(window, "GRAPHITE-GDD-GRAPHIC-CONTENT-SOURCE-0");
+        if recombine {
+            click(window, "GRAPHITE-GDD-NODE-COPY-CHOOSE");
+            paint(window);
+            click(window, "GRAPHITE-GDD-NODE-COPY-ITEM-4");
+            for (input, output) in [
+                (
+                    "GRAPHITE-GDD-CONNECT-COMBINE-CHANNEL-1",
+                    "GRAPHITE-GDD-GRAPHIC-CONTENT-SOURCE-1-OUTPUT-1",
+                ),
+                (
+                    "GRAPHITE-GDD-CONNECT-COMBINE-CHANNEL-2",
+                    "GRAPHITE-GDD-GRAPHIC-CONTENT-SOURCE-1-OUTPUT-2",
+                ),
+                (
+                    "GRAPHITE-GDD-CONNECT-COMBINE-CHANNEL-3",
+                    "GRAPHITE-GDD-GRAPHIC-CONTENT-SOURCE-1-OUTPUT-3",
+                ),
+                (
+                    "GRAPHITE-GDD-CONNECT-COMBINE-CHANNEL-4",
+                    "GRAPHITE-GDD-GRAPHIC-CONTENT-SOURCE-1-OUTPUT-4",
+                ),
+            ] {
+                click(window, input);
+                click(window, output);
+            }
+        }
         click(window, "GRAPHITE-GDD-NODE-COPY-CHOOSE");
         paint(window);
         click(window, "GRAPHITE-GDD-NODE-COPY-ITEM-2");
         click(window, "GRAPHITE-GDD-CONNECT-GRAPHIC-CONTENT");
-        click(window, "GRAPHITE-GDD-GRAPHIC-CONTENT-SOURCE-1-OUTPUT-4");
-        let destination = PathBuf::from("/project/connected-alpha.gdd");
+        click(
+            window,
+            if recombine {
+                "GRAPHITE-GDD-GRAPHIC-CONTENT-SOURCE-4"
+            } else {
+                "GRAPHITE-GDD-GRAPHIC-CONTENT-SOURCE-1-OUTPUT-4"
+            },
+        );
+        let destination = PathBuf::from("/project/connected-channels.gdd");
         click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
         window.simulate_new_path_selection(|_| Some(destination.clone()));
         window.run_until_parked();
@@ -23638,14 +23727,44 @@ mod tests {
             matches!(split.input_ports(), [port] if matches!(port.source,
                 Some(GddGraphPortSource::Node { storage_id, output_index: 0 }) if storage_id == image.storage_id()))
         );
-        let attached_alpha = nodes
+        let (content_node, content_output) = if recombine {
+            let combine = nodes
+                .iter()
+                .find(|node| !node.combine_channel_input_ports().is_empty())
+                .expect("saved Combine Channels");
+            assert!(
+                combine
+                    .input_ports()
+                    .first()
+                    .is_some_and(|port| port.index == 0 && port.source.is_none() && !port.exposed)
+            );
+            let ports = combine.combine_channel_input_ports();
+            assert_eq!(ports.len(), 4);
+            for (port, (index, name)) in
+                ports
+                    .iter()
+                    .zip([(1, "Red"), (2, "Green"), (3, "Blue"), (4, "Alpha")])
+            {
+                assert_eq!(port.index, index);
+                assert_eq!(port.name.as_deref(), Some(name));
+                assert!(
+                    matches!(port.source, Some(GddGraphPortSource::Node { storage_id, output_index })
+                    if storage_id == split.storage_id() && output_index == index)
+                );
+            }
+            (combine.storage_id(), 0)
+        } else {
+            (split.storage_id(), 4)
+        };
+        let attached_content = nodes
             .iter()
+            .filter(|node| node.storage_id() != content_node)
             .flat_map(GddGraphNode::input_ports)
             .any(|port| {
-                matches!(port.source, Some(GddGraphPortSource::Node { storage_id, output_index: 4 })
-                if storage_id == split.storage_id())
+                matches!(port.source, Some(GddGraphPortSource::Node { storage_id, output_index })
+                    if storage_id == content_node && output_index == content_output)
             });
-        assert!(attached_alpha);
+        assert!(attached_content);
         let canvas = saved
             .render_document_canvas_svg(
                 UVec2::splat(16),

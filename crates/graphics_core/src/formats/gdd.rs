@@ -1685,6 +1685,37 @@ impl GddGraphNode {
         None
     }
 
+    pub fn combine_channel_input_ports(&self) -> &[GddGraphInputPort] {
+        if matches!(
+            self.graphic_profile,
+            Some(SavedGraphicProfile::CombineChannels)
+        ) {
+            return self.input_ports.get(1..).unwrap_or_default();
+        }
+        &[]
+    }
+
+    pub fn can_connect_combine_channel_from(
+        &self,
+        input: usize,
+        source: &Self,
+        output: usize,
+    ) -> bool {
+        if !self.same_network_as(source) || self.local_id == source.local_id {
+            return false;
+        }
+        let supported = matches!(
+            (&source.graphic_profile, output),
+            (Some(SavedGraphicProfile::EmptyImage), 0)
+                | (Some(SavedGraphicProfile::SplitChannels), 1..=4)
+        );
+        supported
+            && self
+                .combine_channel_input_ports()
+                .iter()
+                .any(|port| port.index == input && port.exposed && port.source.is_none())
+    }
+
     pub fn can_copy_graph_node(&self) -> bool {
         self.can_copy_graph_node
     }
@@ -2350,6 +2381,14 @@ impl InspectedGddV1 {
                 {
                     node.unavailable_proto = Some(identifier.to_string());
                 }
+                let combine_channels_definition = match &document.implementation {
+                    DocumentNodeImplementation::ProtoNode(identifier)
+                        if identifier == &combine_channels::IDENTIFIER =>
+                    {
+                        resolve_proto_node_type(combine_channels::IDENTIFIER)
+                    }
+                    _ => None,
+                };
                 node.input_ports = document
                     .inputs
                     .iter()
@@ -2357,7 +2396,13 @@ impl InspectedGddV1 {
                     .map(|(index, input)| {
                         let name = metadata
                             .and_then(|metadata| metadata.input_metadata.get(index))
-                            .map(|metadata| metadata.persistent_metadata.input_name.as_str());
+                            .map(|metadata| metadata.persistent_metadata.input_name.as_str())
+                            .filter(|name| !name.is_empty())
+                            .or_else(|| {
+                                let definition = combine_channels_definition.as_ref()?;
+                                let input = definition.node_template.input_metadata.get(index)?;
+                                Some(input.persistent_metadata.input_name.as_str())
+                            });
                         project_graph_input(index, input, name, node.network_id, &node_ids)
                     })
                     .collect();
@@ -5662,13 +5707,42 @@ impl InspectedGddV1 {
         output: usize,
         budget: GddArchiveBudget,
     ) -> Result<Self, GddArchiveError> {
-        use graphite_document_graph_storage::attr::node::ui::{IS_LAYER, POSITION};
-
         self.check_node_edit_target(node)?;
         self.check_node_edit_target(source)?;
         let input_index = node
             .graphic_content_input_from_output(source, output)
             .ok_or(GddArchiveError::UnsupportedGraphContentConnection)?;
+        self.connect_graphic_ports_in_copy(node, input_index, source, output, budget)
+            .await
+    }
+
+    pub async fn connect_combine_channel_in_copy(
+        &self,
+        node: &GddGraphNode,
+        input: usize,
+        source: &GddGraphNode,
+        output: usize,
+        budget: GddArchiveBudget,
+    ) -> Result<Self, GddArchiveError> {
+        self.check_node_edit_target(node)?;
+        self.check_node_edit_target(source)?;
+        if !node.can_connect_combine_channel_from(input, source, output) {
+            return Err(GddArchiveError::UnsupportedGraphContentConnection);
+        }
+        self.connect_graphic_ports_in_copy(node, input, source, output, budget)
+            .await
+    }
+
+    async fn connect_graphic_ports_in_copy(
+        &self,
+        node: &GddGraphNode,
+        input_index: usize,
+        source: &GddGraphNode,
+        output: usize,
+        budget: GddArchiveBudget,
+    ) -> Result<Self, GddArchiveError> {
+        use graphite_document_graph_storage::attr::node::ui::{IS_LAYER, POSITION};
+
         let path = node.network_path.as_slice();
         let mut interface = self.runtime_graph().await?.into_interface()?;
         let exports = interface.document_network().exports.clone();
