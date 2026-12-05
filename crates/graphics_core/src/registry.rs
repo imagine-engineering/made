@@ -1763,6 +1763,37 @@ mod tests {
     }
 
     #[test]
+    fn at_gra_node_163_1_registry_uses_the_source_extract_channel_enum() {
+        use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::resolve_proto_node_type;
+        use graphite_raster_nodes::adjustments::{RedGreenBlueAlpha, extract_channel};
+
+        let identifier = extract_channel::IDENTIFIER;
+        assert_eq!(
+            identifier.as_str(),
+            "raster_nodes::adjustments::ExtractChannelNode"
+        );
+        assert_eq!(extract_channel::InputInput::INDEX, 0);
+        assert_eq!(extract_channel::ChannelInput::INDEX, 1);
+        let registered = registered_node(identifier.as_str()).expect("original Extract Channel");
+        assert_eq!(registered.metadata.display_name, "Extract Channel");
+        assert_eq!(registered.metadata.category, "Raster: Channels");
+        assert!(registered.metadata.context_features.is_empty());
+        assert_eq!(registered.signatures.len(), 6);
+        let definition = resolve_proto_node_type(identifier).expect("pinned source definition");
+        let template = definition.default_node_template();
+        assert_eq!(
+            template.inputs,
+            [
+                NodeInput::type_default(list!(Raster<CPU>), true),
+                NodeInput::value(
+                    TaggedValue::RedGreenBlueAlpha(RedGreenBlueAlpha::Red),
+                    false
+                ),
+            ]
+        );
+    }
+
+    #[test]
     fn at_gra_node_164_1_registry_uses_original_make_opaque_metadata_and_input() {
         let identifier = make_opaque::IDENTIFIER;
         assert_eq!(

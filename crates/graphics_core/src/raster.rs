@@ -7,6 +7,7 @@ use graphite_core_types::{
     registry::FutureWrapperNode,
     value::ClonedNode,
 };
+use graphite_raster_nodes::adjustments::{ExtractChannelNode, RedGreenBlueAlpha};
 use graphite_raster_types::{CPU, Raster};
 use graphite_std::{Graphic, graphic::FlattenRasterNode};
 use graphite_vector_types::Gradient;
@@ -127,6 +128,18 @@ pub fn evaluate_make_opaque_cpu(
     let node = graphite_raster_nodes::adjustments::MakeOpaqueNode::new(FutureWrapperNode::new(
         ClonedNode::new(input),
     ));
+    futures::executor::block_on(AssertUnwindSafe(node.eval(())).catch_unwind())
+        .map_err(|_| RasterEvaluationError)
+}
+
+pub fn evaluate_extract_channel_cpu(
+    image: Item<Raster<CPU>>,
+    channel: RedGreenBlueAlpha,
+) -> Result<Item<Raster<CPU>>, RasterEvaluationError> {
+    let node = ExtractChannelNode::new(
+        FutureWrapperNode::new(ClonedNode::new(image)),
+        FutureWrapperNode::new(ClonedNode::new(Item::new_from_element(channel))),
+    );
     futures::executor::block_on(AssertUnwindSafe(node.eval(())).catch_unwind())
         .map_err(|_| RasterEvaluationError)
 }

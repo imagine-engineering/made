@@ -3308,7 +3308,7 @@ impl ImportedImageItem {
 
 impl Render for ImportedImageItem {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        use graphics_core::resources::CpuImageEdit;
+        use graphics_core::resources::{CpuImageChannel, CpuImageEdit};
 
         let presentation = self.presentation.clone();
         let max_preview_bytes = self.max_preview_bytes;
@@ -3408,6 +3408,7 @@ impl Render for ImportedImageItem {
             .child(Label::new("Graphite image"))
             .child(
                 h_flex()
+                    .flex_wrap()
                     .gap_2()
                     .child(
                         Button::new("graphite-image-original", "Original")
@@ -3474,6 +3475,30 @@ impl Render for ImportedImageItem {
                             ),
                     )
                     .child(
+                        div()
+                            .debug_selector(|| "GRAPHITE-IMAGE-EXTRACT-CHANNEL".into())
+                            .child(
+                                Button::new("graphite-image-extract-channel", "Extract Channel")
+                                    .toggle_state(matches!(
+                                        operation,
+                                        Some(CpuImageEdit::ExtractChannel(_))
+                                    ))
+                                    .on_click(cx.listener(|item, _, _, cx| {
+                                        if !matches!(
+                                            item.session.read(cx).operation(),
+                                            Some(CpuImageEdit::ExtractChannel(_))
+                                        ) {
+                                            item.select_operation(
+                                                Some(CpuImageEdit::ExtractChannel(
+                                                    CpuImageChannel::default(),
+                                                )),
+                                                cx,
+                                            );
+                                        }
+                                    })),
+                            ),
+                    )
+                    .child(
                         Button::new("graphite-image-cancel", "Cancel")
                             .on_click(cx.listener(|this, _, _, cx| this.cancel_load(cx))),
                     ),
@@ -3505,6 +3530,52 @@ impl Render for ImportedImageItem {
             .when(
                 matches!(operation, Some(CpuImageEdit::BrightnessContrast(_))),
                 |view| view.child(self.brightness_contrast_controls(window, cx)),
+            )
+            .when_some(
+                operation.and_then(|operation| match operation {
+                    CpuImageEdit::ExtractChannel(channel) => Some(channel),
+                    _ => None,
+                }),
+                |view, channel| {
+                    view.child(
+                        h_flex()
+                            .id("graphite-image-channel-picker")
+                            .role(gpui::Role::RadioGroup)
+                            .aria_label("Channel")
+                            .gap_2()
+                            .child(Label::new("Channel"))
+                            .children(
+                                [
+                                    (CpuImageChannel::Red, "Red", "GRAPHITE-IMAGE-CHANNEL-RED"),
+                                    (
+                                        CpuImageChannel::Green,
+                                        "Green",
+                                        "GRAPHITE-IMAGE-CHANNEL-GREEN",
+                                    ),
+                                    (CpuImageChannel::Blue, "Blue", "GRAPHITE-IMAGE-CHANNEL-BLUE"),
+                                    (
+                                        CpuImageChannel::Alpha,
+                                        "Alpha",
+                                        "GRAPHITE-IMAGE-CHANNEL-ALPHA",
+                                    ),
+                                ]
+                                .map(|(choice, label, id)| {
+                                    div().debug_selector(move || id.into()).child(
+                                        Button::new(id, label)
+                                            .aria_role(gpui::Role::RadioButton)
+                                            .toggle_state(choice == channel)
+                                            .tab_index(0isize)
+                                            .on_click(cx.listener(move |item, _, _, cx| {
+                                                item.select_operation(
+                                                    Some(CpuImageEdit::ExtractChannel(choice)),
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                }),
+                            ),
+                    )
+                },
             )
             .child(
                 div()

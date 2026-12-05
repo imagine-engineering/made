@@ -7734,6 +7734,95 @@ mod black_and_white_workspace_controls {
     }
 
     #[gpui::test]
+    async fn at_gra_node_163_workspace_extracts_the_selected_image_channel(
+        cx: &mut TestAppContext,
+    ) {
+        use graphics_core::resources::CpuImageChannel;
+
+        let (native, window) = native_image(cx).await;
+        let original = native.session.read_with(window, |session, _| {
+            session
+                .resource_state()
+                .committed()
+                .expect("authenticated original")
+                .clone()
+        });
+        let record = native
+            .fixture
+            .assets
+            .lock()
+            .expect("asset service")
+            .record(&native.png.asset_identity)
+            .expect("image producer");
+        let verify = |window: &mut VisualTestContext,
+                      channel,
+                      sample: fn(&graphite_core_types::Color) -> f32| {
+            native.session.read_with(window, |session, _| {
+                assert!(session.result_is_fresh());
+                assert_eq!(
+                    session.operation(),
+                    Some(CpuImageEdit::ExtractChannel(channel))
+                );
+                assert!(Arc::ptr_eq(
+                    session
+                        .resource_state()
+                        .committed()
+                        .expect("same source permission"),
+                    &original,
+                ));
+                let result = session.result().expect("native result");
+                assert_eq!(result.input_identity(), original.identity());
+                assert_eq!(
+                    result.descriptor().transform,
+                    original.descriptor().transform
+                );
+                for (actual, original) in result.image().data.iter().zip(&original.image().data) {
+                    let component = sample(original);
+                    assert_eq!(
+                        [actual.r(), actual.g(), actual.b(), actual.a()],
+                        [component, component, component, 1.],
+                    );
+                }
+            });
+            assert!(window.debug_bounds("GRAPHITE-IMPORTED-RESULT").is_some());
+        };
+        click(window, "GRAPHITE-IMAGE-EXTRACT-CHANNEL");
+        verify(window, CpuImageChannel::Red, graphite_core_types::Color::r);
+        for (selector, channel, sample) in [
+            (
+                "GRAPHITE-IMAGE-CHANNEL-GREEN",
+                CpuImageChannel::Green,
+                graphite_core_types::Color::g as fn(&graphite_core_types::Color) -> f32,
+            ),
+            (
+                "GRAPHITE-IMAGE-CHANNEL-BLUE",
+                CpuImageChannel::Blue,
+                graphite_core_types::Color::b,
+            ),
+            (
+                "GRAPHITE-IMAGE-CHANNEL-ALPHA",
+                CpuImageChannel::Alpha,
+                graphite_core_types::Color::a,
+            ),
+        ] {
+            click(window, selector);
+            verify(window, channel, sample);
+        }
+        window.dispatch_action(crate::ShowOriginalImage);
+        window.run_until_parked();
+        assert!(window.debug_bounds("GRAPHITE-IMPORTED-ORIGINAL").is_some());
+        assert_eq!(
+            native
+                .fixture
+                .assets
+                .lock()
+                .expect("asset service")
+                .record(&native.png.asset_identity),
+            Some(record),
+        );
+    }
+
+    #[gpui::test]
     async fn at_graphite_brightness_contrast_workspace_neutral_mapping_original_pixels_and_provenance(
         cx: &mut TestAppContext,
     ) {
