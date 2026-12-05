@@ -159,6 +159,54 @@ pub fn evaluate_extract_channel_cpu_list(
         .map_err(|_| RasterEvaluationError)
 }
 
+pub fn evaluate_extract_channel_color(
+    color: Item<Color>,
+    channel: RedGreenBlueAlpha,
+) -> Result<Item<Color>, RasterEvaluationError> {
+    let node = ExtractChannelNode::new(
+        FutureWrapperNode::new(ClonedNode::new(color)),
+        FutureWrapperNode::new(ClonedNode::new(Item::new_from_element(channel))),
+    );
+    futures::executor::block_on(AssertUnwindSafe(node.eval(())).catch_unwind())
+        .map_err(|_| RasterEvaluationError)
+}
+
+pub fn evaluate_extract_channel_color_list(
+    colors: List<Color>,
+    channels: List<RedGreenBlueAlpha>,
+) -> Result<List<Color>, RasterEvaluationError> {
+    let node = ExtractChannelNodeMapped::new(
+        FutureWrapperNode::new(ClonedNode::new(colors)),
+        FutureWrapperNode::new(ClonedNode::new(channels)),
+    );
+    futures::executor::block_on(AssertUnwindSafe(node.eval(())).catch_unwind())
+        .map_err(|_| RasterEvaluationError)
+}
+
+pub fn evaluate_extract_channel_gradient(
+    gradient: Item<Gradient>,
+    channel: RedGreenBlueAlpha,
+) -> Result<Item<Gradient>, RasterEvaluationError> {
+    let node = ExtractChannelNode::new(
+        FutureWrapperNode::new(ClonedNode::new(gradient)),
+        FutureWrapperNode::new(ClonedNode::new(Item::new_from_element(channel))),
+    );
+    futures::executor::block_on(AssertUnwindSafe(node.eval(())).catch_unwind())
+        .map_err(|_| RasterEvaluationError)
+}
+
+pub fn evaluate_extract_channel_gradient_list(
+    gradients: List<Gradient>,
+    channels: List<RedGreenBlueAlpha>,
+) -> Result<List<Gradient>, RasterEvaluationError> {
+    let node = ExtractChannelNodeMapped::new(
+        FutureWrapperNode::new(ClonedNode::new(gradients)),
+        FutureWrapperNode::new(ClonedNode::new(channels)),
+    );
+    futures::executor::block_on(AssertUnwindSafe(node.eval(())).catch_unwind())
+        .map_err(|_| RasterEvaluationError)
+}
+
 pub fn evaluate_combine_channels_cpu(
     [red, green, blue, alpha]: [Item<Raster<CPU>>; 4],
 ) -> Result<Item<Raster<CPU>>, RasterEvaluationError> {
@@ -1456,6 +1504,108 @@ mod tests {
         let empty = evaluate_combine_channels_cpu_list(std::array::from_fn(|_| List::new()))
             .expect("empty source channel lists");
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn at_gra_node_163_color_channels_keep_the_source_slot_and_alpha_contract() {
+        let colors: List<_> = [
+            Item::new_from_element(Color::from_gamma_srgb_channels(0.7, 0.2, 0.4, 0.25))
+                .with_attribute("name", String::from("first color")),
+            Item::new_from_element(Color::from_gamma_srgb_channels(0.15, 0.65, 0.5, -0.))
+                .with_attribute("name", String::from("second color")),
+        ]
+        .into_iter()
+        .collect();
+        let channel_order = [
+            RedGreenBlueAlpha::Red,
+            RedGreenBlueAlpha::Green,
+            RedGreenBlueAlpha::Blue,
+            RedGreenBlueAlpha::Alpha,
+        ];
+        let mapped = evaluate_extract_channel_color_list(
+            colors.clone(),
+            channel_order
+                .map(Item::new_from_element)
+                .into_iter()
+                .collect(),
+        )
+        .expect("pinned mapped Color");
+        assert_eq!(mapped.len(), channel_order.len());
+        for (index, (output, channel)) in mapped.into_iter().zip(channel_order).enumerate() {
+            let original = colors
+                .clone_item(index.min(1))
+                .expect("source slot including broadcast");
+            assert_eq!(output.attributes(), original.attributes());
+            let sample = original.element();
+            let component = match channel {
+                RedGreenBlueAlpha::Red => sample.r(),
+                RedGreenBlueAlpha::Green => sample.g(),
+                RedGreenBlueAlpha::Blue => sample.b(),
+                RedGreenBlueAlpha::Alpha => sample.a(),
+            };
+            let actual = output.element();
+            assert_eq!(
+                [actual.r(), actual.g(), actual.b(), actual.a()].map(f32::to_bits),
+                [component, component, component, 1.].map(f32::to_bits),
+            );
+            assert_eq!(
+                output,
+                evaluate_extract_channel_color(original, channel).expect("pinned scalar Color")
+            );
+        }
+    }
+
+    #[test]
+    fn at_gra_node_163_gradient_channels_keep_the_stops_and_ramp_metadata() {
+        let original = gradient_item();
+        let empty = Item::new_from_element(Gradient::new([])).with_attribute("empty-ramp", true);
+        let sources: List<_> = [original.clone(), empty].into_iter().collect();
+        for channel in [
+            RedGreenBlueAlpha::Red,
+            RedGreenBlueAlpha::Green,
+            RedGreenBlueAlpha::Blue,
+            RedGreenBlueAlpha::Alpha,
+        ] {
+            let scalar = evaluate_extract_channel_gradient(original.clone(), channel)
+                .expect("pinned standalone Gradient");
+            assert_eq!(scalar.attributes(), original.attributes());
+            let mapped = evaluate_extract_channel_gradient_list(
+                sources.clone(),
+                List::new_from_element(channel),
+            )
+            .expect("broadcast the source channel across both Gradient rows");
+            assert_eq!(mapped.len(), 2);
+            for (output, source) in mapped.into_iter().zip(sources.clone()) {
+                assert_eq!(output.attributes(), source.attributes());
+                assert_eq!(output.element().len(), source.element().len());
+                assert_eq!(
+                    output,
+                    evaluate_extract_channel_gradient(source.clone(), channel)
+                        .expect("pinned scalar Gradient")
+                );
+                for (actual, before) in output
+                    .element()
+                    .clone()
+                    .into_color_list()
+                    .into_iter()
+                    .zip(source.element().clone().into_color_list())
+                {
+                    assert_eq!(actual.attributes(), before.attributes());
+                    let sample = before.element();
+                    let component = match channel {
+                        RedGreenBlueAlpha::Red => sample.r(),
+                        RedGreenBlueAlpha::Green => sample.g(),
+                        RedGreenBlueAlpha::Blue => sample.b(),
+                        RedGreenBlueAlpha::Alpha => sample.a(),
+                    };
+                    let observed = actual.element();
+                    assert_eq!(
+                        [observed.r(), observed.g(), observed.b(), observed.a()].map(f32::to_bits),
+                        [component, component, component, 1.].map(f32::to_bits),
+                    );
+                }
+            }
+        }
     }
 
     #[test]
