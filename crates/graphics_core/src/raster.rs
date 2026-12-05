@@ -3,10 +3,14 @@ use std::{fmt, panic::AssertUnwindSafe};
 use futures::FutureExt as _;
 use graphite_core_types::{
     Color, Node,
+    context::{Context, ExtractFootprint},
     list::{Item, List},
+    math::bbox::AxisAlignedBbox,
     registry::FutureWrapperNode,
+    transform::Footprint,
     value::ClonedNode,
 };
+use graphite_glam::UVec2;
 use graphite_raster_nodes::adjustments::{
     ExtractChannelNode, ExtractChannelNodeMapped, RedGreenBlueAlpha,
 };
@@ -14,7 +18,9 @@ use graphite_raster_nodes::dehaze::{DehazeNode, DehazeNodeMapped};
 use graphite_raster_nodes::filter::{
     BlurNode, BlurNodeMapped, MedianFilterNode, MedianFilterNodeMapped,
 };
-use graphite_raster_nodes::std_nodes::{CombineChannelsNode, CombineChannelsNodeMapped};
+use graphite_raster_nodes::std_nodes::{
+    CombineChannelsNode, CombineChannelsNodeMapped, MandelbrotNode,
+};
 use graphite_raster_types::{CPU, Raster};
 use graphite_std::{Graphic, graphic::FlattenRasterNode};
 use graphite_vector_types::Gradient;
@@ -351,6 +357,74 @@ pub(crate) fn dehaze_work(
     let sort_depth = u64::from(u64::BITS - area.leading_zeros());
     let samples = area * (15 * 15 + 64 + 2 * sort_depth) + border;
     Ok(RasterFilterWork { bytes, samples })
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RasterPatternBudget {
+    pub max_pixels: u32,
+    pub max_steps: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum RasterPatternError {
+    #[error("The raster pattern requires a valid viewport footprint.")]
+    InvalidFootprint,
+    #[error("The raster pattern exceeds the pixel or evaluation budget.")]
+    BudgetExceeded,
+    #[error(transparent)]
+    Evaluation(#[from] RasterEvaluationError),
+}
+
+pub fn evaluate_mandelbrot_cpu(
+    context: Context<'static>,
+    budget: RasterPatternBudget,
+) -> Result<Item<Raster<CPU>>, RasterPatternError> {
+    let footprint = context
+        .try_footprint()
+        .ok_or(RasterPatternError::InvalidFootprint)?;
+    let dimensions = raster_pattern_dimensions(footprint, &AxisAlignedBbox::ONE)?;
+    let pixels = u64::from(dimensions.x) * u64::from(dimensions.y);
+    // The pinned escape loop can run all 255 iterations at each sample.
+    let steps = pixels
+        .checked_mul(255)
+        .ok_or(RasterPatternError::BudgetExceeded)?
+        .max(u64::from(dimensions.y));
+    if pixels > u64::from(budget.max_pixels) || steps > budget.max_steps {
+        return Err(RasterPatternError::BudgetExceeded);
+    }
+    let node = MandelbrotNode::new();
+    futures::executor::block_on(AssertUnwindSafe(node.eval(context)).catch_unwind())
+        .map_err(|_| RasterPatternError::Evaluation(RasterEvaluationError))
+}
+
+fn raster_pattern_dimensions(
+    footprint: &Footprint,
+    clipping_bounds: &AxisAlignedBbox,
+) -> Result<UVec2, RasterPatternError> {
+    let transform = footprint.transform;
+    if !transform.is_finite() || !transform.matrix2.determinant().is_finite() {
+        return Err(RasterPatternError::InvalidFootprint);
+    }
+    let inverse = transform
+        .matrix2
+        .try_inverse()
+        .ok_or(RasterPatternError::InvalidFootprint)?;
+    if !(inverse * transform.translation).is_finite() {
+        return Err(RasterPatternError::InvalidFootprint);
+    }
+    let viewport = footprint.viewport_bounds_in_local_space();
+    if !viewport.start.is_finite() || !viewport.end.is_finite() {
+        return Err(RasterPatternError::InvalidFootprint);
+    }
+    let size = viewport.intersect(clipping_bounds).size();
+    if size.x <= 0. || size.y <= 0. {
+        return Ok(UVec2::ZERO);
+    }
+    let samples = size * footprint.scale();
+    if !samples.is_finite() || samples.max_element() > f64::from(u32::MAX) {
+        return Err(RasterPatternError::BudgetExceeded);
+    }
+    Ok(samples.as_uvec2())
 }
 
 pub fn evaluate_flatten_raster(
@@ -1357,6 +1431,110 @@ mod tests {
                 .expect("empty mapped input")
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn at_gra_node_168_2_samples_mandelbrot_in_the_pinned_footprint() {
+        use graphite_core_types::context::OwnedContextImpl;
+        use graphite_glam::{DAffine2, DVec2};
+        use graphite_raster_nodes::std_nodes::mandelbrot;
+        use std::sync::Arc;
+
+        let budget = RasterPatternBudget {
+            max_pixels: 800,
+            max_steps: 800 * 255,
+        };
+        let base = Footprint {
+            transform: DAffine2::from_scale(DVec2::new(16., 12.)),
+            resolution: UVec2::new(16, 12),
+            ..Footprint::DEFAULT
+        };
+        let mut outputs = Vec::new();
+        for footprint in [
+            base,
+            Footprint {
+                transform: DAffine2::from_translation(DVec2::new(-4., -3.)) * base.transform,
+                ..base
+            },
+            Footprint {
+                transform: DAffine2::from_scale(DVec2::new(32., 24.)),
+                resolution: UVec2::new(32, 24),
+                ..base
+            },
+            Footprint {
+                transform: DAffine2::from_translation(DVec2::splat(50.)) * base.transform,
+                ..base
+            },
+        ] {
+            let context = Some(Arc::new(
+                OwnedContextImpl::default().with_footprint(footprint),
+            ));
+            let actual =
+                evaluate_mandelbrot_cpu(context.clone(), budget).expect("bounded Mandelbrot");
+            assert_eq!(actual, mandelbrot(context.clone()));
+            assert_eq!(
+                actual,
+                evaluate_mandelbrot_cpu(context, budget).expect("deterministic repeat")
+            );
+            outputs.push(actual);
+        }
+        assert_eq!(outputs[0].element().width, 16);
+        assert_eq!(outputs[1].element().width, 12);
+        assert_eq!(outputs[2].element().width, 32);
+        assert!(outputs[3].element().data().data.is_empty());
+        let pixels = &outputs[0].element().data().data;
+        assert_eq!(pixels[0], Color::from_luminance(0.));
+        assert_eq!(pixels[6 * 16 + 8], Color::from_luminance(1.));
+    }
+
+    #[test]
+    fn at_gra_node_168_2_rejects_missing_invalid_and_over_budget_footprints() {
+        use graphite_core_types::context::OwnedContextImpl;
+        use graphite_glam::{DAffine2, DVec2};
+        use std::sync::Arc;
+
+        let exact = RasterPatternBudget {
+            max_pixels: 16,
+            max_steps: 16 * 255,
+        };
+        assert_eq!(
+            evaluate_mandelbrot_cpu(None, exact),
+            Err(RasterPatternError::InvalidFootprint)
+        );
+        let base = Footprint {
+            transform: DAffine2::from_scale(DVec2::splat(4.)),
+            resolution: UVec2::splat(4),
+            ..Footprint::DEFAULT
+        };
+        let context = |footprint| {
+            Some(Arc::new(
+                OwnedContextImpl::default().with_footprint(footprint),
+            ))
+        };
+        let singular = Footprint {
+            transform: DAffine2::from_scale(DVec2::new(0., 4.)),
+            ..base
+        };
+        assert_eq!(
+            evaluate_mandelbrot_cpu(context(singular), exact),
+            Err(RasterPatternError::InvalidFootprint)
+        );
+        assert!(evaluate_mandelbrot_cpu(context(base), exact).is_ok());
+        for smaller in [
+            RasterPatternBudget {
+                max_pixels: 15,
+                ..exact
+            },
+            RasterPatternBudget {
+                max_steps: exact.max_steps - 1,
+                ..exact
+            },
+        ] {
+            assert_eq!(
+                evaluate_mandelbrot_cpu(context(base), smaller),
+                Err(RasterPatternError::BudgetExceeded)
+            );
+        }
     }
 
     #[test]

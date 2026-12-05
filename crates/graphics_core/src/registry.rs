@@ -1861,6 +1861,35 @@ mod tests {
     }
 
     #[test]
+    fn at_gra_node_168_1_preserves_the_pinned_mandelbrot_footprint_contract() {
+        use graphite_core_types::ContextFeature;
+        use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::resolve_proto_node_type;
+        use graphite_raster_nodes::std_nodes::mandelbrot;
+
+        let identifier = mandelbrot::IDENTIFIER;
+        assert_eq!(
+            identifier.as_str(),
+            "raster_nodes::std_nodes::MandelbrotNode"
+        );
+        let registered = registered_node(identifier.as_str()).expect("pinned Mandelbrot");
+        assert_eq!(registered.metadata.display_name, "Mandelbrot");
+        assert_eq!(registered.metadata.category, "Raster: Pattern");
+        assert_eq!(
+            registered.metadata.context_features,
+            [ContextFeature::ExtractFootprint]
+        );
+        assert!(registered.metadata.fields.is_empty());
+        let template = resolve_proto_node_type(identifier)
+            .expect("pinned definition")
+            .default_node_template();
+        assert!(template.inputs.is_empty());
+        assert_eq!(
+            registered.signatures,
+            [ranked_signature([], concrete!(Item<Raster<CPU>>))]
+        );
+    }
+
+    #[test]
     fn at_gra_node_152_1_registry_uses_original_canonical_metadata_and_input_symbol() {
         let identifier = invert::IDENTIFIER;
         assert_eq!(identifier.as_str(), "raster_nodes::adjustments::InvertNode");
