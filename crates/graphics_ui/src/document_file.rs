@@ -5582,13 +5582,22 @@ impl GraphiteDocumentItem {
             .when(!graph_overlay_open && working_copy, |view| {
                 let local = self.project.read_with(cx, |project, _| project.is_local()).unwrap_or(false);
                 view.child(
-                    div().absolute().bottom_3().right_3().p_1().rounded_md()
+                    h_flex().absolute().bottom_3().right_3().p_1().gap_2().rounded_md()
                         .bg(cx.theme().colors().editor_background)
-                        .debug_selector(|| "GRAPHITE-GDD-CANVAS-INSERT-IMAGE".into())
-                        .child(Button::new("graphite-gdd-canvas-insert-image", "Insert Image")
-                            .disabled(!current || !local || self.copy_task.is_some()
-                                || canvas.brush_stroke.is_some() || canvas.placement_target().is_none())
-                            .on_click(cx.listener(|item, _, window, cx| item.choose_scene_image(window, cx))))
+                        .when(!brush_enabled && !show_brush && (blank || can_draw), |controls| {
+                            controls.child(
+                                div().px_1()
+                                    .debug_selector(|| "GRAPHITE-GDD-CANVAS-BRUSH-AVAILABILITY".into())
+                                    .child(Label::new("Enable Brush in Developer settings").size(LabelSize::Small))
+                            )
+                        })
+                        .child(
+                            div().debug_selector(|| "GRAPHITE-GDD-CANVAS-INSERT-IMAGE".into())
+                                .child(Button::new("graphite-gdd-canvas-insert-image", "Insert Image")
+                                    .disabled(!current || !local || self.copy_task.is_some()
+                                        || canvas.brush_stroke.is_some() || canvas.placement_target().is_none())
+                                    .on_click(cx.listener(|item, _, window, cx| item.choose_scene_image(window, cx))))
+                        )
                 )
             })
             .children(
@@ -27867,6 +27876,107 @@ mod tests {
         );
         eprintln!(
             "F-RASTER alpha ramp, single-pixel impulse, and tile edge passed on CPU SVG and physical Metal"
+        );
+    }
+
+    #[gpui::test]
+    async fn at_gra_raster_002_2_canvas_explains_disabled_brush_on_unpainted_artwork(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, window) = native_workspace(cx).await;
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let mut encoded = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut encoded, 2, 2);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .expect("source PNG")
+                .write_image_data(&[
+                    217, 32, 14, 255, 26, 207, 61, 127, 12, 21, 244, 255, 0, 0, 0, 0,
+                ])
+                .expect("distinct F-RASTER pixels");
+        }
+        let document = create_gdd_folder_from_image(
+            704,
+            604,
+            "Brush availability".into(),
+            Some("Raster".into()),
+            encoded.into(),
+            SAVED_SCENE_PIXEL_BUDGET,
+            ARCHIVE_BUDGET,
+        )
+        .await
+        .expect("unpainted source document");
+        let original = document
+            .export_archive(ArchiveFormat::Zip, ARCHIVE_BUDGET.max_archive_bytes)
+            .expect("source ZIP");
+        let source = PathBuf::from("/project/brush-availability.gdd.zip");
+        filesystem
+            .write(&source, &original)
+            .await
+            .expect("source F-RASTER");
+        let item = workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(source.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open F-RASTER")
+            .downcast::<GraphiteDocumentItem>()
+            .expect("native Canvas");
+        paint(window);
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+        let revision = item.read_with(window, |item, cx| item.model.read(cx).revision.clone());
+
+        let unavailable = "GRAPHITE-GDD-CANVAS-BRUSH-AVAILABILITY";
+        assert!(window.debug_bounds(unavailable).is_some());
+        assert!(window.debug_bounds("GRAPHITE-GDD-CANVAS-BRUSH").is_none());
+        let preference = |window: &mut gpui::VisualTestContext, enabled| {
+            window.update(|_, cx| {
+                let text = format!(r#"{{"graphite":{{"brush_tool":{enabled}}}}}"#);
+                settings::SettingsStore::update_global(cx, |settings, cx| {
+                    settings.set_user_settings(&text, cx)
+                })
+                .expect("update user preference");
+            });
+            window.run_until_parked();
+            paint(window);
+        };
+        preference(window, true);
+        assert!(window.debug_bounds(unavailable).is_none());
+        assert!(window.debug_bounds("GRAPHITE-GDD-CANVAS-BRUSH").is_some());
+        click(window, "GRAPHITE-GDD-CANVAS-BRUSH");
+        item.read_with(window, |item, _| {
+            assert!(
+                item.scene_canvas
+                    .as_ref()
+                    .expect("F-RASTER Canvas")
+                    .brush_armed
+            )
+        });
+        preference(window, false);
+        assert!(window.debug_bounds(unavailable).is_some());
+        item.read_with(window, |item, cx| {
+            assert!(
+                !item
+                    .scene_canvas
+                    .as_ref()
+                    .expect("F-RASTER Canvas")
+                    .brush_armed
+            );
+            assert!(Arc::ptr_eq(&item.model.read(cx).revision, &revision));
+            assert!(!item.is_dirty(cx));
+        });
+        assert_eq!(
+            filesystem
+                .load_bytes(&source)
+                .await
+                .expect("unchanged F-RASTER"),
+            original
         );
     }
 
