@@ -876,6 +876,7 @@ pub(crate) struct GraphiteDocumentItem {
     node_copy: NodeCopyPanel,
     node_insert: Option<NodeInsertForm>,
     transfer_curve_drag: Option<PendingTransferCurveDrag>,
+    transfer_curve_press: Option<(EntityId, (usize, DVec2))>,
 }
 
 struct PendingTransferCurveDrag {
@@ -883,6 +884,7 @@ struct PendingTransferCurveDrag {
     field: EntityId,
     bounds: gpui::Bounds<gpui::Pixels>,
     drag: crate::tools::TransferCurveDrag,
+    remove_on_release: bool,
 }
 
 struct SavedSceneCanvas {
@@ -2497,6 +2499,7 @@ impl GraphiteDocumentItem {
                 item.finish_scene_pan(true, window, cx);
                 item.cancel_scene_brush(window, cx);
                 item.cancel_scene_artboard_edit(window, cx);
+                item.cancel_transfer_curve_drag(cx);
                 if let Some(canvas) = &mut item.scene_canvas
                     && canvas.update_measurement_pointer(None)
                 {
@@ -2529,6 +2532,7 @@ impl GraphiteDocumentItem {
             node_copy: NodeCopyPanel::Closed,
             node_insert: None,
             transfer_curve_drag: None,
+            transfer_curve_press: None,
         }
     }
 
@@ -10406,12 +10410,7 @@ impl GraphiteDocumentItem {
                         cx.listener(move |item, event: &gpui::MouseDownEvent, window, cx| {
                             if let Some(bounds) = press_bounds.get() {
                                 item.begin_transfer_curve_drag(
-                                    index,
-                                    field,
-                                    bounds,
-                                    event.position,
-                                    window,
-                                    cx,
+                                    index, field, bounds, event, window, cx,
                                 );
                             }
                         }),
@@ -10484,7 +10483,9 @@ impl GraphiteDocumentItem {
         let Some((_, points)) = self.transfer_curve_input(index, field, cx) else {
             return;
         };
-        if let Some(points) = crate::tools::remove_transfer_curve_point(points, bounds, position) {
+        let edited = crate::tools::remove_transfer_curve_point(points, bounds, position);
+        self.transfer_curve_press = None;
+        if let Some(points) = edited {
             self.commit_transfer_curve(index, field, points, window, cx);
         }
     }
@@ -10520,18 +10521,25 @@ impl GraphiteDocumentItem {
         index: usize,
         field: EntityId,
         bounds: gpui::Bounds<gpui::Pixels>,
-        position: gpui::Point<gpui::Pixels>,
+        event: &gpui::MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let previous_press = self.transfer_curve_press.take();
         if let Some((_, points)) = self.transfer_curve_input(index, field, cx)
-            && let Some(drag) = crate::tools::TransferCurveDrag::start(points, bounds, position)
+            && let Some(drag) =
+                crate::tools::TransferCurveDrag::start(points, bounds, event.position)
         {
+            let press = drag.existing_point().map(|point| (field, point));
+            let remove_on_release =
+                event.click_count == 2 && press.is_some() && press == previous_press;
+            self.transfer_curve_press = press;
             self.transfer_curve_drag = Some(PendingTransferCurveDrag {
                 index,
                 field,
                 bounds,
                 drag,
+                remove_on_release,
             });
             self.focus_handle.focus(window, cx);
             cx.stop_propagation();
@@ -10540,6 +10548,7 @@ impl GraphiteDocumentItem {
     }
 
     fn cancel_transfer_curve_drag(&mut self, cx: &mut Context<Self>) -> bool {
+        self.transfer_curve_press = None;
         let cancelled = self.transfer_curve_drag.take().is_some();
         if cancelled {
             cx.notify();
@@ -10573,10 +10582,11 @@ impl GraphiteDocumentItem {
                         item.cancel_transfer_curve_drag(cx);
                         return;
                     }
-                    if let Some(pending) = item.transfer_curve_drag.as_mut()
-                        && pending.drag.update(bounds, event.position)
-                    {
-                        cx.notify();
+                    if let Some(pending) = item.transfer_curve_drag.as_mut() {
+                        pending.remove_on_release = false;
+                        if pending.drag.update(bounds, event.position) {
+                            cx.notify();
+                        }
                     }
                     cx.stop_propagation();
                 })
@@ -10595,8 +10605,15 @@ impl GraphiteDocumentItem {
                     else {
                         return;
                     };
+                    let released_in_plot =
+                        pending.bounds == bounds && bounds.contains(&event.position);
+                    if !released_in_plot {
+                        item.transfer_curve_press = None;
+                    }
+                    let remove =
+                        pending.remove_on_release && event.click_count == 2 && released_in_plot;
                     if pending.bounds == bounds
-                        && let Some(points) = pending.drag.finish()
+                        && let Some(points) = pending.drag.finish(remove)
                     {
                         item.commit_transfer_curve(pending.index, field, points, window, cx);
                     }
@@ -27307,8 +27324,37 @@ mod tests {
         window.dispatch_action(editor::actions::Undo);
         window.run_until_parked();
         paint(window);
+        let curve_button = |window: &mut gpui::VisualTestContext, position, count, down| {
+            window.update(|window, cx| {
+                let event = if down {
+                    gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                        position,
+                        button: gpui::MouseButton::Left,
+                        click_count: count,
+                        ..Default::default()
+                    })
+                } else {
+                    gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                        position,
+                        button: gpui::MouseButton::Left,
+                        click_count: count,
+                        ..Default::default()
+                    })
+                };
+                window.dispatch_event(event, cx);
+            });
+            window.run_until_parked();
+            paint(window);
+        };
         let insert = position(window);
-        window.simulate_click(insert, Default::default());
+        curve_button(window, insert, 1, true);
+        curve_button(window, insert, 1, false);
+        let just_inserted = item.read_with(window, |item, cx| item.model.read(cx).revision.clone());
+        curve_button(window, insert, 2, true);
+        curve_button(window, insert, 2, false);
+        item.read_with(window, |item, cx| {
+            assert!(Arc::ptr_eq(&item.model.read(cx).revision, &just_inserted));
+        });
         window.run_until_parked();
         paint(window);
 
@@ -27387,6 +27433,47 @@ mod tests {
         assert_eq!(points(window), edited);
 
         let remove = position(window);
+        let revision = item.read_with(window, |item, cx| item.model.read(cx).revision.clone());
+        curve_button(window, remove, 1, true);
+        curve_button(window, remove, 1, false);
+        curve_button(window, remove, 2, true);
+        item.read_with(window, |item, cx| {
+            assert!(Arc::ptr_eq(&item.model.read(cx).revision, &revision));
+        });
+        window.simulate_mouse_move(destination, gpui::MouseButton::Left, Default::default());
+        window.run_until_parked();
+        paint(window);
+        curve_button(window, destination, 2, false);
+        let moved = points(window);
+        assert_eq!(moved.len(), edited.len());
+        assert!(moved[1].x > 0.65, "{moved:?}");
+        window.dispatch_action(editor::actions::Undo);
+        window.run_until_parked();
+        paint(window);
+        assert_eq!(points(window), edited);
+
+        let before_cancel = item.read_with(window, |item, cx| item.model.read(cx).revision.clone());
+        curve_button(window, remove, 1, true);
+        curve_button(window, remove, 1, false);
+        curve_button(window, remove, 2, true);
+        window.simulate_keystrokes("escape");
+        curve_button(window, remove, 2, false);
+        assert_eq!(points(window), edited);
+        item.read_with(window, |item, cx| {
+            assert!(Arc::ptr_eq(&item.model.read(cx).revision, &before_cancel));
+        });
+
+        curve_button(window, remove, 1, true);
+        curve_button(window, remove, 1, false);
+        curve_button(window, remove, 2, true);
+        assert_eq!(points(window), edited);
+        curve_button(window, remove, 2, false);
+        assert_eq!(points(window), [DVec2::ZERO, DVec2::ONE]);
+        window.dispatch_action(editor::actions::Undo);
+        window.run_until_parked();
+        paint(window);
+        assert_eq!(points(window), edited);
+
         window.update(|window, cx| {
             window.dispatch_event(
                 gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {

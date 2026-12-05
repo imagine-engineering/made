@@ -262,20 +262,33 @@ pub(crate) fn remove_transfer_curve_point(
     bounds: gpui::Bounds<gpui::Pixels>,
     position: gpui::Point<gpui::Pixels>,
 ) -> Option<Vec<DVec2>> {
-    use graphite_core_types::transfer_curve::TransferCurve;
-
     let (target, size) = transfer_curve_pointer(bounds, position)?;
     let index = nearest_transfer_curve_point(points, target, size)?;
-    let point = points.get(index)?;
-    let mut curve = TransferCurve::from(points.to_vec());
-    if points.iter().all(|other| other.x >= point.x) {
-        curve.move_point(index, DVec2::ZERO);
+    let mut curve = graphite_core_types::transfer_curve::TransferCurve::from(points.to_vec());
+    remove_transfer_curve_point_at(&mut curve, index).then(|| curve.points().to_vec())
+}
+
+fn remove_transfer_curve_point_at(
+    curve: &mut graphite_core_types::transfer_curve::TransferCurve,
+    index: usize,
+) -> bool {
+    let points = curve.points();
+    let Some(&point) = points.get(index) else {
+        return false;
+    };
+    let corner = if points.iter().all(|other| other.x >= point.x) {
+        Some(DVec2::ZERO)
     } else if points.iter().all(|other| other.x <= point.x) {
-        curve.move_point(index, DVec2::ONE);
-    } else if points.len() > 2 {
-        curve.remove_point(index);
+        Some(DVec2::ONE)
+    } else {
+        None
+    };
+    match corner {
+        Some(corner) if corner != point => curve.move_point(index, corner),
+        None if points.len() > 2 => curve.remove_point(index),
+        _ => return false,
     }
-    (curve.points() != points).then(|| curve.points().to_vec())
+    true
 }
 
 fn transfer_curve_insertion(
@@ -419,7 +432,15 @@ impl TransferCurveDrag {
         self.curve.points()
     }
 
-    pub(crate) fn finish(self) -> Option<Vec<DVec2>> {
+    pub(crate) fn existing_point(&self) -> Option<(usize, DVec2)> {
+        self.original.map(|point| (self.index, point))
+    }
+
+    pub(crate) fn finish(mut self, remove_clicked_point: bool) -> Option<Vec<DVec2>> {
+        if remove_clicked_point && self.original.is_some() {
+            return remove_transfer_curve_point_at(&mut self.curve, self.index)
+                .then(|| self.points().to_vec());
+        }
         (self.points().get(self.index) != self.original.as_ref()).then(|| self.points().to_vec())
     }
 }
