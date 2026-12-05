@@ -17306,7 +17306,7 @@ mod tests {
 
         let layer = merge_node_definition()
             .expect("pinned Merge")
-            .node_template_input_override([None, Some(NodeInput::node(NodeId(3), 0))])
+            .node_template_input_override([None, Some(NodeInput::node(NodeId(4), 0))])
             .into_parts()
             .0;
         let mut text = resolve_proto_node_type(artwork_text::IDENTIFIER)
@@ -17325,11 +17325,22 @@ mod tests {
             .node_template_input_override([Some(NodeInput::node(NodeId(2), 0))])
             .into_parts()
             .0;
+        let mut paint = resolve_proto_node_type(fill::IDENTIFIER)
+            .expect("pinned Fill")
+            .default_node_template();
+        paint.inputs[fill::ContentInput::INDEX] = NodeInput::node(NodeId(3), 0);
+        paint.inputs[fill::PaintInput::INDEX] =
+            NodeInput::value(TaggedValue::Color(Color::BLACK), false);
         let network = NodeNetwork {
             exports: vec![NodeInput::node(NodeId(1), 0)],
-            nodes: [(NodeId(1), layer), (NodeId(2), text), (NodeId(3), outline)]
-                .into_iter()
-                .collect(),
+            nodes: [
+                (NodeId(1), layer),
+                (NodeId(2), text),
+                (NodeId(3), outline),
+                (NodeId(4), paint.into_parts().0),
+            ]
+            .into_iter()
+            .collect(),
             ..Default::default()
         };
         let mut document = document();
@@ -17647,6 +17658,72 @@ mod tests {
                     .expect("verified selected font")
                     .hash(),
                 hash
+            );
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires a physical Metal device"]
+    fn at_r20_metal_keeps_embedded_font_snapshots_isolated() {
+        use graphite_graph_craft::document::value::RenderOutputType;
+
+        futures::executor::block_on(async {
+            let renderer = CanvasGpuRenderer::new()
+                .await
+                .expect("initialize Graphite's Metal renderer");
+            let adapter = renderer.metal_adapter_name().expect("actual Metal adapter");
+            let font_id = ResourceId::from(17_u64);
+            let regular =
+                include_bytes!("../../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
+            let italic =
+                include_bytes!("../../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Italic.ttf");
+            let regular = saved_artwork_text_with_font(font_id, Some(regular), None).await;
+            let italic = saved_artwork_text_with_font(font_id, Some(italic), None).await;
+            let fallback = saved_artwork_text_with_font(font_id, None, None).await;
+            let target = GddCanvasRenderTarget {
+                resolution: UVec2::new(320, 160),
+                scale: 1.,
+                budget: CpuSvgEvaluationBudget {
+                    max_viewport_pixels: 320 * 160,
+                    max_output_bytes: 64 * 1024,
+                },
+                raster: Some((&renderer, RenderMode::Normal)),
+            };
+            let render = async |document: &InspectedGddV1| {
+                let canvas = document
+                    .render_document_canvas(target, Some(PTZ::default()))
+                    .await
+                    .expect("render the saved text into Metal pixels");
+                let RenderOutputType::Buffer {
+                    data,
+                    width,
+                    height,
+                } = canvas.render.data
+                else {
+                    panic!("Metal render must return readback pixels");
+                };
+                assert_eq!((width, height), (320, 160));
+                assert!(
+                    data.as_chunks::<4>()
+                        .0
+                        .iter()
+                        .any(|[red, green, blue, alpha]| *alpha == 255
+                            && *red < 64
+                            && *green < 64
+                            && *blue < 64)
+                );
+                ResourceHash::from(data.as_slice())
+            };
+            let regular_pixels = render(&regular).await;
+            let italic_pixels = render(&italic).await;
+            let fallback_pixels = render(&fallback).await;
+            assert_ne!(regular_pixels, italic_pixels);
+            assert_ne!(regular_pixels, fallback_pixels);
+            assert_ne!(italic_pixels, fallback_pixels);
+            assert_eq!(regular_pixels, render(&regular).await);
+            eprintln!(
+                "Metal adapter {adapter}; 320x160 RGBA: regular {regular_pixels}, italic {italic_pixels}, fallback {fallback_pixels}"
             );
         });
     }

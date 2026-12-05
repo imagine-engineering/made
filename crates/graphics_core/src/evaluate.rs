@@ -1434,6 +1434,17 @@ impl CanvasGpuRenderer {
         })
     }
 
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn metal_adapter_name(&self) -> Option<String> {
+        let info = self
+            .application_io
+            .gpu_executor()?
+            .context()
+            .adapter
+            .get_info();
+        (info.backend.to_str() == "metal").then_some(info.name)
+    }
+
     pub(crate) async fn render(
         &self,
         network: &NodeNetwork,
