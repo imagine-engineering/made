@@ -28,9 +28,10 @@ use graphics_core::formats::{
         GddGraphInputPort, GddGraphInspection, GddGraphLayerPreview, GddGraphNetwork, GddGraphNode,
         GddGraphPortSource, GddHistoryDirection, GddLayerBlendingChange, GddLayerGrouping,
         GddLayerOpacityKind, GddLayerOrder, GddNumericGraphEvaluator, GddNumericImportKind,
-        GddNumericValue, GddPinnedNodeMove, GddRecoverySource, GddRootLayer, GddRootLayerChange,
-        GddSavedView, GddSplitVec2Input, ImportOrExport, InspectedGddV1, StorageNodeId,
-        create_gdd_folder, inspect_gdd_folder_files, open_gdd_archive,
+        GddNumericValue, GddPinnedNodeMove, GddRasterAdjustmentValue, GddRecoverySource,
+        GddRootLayer, GddRootLayerChange, GddSavedView, GddSplitVec2Input, ImportOrExport,
+        InspectedGddV1, StorageNodeId, create_gdd_folder, inspect_gdd_folder_files,
+        open_gdd_archive,
     },
     legacy::{LegacyDocumentSchema, PreservedLegacyDocument, inspect_legacy_document},
 };
@@ -1328,6 +1329,7 @@ struct NodeCopyForm {
     ellipse_radii: [Entity<Editor>; 2],
     combine_vec2_components: [Entity<Editor>; 2],
     empty_image_transform: [Entity<Editor>; 3],
+    raster_adjustment_values: [Entity<Editor>; 3],
     layer_opacity: [Entity<Editor>; 2],
     output_preview: NodeOutputPreview,
     document_run: NodeOutputPreview,
@@ -1391,6 +1393,9 @@ impl NodeCopyForm {
             empty_image_transform: std::array::from_fn(|_| {
                 cx.new(|cx| Editor::single_line(window, cx))
             }),
+            raster_adjustment_values: std::array::from_fn(|_| {
+                cx.new(|cx| Editor::single_line(window, cx))
+            }),
             layer_opacity: std::array::from_fn(|_| {
                 cx.new(|cx| {
                     let mut editor = Editor::single_line(window, cx);
@@ -1436,6 +1441,10 @@ impl NodeCopyForm {
         self.color.update(cx, |editor, cx| {
             editor.set_text(format!("{red}, {green}, {blue}, {alpha}"), window, cx);
         });
+    }
+
+    fn raster_adjustment_field(&self, index: usize) -> Option<&Entity<Editor>> {
+        self.raster_adjustment_values.get(index.checked_sub(1)?)
     }
 
     fn reset_artwork_text(&mut self, window: &mut Window, cx: &mut Context<GraphiteDocumentItem>) {
@@ -1959,6 +1968,7 @@ enum NodeCopyChange {
     Rename(String),
     AxisInput(XY),
     ExtractChannel(RedGreenBlueAlpha),
+    RasterAdjustmentInput(usize, GddRasterAdjustmentValue),
     CombineVec2Input(XY, GddCombineVec2Input),
     ArtworkText {
         text: String,
@@ -2019,6 +2029,11 @@ impl NodeCopyChange {
             Self::ExtractChannel(channel) => {
                 archive
                     .set_extract_channel_in_copy(node, channel, ARCHIVE_BUDGET)
+                    .await
+            }
+            Self::RasterAdjustmentInput(index, value) => {
+                archive
+                    .set_raster_adjustment_input_in_copy(node, index, value, ARCHIVE_BUDGET)
                     .await
             }
             Self::CombineVec2Input(axis, input) => {
@@ -5583,6 +5598,15 @@ impl GraphiteDocumentItem {
                     });
                 }
             }
+            for input in node.raster_adjustment_inputs() {
+                if let GddRasterAdjustmentValue::Scalar(value) = &input.value
+                    && let Some(field) = form.raster_adjustment_field(input.index)
+                {
+                    field.update(cx, |editor, cx| {
+                        editor.set_text(value.to_string(), window, cx)
+                    });
+                }
+            }
             if let Some(radii) = node.ellipse_radii() {
                 for (field, radius) in form.ellipse_radii.iter().zip(radii) {
                     field.update(cx, |editor, cx| {
@@ -7936,6 +7960,56 @@ impl GraphiteDocumentItem {
         }
     }
 
+    fn change_raster_adjustment_input(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let NodeCopyPanel::Ready(form) = &self.node_copy else {
+            return;
+        };
+        let model = self.model.read(cx);
+        if self.copy_task.is_some()
+            || model.working.is_none()
+            || !Arc::ptr_eq(&model.revision, &form.revision)
+        {
+            return;
+        }
+        let Some(node) = form.selected_node() else {
+            return;
+        };
+        let Some(input) = node
+            .raster_adjustment_inputs()
+            .iter()
+            .find(|input| input.index == index)
+        else {
+            return;
+        };
+        let (GddRasterAdjustmentValue::Scalar(value), Some(field)) =
+            (&input.value, form.raster_adjustment_field(index))
+        else {
+            return;
+        };
+        match value.parse_like(&field.read(cx).text(cx)) {
+            Ok(value) => self.apply_graph_edit(
+                GraphiteCopy::EditNode {
+                    node: Box::new(node.clone()),
+                    change: NodeCopyChange::RasterAdjustmentInput(
+                        index,
+                        GddRasterAdjustmentValue::Scalar(value),
+                    ),
+                },
+                window,
+                cx,
+            ),
+            Err(error) => {
+                self.copy_feedback = Some((error.to_string().into(), Color::Error));
+                cx.notify();
+            }
+        }
+    }
+
     fn change_empty_image_transform(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let NodeCopyPanel::Ready(form) = &self.node_copy else {
             return;
@@ -8956,6 +9030,90 @@ impl GraphiteDocumentItem {
                         })),
                     ),
             )
+    }
+
+    fn render_raster_adjustment_inputs(
+        &self,
+        form: &NodeCopyForm,
+        node: &GddGraphNode,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        v_flex()
+            .gap_2()
+            .children(node.raster_adjustment_inputs().iter().filter_map(|input| {
+                let index = input.index;
+                let name = SharedString::from(input.name.clone());
+                let id = format!("GRAPHITE-GDD-RASTER-ADJUSTMENT-INPUT-{index}");
+                let disabled = self.copy_task.is_some();
+                Some(match &input.value {
+                    GddRasterAdjustmentValue::Scalar(_) => {
+                        let field = form.raster_adjustment_field(index)?.clone();
+                        let apply_id =
+                            format!("GRAPHITE-GDD-APPLY-RASTER-ADJUSTMENT-INPUT-{index}");
+                        v_flex()
+                            .gap_1()
+                            .child(Label::new(name.clone()))
+                            .child(
+                                div()
+                                    .id(id.clone())
+                                    .aria_label(name.clone())
+                                    .debug_selector(move || id.clone())
+                                    .child(field),
+                            )
+                            .child(
+                                div()
+                                    .debug_selector({
+                                        let apply_id = apply_id.clone();
+                                        move || apply_id.clone()
+                                    })
+                                    .child(
+                                        Button::new(apply_id, format!("Apply {name}"))
+                                            .disabled(disabled)
+                                            .on_click(cx.listener(move |item, _, window, cx| {
+                                                item.change_raster_adjustment_input(
+                                                    index, window, cx,
+                                                );
+                                            })),
+                                    ),
+                            )
+                    }
+                    GddRasterAdjustmentValue::Boolean(value) => {
+                        let node = Box::new(node.clone());
+                        div()
+                            .debug_selector({
+                                let id = id.clone();
+                                move || id.clone()
+                            })
+                            .child(
+                                Switch::new(id, ToggleState::from(*value))
+                                    .label(name)
+                                    .label_position(SwitchLabelPosition::End)
+                                    .tab_index(0isize)
+                                    .disabled(disabled)
+                                    .on_click(cx.listener(
+                                        move |item, choice: &ToggleState, window, cx| {
+                                            if item.model.read(cx).working.is_some() {
+                                                item.apply_graph_edit(
+                                                    GraphiteCopy::EditNode {
+                                                        node: node.clone(),
+                                                        change:
+                                                            NodeCopyChange::RasterAdjustmentInput(
+                                                                index,
+                                                                GddRasterAdjustmentValue::Boolean(
+                                                                    choice.selected(),
+                                                                ),
+                                                            ),
+                                                    },
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                        },
+                                    )),
+                            )
+                    }
+                })
+            }))
     }
 
     fn render_graph_color(
@@ -10496,6 +10654,9 @@ impl GraphiteDocumentItem {
                             .when(working && selected.empty_image_transform().is_some(), |panel| {
                                 panel.child(self.render_empty_image_transform(form, cx))
                             })
+                            .when(working && !selected.raster_adjustment_inputs().is_empty(), |panel| {
+                                panel.child(self.render_raster_adjustment_inputs(form, selected, cx))
+                            })
                             .when_some(selected.artwork_fill().filter(|_| working), |panel, fill| {
                                 panel.child(
                                     div().debug_selector(|| "GRAPHITE-GDD-ARTWORK-FILL-ENABLED".into()).child(
@@ -11062,6 +11223,7 @@ impl GraphiteDocumentItem {
                             | NodeCopyChange::BooleanInput(_)
                             | NodeCopyChange::AxisInput(_)
                             | NodeCopyChange::ExtractChannel(_)
+                            | NodeCopyChange::RasterAdjustmentInput(_, _)
                             | NodeCopyChange::CombineVec2Input(_, _)
                             | NodeCopyChange::SplitVec2Input(_)
                             | NodeCopyChange::SplitVec2Source(_)
@@ -23962,6 +24124,151 @@ mod tests {
         );
         assert_eq!(
             filesystem.load_bytes(&path).await.expect("original ZIP"),
+            original
+        );
+    }
+
+    #[gpui::test]
+    async fn at_gra_node_149_155_workspace_edits_saved_raster_parameters(cx: &mut TestAppContext) {
+        use graphite_document_graph_storage::NoMetadata;
+        use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::resolve_proto_node_type;
+        use graphite_graph_craft::document::{NodeId, NodeNetwork};
+        use graphite_resource::ResourceRegistry;
+        use graphite_std::raster_nodes::adjustments::{gamma_correction, posterize};
+
+        let graph = NodeNetwork {
+            nodes: [
+                (NodeId(5), gamma_correction::IDENTIFIER),
+                (NodeId(7), posterize::IDENTIFIER),
+            ]
+            .into_iter()
+            .map(|(id, identifier)| {
+                (
+                    id,
+                    resolve_proto_node_type(identifier)
+                        .expect("pinned color adjustment")
+                        .default_node_template()
+                        .into_parts()
+                        .0,
+                )
+            })
+            .collect(),
+            ..Default::default()
+        };
+        let mut owner = GddV1::create_in(
+            AnyContainer::Memory(MemoryBackend::new()),
+            GddV1Layout,
+            Default::default(),
+            642,
+            "Pinned Graphite".into(),
+            "Pinned library".into(),
+        )
+        .expect("source color adjustments");
+        let resources = HashMapResourceStorage::new();
+        owner
+            .commit_from_runtime(&graph, &NoMetadata, &ResourceRegistry::new(), &resources)
+            .expect("save the original adjustment inputs");
+        let original = owner
+            .export_to_bytes(
+                ExportFormat::Zip,
+                ExportOptions::default(),
+                &resources,
+                None,
+            )
+            .await
+            .expect("source ZIP");
+        let (workspace, window) = native_workspace(cx).await;
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let path = PathBuf::from("/project/raster-adjustments.gdd.zip");
+        filesystem
+            .write(&path, &original)
+            .await
+            .expect("saved source");
+        let item = workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(path.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open source")
+            .downcast::<GraphiteDocumentItem>()
+            .expect("native Inspector");
+        choose_copy_node(window, "GRAPHITE-GDD-NODE-COPY-ITEM-0");
+        assert!(
+            window
+                .debug_bounds("GRAPHITE-GDD-RASTER-ADJUSTMENT-INPUT-1")
+                .is_none()
+        );
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        let edit_first = |window: &mut gpui::VisualTestContext, value: &str| {
+            click(window, "GRAPHITE-GDD-RASTER-ADJUSTMENT-INPUT-1");
+            window.dispatch_action(editor::actions::SelectAll);
+            window.simulate_input(value);
+            window.run_until_parked();
+            paint(window);
+            click(window, "GRAPHITE-GDD-APPLY-RASTER-ADJUSTMENT-INPUT-1");
+        };
+        let revision = item.read_with(window, |item, cx| item.model.read(cx).revision.clone());
+        edit_first(window, "0");
+        item.read_with(window, |item, cx| {
+            assert!(Arc::ptr_eq(&revision, &item.model.read(cx).revision));
+            assert!(matches!(item.copy_feedback.as_ref(), Some((message, Color::Error))
+                if message.as_ref() == GddArchiveError::InvalidRasterAdjustmentInput("Gamma".into()).to_string()));
+        });
+        edit_first(window, "1.25");
+        click(window, "GRAPHITE-GDD-RASTER-ADJUSTMENT-INPUT-2");
+        click(window, "GRAPHITE-GDD-NODE-COPY-CHOOSE");
+        paint(window);
+        click(window, "GRAPHITE-GDD-NODE-COPY-ITEM-1");
+        edit_first(window, "3");
+        let integer = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, _| {
+                let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                    panic!("native adjustment editor")
+                };
+                let node = form.selected_node().expect("saved Posterize");
+                let [input] = node.raster_adjustment_inputs() else {
+                    panic!("one stored threshold")
+                };
+                let GddRasterAdjustmentValue::Scalar(GddNumericValue::Integer(value)) = input.value
+                else {
+                    panic!("stored integer");
+                };
+                value
+            })
+        };
+        assert_eq!(integer(window), 3);
+        click(window, "GRAPHITE-GDD-UNDO");
+        assert_eq!(integer(window), 4);
+        click(window, "GRAPHITE-GDD-REDO");
+        assert_eq!(integer(window), 3);
+        let edited_path = PathBuf::from("/project/edited-raster-adjustments.gdd");
+        click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+        window.simulate_new_path_selection(|_| Some(edited_path.clone()));
+        window.run_until_parked();
+        let saved = read_graphite_folder(filesystem.as_ref(), &edited_path)
+            .await
+            .expect("reopen edited adjustments");
+        let nodes = saved.graph_nodes().await.expect("saved nodes");
+        let [gamma, posterize] = nodes.as_slice() else {
+            panic!("reopened Gamma Correction and Posterize")
+        };
+        let [value, inverse] = gamma.raster_adjustment_inputs() else {
+            panic!("reopened gamma and inverse");
+        };
+        assert!(matches!(
+            value.value,
+            GddRasterAdjustmentValue::Scalar(GddNumericValue::Number(1.25))
+        ));
+        assert!(matches!(
+            inverse.value,
+            GddRasterAdjustmentValue::Boolean(true)
+        ));
+        assert!(matches!(posterize.raster_adjustment_inputs(), [input]
+            if matches!(input.value, GddRasterAdjustmentValue::Scalar(GddNumericValue::Integer(3)))));
+        assert_eq!(
+            filesystem.load_bytes(&path).await.expect("source ZIP"),
             original
         );
     }

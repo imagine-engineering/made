@@ -286,6 +286,10 @@ pub enum GddArchiveError {
     UnsupportedGraphAxisInput,
     #[error("Select an Extract Channel node with an editable Channel input.")]
     UnsupportedGraphChannelInput,
+    #[error("Select an editable saved raster adjustment input.")]
+    UnsupportedRasterAdjustmentInput,
+    #[error("Enter a value within the supported range for {0}.")]
+    InvalidRasterAdjustmentInput(String),
     #[error("Enter a finite artwork font size of at least 1 px.")]
     InvalidArtworkFontSize,
     #[error("Enter finite artwork bounds of at least 1 px, or leave them empty.")]
@@ -1259,6 +1263,7 @@ pub struct GddGraphNode {
     fill_color: Option<Color>,
     empty_image_color: Option<Color>,
     empty_image_transform: Option<DAffine2>,
+    raster_adjustment_inputs: Vec<GddRasterAdjustmentInput>,
     artwork_fill: Option<GddArtworkFill>,
     can_delete_in_copy: bool,
     can_duplicate_in_copy: bool,
@@ -1306,6 +1311,45 @@ pub struct GddGraphBooleanInput {
     index: usize,
     pub name: &'static str,
     pub value: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum GddRasterAdjustmentValue {
+    Scalar(GddNumericValue),
+    Boolean(bool),
+}
+
+impl GddRasterAdjustmentValue {
+    fn from_input(input: &NodeInput) -> Option<Self> {
+        let NodeInput::Value {
+            tagged_value,
+            exposed: false,
+        } = input
+        else {
+            return None;
+        };
+        match &**tagged_value {
+            TaggedValue::Number(value) => Some(Self::Scalar(GddNumericValue::Number(*value))),
+            TaggedValue::Integer(value) => Some(Self::Scalar(GddNumericValue::Integer(*value))),
+            TaggedValue::Bool(value) => Some(Self::Boolean(*value)),
+            _ => None,
+        }
+    }
+
+    fn same_value(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Scalar(first), Self::Scalar(second)) => first.same_value(second),
+            (Self::Boolean(first), Self::Boolean(second)) => first == second,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct GddRasterAdjustmentInput {
+    pub index: usize,
+    pub name: String,
+    pub value: GddRasterAdjustmentValue,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1857,6 +1901,10 @@ impl GddGraphNode {
         }
     }
 
+    pub fn raster_adjustment_inputs(&self) -> &[GddRasterAdjustmentInput] {
+        &self.raster_adjustment_inputs
+    }
+
     pub fn ellipse_radii(&self) -> Option<[f64; 2]> {
         match self.graphic_profile? {
             SavedGraphicProfile::Ellipse(radii) => Some(radii),
@@ -2218,6 +2266,7 @@ impl InspectedGddV1 {
                     fill_color: None,
                     empty_image_color: None,
                     empty_image_transform: None,
+                    raster_adjustment_inputs: Vec::new(),
                     artwork_fill: None,
                     can_delete_in_copy: false,
                     can_duplicate_in_copy: false,
@@ -2512,6 +2561,9 @@ impl InspectedGddV1 {
                     node.empty_image_color =
                         hidden_graph_color(document, empty_image::ColorInput::INDEX);
                     node.empty_image_transform = hidden_empty_image_transform(document);
+                }
+                if matches!(profile, SavedGraphicProfile::RasterAdjustment) {
+                    node.raster_adjustment_inputs = raster_adjustment_inputs(document);
                 }
                 if matches!(
                     profile,
@@ -7994,6 +8046,65 @@ impl InspectedGddV1 {
         Ok(copy)
     }
 
+    pub async fn set_raster_adjustment_input_in_copy(
+        &self,
+        node: &GddGraphNode,
+        index: usize,
+        value: GddRasterAdjustmentValue,
+        budget: GddArchiveBudget,
+    ) -> Result<Self, GddArchiveError> {
+        self.check_node_edit_target(node)?;
+        let previous = node
+            .raster_adjustment_inputs()
+            .iter()
+            .find(|input| input.index == index)
+            .ok_or(GddArchiveError::UnsupportedRasterAdjustmentInput)?;
+        if previous.value.same_value(&value) {
+            return Err(GddArchiveError::UnchangedGraphInput);
+        }
+        use GddRasterAdjustmentValue::{Boolean, Scalar};
+        let tagged = match (&previous.value, &value) {
+            (Scalar(GddNumericValue::Number(_)), Scalar(GddNumericValue::Number(value))) => {
+                TaggedValue::Number(*value)
+            }
+            (Scalar(GddNumericValue::Integer(_)), Scalar(GddNumericValue::Integer(value))) => {
+                TaggedValue::Integer(*value)
+            }
+            (Boolean(_), Boolean(value)) => TaggedValue::Bool(*value),
+            _ => return Err(GddArchiveError::GraphInputTypeChanged),
+        };
+        let path = &node.network_path;
+        let connector = InputConnector::node_at_index(node.local_id, index);
+        let read_value = |interface: &NodeNetworkInterface| {
+            let node = interface.document_node(&node.local_id, path)?;
+            let (_, SavedGraphicProfile::RasterAdjustment) = checked_saved_graphic_node(node)?
+            else {
+                return None;
+            };
+            node.inputs
+                .get(index)
+                .and_then(GddRasterAdjustmentValue::from_input)
+        };
+        let mut interface = self.runtime_graph().await?.into_interface()?;
+        if !read_value(&interface).is_some_and(|current| previous.value.same_value(&current)) {
+            return Err(GddArchiveError::UnsupportedRasterAdjustmentInput);
+        }
+        interface.set_input(&connector, NodeInput::value(tagged, false), path);
+        if !read_value(&interface).is_some_and(|current| value.same_value(&current)) {
+            return Err(GddArchiveError::InvalidRasterAdjustmentInput(
+                previous.name.clone(),
+            ));
+        }
+        let copy = self
+            .finish_graph_input(node, interface, index, None, budget)
+            .await?;
+        let saved = copy.runtime_graph().await?.into_interface()?;
+        if !read_value(&saved).is_some_and(|current| value.same_value(&current)) {
+            return Err(GddArchiveError::IncompleteGraphNodeEdit);
+        }
+        Ok(copy)
+    }
+
     pub async fn set_combine_vec2_input_in_copy(
         &self,
         node: &GddGraphNode,
@@ -11427,6 +11538,30 @@ fn is_saved_raster_adjustment(identifier: &ProtoNodeIdentifier) -> bool {
         threshold::IDENTIFIER,
     ]
     .contains(identifier)
+}
+
+fn raster_adjustment_inputs(document: &DocumentNode) -> Vec<GddRasterAdjustmentInput> {
+    let DocumentNodeImplementation::ProtoNode(identifier) = &document.implementation else {
+        return Vec::new();
+    };
+    let Some(definition) = resolve_proto_node_type(identifier.clone()) else {
+        return Vec::new();
+    };
+    document
+        .inputs
+        .iter()
+        .zip(&definition.node_template.input_metadata)
+        .enumerate()
+        .skip(1)
+        .filter_map(|(index, (input, metadata))| {
+            let value = GddRasterAdjustmentValue::from_input(input)?;
+            Some(GddRasterAdjustmentInput {
+                index,
+                name: metadata.persistent_metadata.input_name.clone(),
+                value,
+            })
+        })
+        .collect()
 }
 
 fn valid_saved_raster_adjustment_parameters(
