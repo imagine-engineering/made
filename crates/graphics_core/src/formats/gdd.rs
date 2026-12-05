@@ -111,6 +111,7 @@ use graphite_std::{
     text_nodes::TextAlign,
     transform::Footprint,
     transform_nodes::transform,
+    vector::{PointId, VectorModification, VectorModificationType},
     vector_nodes::{
         auto_tangents, fill,
         generator_nodes::{ellipse, rectangle},
@@ -288,6 +289,12 @@ pub enum GddArchiveError {
     GraphClipboardTypeMismatch(String),
     #[error("Enter a different Graphite node name.")]
     UnchangedGraphNodeName,
+    #[error("Select a standalone Graphite Path with saved editable anchors.")]
+    UnsupportedStandalonePath,
+    #[error("This anchor does not belong to the saved Path.")]
+    UnknownPathAnchor,
+    #[error("The moved Graphite anchor would have invalid geometry.")]
+    InvalidPathAnchorGeometry,
     #[error("Select a Graphite Text node with editable text and a supported font input.")]
     UnsupportedGraphArtworkText,
     #[error("Connect this Graphite Text node to the saved Canvas to preview its font.")]
@@ -7075,6 +7082,98 @@ impl InspectedGddV1 {
         Ok(copy)
     }
 
+    pub async fn saved_path_anchors(
+        &self,
+        node: &GddGraphNode,
+    ) -> Result<Vec<(PointId, DVec2)>, GddArchiveError> {
+        self.check_node_edit_target(node)?;
+        let interface = self.runtime_graph().await?.into_interface()?;
+        let vector = bounded_saved_path_vector(standalone_path_modification(&interface, node)?)?;
+        Ok(vector
+            .point_domain
+            .ids()
+            .iter()
+            .copied()
+            .zip(vector.point_domain.positions().iter().copied())
+            .collect())
+    }
+
+    pub async fn move_saved_path_anchor_in_copy(
+        &self,
+        node: &GddGraphNode,
+        point: PointId,
+        delta: DVec2,
+        budget: GddArchiveBudget,
+    ) -> Result<Self, GddArchiveError> {
+        use graphite_std::{vector::misc::point_to_dvec2, vector_types::kurbo::PathSeg};
+
+        self.check_node_edit_target(node)?;
+        let mut interface = self.runtime_graph().await?.into_interface()?;
+        let original = bounded_saved_path_vector(standalone_path_modification(&interface, node)?)?;
+        let point_index = original
+            .point_domain
+            .resolve_id(point)
+            .ok_or(GddArchiveError::UnknownPathAnchor)?;
+        let position = original
+            .point_domain
+            .positions()
+            .get(point_index)
+            .copied()
+            .ok_or(GddArchiveError::InvalidPathAnchorGeometry)?;
+        let moved_position = position + delta;
+        if !moved_position.is_finite() {
+            return Err(GddArchiveError::InvalidPathAnchorGeometry);
+        }
+        if moved_position == position {
+            return Err(GddArchiveError::UnchangedGraphInput);
+        }
+        interface.vector_modify(
+            &node.local_id,
+            VectorModificationType::ApplyPointDelta { point, delta },
+        );
+        for segment in original.end_connected(point) {
+            let Some((start, _, outline)) = original.segment_points_from_id(segment) else {
+                return Err(GddArchiveError::InvalidPathAnchorGeometry);
+            };
+            if start != point
+                && let PathSeg::Quad(outline) = outline
+            {
+                // The quadratic handle is stored relative to the other endpoint.
+                let relative_position =
+                    point_to_dvec2(outline.p1) - point_to_dvec2(outline.p0) + delta;
+                if !relative_position.is_finite() {
+                    return Err(GddArchiveError::InvalidPathAnchorGeometry);
+                }
+                interface.vector_modify(
+                    &node.local_id,
+                    VectorModificationType::SetPrimaryHandle {
+                        segment,
+                        relative_position,
+                    },
+                );
+            }
+        }
+        let edited = standalone_path_modification(&interface, node)?.clone();
+        let updated = bounded_saved_path_vector(&edited)?;
+        if updated.point_domain.ids() != original.point_domain.ids()
+            || updated.segment_domain.ids() != original.segment_domain.ids()
+            || updated.segment_domain.start_point() != original.segment_domain.start_point()
+            || updated.segment_domain.end_point() != original.segment_domain.end_point()
+            || updated.point_domain.positions().get(point_index) != Some(&moved_position)
+        {
+            return Err(GddArchiveError::InvalidPathAnchorGeometry);
+        }
+        let copy = self
+            .finish_graph_input(node, interface, 1, None, budget)
+            .await?;
+        if standalone_path_modification(&copy.runtime_graph().await?.into_interface()?, node)?
+            != &edited
+        {
+            return Err(GddArchiveError::IncompleteGraphNodeEdit);
+        }
+        Ok(copy)
+    }
+
     pub async fn set_graph_artwork_text_in_copy(
         &self,
         node: &GddGraphNode,
@@ -13723,6 +13822,58 @@ fn validate_artwork_text_layout(
     .map_err(|error| GddArchiveError::GraphLayerPreviewEvaluation(error.to_string()))
 }
 
+fn standalone_path_modification<'graph>(
+    interface: &'graph NodeNetworkInterface,
+    node: &GddGraphNode,
+) -> Result<&'graph VectorModification, GddArchiveError> {
+    let unsupported = GddArchiveError::UnsupportedStandalonePath;
+    if !node.network_path.is_empty()
+        || !matches!(node.graphic_profile, Some(SavedGraphicProfile::Path))
+    {
+        return Err(unsupported);
+    }
+    let current = interface
+        .document_node(&node.local_id, &[])
+        .ok_or(GddArchiveError::UnsupportedStandalonePath)?;
+    let [source, modification] = current.inputs.as_slice() else {
+        return Err(unsupported);
+    };
+    if path_node_definition().and_then(|path| path.node_template.inputs.first()) != Some(source)
+        || !matches!(
+            checked_saved_graphic_node(current),
+            Some((_, SavedGraphicProfile::Path))
+        )
+    {
+        return Err(unsupported);
+    }
+    match modification.as_value() {
+        Some(TaggedValue::VectorModification(modification)) => Ok(modification),
+        _ => Err(unsupported),
+    }
+}
+
+fn bounded_saved_path_vector(modification: &VectorModification) -> Result<Vector, GddArchiveError> {
+    if serde_json::to_writer(
+        BoundedArchive {
+            bytes: Cursor::new(Vec::new()),
+            limit: (MAX_PREVIEW_VALUES * 256) as u64,
+        },
+        modification,
+    )
+    .is_err()
+    {
+        return Err(GddArchiveError::GraphLayerPreviewBudget);
+    }
+    let mut vector = Vector::default();
+    modification.apply(&mut vector);
+    if vector.point_domain.ids().len() + vector.segment_domain.ids().len() > MAX_PREVIEW_VALUES {
+        return Err(GddArchiveError::GraphLayerPreviewBudget);
+    }
+    crate::render::validate_vector_geometry(&vector, DAffine2::IDENTITY, DAffine2::IDENTITY)
+        .map_err(|error| GddArchiveError::GraphLayerPreviewEvaluation(error.to_string()))?;
+    Ok(vector)
+}
+
 fn validate_saved_graphic_work(
     network: &NodeNetwork,
     resources: &SavedGraphResources,
@@ -13748,25 +13899,7 @@ fn validate_saved_graphic_work(
         let Some(TaggedValue::VectorModification(modification)) = modification.as_value() else {
             continue;
         };
-        if serde_json::to_writer(
-            BoundedArchive {
-                bytes: Cursor::new(Vec::new()),
-                limit: (MAX_PREVIEW_VALUES * 256) as u64,
-            },
-            modification,
-        )
-        .is_err()
-        {
-            return Err(GddArchiveError::GraphLayerPreviewBudget);
-        }
-        let mut vector = Vector::default();
-        modification.apply(&mut vector);
-        if vector.point_domain.ids().len() + vector.segment_domain.ids().len() > MAX_PREVIEW_VALUES
-        {
-            return Err(GddArchiveError::GraphLayerPreviewBudget);
-        }
-        crate::render::validate_vector_geometry(&vector, DAffine2::IDENTITY, DAffine2::IDENTITY)
-            .map_err(|error| GddArchiveError::GraphLayerPreviewEvaluation(error.to_string()))?;
+        bounded_saved_path_vector(modification)?;
     }
     Ok(())
 }
@@ -23064,6 +23197,279 @@ mod tests {
             validate_saved_repeat_work(&graph),
             Err(GddArchiveError::GraphLayerPreviewBudget)
         ));
+    }
+
+    #[test]
+    fn at_r12_1_moves_saved_path_anchors_with_pinned_topology() {
+        use graphite_document_graph_storage::NoMetadata;
+        use graphite_resource::ResourceRegistry;
+        use graphite_std::{
+            vector::{HandleId, misc::point_to_dvec2},
+            vector_types::kurbo::{BezPath, PathSeg},
+        };
+
+        futures::executor::block_on(async {
+            let mut outline = BezPath::new();
+            outline.move_to((8., 16.));
+            outline.curve_to((20., 3.), (34., 40.), (54., 40.));
+            outline.curve_to((61., 40.), (72., 17.), (82., 12.));
+            outline.move_to((10., 72.));
+            outline.line_to((28., 70.));
+            outline.line_to((21., 95.));
+            outline.close_path();
+            outline.move_to((46., 72.));
+            outline.line_to((70., 73.));
+            outline.line_to((59., 94.));
+            outline.close_path();
+            outline.move_to((88., 55.));
+            outline.quad_to((98., 68.), (108., 54.));
+            let mut fixture = Vector::from_bezpath(outline);
+            let [first_cubic, second_cubic, ..] = fixture.segment_ids() else {
+                panic!("two open cubic segments");
+            };
+            let first_cubic = *first_cubic;
+            fixture
+                .colinear_manipulators
+                .push([HandleId::end(first_cubic), HandleId::primary(*second_cubic)]);
+            let unknown_anchor = fixture.point_domain.next_id();
+            let modification = VectorModification::create_from_vector(&fixture);
+            let open = async |wired: bool| {
+                let path_id = NodeId(2);
+                let path = path_node_definition()
+                    .expect("pinned Path")
+                    .node_template_input_override([
+                        wired.then_some(NodeInput::node(NodeId(1), 0)),
+                        Some(NodeInput::value(
+                            TaggedValue::VectorModification(Box::new(modification.clone())),
+                            false,
+                        )),
+                    ])
+                    .into_parts()
+                    .0;
+                let mut network = NodeNetwork {
+                    nodes: [(path_id, path)].into_iter().collect(),
+                    exports: vec![NodeInput::node(path_id, 0)],
+                    ..Default::default()
+                };
+                if wired {
+                    network.nodes.insert(
+                        NodeId(1),
+                        resolve_proto_node_type(rectangle::IDENTIFIER)
+                            .expect("pinned Rectangle source")
+                            .default_node_template()
+                            .into_parts()
+                            .0,
+                    );
+                }
+                let mut document = document();
+                let storage = HashMapResourceStorage::new();
+                document
+                    .commit_from_runtime(&network, &NoMetadata, &ResourceRegistry::new(), &storage)
+                    .expect("save exact Path input");
+                let archive: Arc<[u8]> = document
+                    .export_to_bytes(ExportFormat::Zip, ExportOptions::default(), &storage, None)
+                    .await
+                    .expect("Path ZIP")
+                    .into();
+                open_gdd_zip(&archive, budget())
+                    .await
+                    .expect("import Path")
+                    .into_inspected()
+            };
+            let node = async |archive: &InspectedGddV1| {
+                archive
+                    .graph_nodes()
+                    .await
+                    .expect("saved graph")
+                    .into_iter()
+                    .find(|node| matches!(node.graphic_profile, Some(SavedGraphicProfile::Path)))
+                    .expect("saved Path node")
+            };
+            let vector = async |archive: &InspectedGddV1| {
+                let interface = archive
+                    .runtime_graph()
+                    .await
+                    .expect("Path graph")
+                    .into_interface()
+                    .expect("Path storage interface");
+                bounded_saved_path_vector(
+                    standalone_path_modification(&interface, &node(archive).await)
+                        .expect("exact standalone Path"),
+                )
+                .expect("valid materialized vector")
+            };
+            let original = open(false).await;
+            let original_bytes = original.folder_files().expect("source bytes");
+            let path = node(&original).await;
+            let initial = vector(&original).await;
+            let anchors = original
+                .saved_path_anchors(&path)
+                .await
+                .expect("pinned anchors");
+            let (anchor, start) = anchors
+                .iter()
+                .copied()
+                .find(|(_, position)| *position == DVec2::new(54., 40.))
+                .expect("shared cubic anchor");
+            let delta = DVec2::new(9., -6.);
+            let changed = original
+                .move_saved_path_anchor_in_copy(&path, anchor, delta, budget())
+                .await
+                .expect("move one anchor in one graph edit");
+            assert_eq!(changed.history_len(), original.history_len() + 1);
+            let updated = vector(&changed).await;
+            let changed_path = node(&changed).await;
+            assert_eq!(changed_path.storage_id(), path.storage_id());
+            let updated_anchors = changed
+                .saved_path_anchors(&changed_path)
+                .await
+                .expect("updated anchors");
+            for ((original_id, original_position), (updated_id, updated_position)) in
+                anchors.into_iter().zip(&updated_anchors)
+            {
+                assert_eq!(original_id, *updated_id);
+                assert_eq!(
+                    *updated_position,
+                    if original_id == anchor {
+                        start + delta
+                    } else {
+                        original_position
+                    }
+                );
+            }
+            assert_eq!(initial.segment_ids(), updated.segment_ids());
+            assert_eq!(
+                initial.segment_domain.start_point(),
+                updated.segment_domain.start_point()
+            );
+            assert_eq!(
+                initial.segment_domain.end_point(),
+                updated.segment_domain.end_point()
+            );
+            assert_eq!(initial.colinear_manipulators, updated.colinear_manipulators);
+            let Some(PathSeg::Cubic(before)) = initial.segment_from_id(first_cubic) else {
+                panic!("initial cubic");
+            };
+            let Some(PathSeg::Cubic(after)) = updated.segment_from_id(first_cubic) else {
+                panic!("edited cubic");
+            };
+            assert_eq!(after.p0, before.p0);
+            assert_eq!(after.p1, before.p1);
+            assert_eq!(point_to_dvec2(after.p2), point_to_dvec2(before.p2) + delta);
+            assert_eq!(point_to_dvec2(after.p3), point_to_dvec2(before.p3) + delta);
+
+            let (closed_anchor, closed_position) = updated_anchors
+                .iter()
+                .copied()
+                .find(|(_, position)| *position == DVec2::new(28., 70.))
+                .expect("anchor on the first closed subpath");
+            let second = changed
+                .move_saved_path_anchor_in_copy(&changed_path, closed_anchor, delta, budget())
+                .await
+                .expect("move the closed subpath anchor");
+            assert_eq!(second.history_len(), changed.history_len() + 1);
+            let second_vector = vector(&second).await;
+            assert_eq!(
+                second_vector.point_domain.position_from_id(closed_anchor),
+                Some(closed_position + delta)
+            );
+            assert_eq!(second_vector.segment_ids(), updated.segment_ids());
+            let undone = second
+                .move_history_in_copy(GddHistoryDirection::Undo, budget())
+                .await
+                .expect("one undo");
+            assert_eq!(vector(&undone).await, updated);
+            let redone = undone
+                .move_history_in_copy(GddHistoryDirection::Redo, budget())
+                .await
+                .expect("one redo");
+            assert_eq!(vector(&redone).await, second_vector);
+            let folder = undone
+                .folder_files()
+                .expect("saved Path files")
+                .into_iter()
+                .map(|(path, bytes)| (path.to_string_lossy().into_owned(), bytes))
+                .collect();
+            let reopened = inspect_gdd_folder_files(folder, budget())
+                .await
+                .expect("reopen saved Path");
+            assert_eq!(vector(&reopened).await, updated);
+            let reopened_path = node(&reopened).await;
+            assert_eq!(reopened_path.storage_id(), path.storage_id());
+
+            let quadratic = *initial.segment_ids().last().expect("quadratic segment");
+            let (_, last, PathSeg::Quad(quad)) = initial
+                .segment_points_from_id(quadratic)
+                .expect("saved quadratic")
+            else {
+                panic!("last segment is quadratic");
+            };
+            let moved_quadratic = reopened
+                .move_saved_path_anchor_in_copy(&reopened_path, last, delta, budget())
+                .await
+                .expect("move quadratic end after reopening");
+            let quadratic_vector = vector(&moved_quadratic).await;
+            assert_eq!(
+                quadratic_vector.point_domain.position_from_id(anchor),
+                Some(start + delta)
+            );
+            let Some(PathSeg::Quad(updated_quad)) = quadratic_vector.segment_from_id(quadratic)
+            else {
+                panic!("edited quadratic");
+            };
+            assert_eq!(updated_quad.p0, quad.p0);
+            assert_eq!(
+                point_to_dvec2(updated_quad.p1),
+                point_to_dvec2(quad.p1) + delta
+            );
+            assert_eq!(
+                point_to_dvec2(updated_quad.p2),
+                point_to_dvec2(quad.p2) + delta
+            );
+
+            assert!(matches!(
+                changed
+                    .move_saved_path_anchor_in_copy(&path, anchor, delta, budget())
+                    .await,
+                Err(GddArchiveError::StaleGraphNode)
+            ));
+            assert!(matches!(
+                original
+                    .move_saved_path_anchor_in_copy(&path, unknown_anchor, delta, budget())
+                    .await,
+                Err(GddArchiveError::UnknownPathAnchor)
+            ));
+            assert!(matches!(
+                original
+                    .move_saved_path_anchor_in_copy(&path, anchor, DVec2::ZERO, budget())
+                    .await,
+                Err(GddArchiveError::UnchangedGraphInput)
+            ));
+            assert!(matches!(
+                original
+                    .move_saved_path_anchor_in_copy(
+                        &path,
+                        anchor,
+                        DVec2::new(f64::NAN, 0.),
+                        budget()
+                    )
+                    .await,
+                Err(GddArchiveError::InvalidPathAnchorGeometry)
+            ));
+            let wired = open(true).await;
+            assert!(matches!(
+                wired
+                    .move_saved_path_anchor_in_copy(&node(&wired).await, anchor, delta, budget())
+                    .await,
+                Err(GddArchiveError::UnsupportedStandalonePath)
+            ));
+            assert_eq!(
+                original
+                    .folder_files()
+                    .expect("source after editing copies"),
+                original_bytes
+            );
+        });
     }
 
     #[test]
