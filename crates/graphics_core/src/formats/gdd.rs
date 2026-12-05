@@ -316,6 +316,8 @@ pub enum GddArchiveError {
     UnknownPathAnchor,
     #[error("Select a visible handle on the saved Graphite Path.")]
     UnsupportedCanvasPathHandle,
+    #[error("Select a saved Graphite Path point that joins two segments.")]
+    UnsupportedCanvasPathBreak,
     #[error("The source Graphite Path tool could not initialize its native environment.")]
     SourcePathToolUnavailable,
     #[error("This Graphite Path point movement would produce invalid geometry.")]
@@ -1001,6 +1003,23 @@ fn path_handle_gesture_input(
         return Err(GddArchiveError::UnsupportedCanvasPathHandle);
     };
     Ok(modification)
+}
+
+pub struct GddCanvasPathBreak {
+    snapshot: Arc<()>,
+    storage_id: StorageNodeId,
+    source_vector: Vector,
+    anchor: PointId,
+    duplicate: PointId,
+    modifications: Vec<VectorModificationType>,
+}
+
+impl GddCanvasPathBreak {
+    fn matches_node(&self, node: &GddGraphNode) -> bool {
+        Arc::ptr_eq(&self.snapshot, &node.snapshot)
+            && node.network_path.is_empty()
+            && self.storage_id == node.storage_id
+    }
 }
 
 pub struct GddCanvasPathHandleMarker {
@@ -6641,6 +6660,105 @@ impl InspectedGddV1 {
         Ok(gesture)
     }
 
+    pub fn prepare_canvas_path_break(
+        &self,
+        document: &DocumentMessageHandler,
+        selection: &GddCanvasArtworkHit,
+        point: ManipulatorPointId,
+    ) -> Result<GddCanvasPathBreak, GddArchiveError> {
+        let (layer, path) = self
+            .canvas_path_layer(document, selection)
+            .ok_or(GddArchiveError::UnsupportedCanvasPathBreak)?;
+        let interface = &document.network_interface;
+        let current = interface
+            .compute_modified_vector(layer)
+            .ok_or(GddArchiveError::UnsupportedCanvasPathBreak)?;
+        let anchor = point
+            .get_anchor(&current)
+            .ok_or(GddArchiveError::UnknownPathAnchor)?;
+        let position = current
+            .point_domain
+            .position_from_id(anchor)
+            .ok_or(GddArchiveError::UnknownPathAnchor)?;
+        if current.connected_count(anchor) != 2 {
+            return Err(GddArchiveError::UnsupportedCanvasPathBreak);
+        }
+        let source_vector = document
+            .metadata()
+            .vector_modify
+            .get(&path)
+            .ok_or(GddArchiveError::UnsupportedCanvasPathBreak)?;
+        let storage_id = StorageMetadataView::new(interface)
+            .storage_node_id(&[], path)
+            .ok_or(GddArchiveError::StaleGraphNode)?;
+
+        let mut shape = ShapeState::default();
+        shape.set_selected_layers(vec![layer]);
+        shape.select_point_by_layer_and_id(point, layer);
+        let mut responses = VecDeque::new();
+        shape.break_path_at_selected_point(document, &mut responses);
+
+        let mut duplicate = None;
+        let mut moved_endpoint = false;
+        let mut modifications = Vec::new();
+        for response in responses {
+            let modification = match response {
+                Message::Portfolio(PortfolioMessage::Document(DocumentMessage::AddTransaction)) => {
+                    continue;
+                }
+                Message::Portfolio(PortfolioMessage::Document(
+                    DocumentMessage::GraphOperation(GraphOperationMessage::Vector {
+                        layer: target,
+                        modification_type,
+                    }),
+                )) if target == layer => modification_type,
+                _ => return Err(GddArchiveError::UnsupportedCanvasPathBreak),
+            };
+            match modification {
+                VectorModificationType::SetG1Continuous {
+                    handles,
+                    enabled: false,
+                } if handles.iter().any(|handle| {
+                    handle.to_manipulator_point().get_anchor(&current) == Some(anchor)
+                }) => {}
+                VectorModificationType::InsertPoint { id, position: copy }
+                    if duplicate.is_none()
+                        && copy == position
+                        && !current.point_domain.ids().contains(&id) =>
+                {
+                    duplicate = Some(id);
+                }
+                VectorModificationType::SetStartPoint { segment, id }
+                    if !moved_endpoint
+                        && duplicate == Some(id)
+                        && current.segment_start_from_id(segment) == Some(anchor) =>
+                {
+                    moved_endpoint = true;
+                }
+                VectorModificationType::SetEndPoint { segment, id }
+                    if !moved_endpoint
+                        && duplicate == Some(id)
+                        && current.segment_end_from_id(segment) == Some(anchor) =>
+                {
+                    moved_endpoint = true;
+                }
+                _ => return Err(GddArchiveError::UnsupportedCanvasPathBreak),
+            }
+            modifications.push(modification);
+        }
+        let duplicate = duplicate
+            .filter(|_| moved_endpoint)
+            .ok_or(GddArchiveError::UnsupportedCanvasPathBreak)?;
+        Ok(GddCanvasPathBreak {
+            snapshot: self.snapshot.clone(),
+            storage_id,
+            source_vector: source_vector.clone(),
+            anchor,
+            duplicate,
+            modifications,
+        })
+    }
+
     pub fn alternate_canvas_path_handle(
         &self,
         document: &DocumentMessageHandler,
@@ -8127,6 +8245,43 @@ impl InspectedGddV1 {
             budget,
         )
         .await
+    }
+
+    pub async fn break_canvas_path_in_copy(
+        &self,
+        edit: &GddCanvasPathBreak,
+        budget: GddArchiveBudget,
+    ) -> Result<Self, GddArchiveError> {
+        if !Arc::ptr_eq(&self.snapshot, &edit.snapshot) {
+            return Err(GddArchiveError::StaleGraphNode);
+        }
+        let node = self
+            .graph_nodes()
+            .await?
+            .into_iter()
+            .find(|node| edit.matches_node(node))
+            .ok_or(GddArchiveError::StaleGraphNode)?;
+        self.check_node_edit_target(&node)?;
+        let mut interface = self.runtime_graph().await?.into_interface()?;
+        let (_, original) = saved_path_inputs(&interface, &node)?;
+        let before = apply_bounded_path_modification(original, edit.source_vector.clone())?;
+        for modification in &edit.modifications {
+            interface.vector_modify(&node.local_id, modification.clone());
+        }
+        let (_, changed) = saved_path_inputs(&interface, &node)?;
+        let changed = changed.clone();
+        let after = apply_bounded_path_modification(&changed, edit.source_vector.clone())?;
+        if !path_break_preserves_vector(&before, &after, edit.anchor, edit.duplicate) {
+            return Err(GddArchiveError::UnsupportedCanvasPathBreak);
+        }
+        let copy = self
+            .finish_graph_input(&node, interface, 1, None, budget)
+            .await?;
+        let reloaded = copy.runtime_graph().await?.into_interface()?;
+        if saved_path_inputs(&reloaded, &node)?.1 != &changed {
+            return Err(GddArchiveError::IncompleteGraphNodeEdit);
+        }
+        Ok(copy)
     }
 
     pub async fn move_canvas_path_handle_in_copy(
@@ -14883,6 +15038,38 @@ fn apply_path_anchor_movement(
     Ok(edited)
 }
 
+fn path_break_preserves_vector(
+    before: &Vector,
+    after: &Vector,
+    anchor: PointId,
+    duplicate: PointId,
+) -> bool {
+    if before.point_domain.ids().len().checked_add(1) != Some(after.point_domain.ids().len())
+        || before.point_domain.position_from_id(anchor)
+            != after.point_domain.position_from_id(duplicate)
+        || before.connected_count(anchor) != 2
+        || after.connected_count(anchor) != 1
+        || after.connected_count(duplicate) != 1
+        || before.segment_domain.ids() != after.segment_domain.ids()
+        || before.segment_domain.handles() != after.segment_domain.handles()
+    {
+        return false;
+    }
+
+    let preserved_points = before
+        .point_domain
+        .ids()
+        .iter()
+        .zip(before.point_domain.positions())
+        .all(|(&id, &position)| after.point_domain.position_from_id(id) == Some(position));
+    let normalize = |id| if id == duplicate { anchor } else { id };
+    preserved_points
+        && before.segment_iter().zip(after.segment_iter()).all(
+            |((_, _, before_start, before_end), (_, _, after_start, after_end))| {
+                before_start == normalize(after_start) && before_end == normalize(after_end)
+            },
+        )
+}
 fn snap_path_handle_angle(
     point: ManipulatorPointId,
     vector: &Vector,

@@ -106,6 +106,8 @@ actions!(
         CancelCanvasPathAnchorDrag,
         /// Swaps the active Path handle selection to its opposing handle.
         SwapCanvasPathHandle,
+        /// Breaks the saved Path at the selected anchor.
+        BreakCanvasPath,
         /// Toggles snapping for the active Graphite Canvas.
         ToggleCanvasSnapping,
         /// Toggles the document grid for the active Graphite Canvas.
@@ -131,6 +133,16 @@ pub(crate) fn init(cx: &mut App) {
             Some("GraphiteCanvasPathAnchorDrag"),
         ),
         gpui::KeyBinding::new("tab", SwapCanvasPathHandle, Some("GraphiteCanvasPathTool")),
+        gpui::KeyBinding::new(
+            "shift-backspace",
+            BreakCanvasPath,
+            Some("GraphiteCanvasPathTool"),
+        ),
+        gpui::KeyBinding::new(
+            "shift-delete",
+            BreakCanvasPath,
+            Some("GraphiteCanvasPathTool"),
+        ),
     ]);
     cx.observe_new(|workspace: &mut Workspace, _, _cx| {
         workspace.register_action(|workspace, _: &OpenGraphiteFolder, window, cx| {
@@ -4809,6 +4821,38 @@ impl GraphiteDocumentItem {
         };
         tool.selected = Some(next);
         cx.notify();
+        true
+    }
+
+    fn break_scene_path(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(point) = self
+            .scene_canvas
+            .as_ref()
+            .and_then(|canvas| canvas.path_tool.as_ref())
+            .filter(|tool| tool.drag.is_none())
+            .and_then(|tool| tool.selected)
+        else {
+            return false;
+        };
+        let Some((archive, document, artwork)) = self.scene_path_context(cx) else {
+            return false;
+        };
+        let edit = archive.prepare_canvas_path_break(document, &artwork, point);
+        let model = self.model.read(cx);
+        let Some(archive) = model.gdd_contents().cloned() else {
+            return false;
+        };
+        let revision = model.revision.clone();
+        self.stage_working_snapshot(
+            revision,
+            async move {
+                archive
+                    .break_canvas_path_in_copy(&edit?, ARCHIVE_BUDGET)
+                    .await
+            },
+            window,
+            cx,
+        );
         true
     }
 
@@ -14516,6 +14560,13 @@ impl Render for GraphiteDocumentItem {
             )
             .on_action(cx.listener(|item, _: &SwapCanvasPathHandle, _, cx| {
                 if item.swap_scene_path_handle(cx) {
+                    cx.stop_propagation();
+                } else {
+                    cx.propagate();
+                }
+            }))
+            .on_action(cx.listener(|item, _: &BreakCanvasPath, window, cx| {
+                if item.break_scene_path(window, cx) {
                     cx.stop_propagation();
                 } else {
                     cx.propagate();
@@ -32805,6 +32856,204 @@ mod tests {
                 .collect::<Vec<_>>(),
             equidistant_handles
         );
+        assert_eq!(
+            filesystem.load_bytes(&source).await.expect("original ZIP"),
+            original.as_ref()
+        );
+    }
+
+    #[gpui::test]
+    async fn at_gra_path_010_2_workspace_breaks_and_reopens_the_selected_path(
+        cx: &mut TestAppContext,
+    ) {
+        let SavedVectorFixture {
+            original,
+            origin,
+            curve_to_artboard,
+            ..
+        } = saved_vector_fixture_with_full_path(None, None, true).await;
+        let (workspace, window) = native_workspace(cx).await;
+        window.simulate_resize(gpui::size(px(1400.), px(1050.)));
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let source = PathBuf::from("/project/break-source-path.gdd.zip");
+        filesystem
+            .write(&source, &original)
+            .await
+            .expect("save source ZIP");
+        let item = workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(source.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open source Path")
+            .downcast::<GraphiteDocumentItem>()
+            .expect("Graphite document");
+        paint(window);
+        click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+        assert!(
+            window
+                .debug_bounds("GRAPHITE-GDD-CANVAS-PATH-POINTS")
+                .is_none()
+        );
+        click(window, "GRAPHITE-GDD-CANVAS-BACK");
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+        let pane = window
+            .debug_bounds("GRAPHITE-GDD-DOCUMENT-CANVAS")
+            .expect("Canvas pane");
+        let curve_point = origin + curve_to_artboard.transform_point2(DVec2::new(35., 30.));
+        let pane_point = item.read_with(window, |item, _| {
+            let canvas = item.scene_canvas.as_ref().expect("Canvas");
+            canvas
+                .navigation
+                .expect("scene camera")
+                .document_to_pane(canvas.target.expect("Canvas target").logical_size())
+                .transform_point2(curve_point)
+        });
+        let pick = |window: &mut gpui::VisualTestContext, position: DVec2| {
+            click_graph_point(
+                window,
+                pane.origin + gpui::point(px(position.x as f32), px(position.y as f32)),
+                gpui::MouseButton::Left,
+                Default::default(),
+            );
+        };
+        pick(window, pane_point);
+        click(window, "GRAPHITE-GDD-CANVAS-PATH-POINTS");
+        let saved_vector = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, cx| {
+                let (_, document, artwork) =
+                    item.scene_path_context(cx).expect("selected source Path");
+                selected_f_path_vector(document, &artwork)
+            })
+        };
+        let before = saved_vector(window);
+        assert_f_path_fixture(&before);
+        let [endpoint, joining, ..] = before.point_domain.ids() else {
+            panic!("open cubic contour");
+        };
+        let (endpoint_pos, joining_pos) = item.read_with(window, |item, cx| {
+            let (archive, document, artwork) =
+                item.scene_path_context(cx).expect("selected source Path");
+            let anchors = archive
+                .canvas_path_anchor_positions(document, &artwork)
+                .expect("source anchor markers");
+            let position = |target| {
+                anchors
+                    .iter()
+                    .find(|(id, _)| id == target)
+                    .expect("visible anchor")
+                    .1
+            };
+            (position(endpoint), position(joining))
+        });
+        let baseline = item.read_with(window, |item, cx| {
+            let model = item.model.read(cx);
+            (
+                model.revision.clone(),
+                model.gdd_contents().expect("source archive").history_len(),
+            )
+        });
+        pick(window, endpoint_pos);
+        window.simulate_keystrokes("shift-backspace");
+        window.run_until_parked();
+        paint(window);
+        assert_eq!(saved_vector(window), before);
+        item.read_with(window, |item, cx| {
+            assert!(Arc::ptr_eq(&item.model.read(cx).revision, &baseline.0));
+            assert!(!item.is_dirty(cx));
+        });
+
+        pick(window, joining_pos);
+        window.simulate_keystrokes("shift-backspace");
+        window.run_until_parked();
+        paint(window);
+        let broken = saved_vector(window);
+        assert_eq!(
+            broken.point_domain.ids().len(),
+            before.point_domain.ids().len() + 1
+        );
+        assert_eq!(broken.segment_domain.ids(), before.segment_domain.ids());
+        assert_eq!(
+            broken.segment_domain.handles(),
+            before.segment_domain.handles()
+        );
+        let duplicate = *broken
+            .point_domain
+            .ids()
+            .iter()
+            .find(|id| !before.point_domain.ids().contains(id))
+            .expect("new endpoint identity");
+        assert_eq!(
+            broken.point_domain.position_from_id(duplicate),
+            before.point_domain.position_from_id(*joining)
+        );
+        assert_eq!(broken.connected_count(*joining), 1);
+        assert_eq!(broken.connected_count(duplicate), 1);
+        assert_eq!(
+            broken
+                .build_stroke_path_iter()
+                .filter(|(_, closed)| !closed)
+                .count(),
+            3
+        );
+        assert_eq!(
+            broken
+                .build_stroke_path_iter()
+                .filter(|(_, closed)| *closed)
+                .count(),
+            1
+        );
+        let (target, camera, mode, layer_path) = item.read_with(window, |item, cx| {
+            assert_eq!(
+                item.model
+                    .read(cx)
+                    .gdd_contents()
+                    .expect("edited archive")
+                    .history_len(),
+                baseline.1 + 1
+            );
+            assert!(item.is_dirty(cx));
+            let canvas = item.scene_canvas.as_ref().expect("edited Canvas");
+            (
+                canvas.target.expect("viewport"),
+                canvas.navigation.expect("camera").camera,
+                item.canvas_render_mode.clone(),
+                canvas
+                    .path_tool
+                    .as_ref()
+                    .expect("Path tool")
+                    .layer_path
+                    .clone(),
+            )
+        });
+        window.dispatch_action(editor::actions::Undo);
+        window.run_until_parked();
+        paint(window);
+        assert_eq!(saved_vector(window), before);
+        window.dispatch_action(editor::actions::Redo);
+        window.run_until_parked();
+        paint(window);
+        assert_eq!(saved_vector(window), broken);
+        click(window, "GRAPHITE-GDD-CANVAS-BACK");
+        let destination = PathBuf::from("/project/broken-source-path.gdd");
+        click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+        window.simulate_new_path_selection(|_| Some(destination.clone()));
+        window.run_until_parked();
+        let reopened = read_graphite_folder(filesystem.as_ref(), &destination)
+            .await
+            .expect("reopen edited folder");
+        let output = reopened
+            .render_document_canvas(mode.target(target), Some(camera))
+            .await
+            .expect("render reopened curve");
+        let document = output.snapping_document.expect("reopened Path monitor");
+        let artwork = reopened
+            .restore_canvas_artwork_selection(&document, &layer_path)
+            .expect("same saved layer");
+        assert_eq!(selected_f_path_vector(&document, &artwork), broken);
         assert_eq!(
             filesystem.load_bytes(&source).await.expect("original ZIP"),
             original.as_ref()
