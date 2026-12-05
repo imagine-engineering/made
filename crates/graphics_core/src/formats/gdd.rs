@@ -8705,6 +8705,130 @@ impl InspectedGddV1 {
         Ok(copy)
     }
 
+    pub async fn create_brush_layer_in_copy(
+        &self,
+        selection: &[GddGraphNode],
+        style: crate::evaluate::BasicBrushStyle,
+        stroke: Stroke,
+        budget: GddArchiveBudget,
+    ) -> Result<(Self, Vec<StorageNodeId>), GddArchiveError> {
+        use graphite_editor::messages::prelude::GraphOperationMessage;
+
+        if self.hot_log_len() != 0 {
+            return Err(GddArchiveError::PendingGraphEdits);
+        }
+        if stroke.is_empty() {
+            return Err(GddArchiveError::EmptyBrushStroke);
+        }
+        crate::raster::validate_brush_stroke_samples(
+            std::iter::once(&stroke),
+            SAVED_BRUSH_STROKE_BUDGET,
+        )?;
+        if !style.diameter.is_finite()
+            || style.diameter < 1.
+            || !(0. ..=100.).contains(&style.hardness)
+            || !(1. ..=100.).contains(&style.flow)
+            || !style
+                .color
+                .to_gamma_srgb_channels()
+                .into_iter()
+                .all(f32::is_finite)
+        {
+            return Err(crate::raster::BrushStrokesError::InvalidStyle.into());
+        }
+
+        let mut document = self.canvas_snapping_defaults();
+        document.network_interface = self.runtime_graph().await?.into_interface()?;
+        let interface = &mut document.network_interface;
+        load_root_layer_structure(interface)?;
+        let selected = if selection.is_empty() {
+            Vec::new()
+        } else {
+            self.validate_layer_order_selection(&document, selection)?
+        };
+        document
+            .network_interface
+            .selected_nodes_mut(&[])
+            .ok_or(GddArchiveError::InvalidRootLayerGraph)?
+            .set_selected_nodes(selected);
+        let parent = document.new_layer_parent(true);
+        let [layer_id, brush_id, group_id, strokes_id] = std::array::from_fn(|_| NodeId::new());
+        let ids = [layer_id, brush_id, group_id, strokes_id];
+        if ids.into_iter().collect::<BTreeSet<_>>().len() != ids.len()
+            || ids.iter().any(|id| {
+                matches!(id, NodeId(0) | NodeId(u64::MAX))
+                    || document.network_interface.document_node(id, &[]).is_some()
+            })
+        {
+            return Err(GddArchiveError::GraphNodeIdentityCollision);
+        }
+
+        let mut brush = resolve_proto_node_type(basic_brush::IDENTIFIER)
+            .ok_or(GddArchiveError::UnsupportedBrushStrokeInput)?
+            .node_template_input_override([
+                None,
+                Some(NodeInput::value(
+                    TaggedValue::BrushCache(graphite_std::brush::BrushCache::default()),
+                    false,
+                )),
+            ]);
+        brush.normalize_stored_types();
+        self.finish_layer_structure_edit(
+            &mut document,
+            |document| {
+                let interface = &mut document.network_interface;
+                if interface.document_network().exports.is_empty() {
+                    interface.add_export(TaggedValue::None, -1, "", &[]);
+                }
+                let mut commands = VecDeque::new();
+                let layer =
+                    ModifyInputsContext::new(interface, &mut commands).create_layer(layer_id);
+                if interface.insert_node(brush_id, brush, &[]).is_some() {
+                    return Err(GddArchiveError::GraphNodeIdentityCollision);
+                }
+                let content = InputConnector::layer_secondary_input(layer_id);
+                interface.set_input(&content, NodeInput::node(brush_id, 0), &[]);
+                move_source_layer(interface, layer, parent, 0)?;
+
+                plan_document_layer_command(
+                    document,
+                    GraphOperationMessage::NewBrushGroupLayer {
+                        id: group_id,
+                        strokes_node_id: strokes_id,
+                        parent: layer,
+                        insert_index: 0,
+                        color: style.color,
+                        diameter: style.diameter,
+                        hardness: style.hardness,
+                        flow: style.flow,
+                    }
+                    .into(),
+                    &mut commands,
+                );
+                apply_document_layer_commands(document, commands)?;
+                let interface = &mut document.network_interface;
+                let strokes_node = interface
+                    .document_node(&strokes_id, &[])
+                    .ok_or(GddArchiveError::IncompleteGraphNodeEdit)?;
+                let input = appended_brush_stroke_input(strokes_node, stroke)?;
+                let connector =
+                    InputConnector::node_at_index(strokes_id, brush_strokes::StrokesInput::INDEX);
+                interface.set_input(&connector, input.clone(), &[]);
+                if interface.input_from_connector(&connector, &[]) != Some(&input) {
+                    return Err(GddArchiveError::IncompleteGraphNodeEdit);
+                }
+                interface
+                    .selected_nodes_mut(&[])
+                    .ok_or(GddArchiveError::InvalidRootLayerGraph)?
+                    .set_selected_nodes(vec![group_id]);
+                Ok(())
+            },
+            budget,
+            GddArchiveError::UnchangedLayerStructure,
+        )
+        .await
+    }
+
     pub async fn append_brush_stroke_in_copy(
         &self,
         node: &GddGraphNode,
@@ -10945,6 +11069,20 @@ fn apply_document_layer_commands(
                 let mut refresh = VecDeque::new();
                 let layer = ModifyInputsContext::new(interface, &mut refresh).create_layer(id);
                 move_source_layer(interface, layer, parent, insert_index)?;
+            }
+            DocumentMessage::GraphOperation(GraphOperationMessage::SetUpstreamToChain {
+                layer,
+            }) => {
+                let interface = &mut document.network_interface;
+                let Some(OutputConnector::Node { node_id, .. }) = interface
+                    .upstream_output_connector(
+                        &InputConnector::layer_secondary_input(layer.to_node()),
+                        &[],
+                    )
+                else {
+                    return Err(GddArchiveError::IncompleteGraphNodeEdit);
+                };
+                interface.force_set_upstream_to_chain(&node_id, &[]);
             }
             DocumentMessage::GraphOperation(GraphOperationMessage::NewInterpolationLayer {
                 id,
@@ -19505,6 +19643,206 @@ mod tests {
         });
     }
 
+    async fn brush_creation_artboard() -> InspectedGddV1 {
+        let document = create_gdd_folder(621, 198, "Brush study".into(), budget())
+            .await
+            .expect("new Graphics document")
+            .insert_root_catalog_node_in_copy(ARTBOARD_NODE_IDENTIFIER, [2, 0], budget())
+            .await
+            .expect("pinned Artboard");
+        let nodes = document.graph_nodes().await.expect("source Artboard");
+        let artboard = nodes
+            .iter()
+            .find(|node| node.can_set_document_artboard())
+            .expect("document Artboard");
+        document
+            .set_document_artboard_in_copy(artboard, budget())
+            .await
+            .expect("connected Artboard")
+    }
+
+    #[test]
+    fn at_gra_raster_003_1_creates_a_pinned_brush_layer_with_one_stroke_history_step() {
+        use crate::evaluate::BasicBrushStyle;
+        use graphite_std::brush::Channel;
+
+        futures::executor::block_on(async {
+            let document = brush_creation_artboard().await;
+            let original = document
+                .export_archive(ArchiveFormat::Zip, budget().max_archive_bytes)
+                .expect("original Artboard ZIP");
+            let style = BasicBrushStyle {
+                color: Color::BLACK,
+                diameter: graphite_editor::consts::BRUSH_SIZE_DEFAULT,
+                hardness: graphite_editor::consts::BRUSH_HARDNESS_DEFAULT,
+                flow: graphite_editor::consts::BRUSH_FLOW_DEFAULT,
+            };
+            let stroke = Stroke {
+                position: vec![DVec2::new(10., 12.), DVec2::new(16., 15.)],
+                pressure: Channel::Samples(vec![0.31, 0.88]),
+                time: Channel::Samples(vec![0., 0.14]),
+                seed: 53,
+                ..Stroke::default()
+            };
+            let (painted, selection) = document
+                .create_brush_layer_in_copy(&[], style, stroke.clone(), budget())
+                .await
+                .expect("one action creates the Brush layer and stroke group");
+            assert_eq!(
+                painted
+                    .document
+                    .session()
+                    .history()
+                    .skip(document.history_len())
+                    .filter(|delta| delta.is_interaction_end())
+                    .count(),
+                1,
+            );
+            let zip: Arc<[u8]> = painted
+                .export_archive(ArchiveFormat::Zip, budget().max_archive_bytes)
+                .expect("painted ZIP")
+                .into();
+            let reopened = open_gdd_zip(&zip, budget())
+                .await
+                .expect("reopened Brush GDD");
+            let graph = reopened.runtime_graph().await.expect("saved Brush graph");
+            let brush = graph
+                .network
+                .nodes
+                .values()
+                .find(|node| {
+                    matches!(
+                        checked_saved_graphic_node(node),
+                        Some((_, SavedGraphicProfile::BasicBrush))
+                    )
+                })
+                .expect("pinned Basic Brush");
+            let [(strokes_id, data)] = saved_gpu_brush_sources(&graph.network, brush, &mut 64)
+                .expect("pinned source brush branch")
+                .try_into()
+                .expect("one source stroke group");
+            let (strokes, saved_style) =
+                saved_brush_strokes_inputs(data).expect("typed source stroke and style");
+            assert_eq!(strokes, std::slice::from_ref(&stroke));
+            assert_eq!(saved_style.color, style.color);
+            assert_eq!(saved_style.diameter, style.diameter);
+            assert_eq!(saved_style.hardness, style.hardness);
+            assert_eq!(saved_style.flow, style.flow);
+
+            let picked = graph
+                .nodes
+                .iter()
+                .find(|node| selection.contains(&node.storage_id))
+                .expect("selected source group")
+                .local_id;
+            let mut interface = graph.into_interface().expect("painted root hierarchy");
+            load_root_layer_structure(&mut interface).expect("valid Brush layer tree");
+            let group = LayerNodeIdentifier::new(picked, &interface);
+            let content = InputConnector::layer_secondary_input(picked);
+            assert_eq!(
+                interface
+                    .input_from_connector(&content, &[])
+                    .and_then(NodeInput::as_node),
+                Some(strokes_id)
+            );
+            let brush_parent = group
+                .parent(interface.document_metadata())
+                .expect("Brush layer");
+            let artboard = brush_parent
+                .parent(interface.document_metadata())
+                .expect("inside original Artboard");
+            assert!(interface.is_artboard(&artboard.to_node(), &[]));
+
+            let undone = reopened
+                .move_history_in_copy(GddHistoryDirection::Undo, budget())
+                .await
+                .expect("undo the entire stroke");
+            assert!(
+                undone
+                    .document
+                    .registry()
+                    .value_equal(document.document.registry())
+            );
+            let redone = undone
+                .move_history_in_copy(GddHistoryDirection::Redo, budget())
+                .await
+                .expect("restore the original stroke graph");
+            assert!(
+                redone
+                    .document
+                    .registry()
+                    .value_equal(reopened.document.registry())
+            );
+            assert_eq!(
+                document
+                    .export_archive(ArchiveFormat::Zip, budget().max_archive_bytes)
+                    .expect("unchanged original"),
+                original,
+            );
+
+            let nodes = document.graph_nodes().await.expect("source Artboard graph");
+            let board = nodes
+                .iter()
+                .find(|node| node.local_id == artboard.to_node())
+                .expect("original Artboard layer");
+            let locked = document
+                .edit_root_layer_in_copy(board, GddRootLayerChange::Locked(true), budget())
+                .await
+                .expect("lock the parent");
+            assert!(matches!(
+                locked
+                    .create_brush_layer_in_copy(&[], style, stroke.clone(), budget())
+                    .await,
+                Err(GddArchiveError::LockedLayerStructure)
+            ));
+            assert!(matches!(
+                document
+                    .create_brush_layer_in_copy(&[], style, Stroke::default(), budget())
+                    .await,
+                Err(GddArchiveError::EmptyBrushStroke)
+            ));
+            assert!(matches!(
+                document
+                    .create_brush_layer_in_copy(
+                        &[],
+                        BasicBrushStyle {
+                            diameter: f64::NAN,
+                            ..style
+                        },
+                        stroke,
+                        budget(),
+                    )
+                    .await,
+                Err(GddArchiveError::InvalidBrushStroke(
+                    crate::raster::BrushStrokesError::InvalidStyle
+                ))
+            ));
+
+            let blank = create_gdd_folder(621, 199, "Blank Brush study".into(), budget())
+                .await
+                .expect("blank Graphics document");
+            let (first, selection) = blank
+                .create_brush_layer_in_copy(
+                    &[],
+                    style,
+                    Stroke {
+                        position: vec![DVec2::ZERO],
+                        seed: 54,
+                        ..Stroke::default()
+                    },
+                    budget(),
+                )
+                .await
+                .expect("paint the first layer in a blank document");
+            assert_eq!(selection.len(), 1);
+            let undone = first
+                .move_history_in_copy(GddHistoryDirection::Undo, budget())
+                .await
+                .expect("undo the first painted layer");
+            assert!(undone.graph_nodes().await.expect("blank graph").is_empty());
+        });
+    }
+
     #[test]
     fn at_gra_node_161_saved_canvas_requires_gpu_only_for_reachable_brush() {
         use graphite_std::brush::BrushCache;
@@ -19698,6 +20036,85 @@ mod tests {
             );
             assert_eq!(source.original_bytes(), original.as_ref());
             eprintln!("Saved Basic Brush Canvas on {adapter}");
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires a physical Metal device"]
+    fn at_gra_node_161_metal_renders_the_first_stroke_of_a_new_layer() {
+        futures::executor::block_on(async {
+            let original = brush_creation_artboard().await;
+            let artboard = original
+                .graph_nodes()
+                .await
+                .expect("source Artboard graph")
+                .into_iter()
+                .find_map(|node| node.artboard_geometry())
+                .expect("source dimensions");
+            let (painted, _) = original
+                .create_brush_layer_in_copy(
+                    &[],
+                    crate::evaluate::BasicBrushStyle {
+                        color: Color::from_gamma_srgb_channels(0.95, 0.1, 0.1, 1.),
+                        diameter: graphite_editor::consts::BRUSH_SIZE_DEFAULT,
+                        hardness: 100.,
+                        flow: graphite_editor::consts::BRUSH_FLOW_DEFAULT,
+                    },
+                    Stroke {
+                        position: [0.3, 0.6]
+                            .map(|x| artboard.location + artboard.dimensions * DVec2::new(x, 0.5))
+                            .to_vec(),
+                        seed: 186,
+                        ..Stroke::default()
+                    },
+                    budget(),
+                )
+                .await
+                .expect("new Brush layer");
+            let archive: Arc<[u8]> = painted
+                .export_archive(ArchiveFormat::Zip, budget().max_archive_bytes)
+                .expect("saved ZIP")
+                .into();
+            let reopened = open_gdd_zip(&archive, budget())
+                .await
+                .expect("reopen the new Brush layer");
+            let renderer = CanvasGpuRenderer::new().await.expect("physical Metal");
+            let adapter = renderer.metal_adapter_name().expect("Metal device");
+            let resolution = UVec2::new(280, 210);
+            let canvas = reopened
+                .render_document_canvas(
+                    GddCanvasRenderTarget {
+                        resolution,
+                        scale: 1.,
+                        budget: CpuSvgEvaluationBudget {
+                            max_viewport_pixels: resolution.x * resolution.y,
+                            max_output_bytes: 512 * 1024,
+                        },
+                        raster: Some((&renderer, RenderMode::Normal)),
+                    },
+                    None,
+                )
+                .await
+                .expect("render the first stroke on Metal");
+            let RenderOutputType::Buffer {
+                data,
+                width,
+                height,
+            } = canvas.render.data
+            else {
+                panic!("new Brush layer Metal pixels");
+            };
+            assert_eq!((width, height), (resolution.x, resolution.y));
+            let painted_pixels = data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|[red, green, blue, _]| *red > 180 && *green < 85 && *blue < 85)
+                .count();
+            assert!(painted_pixels > 0);
+            assert_eq!(canvas.brush_targets.len(), 1);
+            eprintln!("New saved Brush layer painted {painted_pixels} pixels on {adapter}");
         });
     }
 
