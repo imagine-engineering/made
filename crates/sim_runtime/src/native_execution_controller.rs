@@ -19113,6 +19113,7 @@ fn committed_event_inputs(
         ));
     }
     let mut inputs = Vec::with_capacity(proposals.len().saturating_mul(2));
+    let mut preview_output_counts = BTreeMap::new();
     for (proposal, prepared) in proposals.iter().zip(prepared) {
         let media_kind = output_media_kind(proposal.media_kind());
         let reference = prepared
@@ -19120,6 +19121,13 @@ fn committed_event_inputs(
             .to_reference()
             .map_err(|error| NativeImageRuntimeError::Asset(error.to_string()))?;
         if proposal.output.namespace() == AssetNamespace::Temporary {
+            let frame_index = u64::from(proposal.output.batch_index());
+            // A node can publish multiple temporary images for the same frame.
+            let next_output_index = preview_output_counts
+                .entry((&proposal.node_id, frame_index))
+                .or_insert(0_usize);
+            let output_index = *next_output_index;
+            *next_output_index += 1;
             inputs.push(ExecutionActuatorEventInput {
                 node_id: Some(proposal.node_id.clone()),
                 kind: AttemptEventKind::Preview {
@@ -19127,8 +19135,8 @@ fn committed_event_inputs(
                         preview_id: proposal.proposal_id(),
                         node_id: proposal.node_id.clone(),
                         revision: 1,
-                        frame_index: Some(u64::from(proposal.output.batch_index())),
-                        output_index: Some(0),
+                        frame_index: Some(frame_index),
+                        output_index: Some(output_index),
                         media_kind,
                         media_type: proposal.media_type().to_owned(),
                         width: Some(proposal.output.width()),
@@ -21370,6 +21378,102 @@ mod tests {
         assert_eq!(output.media_kind, OutputMediaKind::Video);
         assert_eq!(output.media_type, "video/webm");
         assert_eq!(output.name, "preview_00001_.webm");
+        Ok(())
+    }
+
+    #[test]
+    fn committed_previews_preserve_distinct_outputs_for_each_node_frame()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut proposals = Vec::new();
+        let mut prepared = Vec::new();
+        for (index, (node, prefix, frame_index)) in [
+            ("shader", "GLSLShader_input_0", 0),
+            ("shader", "GLSLShader_input_0", 1),
+            ("shader", "GLSLShader_output", 0),
+            ("shader", "GLSLShader_output", 1),
+            ("preview", "ComfyUI_temp", 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let proposal_id = Uuid::from_u128(index as u128 + 100);
+            proposals.push(NativeImageOutputProposal::new(
+                NodeId::from(node),
+                OutputProposal::new(
+                    proposal_id,
+                    AssetNamespace::Temporary,
+                    prefix,
+                    "png",
+                    frame_index,
+                    1,
+                    1,
+                    vec![1],
+                )?,
+            )?);
+            prepared.push(PreparedOutput {
+                operation_id: Uuid::from_u128(index as u128 + 200),
+                identity: crate::AssetIdentity::new(
+                    "profile",
+                    AssetNamespace::Temporary,
+                    format!("{prefix}_{index:05}_.png"),
+                )?,
+                sha256: "a".repeat(64),
+                byte_size: 1,
+                collision_counter: 1,
+            });
+        }
+
+        let at = Utc::now();
+        let profile_id = ProfileId(Uuid::nil());
+        let prompt_id = PromptId(Uuid::from_u128(1));
+        let attempt_id = AttemptId(Uuid::from_u128(2));
+        let mut record = crate::AttemptRecord::queued(profile_id, prompt_id, attempt_id);
+        let started = AttemptEvent {
+            profile_id,
+            prompt_id,
+            attempt_id,
+            sequence: 0,
+            node_id: None,
+            at,
+            kind: AttemptEventKind::Started,
+            data: None,
+        };
+        record.apply(started)?;
+
+        let mut slots = Vec::new();
+        for (offset, event) in committed_event_inputs(&proposals, &prepared, at)?
+            .into_iter()
+            .enumerate()
+        {
+            if let AttemptEventKind::Preview { preview } = &event.kind {
+                slots.push((
+                    preview.node_id.clone(),
+                    preview.frame_index,
+                    preview.output_index,
+                ));
+            }
+            record.apply(AttemptEvent {
+                profile_id,
+                prompt_id,
+                attempt_id,
+                sequence: u64::try_from(offset)? + 1,
+                node_id: event.node_id,
+                at,
+                kind: event.kind,
+                data: event.data,
+            })?;
+        }
+        assert_eq!(
+            slots,
+            [
+                (NodeId::from("shader"), Some(0), Some(0)),
+                (NodeId::from("shader"), Some(1), Some(0)),
+                (NodeId::from("shader"), Some(0), Some(1)),
+                (NodeId::from("shader"), Some(1), Some(1)),
+                (NodeId::from("preview"), Some(0), Some(0)),
+            ]
+        );
+        assert_eq!(record.canonical_event_count(), 11);
         Ok(())
     }
 
