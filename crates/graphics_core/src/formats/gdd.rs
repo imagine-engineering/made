@@ -79,7 +79,9 @@ use graphite_graph_craft::{
     runtime_delta::RuntimeDelta,
 };
 use graphite_interpreted_executor::node_registry::NODE_REGISTRY;
-use graphite_math_nodes::{angle_between, modulo};
+use graphite_math_nodes::{
+    angle_between, cross_product, distance, dot_product, magnitude, modulo, normalize,
+};
 use graphite_std::{
     Vector,
     application_io::{ExportFormat as SvgExportFormat, RenderConfig},
@@ -11337,15 +11339,12 @@ fn collect_numeric_preview_node(
     let inputs =
         numeric_preview_inputs(document).ok_or(GddArchiveError::UnsupportedGraphNumericPreview)?;
     let mut resolved = Vec::with_capacity(inputs.len());
-    let angle_between = matches!(
-        &document.implementation,
-        DocumentNodeImplementation::ProtoNode(identifier) if identifier == &angle_between::IDENTIFIER
-    );
-    let boolean_input = match &document.implementation {
-        DocumentNodeImplementation::ProtoNode(identifier) => {
-            numeric_boolean_port(identifier).map(|(index, _)| index)
-        }
-        _ => None,
+    let (boolean_input, vector_inputs) = match &document.implementation {
+        DocumentNodeImplementation::ProtoNode(identifier) => (
+            numeric_boolean_port(identifier).map(|(index, _)| index),
+            vector_numeric_proto_input_count(identifier).is_some(),
+        ),
+        _ => (None, false),
     };
     for (index, input) in inputs.iter().enumerate() {
         let input = match input {
@@ -11358,20 +11357,13 @@ fn collect_numeric_preview_node(
         };
         match input {
             NodeInput::Value { tagged_value, .. } => {
-                if angle_between
-                    && !matches!(
-                        (index, &**tagged_value),
-                        (
-                            angle_between::DirectionFromInput::INDEX
-                                | angle_between::DirectionToInput::INDEX,
-                            TaggedValue::DVec2(_)
-                        ) | (angle_between::RadiansInput::INDEX, TaggedValue::Bool(_))
-                    )
-                {
+                let is_boolean_port = boolean_input == Some(index);
+                let is_boolean = is_boolean_port && matches!(**tagged_value, TaggedValue::Bool(_));
+                let is_vector = !is_boolean_port && matches!(**tagged_value, TaggedValue::DVec2(_));
+                if vector_inputs && !(is_boolean || is_vector) {
                     return Err(GddArchiveError::UnsupportedGraphNumericPreview);
                 }
-                if !(boolean_input == Some(index) && matches!(**tagged_value, TaggedValue::Bool(_)))
-                {
+                if !is_boolean {
                     preview_numeric_value(tagged_value)?;
                 }
             }
@@ -11431,11 +11423,24 @@ fn numeric_proto_input_count(identifier: &ProtoNodeIdentifier) -> Option<usize> 
         || is_trigonometric_proto(identifier)
     {
         Some(2)
-    } else if identifier == &modulo::IDENTIFIER || identifier == &angle_between::IDENTIFIER {
+    } else if identifier == &modulo::IDENTIFIER {
         Some(3)
     } else {
-        None
+        vector_numeric_proto_input_count(identifier)
     }
+}
+
+fn vector_numeric_proto_input_count(identifier: &ProtoNodeIdentifier) -> Option<usize> {
+    [
+        (angle_between::IDENTIFIER, 3),
+        (cross_product::IDENTIFIER, 2),
+        (distance::IDENTIFIER, 2),
+        (dot_product::IDENTIFIER, 3),
+        (magnitude::IDENTIFIER, 1),
+        (normalize::IDENTIFIER, 1),
+    ]
+    .into_iter()
+    .find_map(|(source, count)| (&source == identifier).then_some(count))
 }
 
 const TRIGONOMETRIC_RADIANS_INDEX: usize = graphite_math_nodes::sine::RadiansInput::INDEX;
@@ -11509,6 +11514,8 @@ fn numeric_boolean_port(identifier: &ProtoNodeIdentifier) -> Option<(usize, &'st
         Some((TRIGONOMETRIC_RADIANS_INDEX, "Radians"))
     } else if identifier == &angle_between::IDENTIFIER {
         Some((angle_between::RadiansInput::INDEX, "Radians"))
+    } else if identifier == &dot_product::IDENTIFIER {
+        Some((dot_product::NormalizeInput::INDEX, "Normalize"))
     } else if identifier == &modulo::IDENTIFIER {
         Some((modulo::AlwaysPositiveInput::INDEX, "Always Positive"))
     } else {
@@ -19292,6 +19299,191 @@ mod tests {
                 ));
                 assert_eq!(graph_boolean_literal(document), original);
             }
+        });
+    }
+
+    #[test]
+    fn at_gra_vec2_math_saved_graphs_keep_source_types_and_zero_vectors() {
+        use graphite_core_types::{Context, Node, list::Item};
+        use graphite_document_graph_storage::NoMetadata;
+        use graphite_math_nodes::{
+            CrossProductNode, DistanceNode, DotProductNode, MagnitudeNode, NormalizeNode,
+        };
+
+        futures::executor::block_on(async {
+            let mut source = NodeNetwork::default();
+            let mut expected = BTreeMap::new();
+            let mut insert = |identifier, vectors: &[DVec2], flag: Option<bool>, output| {
+                let id = NodeId(source.nodes.len() as u64 + 1);
+                let inputs = vectors
+                    .iter()
+                    .enumerate()
+                    .map(|(index, vector)| {
+                        NodeInput::value(TaggedValue::DVec2(*vector), index == 0)
+                    })
+                    .chain(flag.map(|value| NodeInput::value(TaggedValue::Bool(value), false)))
+                    .collect();
+                source.nodes.insert(
+                    id,
+                    DocumentNode {
+                        implementation: DocumentNodeImplementation::ProtoNode(identifier),
+                        inputs,
+                        ..Default::default()
+                    },
+                );
+                expected.insert(id, output);
+                id
+            };
+            let operand = |value| crate::Input(Item::new_from_element(value));
+            let mut dot = None;
+            for (left, right) in [
+                (DVec2::new(3., 4.), DVec2::X),
+                (DVec2::X, DVec2::Y),
+                (DVec2::Y, DVec2::X),
+                (DVec2::X, -DVec2::X),
+                (DVec2::ZERO, DVec2::X),
+            ] {
+                let cross = CrossProductNode::new(operand(left), operand(right))
+                    .eval(Context::default())
+                    .await
+                    .into_element();
+                insert(
+                    cross_product::IDENTIFIER,
+                    &[left, right],
+                    None,
+                    GddNumericValue::Number(cross),
+                );
+                let distance = DistanceNode::new(operand(left), operand(right))
+                    .eval(Context::default())
+                    .await
+                    .into_element();
+                insert(
+                    distance::IDENTIFIER,
+                    &[left, right],
+                    None,
+                    GddNumericValue::Number(distance),
+                );
+                for flag in [false, true] {
+                    let value = DotProductNode::new(
+                        operand(left),
+                        operand(right),
+                        crate::Input(Item::new_from_element(flag)),
+                    )
+                    .eval(Context::default())
+                    .await
+                    .into_element();
+                    let id = insert(
+                        dot_product::IDENTIFIER,
+                        &[left, right],
+                        Some(flag),
+                        GddNumericValue::Number(value),
+                    );
+                    if left == DVec2::new(3., 4.) && !flag {
+                        dot = Some(id);
+                    }
+                }
+                let length = MagnitudeNode::new(operand(left))
+                    .eval(Context::default())
+                    .await
+                    .into_element();
+                insert(
+                    magnitude::IDENTIFIER,
+                    &[left],
+                    None,
+                    GddNumericValue::Number(length),
+                );
+                let unit = NormalizeNode::new(operand(left))
+                    .eval(Context::default())
+                    .await
+                    .into_element();
+                insert(
+                    normalize::IDENTIFIER,
+                    &[left],
+                    None,
+                    GddNumericValue::Vector(unit.to_array()),
+                );
+            }
+            let dot = dot.expect("unnormalized Dot Product fixture");
+            source.exports = vec![NodeInput::node(dot, 0)];
+            let mut owner = document();
+            let resources = HashMapResourceStorage::new();
+            owner
+                .commit_from_runtime(
+                    &source,
+                    &NoMetadata,
+                    &graphite_resource::ResourceRegistry::new(),
+                    &resources,
+                )
+                .expect("save original Vec2 prototypes");
+            let original: Arc<[u8]> = owner
+                .export_to_bytes(
+                    ExportFormat::Zip,
+                    ExportOptions::default(),
+                    &resources,
+                    None,
+                )
+                .await
+                .expect("export Vec2 graph")
+                .into();
+            let budget = GddArchiveBudget {
+                max_entries: 128,
+                ..budget()
+            };
+            let saved = open_gdd_zip(&original, budget)
+                .await
+                .expect("reopen Vec2 nodes");
+            let nodes = saved.graph_nodes().await.expect("addressable Vec2 graph");
+            assert_eq!(nodes.len(), expected.len());
+            for node in &nodes {
+                let value = saved
+                    .preview_graph_numeric_output(node)
+                    .await
+                    .expect("source Vec2 output");
+                assert!(value.same_value(expected.get(&node.local_id).expect("source oracle")));
+            }
+            let dot = nodes
+                .iter()
+                .find(|node| node.local_id == dot)
+                .expect("root Dot Product");
+            let changed = saved
+                .set_graph_boolean_input_in_copy(dot, true, budget)
+                .await
+                .expect("write the original Normalize input");
+            let archive: Arc<[u8]> = changed
+                .export_archive(ArchiveFormat::Zip, budget.max_archive_bytes)
+                .expect("save the normalization setting")
+                .into();
+            let reopened = open_gdd_zip(&archive, budget)
+                .await
+                .expect("reopen normalized dot product");
+            let nodes = reopened
+                .graph_nodes()
+                .await
+                .expect("reopened Vec2 ownership");
+            let edited = nodes
+                .iter()
+                .find(|node| node.storage_id() == dot.storage_id())
+                .expect("same stored node");
+            let output = reopened
+                .prepare_document_numeric_output(edited, 0)
+                .await
+                .expect("typed saved export")
+                .evaluate()
+                .await
+                .expect("normalized dot product");
+            assert!(
+                matches!(output, GddNumericValue::Number(value) if (value - 0.6).abs() < 1e-12)
+            );
+            let undone = reopened
+                .move_history_in_copy(GddHistoryDirection::Undo, budget)
+                .await
+                .expect("undo the Normalize input");
+            assert!(
+                undone
+                    .document
+                    .registry()
+                    .value_equal(saved.document.registry())
+            );
         });
     }
 

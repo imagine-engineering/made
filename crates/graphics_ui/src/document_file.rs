@@ -21748,6 +21748,133 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn at_gra_vec2_math_workspace_switches_angle_units_and_dot_normalization(
+        cx: &mut TestAppContext,
+    ) {
+        use graphite_document_graph_storage::NoMetadata;
+        use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::resolve_proto_node_type;
+        use graphite_graph_craft::document::{NodeId, NodeInput, NodeNetwork, value::TaggedValue};
+        use graphite_resource::ResourceRegistry;
+        use graphite_std::math_nodes::{angle_between, dot_product};
+
+        let (workspace, window) = native_workspace(cx).await;
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        for (name, identifier, left, right, property, original_value, edited_value) in [
+            (
+                "angle-between",
+                angle_between::IDENTIFIER,
+                DVec2::Y,
+                DVec2::X,
+                "Radians",
+                -90.,
+                -std::f64::consts::FRAC_PI_2,
+            ),
+            (
+                "dot-product",
+                dot_product::IDENTIFIER,
+                DVec2::new(3., 4.),
+                DVec2::X,
+                "Normalize",
+                3.,
+                0.6,
+            ),
+        ] {
+            let id = NodeId(7);
+            let node = resolve_proto_node_type(identifier)
+                .expect("pinned Vec2 node")
+                .node_template_input_override([
+                    Some(NodeInput::value(TaggedValue::DVec2(left), true)),
+                    Some(NodeInput::value(TaggedValue::DVec2(right), false)),
+                    None,
+                ])
+                .into_parts()
+                .0;
+            let graph = NodeNetwork {
+                nodes: [(id, node)].into_iter().collect(),
+                exports: vec![NodeInput::node(id, 0)],
+                ..Default::default()
+            };
+            let mut owner = GddV1::create_in(
+                AnyContainer::Memory(MemoryBackend::new()),
+                GddV1Layout,
+                Default::default(),
+                631,
+                "Pinned Graphite".into(),
+                "Pinned library".into(),
+            )
+            .expect("saved source Vec2 graph");
+            let resources = HashMapResourceStorage::new();
+            owner
+                .commit_from_runtime(&graph, &NoMetadata, &ResourceRegistry::new(), &resources)
+                .expect("write pinned Vec2 operation");
+            let original = owner
+                .export_to_bytes(
+                    ExportFormat::Zip,
+                    ExportOptions::default(),
+                    &resources,
+                    None,
+                )
+                .await
+                .expect("source ZIP");
+            let path = PathBuf::from(format!("/project/{name}.gdd.zip"));
+            filesystem
+                .write(&path, &original)
+                .await
+                .expect("source file");
+            let item = workspace
+                .update_in(window, |workspace, window, cx| {
+                    workspace.open_abs_path(path.clone(), Default::default(), window, cx)
+                })
+                .await
+                .expect("open saved Vec2 operation")
+                .downcast::<GraphiteDocumentItem>()
+                .expect("native inspector");
+            choose_copy_node(window, "GRAPHITE-GDD-NODE-COPY-ITEM-0");
+            let preview = |window: &mut gpui::VisualTestContext, flag, expected: f64| {
+                click(window, "GRAPHITE-GDD-PREVIEW-NUMERIC");
+                item.read_with(window, |item, _| {
+                    let NodeCopyPanel::Ready(form) = &item.node_copy else { panic!("working Vec2 form") };
+                    let node = form.selected_node().expect("selected Vec2 operation");
+                    assert_eq!(node.boolean_input().map(|input| (input.name, input.value)), Some((property, flag)));
+                    assert!(matches!(form.output_preview, NodeOutputPreview::Ready(GddNumericValue::Number(value)) if (value - expected).abs() < 1e-12));
+                    node.storage_id()
+                })
+            };
+            click(window, "NATIVE-SWITCH-CONTROL");
+            let address = preview(window, false, original_value);
+            assert!(!item.read_with(window, |item, cx| item.is_dirty(cx)));
+            click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+            click(window, "NATIVE-SWITCH-CONTROL");
+            assert_eq!(preview(window, true, edited_value), address);
+            click(window, "GRAPHITE-GDD-UNDO");
+            assert_eq!(preview(window, false, original_value), address);
+            click(window, "GRAPHITE-GDD-REDO");
+            assert_eq!(preview(window, true, edited_value), address);
+            let destination = PathBuf::from(format!("/project/{name}-edited.gdd"));
+            click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+            window.simulate_new_path_selection(|_| Some(destination.clone()));
+            window.run_until_parked();
+            let reopened = read_graphite_folder(filesystem.as_ref(), &destination)
+                .await
+                .expect("saved Vec2 output");
+            let nodes = reopened.graph_nodes().await.expect("reopened Vec2 graph");
+            let node = nodes
+                .iter()
+                .find(|node| node.storage_id() == address)
+                .expect("same saved Vec2 operation");
+            assert!(
+                matches!(reopened.preview_graph_numeric_output(node).await, Ok(GddNumericValue::Number(value)) if (value - edited_value).abs() < 1e-12)
+            );
+            assert_eq!(
+                filesystem.load_bytes(&path).await.expect("original file"),
+                original
+            );
+        }
+    }
+
+    #[gpui::test]
     async fn at_gra_prop_002_2_workspace_edits_modulo_always_positive(cx: &mut TestAppContext) {
         use graphite_document_graph_storage::NoMetadata;
         use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::resolve_proto_node_type;

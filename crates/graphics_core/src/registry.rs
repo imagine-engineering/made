@@ -929,6 +929,114 @@ mod tests {
     }
 
     #[test]
+    fn at_gra_vec2_math_resolves_exact_source_ports_and_constructor_ranks() {
+        use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::resolve_proto_node_type;
+        use graphite_graph_craft::document::{NodeInput, value::TaggedValue};
+        use graphite_math_nodes::{cross_product, distance, dot_product, magnitude, normalize};
+
+        for (identifier, label, ports, second, boolean, vector_output) in [
+            (
+                cross_product::IDENTIFIER,
+                "Cross Product",
+                &["Value", "Other Value"][..],
+                Some(DVec2::X),
+                false,
+                false,
+            ),
+            (
+                distance::IDENTIFIER,
+                "Distance",
+                &["Position From", "Position To"][..],
+                Some(DVec2::ZERO),
+                false,
+                false,
+            ),
+            (
+                dot_product::IDENTIFIER,
+                "Dot Product",
+                &["Value", "Other Value", "Normalize"][..],
+                Some(DVec2::X),
+                true,
+                false,
+            ),
+            (
+                magnitude::IDENTIFIER,
+                "Magnitude",
+                &["Vec 2"][..],
+                None,
+                false,
+                false,
+            ),
+            (
+                normalize::IDENTIFIER,
+                "Normalize",
+                &["Vec 2"][..],
+                None,
+                false,
+                true,
+            ),
+        ] {
+            let source = registered_node(identifier.as_str()).expect("pinned vector operation");
+            assert_eq!(source.metadata.display_name, label);
+            assert_eq!(source.metadata.category, "Math: Vec2");
+            assert_eq!(source.metadata.properties, None);
+            assert!(source.metadata.context_features.is_empty());
+            assert_eq!(
+                source
+                    .metadata
+                    .fields
+                    .iter()
+                    .map(|field| field.name)
+                    .collect::<Vec<_>>(),
+                ports
+            );
+            assert!(
+                source
+                    .metadata
+                    .fields
+                    .iter()
+                    .all(|field| matches!(field.widget_override, RegistryWidgetOverride::None))
+            );
+
+            let template = resolve_proto_node_type(identifier.clone())
+                .expect("pinned template")
+                .default_node_template();
+            assert_eq!(
+                template.implementation,
+                NodeTemplateImplementation::ProtoNode(identifier)
+            );
+            let mut default_inputs = vec![NodeInput::value(TaggedValue::DVec2(DVec2::ZERO), true)];
+            if let Some(second) = second {
+                default_inputs.push(NodeInput::value(TaggedValue::DVec2(second), false));
+            }
+            if boolean {
+                default_inputs.push(NodeInput::value(TaggedValue::Bool(false), false));
+            }
+            assert_eq!(template.inputs, default_inputs, "{label}");
+
+            let vector_ports = ports.len() - usize::from(boolean);
+            let inputs = |vector, boolean_type| {
+                std::iter::repeat_n(vector, vector_ports).chain(boolean.then_some(boolean_type))
+            };
+            let (item_output, list_output) = if vector_output {
+                (concrete!(Item<DVec2>), concrete!(List<DVec2>))
+            } else {
+                (concrete!(Item<f64>), concrete!(List<f64>))
+            };
+            let signatures = HashSet::from([
+                ranked_signature(inputs(item!(DVec2), item!(bool)), item_output),
+                ranked_signature(inputs(list!(DVec2), list!(bool)), list_output),
+            ]);
+            assert_eq!(source.signatures.len(), signatures.len(), "{label}");
+            assert_eq!(
+                source.signatures.into_iter().collect::<HashSet<_>>(),
+                signatures,
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
     fn at_gra_node_131_1_resolves_pinned_angle_between_ports_and_ranks() {
         use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::resolve_proto_node_type;
         use graphite_graph_craft::document::{NodeInput, value::TaggedValue};
