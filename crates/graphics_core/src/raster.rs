@@ -7,8 +7,10 @@ use graphite_core_types::{
     registry::FutureWrapperNode,
     value::ClonedNode,
 };
-use graphite_raster_nodes::adjustments::{ExtractChannelNode, RedGreenBlueAlpha};
-use graphite_raster_nodes::std_nodes::CombineChannelsNode;
+use graphite_raster_nodes::adjustments::{
+    ExtractChannelNode, ExtractChannelNodeMapped, RedGreenBlueAlpha,
+};
+use graphite_raster_nodes::std_nodes::{CombineChannelsNode, CombineChannelsNodeMapped};
 use graphite_raster_types::{CPU, Raster};
 use graphite_std::{Graphic, graphic::FlattenRasterNode};
 use graphite_vector_types::Gradient;
@@ -145,10 +147,36 @@ pub fn evaluate_extract_channel_cpu(
         .map_err(|_| RasterEvaluationError)
 }
 
+pub fn evaluate_extract_channel_cpu_list(
+    images: List<Raster<CPU>>,
+    channels: List<RedGreenBlueAlpha>,
+) -> Result<List<Raster<CPU>>, RasterEvaluationError> {
+    let node = ExtractChannelNodeMapped::new(
+        FutureWrapperNode::new(ClonedNode::new(images)),
+        FutureWrapperNode::new(ClonedNode::new(channels)),
+    );
+    futures::executor::block_on(AssertUnwindSafe(node.eval(())).catch_unwind())
+        .map_err(|_| RasterEvaluationError)
+}
+
 pub fn evaluate_combine_channels_cpu(
     [red, green, blue, alpha]: [Item<Raster<CPU>>; 4],
 ) -> Result<Item<Raster<CPU>>, RasterEvaluationError> {
     let node = CombineChannelsNode::new(
+        FutureWrapperNode::new(ClonedNode::new(())),
+        FutureWrapperNode::new(ClonedNode::new(red)),
+        FutureWrapperNode::new(ClonedNode::new(green)),
+        FutureWrapperNode::new(ClonedNode::new(blue)),
+        FutureWrapperNode::new(ClonedNode::new(alpha)),
+    );
+    futures::executor::block_on(AssertUnwindSafe(node.eval(())).catch_unwind())
+        .map_err(|_| RasterEvaluationError)
+}
+
+pub fn evaluate_combine_channels_cpu_list(
+    [red, green, blue, alpha]: [List<Raster<CPU>>; 4],
+) -> Result<List<Raster<CPU>>, RasterEvaluationError> {
+    let node = CombineChannelsNodeMapped::new(
         FutureWrapperNode::new(ClonedNode::new(())),
         FutureWrapperNode::new(ClonedNode::new(red)),
         FutureWrapperNode::new(ClonedNode::new(green)),
@@ -1335,6 +1363,99 @@ mod tests {
             assert_eq!((empty.element().width, empty.element().height), (0, 0));
             assert!(empty.element().data.is_empty());
         }
+    }
+
+    #[test]
+    fn at_gra_node_163_162_mapped_cpu_channels_preserve_rows_and_attributes() {
+        let first = image_item(1, 1, &[[0.125, 0.25, 0.875, 0.5]])
+            .with_attribute("image-name", String::from("first frame"));
+        let second = image_item(2, 1, &[[0.6, 0.9, 0.1, 0.25], [0., 1., 0.5, 0.]])
+            .with_attribute("image-name", String::from("second frame"));
+        let originals: List<_> = [first, second].into_iter().collect();
+        let varying_channels: List<_> = [RedGreenBlueAlpha::Red, RedGreenBlueAlpha::Alpha]
+            .map(Item::new_from_element)
+            .into_iter()
+            .collect();
+        let varying = evaluate_extract_channel_cpu_list(originals.clone(), varying_channels)
+            .expect("channel varies by frame");
+        assert_eq!(varying.len(), originals.len());
+        for ((output, source), channel) in varying
+            .into_iter()
+            .zip(originals.clone())
+            .zip([RedGreenBlueAlpha::Red, RedGreenBlueAlpha::Alpha])
+        {
+            let oracle =
+                evaluate_extract_channel_cpu(source, channel).expect("pinned scalar oracle");
+            assert_eq!(output, oracle);
+        }
+        let outputs = [
+            RedGreenBlueAlpha::Red,
+            RedGreenBlueAlpha::Green,
+            RedGreenBlueAlpha::Blue,
+            RedGreenBlueAlpha::Alpha,
+        ]
+        .map(|channel| {
+            let output = evaluate_extract_channel_cpu_list(
+                originals.clone(),
+                List::new_from_element(channel),
+            )
+            .expect("pinned mapped extraction");
+            assert_eq!(output.len(), originals.len());
+            for (observed, source) in output.clone().into_iter().zip(originals.clone()) {
+                assert_eq!(observed.attributes(), source.attributes());
+                let oracle =
+                    evaluate_extract_channel_cpu(source, channel).expect("pinned scalar oracle");
+                assert_eq!(observed, oracle);
+            }
+            output
+        });
+        let [red, green, blue, alpha] = outputs.clone();
+        let mut first_red = List::new();
+        first_red.push(red.clone_item(0).expect("first red frame"));
+        let uneven = evaluate_combine_channels_cpu_list([first_red, green, blue, alpha])
+            .expect("pinned mapped recombination repeats the last frame");
+        assert_eq!(uneven.len(), 2);
+        assert_eq!(
+            uneven.clone_item(0).expect("first frame").element().width,
+            1
+        );
+        assert_eq!(
+            uneven
+                .clone_item(1)
+                .expect("dimension mismatch")
+                .element()
+                .width,
+            0
+        );
+        let recombined =
+            evaluate_combine_channels_cpu_list(outputs).expect("pinned mapped recombination");
+        assert_eq!(recombined.len(), originals.len());
+        for (output, source) in recombined.into_iter().zip(originals) {
+            assert_eq!(output.attributes(), source.attributes());
+            assert_eq!(
+                (output.element().width, output.element().height),
+                (source.element().width, source.element().height)
+            );
+            for (output, source) in output.element().data.iter().zip(&source.element().data) {
+                let actual = [output.r(), output.g(), output.b(), output.a()];
+                let expected = [source.r(), source.g(), source.b(), source.a()];
+                assert!(
+                    actual
+                        .into_iter()
+                        .zip(expected)
+                        .all(|(actual, expected)| (actual - expected).abs() <= 1e-6)
+                );
+            }
+        }
+        let empty = evaluate_extract_channel_cpu_list(
+            List::new(),
+            List::new_from_element(RedGreenBlueAlpha::Red),
+        )
+        .expect("empty source image list");
+        assert!(empty.is_empty());
+        let empty = evaluate_combine_channels_cpu_list(std::array::from_fn(|_| List::new()))
+            .expect("empty source channel lists");
+        assert!(empty.is_empty());
     }
 
     #[test]
