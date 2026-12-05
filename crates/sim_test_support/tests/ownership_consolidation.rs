@@ -651,6 +651,7 @@ fn file_sha256(path: &Path) -> Result<String, Box<dyn std::error::Error>> {
     Ok(format!("{:x}", Sha256::digest(fs::read(path)?)))
 }
 
+const COREX_ENABLEMENT_SPEC: &str = ".agents/specs/comfy-corex-enablement";
 const MOVED_COREX_TASKS: [&str; 5] = [
     "comfy-parity-device-foundation-iluvatar-corex-ixuca-comfy-model-0020",
     "comfy-parity-native-device-iluvatar-corex-ixuca-comfy-model-0020",
@@ -662,8 +663,11 @@ const MOVED_COREX_TASKS: [&str; 5] = [
 #[test]
 #[ignore = "requires the local CoreX enablement task plan"]
 fn moved_corex_tasks_remain_open_in_the_local_plan() -> Result<(), Box<dyn std::error::Error>> {
-    let tasks =
-        fs::read_to_string(repository_root()?.join(".agents/local/corex-enablement/tasks.md"))?;
+    let tasks = fs::read_to_string(
+        repository_root()?
+            .join(COREX_ENABLEMENT_SPEC)
+            .join("tasks.md"),
+    )?;
     let statuses = task_completion_statuses(&tasks)?;
     for task in MOVED_COREX_TASKS {
         assert_eq!(statuses.get(task), Some(&false), "{task}");
@@ -8599,7 +8603,7 @@ fn run_ownership_validation(
         .pointer("/scope_transfers/corex_enablement")
         .is_some_and(|transfer| {
             transfer.get("destination_spec").and_then(serde_json::Value::as_str)
-                == Some(".agents/local/corex-enablement")
+                == Some(COREX_ENABLEMENT_SPEC)
                 && transfer
                     .get("retained_task_id")
                     .and_then(serde_json::Value::as_str)
