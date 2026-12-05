@@ -31,7 +31,7 @@ pub use graphite_editor::messages::portfolio::document::utility_types::network_i
 use graphite_editor::messages::portfolio::document::{
     DocumentMessageHandler,
     graph_operation::{
-        transform_utils::get_current_transform,
+        transform_utils::{get_current_transform, update_transform},
         utility_types::{ModifyInputsContext, TransformIn},
     },
     node_graph::document_node_definitions::{
@@ -60,7 +60,9 @@ use graphite_editor::messages::portfolio::document::{
 use graphite_editor::{
     consts::VIEWPORT_ZOOM_TO_FIT_PADDING_SCALE_FACTOR,
     messages::{
-        clipboard::utility_types::{ClipboardItem, ClipboardLayer, ClipboardResource},
+        clipboard::utility_types::{
+            ClipboardItem, ClipboardLayer, ClipboardResource, ResourceData,
+        },
         prelude::NavigationMessageHandler,
         tool::common_functionality::graph_modification_utils::{
             get_blend_mode, get_clip_mode, get_fill, get_opacity,
@@ -8760,6 +8762,111 @@ impl InspectedGddV1 {
         Ok(copy)
     }
 
+    pub async fn insert_image_at_origin_in_copy(
+        &self,
+        name: Option<String>,
+        bytes: Arc<[u8]>,
+        selection: &[GddGraphNode],
+        max_image_pixels: u32,
+        budget: GddArchiveBudget,
+    ) -> Result<(Self, Vec<StorageNodeId>), GddArchiveError> {
+        if self.hot_log_len() != 0 {
+            return Err(GddArchiveError::PendingGraphEdits);
+        }
+        if bytes.len() as u64 > budget.max_entry_bytes
+            || name
+                .as_ref()
+                .is_some_and(|name| name.len() as u64 > budget.max_entry_bytes)
+        {
+            return Err(GddArchiveError::BudgetExceeded);
+        }
+        let size = validate_saved_image(&bytes, u64::from(max_image_pixels))?;
+        let mut document = self.canvas_snapping_defaults();
+        document.network_interface = self.runtime_graph().await?.into_interface()?;
+        load_root_layer_structure(&mut document.network_interface)?;
+        let selected = if selection.is_empty() {
+            Vec::new()
+        } else {
+            self.validate_layer_order_selection(&document, selection)?
+        };
+        document
+            .network_interface
+            .selected_nodes_mut(&[])
+            .ok_or(GddArchiveError::InvalidRootLayerGraph)?
+            .set_selected_nodes(selected);
+        let parent = document.new_layer_parent(true);
+        let [layer_id, image_id, transform_id] =
+            allocate_root_edit_node_ids(&document.network_interface)?;
+        let resource = ResourceId::new();
+        let hash = ResourceHash::from(bytes.as_ref());
+        let mut image = resolve_proto_node_type(raster_image::IDENTIFIER)
+            .ok_or(GddArchiveError::UnsupportedGraphLayerPreview)?
+            .node_template_input_override([
+                None,
+                Some(NodeInput::value(TaggedValue::Resource(resource), false)),
+            ]);
+        let mut transform = resolve_proto_node_type(transform::IDENTIFIER)
+            .ok_or(GddArchiveError::UnsupportedGraphLayerPreview)?
+            .default_node_template();
+        image.normalize_stored_types();
+        transform.normalize_stored_types();
+
+        self.finish_root_layer_edit_with_resources(
+            &mut document,
+            async |document, _| {
+                let interface = &mut document.network_interface;
+                if interface.document_network().exports.is_empty() {
+                    interface.add_export(TaggedValue::None, -1, "", &[]);
+                }
+                let mut responses = VecDeque::new();
+                let layer =
+                    ModifyInputsContext::new(interface, &mut responses).create_layer(layer_id);
+                if interface.insert_node(image_id, image, &[]).is_some()
+                    || interface
+                        .insert_node(transform_id, transform, &[])
+                        .is_some()
+                {
+                    return Err(GddArchiveError::GraphNodeIdentityCollision);
+                }
+                interface.move_node_to_chain_start(&image_id, layer, &[], false);
+                interface.move_node_to_chain_start(&transform_id, layer, &[], false);
+                move_source_layer(interface, layer, parent, 0)?;
+                let placement = DAffine2::from_scale(size.as_dvec2());
+                update_transform(interface, &transform_id, placement);
+                if let Some(name) = name {
+                    interface.set_display_name(&layer_id, name, &[]);
+                }
+                if !interface.connected_to_output(&layer_id, &[])
+                    || interface
+                        .input_from_connector(&InputConnector::layer_secondary_input(layer_id), &[])
+                        != Some(&NodeInput::node(transform_id, 0))
+                    || interface.input_from_connector(
+                        &InputConnector::node(transform_id, transform::ContentInput),
+                        &[],
+                    ) != Some(&NodeInput::node(image_id, 0))
+                    || interface
+                        .document_node(&transform_id, &[])
+                        .is_none_or(|node| get_current_transform(&node.inputs) != placement)
+                {
+                    return Err(GddArchiveError::IncompleteGraphNodeEdit);
+                }
+                interface
+                    .selected_nodes_mut(&[])
+                    .ok_or(GddArchiveError::InvalidRootLayerGraph)?
+                    .set_selected_nodes(vec![layer_id]);
+                Ok(())
+            },
+            vec![ClipboardResource {
+                id: resource,
+                hash: Some(hash),
+                sources: vec![DataSource::Embedded],
+                data: Some(ResourceData(bytes.to_vec())),
+            }],
+            budget,
+        )
+        .await
+    }
+
     pub async fn create_brush_layer_in_copy(
         &self,
         selection: &[GddGraphNode],
@@ -8788,7 +8895,7 @@ impl InspectedGddV1 {
             .set_selected_nodes(selected);
         let parent = document.new_layer_parent(true);
         let [layer_id, brush_id, group_id, strokes_id] =
-            allocate_brush_node_ids(&document.network_interface)?;
+            allocate_root_edit_node_ids(&document.network_interface)?;
 
         let mut brush = resolve_proto_node_type(basic_brush::IDENTIFIER)
             .ok_or(GddArchiveError::UnsupportedBrushStrokeInput)?
@@ -8842,7 +8949,7 @@ impl InspectedGddV1 {
         let interface = &mut document.network_interface;
         load_root_layer_structure(interface)?;
         let (parent, index) = brush_sibling_position(interface, source.local_id)?;
-        let ids = allocate_brush_node_ids(interface)?;
+        let ids = allocate_root_edit_node_ids(interface)?;
         self.finish_layer_structure_edit(
             &mut document,
             |document| apply_new_brush_group(document, parent, index, ids, style, stroke),
@@ -12254,7 +12361,7 @@ fn validate_new_brush_stroke(
     Ok(())
 }
 
-fn allocate_brush_node_ids<const COUNT: usize>(
+fn allocate_root_edit_node_ids<const COUNT: usize>(
     interface: &NodeNetworkInterface,
 ) -> Result<[NodeId; COUNT], GddArchiveError> {
     let ids = std::array::from_fn(|_| NodeId::new());
@@ -18857,6 +18964,173 @@ mod tests {
     }
 
     #[test]
+    fn at_gra_raster_001_1_inserts_an_embedded_image_in_one_history_step() {
+        futures::executor::block_on(async {
+            let (_, bytes) = distinct_saved_image_png();
+            let bytes: Arc<[u8]> = bytes.into();
+            let archive_budget = budget();
+            let blank = create_gdd_folder(80, 60, "Photo study".into(), archive_budget)
+                .await
+                .expect("blank Graphics document");
+            assert!(matches!(
+                blank
+                    .insert_image_at_origin_in_copy(None, bytes.clone(), &[], 3, archive_budget)
+                    .await,
+                Err(GddArchiveError::GraphLayerPreviewBudget)
+            ));
+            assert!(matches!(
+                blank
+                    .insert_image_at_origin_in_copy(
+                        None,
+                        Arc::from(&b"invalid"[..]),
+                        &[],
+                        4,
+                        archive_budget
+                    )
+                    .await,
+                Err(GddArchiveError::InvalidEmbeddedImage(_))
+            ));
+
+            let artboard = brush_creation_artboard().await;
+            let board = artboard
+                .graph_nodes()
+                .await
+                .expect("Artboard nodes")
+                .into_iter()
+                .find(|node| node.artboard_geometry.is_some())
+                .expect("the source Artboard");
+            let locked = artboard
+                .edit_root_layer_in_copy(&board, GddRootLayerChange::Locked(true), archive_budget)
+                .await
+                .expect("lock the source Artboard");
+            assert!(matches!(
+                locked
+                    .insert_image_at_origin_in_copy(None, bytes.clone(), &[], 4, archive_budget)
+                    .await,
+                Err(GddArchiveError::LockedLayerStructure)
+            ));
+
+            for (source, selection, parent) in [
+                (&blank, &[][..], LayerNodeIdentifier::ROOT_PARENT),
+                (
+                    &artboard,
+                    std::slice::from_ref(&board),
+                    LayerNodeIdentifier::new_unchecked(board.local_id),
+                ),
+            ] {
+                let original = source
+                    .export_archive(ArchiveFormat::Zip, archive_budget.max_archive_bytes)
+                    .expect("unmodified source archive");
+                let (edited, selected) = source
+                    .insert_image_at_origin_in_copy(
+                        Some("Reference.png".into()),
+                        bytes.clone(),
+                        selection,
+                        4,
+                        archive_budget,
+                    )
+                    .await
+                    .expect("insert the original Image and its transform");
+                let [layer_id] = selected.as_slice() else {
+                    panic!("the inserted image layer is selected")
+                };
+                assert_eq!(
+                    edited
+                        .document
+                        .session()
+                        .history()
+                        .skip(source.history_len())
+                        .filter(|delta| delta.is_interaction_end())
+                        .count(),
+                    1 + usize::from(source.graph_root_needs_initialization())
+                );
+                let zip: Arc<[u8]> = edited
+                    .export_archive(ArchiveFormat::Zip, archive_budget.max_archive_bytes)
+                    .expect("saved Image archive")
+                    .into();
+                let reopened = open_gdd_zip(&zip, archive_budget)
+                    .await
+                    .expect("reopen Image");
+                let graph = reopened.runtime_graph().await.expect("saved nodes");
+                let layer = graph
+                    .nodes
+                    .iter()
+                    .find(|node| node.storage_id == *layer_id)
+                    .expect("saved selected layer");
+                let layer_local_id = layer.local_id;
+                assert_eq!(layer.display_name.as_deref(), Some("Reference.png"));
+                let mut interface = graph.into_interface().expect("source Image hierarchy");
+                load_root_layer_structure(&mut interface).expect("valid Image hierarchy");
+                let layer = LayerNodeIdentifier::new(layer_local_id, &interface);
+                assert_eq!(layer.parent(interface.document_metadata()), Some(parent));
+                let transform = interface
+                    .input_from_connector(
+                        &InputConnector::layer_secondary_input(layer_local_id),
+                        &[],
+                    )
+                    .and_then(NodeInput::as_node)
+                    .expect("original Transform");
+                let transform = interface
+                    .document_node(&transform, &[])
+                    .expect("stored Transform inputs");
+                assert_eq!(
+                    get_current_transform(&transform.inputs),
+                    DAffine2::from_scale(DVec2::splat(2.))
+                );
+                let image = transform
+                    .inputs
+                    .first()
+                    .and_then(NodeInput::as_node)
+                    .expect("original Image input");
+                let image = interface
+                    .document_node(&image, &[])
+                    .expect("stored Image node");
+                let resource = saved_image_resource(image).expect("pinned Image resource");
+                let registry = reopened
+                    .document
+                    .registry()
+                    .to_resource_registry()
+                    .expect("reopened resource registry");
+                let info = registry.info(&resource).expect("stored Image metadata");
+                let hash = *info.hash.expect("stored Image hash");
+                assert!(info.sources.contains(&DataSource::Embedded));
+                assert_eq!(hash, ResourceHash::from(bytes.as_ref()));
+                assert_eq!(
+                    read_embedded_resource(&reopened.entries, hash)
+                        .expect("original bytes")
+                        .as_ref(),
+                    bytes.as_ref()
+                );
+                let undone = reopened
+                    .move_history_in_copy(GddHistoryDirection::Undo, archive_budget)
+                    .await
+                    .expect("undo image layer");
+                let graph = undone
+                    .runtime_graph()
+                    .await
+                    .expect("graph without the layer");
+                assert!(graph.nodes.iter().all(|node| node.storage_id != *layer_id));
+                let redone = undone
+                    .move_history_in_copy(GddHistoryDirection::Redo, archive_budget)
+                    .await
+                    .expect("redo image layer");
+                assert!(
+                    redone
+                        .document
+                        .registry()
+                        .value_equal(reopened.document.registry())
+                );
+                assert_eq!(
+                    source
+                        .export_archive(ArchiveFormat::Zip, archive_budget.max_archive_bytes)
+                        .expect("source archive"),
+                    original
+                );
+            }
+        });
+    }
+
+    #[test]
     fn at_gra_raster_001_1_reopens_original_image_pixels_and_rejects_unavailable_or_oversized_data()
     {
         use base64::Engine as _;
@@ -18924,43 +19198,60 @@ mod tests {
         futures::executor::block_on(async {
             let (_, bytes) = distinct_saved_image_png();
             let source = saved_image_resource_fixture(&bytes, true).await;
+            let blank = create_gdd_folder(81, 60, "Photo study".into(), budget())
+                .await
+                .expect("a blank Canvas for the new Image layer");
+            let (inserted, _) = blank
+                .insert_image_at_origin_in_copy(None, bytes.into(), &[], 4, budget())
+                .await
+                .expect("insert the first Image layer");
+            let archive: Arc<[u8]> = inserted
+                .export_archive(ArchiveFormat::Zip, budget().max_archive_bytes)
+                .expect("save the new Image layer")
+                .into();
+            let reopened = open_gdd_zip(&archive, budget())
+                .await
+                .expect("reopen the newly inserted Image layer");
             let renderer = CanvasGpuRenderer::new().await.expect("physical Metal");
             let adapter = renderer.metal_adapter_name().expect("Metal device");
             let resolution = UVec2::new(192, 160);
-            let canvas = source
-                .render_document_canvas(
-                    GddCanvasRenderTarget {
-                        resolution,
-                        scale: 1.,
-                        budget: CpuSvgEvaluationBudget {
-                            max_viewport_pixels: resolution.x * resolution.y,
-                            max_output_bytes: 512 * 1024,
+            for contents in [&source, &reopened] {
+                let canvas = contents
+                    .render_document_canvas(
+                        GddCanvasRenderTarget {
+                            resolution,
+                            scale: 1.,
+                            budget: CpuSvgEvaluationBudget {
+                                max_viewport_pixels: resolution.x * resolution.y,
+                                max_output_bytes: 512 * 1024,
+                            },
+                            raster: Some((&renderer, RenderMode::Normal)),
                         },
-                        raster: Some((&renderer, RenderMode::Normal)),
-                    },
-                    None,
-                )
-                .await
-                .expect("show the saved embedded Image on GPU");
-            let RenderOutputType::Buffer {
-                data,
-                width,
-                height,
-            } = canvas.render.data
-            else {
-                panic!("Metal embedded Image pixels");
-            };
-            assert_eq!((width, height), (resolution.x, resolution.y));
-            let rgba = data.as_chunks::<4>().0;
-            assert!(rgba.iter().any(|[red, green, blue, alpha]| *red > 200
-                && *green < 60
-                && *blue < 60
-                && *alpha > 200));
-            assert!(rgba.iter().any(|[red, green, blue, alpha]| *red < 60
-                && *green < 60
-                && *blue > 200
-                && *alpha > 200));
+                        None,
+                    )
+                    .await
+                    .expect("show the saved embedded Image on GPU");
+                let RenderOutputType::Buffer {
+                    data,
+                    width,
+                    height,
+                } = canvas.render.data
+                else {
+                    panic!("Metal embedded Image pixels");
+                };
+                assert_eq!((width, height), (resolution.x, resolution.y));
+                let rgba = data.as_chunks::<4>().0;
+                assert!(rgba.iter().any(|[red, green, blue, alpha]| *red > 200
+                    && *green < 60
+                    && *blue < 60
+                    && *alpha > 200));
+                assert!(rgba.iter().any(|[red, green, blue, alpha]| *red < 60
+                    && *green < 60
+                    && *blue > 200
+                    && *alpha > 200));
+            }
             eprintln!("Embedded Graphite Image reopened with distinct source pixels on {adapter}");
+            eprintln!("The new embedded Image remained visible after save and reopen on {adapter}");
         });
     }
 
