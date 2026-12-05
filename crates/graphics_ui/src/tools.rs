@@ -183,11 +183,16 @@ impl BrushSamples {
     }
 }
 
-pub(crate) fn transfer_curve_plot(points: &[DVec2], cx: &App) -> impl gpui::IntoElement {
+const TRANSFER_CURVE_SAMPLE_COUNT: u32 = 128;
+
+pub(crate) fn transfer_curve_plot(
+    points: &[DVec2],
+    observed_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
+    cx: &App,
+) -> impl gpui::IntoElement {
     use gpui::{Bounds, PathBuilder, Styled as _, canvas, fill, point, px, size};
     use theme::ActiveTheme as _;
 
-    const SAMPLE_COUNT: u32 = 128;
     let curve = graphite_core_types::transfer_curve::TransferCurve::new(points.to_vec());
     let evaluator = curve.evaluator();
     let colors = cx.theme().colors();
@@ -195,12 +200,9 @@ pub(crate) fn transfer_curve_plot(points: &[DVec2], cx: &App) -> impl gpui::Into
         (colors.editor_background, colors.border, colors.text_accent);
 
     canvas(
-        |_, _, _| (),
+        move |bounds, _, _| observed_bounds.set(Some(transfer_curve_inner_bounds(bounds))),
         move |bounds, (), window, _| {
-            let plot = Bounds {
-                origin: bounds.origin + point(px(5.), px(5.)),
-                size: size(bounds.size.width - px(10.), bounds.size.height - px(10.)),
-            };
+            let plot = transfer_curve_inner_bounds(bounds);
             let to_pixel = |position: DVec2| {
                 plot.origin
                     + point(
@@ -219,8 +221,10 @@ pub(crate) fn transfer_curve_plot(points: &[DVec2], cx: &App) -> impl gpui::Into
             let curve_point = |x| to_pixel(DVec2::new(x, evaluator.evaluate(x).clamp(0., 1.)));
             let mut path = PathBuilder::stroke(px(2.));
             path.move_to(curve_point(0.));
-            for sample in 1..=SAMPLE_COUNT {
-                path.line_to(curve_point(f64::from(sample) / f64::from(SAMPLE_COUNT)));
+            for sample in 1..=TRANSFER_CURVE_SAMPLE_COUNT {
+                path.line_to(curve_point(
+                    f64::from(sample) / f64::from(TRANSFER_CURVE_SAMPLE_COUNT),
+                ));
             }
             match path.build() {
                 Ok(path) => window.paint_path(path, accent),
@@ -240,6 +244,96 @@ pub(crate) fn transfer_curve_plot(points: &[DVec2], cx: &App) -> impl gpui::Into
         },
     )
     .size_full()
+}
+
+fn transfer_curve_inner_bounds(bounds: gpui::Bounds<gpui::Pixels>) -> gpui::Bounds<gpui::Pixels> {
+    use gpui::{Bounds, point, px, size};
+
+    Bounds {
+        origin: bounds.origin + point(px(5.), px(5.)),
+        size: size(bounds.size.width - px(10.), bounds.size.height - px(10.)),
+    }
+}
+
+pub(crate) fn transfer_curve_click(
+    points: &[DVec2],
+    bounds: gpui::Bounds<gpui::Pixels>,
+    position: gpui::Point<gpui::Pixels>,
+    button: gpui::MouseButton,
+) -> Option<Vec<DVec2>> {
+    use gpui::MouseButton;
+    use graphite_core_types::transfer_curve::TransferCurve;
+
+    const GRAB_RADIUS: f64 = 16.;
+    const MINIMUM_X_GAP: f64 = 1. / 1024.;
+    let size = DVec2::new(
+        f64::from(f32::from(bounds.size.width)),
+        f64::from(f32::from(bounds.size.height)),
+    );
+    if size.min_element() <= 0. {
+        return None;
+    }
+    let pointer = crate::canvas::logical_vector(position - bounds.origin);
+    let normalized = (pointer / size).clamp(DVec2::ZERO, DVec2::ONE);
+    let target = DVec2::new(normalized.x, 1. - normalized.y);
+    let nearest = points
+        .iter()
+        .enumerate()
+        .map(|(index, point)| (index, ((*point - target) * size).length()))
+        .filter(|(_, distance)| *distance < GRAB_RADIUS)
+        .min_by(|(_, first), (_, second)| first.total_cmp(second))
+        .map(|(index, _)| index);
+    let mut curve = TransferCurve::from(points.to_vec());
+    match (button, nearest) {
+        (MouseButton::Left, None) if points.len() < 1024 => {
+            let clear = |candidate: f64| {
+                (0. ..=1.).contains(&candidate)
+                    && points
+                        .iter()
+                        .all(|point| (point.x - candidate).abs() >= MINIMUM_X_GAP - 1e-12)
+            };
+            let x = if clear(target.x) {
+                target.x
+            } else {
+                points
+                    .iter()
+                    .flat_map(|point| [point.x + MINIMUM_X_GAP, point.x - MINIMUM_X_GAP])
+                    .filter(|candidate| clear(*candidate))
+                    .min_by(|first, second| {
+                        (first - target.x)
+                            .abs()
+                            .total_cmp(&(second - target.x).abs())
+                            .then_with(|| second.total_cmp(first))
+                    })?
+            };
+            let samples = f64::from(TRANSFER_CURVE_SAMPLE_COUNT);
+            let sample = target.x * samples;
+            let lower = sample.floor();
+            let upper = (lower + 1.).min(samples);
+            let evaluator = curve.evaluator();
+            let lower_y = evaluator.evaluate(lower / samples).clamp(0., 1.);
+            let upper_y = evaluator.evaluate(upper / samples).clamp(0., 1.);
+            let on_curve = lower_y + (upper_y - lower_y) * (sample - lower);
+            let y = if (on_curve - target.y).abs() * size.y <= GRAB_RADIUS {
+                on_curve
+            } else {
+                target.y
+            };
+            curve.insert_point(DVec2::new(x, y));
+        }
+        (MouseButton::Right, Some(index)) => {
+            let point = points.get(index)?;
+            if points.iter().all(|other| other.x >= point.x) {
+                curve.move_point(index, DVec2::ZERO);
+            } else if points.iter().all(|other| other.x <= point.x) {
+                curve.move_point(index, DVec2::ONE);
+            } else if points.len() > 2 {
+                curve.remove_point(index);
+            }
+        }
+        _ => return None,
+    }
+    (curve.points() != points).then(|| curve.points().to_vec())
 }
 
 #[cfg(test)]

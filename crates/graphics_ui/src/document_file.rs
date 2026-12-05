@@ -10266,21 +10266,14 @@ impl GraphiteDocumentItem {
                                                 && point.cmple(DVec2::ONE).all()
                                         }) =>
                                 {
-                                    let curve_selector =
-                                        format!("GRAPHITE-GDD-TRANSFER-CURVE-{index}");
-                                    Some(
-                                        div()
-                                            .id(curve_selector.clone())
-                                            .debug_selector(move || curve_selector.clone())
-                                            .aria_label(format!("{name} transfer curve"))
-                                            .w(px(132.))
-                                            .h(px(132.))
-                                            .rounded_md()
-                                            .overflow_hidden()
-                                            .border_1()
-                                            .border_color(cx.theme().colors().border)
-                                            .child(crate::tools::transfer_curve_plot(points, cx)),
-                                    )
+                                    Some(self.render_transfer_curve_editor(
+                                        index,
+                                        name.clone(),
+                                        points,
+                                        field.entity_id(),
+                                        !disabled && self.model.read(cx).working.is_some(),
+                                        cx,
+                                    ))
                                 }
                                 _ => None,
                             })
@@ -10358,6 +10351,112 @@ impl GraphiteDocumentItem {
                     }
                 })
             }))
+    }
+
+    fn render_transfer_curve_editor(
+        &self,
+        index: usize,
+        name: SharedString,
+        points: &[DVec2],
+        field: EntityId,
+        editable: bool,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let selector = format!("GRAPHITE-GDD-TRANSFER-CURVE-{index}");
+        let bounds = Rc::new(Cell::new(None));
+        let left_bounds = bounds.clone();
+        let right_bounds = bounds.clone();
+        div()
+            .id(selector.clone())
+            .debug_selector(move || selector.clone())
+            .aria_label(format!("{name} transfer curve"))
+            .w(px(132.))
+            .h(px(132.))
+            .rounded_md()
+            .overflow_hidden()
+            .border_1()
+            .border_color(cx.theme().colors().border)
+            .when(editable, |plot| {
+                plot.cursor(gpui::CursorStyle::Crosshair)
+                    .on_click(
+                        cx.listener(move |item, event: &gpui::ClickEvent, window, cx| {
+                            if let Some(bounds) = left_bounds.get() {
+                                item.edit_transfer_curve_at(
+                                    index,
+                                    field,
+                                    (bounds, event.position()),
+                                    gpui::MouseButton::Left,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }),
+                    )
+                    .on_mouse_down(
+                        gpui::MouseButton::Right,
+                        cx.listener(move |item, event: &gpui::MouseDownEvent, window, cx| {
+                            if let Some(bounds) = right_bounds.get() {
+                                item.edit_transfer_curve_at(
+                                    index,
+                                    field,
+                                    (bounds, event.position),
+                                    gpui::MouseButton::Right,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }),
+                    )
+            })
+            .child(crate::tools::transfer_curve_plot(points, bounds, cx))
+    }
+
+    fn edit_transfer_curve_at(
+        &mut self,
+        index: usize,
+        field: EntityId,
+        (bounds, position): (gpui::Bounds<gpui::Pixels>, gpui::Point<gpui::Pixels>),
+        button: gpui::MouseButton,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let NodeCopyPanel::Ready(form) = &self.node_copy else {
+            return;
+        };
+        let model = self.model.read(cx);
+        if self.copy_task.is_some()
+            || model.working.is_none()
+            || !Arc::ptr_eq(&model.revision, &form.revision)
+            || form.raster_adjustment_field(index).map(Entity::entity_id) != Some(field)
+        {
+            return;
+        }
+        let Some(node) = form.selected_node() else {
+            return;
+        };
+        let Some(GddRasterAdjustmentInput {
+            value: GddRasterAdjustmentValue::CurvePoints(points),
+            ..
+        }) = node
+            .visible_raster_adjustment_inputs()
+            .find(|input| input.index == index && input.enabled)
+        else {
+            return;
+        };
+        if let Some(points) = crate::tools::transfer_curve_click(points, bounds, position, button) {
+            self.focus_handle.focus(window, cx);
+            self.apply_graph_edit(
+                GraphiteCopy::EditNode {
+                    node: Box::new(node.clone()),
+                    change: NodeCopyChange::RasterAdjustmentInput(
+                        index,
+                        GddRasterAdjustmentValue::CurvePoints(points),
+                    ),
+                },
+                window,
+                cx,
+            );
+        }
     }
 
     fn render_raster_adjustment_choice(
@@ -26694,6 +26793,119 @@ mod tests {
         );
         assert_eq!(
             filesystem.load_bytes(&path).await.expect("original ZIP"),
+            original
+        );
+    }
+
+    #[gpui::test]
+    async fn at_gra_raster_008_2_workspace_inserts_and_deletes_curve_points(
+        cx: &mut TestAppContext,
+    ) {
+        use graphite_std::raster_nodes::adjustments::curves;
+
+        let original = raster_adjustment_source_zip(curves::IDENTIFIER, 654).await;
+        let (workspace, window) = native_workspace(cx).await;
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let source = PathBuf::from("/project/curve-pointer.gdd.zip");
+        filesystem
+            .write(&source, &original)
+            .await
+            .expect("original Curves graph");
+        let item = workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(source.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open Curves")
+            .downcast::<GraphiteDocumentItem>()
+            .expect("native Inspector");
+        choose_copy_node(window, "GRAPHITE-GDD-NODE-COPY-ITEM-0");
+        let plot = "GRAPHITE-GDD-TRANSFER-CURVE-1";
+        let position = |window: &mut gpui::VisualTestContext| {
+            let bounds = window.debug_bounds(plot).expect("active composite curve");
+            bounds.origin + gpui::point(bounds.size.width / 2., bounds.size.height * 0.22)
+        };
+        assert!(window.debug_bounds(plot).is_none());
+        item.read_with(window, |item, cx| assert!(!item.is_dirty(cx)));
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        let insert = position(window);
+        window.simulate_click(insert, Default::default());
+        window.run_until_parked();
+        paint(window);
+
+        let points = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, _| {
+                let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                    panic!("native graph properties");
+                };
+                form.selected_node()
+                    .expect("selected Curves node")
+                    .raster_adjustment_inputs()
+                    .iter()
+                    .find_map(|input| match &input.value {
+                        GddRasterAdjustmentValue::CurvePoints(points) if input.index == 1 => {
+                            Some(points.clone())
+                        }
+                        _ => None,
+                    })
+                    .expect("active RGB curve points")
+            })
+        };
+        let edited = points(window);
+        let [start, middle, end] = edited.as_slice() else {
+            panic!("one point should be added to the RGB curve: {edited:?}");
+        };
+        assert_eq!((*start, *end), (DVec2::ZERO, DVec2::ONE));
+        assert!(
+            (middle.x - 0.5).abs() < 0.025 && middle.y > 0.75,
+            "{middle:?}"
+        );
+
+        let remove = position(window);
+        window.update(|window, cx| {
+            window.dispatch_event(
+                gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                    position: remove,
+                    button: gpui::MouseButton::Right,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+        });
+        window.run_until_parked();
+        paint(window);
+        assert_eq!(points(window), [DVec2::ZERO, DVec2::ONE]);
+        window.dispatch_action(editor::actions::Undo);
+        window.run_until_parked();
+        paint(window);
+        assert_eq!(points(window), edited);
+
+        let destination = PathBuf::from("/project/curve-pointer.gdd");
+        click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+        window.simulate_new_path_selection(|_| Some(destination.clone()));
+        window.run_until_parked();
+        let reopened = read_graphite_folder(filesystem.as_ref(), &destination)
+            .await
+            .expect("reopen edited curve");
+        let nodes = reopened
+            .graph_nodes()
+            .await
+            .expect("reopened Curves inputs");
+        let [node] = nodes.as_slice() else {
+            panic!("reopened Curves node");
+        };
+        assert!(node.raster_adjustment_inputs().iter().any(|input| matches!(
+            &input.value, GddRasterAdjustmentValue::CurvePoints(points) if input.index == 1 && points == &edited
+        )));
+        assert_eq!(
+            filesystem
+                .load_bytes(&source)
+                .await
+                .expect("unchanged original"),
             original
         );
     }
