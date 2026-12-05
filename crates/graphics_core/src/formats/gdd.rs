@@ -1607,15 +1607,14 @@ impl GddGraphNode {
                 repeat_array::ContentInput::INDEX
             }
             (
-                SavedGraphicProfile::SplitChannels | SavedGraphicProfile::ExtractChannel(_),
-                SavedGraphicProfile::EmptyImage,
-            ) => 0,
-            (
-                SavedGraphicProfile::RasterAdjustment,
-                SavedGraphicProfile::EmptyImage
+                SavedGraphicProfile::SplitChannels
                 | SavedGraphicProfile::ExtractChannel(_)
                 | SavedGraphicProfile::RasterAdjustment,
-            ) => 0,
+                SavedGraphicProfile::EmptyImage
+                | SavedGraphicProfile::CombineChannels
+                | SavedGraphicProfile::ExtractChannel(_)
+                | SavedGraphicProfile::RasterAdjustment,
+            ) if self.local_id != source.local_id => 0,
             (
                 SavedGraphicProfile::Fill,
                 SavedGraphicProfile::Rectangle
@@ -1683,24 +1682,24 @@ impl GddGraphNode {
         if output == 0 {
             return self.graphic_content_input_from(source);
         }
-        if (1..=4).contains(&output)
-            && self.same_network_as(source)
-            && matches!(
-                self.graphic_profile,
-                Some(SavedGraphicProfile::Layer(GddGraphLayerPreview::Merge))
-            )
-            && matches!(
+        if !(1..=4).contains(&output)
+            || !self.same_network_as(source)
+            || !matches!(
                 source.graphic_profile,
                 Some(SavedGraphicProfile::SplitChannels)
             )
         {
-            return self
-                .input_ports
-                .get(LAYER_CONTENT_INPUT)
-                .filter(|port| port.exposed && port.source.is_none())
-                .map(|_| LAYER_CONTENT_INPUT);
+            return None;
         }
-        None
+        let index = match self.graphic_profile? {
+            SavedGraphicProfile::Layer(GddGraphLayerPreview::Merge) => LAYER_CONTENT_INPUT,
+            SavedGraphicProfile::ExtractChannel(_) | SavedGraphicProfile::RasterAdjustment => 0,
+            _ => return None,
+        };
+        self.input_ports
+            .get(index)
+            .filter(|port| port.exposed && port.source.is_none())
+            .map(|_| index)
     }
 
     pub fn combine_channel_input_ports(&self) -> &[GddGraphInputPort] {
@@ -1724,8 +1723,15 @@ impl GddGraphNode {
         }
         let supported = matches!(
             (&source.graphic_profile, output),
-            (Some(SavedGraphicProfile::EmptyImage), 0)
-                | (Some(SavedGraphicProfile::SplitChannels), 1..=4)
+            (
+                Some(
+                    SavedGraphicProfile::EmptyImage
+                        | SavedGraphicProfile::CombineChannels
+                        | SavedGraphicProfile::ExtractChannel(_)
+                        | SavedGraphicProfile::RasterAdjustment
+                ),
+                0
+            ) | (Some(SavedGraphicProfile::SplitChannels), 1..=4)
         );
         supported
             && self
@@ -11321,62 +11327,29 @@ fn validate_saved_raster_work(
     budget: CpuSvgEvaluationBudget,
 ) -> Result<(), GddArchiveError> {
     let mut remaining = u64::from(budget.max_viewport_pixels);
-    let area = |size: UVec2| u64::from(size.x) * u64::from(size.y);
-    for node in network.nodes.values() {
-        let pixels = match &node.implementation {
-            DocumentNodeImplementation::ProtoNode(identifier)
-                if identifier == &empty_image::IDENTIFIER =>
+    let mut dimensions = BTreeMap::new();
+    for (&id, node) in &network.nodes {
+        let (output, buffers) = match &node.implementation {
+            DocumentNodeImplementation::Network(_)
+                if pinned_split_channels_input(node).is_some() =>
             {
-                area(
-                    saved_empty_image_size(node)
-                        .ok_or(GddArchiveError::UnsupportedGraphLayerPreview)?,
-                )
-            }
-            DocumentNodeImplementation::Network(_) => {
-                let Some(image) = pinned_split_channels_input(node) else {
-                    continue;
-                };
-                let size = bounded_channel_raster_size(network, image)
-                    .ok_or(GddArchiveError::UnsupportedGraphLayerPreview)?;
-                area(size)
-                    .checked_mul(4)
-                    .ok_or(GddArchiveError::GraphLayerPreviewBudget)?
+                (1, 4)
             }
             DocumentNodeImplementation::ProtoNode(identifier)
-                if identifier == &combine_channels::IDENTIFIER =>
-            {
-                let [_, channels @ ..] = node.inputs.as_slice() else {
-                    return Err(GddArchiveError::UnsupportedGraphLayerPreview);
-                };
-                let sizes = channels
-                    .iter()
-                    .map(|input| bounded_channel_raster_size(network, input))
-                    .collect::<Option<Vec<_>>>()
-                    .ok_or(GddArchiveError::UnsupportedGraphLayerPreview)?;
-                let mut present = sizes.into_iter().filter(|size| size.x != 0 && size.y != 0);
-                if let Some(first) = present.next()
-                    && present.all(|size| size == first)
-                {
-                    area(first)
-                } else {
-                    0
-                }
-            }
-            DocumentNodeImplementation::ProtoNode(identifier)
-                if identifier == &extract_channel::IDENTIFIER
+                if identifier == &empty_image::IDENTIFIER
+                    || identifier == &combine_channels::IDENTIFIER
+                    || identifier == &extract_channel::IDENTIFIER
                     || is_saved_simple_raster_adjustment(identifier) =>
             {
-                let input = node
-                    .inputs
-                    .first()
-                    .ok_or(GddArchiveError::UnsupportedGraphLayerPreview)?;
-                area(
-                    bounded_channel_raster_size(network, input)
-                        .ok_or(GddArchiveError::UnsupportedGraphLayerPreview)?,
-                )
+                (0, 1)
             }
             _ => continue,
         };
+        let size = bounded_channel_raster_size(network, id, output, &mut dimensions)
+            .ok_or(GddArchiveError::UnsupportedGraphLayerPreview)?;
+        let pixels = (u64::from(size.x) * u64::from(size.y))
+            .checked_mul(buffers)
+            .ok_or(GddArchiveError::GraphLayerPreviewBudget)?;
         remaining = remaining
             .checked_sub(pixels)
             .ok_or(GddArchiveError::GraphLayerPreviewBudget)?;
@@ -11384,37 +11357,61 @@ fn validate_saved_raster_work(
     Ok(())
 }
 
-fn bounded_channel_raster_size(network: &NodeNetwork, input: &NodeInput) -> Option<UVec2> {
-    match input {
-        // The caller admits only the pinned definitions' default, empty CPU raster literals.
+fn bounded_channel_raster_size(
+    network: &NodeNetwork,
+    id: NodeId,
+    output: usize,
+    dimensions: &mut BTreeMap<(NodeId, usize), UVec2>,
+) -> Option<UVec2> {
+    if let Some(&size) = dimensions.get(&(id, output)) {
+        return Some(size);
+    }
+    // The detached render graph has already rejected cycles and non-default raster literals.
+    let mut input_size = |input: &NodeInput| match input {
         NodeInput::Value { .. } => Some(UVec2::ZERO),
         NodeInput::Node {
             node_id,
-            output_index: 0,
-        } => {
-            let node = network.nodes.get(node_id)?;
-            let DocumentNodeImplementation::ProtoNode(identifier) = &node.implementation else {
+            output_index,
+        } => bounded_channel_raster_size(network, *node_id, *output_index, dimensions),
+        _ => None,
+    };
+    let node = network.nodes.get(&id)?;
+    let size = match (&node.implementation, output) {
+        (DocumentNodeImplementation::Network(_), 1..=4) => {
+            input_size(pinned_split_channels_input(node)?)?
+        }
+        (DocumentNodeImplementation::ProtoNode(identifier), 0)
+            if identifier == &empty_image::IDENTIFIER =>
+        {
+            saved_empty_image_size(node)?
+        }
+        (DocumentNodeImplementation::ProtoNode(identifier), 0)
+            if identifier == &combine_channels::IDENTIFIER =>
+        {
+            let [_, red, green, blue, alpha] = node.inputs.as_slice() else {
                 return None;
             };
-            if identifier == &empty_image::IDENTIFIER {
-                return saved_empty_image_size(node);
+            let [red, green, blue, alpha] = [red, green, blue, alpha].map(&mut input_size);
+            let mut present = [red?, green?, blue?, alpha?]
+                .into_iter()
+                .filter(|size| size.x != 0 && size.y != 0);
+            let first = present.next().unwrap_or_default();
+            if present.all(|size| size == first) {
+                first
+            } else {
+                UVec2::ZERO
             }
+        }
+        (DocumentNodeImplementation::ProtoNode(identifier), 0)
             if identifier == &extract_channel::IDENTIFIER
-                || is_saved_simple_raster_adjustment(identifier)
-            {
-                return bounded_channel_raster_size(network, node.inputs.first()?);
-            }
-            None
+                || is_saved_simple_raster_adjustment(identifier) =>
+        {
+            input_size(node.inputs.first()?)?
         }
-        NodeInput::Node {
-            node_id,
-            output_index: 1..=4,
-        } => {
-            let input = pinned_split_channels_input(network.nodes.get(node_id)?)?;
-            bounded_channel_raster_size(network, input)
-        }
-        _ => None,
-    }
+        _ => return None,
+    };
+    dimensions.insert((id, output), size);
+    Some(size)
 }
 
 fn is_saved_simple_raster_adjustment(identifier: &ProtoNodeIdentifier) -> bool {
@@ -11940,7 +11937,15 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
                 return None;
             };
             let mut replacements = vec![(extract_channel::ChannelInput::INDEX, channel)];
-            if output_wire(image) {
+            if output_wire(image)
+                || matches!(
+                    image,
+                    NodeInput::Node {
+                        output_index: 1..=4,
+                        ..
+                    }
+                )
+            {
                 replacements.push((extract_channel::InputInput::INDEX, image));
             }
             (
@@ -11957,10 +11962,16 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
             };
             (
                 resolve_proto_node_type(identifier.clone())?,
-                output_wire(image)
-                    .then_some((0, image))
-                    .into_iter()
-                    .collect(),
+                matches!(
+                    image,
+                    NodeInput::Node {
+                        output_index: 0..=4,
+                        ..
+                    }
+                )
+                .then_some((0, image))
+                .into_iter()
+                .collect(),
                 SavedGraphicProfile::RasterAdjustment,
             )
         }
@@ -17016,6 +17027,140 @@ mod tests {
                 ));
                 assert_eq!(source.original_bytes(), archive.as_ref());
             }
+        });
+    }
+
+    #[test]
+    fn at_gra_node_162_163_287_connects_saved_raster_channel_pipeline() {
+        use graphite_graph_craft::document::value::RenderOutputType;
+        use graphite_resource::ResourceRegistry;
+
+        futures::executor::block_on(async {
+            let [image, split, invert, combine, extract, merge, board] =
+                [5, 7, 9, 11, 13, 15, 17].map(NodeId);
+            let mut graph = raster_adjustment_artboard([image, merge, board], None);
+            let mut split_template = split_channels_node_definition()
+                .expect("pinned Split Channels")
+                .node_template_input_override([Some(NodeInput::node(image, 0))]);
+            split_template.normalize_stored_types();
+            graph.nodes.insert(split, split_template.into_parts().0);
+            for (id, identifier) in [
+                (invert, invert::IDENTIFIER),
+                (combine, combine_channels::IDENTIFIER),
+                (extract, extract_channel::IDENTIFIER),
+            ] {
+                let mut template = resolve_proto_node_type(identifier)
+                    .expect("pinned raster node")
+                    .default_node_template();
+                template.normalize_stored_types();
+                graph.nodes.insert(id, template.into_parts().0);
+            }
+            let resources = HashMapResourceStorage::new();
+            let mut owner = document();
+            owner
+                .commit_from_runtime(&graph, &NoMetadata, &ResourceRegistry::new(), &resources)
+                .expect("save unconnected raster nodes");
+            let original: Arc<[u8]> = owner
+                .export_to_bytes(
+                    ExportFormat::Zip,
+                    ExportOptions::default(),
+                    &resources,
+                    None,
+                )
+                .await
+                .expect("original ZIP")
+                .into();
+            let source = open_gdd_zip(&original, budget())
+                .await
+                .expect("reopen source");
+            let wires = [
+                (invert, 0, split, 4),
+                (combine, 1, invert, 0),
+                (combine, 2, split, 2),
+                (combine, 3, split, 3),
+                (extract, 0, combine, 0),
+                (merge, LAYER_CONTENT_INPUT, extract, 0),
+            ];
+            let mut edited: Option<InspectedGddV1> = None;
+            for (target, input, upstream, output) in wires {
+                let current = edited.as_ref().unwrap_or(&source);
+                let nodes = current.graph_nodes().await.expect("current graph");
+                let target_node = nodes
+                    .iter()
+                    .find(|node| node.local_id == target)
+                    .expect("target");
+                let source_node = nodes
+                    .iter()
+                    .find(|node| node.local_id == upstream)
+                    .expect("source");
+                let copy = if target == combine {
+                    current
+                        .connect_combine_channel_in_copy(
+                            target_node,
+                            input,
+                            source_node,
+                            output,
+                            budget(),
+                        )
+                        .await
+                } else {
+                    current
+                        .connect_graphic_content_output_in_copy(
+                            target_node,
+                            source_node,
+                            output,
+                            budget(),
+                        )
+                        .await
+                }
+                .expect("attach exact saved raster output");
+                edited = Some(copy);
+                graph.nodes.get_mut(&target).expect("reference node").inputs[input] =
+                    NodeInput::node(upstream, output);
+            }
+            let edited = edited.expect("reopened raster pipeline");
+            let nodes = edited.graph_nodes().await.expect("saved graph");
+            let saved_board = nodes
+                .iter()
+                .find(|node| node.local_id == board)
+                .expect("saved Artboard");
+            let configuration =
+                canvas_render_configuration(UVec2::splat(8), 1., DAffine2::IDENTITY);
+            let render_budget = CpuSvgEvaluationBudget {
+                max_viewport_pixels: 96,
+                max_output_bytes: 64 * 1024,
+            };
+            let actual = edited
+                .render_document_layer_svg(saved_board, configuration, render_budget)
+                .await
+                .expect("render saved raster pipeline");
+            let expected = evaluate_cpu_svg(&graph, configuration, render_budget, None)
+                .await
+                .expect("render original raster pipeline");
+            let image_element = |output: RenderOutput| {
+                let RenderOutputType::Svg { svg, .. } = output.data else {
+                    panic!("source and saved renderer output SVG")
+                };
+                svg.lines()
+                    .find(|line| line.trim_start().starts_with("<image "))
+                    .expect("composed raster")
+                    .to_owned()
+            };
+            assert_eq!(image_element(actual), image_element(expected));
+            assert!(matches!(
+                edited
+                    .render_document_layer_svg(
+                        saved_board,
+                        configuration,
+                        CpuSvgEvaluationBudget {
+                            max_viewport_pixels: 95,
+                            ..render_budget
+                        }
+                    )
+                    .await,
+                Err(GddArchiveError::GraphLayerPreviewBudget)
+            ));
+            assert_eq!(source.original_bytes(), original.as_ref());
         });
     }
 
