@@ -246,6 +246,8 @@ pub enum GddArchiveError {
     UnchangedGraphNodeName,
     #[error("Select a Graphite Text node with editable text and a supported font input.")]
     UnsupportedGraphArtworkText,
+    #[error("Connect this Graphite Text node to the saved Canvas to preview its font.")]
+    UnsupportedArtworkFontPreview,
     #[error("Enter a finite artwork font size of at least 1 px.")]
     InvalidArtworkFontSize,
     #[error("Enter finite artwork bounds of at least 1 px, or leave them empty.")]
@@ -581,13 +583,14 @@ impl GddArtboardCanvasPick {
 }
 
 #[derive(Clone, Copy)]
-enum ArtboardCanvasDraft<'a> {
+enum DocumentCanvasDraft<'a> {
     Move(&'a GddGraphNode, DVec2),
     Resize(
         &'a GddGraphNode,
         &'a GddArtboardCanvasPick,
         GddArtboardGeometry,
     ),
+    ArtworkFont(&'a GddGraphNode, Option<ResourceId>),
 }
 
 pub struct GddNetworkView {
@@ -4498,6 +4501,32 @@ impl InspectedGddV1 {
         self.render_canvas(target, camera, None).await
     }
 
+    pub async fn render_artwork_font_preview_svg(
+        &self,
+        node: &GddGraphNode,
+        font: Option<ResourceId>,
+        resolution: UVec2,
+        budget: CpuSvgEvaluationBudget,
+    ) -> Result<RenderOutput, GddArchiveError> {
+        self.check_node_edit_target(node)?;
+        if !matches!(node.graphic_profile, Some(SavedGraphicProfile::Text)) {
+            return Err(GddArchiveError::UnsupportedGraphArtworkText);
+        }
+        let canvas = self
+            .render_canvas(
+                GddCanvasRenderTarget {
+                    resolution,
+                    scale: 1.,
+                    budget,
+                    raster: None,
+                },
+                None,
+                Some(DocumentCanvasDraft::ArtworkFont(node, font)),
+            )
+            .await?;
+        Ok(canvas.render)
+    }
+
     pub async fn render_document_artboard_move_draft_svg(
         &self,
         node: &GddGraphNode,
@@ -4531,7 +4560,7 @@ impl InspectedGddV1 {
         self.render_canvas(
             target,
             Some(camera),
-            Some(ArtboardCanvasDraft::Move(node, location)),
+            Some(DocumentCanvasDraft::Move(node, location)),
         )
         .await
     }
@@ -4572,7 +4601,7 @@ impl InspectedGddV1 {
         self.render_canvas(
             target,
             Some(camera),
-            Some(ArtboardCanvasDraft::Resize(node, pick, geometry)),
+            Some(DocumentCanvasDraft::Resize(node, pick, geometry)),
         )
         .await
     }
@@ -4581,7 +4610,7 @@ impl InspectedGddV1 {
         &self,
         target: GddCanvasRenderTarget<'_>,
         camera: Option<PTZ>,
-        draft: Option<ArtboardCanvasDraft<'_>>,
+        draft: Option<DocumentCanvasDraft<'_>>,
     ) -> Result<GddDocumentCanvasOutput, GddArchiveError> {
         if self.hot_log_len() != 0 {
             return Err(GddArchiveError::PendingGraphEdits);
@@ -4589,6 +4618,10 @@ impl InspectedGddV1 {
         let GddCanvasRenderTarget {
             resolution, scale, ..
         } = target;
+        let artboard_draft = matches!(
+            draft,
+            Some(DocumentCanvasDraft::Move(..) | DocumentCanvasDraft::Resize(..))
+        );
         let graph = self.runtime_graph().await?;
         let [
             NodeInput::Node {
@@ -4607,20 +4640,29 @@ impl InspectedGddV1 {
             .map(|entry| (entry.local_id, entry.storage_id))
             .collect();
         let mut interface = graph.into_interface()?;
-        if let Some(ArtboardCanvasDraft::Resize(node, pick, geometry)) = draft {
+        if let Some(DocumentCanvasDraft::Resize(node, pick, geometry)) = draft {
             apply_document_artboard_resize(&mut interface, node, pick, geometry)?;
         }
         let (_, mut detached) = saved_canvas_network(interface.document_network())?;
+        if let Some(DocumentCanvasDraft::ArtworkFont(node, font)) = draft {
+            let input = detached
+                .nodes
+                .get_mut(&node.local_id)
+                .and_then(|text| text.inputs.get_mut(artwork_text::FontInput::INDEX))
+                .ok_or(GddArchiveError::UnsupportedArtworkFontPreview)?;
+            *input = saved_artwork_font_input(font)?;
+        }
         let resources = self.saved_graph_resources(&detached)?;
         let saved = detached
             .nodes
             .get(&root)
             .ok_or(GddArchiveError::UnsupportedGraphLayerPreview)?;
         if GddArtboardGeometry::read(saved).is_none() {
-            if draft.is_some() {
+            if artboard_draft {
                 return Err(GddArchiveError::UnsupportedArtboardGeometry);
             }
-            let can_draw_artboard = classify_document_artboard_source(&mut interface).is_ok();
+            let can_draw_artboard =
+                draft.is_none() && classify_document_artboard_source(&mut interface).is_ok();
             let mut output = Self::render_unframed_canvas(
                 &detached,
                 &resources,
@@ -4651,7 +4693,7 @@ impl InspectedGddV1 {
         } else {
             Vec::new()
         };
-        if let Some(ArtboardCanvasDraft::Move(node, location)) = draft {
+        if let Some(DocumentCanvasDraft::Move(node, location)) = draft {
             if !node.network_path.is_empty()
                 || !boards.contains(&node.local_id)
                 || interface.is_locked(&node.local_id, &[])
@@ -4784,7 +4826,7 @@ impl InspectedGddV1 {
             .collect();
         let has_canvas_geometry = can_draw_artboard
             || artboards.iter().any(|board| board.pick_target.is_some())
-            || draft.is_some();
+            || artboard_draft;
         Ok(GddDocumentCanvasOutput {
             snapping_document: has_canvas_geometry
                 .then(|| self.canvas_snapping_document(interface, &render, camera, logical_size)),
@@ -5926,20 +5968,7 @@ impl InspectedGddV1 {
             .collect::<Vec<_>>();
         if font_resource != node.artwork_font_resource() {
             let index = artwork_text::FontInput::INDEX;
-            let input = match font_resource {
-                Some(id) => NodeInput::value(TaggedValue::Resource(id), false),
-                None => resolve_proto_node_type(artwork_text::IDENTIFIER)
-                    .and_then(|definition| {
-                        definition
-                            .node_template_input_override([])
-                            .into_parts()
-                            .0
-                            .inputs
-                            .into_iter()
-                            .nth(index)
-                    })
-                    .ok_or(GddArchiveError::UnsupportedGraphArtworkText)?,
-            };
+            let input = saved_artwork_font_input(font_resource)?;
             inputs.push((
                 index,
                 InputConnector::node_at_index(node.local_id, index),
@@ -10469,6 +10498,23 @@ fn saved_artwork_font_reference(node: &DocumentNode) -> Option<ResourceId> {
     match saved_artwork_text_input(node, artwork_text::FontInput::INDEX)? {
         TaggedValue::Resource(id) => Some(*id),
         _ => None,
+    }
+}
+
+fn saved_artwork_font_input(font: Option<ResourceId>) -> Result<NodeInput, GddArchiveError> {
+    match font {
+        Some(id) => Ok(NodeInput::value(TaggedValue::Resource(id), false)),
+        None => resolve_proto_node_type(artwork_text::IDENTIFIER)
+            .and_then(|definition| {
+                definition
+                    .node_template_input_override([])
+                    .into_parts()
+                    .0
+                    .inputs
+                    .into_iter()
+                    .nth(artwork_text::FontInput::INDEX)
+            })
+            .ok_or(GddArchiveError::UnsupportedGraphArtworkText),
     }
 }
 
@@ -17602,6 +17648,65 @@ mod tests {
                     .hash(),
                 hash
             );
+        });
+    }
+
+    #[test]
+    fn at_gra_text_009_font_preview_renders_without_committing() {
+        use graphite_graph_craft::document::value::RenderOutputType;
+
+        futures::executor::block_on(async {
+            let id = ResourceId::from(17_u64);
+            let bytes =
+                include_bytes!("../../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
+            let document = saved_artwork_text_with_font(id, Some(bytes), None).await;
+            let nodes = document.graph_nodes().await.expect("saved Text");
+            let node = nodes
+                .iter()
+                .find(|node| node.artwork_font_resource() == Some(id))
+                .expect("addressed text");
+            let resolution = UVec2::new(320, 160);
+            let limits = CpuSvgEvaluationBudget {
+                max_viewport_pixels: 320 * 160,
+                max_output_bytes: 64 * 1024,
+            };
+            let original = document
+                .render_document_canvas_svg(resolution, 1., None, limits)
+                .await
+                .expect("embedded font outline");
+            let draft = document
+                .render_artwork_font_preview_svg(node, None, resolution, limits)
+                .await
+                .expect("source fallback outline");
+            let svg = |data| match data {
+                RenderOutputType::Svg { svg, .. } => {
+                    assert!(svg.contains("<path"));
+                    svg
+                }
+                _ => panic!("expected bounded SVG"),
+            };
+            assert_ne!(svg(original.render.data), svg(draft.data));
+            assert_eq!(
+                document
+                    .graph_nodes()
+                    .await
+                    .expect("original graph")
+                    .iter()
+                    .find(|current| current.storage_id() == node.storage_id())
+                    .and_then(GddGraphNode::artwork_font_resource),
+                Some(id)
+            );
+            assert!(matches!(
+                document
+                    .render_artwork_font_preview_svg(
+                        node,
+                        Some(ResourceId::from(99_u64)),
+                        resolution,
+                        limits
+                    )
+                    .await,
+                Err(GddArchiveError::ArtworkFontUnavailable(_))
+            ));
         });
     }
 

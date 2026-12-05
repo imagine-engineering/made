@@ -211,6 +211,28 @@ async fn preview_merge_thumbnail(
     .map_err(|error| error.to_string())
 }
 
+async fn preview_artwork_font_image(
+    contents: &InspectedGddV1,
+    node: &GddGraphNode,
+    font: Option<ResourceId>,
+    renderer: &SvgRenderer,
+) -> Result<Arc<RenderImage>, String> {
+    let resolution = UVec2::new(320, 160);
+    let budget = CpuSvgEvaluationBudget {
+        max_viewport_pixels: resolution.x * resolution.y,
+        max_output_bytes: 64 * 1024,
+    };
+    let output = contents
+        .render_artwork_font_preview_svg(node, font, resolution, budget)
+        .await
+        .map_err(|error| error.to_string())?;
+    SavedSceneTarget {
+        resolution,
+        scale: 1.,
+    }
+    .render_image(output, renderer)
+}
+
 enum InspectedDocument {
     Gdd { contents: Arc<InspectedGddV1> },
     Legacy(PreservedLegacyDocument),
@@ -1297,6 +1319,7 @@ struct NodeCopyForm {
     artwork_bounds: [Entity<Editor>; 2],
     artwork_alignment: TextAlign,
     artwork_font: Option<ResourceId>,
+    artwork_font_preview: NodeOutputPreview,
     retained_artwork_fill: Option<(StorageNodeId, graphite_core_types::Color)>,
     color: Entity<Editor>,
     ellipse_radii: [Entity<Editor>; 2],
@@ -1353,6 +1376,7 @@ impl NodeCopyForm {
             }),
             artwork_alignment: TextAlign::default(),
             artwork_font: None,
+            artwork_font_preview: NodeOutputPreview::Hidden,
             retained_artwork_fill: None,
             color: cx.new(|cx| Editor::single_line(window, cx)),
             ellipse_radii: std::array::from_fn(|_| cx.new(|cx| Editor::single_line(window, cx))),
@@ -1404,6 +1428,7 @@ impl NodeCopyForm {
     }
 
     fn reset_artwork_text(&mut self, window: &mut Window, cx: &mut Context<GraphiteDocumentItem>) {
+        self.artwork_font_preview = NodeOutputPreview::Hidden;
         let Some(node) = self.selected_node() else {
             return;
         };
@@ -8874,6 +8899,55 @@ impl GraphiteDocumentItem {
         )
     }
 
+    fn update_artwork_font_preview(&mut self, cx: &mut Context<Self>) {
+        let NodeCopyPanel::Ready(form) = &mut self.node_copy else {
+            return;
+        };
+        let Some(node) = form.selected_node() else {
+            return;
+        };
+        let font = form.artwork_font;
+        if font == node.artwork_font_resource() {
+            form.artwork_font_preview = NodeOutputPreview::Hidden;
+            cx.notify();
+            return;
+        }
+        let node = node.clone();
+        let snapshot = form.snapshot.clone();
+        let revision = form.revision.clone();
+        let renderer = cx.svg_renderer();
+        let evaluation = cx.background_spawn(async move {
+            futures::executor::block_on(preview_artwork_font_image(
+                &snapshot, &node, font, &renderer,
+            ))
+        });
+        let request = Arc::new(());
+        form.artwork_font_preview = NodeOutputPreview::Pending {
+            request: request.clone(),
+            _task: cx.spawn(async move |item, cx| {
+                let result = evaluation.await;
+                if let Err(error) = item.update(cx, |item, cx| {
+                    let NodeCopyPanel::Ready(form) = &mut item.node_copy else {
+                        return;
+                    };
+                    if !Arc::ptr_eq(&revision, &item.model.read(cx).revision)
+                        || !form.artwork_font_preview.is_pending_request(&request)
+                    {
+                        return;
+                    }
+                    form.artwork_font_preview = match result {
+                        Ok(image) => NodeOutputPreview::ReadyImage(image),
+                        Err(error) => NodeOutputPreview::Failed(error.into()),
+                    };
+                    cx.notify();
+                }) {
+                    log::debug!("Graphite font preview closed: {error:#}");
+                }
+            }),
+        };
+        cx.notify();
+    }
+
     fn render_artwork_font_menus(
         &self,
         form: &NodeCopyForm,
@@ -8948,7 +9022,7 @@ impl GraphiteDocumentItem {
                                             .is_some_and(|node| node.storage_id() == node_id)
                                     {
                                         form.artwork_font = font_id;
-                                        cx.notify();
+                                        item.update_artwork_font_preview(cx);
                                     }
                                 });
                             }
@@ -9054,6 +9128,25 @@ impl GraphiteDocumentItem {
             }
         });
         let font_menus = self.render_artwork_font_menus(form, node, window, cx);
+        let font_preview = match &form.artwork_font_preview {
+            NodeOutputPreview::ReadyImage(image) => Some(
+                div()
+                    .debug_selector(|| "GRAPHITE-GDD-ARTWORK-FONT-PREVIEW".into())
+                    .child(img(ImageSource::Render(image.clone())).w_full())
+                    .into_any_element(),
+            ),
+            NodeOutputPreview::Pending { .. } => Some(
+                Label::new("Rendering font preview…")
+                    .color(Color::Muted)
+                    .into_any_element(),
+            ),
+            NodeOutputPreview::Failed(error) => Some(
+                Label::new(error.clone())
+                    .color(Color::Error)
+                    .into_any_element(),
+            ),
+            _ => None,
+        };
         v_flex()
             .gap_2()
             .child(Label::new("Artwork text"))
@@ -9061,6 +9154,7 @@ impl GraphiteDocumentItem {
                 column.child(Label::new(font).color(Color::Muted))
             })
             .when_some(font_menus, |column, menus| column.child(menus))
+            .when_some(font_preview, |column, preview| column.child(preview))
             .child(
                 h_flex().gap_2().child(Label::new("Font size (px)")).child(
                     div()
@@ -16427,8 +16521,10 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         use graphite_core_types::NodeParameter as _;
-        use graphite_document_graph_storage::NoMetadata;
-        use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::resolve_proto_node_type;
+        use graphite_document_graph_storage::NodeMetadataSource;
+        use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::{
+            resolve_network_node_type, resolve_proto_node_type,
+        };
         use graphite_graph_craft::document::{NodeId, NodeInput, NodeNetwork, value::TaggedValue};
         use graphite_resource::{DataSource, ResourceRegistry, ResourceStorage};
 
@@ -16480,13 +16576,51 @@ mod tests {
             );
             registry.resolve(&id, storage.store(bytes));
         }
-        let text = resolve_proto_node_type(graphite_std::text::text::IDENTIFIER)
+        struct ArtworkLayer;
+        impl NodeMetadataSource for ArtworkLayer {
+            fn is_layer(&self, path: &[NodeId], node: NodeId) -> bool {
+                path.is_empty() && node == NodeId(2)
+            }
+
+            fn reference(&self, path: &[NodeId]) -> Option<&str> {
+                (path == [NodeId(2)]).then_some("Merge")
+            }
+        }
+
+        let mut text = resolve_proto_node_type(graphite_std::text::text::IDENTIFIER)
             .expect("pinned Text")
             .node_template_input_override([])
             .into_parts()
             .0;
+        text.inputs[graphite_std::text::text::TextInput::INDEX] =
+            NodeInput::value(TaggedValue::String("Made".into()), false);
+        let layer = resolve_network_node_type("Merge")
+            .expect("pinned Merge")
+            .node_template_input_override([None, Some(NodeInput::node(NodeId(4), 0))])
+            .into_parts()
+            .0;
+        let outlines = resolve_proto_node_type(graphite_std::text::text_to_vector::IDENTIFIER)
+            .expect("pinned Text to Vector")
+            .node_template_input_override([Some(NodeInput::node(NodeId(1), 0))])
+            .into_parts()
+            .0;
+        let mut fill = resolve_proto_node_type(graphite_std::vector_nodes::fill::IDENTIFIER)
+            .expect("pinned Fill")
+            .default_node_template();
+        fill.inputs[graphite_std::vector_nodes::fill::ContentInput::INDEX] =
+            NodeInput::node(NodeId(3), 0);
+        fill.inputs[graphite_std::vector_nodes::fill::PaintInput::INDEX] =
+            NodeInput::value(TaggedValue::Color(graphite_core_types::Color::BLACK), false);
         let mut network = NodeNetwork {
-            nodes: [(NodeId(1), text.clone())].into_iter().collect(),
+            nodes: [
+                (NodeId(1), text.clone()),
+                (NodeId(2), layer),
+                (NodeId(3), outlines),
+                (NodeId(4), fill.into_parts().0),
+            ]
+            .into_iter()
+            .collect(),
+            exports: vec![NodeInput::node(NodeId(2), 0)],
             ..Default::default()
         };
         for id in 17..=20 {
@@ -16496,7 +16630,7 @@ mod tests {
             network.nodes.insert(NodeId(id), reference);
         }
         owner
-            .commit_from_runtime(&network, &NoMetadata, &registry, &storage)
+            .commit_from_runtime(&network, &ArtworkLayer, &registry, &storage)
             .expect("save source and named embedded fonts");
         let original = owner
             .export_to_bytes(ExportFormat::Zip, ExportOptions::default(), &storage, None)
@@ -16556,14 +16690,34 @@ mod tests {
         click(window, family);
         click(window, "MENU_ITEM-IBM Plex Sans");
         assert_eq!(state(window), (Some(ResourceId::from(17_u64)), None));
+        let image = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, _| {
+                let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                    panic!("working-copy inspector")
+                };
+                match &form.artwork_font_preview {
+                    NodeOutputPreview::ReadyImage(image) => image.clone(),
+                    NodeOutputPreview::Failed(error) => panic!("font preview: {error}"),
+                    _ => panic!("rendered artwork preview"),
+                }
+            })
+        };
+        let regular = image(window);
         click(window, style);
         click(window, "MENU_ITEM-Regular Italic (400)");
+        assert_eq!(state(window), (Some(ResourceId::from(18_u64)), None));
+        assert!(regular.as_bytes(0) != image(window).as_bytes(0));
         click(window, family);
         click(window, "MENU_ITEM-Lilex");
         let selected = Some(ResourceId::from(20_u64));
         assert_eq!(state(window), (selected, None));
         click(window, "GRAPHITE-GDD-ARTWORK-TEXT-CANCEL");
         assert_eq!(state(window), (None, None));
+        assert!(
+            window
+                .debug_bounds("GRAPHITE-GDD-ARTWORK-FONT-PREVIEW")
+                .is_none()
+        );
         click(window, family);
         click(window, "MENU_ITEM-Lilex");
         click(window, style);
