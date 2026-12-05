@@ -52,7 +52,7 @@ use graphite_std::{
     extract_xy::XY,
     raster_nodes::adjustments::{
         AdjustmentChannel, DesaturateMethod, RedGreenBlue, RedGreenBlueAlpha, RelativeAbsolute,
-        SelectiveColorChoice,
+        SelectiveColorChoice, TonalRange,
     },
     text_nodes::TextAlign,
     transform::Footprint,
@@ -5622,6 +5622,7 @@ impl GraphiteDocumentItem {
                     | GddRasterAdjustmentValue::MixerChannel(_)
                     | GddRasterAdjustmentValue::SelectiveColorGroup(_)
                     | GddRasterAdjustmentValue::SelectiveColorMode(_)
+                    | GddRasterAdjustmentValue::ColorBalanceTone(_)
                     | GddRasterAdjustmentValue::LevelsChannel(_) => continue,
                 };
                 form.raster_adjustment_values
@@ -8029,6 +8030,7 @@ impl GraphiteDocumentItem {
             | GddRasterAdjustmentValue::MixerChannel(_)
             | GddRasterAdjustmentValue::SelectiveColorGroup(_)
             | GddRasterAdjustmentValue::SelectiveColorMode(_)
+            | GddRasterAdjustmentValue::ColorBalanceTone(_)
             | GddRasterAdjustmentValue::LevelsChannel(_) => {
                 return;
             }
@@ -9160,6 +9162,7 @@ impl GraphiteDocumentItem {
                     GddRasterAdjustmentValue::LevelsChannel(_)
                     | GddRasterAdjustmentValue::MixerChannel(_)
                     | GddRasterAdjustmentValue::SelectiveColorGroup(_)
+                    | GddRasterAdjustmentValue::ColorBalanceTone(_)
                     | GddRasterAdjustmentValue::BlendMode(_)
                     | GddRasterAdjustmentValue::DesaturateMethod(_) => {
                         self.render_raster_adjustment_choice(node, input, window, cx)?
@@ -9278,6 +9281,27 @@ impl GraphiteDocumentItem {
                                     SharedString::from(option.label),
                                     *choice == current,
                                     GddRasterAdjustmentValue::SelectiveColorGroup(*choice),
+                                )
+                            })
+                            .collect()
+                    })
+                    .collect(),
+            ),
+            GddRasterAdjustmentValue::ColorBalanceTone(current) => (
+                "Tone",
+                "graphite-gdd-color-balance-tone",
+                "GRAPHITE-GDD-COLOR-BALANCE-TONE",
+                current.to_string(),
+                TonalRange::list()
+                    .iter()
+                    .map(|group| {
+                        group
+                            .iter()
+                            .map(|(choice, option)| {
+                                (
+                                    SharedString::from(option.label),
+                                    *choice == current,
+                                    GddRasterAdjustmentValue::ColorBalanceTone(*choice),
                                 )
                             })
                             .collect()
@@ -25038,6 +25062,87 @@ mod tests {
                 .map(|input| input.index)
                 .collect::<Vec<_>>(),
             [38, 30, 31, 32, 33, 1],
+        );
+        assert_eq!(
+            filesystem.load_bytes(&path).await.expect("original ZIP"),
+            original
+        );
+    }
+
+    #[gpui::test]
+    async fn at_gra_node_160_workspace_edits_saved_color_balance_records(cx: &mut TestAppContext) {
+        use graphite_std::raster_nodes::adjustments::color_balance;
+
+        let original = raster_adjustment_source_zip(color_balance::IDENTIFIER, 647).await;
+        let (workspace, window) = native_workspace(cx).await;
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let path = PathBuf::from("/project/color-balance.gdd.zip");
+        filesystem
+            .write(&path, &original)
+            .await
+            .expect("source Color Balance document");
+        workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(path.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open source");
+        choose_copy_node(window, "GRAPHITE-GDD-NODE-COPY-ITEM-0");
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        click(window, "GRAPHITE-GDD-COLOR-BALANCE-TONE");
+        click(window, "GRAPHITE-GDD-COLOR-BALANCE-TONE-HIGHLIGHTS");
+        assert!(
+            window
+                .debug_bounds("GRAPHITE-GDD-RASTER-ADJUSTMENT-INPUT-4")
+                .is_none()
+        );
+        click(window, "GRAPHITE-GDD-RASTER-ADJUSTMENT-INPUT-9");
+        window.dispatch_action(editor::actions::SelectAll);
+        window.simulate_input("28.5");
+        window.run_until_parked();
+        paint(window);
+        click(window, "GRAPHITE-GDD-APPLY-RASTER-ADJUSTMENT-INPUT-9");
+        click(window, "GRAPHITE-GDD-RASTER-ADJUSTMENT-INPUT-10");
+        let edited_path = PathBuf::from("/project/edited-color-balance.gdd");
+        click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+        window.simulate_new_path_selection(|_| Some(edited_path.clone()));
+        window.run_until_parked();
+        let saved = read_graphite_folder(filesystem.as_ref(), &edited_path)
+            .await
+            .expect("reopen edited Color Balance");
+        let nodes = saved.graph_nodes().await.expect("saved graph");
+        let [node] = nodes.as_slice() else {
+            panic!("reopened Color Balance");
+        };
+        let parameters = node.raster_adjustment_inputs();
+        assert_eq!(parameters.len(), 11);
+        let find = |index| {
+            &parameters
+                .iter()
+                .find(|input| input.index == index)
+                .expect("saved parameter")
+                .value
+        };
+        assert!(matches!(
+            find(4),
+            GddRasterAdjustmentValue::Scalar(GddNumericValue::Number(0.))
+        ));
+        assert!(matches!(
+            find(9),
+            GddRasterAdjustmentValue::Scalar(GddNumericValue::Number(28.5))
+        ));
+        assert!(matches!(find(10), GddRasterAdjustmentValue::Boolean(false)));
+        assert!(matches!(
+            find(11),
+            GddRasterAdjustmentValue::ColorBalanceTone(TonalRange::Highlights)
+        ));
+        assert_eq!(
+            node.visible_raster_adjustment_inputs()
+                .map(|input| input.index)
+                .collect::<Vec<_>>(),
+            [11, 7, 8, 9, 10],
         );
         assert_eq!(
             filesystem.load_bytes(&path).await.expect("original ZIP"),

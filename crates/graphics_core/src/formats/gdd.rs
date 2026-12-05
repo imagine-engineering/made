@@ -86,9 +86,9 @@ use graphite_math_nodes::{
 use graphite_raster_nodes::{
     adjustments::{
         AdjustmentChannel, DesaturateMethod, RedGreenBlue, RedGreenBlueAlpha, RelativeAbsolute,
-        SelectiveColorChoice, black_and_white, brightness_contrast, channel_mixer, desaturate,
-        exposure, extract_channel, gamma_correction, invert, levels, make_opaque, posterize,
-        selective_color, threshold, vibrance,
+        SelectiveColorChoice, TonalRange, black_and_white, brightness_contrast, channel_mixer,
+        color_balance, desaturate, exposure, extract_channel, gamma_correction, invert, levels,
+        make_opaque, posterize, selective_color, threshold, vibrance,
     },
     blending_nodes::color_overlay,
     std_nodes::{combine_channels, empty_image},
@@ -1327,6 +1327,7 @@ pub enum GddRasterAdjustmentValue {
     MixerChannel(RedGreenBlue),
     SelectiveColorGroup(SelectiveColorChoice),
     SelectiveColorMode(RelativeAbsolute),
+    ColorBalanceTone(TonalRange),
 }
 
 impl GddRasterAdjustmentValue {
@@ -1349,6 +1350,7 @@ impl GddRasterAdjustmentValue {
             TaggedValue::RedGreenBlue(value) => Some(Self::MixerChannel(*value)),
             TaggedValue::SelectiveColorChoice(value) => Some(Self::SelectiveColorGroup(*value)),
             TaggedValue::RelativeAbsolute(value) => Some(Self::SelectiveColorMode(*value)),
+            TaggedValue::TonalRange(value) => Some(Self::ColorBalanceTone(*value)),
             _ => None,
         }
     }
@@ -1366,6 +1368,7 @@ impl GddRasterAdjustmentValue {
                 first == second
             }
             (Self::SelectiveColorMode(first), Self::SelectiveColorMode(second)) => first == second,
+            (Self::ColorBalanceTone(first), Self::ColorBalanceTone(second)) => first == second,
             _ => false,
         }
     }
@@ -1952,7 +1955,7 @@ impl GddGraphNode {
         let mut leading_toggle = None;
         let mut channel_picker = None;
         let mut visible_parameters = None;
-        let mut trailing_mode = None;
+        let mut trailing_control = None;
         for input in inputs {
             let (start, end) = match input.value {
                 GddRasterAdjustmentValue::LevelsChannel(channel) => {
@@ -2011,7 +2014,7 @@ impl GddGraphNode {
                 }
                 GddRasterAdjustmentValue::SelectiveColorGroup(group) => {
                     channel_picker = Some(input);
-                    trailing_mode = inputs
+                    trailing_control = inputs
                         .iter()
                         .find(|input| input.index == selective_color::ModeInput::INDEX);
                     match group {
@@ -2053,6 +2056,26 @@ impl GddGraphNode {
                         ),
                     }
                 }
+                GddRasterAdjustmentValue::ColorBalanceTone(tone) => {
+                    channel_picker = Some(input);
+                    trailing_control = inputs
+                        .iter()
+                        .find(|input| input.index == color_balance::PreserveLuminosityInput::INDEX);
+                    match tone {
+                        TonalRange::Shadows => (
+                            color_balance::ShadowsCyanRedInput::INDEX,
+                            color_balance::ShadowsYellowBlueInput::INDEX,
+                        ),
+                        TonalRange::Midtones => (
+                            color_balance::MidtonesCyanRedInput::INDEX,
+                            color_balance::MidtonesYellowBlueInput::INDEX,
+                        ),
+                        TonalRange::Highlights => (
+                            color_balance::HighlightsCyanRedInput::INDEX,
+                            color_balance::HighlightsYellowBlueInput::INDEX,
+                        ),
+                    }
+                }
                 _ => continue,
             };
             visible_parameters = Some(start..=end);
@@ -2066,7 +2089,7 @@ impl GddGraphNode {
                     .as_ref()
                     .is_none_or(|range| range.contains(&input.index))
             }))
-            .chain(trailing_mode)
+            .chain(trailing_control)
     }
 
     pub fn ellipse_radii(&self) -> Option<[f64; 2]> {
@@ -8236,6 +8259,10 @@ impl InspectedGddV1 {
             }
             (Boolean(_), Boolean(value)) => TaggedValue::Bool(*value),
             (
+                GddRasterAdjustmentValue::ColorBalanceTone(_),
+                GddRasterAdjustmentValue::ColorBalanceTone(value),
+            ) => TaggedValue::TonalRange(*value),
+            (
                 GddRasterAdjustmentValue::SelectiveColorGroup(_),
                 GddRasterAdjustmentValue::SelectiveColorGroup(value),
             ) => TaggedValue::SelectiveColorChoice(*value),
@@ -11705,6 +11732,7 @@ fn is_saved_raster_adjustment(identifier: &ProtoNodeIdentifier) -> bool {
         black_and_white::IDENTIFIER,
         brightness_contrast::IDENTIFIER,
         channel_mixer::IDENTIFIER,
+        color_balance::IDENTIFIER,
         color_overlay::IDENTIFIER,
         desaturate::IDENTIFIER,
         exposure::IDENTIFIER,
@@ -11802,6 +11830,13 @@ fn valid_saved_raster_adjustment_parameters(
                 && matches!(group.as_value(), Some(TaggedValue::SelectiveColorChoice(_)))
                 && adjustments.len() == 36
                 && adjustments.iter().all(|input| number(input).is_some())
+        }
+        [adjustments @ .., preserve, tone] if identifier == &color_balance::IDENTIFIER => {
+            matches!(preserve.as_value(), Some(TaggedValue::Bool(_)))
+                && matches!(tone, NodeInput::Value { exposed: false, .. })
+                && matches!(tone.as_value(), Some(TaggedValue::TonalRange(_)))
+                && adjustments.len() == 9
+                && adjustments.iter().all(|input| in_range(input, -100., 100.))
         }
         [monochrome, weights @ .., channel] if identifier == &channel_mixer::IDENTIFIER => {
             matches!(monochrome, NodeInput::Value { exposed: false, .. })
@@ -17768,6 +17803,41 @@ mod tests {
         assert_saved_raster_adjustment_parameters([
             (selective_color::IDENTIFIER, relative),
             (selective_color::IDENTIFIER, absolute),
+        ]);
+    }
+
+    #[test]
+    fn at_gra_node_160_3_renders_saved_color_balance_records() {
+        let mut preserved = default_raster_adjustment_parameters(color_balance::IDENTIFIER);
+        for (index, value) in [
+            (
+                color_balance::ShadowsCyanRedInput::INDEX,
+                TaggedValue::Number(-16.),
+            ),
+            (
+                color_balance::MidtonesMagentaGreenInput::INDEX,
+                TaggedValue::Number(26.),
+            ),
+            (
+                color_balance::HighlightsYellowBlueInput::INDEX,
+                TaggedValue::Number(28.5),
+            ),
+            (
+                color_balance::ToneInput::INDEX,
+                TaggedValue::TonalRange(TonalRange::Highlights),
+            ),
+        ] {
+            *preserved
+                .get_mut(index - 1)
+                .expect("pinned color balance index") = value;
+        }
+        let mut changed = preserved.clone();
+        *changed
+            .get_mut(color_balance::PreserveLuminosityInput::INDEX - 1)
+            .expect("pinned luminosity switch") = TaggedValue::Bool(false);
+        assert_saved_raster_adjustment_parameters([
+            (color_balance::IDENTIFIER, preserved),
+            (color_balance::IDENTIFIER, changed),
         ]);
     }
 
