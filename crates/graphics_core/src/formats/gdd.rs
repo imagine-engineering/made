@@ -269,6 +269,10 @@ pub enum GddArchiveError {
     UnsupportedEmptyImageColor,
     #[error("Enter finite sRGB Empty Image channels between 0 and 1.")]
     InvalidEmptyImageColor,
+    #[error("Select an Empty Image node with a hidden Transform input.")]
+    UnsupportedEmptyImageTransform,
+    #[error("Enter finite affine axes and translation for the Empty Image.")]
+    InvalidEmptyImageTransform,
     #[error("Select an editable Graphite text layer with an eligible Fill chain.")]
     UnsupportedArtworkFill,
     #[error("The Graphite node already has the requested pin state.")]
@@ -1221,6 +1225,7 @@ pub struct GddGraphNode {
     artboard_background: Option<Color>,
     fill_color: Option<Color>,
     empty_image_color: Option<Color>,
+    empty_image_transform: Option<DAffine2>,
     artwork_fill: Option<GddArtworkFill>,
     can_delete_in_copy: bool,
     can_duplicate_in_copy: bool,
@@ -1733,6 +1738,10 @@ impl GddGraphNode {
         self.empty_image_color
     }
 
+    pub fn empty_image_transform(&self) -> Option<DAffine2> {
+        self.empty_image_transform
+    }
+
     pub fn ellipse_radii(&self) -> Option<[f64; 2]> {
         match self.graphic_profile? {
             SavedGraphicProfile::Ellipse(radii) => Some(radii),
@@ -2093,6 +2102,7 @@ impl InspectedGddV1 {
                     artboard_background: None,
                     fill_color: None,
                     empty_image_color: None,
+                    empty_image_transform: None,
                     artwork_fill: None,
                     can_delete_in_copy: false,
                     can_duplicate_in_copy: false,
@@ -2372,6 +2382,7 @@ impl InspectedGddV1 {
                 if matches!(profile, SavedGraphicProfile::EmptyImage) {
                     node.empty_image_color =
                         hidden_graph_color(document, empty_image::ColorInput::INDEX);
+                    node.empty_image_transform = hidden_empty_image_transform(document);
                 }
                 if matches!(
                     profile,
@@ -8116,6 +8127,51 @@ impl InspectedGddV1 {
             .await
     }
 
+    pub async fn set_empty_image_transform_in_copy(
+        &self,
+        node: &GddGraphNode,
+        transform: DAffine2,
+        budget: GddArchiveBudget,
+    ) -> Result<Self, GddArchiveError> {
+        self.check_node_edit_target(node)?;
+        let original = node
+            .empty_image_transform()
+            .ok_or(GddArchiveError::UnsupportedEmptyImageTransform)?;
+        let bits = |value: DAffine2| value.to_cols_array().map(f64::to_bits);
+        if bits(original) == bits(transform) {
+            return Err(GddArchiveError::UnchangedGraphInput);
+        }
+        let path = &node.network_path;
+        let index = empty_image::TransformInput::INDEX;
+        let mut interface = self.runtime_graph().await?.into_interface()?;
+        let actual = |interface: &NodeNetworkInterface| {
+            let document = interface.document_node(&node.local_id, path)?;
+            let (_, SavedGraphicProfile::EmptyImage) = checked_saved_graphic_node(document)? else {
+                return None;
+            };
+            hidden_empty_image_transform(document)
+        };
+        if actual(&interface).map(bits) != Some(bits(original)) {
+            return Err(GddArchiveError::UnsupportedEmptyImageTransform);
+        }
+        interface.set_input(
+            &InputConnector::node_at_index(node.local_id, index),
+            NodeInput::value(TaggedValue::DAffine2(transform), false),
+            path,
+        );
+        if actual(&interface).map(bits) != Some(bits(transform)) {
+            return Err(GddArchiveError::InvalidEmptyImageTransform);
+        }
+        let copy = self
+            .finish_graph_input(node, interface, index, None, budget)
+            .await?;
+        let saved = copy.runtime_graph().await?.into_interface()?;
+        if actual(&saved).map(bits) != Some(bits(transform)) {
+            return Err(GddArchiveError::IncompleteGraphNodeEdit);
+        }
+        Ok(copy)
+    }
+
     pub async fn set_graph_artwork_fill_in_copy(
         &self,
         layer: &GddGraphNode,
@@ -11000,6 +11056,20 @@ fn valid_saved_ellipse_radius_value(value: &TaggedValue) -> bool {
         TaggedValue::Number(radius) => valid_saved_ellipse_radius(*radius),
         TaggedValue::Numbers(radii) => valid_saved_ellipse_radius_list(radii),
         _ => false,
+    }
+}
+
+fn hidden_empty_image_transform(node: &DocumentNode) -> Option<DAffine2> {
+    let NodeInput::Value {
+        tagged_value,
+        exposed: false,
+    } = node.inputs.get(empty_image::TransformInput::INDEX)?
+    else {
+        return None;
+    };
+    match **tagged_value {
+        TaggedValue::DAffine2(transform) => Some(transform),
+        _ => None,
     }
 }
 
@@ -18170,6 +18240,47 @@ mod tests {
                 let changed = image_element(&svg).expect("edited raster element");
                 assert_ne!(changed, actual);
                 assert!(changed.contains("transform=\"matrix(3,0,0,5,2,3)\""));
+                let image = edited_nodes
+                    .iter()
+                    .find(|node| node.local_id == image_id)
+                    .expect("same image");
+                assert!(matches!(
+                    edited
+                        .set_empty_image_transform_in_copy(
+                            image,
+                            DAffine2::from_scale(DVec2::new(f64::INFINITY, 1.)),
+                            budget(),
+                        )
+                        .await,
+                    Err(GddArchiveError::InvalidEmptyImageTransform)
+                ));
+                let transform = DAffine2::from_cols_array(&[2.5, 0.75, -0.25, 4.5, 6.5, -2.]);
+                let moved = edited
+                    .set_empty_image_transform_in_copy(image, transform, budget())
+                    .await
+                    .expect("edit only the saved Transform slot");
+                *expected
+                    .inputs
+                    .get_mut(empty_image::TransformInput::INDEX)
+                    .expect("pinned transform slot") =
+                    NodeInput::value(TaggedValue::DAffine2(transform), false);
+                let runtime = moved.runtime_graph().await.expect("read edited graph");
+                assert_eq!(runtime.network.exports, graph.exports);
+                assert_eq!(runtime.network.nodes.get(&image_id), Some(&expected));
+                let nodes = moved.graph_nodes().await.expect("moved raster inspection");
+                let board = nodes
+                    .iter()
+                    .find(|node| node.local_id == board_id)
+                    .expect("same artboard");
+                let moved = moved
+                    .render_document_layer_svg(board, configuration, pixel_budget)
+                    .await
+                    .expect("render the edited affine transform");
+                let RenderOutputType::Svg { svg, .. } = moved.data else {
+                    panic!("moved SVG");
+                };
+                let moved = image_element(&svg).expect("moved raster element");
+                assert!(moved.contains("transform=\"matrix(2.5,0.75,-0.25,4.5,6.5,-2)\""));
                 assert_eq!(saved.original_bytes(), encoded.as_ref());
             }
         });

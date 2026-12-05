@@ -1326,6 +1326,7 @@ struct NodeCopyForm {
     color: Entity<Editor>,
     ellipse_radii: [Entity<Editor>; 2],
     combine_vec2_components: [Entity<Editor>; 2],
+    empty_image_transform: [Entity<Editor>; 3],
     layer_opacity: [Entity<Editor>; 2],
     output_preview: NodeOutputPreview,
     document_run: NodeOutputPreview,
@@ -1384,6 +1385,9 @@ impl NodeCopyForm {
             color: cx.new(|cx| Editor::single_line(window, cx)),
             ellipse_radii: std::array::from_fn(|_| cx.new(|cx| Editor::single_line(window, cx))),
             combine_vec2_components: std::array::from_fn(|_| {
+                cx.new(|cx| Editor::single_line(window, cx))
+            }),
+            empty_image_transform: std::array::from_fn(|_| {
                 cx.new(|cx| Editor::single_line(window, cx))
             }),
             layer_opacity: std::array::from_fn(|_| {
@@ -1971,6 +1975,7 @@ enum NodeCopyChange {
     ArtboardBackground([f32; 4]),
     FillColor([f32; 4]),
     EmptyImageColor([f32; 4]),
+    EmptyImageTransform(DAffine2),
     ArtworkFill(Option<graphite_core_types::Color>),
     EllipseRadius(GddEllipseAxis, f64),
     EllipseRadiusSource(GddEllipseAxis, Option<Box<GddGraphNode>>),
@@ -2078,6 +2083,11 @@ impl NodeCopyChange {
             Self::EmptyImageColor(channels) => {
                 archive
                     .set_empty_image_color_in_copy(node, channels, ARCHIVE_BUDGET)
+                    .await
+            }
+            Self::EmptyImageTransform(transform) => {
+                archive
+                    .set_empty_image_transform_in_copy(node, transform, ARCHIVE_BUDGET)
                     .await
             }
             Self::ArtworkFill(color) => {
@@ -5539,6 +5549,19 @@ impl GraphiteDocumentItem {
             {
                 form.set_color_draft(color, window, cx);
             }
+            if let Some(transform) = node.empty_image_transform() {
+                let fields = [
+                    transform.matrix2.x_axis,
+                    transform.matrix2.y_axis,
+                    transform.translation,
+                ];
+                for (field, components) in form.empty_image_transform.iter().zip(fields) {
+                    let value = GddNumericValue::Vector(components.to_array());
+                    field.update(cx, |editor, cx| {
+                        editor.set_text(value.to_string(), window, cx)
+                    });
+                }
+            }
             if let Some(radii) = node.ellipse_radii() {
                 for (field, radius) in form.ellipse_radii.iter().zip(radii) {
                     field.update(cx, |editor, cx| {
@@ -7892,6 +7915,57 @@ impl GraphiteDocumentItem {
         }
     }
 
+    fn change_empty_image_transform(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let NodeCopyPanel::Ready(form) = &self.node_copy else {
+            return;
+        };
+        let model = self.model.read(cx);
+        if self.copy_task.is_some()
+            || model.working.is_none()
+            || !Arc::ptr_eq(&model.revision, &form.revision)
+        {
+            return;
+        }
+        let Some(node) = form
+            .selected_node()
+            .filter(|node| node.empty_image_transform().is_some())
+        else {
+            return;
+        };
+        let [horizontal, vertical, translation] = form
+            .empty_image_transform
+            .each_ref()
+            .map(|field| GddNumericValue::Vector([0., 0.]).parse_like(&field.read(cx).text(cx)));
+        let (
+            Ok(GddNumericValue::Vector(horizontal)),
+            Ok(GddNumericValue::Vector(vertical)),
+            Ok(GddNumericValue::Vector(translation)),
+        ) = (horizontal, vertical, translation)
+        else {
+            self.copy_feedback = Some((
+                GddArchiveError::InvalidEmptyImageTransform
+                    .to_string()
+                    .into(),
+                Color::Error,
+            ));
+            cx.notify();
+            return;
+        };
+        let transform = DAffine2::from_cols(
+            DVec2::from_array(horizontal),
+            DVec2::from_array(vertical),
+            DVec2::from_array(translation),
+        );
+        self.apply_graph_edit(
+            GraphiteCopy::EditNode {
+                node: Box::new(node.clone()),
+                change: NodeCopyChange::EmptyImageTransform(transform),
+            },
+            window,
+            cx,
+        );
+    }
+
     fn change_split_vec2_input(
         &mut self,
         change_exposure: bool,
@@ -8817,6 +8891,47 @@ impl GraphiteDocumentItem {
                         .disabled(self.copy_task.is_some())
                         .on_click(cx.listener(|item, _, window, cx| {
                             item.change_artboard_geometry(window, cx)
+                        })),
+                    ),
+            )
+    }
+
+    fn render_empty_image_transform(
+        &self,
+        form: &NodeCopyForm,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        v_flex()
+            .gap_2()
+            .children(
+                [
+                    ("X axis (x, y)", "GRAPHITE-GDD-EMPTY-IMAGE-TRANSFORM-X"),
+                    ("Y axis (x, y)", "GRAPHITE-GDD-EMPTY-IMAGE-TRANSFORM-Y"),
+                    ("Translation (x, y)", "GRAPHITE-GDD-EMPTY-IMAGE-TRANSLATION"),
+                ]
+                .into_iter()
+                .zip(&form.empty_image_transform)
+                .map(|((label, id), field)| {
+                    v_flex().gap_1().child(Label::new(label)).child(
+                        div()
+                            .id(id)
+                            .aria_label(label)
+                            .debug_selector(move || id.into())
+                            .child(field.clone()),
+                    )
+                }),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "GRAPHITE-GDD-APPLY-EMPTY-IMAGE-TRANSFORM".into())
+                    .child(
+                        Button::new(
+                            "graphite-gdd-apply-empty-image-transform",
+                            "Apply Transform",
+                        )
+                        .disabled(self.copy_task.is_some())
+                        .on_click(cx.listener(|item, _, window, cx| {
+                            item.change_empty_image_transform(window, cx);
                         })),
                     ),
             )
@@ -10296,6 +10411,9 @@ impl GraphiteDocumentItem {
                             .when(working && selected.empty_image_color().is_some(), |panel| {
                                 panel.child(self.render_graph_color(form, SavedGraphColor::EmptyImage, working, cx))
                             })
+                            .when(working && selected.empty_image_transform().is_some(), |panel| {
+                                panel.child(self.render_empty_image_transform(form, cx))
+                            })
                             .when_some(selected.artwork_fill().filter(|_| working), |panel, fill| {
                                 panel.child(
                                     div().debug_selector(|| "GRAPHITE-GDD-ARTWORK-FILL-ENABLED".into()).child(
@@ -10864,6 +10982,7 @@ impl GraphiteDocumentItem {
                             | NodeCopyChange::ArtboardGeometry(_)
                             | NodeCopyChange::FillColor(_)
                             | NodeCopyChange::EmptyImageColor(_)
+                            | NodeCopyChange::EmptyImageTransform(_)
                             | NodeCopyChange::ArtworkFill(_)
                             | NodeCopyChange::ArtboardBackground(_)
                             | NodeCopyChange::EllipseRadius(_, _)
@@ -22459,6 +22578,43 @@ mod tests {
         assert_eq!(selected_color(window), (id, before));
         click(window, "GRAPHITE-GDD-REDO");
         assert_eq!(selected_color(window), (id, changed));
+        let selected_transform = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, _| {
+                let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                    panic!("native transform inspector")
+                };
+                form.selected_node()
+                    .and_then(GddGraphNode::empty_image_transform)
+                    .expect("typed transform")
+            })
+        };
+        let change_pair = |window: &mut gpui::VisualTestContext, field, value: &str| {
+            click(window, field);
+            window.dispatch_action(editor::actions::SelectAll);
+            window.simulate_input(value);
+            window.run_until_parked();
+            paint(window);
+        };
+        let original_transform = DAffine2::from_scale(DVec2::new(3., 5.));
+        assert_eq!(selected_transform(window), original_transform);
+        change_pair(window, "GRAPHITE-GDD-EMPTY-IMAGE-TRANSFORM-X", "NaN, 0");
+        let revision = item.read_with(window, |item, cx| item.model.read(cx).revision.clone());
+        click(window, "GRAPHITE-GDD-APPLY-EMPTY-IMAGE-TRANSFORM");
+        item.read_with(window, |item, cx| {
+            assert!(Arc::ptr_eq(&revision, &item.model.read(cx).revision));
+            assert!(matches!(item.copy_feedback.as_ref(), Some((message, Color::Error)) if message.as_ref() == GddArchiveError::InvalidEmptyImageTransform.to_string()));
+        });
+        change_pair(window, "GRAPHITE-GDD-EMPTY-IMAGE-TRANSFORM-X", "2.5, 0.75");
+        change_pair(window, "GRAPHITE-GDD-EMPTY-IMAGE-TRANSFORM-Y", "-0.25, 4.5");
+        change_pair(window, "GRAPHITE-GDD-EMPTY-IMAGE-TRANSLATION", "6.5, -2");
+        let transform = DAffine2::from_cols_array(&[2.5, 0.75, -0.25, 4.5, 6.5, -2.]);
+        click(window, "GRAPHITE-GDD-APPLY-EMPTY-IMAGE-TRANSFORM");
+        assert_eq!(selected_transform(window), transform);
+        click(window, "GRAPHITE-GDD-UNDO");
+        assert_eq!(selected_transform(window), original_transform);
+        assert_eq!(selected_color(window), (id, changed));
+        click(window, "GRAPHITE-GDD-REDO");
+        assert_eq!(selected_transform(window), transform);
         let edited_path = PathBuf::from("/project/edited-empty-image.gdd");
         click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
         window.simulate_new_path_selection(|_| Some(edited_path.clone()));
@@ -22472,6 +22628,7 @@ mod tests {
             .find(|node| node.storage_id() == id)
             .expect("same saved image");
         assert_eq!(saved_node.empty_image_color(), Some(changed));
+        assert_eq!(saved_node.empty_image_transform(), Some(transform));
         assert_eq!(
             filesystem
                 .load_bytes(&path)
