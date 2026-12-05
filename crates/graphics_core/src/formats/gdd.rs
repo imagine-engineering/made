@@ -265,6 +265,10 @@ pub enum GddArchiveError {
     UnsupportedGraphFillColor,
     #[error("Enter finite sRGB fill channels between 0 and 1.")]
     InvalidGraphFillColor,
+    #[error("Select an Empty Image node with a hidden Color input.")]
+    UnsupportedEmptyImageColor,
+    #[error("Enter finite sRGB Empty Image channels between 0 and 1.")]
+    InvalidEmptyImageColor,
     #[error("Select an editable Graphite text layer with an eligible Fill chain.")]
     UnsupportedArtworkFill,
     #[error("The Graphite node already has the requested pin state.")]
@@ -1100,6 +1104,7 @@ pub enum GddArtworkFont {
 enum SavedColorInput {
     ArtboardBackground,
     Fill,
+    EmptyImage,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1215,6 +1220,7 @@ pub struct GddGraphNode {
     artboard_geometry: Option<GddArtboardGeometry>,
     artboard_background: Option<Color>,
     fill_color: Option<Color>,
+    empty_image_color: Option<Color>,
     artwork_fill: Option<GddArtworkFill>,
     can_delete_in_copy: bool,
     can_duplicate_in_copy: bool,
@@ -1723,6 +1729,10 @@ impl GddGraphNode {
         self.artboard_background
     }
 
+    pub fn empty_image_color(&self) -> Option<Color> {
+        self.empty_image_color
+    }
+
     pub fn ellipse_radii(&self) -> Option<[f64; 2]> {
         match self.graphic_profile? {
             SavedGraphicProfile::Ellipse(radii) => Some(radii),
@@ -2082,6 +2092,7 @@ impl InspectedGddV1 {
                     artboard_geometry: None,
                     artboard_background: None,
                     fill_color: None,
+                    empty_image_color: None,
                     artwork_fill: None,
                     can_delete_in_copy: false,
                     can_duplicate_in_copy: false,
@@ -2357,6 +2368,10 @@ impl InspectedGddV1 {
                 }
                 if matches!(profile, SavedGraphicProfile::Fill) {
                     node.fill_color = hidden_graph_color(document, fill::PaintInput::INDEX);
+                }
+                if matches!(profile, SavedGraphicProfile::EmptyImage) {
+                    node.empty_image_color =
+                        hidden_graph_color(document, empty_image::ColorInput::INDEX);
                 }
                 if matches!(
                     profile,
@@ -8091,6 +8106,16 @@ impl InspectedGddV1 {
             .await
     }
 
+    pub async fn set_empty_image_color_in_copy(
+        &self,
+        node: &GddGraphNode,
+        channels: [f32; 4],
+        budget: GddArchiveBudget,
+    ) -> Result<Self, GddArchiveError> {
+        self.set_literal_graph_color_in_copy(node, SavedColorInput::EmptyImage, channels, budget)
+            .await
+    }
+
     pub async fn set_graph_artwork_fill_in_copy(
         &self,
         layer: &GddGraphNode,
@@ -8314,6 +8339,12 @@ impl InspectedGddV1 {
                 node.fill_color(),
                 GddArchiveError::UnsupportedGraphFillColor,
                 GddArchiveError::InvalidGraphFillColor,
+            ),
+            SavedColorInput::EmptyImage => (
+                empty_image::ColorInput::INDEX,
+                node.empty_image_color(),
+                GddArchiveError::UnsupportedEmptyImageColor,
+                GddArchiveError::InvalidEmptyImageColor,
             ),
         };
         let Some(original) = original else {
@@ -18098,6 +18129,47 @@ mod tests {
                     image_element(&expected_svg).expect("raster element in source render");
                 assert_eq!(actual, expected);
                 assert!(actual.contains("transform=\"matrix(3,0,0,5,2,3)\""));
+                let image = nodes
+                    .iter()
+                    .find(|node| node.local_id == image_id)
+                    .expect("saved Empty Image");
+                let original = image.empty_image_color().expect("hidden color");
+                let mut channels = original.to_gamma_srgb_channels();
+                channels[3] = 0.25;
+                let edited = saved
+                    .set_empty_image_color_in_copy(image, channels, budget())
+                    .await
+                    .expect("edit only the saved Color slot");
+                let changed = edited.runtime_graph().await.expect("read edited graph");
+                let before = graph.nodes.get(&image_id).expect("original source node");
+                let mut expected = before.clone();
+                let changed_color =
+                    Color::from_rgbaf32_unchecked(original.r(), original.g(), original.b(), 0.25);
+                *expected
+                    .inputs
+                    .get_mut(empty_image::ColorInput::INDEX)
+                    .expect("pinned color slot") =
+                    NodeInput::value(TaggedValue::Color(changed_color), false);
+                assert_eq!(changed.network.exports, graph.exports);
+                assert_eq!(changed.network.nodes.get(&image_id), Some(&expected));
+                let edited_nodes = edited
+                    .graph_nodes()
+                    .await
+                    .expect("edited raster inspection");
+                let board = edited_nodes
+                    .iter()
+                    .find(|node| node.local_id == board_id)
+                    .expect("same artboard");
+                let changed = edited
+                    .render_document_layer_svg(board, configuration, pixel_budget)
+                    .await
+                    .expect("render the edited color");
+                let RenderOutputType::Svg { svg, .. } = changed.data else {
+                    panic!("edited SVG");
+                };
+                let changed = image_element(&svg).expect("edited raster element");
+                assert_ne!(changed, actual);
+                assert!(changed.contains("transform=\"matrix(3,0,0,5,2,3)\""));
                 assert_eq!(saved.original_bytes(), encoded.as_ref());
             }
         });

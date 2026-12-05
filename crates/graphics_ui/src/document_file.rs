@@ -1304,6 +1304,7 @@ struct SavedLayerPlacementMenu {
 enum SavedGraphColor {
     ArtboardBackground,
     Fill,
+    EmptyImage,
 }
 
 struct NodeCopyForm {
@@ -1969,6 +1970,7 @@ enum NodeCopyChange {
     ArtboardGeometry(GddArtboardGeometry),
     ArtboardBackground([f32; 4]),
     FillColor([f32; 4]),
+    EmptyImageColor([f32; 4]),
     ArtworkFill(Option<graphite_core_types::Color>),
     EllipseRadius(GddEllipseAxis, f64),
     EllipseRadiusSource(GddEllipseAxis, Option<Box<GddGraphNode>>),
@@ -2071,6 +2073,11 @@ impl NodeCopyChange {
             Self::FillColor(channels) => {
                 archive
                     .set_graph_fill_color_in_copy(node, channels, ARCHIVE_BUDGET)
+                    .await
+            }
+            Self::EmptyImageColor(channels) => {
+                archive
+                    .set_empty_image_color_in_copy(node, channels, ARCHIVE_BUDGET)
                     .await
             }
             Self::ArtworkFill(color) => {
@@ -5525,7 +5532,11 @@ impl GraphiteDocumentItem {
                     editor.set_text(format!("{width}, {height}"), window, cx)
                 });
             }
-            if let Some(color) = node.artboard_background().or_else(|| node.fill_color()) {
+            if let Some(color) = node
+                .artboard_background()
+                .or_else(|| node.fill_color())
+                .or_else(|| node.empty_image_color())
+            {
                 form.set_color_draft(color, window, cx);
             }
             if let Some(radii) = node.ellipse_radii() {
@@ -7844,12 +7855,18 @@ impl GraphiteDocumentItem {
             SavedGraphColor::ArtboardBackground if node.artboard_background().is_some() => {
                 "Artboard Background"
             }
-            SavedGraphColor::Fill if node.fill_color().is_some() => {
+            SavedGraphColor::Fill | SavedGraphColor::EmptyImage => {
                 let model = self.model.read(cx);
                 if model.working.is_none() || !Arc::ptr_eq(&model.revision, &form.revision) {
                     return;
                 }
-                "Fill Color"
+                match color {
+                    SavedGraphColor::Fill if node.fill_color().is_some() => "Fill Color",
+                    SavedGraphColor::EmptyImage if node.empty_image_color().is_some() => {
+                        "Image Color"
+                    }
+                    _ => return,
+                }
             }
             _ => return,
         };
@@ -7862,6 +7879,7 @@ impl GraphiteDocumentItem {
                             NodeCopyChange::ArtboardBackground(channels)
                         }
                         SavedGraphColor::Fill => NodeCopyChange::FillColor(channels),
+                        SavedGraphColor::EmptyImage => NodeCopyChange::EmptyImageColor(channels),
                     },
                 },
                 window,
@@ -8831,6 +8849,14 @@ impl GraphiteDocumentItem {
                 "GRAPHITE-GDD-APPLY-FILL-COLOR",
                 "Fill color (sRGB RGBA, 0–1)",
                 "Apply Fill Color",
+            ),
+            SavedGraphColor::EmptyImage => (
+                "graphite-gdd-empty-image-color",
+                "GRAPHITE-GDD-EMPTY-IMAGE-COLOR",
+                "graphite-gdd-apply-empty-image-color",
+                "GRAPHITE-GDD-APPLY-EMPTY-IMAGE-COLOR",
+                "Image color (sRGB RGBA, 0–1)",
+                "Apply Image Color",
             ),
         };
         v_flex()
@@ -10267,6 +10293,9 @@ impl GraphiteDocumentItem {
                             .when(working && selected.fill_color().is_some(), |panel| {
                                 panel.child(self.render_graph_color(form, SavedGraphColor::Fill, working, cx))
                             })
+                            .when(working && selected.empty_image_color().is_some(), |panel| {
+                                panel.child(self.render_graph_color(form, SavedGraphColor::EmptyImage, working, cx))
+                            })
                             .when_some(selected.artwork_fill().filter(|_| working), |panel, fill| {
                                 panel.child(
                                     div().debug_selector(|| "GRAPHITE-GDD-ARTWORK-FILL-ENABLED".into()).child(
@@ -10834,6 +10863,7 @@ impl GraphiteDocumentItem {
                             | NodeCopyChange::SplitVec2Source(_)
                             | NodeCopyChange::ArtboardGeometry(_)
                             | NodeCopyChange::FillColor(_)
+                            | NodeCopyChange::EmptyImageColor(_)
                             | NodeCopyChange::ArtworkFill(_)
                             | NodeCopyChange::ArtboardBackground(_)
                             | NodeCopyChange::EllipseRadius(_, _)
@@ -22318,6 +22348,135 @@ mod tests {
         ));
         assert_eq!(
             filesystem.load_bytes(&path).await.expect("original ZIP"),
+            original
+        );
+    }
+
+    #[gpui::test]
+    async fn at_gra_node_038_workspace_edits_a_saved_empty_image_color(cx: &mut TestAppContext) {
+        use graphite_document_graph_storage::NoMetadata;
+        use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::resolve_proto_node_type;
+        use graphite_graph_craft::document::{NodeId, NodeInput, NodeNetwork, value::TaggedValue};
+        use graphite_resource::ResourceRegistry;
+        use graphite_std::raster_nodes::std_nodes::empty_image;
+
+        let node_id = NodeId(38);
+        let original_color =
+            graphite_core_types::Color::from_gamma_srgb_channels(0.2, 0.4, 0.8, 1.);
+        let node = resolve_proto_node_type(empty_image::IDENTIFIER)
+            .expect("pinned Empty Image")
+            .node_template_input_override([
+                Some(NodeInput::value(
+                    TaggedValue::DAffine2(DAffine2::from_scale(DVec2::new(3., 5.))),
+                    false,
+                )),
+                Some(NodeInput::value(TaggedValue::Color(original_color), false)),
+            ])
+            .into_parts()
+            .0;
+        let graph = NodeNetwork {
+            nodes: [(node_id, node)].into_iter().collect(),
+            exports: vec![NodeInput::node(node_id, 0)],
+            ..Default::default()
+        };
+        let mut owner = GddV1::create_in(
+            AnyContainer::Memory(MemoryBackend::new()),
+            GddV1Layout,
+            Default::default(),
+            638,
+            "Pinned Graphite".into(),
+            "Pinned library".into(),
+        )
+        .expect("source raster");
+        let resources = HashMapResourceStorage::new();
+        owner
+            .commit_from_runtime(&graph, &NoMetadata, &ResourceRegistry::new(), &resources)
+            .expect("save the exact Empty Image");
+        let original = owner
+            .export_to_bytes(
+                ExportFormat::Zip,
+                ExportOptions::default(),
+                &resources,
+                None,
+            )
+            .await
+            .expect("source ZIP");
+        let (workspace, window) = native_workspace(cx).await;
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let path = PathBuf::from("/project/empty-image-color.gdd.zip");
+        filesystem
+            .write(&path, &original)
+            .await
+            .expect("saved source");
+        let item = workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(path.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open source")
+            .downcast::<GraphiteDocumentItem>()
+            .expect("native Inspector");
+        choose_copy_node(window, "GRAPHITE-GDD-NODE-COPY-ITEM-0");
+        assert!(
+            window
+                .debug_bounds("GRAPHITE-GDD-EMPTY-IMAGE-COLOR")
+                .is_none()
+        );
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        let edit = |window: &mut gpui::VisualTestContext, value: &str| {
+            click(window, "GRAPHITE-GDD-EMPTY-IMAGE-COLOR");
+            window.dispatch_action(editor::actions::SelectAll);
+            window.simulate_input(value);
+            window.run_until_parked();
+            paint(window);
+            click(window, "GRAPHITE-GDD-APPLY-EMPTY-IMAGE-COLOR");
+        };
+        let selected_color = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, _| {
+                let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                    panic!("native color inspector")
+                };
+                let selected = form.selected_node().expect("selected Empty Image");
+                (
+                    selected.storage_id(),
+                    selected.empty_image_color().expect("typed color"),
+                )
+            })
+        };
+        let (id, before) = selected_color(window);
+        assert_eq!(before, original_color);
+        let revision = item.read_with(window, |item, cx| item.model.read(cx).revision.clone());
+        edit(window, "0.8, invalid, 0.4, 0.5");
+        item.read_with(window, |item, cx| {
+            assert!(Arc::ptr_eq(&revision, &item.model.read(cx).revision));
+        });
+        let changed = graphite_core_types::Color::from_gamma_srgb_channels(0.8, 0.6, 0.4, 0.5);
+        edit(window, "0.8, 0.6, 0.4, 0.5");
+        assert_eq!(selected_color(window), (id, changed));
+        click(window, "GRAPHITE-GDD-UNDO");
+        assert_eq!(selected_color(window), (id, before));
+        click(window, "GRAPHITE-GDD-REDO");
+        assert_eq!(selected_color(window), (id, changed));
+        let edited_path = PathBuf::from("/project/edited-empty-image.gdd");
+        click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+        window.simulate_new_path_selection(|_| Some(edited_path.clone()));
+        window.run_until_parked();
+        let saved = read_graphite_folder(filesystem.as_ref(), &edited_path)
+            .await
+            .expect("reopen saved color");
+        let nodes = saved.graph_nodes().await.expect("saved nodes");
+        let saved_node = nodes
+            .iter()
+            .find(|node| node.storage_id() == id)
+            .expect("same saved image");
+        assert_eq!(saved_node.empty_image_color(), Some(changed));
+        assert_eq!(
+            filesystem
+                .load_bytes(&path)
+                .await
+                .expect("original source bytes"),
             original
         );
     }
