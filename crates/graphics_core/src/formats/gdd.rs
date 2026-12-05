@@ -673,6 +673,7 @@ enum DocumentCanvasDraft<'a> {
         GddArtboardGeometry,
     ),
     ArtworkFont(&'a GddGraphNode, Option<ResourceId>),
+    BrushStroke(&'a GddGraphNode, &'a Stroke),
 }
 
 pub struct GddNetworkView {
@@ -5373,6 +5374,28 @@ impl InspectedGddV1 {
         .await
     }
 
+    pub async fn render_document_brush_stroke_draft(
+        &self,
+        node: &GddGraphNode,
+        stroke: &Stroke,
+        target: GddCanvasRenderTarget<'_>,
+        camera: PTZ,
+    ) -> Result<GddDocumentCanvasOutput, GddArchiveError> {
+        self.check_node_edit_target(node)?;
+        if !node.network_path.is_empty() {
+            return Err(GddArchiveError::UnsupportedBrushStrokeInput);
+        }
+        if target.raster.is_none() {
+            return Err(GddArchiveError::UnsupportedGraphLayerPreview);
+        }
+        self.render_canvas(
+            target,
+            Some(camera),
+            Some(DocumentCanvasDraft::BrushStroke(node, stroke)),
+        )
+        .await
+    }
+
     async fn render_canvas(
         &self,
         target: GddCanvasRenderTarget<'_>,
@@ -5418,6 +5441,17 @@ impl InspectedGddV1 {
                 .and_then(|text| text.inputs.get_mut(artwork_text::FontInput::INDEX))
                 .ok_or(GddArchiveError::UnsupportedArtworkFontPreview)?;
             *input = saved_artwork_font_input(font)?;
+        }
+        if let Some(DocumentCanvasDraft::BrushStroke(node, stroke)) = draft {
+            let brush = detached
+                .nodes
+                .get_mut(&node.local_id)
+                .ok_or(GddArchiveError::UnsupportedBrushStrokeInput)?;
+            let input = appended_brush_stroke_input(brush, stroke.clone())?;
+            *brush
+                .inputs
+                .get_mut(brush_strokes::StrokesInput::INDEX)
+                .ok_or(GddArchiveError::UnsupportedBrushStrokeInput)? = input;
         }
         let resources = self.saved_graph_resources(&detached)?;
         let saved = detached
@@ -8591,40 +8625,32 @@ impl InspectedGddV1 {
         budget: GddArchiveBudget,
     ) -> Result<Self, GddArchiveError> {
         self.check_node_edit_target(node)?;
-        if stroke.is_empty() {
-            return Err(GddArchiveError::EmptyBrushStroke);
-        }
         let path = &node.network_path;
         let index = brush_strokes::StrokesInput::INDEX;
         let mut interface = self.runtime_graph().await?.into_interface()?;
-        let mut strokes = interface
+        let document = interface
             .document_node(&node.local_id, path)
-            .and_then(editable_saved_brush_strokes)
-            .ok_or(GddArchiveError::UnsupportedBrushStrokeInput)?
-            .to_vec();
-        strokes.push(stroke);
-        crate::raster::validate_brush_stroke_samples(strokes.iter(), SAVED_BRUSH_STROKE_BUDGET)?;
+            .ok_or(GddArchiveError::UnsupportedBrushStrokeInput)?;
+        let input = appended_brush_stroke_input(document, stroke)?;
+        let same_input = |interface: &NodeNetworkInterface| {
+            interface
+                .document_node(&node.local_id, path)
+                .and_then(|document| document.inputs.get(index))
+                == Some(&input)
+        };
         interface.set_input(
             &InputConnector::node_at_index(node.local_id, index),
-            NodeInput::value(TaggedValue::Strokes(strokes.clone()), false),
+            input.clone(),
             path,
         );
-        if interface
-            .document_node(&node.local_id, path)
-            .and_then(editable_saved_brush_strokes)
-            != Some(strokes.as_slice())
-        {
+        if !same_input(&interface) {
             return Err(GddArchiveError::IncompleteGraphNodeEdit);
         }
         let copy = self
             .finish_graph_input(node, interface, index, None, budget)
             .await?;
         let saved = copy.runtime_graph().await?.into_interface()?;
-        if saved
-            .document_node(&node.local_id, path)
-            .and_then(editable_saved_brush_strokes)
-            != Some(strokes.as_slice())
-        {
+        if !same_input(&saved) {
             return Err(GddArchiveError::IncompleteGraphNodeEdit);
         }
         Ok(copy)
@@ -11981,6 +12007,21 @@ fn saved_brush_strokes_inputs(
             flow: *flow,
         },
     ))
+}
+
+fn appended_brush_stroke_input(
+    document: &DocumentNode,
+    stroke: Stroke,
+) -> Result<NodeInput, GddArchiveError> {
+    if stroke.is_empty() {
+        return Err(GddArchiveError::EmptyBrushStroke);
+    }
+    let mut strokes = editable_saved_brush_strokes(document)
+        .ok_or(GddArchiveError::UnsupportedBrushStrokeInput)?
+        .to_vec();
+    strokes.push(stroke);
+    crate::raster::validate_brush_stroke_samples(strokes.iter(), SAVED_BRUSH_STROKE_BUDGET)?;
+    Ok(NodeInput::value(TaggedValue::Strokes(strokes), false))
 }
 
 fn editable_saved_brush_strokes(document: &DocumentNode) -> Option<&[Stroke]> {
@@ -19494,6 +19535,27 @@ mod tests {
                 .iter()
                 .find(|node| node.local_id == strokes)
                 .expect("editable brush");
+            let camera = source
+                .render_document_canvas(target, None)
+                .await
+                .expect("original camera")
+                .camera;
+            let tentative = Stroke {
+                position: vec![DVec2::new(3., 4.), DVec2::new(8., 4.), DVec2::new(13., 4.)],
+                seed: 23,
+                ..Stroke::default()
+            };
+            let history = source.history_len();
+            let preview = source
+                .render_document_brush_stroke_draft(strokes_node, &tentative, target, camera)
+                .await
+                .expect("preview a pending brush stroke on Metal");
+            let RenderOutputType::Buffer { data: preview, .. } = preview.render.data else {
+                panic!("draft pixel readback");
+            };
+            assert_ne!(preview, black);
+            assert_eq!(source.history_len(), history);
+            assert_eq!(render(&source).await, black);
             let edited = source
                 .set_raster_adjustment_input_in_copy(
                     strokes_node,
