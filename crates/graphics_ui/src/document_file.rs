@@ -25284,6 +25284,50 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn at_gra_node_150_workspace_edits_saved_gradient_map_direction(cx: &mut TestAppContext) {
+        use graphite_core_types::NodeParameter;
+        use graphite_std::raster_nodes::adjustments::gradient_map;
+
+        let original = raster_adjustment_source_zip(gradient_map::IDENTIFIER, 649).await;
+        let (workspace, window) = native_workspace(cx).await;
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let path = PathBuf::from("/project/gradient-map.gdd.zip");
+        filesystem
+            .write(&path, &original)
+            .await
+            .expect("source Gradient Map document");
+        workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(path.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open source");
+        choose_copy_node(window, "GRAPHITE-GDD-NODE-COPY-ITEM-0");
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        click(window, "GRAPHITE-GDD-RASTER-ADJUSTMENT-INPUT-2");
+        let edited_path = PathBuf::from("/project/edited-gradient-map.gdd");
+        click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+        window.simulate_new_path_selection(|_| Some(edited_path.clone()));
+        window.run_until_parked();
+        let saved = read_graphite_folder(filesystem.as_ref(), &edited_path)
+            .await
+            .expect("reopen edited Gradient Map");
+        let nodes = saved.graph_nodes().await.expect("saved graph");
+        let [node] = nodes.as_slice() else {
+            panic!("reopened Gradient Map");
+        };
+        assert!(matches!(node.raster_adjustment_inputs(), [reverse]
+            if reverse.index == gradient_map::ReverseInput::INDEX
+                && matches!(reverse.value, GddRasterAdjustmentValue::Boolean(true))));
+        assert_eq!(
+            filesystem.load_bytes(&path).await.expect("original ZIP"),
+            original
+        );
+    }
+
+    #[gpui::test]
     async fn at_gra_node_287_workspace_inserts_the_pinned_split_channels(cx: &mut TestAppContext) {
         assert_workspace_catalog_network(
             cx,

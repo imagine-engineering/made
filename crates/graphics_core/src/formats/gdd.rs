@@ -88,8 +88,8 @@ use graphite_raster_nodes::{
         AdjustmentChannel, DesaturateMethod, HueSaturationRange, RedGreenBlue, RedGreenBlueAlpha,
         RelativeAbsolute, SelectiveColorChoice, TonalRange, black_and_white, brightness_contrast,
         channel_mixer, color_balance, desaturate, exposure, extract_channel, gamma_correction,
-        hue_saturation, invert, levels, make_opaque, posterize, selective_color, threshold,
-        vibrance,
+        gradient_map, hue_saturation, invert, levels, make_opaque, posterize, selective_color,
+        threshold, vibrance,
     },
     blending_nodes::color_overlay,
     std_nodes::{combine_channels, empty_image},
@@ -11798,6 +11798,7 @@ fn is_saved_raster_adjustment(identifier: &ProtoNodeIdentifier) -> bool {
         desaturate::IDENTIFIER,
         exposure::IDENTIFIER,
         gamma_correction::IDENTIFIER,
+        gradient_map::IDENTIFIER,
         hue_saturation::IDENTIFIER,
         levels::IDENTIFIER,
         posterize::IDENTIFIER,
@@ -11850,6 +11851,28 @@ fn valid_saved_raster_adjustment_parameters(
         }
         [method] if identifier == &desaturate::IDENTIFIER => {
             matches!(method.as_value(), Some(TaggedValue::DesaturateMethod(_)))
+        }
+        [gradient, reverse] if identifier == &gradient_map::IDENTIFIER => {
+            let Some(TaggedValue::GradientRamp(ramp)) = gradient.as_value() else {
+                return false;
+            };
+            let stops = &ramp.stops;
+            let count = stops.color.len();
+            count <= MAX_PREVIEW_VALUES
+                && stops.color.iter().all(|color| {
+                    color
+                        .to_gamma_srgb_channels()
+                        .into_iter()
+                        .all(f32::is_finite)
+                })
+                && stops.position.as_ref().is_none_or(|positions| {
+                    positions.len() == count && positions.iter().copied().all(f64::is_finite)
+                })
+                && stops.midpoint.as_ref().is_none_or(|midpoints| {
+                    midpoints.len() == count
+                        && midpoints.iter().all(|value| (0. ..=1.).contains(value))
+                })
+                && matches!(reverse.as_value(), Some(TaggedValue::Bool(_)))
         }
         [gamma, inverse] if identifier == &gamma_correction::IDENTIFIER => {
             number(gamma).is_some_and(|gamma| gamma >= 0.0001)
@@ -17994,6 +18017,38 @@ mod tests {
             (hue_saturation::IDENTIFIER, ranges),
             (hue_saturation::IDENTIFIER, colorized),
         ]);
+    }
+
+    #[test]
+    fn at_gra_node_150_3_renders_saved_gradient_map_ramps() {
+        use graphite_std::vector_types::{
+            GradientInterpolation, GradientRamp, GradientSpace, gradient::GradientStops,
+        };
+
+        let ramp = GradientRamp {
+            stops: GradientStops {
+                color: vec![
+                    Color::from_gamma_srgb_channels(0.9, 0.3, 0.1, 0.2),
+                    Color::from_gamma_srgb_channels(0.2, 0.8, 0.5, 0.4),
+                    Color::from_gamma_srgb_channels(0.3, 0.1, 0.8, 0.7),
+                ],
+                position: Some(vec![0., 0.39, 0.91]),
+                midpoint: Some(vec![0.25, 0.65, 0.5]),
+            },
+            gradient_space: GradientSpace::RgbGamma,
+            gradient_cyclic: true,
+            gradient_interpolation: GradientInterpolation::Smooth,
+            ..Default::default()
+        };
+        assert_saved_raster_adjustment_parameters([false, true].map(|reverse| {
+            (
+                gradient_map::IDENTIFIER,
+                vec![
+                    TaggedValue::GradientRamp(ramp.clone()),
+                    TaggedValue::Bool(reverse),
+                ],
+            )
+        }));
     }
 
     #[test]
