@@ -19630,6 +19630,192 @@ mod tests {
     }
 
     #[test]
+    fn at_gra_vec2_math_mapped_gdd_preserves_rows_and_axis_edits() {
+        use graphite_core_types::{
+            Context, Node,
+            list::{Item, List},
+        };
+        use graphite_document_graph_storage::NoMetadata;
+        use graphite_math_nodes::AngleBetweenNodeMapped;
+
+        futures::executor::block_on(async {
+            let left = [
+                DVec2::X,
+                DVec2::Y,
+                DVec2::new(3., 4.),
+                DVec2::ZERO,
+                DVec2::X,
+            ];
+            let right = [DVec2::Y, DVec2::X, DVec2::X, DVec2::X, DVec2::new(-1., 0.)];
+            let template = |identifier, inputs: Vec<Option<NodeInput>>| {
+                resolve_proto_node_type(identifier)
+                    .expect("pinned Vec2 math node")
+                    .node_template_input_override(inputs)
+                    .into_parts()
+                    .0
+            };
+            let input = |node| Some(NodeInput::node(NodeId(node), 0));
+            let compose = |positions: &[DVec2]| {
+                template(
+                    combine_vec_2::IDENTIFIER,
+                    vec![
+                        None,
+                        Some(NodeInput::value(
+                            TaggedValue::Numbers(positions.iter().map(|point| point.x).collect()),
+                            true,
+                        )),
+                        Some(NodeInput::value(
+                            TaggedValue::Numbers(positions.iter().map(|point| point.y).collect()),
+                            true,
+                        )),
+                    ],
+                )
+            };
+            let extract = |axis, vector| {
+                template(
+                    extract_xy::IDENTIFIER,
+                    vec![
+                        input(vector),
+                        Some(NodeInput::value(TaggedValue::XY(axis), false)),
+                    ],
+                )
+            };
+            let graph = NodeNetwork {
+                nodes: [
+                    (NodeId(1), compose(&left)),
+                    (NodeId(2), compose(&right)),
+                    (
+                        NodeId(3),
+                        template(cross_product::IDENTIFIER, vec![input(1), input(2)]),
+                    ),
+                    (
+                        NodeId(4),
+                        template(distance::IDENTIFIER, vec![input(1), input(2)]),
+                    ),
+                    (
+                        NodeId(5),
+                        template(dot_product::IDENTIFIER, vec![input(1), input(2), None]),
+                    ),
+                    (NodeId(6), template(magnitude::IDENTIFIER, vec![input(1)])),
+                    (NodeId(7), template(normalize::IDENTIFIER, vec![input(1)])),
+                    (NodeId(8), extract(XY::X, 7)),
+                    (
+                        NodeId(9),
+                        template(angle_between::IDENTIFIER, vec![input(1), input(2), None]),
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+                exports: vec![NodeInput::node(NodeId(8), 0)],
+                ..Default::default()
+            };
+            let mut owner = document();
+            let resources = HashMapResourceStorage::new();
+            owner
+                .commit_from_runtime(
+                    &graph,
+                    &NoMetadata,
+                    &graphite_resource::ResourceRegistry::new(),
+                    &resources,
+                )
+                .expect("save mapped Vec2 wiring");
+            let bytes: Arc<[u8]> = owner
+                .export_to_bytes(
+                    ExportFormat::Zip,
+                    ExportOptions::default(),
+                    &resources,
+                    None,
+                )
+                .await
+                .expect("export mapped Vec2 graph")
+                .into();
+            let saved = open_gdd_zip(&bytes, budget())
+                .await
+                .expect("reopen mapped Vec2 graph");
+            let nodes = saved.graph_nodes().await.expect("saved mapped nodes");
+            let find = |id| {
+                nodes
+                    .iter()
+                    .find(|node| node.local_id == NodeId(id))
+                    .expect("saved mapped owner")
+            };
+            let compare = |output, expected: &[f64]| {
+                let GddNumericValue::NumberList(values) = output else {
+                    panic!("source mapped Number list: {output:?}");
+                };
+                assert_eq!(values.len(), expected.len());
+                for (value, expected) in values.iter().zip(expected) {
+                    assert!((value - expected).abs() < 1e-12, "{values:?}");
+                }
+            };
+            for (id, values) in [
+                (3, vec![1., -1., -4., 0., 0.]),
+                (4, vec![2_f64.sqrt(), 2_f64.sqrt(), 20_f64.sqrt(), 1., 2.]),
+                (5, vec![0., 0., 3., 0., -1.]),
+                (6, vec![1., 1., 5., 0., 1.]),
+                (8, vec![1., 0., 0.6, 0., 1.]),
+            ] {
+                let output = saved
+                    .preview_graph_numeric_output(find(id))
+                    .await
+                    .expect("mapped source output");
+                compare(output, &values);
+            }
+            let operands = |values: [DVec2; 5]| {
+                crate::Input(
+                    values
+                        .into_iter()
+                        .map(Item::new_from_element)
+                        .collect::<List<_>>(),
+                )
+            };
+            let angles = AngleBetweenNodeMapped::new(
+                operands(left),
+                operands(right),
+                crate::Input(std::iter::once(Item::new_from_element(false)).collect::<List<_>>()),
+            )
+            .eval(Context::default())
+            .await
+            .into_iter()
+            .map(Item::into_element)
+            .collect::<Vec<_>>();
+            compare(
+                saved
+                    .preview_graph_numeric_output(find(9))
+                    .await
+                    .expect("saved signed sweeps"),
+                &angles,
+            );
+
+            let x = find(8);
+            let edited = saved
+                .set_graph_axis_input_in_copy(x, XY::Y, budget())
+                .await
+                .expect("change Axis on the mapped output");
+            let changed: Arc<[u8]> = edited
+                .export_archive(ArchiveFormat::Zip, budget().max_archive_bytes)
+                .expect("save mapped Axis change")
+                .into();
+            let reopened = open_gdd_zip(&changed, budget())
+                .await
+                .expect("reopen changed mapped graph");
+            let nodes = reopened.graph_nodes().await.expect("reopened mapped graph");
+            let y = nodes
+                .iter()
+                .find(|node| node.storage_id() == x.storage_id())
+                .expect("same saved output");
+            let value = reopened
+                .prepare_document_numeric_output(y, 0)
+                .await
+                .expect("typed mapped export")
+                .evaluate()
+                .await
+                .expect("read mapped Y values");
+            compare(value, &[0., 1., 0.8, 0., 0.]);
+        });
+    }
+
+    #[test]
     fn at_gra_vec2_math_saved_graphs_keep_source_types_and_zero_vectors() {
         use graphite_core_types::{Context, Node, list::Item};
         use graphite_document_graph_storage::NoMetadata;
