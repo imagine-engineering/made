@@ -104,6 +104,8 @@ actions!(
         CancelTransferCurveDrag,
         /// Cancels an active Path anchor drag on the Canvas.
         CancelCanvasPathAnchorDrag,
+        /// Swaps the active Path handle selection to its opposing handle.
+        SwapCanvasPathHandle,
         /// Toggles snapping for the active Graphite Canvas.
         ToggleCanvasSnapping,
         /// Toggles the document grid for the active Graphite Canvas.
@@ -128,6 +130,7 @@ pub(crate) fn init(cx: &mut App) {
             CancelCanvasPathAnchorDrag,
             Some("GraphiteCanvasPathAnchorDrag"),
         ),
+        gpui::KeyBinding::new("tab", SwapCanvasPathHandle, Some("GraphiteCanvasPathTool")),
     ]);
     cx.observe_new(|workspace: &mut Workspace, _, _cx| {
         workspace.register_action(|workspace, _: &OpenGraphiteFolder, window, cx| {
@@ -4779,6 +4782,34 @@ impl GraphiteDocumentItem {
             self.render_scene_path_anchor_draft(window, cx);
         }
         cx.notify();
+    }
+
+    fn swap_scene_path_handle(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(point) = self
+            .scene_canvas
+            .as_ref()
+            .and_then(|canvas| canvas.path_tool.as_ref())
+            .filter(|tool| tool.drag.is_none())
+            .and_then(|tool| tool.selected)
+        else {
+            return false;
+        };
+        let Some((archive, document, artwork)) = self.scene_path_context(cx) else {
+            return false;
+        };
+        let Some(next) = archive.alternate_canvas_path_handle(document, &artwork, point) else {
+            return false;
+        };
+        let Some(tool) = self
+            .scene_canvas
+            .as_mut()
+            .and_then(|canvas| canvas.path_tool.as_mut())
+        else {
+            return false;
+        };
+        tool.selected = Some(next);
+        cx.notify();
+        true
     }
 
     fn set_scene_path_handles_collinear(
@@ -14446,6 +14477,9 @@ impl Render for GraphiteDocumentItem {
                 {
                     "GraphiteGdd GraphiteCanvas GraphiteCanvasPathAnchorDrag"
                 }
+                Some(canvas) if canvas.path_tool.is_some() && canvas.graph_overlay.is_none() => {
+                    "GraphiteGdd GraphiteCanvas GraphiteCanvasPathTool"
+                }
                 Some(_) => "GraphiteGdd GraphiteCanvas",
                 None if self.transfer_curve_drag.is_some() => {
                     "GraphiteGdd GraphiteTransferCurveDrag"
@@ -14480,6 +14514,13 @@ impl Render for GraphiteDocumentItem {
                     }
                 }),
             )
+            .on_action(cx.listener(|item, _: &SwapCanvasPathHandle, _, cx| {
+                if item.swap_scene_path_handle(cx) {
+                    cx.stop_propagation();
+                } else {
+                    cx.propagate();
+                }
+            }))
             .on_action(cx.listener(|item, _: &ToggleCanvasSnapping, _, cx| {
                 if let Some(canvas) = &item.scene_canvas
                     && item.toggle_scene_snapping(
@@ -31608,13 +31649,13 @@ mod tests {
         visibility: Option<OverlaysVisibilitySettings>,
         extra_artboard: Option<GddArtboardGeometry>,
     ) -> SavedVectorFixture {
-        saved_vector_fixture_with_joined_curve(visibility, extra_artboard, false).await
+        saved_vector_fixture_with_full_path(visibility, extra_artboard, false).await
     }
 
-    async fn saved_vector_fixture_with_joined_curve(
+    async fn saved_vector_fixture_with_full_path(
         visibility: Option<OverlaysVisibilitySettings>,
         extra_artboard: Option<GddArtboardGeometry>,
-        joined: bool,
+        full_path: bool,
     ) -> SavedVectorFixture {
         use graphite_core_types::Color;
         use graphite_document_graph_storage::NodeMetadataSource;
@@ -31649,8 +31690,15 @@ mod tests {
         let mut curve = BezPath::new();
         curve.move_to((0., 30.));
         curve.curve_to((14., 0.), (56., 60.), (70., 30.));
-        if joined {
+        if full_path {
             curve.curve_to((86., 45.), (102., 15.), (118., 30.));
+            curve.move_to((102., 57.));
+            curve.quad_to((121., 58.), (114., 76.));
+            curve.line_to((97., 72.));
+            curve.close_path();
+            curve.move_to((42., 75.));
+            curve.line_to((42., 75.));
+            curve.line_to((61., 77.));
         }
         let curve = VectorModification::create_from_vector(&Vector::from_bezpath(curve));
         let path = resolve_network_node_type("Path")
@@ -32118,7 +32166,7 @@ mod tests {
             origin,
             curve_to_artboard,
             ..
-        } = saved_vector_fixture(None, None).await;
+        } = saved_vector_fixture_with_full_path(None, None, check_angle_lock).await;
         let (workspace, window) = native_workspace(cx).await;
         window.simulate_resize(gpui::size(px(1400.), px(1050.)));
         let filesystem = workspace.read_with(window, |workspace, cx| {
@@ -32183,7 +32231,15 @@ mod tests {
             })
         };
         let (original_anchors, original_handles) = geometry(window);
-        let [(point, start), (other, other_start)] = original_handles.as_slice() else {
+        let source_topology = check_angle_lock.then(|| {
+            item.read_with(window, |item, cx| {
+                let (_, document, artwork) = item.scene_path_context(cx).expect("F-PATH source");
+                let vector = selected_f_path_vector(document, &artwork);
+                assert_f_path_fixture(&vector);
+                vector
+            })
+        });
+        let [(point, start), (other, other_start), ..] = original_handles.as_slice() else {
             panic!("expected two cubic handles");
         };
         let (history, revision) = item.read_with(window, |item, cx| {
@@ -32410,6 +32466,11 @@ mod tests {
         let artwork = reopened
             .restore_canvas_artwork_selection(&document, &layer_path)
             .expect("stable layer");
+        if let Some(original) = source_topology {
+            let reopened_vector = selected_f_path_vector(&document, &artwork);
+            assert_f_path_fixture(&reopened_vector);
+            assert_f_path_topology(&original, &reopened_vector);
+        }
         let handles = reopened
             .canvas_path_handle_markers(&document, &artwork)
             .expect("reopened controls");
@@ -32429,6 +32490,72 @@ mod tests {
         );
     }
 
+    fn selected_f_path_vector(
+        document: &DocumentMessageHandler,
+        artwork: &GddCanvasArtworkHit,
+    ) -> graphite_std::Vector {
+        use graphite_document_graph_storage::NodeMetadataSource;
+        use graphite_editor::messages::portfolio::document::utility_types::network_interface::storage_metadata::StorageMetadataView;
+
+        let source_id = *artwork
+            .layer_path()
+            .last()
+            .expect("selected artwork identity");
+        let interface = &document.network_interface;
+        let storage = StorageMetadataView::new(interface);
+        let layer = document
+            .metadata()
+            .all_layers()
+            .find(|layer| storage.storage_node_id(&[], layer.to_node()) == Some(source_id))
+            .expect("saved Path layer");
+        interface
+            .compute_modified_vector(layer)
+            .expect("saved Path source Vector")
+    }
+
+    fn assert_f_path_fixture(vector: &graphite_std::Vector) {
+        let contours = vector
+            .build_stroke_path_iter()
+            .map(|(anchors, closed)| (anchors.len(), closed))
+            .collect::<Vec<_>>();
+        assert_eq!(contours.iter().filter(|(_, closed)| *closed).count(), 1);
+        assert_eq!(contours.iter().filter(|(_, closed)| !closed).count(), 2);
+        let positions = vector.point_domain.positions();
+        assert!(
+            vector
+                .segment_domain
+                .start_point()
+                .iter()
+                .zip(vector.segment_domain.end_point())
+                .any(|(&start, &end)| start != end && positions.get(start) == positions.get(end))
+        );
+        let unique_points = vector
+            .point_domain
+            .ids()
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>();
+        let unique_segments = vector
+            .segment_domain
+            .ids()
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(unique_points.len(), vector.point_domain.ids().len());
+        assert_eq!(unique_segments.len(), vector.segment_domain.ids().len());
+    }
+
+    fn assert_f_path_topology(original: &graphite_std::Vector, changed: &graphite_std::Vector) {
+        assert_eq!(original.point_domain, changed.point_domain);
+        assert_eq!(original.segment_domain.ids(), changed.segment_domain.ids());
+        assert_eq!(
+            original.segment_domain.start_point(),
+            changed.segment_domain.start_point()
+        );
+        assert_eq!(
+            original.segment_domain.end_point(),
+            changed.segment_domain.end_point()
+        );
+    }
+
     #[gpui::test]
     async fn at_gra_path_005_006_007_workspace_changes_saved_opposing_handle_constraints(
         cx: &mut TestAppContext,
@@ -32438,7 +32565,7 @@ mod tests {
             origin,
             curve_to_artboard,
             ..
-        } = saved_vector_fixture_with_joined_curve(None, None, true).await;
+        } = saved_vector_fixture_with_full_path(None, None, true).await;
         let (workspace, window) = native_workspace(cx).await;
         window.simulate_resize(gpui::size(px(1400.), px(1050.)));
         let filesystem = workspace.read_with(window, |workspace, cx| {
@@ -32503,6 +32630,11 @@ mod tests {
             })
         };
         let (anchors, original_handles, history) = geometry(window);
+        let original_vector = item.read_with(window, |item, cx| {
+            let (_, document, artwork) = item.scene_path_context(cx).expect("full saved Path");
+            selected_f_path_vector(document, &artwork)
+        });
+        assert_f_path_fixture(&original_vector);
         let [
             (.., endpoint, _),
             (selected, incoming, join),
@@ -32527,7 +32659,28 @@ mod tests {
             })
         };
         assert!(!is_collinear(window));
-        assert_eq!(geometry(window).2, history);
+        let selection = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, _| {
+                item.scene_canvas
+                    .as_ref()
+                    .and_then(|canvas| canvas.path_tool.as_ref())
+                    .and_then(|tool| tool.selected)
+                    .expect("source point selection")
+            })
+        };
+        assert_eq!(selection(window), *selected);
+        assert!((incoming.distance(*join) - outgoing.distance(*join)).abs() > 1e-4);
+        window.simulate_keystrokes("tab");
+        paint(window);
+        assert_eq!(selection(window), *opposite);
+        window.simulate_keystrokes("tab");
+        paint(window);
+        assert_eq!(selection(window), *selected);
+        assert_eq!(
+            geometry(window),
+            (anchors.clone(), original_handles.clone(), history)
+        );
+        item.read_with(window, |item, cx| assert!(!item.is_dirty(cx)));
         let assert_opposing =
             |handles: &[(graphite_std::vector::misc::ManipulatorPointId, DVec2, DVec2)]| {
                 let [(_, first, first_anchor), (_, second, second_anchor)] =
@@ -32639,6 +32792,9 @@ mod tests {
             reopened.canvas_path_handles_collinear(&document, &artwork, *selected),
             Some(false)
         );
+        let reopened_vector = selected_f_path_vector(&document, &artwork);
+        assert_f_path_fixture(&reopened_vector);
+        assert_f_path_topology(&original_vector, &reopened_vector);
         let reopened_handles = reopened
             .canvas_path_handle_markers(&document, &artwork)
             .expect("reopened handles");

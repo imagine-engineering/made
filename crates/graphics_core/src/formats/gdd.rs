@@ -6641,6 +6641,27 @@ impl InspectedGddV1 {
         Ok(gesture)
     }
 
+    pub fn alternate_canvas_path_handle(
+        &self,
+        document: &DocumentMessageHandler,
+        selection: &GddCanvasArtworkHit,
+        point: ManipulatorPointId,
+    ) -> Option<ManipulatorPointId> {
+        let (layer, _) = self.canvas_path_layer(document, selection)?;
+        let interface = &document.network_interface;
+        let mut shape = ShapeState::default();
+        shape.set_selected_layers(vec![layer]);
+        shape.select_point_by_layer_and_id(point, layer);
+        if !shape.handle_with_pair_selected(interface) {
+            return None;
+        }
+        shape.alternate_selected_handles(interface);
+        shape
+            .selected_points()
+            .copied()
+            .find(|candidate| *candidate != point)
+    }
+
     pub fn canvas_path_handles_collinear(
         &self,
         document: &DocumentMessageHandler,
