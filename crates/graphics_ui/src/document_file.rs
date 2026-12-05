@@ -865,6 +865,45 @@ impl SavedScenePlacement {
     }
 }
 
+struct SceneImageInsertion {
+    contents: Arc<InspectedGddV1>,
+    revision: Arc<()>,
+    selection: Vec<GddGraphNode>,
+    canvas: SavedScenePlacement,
+    mode: SavedSceneRenderMode,
+}
+
+enum SceneImageSource {
+    File(Arc<dyn project::Fs>, PathBuf),
+    Clipboard(Vec<u8>),
+}
+
+impl SceneImageSource {
+    async fn read(self) -> anyhow::Result<(Option<String>, Vec<u8>)> {
+        match self {
+            Self::File(filesystem, path) => {
+                let name = path
+                    .file_stem()
+                    .map(|name| name.to_string_lossy().into_owned());
+                let limit = usize::try_from(ARCHIVE_BUDGET.max_entry_bytes)?;
+                let bytes = read_approved_resource_file(filesystem.as_ref(), &path, limit).await?;
+                Ok((name, bytes))
+            }
+            Self::Clipboard(bytes) => Ok((None, bytes)),
+        }
+    }
+}
+
+fn dropped_image_path(paths: &gpui::ExternalPaths) -> Option<&Path> {
+    use graphite_editor::messages::portfolio::ingest::utility_types::DataType;
+
+    let [path] = paths.0.as_slice() else {
+        return None;
+    };
+    matches!(DataType::from_path(path), DataType::Raster(format) if format.reading_enabled())
+        .then_some(path.as_path())
+}
+
 enum SavedScenePick {
     Artboard(GddArtboardCanvasPick),
     Artwork {
@@ -4787,6 +4826,7 @@ impl GraphiteDocumentItem {
         let pan_bounds = pane_bounds.clone();
         let move_bounds = pane_bounds.clone();
         let pick_bounds = pane_bounds.clone();
+        let drop_bounds = pane_bounds.clone();
         let target = canvas.target;
         let model = self.model.read(cx);
         let current = Arc::ptr_eq(&canvas.revision, &model.revision);
@@ -5275,6 +5315,23 @@ impl GraphiteDocumentItem {
                             }
                         }),
                     )
+                    .when(!graph_overlay_open && working_copy && current
+                        && canvas.placement_target().is_some() && self.copy_task.is_none()
+                        && canvas.brush_stroke.is_none() && self.local_image_filesystem(cx).is_some(), |pane| {
+                        pane.can_drop(|payload, _, _| payload.downcast_ref::<gpui::ExternalPaths>().and_then(dropped_image_path).is_some())
+                            .on_drop(cx.listener(move |item, paths: &gpui::ExternalPaths, window, cx| {
+                                let Some(bounds) = drop_bounds.get().filter(|bounds| bounds.contains(&window.mouse_position())) else {
+                                    return;
+                                };
+                                if let Some(path) = dropped_image_path(paths)
+                                    && let Some(filesystem) = item.local_image_filesystem(cx)
+                                    && let Some(insertion) = item.scene_image_insertion(cx)
+                                {
+                                    let pointer = logical_vector(window.mouse_position() - bounds.origin);
+                                    item.insert_scene_image(insertion, SceneImageSource::File(filesystem, path.to_path_buf()), Some(pointer), window, cx);
+                                }
+                            }))
+                    })
                     .on_scroll_wheel(cx.listener(move |item, event, window, cx| {
                         if let Some(pane) = scroll_bounds.get() {
                             item.scroll_scene_canvas(&scroll_instance, pane, event, window, cx);
@@ -8303,43 +8360,94 @@ impl GraphiteDocumentItem {
             .collect()
     }
 
-    fn choose_scene_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(canvas) = self.scene_canvas.as_ref() else {
-            return;
-        };
+    fn scene_image_insertion(&self, cx: &App) -> Option<SceneImageInsertion> {
+        let canvas = self.scene_canvas.as_ref()?;
         let model = self.model.read(cx);
-        let Some((contents, working)) = model.gdd_contents().zip(model.working.as_ref()) else {
-            return;
-        };
-        let Some((target, camera)) = canvas.placement_target() else {
-            return;
-        };
+        let (contents, working) = model.gdd_contents().zip(model.working.as_ref())?;
+        let (target, camera) = canvas.placement_target()?;
         if self.copy_task.is_some()
             || canvas.brush_stroke.is_some()
             || !Arc::ptr_eq(&canvas.revision, &model.revision)
         {
+            return None;
+        }
+        Some(SceneImageInsertion {
+            contents: contents.clone(),
+            revision: model.revision.clone(),
+            selection: Self::canvas_layer_selection(canvas, working),
+            canvas: SavedScenePlacement {
+                instance: canvas.instance.clone(),
+                target,
+                camera,
+            },
+            mode: self.canvas_render_mode.clone(),
+        })
+    }
+
+    fn insert_scene_image(
+        &mut self,
+        insertion: SceneImageInsertion,
+        source: SceneImageSource,
+        pointer: Option<DVec2>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let SceneImageInsertion {
+            contents,
+            revision,
+            selection,
+            canvas,
+            mode,
+        } = insertion;
+        if !canvas.matches(self.scene_canvas.as_ref())
+            || !Arc::ptr_eq(&self.model.read(cx).revision, &revision)
+        {
+            self.copy_feedback = Some((
+                "The Canvas changed before inserting the image. Try again.".into(),
+                Color::Error,
+            ));
+            cx.notify();
             return;
         }
-        let Some(filesystem) = self
-            .project
+        let staged = cx.background_spawn(async move {
+            let (name, bytes) = source.read().await?;
+            let (contents, selection) =
+                futures::executor::block_on(contents.insert_image_in_canvas_copy(
+                    name,
+                    bytes.into(),
+                    &selection,
+                    (mode.target(canvas.target), canvas.camera),
+                    pointer,
+                    ARCHIVE_BUDGET,
+                ))?;
+            let inspection = contents.graph_inspection().await?;
+            anyhow::Ok(PreparedWorkingSnapshot {
+                contents: Arc::new(contents),
+                inspection,
+                cut_clipboard: None,
+                layer_selection: Some(selection),
+                canvas_placement: Some(canvas),
+            })
+        });
+        self.install_working_snapshot(revision, staged, window, cx);
+    }
+
+    fn local_image_filesystem(&self, cx: &App) -> Option<Arc<dyn project::Fs>> {
+        self.project
             .read_with(cx, |project, _| {
                 project.is_local().then(|| project.fs().clone())
             })
             .ok()
             .flatten()
-        else {
+    }
+
+    fn choose_scene_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(insertion) = self.scene_image_insertion(cx) else {
             return;
         };
-        let selection = Self::canvas_layer_selection(canvas, working);
-        let canvas_placement = SavedScenePlacement {
-            instance: canvas.instance.clone(),
-            target,
-            camera,
+        let Some(filesystem) = self.local_image_filesystem(cx) else {
+            return;
         };
-        let contents = contents.clone();
-        let revision = model.revision.clone();
-        let mode = self.canvas_render_mode.clone();
-
         let dialog = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -8354,58 +8462,27 @@ impl GraphiteDocumentItem {
                 .and_then(|result| result);
             if let Err(error) = item.update_in(cx, |item, window, cx| {
                 item.copy_task = None;
-                let path = match result {
-                    Ok(Some(mut paths)) if paths.len() == 1 => paths.pop(),
-                    Ok(None) => None,
+                match result {
+                    Ok(Some(mut paths)) if paths.len() == 1 => {
+                        if let Some(path) = paths.pop() {
+                            item.insert_scene_image(
+                                insertion,
+                                SceneImageSource::File(filesystem, path),
+                                None,
+                                window,
+                                cx,
+                            );
+                        }
+                    }
+                    Ok(None) => {}
                     Ok(Some(_)) => {
                         item.copy_feedback = Some(("Choose one image file.".into(), Color::Error));
-                        None
                     }
                     Err(error) => {
                         item.copy_feedback = Some((format!("{error:#}").into(), Color::Error));
-                        None
                     }
-                };
-                let Some(path) = path else {
-                    cx.notify();
-                    return;
-                };
-                if !canvas_placement.matches(item.scene_canvas.as_ref())
-                    || !Arc::ptr_eq(&item.model.read(cx).revision, &revision)
-                {
-                    item.copy_feedback = Some((
-                        "The Canvas changed before inserting the image. Try again.".into(),
-                        Color::Error,
-                    ));
-                    cx.notify();
-                    return;
                 }
-                let staged = cx.background_spawn(async move {
-                    let name = path
-                        .file_stem()
-                        .map(|name| name.to_string_lossy().into_owned());
-                    let limit = usize::try_from(ARCHIVE_BUDGET.max_entry_bytes)?;
-                    let bytes =
-                        read_approved_resource_file(filesystem.as_ref(), &path, limit).await?;
-                    let (contents, selection) =
-                        futures::executor::block_on(contents.insert_image_in_canvas_copy(
-                            name,
-                            bytes.into(),
-                            &selection,
-                            (mode.target(target), camera),
-                            None,
-                            ARCHIVE_BUDGET,
-                        ))?;
-                    let inspection = contents.graph_inspection().await?;
-                    anyhow::Ok(PreparedWorkingSnapshot {
-                        contents: Arc::new(contents),
-                        inspection,
-                        cut_clipboard: None,
-                        layer_selection: Some(selection),
-                        canvas_placement: Some(canvas_placement),
-                    })
-                });
-                item.install_working_snapshot(revision, staged, window, cx);
+                cx.notify();
             }) {
                 log::debug!("Graphite image insertion closed: {error:#}");
             }
@@ -8413,7 +8490,49 @@ impl GraphiteDocumentItem {
         cx.notify();
     }
 
-    fn paste_scene_layers(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn paste_scene_artwork(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.scene_canvas.is_none() || self.scene_graph_overlay_is_open() {
+            return false;
+        }
+        let Some(clipboard) = cx.read_from_clipboard() else {
+            return false;
+        };
+        if let Some(text) = clipboard
+            .text()
+            .filter(|text| text.starts_with("graphite: "))
+        {
+            return self.paste_scene_layers(text, window, cx);
+        }
+        let Some(image) = clipboard.into_entries().find_map(|entry| match entry {
+            gpui::ClipboardEntry::Image(image) => Some(image),
+            _ => None,
+        }) else {
+            return false;
+        };
+        let Some(insertion) = self.scene_image_insertion(cx) else {
+            self.copy_feedback = Some((
+                "Open an editable Canvas before pasting an image.".into(),
+                Color::Error,
+            ));
+            cx.notify();
+            return true;
+        };
+        self.insert_scene_image(
+            insertion,
+            SceneImageSource::Clipboard(image.bytes),
+            None,
+            window,
+            cx,
+        );
+        true
+    }
+
+    fn paste_scene_layers(
+        &mut self,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(canvas) = &self.scene_canvas else {
             return false;
         };
@@ -8422,13 +8541,6 @@ impl GraphiteDocumentItem {
             return false;
         };
         let Some((target, camera)) = canvas.placement_target() else {
-            return false;
-        };
-        let Some(text) = cx
-            .read_from_clipboard()
-            .and_then(|item| item.text())
-            .filter(|text| text.starts_with("graphite: "))
-        else {
             return false;
         };
         if self.copy_task.is_some() || !Arc::ptr_eq(&canvas.revision, &model.revision) {
@@ -13260,7 +13372,7 @@ impl Render for GraphiteDocumentItem {
                 item.route_working_history(GddHistoryDirection::Redo, window, cx);
             }))
             .on_action(cx.listener(|item, _: &PasteSavedLayers, window, cx| {
-                if item.paste_scene_layers(window, cx) {
+                if item.paste_scene_artwork(window, cx) {
                     cx.stop_propagation();
                 } else {
                     cx.propagate();
@@ -27207,6 +27319,152 @@ mod tests {
                 .await
                 .expect("original photograph"),
             png
+        );
+    }
+
+    #[gpui::test]
+    async fn at_gra_raster_001_2_workspace_pastes_and_drops_images_at_source_locations(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, window) = native_workspace(cx).await;
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let original =
+            create_gdd_folder(701, 602, "Pasted and dropped images".into(), ARCHIVE_BUDGET)
+                .await
+                .expect("blank GDD")
+                .export_archive(ArchiveFormat::Zip, ARCHIVE_BUDGET.max_archive_bytes)
+                .expect("blank ZIP");
+        let source = PathBuf::from("/project/image-clipboard.gdd.zip");
+        filesystem
+            .write(&source, &original)
+            .await
+            .expect("source archive");
+        let png = |color: [u8; 4]| {
+            let mut bytes = Vec::new();
+            {
+                let mut encoder = png::Encoder::new(&mut bytes, 24, 20);
+                encoder.set_color(png::ColorType::Rgba);
+                encoder.set_depth(png::BitDepth::Eight);
+                encoder
+                    .write_header()
+                    .expect("PNG header")
+                    .write_image_data(&color.repeat(24 * 20))
+                    .expect("PNG pixels");
+            }
+            bytes
+        };
+        let red = [210, 36, 24, 255];
+        let blue = [25, 45, 211, 255];
+        let clipboard = gpui::Image::from_bytes(gpui::ImageFormat::Png, png(red));
+        let photo = PathBuf::from("/project/Dropped.PNG");
+        let data = png(blue);
+        filesystem
+            .write(&photo, &data)
+            .await
+            .expect("dropped image bytes");
+        let item = workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(source.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open source")
+            .downcast::<GraphiteDocumentItem>()
+            .expect("native Graphite");
+
+        paint(window);
+        click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+        window.write_to_clipboard(gpui::ClipboardItem::new_image(&clipboard));
+        window.dispatch_action(PasteSavedLayers);
+        window.run_until_parked();
+        item.read_with(window, |item, cx| {
+            assert!(!item.is_dirty(cx));
+            assert!(matches!(&item.copy_feedback, Some((message, Color::Error)) if message.contains("editable Canvas")));
+        });
+        click(window, "GRAPHITE-GDD-CANVAS-BACK");
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+        window.dispatch_action(PasteSavedLayers);
+        window.run_until_parked();
+        paint(window);
+
+        let pane = window
+            .debug_bounds("GRAPHITE-GDD-DOCUMENT-CANVAS")
+            .expect("measured Canvas");
+        let center = pane.center();
+        let cursor = center + gpui::point(px(81.), px(-44.));
+        let sample = |window: &gpui::VisualTestContext, point: gpui::Point<gpui::Pixels>| {
+            item.read_with(window, |item, _| {
+                let canvas = item.scene_canvas.as_ref().expect("native Canvas");
+                let SavedSceneFrame::Ready(frame) = &canvas.frame else {
+                    panic!("ready Image frame: {:?}", item.copy_feedback);
+                };
+                let target = canvas.target.expect("Canvas target");
+                let point = (logical_vector(point - pane.origin) * target.scale)
+                    .floor()
+                    .as_uvec2();
+                let pixels = frame.as_bytes(0).expect("Canvas BGRA").as_chunks::<4>().0;
+                let offset = (point.y * target.resolution.x + point.x) as usize;
+                let [blue, green, red, alpha] = *pixels.get(offset).expect("pixel inside Canvas");
+                [red, green, blue, alpha]
+            })
+        };
+        assert_eq!(sample(window, center), red);
+        assert_ne!(sample(window, cursor), blue);
+        window.update(|window, cx| {
+            window.dispatch_event(
+                gpui::PlatformInput::FileDrop(gpui::FileDropEvent::Entered {
+                    position: cursor,
+                    paths: gpui::ExternalPaths([photo.clone()].into_iter().collect()),
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                gpui::PlatformInput::FileDrop(gpui::FileDropEvent::Submit { position: cursor }),
+                cx,
+            );
+        });
+        window.run_until_parked();
+        paint(window);
+        assert_eq!(sample(window, center), red);
+        assert_eq!(sample(window, cursor), blue);
+        item.read_with(window, |item, cx| {
+            assert!(item.is_dirty(cx));
+            let working = item
+                .model
+                .read(cx)
+                .working
+                .as_ref()
+                .expect("saved Image nodes");
+            assert!(
+                working
+                    .inspection
+                    .nodes
+                    .iter()
+                    .any(|node| node.display_name() == "Dropped")
+            );
+        });
+        window.dispatch_action(editor::actions::Undo);
+        window.run_until_parked();
+        paint(window);
+        assert_eq!(sample(window, center), red);
+        assert_ne!(sample(window, cursor), blue);
+        window.dispatch_action(editor::actions::Redo);
+        window.run_until_parked();
+        paint(window);
+        assert_eq!(sample(window, center), red);
+        assert_eq!(sample(window, cursor), blue);
+        assert_eq!(
+            filesystem
+                .load_bytes(&source)
+                .await
+                .expect("original source"),
+            original
+        );
+        assert_eq!(
+            filesystem.load_bytes(&photo).await.expect("dropped source"),
+            data
         );
     }
 
