@@ -27,11 +27,11 @@ use graphics_core::formats::{
         GddDocumentCanvasOutput, GddEllipseAxis, GddExportContent, GddGraphGeometry,
         GddGraphInputPort, GddGraphInspection, GddGraphLayerPreview, GddGraphNetwork, GddGraphNode,
         GddGraphPortSource, GddHistoryDirection, GddLayerBlendingChange, GddLayerGrouping,
-        GddLayerOpacityKind, GddLayerOrder, GddNumericGraphEvaluator, GddNumericImportKind,
-        GddNumericValue, GddPinnedNodeMove, GddRasterAdjustmentInput, GddRasterAdjustmentValue,
-        GddRecoverySource, GddRootLayer, GddRootLayerChange, GddSavedView, GddSplitVec2Input,
-        ImportOrExport, InspectedGddV1, StorageNodeId, create_gdd_folder, inspect_gdd_folder_files,
-        open_gdd_archive,
+        GddLayerOpacityKind, GddLayerOrder, GddNoisePatternChoice, GddNumericGraphEvaluator,
+        GddNumericImportKind, GddNumericValue, GddPinnedNodeMove, GddRasterAdjustmentInput,
+        GddRasterAdjustmentValue, GddRecoverySource, GddRootLayer, GddRootLayerChange,
+        GddSavedView, GddSplitVec2Input, ImportOrExport, InspectedGddV1, StorageNodeId,
+        create_gdd_folder, inspect_gdd_folder_files, open_gdd_archive,
     },
     legacy::{LegacyDocumentSchema, PreservedLegacyDocument, inspect_legacy_document},
 };
@@ -5640,12 +5640,16 @@ impl GraphiteDocumentItem {
                     | GddRasterAdjustmentValue::SelectiveColorMode(_)
                     | GddRasterAdjustmentValue::ColorBalanceTone(_)
                     | GddRasterAdjustmentValue::HueSaturationRange(_)
-                    | GddRasterAdjustmentValue::AdjustmentChannel(_) => continue,
+                    | GddRasterAdjustmentValue::AdjustmentChannel(_)
+                    | GddRasterAdjustmentValue::NoiseChoice(_) => continue,
                 };
                 form.raster_adjustment_values
                     .entry(input.index)
                     .or_insert_with(|| cx.new(|cx| Editor::single_line(window, cx)))
-                    .update(cx, |editor, cx| editor.set_text(value, window, cx));
+                    .update(cx, |editor, cx| {
+                        editor.set_text(value, window, cx);
+                        editor.set_read_only(!input.enabled);
+                    });
             }
             if let Some(radii) = node.ellipse_radii() {
                 for (field, radius) in form.ellipse_radii.iter().zip(radii) {
@@ -8069,7 +8073,8 @@ impl GraphiteDocumentItem {
             | GddRasterAdjustmentValue::SelectiveColorMode(_)
             | GddRasterAdjustmentValue::ColorBalanceTone(_)
             | GddRasterAdjustmentValue::HueSaturationRange(_)
-            | GddRasterAdjustmentValue::AdjustmentChannel(_) => {
+            | GddRasterAdjustmentValue::AdjustmentChannel(_)
+            | GddRasterAdjustmentValue::NoiseChoice(_) => {
                 return;
             }
         };
@@ -9124,7 +9129,7 @@ impl GraphiteDocumentItem {
                 let index = input.index;
                 let name = SharedString::from(input.name.clone());
                 let id = format!("GRAPHITE-GDD-RASTER-ADJUSTMENT-INPUT-{index}");
-                let disabled = self.copy_task.is_some();
+                let disabled = self.copy_task.is_some() || !input.enabled;
                 Some(match &input.value {
                     GddRasterAdjustmentValue::Scalar(_)
                     | GddRasterAdjustmentValue::Color(_)
@@ -9213,7 +9218,8 @@ impl GraphiteDocumentItem {
                     | GddRasterAdjustmentValue::ColorBalanceTone(_)
                     | GddRasterAdjustmentValue::HueSaturationRange(_)
                     | GddRasterAdjustmentValue::BlendMode(_)
-                    | GddRasterAdjustmentValue::DesaturateMethod(_) => {
+                    | GddRasterAdjustmentValue::DesaturateMethod(_)
+                    | GddRasterAdjustmentValue::NoiseChoice(_) => {
                         self.render_raster_adjustment_choice(node, input, window, cx)?
                     }
                     GddRasterAdjustmentValue::SelectiveColorMode(mode) => {
@@ -9385,11 +9391,57 @@ impl GraphiteDocumentItem {
                     })
                     .collect(),
             ),
+            GddRasterAdjustmentValue::NoiseChoice(choice) => {
+                let (identifier, selector) = match choice {
+                    GddNoisePatternChoice::NoiseType(_) => {
+                        ("graphite-gdd-noise-type", "GRAPHITE-GDD-NOISE-TYPE")
+                    }
+                    GddNoisePatternChoice::DomainWarpType(_) => (
+                        "graphite-gdd-noise-domain-warp",
+                        "GRAPHITE-GDD-NOISE-DOMAIN-WARP",
+                    ),
+                    GddNoisePatternChoice::FractalType(_) => {
+                        ("graphite-gdd-noise-fractal", "GRAPHITE-GDD-NOISE-FRACTAL")
+                    }
+                    GddNoisePatternChoice::CellularDistanceFunction(_) => (
+                        "graphite-gdd-noise-distance-function",
+                        "GRAPHITE-GDD-NOISE-DISTANCE-FUNCTION",
+                    ),
+                    GddNoisePatternChoice::CellularReturnType(_) => (
+                        "graphite-gdd-noise-cellular-result",
+                        "GRAPHITE-GDD-NOISE-CELLULAR-RESULT",
+                    ),
+                };
+                let options = choice
+                    .options()
+                    .into_iter()
+                    .map(|group| {
+                        group
+                            .into_iter()
+                            .map(|(label, option)| {
+                                (
+                                    SharedString::from(label),
+                                    option == choice,
+                                    GddRasterAdjustmentValue::NoiseChoice(option),
+                                )
+                            })
+                            .collect()
+                    })
+                    .collect();
+                (
+                    input.name.as_str(),
+                    identifier,
+                    selector,
+                    choice.label(),
+                    options,
+                )
+            }
             _ => return None,
         };
         let item = cx.entity().downgrade();
         let index = input.index;
         let disabled = self.copy_task.is_some()
+            || !input.enabled
             || (matches!(input.value, GddRasterAdjustmentValue::HueSaturationRange(_))
                 && node.hue_saturation_colorized());
         let menu = ContextMenu::build(window, cx, |mut menu, _, _| {
@@ -25633,6 +25685,91 @@ mod tests {
             parameter.value,
             GddRasterAdjustmentValue::Scalar(GddNumericValue::Number(value)) if value == expected_value
         ));
+        assert_eq!(
+            filesystem.load_bytes(&path).await.expect("original ZIP"),
+            original
+        );
+    }
+
+    #[gpui::test]
+    async fn at_gra_node_169_workspace_edits_saved_noise_seed_and_mode_controls(
+        cx: &mut TestAppContext,
+    ) {
+        use graphite_core_types::NodeParameter;
+        use graphite_std::raster_nodes::adjustments::{CellularDistanceFunction, NoiseType};
+        use graphite_std::raster_nodes::std_nodes::noise_pattern;
+
+        let original = raster_adjustment_source_zip(noise_pattern::IDENTIFIER, 654).await;
+        let (workspace, window) = native_workspace(cx).await;
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let path = PathBuf::from("/project/noise-pattern.gdd.zip");
+        filesystem
+            .write(&path, &original)
+            .await
+            .expect("source Noise Pattern");
+        workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(path.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open source");
+        choose_copy_node(window, "GRAPHITE-GDD-NODE-COPY-ITEM-0");
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        click(window, "GRAPHITE-GDD-RASTER-ADJUSTMENT-INPUT-2");
+        window.dispatch_action(editor::actions::SelectAll);
+        window.simulate_input("655");
+        window.run_until_parked();
+        paint(window);
+        click(window, "GRAPHITE-GDD-APPLY-RASTER-ADJUSTMENT-INPUT-2");
+        click(window, "GRAPHITE-GDD-RASTER-ADJUSTMENT-INPUT-1");
+        click(window, "GRAPHITE-GDD-NOISE-TYPE");
+        click(window, "GRAPHITE-GDD-NOISE-TYPE-CELLULAR");
+        click(window, "GRAPHITE-GDD-NOISE-DISTANCE-FUNCTION");
+        click(window, "GRAPHITE-GDD-NOISE-DISTANCE-FUNCTION-MANHATTAN");
+        let edited_path = PathBuf::from("/project/edited-noise-pattern.gdd");
+        click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+        window.simulate_new_path_selection(|_| Some(edited_path.clone()));
+        window.run_until_parked();
+        let saved = read_graphite_folder(filesystem.as_ref(), &edited_path)
+            .await
+            .expect("reopened noise pattern");
+        let nodes = saved.graph_nodes().await.expect("saved nodes");
+        let [node] = nodes.as_slice() else {
+            panic!("reopened noise pattern");
+        };
+        let inputs = node.raster_adjustment_inputs();
+        assert_eq!(inputs.len(), 15);
+        let input = |index| {
+            inputs
+                .iter()
+                .find(|input| input.index == index)
+                .expect("saved input")
+        };
+        assert!(matches!(
+            input(noise_pattern::SeedInput::INDEX).value,
+            GddRasterAdjustmentValue::Scalar(GddNumericValue::Integer(655))
+        ));
+        assert!(matches!(
+            input(noise_pattern::ClipInput::INDEX).value,
+            GddRasterAdjustmentValue::Boolean(false)
+        ));
+        assert!(matches!(
+            input(noise_pattern::NoiseTypeInput::INDEX).value,
+            GddRasterAdjustmentValue::NoiseChoice(GddNoisePatternChoice::NoiseType(
+                NoiseType::Cellular
+            ))
+        ));
+        assert!(matches!(
+            input(noise_pattern::CellularDistanceFunctionInput::INDEX).value,
+            GddRasterAdjustmentValue::NoiseChoice(GddNoisePatternChoice::CellularDistanceFunction(
+                CellularDistanceFunction::Manhattan
+            ))
+        ));
+        assert!(input(noise_pattern::CellularJitterInput::INDEX).enabled);
+        assert!(!input(noise_pattern::DomainWarpAmplitudeInput::INDEX).enabled);
+        assert!(!input(noise_pattern::FractalOctavesInput::INDEX).enabled);
         assert_eq!(
             filesystem.load_bytes(&path).await.expect("original ZIP"),
             original

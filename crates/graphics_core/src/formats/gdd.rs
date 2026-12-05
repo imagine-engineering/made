@@ -85,11 +85,12 @@ use graphite_math_nodes::{
 };
 use graphite_raster_nodes::{
     adjustments::{
-        AdjustmentChannel, DesaturateMethod, HueSaturationRange, RedGreenBlue, RedGreenBlueAlpha,
-        RelativeAbsolute, SelectiveColorChoice, TonalRange, black_and_white, brightness_contrast,
-        channel_mixer, color_balance, curves, desaturate, exposure, extract_channel,
-        gamma_correction, gradient_map, hue_saturation, invert, levels, make_opaque, posterize,
-        selective_color, threshold, vibrance,
+        AdjustmentChannel, CellularDistanceFunction, CellularReturnType, DesaturateMethod,
+        DomainWarpType, FractalType, HueSaturationRange, NoiseType, RedGreenBlue,
+        RedGreenBlueAlpha, RelativeAbsolute, SelectiveColorChoice, TonalRange, black_and_white,
+        brightness_contrast, channel_mixer, color_balance, curves, desaturate, exposure,
+        extract_channel, gamma_correction, gradient_map, hue_saturation, invert, levels,
+        make_opaque, posterize, selective_color, threshold, vibrance,
     },
     blending_nodes::color_overlay,
     dehaze::dehaze,
@@ -1340,6 +1341,63 @@ pub enum GddRasterAdjustmentValue {
     SelectiveColorMode(RelativeAbsolute),
     ColorBalanceTone(TonalRange),
     HueSaturationRange(HueSaturationRange),
+    NoiseChoice(GddNoisePatternChoice),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GddNoisePatternChoice {
+    NoiseType(NoiseType),
+    DomainWarpType(DomainWarpType),
+    FractalType(FractalType),
+    CellularDistanceFunction(CellularDistanceFunction),
+    CellularReturnType(CellularReturnType),
+}
+
+impl GddNoisePatternChoice {
+    pub fn options(self) -> Vec<Vec<(&'static str, Self)>> {
+        use graphite_core_types::choice_type::ChoiceTypeStatic;
+
+        macro_rules! options {
+            ($kind:ident) => {
+                $kind::list()
+                    .iter()
+                    .map(|group| {
+                        group
+                            .iter()
+                            .map(|(value, option)| (option.label, Self::$kind(*value)))
+                            .collect()
+                    })
+                    .collect()
+            };
+        }
+        match self {
+            Self::NoiseType(_) => options!(NoiseType),
+            Self::DomainWarpType(_) => options!(DomainWarpType),
+            Self::FractalType(_) => options!(FractalType),
+            Self::CellularDistanceFunction(_) => options!(CellularDistanceFunction),
+            Self::CellularReturnType(_) => options!(CellularReturnType),
+        }
+    }
+
+    pub fn label(self) -> String {
+        match self {
+            Self::NoiseType(value) => value.to_string(),
+            Self::DomainWarpType(value) => value.to_string(),
+            Self::FractalType(value) => value.to_string(),
+            Self::CellularDistanceFunction(value) => value.to_string(),
+            Self::CellularReturnType(value) => value.to_string(),
+        }
+    }
+
+    fn tagged_value(self) -> TaggedValue {
+        match self {
+            Self::NoiseType(value) => TaggedValue::NoiseType(value),
+            Self::DomainWarpType(value) => TaggedValue::DomainWarpType(value),
+            Self::FractalType(value) => TaggedValue::FractalType(value),
+            Self::CellularDistanceFunction(value) => TaggedValue::CellularDistanceFunction(value),
+            Self::CellularReturnType(value) => TaggedValue::CellularReturnType(value),
+        }
+    }
 }
 
 impl GddRasterAdjustmentValue {
@@ -1366,6 +1424,21 @@ impl GddRasterAdjustmentValue {
             TaggedValue::RelativeAbsolute(value) => Some(Self::SelectiveColorMode(*value)),
             TaggedValue::TonalRange(value) => Some(Self::ColorBalanceTone(*value)),
             TaggedValue::HueSaturationRange(value) => Some(Self::HueSaturationRange(*value)),
+            TaggedValue::NoiseType(value) => {
+                Some(Self::NoiseChoice(GddNoisePatternChoice::NoiseType(*value)))
+            }
+            TaggedValue::DomainWarpType(value) => Some(Self::NoiseChoice(
+                GddNoisePatternChoice::DomainWarpType(*value),
+            )),
+            TaggedValue::FractalType(value) => Some(Self::NoiseChoice(
+                GddNoisePatternChoice::FractalType(*value),
+            )),
+            TaggedValue::CellularDistanceFunction(value) => Some(Self::NoiseChoice(
+                GddNoisePatternChoice::CellularDistanceFunction(*value),
+            )),
+            TaggedValue::CellularReturnType(value) => Some(Self::NoiseChoice(
+                GddNoisePatternChoice::CellularReturnType(*value),
+            )),
             _ => None,
         }
     }
@@ -1392,6 +1465,7 @@ impl GddRasterAdjustmentValue {
             (Self::SelectiveColorMode(first), Self::SelectiveColorMode(second)) => first == second,
             (Self::ColorBalanceTone(first), Self::ColorBalanceTone(second)) => first == second,
             (Self::HueSaturationRange(first), Self::HueSaturationRange(second)) => first == second,
+            (Self::NoiseChoice(first), Self::NoiseChoice(second)) => first == second,
             _ => false,
         }
     }
@@ -1421,6 +1495,7 @@ pub struct GddRasterAdjustmentInput {
     pub index: usize,
     pub name: String,
     pub value: GddRasterAdjustmentValue,
+    pub enabled: bool,
 }
 
 impl GddRasterAdjustmentInput {
@@ -2882,7 +2957,10 @@ impl InspectedGddV1 {
                         hidden_graph_color(document, empty_image::ColorInput::INDEX);
                     node.empty_image_transform = hidden_empty_image_transform(document);
                 }
-                if matches!(profile, SavedGraphicProfile::RasterAdjustment) {
+                if matches!(
+                    profile,
+                    SavedGraphicProfile::RasterAdjustment | SavedGraphicProfile::NoisePattern
+                ) {
                     node.raster_adjustment_inputs = raster_adjustment_inputs(document);
                 }
                 if matches!(
@@ -8395,6 +8473,12 @@ impl InspectedGddV1 {
             }
             (Boolean(_), Boolean(value)) => TaggedValue::Bool(*value),
             (
+                GddRasterAdjustmentValue::NoiseChoice(previous),
+                GddRasterAdjustmentValue::NoiseChoice(value),
+            ) if std::mem::discriminant(previous) == std::mem::discriminant(value) => {
+                value.tagged_value()
+            }
+            (
                 GddRasterAdjustmentValue::GradientRamp(_),
                 GddRasterAdjustmentValue::GradientRamp(value),
             ) => TaggedValue::GradientRamp(value.clone()),
@@ -8443,7 +8527,8 @@ impl InspectedGddV1 {
         let connector = InputConnector::node_at_index(node.local_id, index);
         let read_value = |interface: &NodeNetworkInterface| {
             let node = interface.document_node(&node.local_id, path)?;
-            let (_, SavedGraphicProfile::RasterAdjustment) = checked_saved_graphic_node(node)?
+            let (_, SavedGraphicProfile::RasterAdjustment | SavedGraphicProfile::NoisePattern) =
+                checked_saved_graphic_node(node)?
             else {
                 return None;
             };
@@ -12195,6 +12280,38 @@ fn is_saved_raster_adjustment(identifier: &ProtoNodeIdentifier) -> bool {
     .contains(identifier)
 }
 
+fn noise_pattern_control_enabled(
+    parameters: crate::raster::NoisePatternParameters,
+    index: usize,
+) -> bool {
+    use noise_pattern::*;
+
+    let coherent = parameters.noise_type != NoiseType::WhiteNoise;
+    let cellular = parameters.noise_type == NoiseType::Cellular;
+    let warp = parameters.domain_warp_type != DomainWarpType::None;
+    let fractal = parameters.fractal_type != FractalType::None
+        && (warp
+            || !matches!(
+                parameters.fractal_type,
+                FractalType::DomainWarpProgressive | FractalType::DomainWarpIndependent
+            ));
+    match index {
+        ScaleInput::INDEX | DomainWarpTypeInput::INDEX | FractalTypeInput::INDEX => coherent,
+        DomainWarpAmplitudeInput::INDEX => coherent && warp,
+        FractalOctavesInput::INDEX
+        | FractalLacunarityInput::INDEX
+        | FractalGainInput::INDEX
+        | FractalWeightedStrengthInput::INDEX => coherent && fractal,
+        FractalPingPongStrengthInput::INDEX => {
+            coherent && parameters.fractal_type == FractalType::PingPong
+        }
+        CellularDistanceFunctionInput::INDEX
+        | CellularReturnTypeInput::INDEX
+        | CellularJitterInput::INDEX => cellular,
+        _ => true,
+    }
+}
+
 fn raster_adjustment_inputs(document: &DocumentNode) -> Vec<GddRasterAdjustmentInput> {
     let DocumentNodeImplementation::ProtoNode(identifier) = &document.implementation else {
         return Vec::new();
@@ -12202,6 +12319,9 @@ fn raster_adjustment_inputs(document: &DocumentNode) -> Vec<GddRasterAdjustmentI
     let Some(definition) = resolve_proto_node_type(identifier.clone()) else {
         return Vec::new();
     };
+    let noise = (identifier == &noise_pattern::IDENTIFIER)
+        .then(|| saved_noise_pattern_parameters(document))
+        .flatten();
     document
         .inputs
         .iter()
@@ -12214,6 +12334,8 @@ fn raster_adjustment_inputs(document: &DocumentNode) -> Vec<GddRasterAdjustmentI
                 index,
                 name: metadata.persistent_metadata.input_name.clone(),
                 value,
+                enabled: noise
+                    .is_none_or(|parameters| noise_pattern_control_enabled(parameters, index)),
             })
         })
         .collect()
@@ -18466,6 +18588,7 @@ mod tests {
             index: gradient_map::GradientInput::INDEX,
             name: "Gradient".to_owned(),
             value: GddRasterAdjustmentValue::GradientRamp(ramp.clone()),
+            enabled: true,
         };
         let mut channels: Vec<_> = ramp
             .stops
