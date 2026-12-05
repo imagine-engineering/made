@@ -1768,12 +1768,15 @@ fn prepare_native_image_memory(
         })?;
     let node_count = u64::try_from(worker_plan.plan.nodes.len())
         .map_err(|_| anyhow::anyhow!("native image node accounting overflowed"))?;
-    let memory_request = native_image_memory_request_with_codec(
+    let mut memory_request = native_image_memory_request_with_codec(
         input_asset_bytes,
         node_count,
         worker_plan.metadata_enabled,
         codec_bytes,
     )?;
+    memory_request.workspace_bytes = memory_request
+        .workspace_bytes
+        .max(worker_plan.explicit_png_staging_bytes());
     let memory_snapshot = session.memory_snapshot()?;
     let backend = session
         .accepted_backend()

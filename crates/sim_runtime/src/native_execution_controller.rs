@@ -2529,7 +2529,63 @@ impl NativeModelSourceWorkerBinding {
     }
 }
 
+fn literal_image_dimension(binding: &InputBinding) -> Option<u64> {
+    match binding {
+        InputBinding::Literal {
+            value:
+                NativeValue::Primitive {
+                    value: NativePrimitive::UnsignedInteger(value),
+                },
+        } => Some(*value),
+        InputBinding::Literal {
+            value:
+                NativeValue::Primitive {
+                    value: NativePrimitive::Integer(value),
+                },
+        } => u64::try_from(*value).ok(),
+        _ => None,
+    }
+}
+
 impl NativeImageWorkerPlan {
+    pub fn explicit_png_staging_bytes(&self) -> u64 {
+        if !self.plan.output_nodes.iter().any(|node_id| {
+            self.plan.nodes.get(node_id).is_some_and(|node| {
+                matches!(node.class_type.as_str(), "PreviewImage" | "SaveImage")
+            })
+        }) {
+            return 0;
+        }
+
+        // A small compressed input can produce a large frame after an explicit resize.
+        // The PNG encoder stages one frame with up to four channels at a time.
+        let limits = PngLimits::default();
+        let maximum_dimension = u64::from(limits.max_dimension);
+        self.plan
+            .static_required_nodes
+            .iter()
+            .filter_map(|node_id| self.plan.nodes.get(node_id))
+            .filter(|node| node.class_type == "ImageScale")
+            .filter_map(|node| {
+                let width = literal_image_dimension(node.inputs.get("width")?)?;
+                let height = literal_image_dimension(node.inputs.get("height")?)?;
+                if width == 0
+                    || height == 0
+                    || width > maximum_dimension
+                    || height > maximum_dimension
+                {
+                    return None;
+                }
+                let pixels = width.checked_mul(height)?;
+                if pixels > limits.max_pixels {
+                    return None;
+                }
+                pixels.checked_mul(4)
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
     pub fn from_asset_service(
         plan: CompiledPlan,
         assets: &SharedAssetService,

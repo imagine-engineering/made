@@ -133,6 +133,44 @@ impl NativeFixture {
 }
 
 #[test]
+fn native_image_worker_authorizes_png_staging_for_an_explicit_upscale() -> Result<(), Box<dyn Error>>
+{
+    let input = serde_json::from_slice(INPUT_FIXTURE)?;
+    let fixture = NativeFixture::new(&input)?;
+    let mut workflow: Value = serde_json::from_slice(WORKFLOW_FIXTURE)?;
+    let scale = workflow
+        .get_mut("nodes")
+        .and_then(Value::as_array_mut)
+        .and_then(|nodes| nodes.iter_mut().find(|node| node["type"] == "ImageScale"))
+        .ok_or("native image workflow has no ImageScale node")?;
+    scale["widgets_values"] = json!(["nearest-exact", 1536, 1536, "disabled"]);
+    let plan = compile_native_image_workflow(&serde_json::to_vec(&workflow)?, &BTreeSet::new())?;
+
+    let mut supervisor = smol::block_on(RuntimeSupervisor::start(fixture.launch_config()))?;
+    let execution = execute_plan(
+        &mut supervisor,
+        &fixture,
+        &plan,
+        AttemptId(Uuid::from_u128(0x5349_4d00_0000_0000_0000_0000_0000_1904)),
+        Duration::from_secs(120),
+    );
+    smol::block_on(supervisor.shutdown())?;
+    let execution = execution?;
+    assert_eq!(
+        execution.result.report.state,
+        AttemptState::Succeeded,
+        "{:?}",
+        execution.result.report.error
+    );
+    assert_eq!(execution.outputs.len(), 2);
+    for (proposal, _) in execution.outputs {
+        let image = decode_png(proposal.output().content(), PngLimits::default())?;
+        assert_eq!((image.width, image.height), (1536, 1536));
+    }
+    Ok(())
+}
+
+#[test]
 fn val_native_e2e_001() -> Result<(), Box<dyn Error>> {
     let workflow = WorkflowFormatDocument::parse(WORKFLOW_FIXTURE)?;
     assert!(
@@ -183,7 +221,7 @@ fn val_native_e2e_001() -> Result<(), Box<dyn Error>> {
         &fixture,
         &plan,
         AttemptId(Uuid::from_u128(1)),
-        0,
+        Duration::from_secs(10),
     )?;
     cases.insert(
         "first_execution_succeeded",
@@ -251,7 +289,7 @@ fn val_native_e2e_001() -> Result<(), Box<dyn Error>> {
         &fixture,
         &plan,
         AttemptId(Uuid::from_u128(2)),
-        0,
+        Duration::from_secs(10),
     )?;
     cases.insert(
         "warm_execution_hits_three_pure_or_input_cache_entries",
@@ -276,7 +314,7 @@ fn val_native_e2e_001() -> Result<(), Box<dyn Error>> {
         &fixture,
         &plan,
         AttemptId(Uuid::from_u128(3)),
-        0,
+        Duration::from_secs(10),
     )?;
     cases.insert(
         "input_digest_change_invalidates_native_cache",
@@ -360,7 +398,7 @@ fn execute_plan(
     fixture: &NativeFixture,
     plan: &sim_runtime::CompiledPlan,
     attempt_id: AttemptId,
-    injected_delay_millis: u64,
+    result_timeout: Duration,
 ) -> Result<CompletedNativeExecution, Box<dyn Error>> {
     let published_before_worker = count_png_files(&fixture.roots)?;
     let worker_plan = NativeImageWorkerPlan::from_asset_service(
@@ -369,7 +407,7 @@ fn execute_plan(
         &fixture.input_authorization,
         &CancellationToken::default(),
         true,
-        injected_delay_millis,
+        0,
     )?;
     smol::block_on(supervisor.execute(
         plan.prompt_id,
@@ -378,7 +416,7 @@ fn execute_plan(
     ))?;
     let (event, proposals) = smol::block_on(await_native_result_with_proposals(
         supervisor,
-        Duration::from_secs(10),
+        result_timeout,
     ))?;
     if count_png_files(&fixture.roots)? != published_before_worker {
         return Err("native worker published output before the host commit boundary".into());
