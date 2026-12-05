@@ -934,6 +934,8 @@ where
     let mut close_sent = false;
     let result = (|| {
         loop {
+            // Shutdown queues the close frame before cancelling the transport.
+            let shutting_down = shutdown.is_cancelled();
             for message in host
                 .drain_websocket(&client_id)
                 .map_err(|error| NativeTransportError::WebSocket(error.to_string()))?
@@ -958,7 +960,7 @@ where
                     .send(message)
                     .map_err(|error| NativeTransportError::WebSocket(error.to_string()))?;
             }
-            if shutdown.is_cancelled() && !close_sent {
+            if shutting_down && !close_sent {
                 return Ok(());
             }
             match websocket.read() {
