@@ -95,7 +95,7 @@ use graphite_raster_nodes::{
     blending_nodes::color_overlay,
     dehaze::dehaze,
     filter::{blur, median_filter},
-    std_nodes::{combine_channels, empty_image, mandelbrot, noise_pattern},
+    std_nodes::{combine_channels, empty_image, image as raster_image, mandelbrot, noise_pattern},
 };
 use graphite_std::{
     Vector,
@@ -480,6 +480,10 @@ pub enum GddArchiveError {
     UnresolvedLinkedResource,
     #[error("Graphite artwork font resource {0} is unavailable in this document.")]
     ArtworkFontUnavailable(ResourceId),
+    #[error("Embedded image {0:?} is unavailable in this document.")]
+    EmbeddedImageUnavailable(ResourceId),
+    #[error("The saved Graphite Image resource could not be decoded. {0}")]
+    InvalidEmbeddedImage(image::ImageError),
     #[error("No selected file matches the linked Graphite resource {0}.")]
     MissingApprovedResource(ResourceHash),
     #[error("The selected file with hash {0} does not match a missing linked Graphite resource.")]
@@ -1111,6 +1115,7 @@ pub enum GddGraphLayerPreview {
 #[derive(Clone, Copy)]
 enum SavedGraphicProfile {
     Rectangle,
+    Image,
     EmptyImage,
     Mandelbrot,
     NoisePattern,
@@ -1886,7 +1891,8 @@ impl GddGraphNode {
                 SavedGraphicProfile::SplitChannels
                 | SavedGraphicProfile::ExtractChannel(_)
                 | SavedGraphicProfile::RasterAdjustment,
-                SavedGraphicProfile::EmptyImage
+                SavedGraphicProfile::Image
+                | SavedGraphicProfile::EmptyImage
                 | SavedGraphicProfile::CombineChannels
                 | SavedGraphicProfile::ExtractChannel(_)
                 | SavedGraphicProfile::RasterAdjustment,
@@ -1905,6 +1911,7 @@ impl GddGraphNode {
             (
                 SavedGraphicProfile::Layer(GddGraphLayerPreview::Merge),
                 SavedGraphicProfile::Text
+                | SavedGraphicProfile::Image
                 | SavedGraphicProfile::EmptyImage
                 | SavedGraphicProfile::CombineChannels
                 | SavedGraphicProfile::ExtractChannel(_)
@@ -2001,7 +2008,8 @@ impl GddGraphNode {
             (&source.graphic_profile, output),
             (
                 Some(
-                    SavedGraphicProfile::EmptyImage
+                    SavedGraphicProfile::Image
+                        | SavedGraphicProfile::EmptyImage
                         | SavedGraphicProfile::CombineChannels
                         | SavedGraphicProfile::ExtractChannel(_)
                         | SavedGraphicProfile::RasterAdjustment
@@ -4575,7 +4583,11 @@ impl InspectedGddV1 {
             return Err(GddArchiveError::GraphLayerPreviewBudget);
         }
         let (_, detached) = saved_canvas_network(document.network_interface.document_network())?;
-        let resources = collect_saved_graph_resources(&detached, |id| resources.load_font(id))?;
+        let resources = collect_saved_graph_resources(
+            &detached,
+            target.budget.max_viewport_pixels,
+            |id, kind| resources.load(id, kind),
+        )?;
         let render = Self::render_detached_canvas(&detached, &resources, target, transform).await?;
         set_canvas_layer_metadata(&mut document.network_interface, &render, transform);
         document.document_ptz = camera;
@@ -5256,9 +5268,9 @@ impl InspectedGddV1 {
         let configuration = canvas_render_configuration(resolution, 1., DAffine2::IDENTITY);
         validate_svg_configuration(configuration, budget)
             .map_err(|error| GddArchiveError::GraphLayerPreviewEvaluation(error.to_string()))?;
-        let resources = self.saved_graph_resources(&detached)?;
+        let resources = self.saved_graph_resources(&detached, budget.max_viewport_pixels)?;
         validate_saved_graphic_work(&detached, &resources)?;
-        validate_saved_raster_work(&detached, budget)?;
+        validate_saved_raster_work(&detached, budget, &resources)?;
         validate_saved_raster_pattern_work(&detached, configuration, budget)?;
         validate_saved_gpu_brush_work(&detached, configuration, budget)?;
         validate_saved_ellipse_radius_sources(&detached).await?;
@@ -5487,7 +5499,7 @@ impl InspectedGddV1 {
                 .get_mut(brush_strokes::StrokesInput::INDEX)
                 .ok_or(GddArchiveError::UnsupportedBrushStrokeInput)? = input;
         }
-        let resources = self.saved_graph_resources(&detached)?;
+        let resources = self.saved_graph_resources(&detached, target.budget.max_viewport_pixels)?;
         let saved = detached
             .nodes
             .get(&root)
@@ -5950,14 +5962,28 @@ impl InspectedGddV1 {
             .filter(|entry| entry.has_embedded_source())
             .and_then(|entry| entry.hash)
             .ok_or(GddArchiveError::ArtworkFontUnavailable(id))?;
-        read_embedded_artwork_font(&self.entries, hash)
+        read_embedded_resource(&self.entries, hash)
     }
 
     fn saved_graph_resources(
         &self,
         detached: &NodeNetwork,
+        max_image_pixels: u32,
     ) -> Result<SavedGraphResources, GddArchiveError> {
-        collect_saved_graph_resources(detached, |id| self.load_saved_artwork_font(id))
+        collect_saved_graph_resources(detached, max_image_pixels, |id, kind| match kind {
+            SavedGraphResourceKind::Font => self.load_saved_artwork_font(id),
+            SavedGraphResourceKind::Image => {
+                let hash = self
+                    .document
+                    .registry()
+                    .resources
+                    .get(&id)
+                    .filter(|entry| entry.has_embedded_source())
+                    .and_then(|entry| entry.hash)
+                    .ok_or(GddArchiveError::EmbeddedImageUnavailable(id))?;
+                read_embedded_resource(&self.entries, hash)
+            }
+        })
     }
 
     async fn render_saved_layer_svg(
@@ -5972,7 +5998,7 @@ impl InspectedGddV1 {
             ..Default::default()
         };
         collect_layer_preview_node(network, selected, &mut detached, &mut BTreeSet::new())?;
-        let resources = self.saved_graph_resources(&detached)?;
+        let resources = self.saved_graph_resources(&detached, budget.max_viewport_pixels)?;
         Self::render_detached_saved_layer_svg(&detached, &resources, configuration, budget).await
     }
 
@@ -5989,7 +6015,7 @@ impl InspectedGddV1 {
             configuration.export_format = SvgExportFormat::Raster;
             configuration.for_export = false;
             validate_saved_graphic_work(detached, resources)?;
-            validate_saved_raster_work(detached, target.budget)?;
+            validate_saved_raster_work(detached, target.budget, resources)?;
             validate_saved_raster_pattern_work(detached, configuration, target.budget)?;
             validate_saved_gpu_brush_work(detached, configuration, target.budget)?;
             validate_saved_ellipse_radius_sources(detached).await?;
@@ -6011,7 +6037,7 @@ impl InspectedGddV1 {
         validate_svg_configuration(configuration, budget)
             .map_err(|error| GddArchiveError::GraphLayerPreviewEvaluation(error.to_string()))?;
         validate_saved_graphic_work(detached, resources)?;
-        validate_saved_raster_work(detached, budget)?;
+        validate_saved_raster_work(detached, budget, resources)?;
         validate_saved_raster_pattern_work(detached, configuration, budget)?;
         validate_saved_gpu_brush_work(detached, configuration, budget)?;
         validate_saved_ellipse_radius_sources(detached).await?;
@@ -9956,7 +9982,8 @@ impl InspectedGddV1 {
                 &mut detached,
                 &mut BTreeSet::new(),
             )?;
-            let resources = self.saved_graph_resources(&detached)?;
+            let max_pixels = u32::try_from(budget.max_entry_bytes / 32).unwrap_or(u32::MAX);
+            let resources = self.saved_graph_resources(&detached, max_pixels)?;
             validate_saved_graphic_work(&detached, &resources)?;
         }
         self.finish_graph_numeric_input(
@@ -11766,14 +11793,21 @@ struct StagedLayerResources<'a> {
 }
 
 impl StagedLayerResources<'_> {
-    fn load_font(&self, id: ResourceId) -> Result<Resource, GddArchiveError> {
+    fn load(
+        &self,
+        id: ResourceId,
+        kind: SavedGraphResourceKind,
+    ) -> Result<Resource, GddArchiveError> {
         let hash = self
             .registry
             .info(&id)
             .filter(|entry| entry.sources.contains(&DataSource::Embedded))
             .and_then(|entry| entry.hash.copied())
-            .ok_or(GddArchiveError::ArtworkFontUnavailable(id))?;
-        read_embedded_artwork_font(self.archive, hash)
+            .ok_or(match kind {
+                SavedGraphResourceKind::Font => GddArchiveError::ArtworkFontUnavailable(id),
+                SavedGraphResourceKind::Image => GddArchiveError::EmbeddedImageUnavailable(id),
+            })?;
+        read_embedded_resource(self.archive, hash)
     }
 }
 
@@ -12802,6 +12836,7 @@ fn charge_saved_raster_pattern_branch(
 fn validate_saved_raster_work(
     network: &NodeNetwork,
     budget: CpuSvgEvaluationBudget,
+    resources: &SavedGraphResources,
 ) -> Result<(), GddArchiveError> {
     let mut remaining = u64::from(budget.max_viewport_pixels);
     // Raster kernels can visit each pixel many times.
@@ -12817,6 +12852,7 @@ fn validate_saved_raster_work(
             }
             DocumentNodeImplementation::ProtoNode(identifier)
                 if identifier == &empty_image::IDENTIFIER
+                    || identifier == &raster_image::IDENTIFIER
                     || identifier == &combine_channels::IDENTIFIER
                     || identifier == &extract_channel::IDENTIFIER
                     || is_saved_raster_adjustment(identifier) =>
@@ -12825,7 +12861,7 @@ fn validate_saved_raster_work(
             }
             _ => continue,
         };
-        let size = bounded_channel_raster_size(network, id, output, &mut dimensions)
+        let size = bounded_channel_raster_size(network, id, output, &mut dimensions, resources)
             .ok_or(GddArchiveError::UnsupportedGraphLayerPreview)?;
         let area = u64::from(size.x) * u64::from(size.y);
         let work = match &node.implementation {
@@ -12891,6 +12927,7 @@ fn bounded_channel_raster_size(
     id: NodeId,
     output: usize,
     dimensions: &mut BTreeMap<(NodeId, usize), UVec2>,
+    resources: &SavedGraphResources,
 ) -> Option<UVec2> {
     if let Some(&size) = dimensions.get(&(id, output)) {
         return Some(size);
@@ -12901,7 +12938,7 @@ fn bounded_channel_raster_size(
         NodeInput::Node {
             node_id,
             output_index,
-        } => bounded_channel_raster_size(network, *node_id, *output_index, dimensions),
+        } => bounded_channel_raster_size(network, *node_id, *output_index, dimensions, resources),
         _ => None,
     };
     let node = network.nodes.get(&id)?;
@@ -12913,6 +12950,11 @@ fn bounded_channel_raster_size(
             if identifier == &empty_image::IDENTIFIER =>
         {
             saved_empty_image_size(node)?
+        }
+        (DocumentNodeImplementation::ProtoNode(identifier), 0)
+            if identifier == &raster_image::IDENTIFIER =>
+        {
+            resources.image_size(saved_image_resource(node)?)?
         }
         (DocumentNodeImplementation::ProtoNode(identifier), 0)
             if identifier == &combine_channels::IDENTIFIER =>
@@ -13249,7 +13291,7 @@ fn saved_artwork_font_input(font: Option<ResourceId>) -> Result<NodeInput, GddAr
     }
 }
 
-fn read_embedded_artwork_font(
+fn read_embedded_resource(
     archive: &StagedArchive,
     hash: ResourceHash,
 ) -> Result<Resource, GddArchiveError> {
@@ -13264,20 +13306,81 @@ fn read_embedded_artwork_font(
     Ok(resource)
 }
 
+#[derive(Clone, Copy)]
+enum SavedGraphResourceKind {
+    Font,
+    Image,
+}
+
+fn saved_image_resource(node: &DocumentNode) -> Option<ResourceId> {
+    if !matches!(&node.implementation, DocumentNodeImplementation::ProtoNode(identifier)
+        if identifier == &raster_image::IDENTIFIER)
+    {
+        return None;
+    }
+    let input = node.inputs.get(raster_image::ResourceInput::INDEX)?;
+    if !matches!(input, NodeInput::Value { exposed: false, .. }) {
+        return None;
+    }
+    let TaggedValue::Resource(id) = input.as_value()? else {
+        return None;
+    };
+    Some(*id)
+}
+
 fn collect_saved_graph_resources(
     detached: &NodeNetwork,
-    load: impl Fn(ResourceId) -> Result<Resource, GddArchiveError>,
+    max_image_pixels: u32,
+    load: impl Fn(ResourceId, SavedGraphResourceKind) -> Result<Resource, GddArchiveError>,
 ) -> Result<SavedGraphResources, GddArchiveError> {
-    let ids = detached
+    let fonts = detached
         .nodes
         .values()
         .filter_map(saved_artwork_font_reference)
         .collect::<BTreeSet<_>>();
+    let images = detached
+        .nodes
+        .values()
+        .filter_map(saved_image_resource)
+        .collect::<BTreeSet<_>>();
     let mut resources = SavedGraphResources::default();
-    for id in ids {
-        resources.insert(id, load(id)?);
+    for id in fonts {
+        resources.insert(id, load(id, SavedGraphResourceKind::Font)?);
+    }
+    let mut remaining = u64::from(max_image_pixels);
+    for id in images {
+        let resource = load(id, SavedGraphResourceKind::Image)?;
+        let size = validate_saved_image(resource.as_ref(), remaining)?;
+        remaining -= u64::from(size.x) * u64::from(size.y);
+        resources.insert_image(id, resource, size);
     }
     Ok(resources)
+}
+
+fn validate_saved_image(bytes: &[u8], max_pixels: u64) -> Result<UVec2, GddArchiveError> {
+    use image::ImageDecoder as _;
+    if max_pixels == 0 {
+        return Err(GddArchiveError::GraphLayerPreviewBudget);
+    }
+    // The pinned decoder uses TGA when there is no recognizable header.
+    let format = image::guess_format(bytes).unwrap_or(image::ImageFormat::Tga);
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(u32::try_from(max_pixels).unwrap_or(u32::MAX));
+    limits.max_image_height = limits.max_image_width;
+    limits.max_alloc = Some(max_pixels.saturating_mul(32));
+    reader.limits(limits);
+    let error = |error| match error {
+        image::ImageError::Limits(_) => GddArchiveError::GraphLayerPreviewBudget,
+        other => GddArchiveError::InvalidEmbeddedImage(other),
+    };
+    let decoder = reader.into_decoder().map_err(error)?;
+    let (width, height) = decoder.dimensions();
+    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > max_pixels {
+        return Err(GddArchiveError::GraphLayerPreviewBudget);
+    }
+    image::DynamicImage::from_decoder(decoder).map_err(error)?;
+    Ok(UVec2::new(width, height))
 }
 
 fn saved_artwork_text_literals(node: &DocumentNode) -> Option<(&str, GddArtworkTextLayout)> {
@@ -13721,6 +13824,19 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
                 resolve_proto_node_type(mandelbrot::IDENTIFIER)?,
                 Vec::new(),
                 SavedGraphicProfile::Mandelbrot,
+            )
+        }
+        DocumentNodeImplementation::ProtoNode(identifier)
+            if identifier == &raster_image::IDENTIFIER =>
+        {
+            saved_image_resource(node)?;
+            (
+                resolve_proto_node_type(raster_image::IDENTIFIER)?,
+                vec![(
+                    raster_image::ResourceInput::INDEX,
+                    node.inputs.get(raster_image::ResourceInput::INDEX)?,
+                )],
+                SavedGraphicProfile::Image,
             )
         }
         DocumentNodeImplementation::ProtoNode(identifier)
@@ -18676,6 +18792,178 @@ mod tests {
         }
     }
 
+    async fn saved_image_resource_fixture(data: &[u8], embedded: bool) -> PreservedGddV1 {
+        let id = ResourceId::from(65_u64);
+        let [image, merge, board] = [NodeId(5), NodeId(9), NodeId(11)];
+        let mut graph = raster_adjustment_artboard([image, merge, board], Some(image));
+        let mut template = resolve_proto_node_type(raster_image::IDENTIFIER)
+            .expect("pinned Image")
+            .node_template_input_override([
+                None,
+                Some(NodeInput::value(TaggedValue::Resource(id), false)),
+            ]);
+        template.normalize_stored_types();
+        graph.nodes.insert(image, template.into_parts().0);
+        let mut owner = document();
+        let storage = HashMapResourceStorage::new();
+        if embedded {
+            owner
+                .add_resource(id, data)
+                .expect("embed the original Image bytes");
+            storage.store(data);
+        }
+        let mut registry = owner
+            .registry()
+            .to_resource_registry()
+            .expect("saved Image registry");
+        if !embedded {
+            registry.push_source_back(
+                &id,
+                DataSource::Url(
+                    "https://example.invalid/source.png"
+                        .parse()
+                        .expect("fixture URL"),
+                ),
+            );
+            registry.resolve(&id, ResourceHash::from(data));
+        }
+        owner
+            .commit_from_runtime(&graph, &NoMetadata, &registry, &storage)
+            .expect("persist the source Image graph");
+        let archive: Arc<[u8]> = owner
+            .export_to_bytes(ExportFormat::Zip, ExportOptions::default(), &storage, None)
+            .await
+            .expect("source Image ZIP")
+            .into();
+        open_gdd_zip(&archive, budget())
+            .await
+            .expect("reopen the saved Image")
+    }
+
+    fn distinct_saved_image_png() -> ([u8; 16], Vec<u8>) {
+        let pixels = [255, 0, 0, 255, 0, 255, 0, 127, 0, 0, 255, 255, 0, 0, 0, 0];
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, 2, 2);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .expect("fixture header")
+                .write_image_data(&pixels)
+                .expect("distinct source RGBA bytes");
+        }
+        (pixels, bytes)
+    }
+
+    #[test]
+    fn at_gra_raster_001_1_reopens_original_image_pixels_and_rejects_unavailable_or_oversized_data()
+    {
+        use base64::Engine as _;
+
+        futures::executor::block_on(async {
+            let (pixels, bytes) = distinct_saved_image_png();
+            let source = saved_image_resource_fixture(&bytes, true).await;
+            let original = source.original_bytes().to_vec();
+            let render_budget = CpuSvgEvaluationBudget {
+                max_viewport_pixels: 80 * 60,
+                max_output_bytes: 64 * 1024,
+            };
+            let render = async |source: &PreservedGddV1| {
+                source
+                    .render_document_canvas_svg(UVec2::new(80, 60), 1., None, render_budget)
+                    .await
+            };
+            let frame = render(&source).await.expect("pinned embedded Image Canvas");
+            let element = saved_raster_image_element(frame.render);
+            let png_payload = element
+                .split_once("data:image/png;base64,")
+                .expect("embedded SVG pixels")
+                .1;
+            let png_payload = png_payload.split_once('"').expect("data URL boundary").0;
+            let png = base64::engine::general_purpose::STANDARD
+                .decode(png_payload)
+                .expect("saved source output PNG");
+            let decoded = image::load_from_memory(&png)
+                .expect("read rendered Image pixels")
+                .to_rgba8();
+            assert_eq!(decoded.dimensions(), (2, 2));
+            assert_eq!(decoded.as_raw(), &pixels);
+            assert_eq!(source.original_bytes(), original);
+            assert!(matches!(
+                source
+                    .render_document_canvas_svg(
+                        UVec2::ONE,
+                        1.,
+                        None,
+                        CpuSvgEvaluationBudget {
+                            max_viewport_pixels: 3,
+                            ..render_budget
+                        },
+                    )
+                    .await,
+                Err(GddArchiveError::GraphLayerPreviewBudget)
+            ));
+            let external = saved_image_resource_fixture(&bytes, false).await;
+            assert!(matches!(
+                render(&external).await,
+                Err(GddArchiveError::EmbeddedImageUnavailable(_))
+            ));
+            let invalid = saved_image_resource_fixture(b"broken encoded Image", true).await;
+            assert!(matches!(
+                render(&invalid).await,
+                Err(GddArchiveError::InvalidEmbeddedImage(_))
+            ));
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires a physical Metal device"]
+    fn at_gra_raster_001_metal_renders_the_reopened_embedded_image() {
+        futures::executor::block_on(async {
+            let (_, bytes) = distinct_saved_image_png();
+            let source = saved_image_resource_fixture(&bytes, true).await;
+            let renderer = CanvasGpuRenderer::new().await.expect("physical Metal");
+            let adapter = renderer.metal_adapter_name().expect("Metal device");
+            let resolution = UVec2::new(192, 160);
+            let canvas = source
+                .render_document_canvas(
+                    GddCanvasRenderTarget {
+                        resolution,
+                        scale: 1.,
+                        budget: CpuSvgEvaluationBudget {
+                            max_viewport_pixels: resolution.x * resolution.y,
+                            max_output_bytes: 512 * 1024,
+                        },
+                        raster: Some((&renderer, RenderMode::Normal)),
+                    },
+                    None,
+                )
+                .await
+                .expect("show the saved embedded Image on GPU");
+            let RenderOutputType::Buffer {
+                data,
+                width,
+                height,
+            } = canvas.render.data
+            else {
+                panic!("Metal embedded Image pixels");
+            };
+            assert_eq!((width, height), (resolution.x, resolution.y));
+            let rgba = data.as_chunks::<4>().0;
+            assert!(rgba.iter().any(|[red, green, blue, alpha]| *red > 200
+                && *green < 60
+                && *blue < 60
+                && *alpha > 200));
+            assert!(rgba.iter().any(|[red, green, blue, alpha]| *red < 60
+                && *green < 60
+                && *blue > 200
+                && *alpha > 200));
+            eprintln!("Embedded Graphite Image reopened with distinct source pixels on {adapter}");
+        });
+    }
+
     fn saved_raster_image_element(output: RenderOutput) -> String {
         let graphite_graph_craft::document::value::RenderOutputType::Svg { svg, .. } = output.data
         else {
@@ -20546,7 +20834,8 @@ mod tests {
                 CpuSvgEvaluationBudget {
                     max_viewport_pixels: 64,
                     max_output_bytes: 64 * 1024,
-                }
+                },
+                &SavedGraphResources::default(),
             ),
             Err(GddArchiveError::GraphLayerPreviewBudget),
         ));
@@ -20573,7 +20862,8 @@ mod tests {
                 CpuSvgEvaluationBudget {
                     max_viewport_pixels: 64,
                     max_output_bytes: 64 * 1024,
-                }
+                },
+                &SavedGraphResources::default(),
             ),
             Err(GddArchiveError::GraphLayerPreviewBudget),
         ));
@@ -20601,7 +20891,8 @@ mod tests {
                 CpuSvgEvaluationBudget {
                     max_viewport_pixels: 64,
                     max_output_bytes: 64 * 1024,
-                }
+                },
+                &SavedGraphResources::default(),
             ),
             Err(GddArchiveError::GraphLayerPreviewBudget),
         ));

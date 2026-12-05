@@ -1179,6 +1179,7 @@ impl CpuSvgEvaluation {
 pub(crate) struct SavedGraphResources {
     hashes: BTreeMap<ResourceId, ResourceHash>,
     bytes: BTreeMap<ResourceHash, Resource>,
+    image_sizes: BTreeMap<ResourceId, UVec2>,
 }
 
 impl SavedGraphResources {
@@ -1186,6 +1187,15 @@ impl SavedGraphResources {
         let hash = resource.hash();
         self.hashes.insert(id, hash);
         self.bytes.entry(hash).or_insert(resource);
+    }
+
+    pub(crate) fn insert_image(&mut self, id: ResourceId, resource: Resource, size: UVec2) {
+        self.insert(id, resource);
+        self.image_sizes.insert(id, size);
+    }
+
+    pub(crate) fn image_size(&self, id: ResourceId) -> Option<UVec2> {
+        self.image_sizes.get(&id).copied()
     }
 
     pub(crate) fn resource(&self, id: ResourceId) -> Option<&Resource> {
