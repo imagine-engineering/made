@@ -20,7 +20,8 @@ use graphite_raster_nodes::filter::{
     BlurNode, BlurNodeMapped, MedianFilterNode, MedianFilterNodeMapped,
 };
 use graphite_raster_nodes::std_nodes::{
-    CombineChannelsNode, CombineChannelsNodeMapped, MandelbrotNode, noise_pattern,
+    CombineChannelsNode, CombineChannelsNodeMapped, MandelbrotNode, NoisePatternNodeMapped,
+    noise_pattern,
 };
 use graphite_raster_types::{CPU, Raster};
 use graphite_std::{Graphic, graphic::FlattenRasterNode};
@@ -415,6 +416,10 @@ impl RasterPatternBudget {
             .checked_mul(steps_per_pixel)
             .ok_or(RasterPatternError::BudgetExceeded)?
             .max(u64::from(dimensions.y));
+        self.spend(pixels, steps)
+    }
+
+    fn spend(&mut self, pixels: u32, steps: u64) -> Result<(), RasterPatternError> {
         if pixels > self.max_pixels || steps > self.max_steps {
             return Err(RasterPatternError::BudgetExceeded);
         }
@@ -508,29 +513,179 @@ pub fn evaluate_noise_pattern_cpu(
     let footprint = context
         .try_footprint()
         .ok_or(RasterPatternError::InvalidFootprint)?;
-    let domain = AxisAlignedBbox {
-        start: DVec2::ZERO,
-        end: DVec2::splat(100.),
-    };
-    let Some((bounds, dimensions)) =
-        raster_pattern_samples(footprint, parameters.clip.then_some(&domain))?
-    else {
+    if !budget.charge_noise_pattern(footprint, parameters)? {
         return Ok(Item::default());
-    };
-    let steps = parameters.validate_sampling(&bounds)?;
-    budget.charge(dimensions, steps)?;
+    }
     let result = std::panic::catch_unwind(AssertUnwindSafe(|| parameters.evaluate_source(context)))
         .map_err(|_| RasterEvaluationError)?;
+    if !noise_pixels_are_finite(result.element()) {
+        return Err(RasterPatternError::InvalidNoiseParameters);
+    }
+    Ok(result)
+}
+
+#[derive(Clone, Debug)]
+pub struct NoisePatternListParameters {
+    pub clip: List<bool>,
+    pub seed: List<i64>,
+    pub scale: List<f64>,
+    pub noise_type: List<NoiseType>,
+    pub domain_warp_type: List<DomainWarpType>,
+    pub domain_warp_amplitude: List<f64>,
+    pub fractal_type: List<FractalType>,
+    pub fractal_octaves: List<i64>,
+    pub fractal_lacunarity: List<f64>,
+    pub fractal_gain: List<f64>,
+    pub fractal_weighted_strength: List<f64>,
+    pub fractal_ping_pong_strength: List<f64>,
+    pub cellular_distance_function: List<CellularDistanceFunction>,
+    pub cellular_return_type: List<CellularReturnType>,
+    pub cellular_jitter: List<f64>,
+}
+
+impl Default for NoisePatternListParameters {
+    fn default() -> Self {
+        let scalar = NoisePatternParameters::default();
+        Self {
+            clip: List::new_from_element(scalar.clip),
+            seed: List::new_from_element(scalar.seed),
+            scale: List::new_from_element(scalar.scale),
+            noise_type: List::new_from_element(scalar.noise_type),
+            domain_warp_type: List::new_from_element(scalar.domain_warp_type),
+            domain_warp_amplitude: List::new_from_element(scalar.domain_warp_amplitude),
+            fractal_type: List::new_from_element(scalar.fractal_type),
+            fractal_octaves: List::new_from_element(scalar.fractal_octaves),
+            fractal_lacunarity: List::new_from_element(scalar.fractal_lacunarity),
+            fractal_gain: List::new_from_element(scalar.fractal_gain),
+            fractal_weighted_strength: List::new_from_element(scalar.fractal_weighted_strength),
+            fractal_ping_pong_strength: List::new_from_element(scalar.fractal_ping_pong_strength),
+            cellular_distance_function: List::new_from_element(scalar.cellular_distance_function),
+            cellular_return_type: List::new_from_element(scalar.cellular_return_type),
+            cellular_jitter: List::new_from_element(scalar.cellular_jitter),
+        }
+    }
+}
+
+pub fn evaluate_noise_pattern_cpu_list(
+    context: Context<'static>,
+    parameters: NoisePatternListParameters,
+    mut budget: RasterPatternBudget,
+) -> Result<List<Raster<CPU>>, RasterPatternError> {
+    let lengths = [
+        parameters.clip.len(),
+        parameters.seed.len(),
+        parameters.scale.len(),
+        parameters.noise_type.len(),
+        parameters.domain_warp_type.len(),
+        parameters.domain_warp_amplitude.len(),
+        parameters.fractal_type.len(),
+        parameters.fractal_octaves.len(),
+        parameters.fractal_lacunarity.len(),
+        parameters.fractal_gain.len(),
+        parameters.fractal_weighted_strength.len(),
+        parameters.fractal_ping_pong_strength.len(),
+        parameters.cellular_distance_function.len(),
+        parameters.cellular_return_type.len(),
+        parameters.cellular_jitter.len(),
+    ];
+    if lengths.contains(&0) {
+        return Ok(List::new());
+    }
+    let frames = lengths.into_iter().max().unwrap_or_default();
+    let footprint = context
+        .try_footprint()
+        .ok_or(RasterPatternError::InvalidFootprint)?;
+    let frames = u32::try_from(frames).map_err(|_| RasterPatternError::BudgetExceeded)?;
+    // Reserve space for each raster item plus its dynamically allocated transform attribute.
+    let slot_pixels = (2 * std::mem::size_of::<Item<Raster<CPU>>>())
+        .div_ceil(std::mem::size_of::<Color>()) as u32;
+    let frame_pixels = frames
+        .checked_mul(slot_pixels)
+        .ok_or(RasterPatternError::BudgetExceeded)?;
+    budget.spend(frame_pixels, u64::from(frames))?;
+    for index in 0..frames as usize {
+        budget.charge_noise_pattern(footprint, parameters.frame(index)?)?;
+    }
+    let node = NoisePatternNodeMapped::new(
+        FutureWrapperNode::new(ClonedNode::new(())),
+        FutureWrapperNode::new(ClonedNode::new(parameters.clip)),
+        FutureWrapperNode::new(ClonedNode::new(parameters.seed)),
+        FutureWrapperNode::new(ClonedNode::new(parameters.scale)),
+        FutureWrapperNode::new(ClonedNode::new(parameters.noise_type)),
+        FutureWrapperNode::new(ClonedNode::new(parameters.domain_warp_type)),
+        FutureWrapperNode::new(ClonedNode::new(parameters.domain_warp_amplitude)),
+        FutureWrapperNode::new(ClonedNode::new(parameters.fractal_type)),
+        FutureWrapperNode::new(ClonedNode::new(parameters.fractal_octaves)),
+        FutureWrapperNode::new(ClonedNode::new(parameters.fractal_lacunarity)),
+        FutureWrapperNode::new(ClonedNode::new(parameters.fractal_gain)),
+        FutureWrapperNode::new(ClonedNode::new(parameters.fractal_weighted_strength)),
+        FutureWrapperNode::new(ClonedNode::new(parameters.fractal_ping_pong_strength)),
+        FutureWrapperNode::new(ClonedNode::new(parameters.cellular_distance_function)),
+        FutureWrapperNode::new(ClonedNode::new(parameters.cellular_return_type)),
+        FutureWrapperNode::new(ClonedNode::new(parameters.cellular_jitter)),
+    );
+    let result = futures::executor::block_on(AssertUnwindSafe(node.eval(context)).catch_unwind())
+        .map_err(|_| RasterEvaluationError)?;
     if result
-        .element()
-        .data()
-        .data
-        .iter()
-        .any(|pixel| !pixel.r().is_finite())
+        .iter_element_values()
+        .any(|raster| !noise_pixels_are_finite(raster))
     {
         return Err(RasterPatternError::InvalidNoiseParameters);
     }
     Ok(result)
+}
+
+impl NoisePatternListParameters {
+    fn frame(&self, index: usize) -> Result<NoisePatternParameters, RasterPatternError> {
+        // The pinned mapped constructor broadcasts the final item of every shorter list.
+        fn value<T: Copy>(list: &List<T>, index: usize) -> Result<T, RasterPatternError> {
+            list.element(index.min(list.len().saturating_sub(1)))
+                .copied()
+                .ok_or(RasterPatternError::InvalidNoiseParameters)
+        }
+        Ok(NoisePatternParameters {
+            clip: value(&self.clip, index)?,
+            seed: value(&self.seed, index)?,
+            scale: value(&self.scale, index)?,
+            noise_type: value(&self.noise_type, index)?,
+            domain_warp_type: value(&self.domain_warp_type, index)?,
+            domain_warp_amplitude: value(&self.domain_warp_amplitude, index)?,
+            fractal_type: value(&self.fractal_type, index)?,
+            fractal_octaves: value(&self.fractal_octaves, index)?,
+            fractal_lacunarity: value(&self.fractal_lacunarity, index)?,
+            fractal_gain: value(&self.fractal_gain, index)?,
+            fractal_weighted_strength: value(&self.fractal_weighted_strength, index)?,
+            fractal_ping_pong_strength: value(&self.fractal_ping_pong_strength, index)?,
+            cellular_distance_function: value(&self.cellular_distance_function, index)?,
+            cellular_return_type: value(&self.cellular_return_type, index)?,
+            cellular_jitter: value(&self.cellular_jitter, index)?,
+        })
+    }
+}
+
+fn noise_pixels_are_finite(raster: &Raster<CPU>) -> bool {
+    raster.data().data.iter().all(|pixel| pixel.r().is_finite())
+}
+
+impl RasterPatternBudget {
+    pub(crate) fn charge_noise_pattern(
+        &mut self,
+        footprint: &Footprint,
+        parameters: NoisePatternParameters,
+    ) -> Result<bool, RasterPatternError> {
+        let domain = AxisAlignedBbox {
+            start: DVec2::ZERO,
+            end: DVec2::splat(100.),
+        };
+        let Some((bounds, dimensions)) =
+            raster_pattern_samples(footprint, parameters.clip.then_some(&domain))?
+        else {
+            return Ok(false);
+        };
+        let steps = parameters.validate_sampling(&bounds)?;
+        self.charge(dimensions, steps)?;
+        Ok(true)
+    }
 }
 
 impl NoisePatternParameters {
@@ -1874,6 +2029,89 @@ mod tests {
                 Err(RasterPatternError::InvalidNoiseParameters)
             );
         }
+    }
+
+    #[test]
+    fn at_gra_node_169_2_budgets_mapped_noise_and_preserves_repeated_slots() {
+        use graphite_core_types::context::OwnedContextImpl;
+        use graphite_glam::DAffine2;
+        use std::sync::Arc;
+
+        let footprint = Footprint {
+            transform: DAffine2::from_translation(DVec2::new(2., 0.)),
+            resolution: UVec2::new(6, 4),
+            ..Footprint::DEFAULT
+        };
+        let context = Some(Arc::new(
+            OwnedContextImpl::default().with_footprint(footprint),
+        ));
+        let parameters = NoisePatternListParameters {
+            clip: [true, false]
+                .map(Item::new_from_element)
+                .into_iter()
+                .collect(),
+            seed: [41, 42, 43]
+                .map(Item::new_from_element)
+                .into_iter()
+                .collect(),
+            noise_type: [NoiseType::WhiteNoise, NoiseType::Perlin]
+                .map(Item::new_from_element)
+                .into_iter()
+                .collect(),
+            ..NoisePatternListParameters::default()
+        };
+        let budget = RasterPatternBudget {
+            max_pixels: 256,
+            max_steps: 3 + 16 * 2 + 24 * 5 + 24 * 5,
+        };
+        let actual = evaluate_noise_pattern_cpu_list(context.clone(), parameters.clone(), budget)
+            .expect("exact aggregate work budget");
+        assert_eq!(actual.len(), 3);
+        for (item, (clip, seed, noise_type)) in actual.into_iter().zip([
+            (true, 41, NoiseType::WhiteNoise),
+            (false, 42, NoiseType::Perlin),
+            (false, 43, NoiseType::Perlin),
+        ]) {
+            assert_eq!(
+                item,
+                NoisePatternParameters {
+                    clip,
+                    seed,
+                    noise_type,
+                    ..NoisePatternParameters::default()
+                }
+                .evaluate_source(context.clone())
+            );
+        }
+        let limited = RasterPatternBudget {
+            max_steps: budget.max_steps - 1,
+            ..budget
+        };
+        assert_eq!(
+            evaluate_noise_pattern_cpu_list(context.clone(), parameters.clone(), limited),
+            Err(RasterPatternError::BudgetExceeded),
+        );
+        let seed = List::new_from_element(-1);
+        assert_eq!(
+            evaluate_noise_pattern_cpu_list(
+                context,
+                NoisePatternListParameters {
+                    seed,
+                    ..parameters.clone()
+                },
+                budget
+            ),
+            Err(RasterPatternError::InvalidNoiseParameters),
+        );
+        let empty = NoisePatternListParameters {
+            cellular_jitter: List::new(),
+            ..parameters
+        };
+        assert!(
+            evaluate_noise_pattern_cpu_list(None, empty, budget)
+                .expect("empty mapped argument")
+                .is_empty()
+        );
     }
 
     #[test]
