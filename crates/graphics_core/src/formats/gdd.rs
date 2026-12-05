@@ -732,7 +732,7 @@ enum DocumentCanvasDraft<'a> {
         &'a GddArtboardCanvasPick,
         GddArtboardGeometry,
     ),
-    ArtworkFont(&'a GddGraphNode, Option<ResourceId>),
+    ArtworkText(&'a GddGraphNode, Option<ResourceId>, Option<&'a str>),
     BrushStroke(&'a GddGraphNode, &'a Stroke),
 }
 
@@ -5344,9 +5344,24 @@ impl InspectedGddV1 {
         resolution: UVec2,
         budget: CpuSvgEvaluationBudget,
     ) -> Result<RenderOutput, GddArchiveError> {
+        self.render_artwork_text_preview_svg(node, font, None, resolution, budget)
+            .await
+    }
+
+    pub async fn render_artwork_text_preview_svg(
+        &self,
+        node: &GddGraphNode,
+        font: Option<ResourceId>,
+        draft_text: Option<&str>,
+        resolution: UVec2,
+        budget: CpuSvgEvaluationBudget,
+    ) -> Result<RenderOutput, GddArchiveError> {
         self.check_node_edit_target(node)?;
         if !matches!(node.graphic_profile, Some(SavedGraphicProfile::Text)) {
             return Err(GddArchiveError::UnsupportedGraphArtworkText);
+        }
+        if draft_text.is_some_and(|text| text.len() > MAX_PREVIEW_VALUES) {
+            return Err(GddArchiveError::GraphLayerPreviewBudget);
         }
         let canvas = self
             .render_canvas(
@@ -5357,7 +5372,7 @@ impl InspectedGddV1 {
                     raster: None,
                 },
                 None,
-                Some(DocumentCanvasDraft::ArtworkFont(node, font)),
+                Some(DocumentCanvasDraft::ArtworkText(node, font, draft_text)),
             )
             .await?;
         Ok(canvas.render)
@@ -5502,13 +5517,24 @@ impl InspectedGddV1 {
             apply_document_artboard_resize(&mut interface, node, pick, geometry)?;
         }
         let (_, mut detached) = saved_canvas_network(interface.document_network())?;
-        if let Some(DocumentCanvasDraft::ArtworkFont(node, font)) = draft {
-            let input = detached
+        if let Some(DocumentCanvasDraft::ArtworkText(node, font, draft_text)) = draft {
+            let text = detached
                 .nodes
                 .get_mut(&node.local_id)
-                .and_then(|text| text.inputs.get_mut(artwork_text::FontInput::INDEX))
                 .ok_or(GddArchiveError::UnsupportedArtworkFontPreview)?;
-            *input = saved_artwork_font_input(font)?;
+            let font_input = text
+                .inputs
+                .get_mut(artwork_text::FontInput::INDEX)
+                .ok_or(GddArchiveError::UnsupportedArtworkFontPreview)?;
+            *font_input = saved_artwork_font_input(font)?;
+            if let Some(draft_text) = draft_text {
+                let text_input = text
+                    .inputs
+                    .get_mut(artwork_text::TextInput::INDEX)
+                    .ok_or(GddArchiveError::UnsupportedGraphArtworkText)?;
+                let exposed = matches!(text_input, NodeInput::Value { exposed: true, .. });
+                *text_input = NodeInput::value(TaggedValue::String(draft_text.to_owned()), exposed);
+            }
         }
         if let Some(DocumentCanvasDraft::BrushStroke(node, stroke)) = draft {
             let brush = detached
@@ -24702,6 +24728,62 @@ mod tests {
                     .await,
                 Err(GddArchiveError::ArtworkFontUnavailable(_))
             ));
+        });
+    }
+
+    #[test]
+    fn at_gra_text_010_1_refreshes_draft_text_with_exact_embedded_font_data() {
+        futures::executor::block_on(async {
+            let font_id = ResourceId::from(68_u64);
+            let bytes =
+                include_bytes!("../../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
+            let document = saved_artwork_text_with_font(font_id, Some(bytes), None).await;
+            let original = document.original_bytes().to_vec();
+            let nodes = document.graph_nodes().await.expect("saved source Text");
+            let node = nodes
+                .iter()
+                .find(|node| node.artwork_font_resource() == Some(font_id))
+                .expect("Text with embedded font");
+            let resolution = UVec2::new(320, 160);
+            let limits = CpuSvgEvaluationBudget {
+                max_viewport_pixels: resolution.x * resolution.y,
+                max_output_bytes: 64 * 1024,
+            };
+            let render = async |draft| {
+                document
+                    .render_artwork_text_preview_svg(node, Some(font_id), draft, resolution, limits)
+                    .await
+                    .expect("bounded draft preview")
+                    .data
+            };
+            let svg = |output| match output {
+                RenderOutputType::Svg { svg, .. } => svg,
+                _ => panic!("bounded Text preview SVG"),
+            };
+            let saved = svg(render(None).await);
+            let draft = svg(render(Some("Glyphs café שלום")).await);
+            assert_ne!(saved, draft);
+            assert_eq!(document.original_bytes(), original);
+            assert_eq!(node.artwork_text(), Some("Made"));
+
+            let font = Font::new("IBM Plex Sans".into(), "Regular (400)".into());
+            let unavailable = saved_artwork_text_with_font(
+                font_id,
+                None,
+                Some((&font, ResourceHash::from(bytes.as_slice()))),
+            )
+            .await;
+            let nodes = unavailable
+                .graph_nodes()
+                .await
+                .expect("Text whose imported resource is absent");
+            let node = nodes
+                .iter()
+                .find(|node| node.artwork_font_resource() == Some(font_id))
+                .expect("retained missing source reference");
+            assert!(matches!(unavailable.render_artwork_text_preview_svg(
+                node, Some(font_id), Some("Unsaved draft"), resolution, limits,
+            ).await, Err(GddArchiveError::ArtworkFontUnavailable(id)) if id == font_id));
         });
     }
 

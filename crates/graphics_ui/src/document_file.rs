@@ -237,6 +237,7 @@ async fn preview_artwork_font_image(
     contents: &InspectedGddV1,
     node: &GddGraphNode,
     font: Option<ResourceId>,
+    draft_text: Option<&str>,
     renderer: &SvgRenderer,
 ) -> Result<Arc<RenderImage>, String> {
     let resolution = UVec2::new(320, 160);
@@ -245,7 +246,7 @@ async fn preview_artwork_font_image(
         max_output_bytes: 64 * 1024,
     };
     let output = contents
-        .render_artwork_font_preview_svg(node, font, resolution, budget)
+        .render_artwork_text_preview_svg(node, font, draft_text, resolution, budget)
         .await
         .map_err(|error| error.to_string())?;
     SavedSceneTarget {
@@ -11304,7 +11305,10 @@ impl GraphiteDocumentItem {
             return;
         };
         let model = self.model.read(cx);
-        if model.working.is_none() || !Arc::ptr_eq(&form.revision, &model.revision) {
+        if self.copy_task.is_some()
+            || model.working.is_none()
+            || !Arc::ptr_eq(&form.revision, &model.revision)
+        {
             return;
         }
         let Some(node) = form
@@ -11348,6 +11352,7 @@ impl GraphiteDocumentItem {
             cx.notify();
             return;
         };
+        self.focus_handle.focus(window, cx);
         self.apply_graph_edit(
             GraphiteCopy::EditNode {
                 node: Box::new(node.clone()),
@@ -11424,7 +11429,10 @@ impl GraphiteDocumentItem {
         )
     }
 
-    fn update_artwork_font_preview(&mut self, cx: &mut Context<Self>) {
+    fn update_artwork_font_preview(&mut self, refresh_text: bool, cx: &mut Context<Self>) {
+        if self.copy_task.is_some() || self.model.read(cx).working.is_none() {
+            return;
+        }
         let NodeCopyPanel::Ready(form) = &mut self.node_copy else {
             return;
         };
@@ -11432,7 +11440,7 @@ impl GraphiteDocumentItem {
             return;
         };
         let font = form.artwork_font;
-        if font == node.artwork_font_resource() {
+        if !refresh_text && font == node.artwork_font_resource() {
             form.artwork_font_preview = NodeOutputPreview::Hidden;
             cx.notify();
             return;
@@ -11441,9 +11449,15 @@ impl GraphiteDocumentItem {
         let snapshot = form.snapshot.clone();
         let revision = form.revision.clone();
         let renderer = cx.svg_renderer();
+        let draft_text = refresh_text.then(|| form.artwork_text.read(cx).text(cx));
+        let requested_text = draft_text.clone();
         let evaluation = cx.background_spawn(async move {
             futures::executor::block_on(preview_artwork_font_image(
-                &snapshot, &node, font, &renderer,
+                &snapshot,
+                &node,
+                font,
+                draft_text.as_deref(),
+                &renderer,
             ))
         });
         let request = Arc::new(());
@@ -11458,6 +11472,14 @@ impl GraphiteDocumentItem {
                     if !Arc::ptr_eq(&revision, &item.model.read(cx).revision)
                         || !form.artwork_font_preview.is_pending_request(&request)
                     {
+                        return;
+                    }
+                    if requested_text
+                        .as_deref()
+                        .is_some_and(|text| form.artwork_text.read(cx).text(cx) != text)
+                    {
+                        form.artwork_font_preview = NodeOutputPreview::Hidden;
+                        cx.notify();
                         return;
                     }
                     form.artwork_font_preview = match result {
@@ -11547,7 +11569,7 @@ impl GraphiteDocumentItem {
                                             .is_some_and(|node| node.storage_id() == node_id)
                                     {
                                         form.artwork_font = font_id;
-                                        item.update_artwork_font_preview(cx);
+                                        item.update_artwork_font_preview(false, cx);
                                     }
                                 });
                             }
@@ -11729,6 +11751,20 @@ impl GraphiteDocumentItem {
                                     .on_click(cx.listener(|item, _, window, cx| {
                                         item.apply_saved_artwork_text(window, cx)
                                     })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "GRAPHITE-GDD-REFRESH-ARTWORK-FONT".into())
+                            .child(
+                                Button::new(
+                                    "graphite-gdd-refresh-artwork-font",
+                                    "Refresh Font Preview",
+                                )
+                                .disabled(self.copy_task.is_some())
+                                .on_click(cx.listener(
+                                    |item, _, _, cx| item.update_artwork_font_preview(true, cx),
+                                )),
                             ),
                     )
                     .child(
@@ -19379,6 +19415,47 @@ mod tests {
             })
         };
         let regular = image(window);
+        let (authored, authored_revision) = item.read_with(window, |item, cx| {
+            let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                panic!("text properties");
+            };
+            let text = form
+                .selected_node()
+                .and_then(GddGraphNode::artwork_text)
+                .expect("saved text");
+            (text.to_owned(), item.model.read(cx).revision.clone())
+        });
+        let text_field = "GRAPHITE-GDD-ARTWORK-TEXT";
+        let refresh = "GRAPHITE-GDD-REFRESH-ARTWORK-FONT";
+        click(window, text_field);
+        window.dispatch_action(editor::actions::SelectAll);
+        window.simulate_input("Font refresh café");
+        window.run_until_parked();
+        paint(window);
+        click(window, refresh);
+        let draft = image(window);
+        assert!(regular.as_bytes(0) != draft.as_bytes(0));
+        item.read_with(window, |item, cx| {
+            let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                panic!("draft text properties");
+            };
+            assert!(Arc::ptr_eq(
+                &item.model.read(cx).revision,
+                &authored_revision
+            ));
+            assert_eq!(
+                form.selected_node().and_then(GddGraphNode::artwork_text),
+                Some(authored.as_str())
+            );
+            assert_eq!(form.artwork_text.read(cx).text(cx), "Font refresh café");
+        });
+        click(window, text_field);
+        window.dispatch_action(editor::actions::SelectAll);
+        window.simulate_input(&authored);
+        window.run_until_parked();
+        paint(window);
+        click(window, refresh);
+        assert!(regular.as_bytes(0) == image(window).as_bytes(0));
         click(window, style);
         click(window, "MENU_ITEM-Regular Italic (400)");
         assert_eq!(state(window), (Some(ResourceId::from(18_u64)), None));
