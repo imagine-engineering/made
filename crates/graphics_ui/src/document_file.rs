@@ -50,7 +50,7 @@ use graphite_resource::ResourceId;
 use graphite_std::{
     application_io::{ExportFormat as RenderFormat, RenderConfig},
     extract_xy::XY,
-    raster_nodes::adjustments::RedGreenBlueAlpha,
+    raster_nodes::adjustments::{AdjustmentChannel, RedGreenBlueAlpha},
     text_nodes::TextAlign,
     transform::Footprint,
     vector_types::vector::style::RenderMode,
@@ -5597,19 +5597,24 @@ impl GraphiteDocumentItem {
                 }
             }
             form.raster_adjustment_values.retain(|index, _| {
-                node.raster_adjustment_inputs().iter().any(|input| {
+                node.visible_raster_adjustment_inputs().any(|input| {
                     input.index == *index
-                        && !matches!(input.value, GddRasterAdjustmentValue::Boolean(_))
+                        && matches!(
+                            input.value,
+                            GddRasterAdjustmentValue::Scalar(_)
+                                | GddRasterAdjustmentValue::Color(_)
+                        )
                 })
             });
-            for input in node.raster_adjustment_inputs() {
+            for input in node.visible_raster_adjustment_inputs() {
                 let value = match &input.value {
                     GddRasterAdjustmentValue::Scalar(value) => value.to_string(),
                     GddRasterAdjustmentValue::Color(color) => {
                         let [red, green, blue, alpha] = color.to_gamma_srgb_channels();
                         format!("{red}, {green}, {blue}, {alpha}")
                     }
-                    GddRasterAdjustmentValue::Boolean(_) => continue,
+                    GddRasterAdjustmentValue::Boolean(_)
+                    | GddRasterAdjustmentValue::LevelsChannel(_) => continue,
                 };
                 form.raster_adjustment_values
                     .entry(input.index)
@@ -8010,7 +8015,9 @@ impl GraphiteDocumentItem {
                         .with_color_channels(channels)
                         .map_err(|error| error.to_string())
                 }),
-            GddRasterAdjustmentValue::Boolean(_) => return,
+            GddRasterAdjustmentValue::Boolean(_) | GddRasterAdjustmentValue::LevelsChannel(_) => {
+                return;
+            }
         };
         match value {
             Ok(value) => self.apply_graph_edit(
@@ -9054,11 +9061,12 @@ impl GraphiteDocumentItem {
         &self,
         form: &NodeCopyForm,
         node: &GddGraphNode,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         v_flex()
             .gap_2()
-            .children(node.raster_adjustment_inputs().iter().filter_map(|input| {
+            .children(node.visible_raster_adjustment_inputs().filter_map(|input| {
                 let index = input.index;
                 let name = SharedString::from(input.name.clone());
                 let id = format!("GRAPHITE-GDD-RASTER-ADJUSTMENT-INPUT-{index}");
@@ -9135,8 +9143,73 @@ impl GraphiteDocumentItem {
                                     )),
                             )
                     }
+                    GddRasterAdjustmentValue::LevelsChannel(channel) => {
+                        self.render_levels_channel(node, index, *channel, window, cx)
+                    }
                 })
             }))
+    }
+
+    fn render_levels_channel(
+        &self,
+        node: &GddGraphNode,
+        index: usize,
+        current: AdjustmentChannel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let item = cx.entity().downgrade();
+        let menu = ContextMenu::build(window, cx, |mut menu, _, _| {
+            for (channel, option) in AdjustmentChannel::list().iter().copied().flatten() {
+                let channel = *channel;
+                let name = option.label;
+                let selector = format!("GRAPHITE-GDD-LEVELS-CHANNEL-{}", name.to_ascii_uppercase());
+                let item = item.clone();
+                let node = Box::new(node.clone());
+                menu = menu.custom_entry(
+                    move |_, _| {
+                        div()
+                            .debug_selector({
+                                let selector = selector.clone();
+                                move || selector.clone()
+                            })
+                            .p_2()
+                            .child(Label::new(name))
+                            .into_any_element()
+                    },
+                    move |window, cx| {
+                        if channel != current
+                            && let Some(item) = item.upgrade()
+                        {
+                            item.update(cx, |item, cx| {
+                                if item.model.read(cx).working.is_some() {
+                                    item.apply_graph_edit(
+                                        GraphiteCopy::EditNode {
+                                            node: node.clone(),
+                                            change: NodeCopyChange::RasterAdjustmentInput(
+                                                index,
+                                                GddRasterAdjustmentValue::LevelsChannel(channel),
+                                            ),
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            });
+                        }
+                    },
+                );
+            }
+            menu
+        });
+        h_flex().gap_2().child(Label::new("Channel")).child(
+            div()
+                .debug_selector(|| "GRAPHITE-GDD-LEVELS-CHANNEL".into())
+                .child(
+                    DropdownMenu::new("graphite-gdd-levels-channel", current.to_string(), menu)
+                        .disabled(self.copy_task.is_some()),
+                ),
+        )
     }
 
     fn render_graph_color(
@@ -10678,7 +10751,7 @@ impl GraphiteDocumentItem {
                                 panel.child(self.render_empty_image_transform(form, cx))
                             })
                             .when(working && !selected.raster_adjustment_inputs().is_empty(), |panel| {
-                                panel.child(self.render_raster_adjustment_inputs(form, selected, cx))
+                                panel.child(self.render_raster_adjustment_inputs(form, selected, window, cx))
                             })
                             .when_some(selected.artwork_fill().filter(|_| working), |panel, fill| {
                                 panel.child(
@@ -24370,6 +24443,141 @@ mod tests {
         ));
         assert_eq!(
             filesystem.load_bytes(&path).await.expect("source ZIP"),
+            original
+        );
+    }
+
+    #[gpui::test]
+    async fn at_gra_node_153_workspace_edits_distinct_saved_levels_channels(
+        cx: &mut TestAppContext,
+    ) {
+        use graphite_document_graph_storage::NoMetadata;
+        use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::resolve_proto_node_type;
+        use graphite_graph_craft::document::{NodeId, NodeNetwork};
+        use graphite_resource::ResourceRegistry;
+        use graphite_std::raster_nodes::adjustments::levels;
+
+        let node = resolve_proto_node_type(levels::IDENTIFIER)
+            .expect("pinned Levels")
+            .default_node_template()
+            .into_parts()
+            .0;
+        let graph = NodeNetwork {
+            nodes: [(NodeId(5), node)].into_iter().collect(),
+            ..Default::default()
+        };
+        let mut owner = GddV1::create_in(
+            AnyContainer::Memory(MemoryBackend::new()),
+            GddV1Layout,
+            Default::default(),
+            643,
+            "Pinned Graphite".into(),
+            "Pinned library".into(),
+        )
+        .expect("source Levels");
+        let resources = HashMapResourceStorage::new();
+        owner
+            .commit_from_runtime(&graph, &NoMetadata, &ResourceRegistry::new(), &resources)
+            .expect("save the original Levels controls");
+        let original = owner
+            .export_to_bytes(
+                ExportFormat::Zip,
+                ExportOptions::default(),
+                &resources,
+                None,
+            )
+            .await
+            .expect("source ZIP");
+        let (workspace, window) = native_workspace(cx).await;
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let path = PathBuf::from("/project/levels.gdd.zip");
+        filesystem
+            .write(&path, &original)
+            .await
+            .expect("source Levels document");
+        workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(path.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open source");
+        choose_copy_node(window, "GRAPHITE-GDD-NODE-COPY-ITEM-0");
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        let edit_parameter = |window: &mut gpui::VisualTestContext, field, apply, value: &str| {
+            click(window, field);
+            window.dispatch_action(editor::actions::SelectAll);
+            window.simulate_input(value);
+            window.run_until_parked();
+            paint(window);
+            click(window, apply);
+        };
+        assert!(
+            window
+                .debug_bounds("GRAPHITE-GDD-RASTER-ADJUSTMENT-INPUT-25")
+                .is_none()
+        );
+        edit_parameter(
+            window,
+            "GRAPHITE-GDD-RASTER-ADJUSTMENT-INPUT-1",
+            "GRAPHITE-GDD-APPLY-RASTER-ADJUSTMENT-INPUT-1",
+            "9",
+        );
+        click(window, "GRAPHITE-GDD-LEVELS-CHANNEL");
+        click(window, "GRAPHITE-GDD-LEVELS-CHANNEL-ALPHA");
+        assert!(
+            window
+                .debug_bounds("GRAPHITE-GDD-RASTER-ADJUSTMENT-INPUT-1")
+                .is_none()
+        );
+        edit_parameter(
+            window,
+            "GRAPHITE-GDD-RASTER-ADJUSTMENT-INPUT-25",
+            "GRAPHITE-GDD-APPLY-RASTER-ADJUSTMENT-INPUT-25",
+            "70",
+        );
+        let edited_path = PathBuf::from("/project/edited-levels.gdd");
+        click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+        window.simulate_new_path_selection(|_| Some(edited_path.clone()));
+        window.run_until_parked();
+        let saved = read_graphite_folder(filesystem.as_ref(), &edited_path)
+            .await
+            .expect("reopen edited Levels");
+        let nodes = saved.graph_nodes().await.expect("saved graph");
+        let [levels] = nodes.as_slice() else {
+            panic!("reopened Levels node");
+        };
+        let parameters = levels.raster_adjustment_inputs();
+        assert_eq!(parameters.len(), 26);
+        let find = |index| {
+            &parameters
+                .iter()
+                .find(|input| input.index == index)
+                .expect("saved parameter")
+                .value
+        };
+        assert!(matches!(
+            find(1),
+            GddRasterAdjustmentValue::Scalar(GddNumericValue::Number(9.))
+        ));
+        assert!(matches!(
+            find(25),
+            GddRasterAdjustmentValue::Scalar(GddNumericValue::Number(70.))
+        ));
+        assert!(matches!(
+            find(26),
+            GddRasterAdjustmentValue::LevelsChannel(AdjustmentChannel::Alpha)
+        ));
+        assert_eq!(
+            levels
+                .visible_raster_adjustment_inputs()
+                .map(|input| input.index)
+                .collect::<Vec<_>>(),
+            [26, 21, 22, 23, 24, 25],
+        );
+        assert_eq!(
+            filesystem.load_bytes(&path).await.expect("original ZIP"),
             original
         );
     }

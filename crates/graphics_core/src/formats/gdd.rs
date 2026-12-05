@@ -85,8 +85,9 @@ use graphite_math_nodes::{
 };
 use graphite_raster_nodes::{
     adjustments::{
-        RedGreenBlueAlpha, black_and_white, brightness_contrast, exposure, extract_channel,
-        gamma_correction, invert, make_opaque, posterize, threshold, vibrance,
+        AdjustmentChannel, RedGreenBlueAlpha, black_and_white, brightness_contrast, exposure,
+        extract_channel, gamma_correction, invert, levels, make_opaque, posterize, threshold,
+        vibrance,
     },
     std_nodes::{combine_channels, empty_image},
 };
@@ -1318,6 +1319,7 @@ pub enum GddRasterAdjustmentValue {
     Scalar(GddNumericValue),
     Boolean(bool),
     Color(Color),
+    LevelsChannel(AdjustmentChannel),
 }
 
 impl GddRasterAdjustmentValue {
@@ -1334,6 +1336,7 @@ impl GddRasterAdjustmentValue {
             TaggedValue::Integer(value) => Some(Self::Scalar(GddNumericValue::Integer(*value))),
             TaggedValue::Bool(value) => Some(Self::Boolean(*value)),
             TaggedValue::Color(value) => Some(Self::Color(*value)),
+            TaggedValue::AdjustmentChannel(value) => Some(Self::LevelsChannel(*value)),
             _ => None,
         }
     }
@@ -1343,6 +1346,7 @@ impl GddRasterAdjustmentValue {
             (Self::Scalar(first), Self::Scalar(second)) => first.same_value(second),
             (Self::Boolean(first), Self::Boolean(second)) => first == second,
             (Self::Color(first), Self::Color(second)) => first == second,
+            (Self::LevelsChannel(first), Self::LevelsChannel(second)) => first == second,
             _ => false,
         }
     }
@@ -1920,6 +1924,47 @@ impl GddGraphNode {
 
     pub fn raster_adjustment_inputs(&self) -> &[GddRasterAdjustmentInput] {
         &self.raster_adjustment_inputs
+    }
+
+    pub fn visible_raster_adjustment_inputs(
+        &self,
+    ) -> impl Iterator<Item = &GddRasterAdjustmentInput> {
+        let levels = self.raster_adjustment_inputs.iter().find_map(|input| {
+            let GddRasterAdjustmentValue::LevelsChannel(channel) = input.value else {
+                return None;
+            };
+            let bounds = match channel {
+                AdjustmentChannel::Rgb => (
+                    levels::ShadowsInput::INDEX,
+                    levels::OutputMaximumsInput::INDEX,
+                ),
+                AdjustmentChannel::Red => (
+                    levels::RedShadowsInput::INDEX,
+                    levels::RedOutputMaximumsInput::INDEX,
+                ),
+                AdjustmentChannel::Green => (
+                    levels::GreenShadowsInput::INDEX,
+                    levels::GreenOutputMaximumsInput::INDEX,
+                ),
+                AdjustmentChannel::Blue => (
+                    levels::BlueShadowsInput::INDEX,
+                    levels::BlueOutputMaximumsInput::INDEX,
+                ),
+                AdjustmentChannel::Alpha => (
+                    levels::AlphaShadowsInput::INDEX,
+                    levels::AlphaOutputMaximumsInput::INDEX,
+                ),
+            };
+            Some((input, bounds.0..=bounds.1))
+        });
+        let channel = levels.as_ref().map(|(input, _)| *input);
+        channel
+            .into_iter()
+            .chain(self.raster_adjustment_inputs.iter().filter(move |input| {
+                levels
+                    .as_ref()
+                    .is_none_or(|(_, range)| range.contains(&input.index))
+            }))
     }
 
     pub fn ellipse_radii(&self) -> Option<[f64; 2]> {
@@ -8088,6 +8133,10 @@ impl InspectedGddV1 {
                 TaggedValue::Integer(*value)
             }
             (Boolean(_), Boolean(value)) => TaggedValue::Bool(*value),
+            (
+                GddRasterAdjustmentValue::LevelsChannel(_),
+                GddRasterAdjustmentValue::LevelsChannel(value),
+            ) => TaggedValue::AdjustmentChannel(*value),
             (GddRasterAdjustmentValue::Color(_), GddRasterAdjustmentValue::Color(value)) => {
                 TaggedValue::Color(*value)
             }
@@ -11535,6 +11584,7 @@ fn is_saved_raster_adjustment(identifier: &ProtoNodeIdentifier) -> bool {
         brightness_contrast::IDENTIFIER,
         exposure::IDENTIFIER,
         gamma_correction::IDENTIFIER,
+        levels::IDENTIFIER,
         posterize::IDENTIFIER,
         threshold::IDENTIFIER,
         vibrance::IDENTIFIER,
@@ -11610,6 +11660,21 @@ fn valid_saved_raster_adjustment_parameters(
             number(exposure).is_some_and(|stops| 2_f32.powf(stops as f32).is_finite())
                 && number(offset).is_some()
                 && number(gamma).is_some_and(|gamma| gamma >= 0.0001)
+        }
+        [records @ .., channel] if identifier == &levels::IDENTIFIER => {
+            let (groups, extra) = records.as_chunks::<5>();
+            matches!(channel, NodeInput::Value { exposed: false, .. })
+                && matches!(channel.as_value(), Some(TaggedValue::AdjustmentChannel(_)))
+                && groups.len() == 5
+                && extra.is_empty()
+                && groups
+                    .iter()
+                    .all(|[shadows, midtones, highlights, minimum, maximum]| {
+                        number(midtones).is_some()
+                            && [shadows, highlights, minimum, maximum]
+                                .into_iter()
+                                .all(|input| in_range(input, 0., 100.))
+                    })
         }
         _ => false,
     }
@@ -17431,6 +17496,38 @@ mod tests {
                 TaggedValue::Number(47.),
             ],
         )]);
+    }
+
+    #[test]
+    fn at_gra_node_153_3_renders_saved_levels_records() {
+        let definition = resolve_proto_node_type(levels::IDENTIFIER).expect("pinned Levels");
+        let mut parameters = definition
+            .node_template
+            .inputs
+            .iter()
+            .skip(1)
+            .map(|input| input.as_value().expect("default Levels literal").clone())
+            .collect::<Vec<_>>();
+        for (index, value) in [
+            (levels::ShadowsInput::INDEX, TaggedValue::Number(9.)),
+            (levels::RedMidtonesInput::INDEX, TaggedValue::Number(0.85)),
+            (
+                levels::GreenOutputMinimumsInput::INDEX,
+                TaggedValue::Number(8.),
+            ),
+            (levels::BlueHighlightsInput::INDEX, TaggedValue::Number(92.)),
+            (
+                levels::AlphaOutputMaximumsInput::INDEX,
+                TaggedValue::Number(70.),
+            ),
+            (
+                levels::ChannelInput::INDEX,
+                TaggedValue::AdjustmentChannel(AdjustmentChannel::Alpha),
+            ),
+        ] {
+            *parameters.get_mut(index - 1).expect("pinned Levels index") = value;
+        }
+        assert_saved_raster_adjustment_parameters([(levels::IDENTIFIER, parameters)]);
     }
 
     fn assert_saved_raster_adjustment_parameters(
