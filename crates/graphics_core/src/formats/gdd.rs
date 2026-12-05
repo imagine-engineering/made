@@ -84,7 +84,10 @@ use graphite_math_nodes::{
     modulo, normalize,
 };
 use graphite_raster_nodes::{
-    adjustments::{RedGreenBlueAlpha, extract_channel, invert, make_opaque},
+    adjustments::{
+        RedGreenBlueAlpha, exposure, extract_channel, gamma_correction, invert, make_opaque,
+        posterize, threshold,
+    },
     std_nodes::{combine_channels, empty_image},
 };
 use graphite_std::{
@@ -11339,7 +11342,7 @@ fn validate_saved_raster_work(
                 if identifier == &empty_image::IDENTIFIER
                     || identifier == &combine_channels::IDENTIFIER
                     || identifier == &extract_channel::IDENTIFIER
-                    || is_saved_simple_raster_adjustment(identifier) =>
+                    || is_saved_raster_adjustment(identifier) =>
             {
                 (0, 1)
             }
@@ -11404,7 +11407,7 @@ fn bounded_channel_raster_size(
         }
         (DocumentNodeImplementation::ProtoNode(identifier), 0)
             if identifier == &extract_channel::IDENTIFIER
-                || is_saved_simple_raster_adjustment(identifier) =>
+                || is_saved_raster_adjustment(identifier) =>
         {
             input_size(node.inputs.first()?)?
         }
@@ -11414,8 +11417,45 @@ fn bounded_channel_raster_size(
     Some(size)
 }
 
-fn is_saved_simple_raster_adjustment(identifier: &ProtoNodeIdentifier) -> bool {
-    identifier == &invert::IDENTIFIER || identifier == &make_opaque::IDENTIFIER
+fn is_saved_raster_adjustment(identifier: &ProtoNodeIdentifier) -> bool {
+    [
+        invert::IDENTIFIER,
+        make_opaque::IDENTIFIER,
+        exposure::IDENTIFIER,
+        gamma_correction::IDENTIFIER,
+        posterize::IDENTIFIER,
+        threshold::IDENTIFIER,
+    ]
+    .contains(identifier)
+}
+
+fn valid_saved_raster_adjustment_parameters(
+    identifier: &ProtoNodeIdentifier,
+    parameters: &[NodeInput],
+) -> bool {
+    let number = |input: &NodeInput| match input.as_value()? {
+        TaggedValue::Number(value) if (*value as f32).is_finite() => Some(*value),
+        _ => None,
+    };
+    match parameters {
+        [] => identifier == &invert::IDENTIFIER || identifier == &make_opaque::IDENTIFIER,
+        [levels] if identifier == &posterize::IDENTIFIER => {
+            matches!(levels.as_value(), Some(TaggedValue::Integer(value)) if *value >= 2)
+        }
+        [gamma, inverse] if identifier == &gamma_correction::IDENTIFIER => {
+            number(gamma).is_some_and(|gamma| gamma >= 0.0001)
+                && matches!(inverse.as_value(), Some(TaggedValue::Bool(_)))
+        }
+        [minimum, maximum] if identifier == &threshold::IDENTIFIER => [minimum, maximum]
+            .into_iter()
+            .all(|input| number(input).is_some_and(|value| (0. ..=100.).contains(&value))),
+        [exposure, offset, gamma] if identifier == &exposure::IDENTIFIER => {
+            number(exposure).is_some_and(|stops| 2_f32.powf(stops as f32).is_finite())
+                && number(offset).is_some()
+                && number(gamma).is_some_and(|gamma| gamma >= 0.0001)
+        }
+        _ => false,
+    }
 }
 
 fn valid_artwork_text_dimension(size: f64) -> bool {
@@ -11955,23 +11995,27 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
             )
         }
         DocumentNodeImplementation::ProtoNode(identifier)
-            if is_saved_simple_raster_adjustment(identifier) =>
+            if is_saved_raster_adjustment(identifier) =>
         {
-            let [image] = node.inputs.as_slice() else {
+            let [image, parameters @ ..] = node.inputs.as_slice() else {
                 return None;
             };
+            if !valid_saved_raster_adjustment_parameters(identifier, parameters) {
+                return None;
+            }
+            let mut replacements: Vec<_> = node.inputs.iter().enumerate().skip(1).collect();
+            if matches!(
+                image,
+                NodeInput::Node {
+                    output_index: 0..=4,
+                    ..
+                }
+            ) {
+                replacements.push((0, image));
+            }
             (
                 resolve_proto_node_type(identifier.clone())?,
-                matches!(
-                    image,
-                    NodeInput::Node {
-                        output_index: 0..=4,
-                        ..
-                    }
-                )
-                .then_some((0, image))
-                .into_iter()
-                .collect(),
+                replacements,
                 SavedGraphicProfile::RasterAdjustment,
             )
         }
@@ -16807,9 +16851,19 @@ mod tests {
         }
     }
 
+    fn saved_raster_image_element(output: RenderOutput) -> String {
+        let graphite_graph_craft::document::value::RenderOutputType::Svg { svg, .. } = output.data
+        else {
+            panic!("source and saved renderer output SVG")
+        };
+        svg.lines()
+            .find(|line| line.trim_start().starts_with("<image "))
+            .expect("a visible raster")
+            .to_owned()
+    }
+
     #[test]
     fn at_gra_node_163_3_renders_saved_extract_channel_with_original_pixels() {
-        use graphite_graph_craft::document::value::RenderOutputType;
         use graphite_resource::ResourceRegistry;
 
         futures::executor::block_on(async {
@@ -16828,15 +16882,6 @@ mod tests {
             let render_budget = CpuSvgEvaluationBudget {
                 max_viewport_pixels: 16 * 16,
                 max_output_bytes: 64 * 1024,
-            };
-            let image_element = |output: RenderOutput| {
-                let RenderOutputType::Svg { svg, .. } = output.data else {
-                    panic!("source and saved renderer output SVG")
-                };
-                svg.lines()
-                    .find(|line| line.trim_start().starts_with("<image "))
-                    .expect("a visible raster")
-                    .to_owned()
             };
             let mut images = BTreeSet::new();
             for channel in [
@@ -16888,8 +16933,8 @@ mod tests {
                 let expected = evaluate_cpu_svg(&graph, configuration, render_budget, None)
                     .await
                     .expect("pinned source channel");
-                let actual = image_element(actual);
-                assert_eq!(actual, image_element(expected));
+                let actual = saved_raster_image_element(actual);
+                assert_eq!(actual, saved_raster_image_element(expected));
                 assert!(images.insert(actual));
                 assert!(matches!(
                     saved
@@ -16911,7 +16956,6 @@ mod tests {
 
     #[test]
     fn at_gra_node_152_164_renders_saved_invert_and_make_opaque_chains() {
-        use graphite_graph_craft::document::value::RenderOutputType;
         use graphite_resource::ResourceRegistry;
 
         futures::executor::block_on(async {
@@ -16924,15 +16968,6 @@ mod tests {
             let render_budget = CpuSvgEvaluationBudget {
                 max_viewport_pixels: 16 * 16,
                 max_output_bytes: 64 * 1024,
-            };
-            let image_element = |output: RenderOutput| {
-                let RenderOutputType::Svg { svg, .. } = output.data else {
-                    panic!("source and saved renderer output SVG")
-                };
-                svg.lines()
-                    .find(|line| line.trim_start().starts_with("<image "))
-                    .expect("visible raster")
-                    .to_owned()
             };
             let mut images = BTreeSet::new();
             for identifiers in [
@@ -17009,8 +17044,8 @@ mod tests {
                 let expected = evaluate_cpu_svg(&graph, configuration, render_budget, None)
                     .await
                     .expect("pinned adjusted raster");
-                let actual = image_element(actual);
-                assert_eq!(actual, image_element(expected));
+                let actual = saved_raster_image_element(actual);
+                assert_eq!(actual, saved_raster_image_element(expected));
                 assert!(images.insert(actual));
                 assert!(matches!(
                     saved
@@ -17032,7 +17067,6 @@ mod tests {
 
     #[test]
     fn at_gra_node_162_163_287_connects_saved_raster_channel_pipeline() {
-        use graphite_graph_craft::document::value::RenderOutputType;
         use graphite_resource::ResourceRegistry;
 
         futures::executor::block_on(async {
@@ -17137,16 +17171,10 @@ mod tests {
             let expected = evaluate_cpu_svg(&graph, configuration, render_budget, None)
                 .await
                 .expect("render original raster pipeline");
-            let image_element = |output: RenderOutput| {
-                let RenderOutputType::Svg { svg, .. } = output.data else {
-                    panic!("source and saved renderer output SVG")
-                };
-                svg.lines()
-                    .find(|line| line.trim_start().starts_with("<image "))
-                    .expect("composed raster")
-                    .to_owned()
-            };
-            assert_eq!(image_element(actual), image_element(expected));
+            assert_eq!(
+                saved_raster_image_element(actual),
+                saved_raster_image_element(expected)
+            );
             assert!(matches!(
                 edited
                     .render_document_layer_svg(
@@ -17161,6 +17189,99 @@ mod tests {
                 Err(GddArchiveError::GraphLayerPreviewBudget)
             ));
             assert_eq!(source.original_bytes(), original.as_ref());
+        });
+    }
+
+    #[test]
+    fn at_gra_node_148_149_155_157_renders_saved_color_adjustment_parameters() {
+        use graphite_resource::ResourceRegistry;
+
+        futures::executor::block_on(async {
+            let [image_id, adjustment_id, merge_id, board_id] = [5, 7, 9, 11].map(NodeId);
+            let mut graph =
+                raster_adjustment_artboard([image_id, merge_id, board_id], Some(adjustment_id));
+            let resources = HashMapResourceStorage::new();
+            let registry = ResourceRegistry::new();
+            let configuration =
+                canvas_render_configuration(UVec2::splat(8), 1., DAffine2::IDENTITY);
+            let render_budget = CpuSvgEvaluationBudget {
+                max_viewport_pixels: 64,
+                max_output_bytes: 64 * 1024,
+            };
+            for (identifier, parameters) in [
+                (
+                    exposure::IDENTIFIER,
+                    vec![
+                        TaggedValue::Number(1.5),
+                        TaggedValue::Number(-0.02),
+                        TaggedValue::Number(0.85),
+                    ],
+                ),
+                (
+                    gamma_correction::IDENTIFIER,
+                    vec![TaggedValue::Number(1.25), TaggedValue::Bool(true)],
+                ),
+                (posterize::IDENTIFIER, vec![TaggedValue::Integer(3)]),
+                (
+                    threshold::IDENTIFIER,
+                    vec![TaggedValue::Number(10.), TaggedValue::Number(55.)],
+                ),
+            ] {
+                let definition =
+                    resolve_proto_node_type(identifier).expect("original color adjustment");
+                for parameters in [Vec::new(), parameters] {
+                    let inputs = std::iter::once(Some(NodeInput::node(image_id, 0))).chain(
+                        parameters
+                            .into_iter()
+                            .map(|value| Some(NodeInput::value(value, false))),
+                    );
+                    let mut template = definition.node_template_input_override(inputs);
+                    template.normalize_stored_types();
+                    let adjustment = template.into_parts().0;
+                    let mut invalid = adjustment.clone();
+                    *invalid.inputs.get_mut(1).expect("first parameter") =
+                        NodeInput::value(TaggedValue::Number(f64::NAN), false);
+                    assert!(checked_saved_graphic_node(&invalid).is_none());
+                    graph.nodes.insert(adjustment_id, adjustment);
+                    let mut owner = document();
+                    owner
+                        .commit_from_runtime(&graph, &NoMetadata, &registry, &resources)
+                        .expect("save the original typed adjustment");
+                    let zip: Arc<[u8]> = owner
+                        .export_to_bytes(
+                            ExportFormat::Zip,
+                            ExportOptions::default(),
+                            &resources,
+                            None,
+                        )
+                        .await
+                        .expect("saved source ZIP")
+                        .into();
+                    let archive = open_gdd_zip(&zip, budget())
+                        .await
+                        .expect("reopen saved adjustment");
+                    let nodes = archive
+                        .graph_nodes()
+                        .await
+                        .expect("inspect reopened source");
+                    let board = nodes
+                        .iter()
+                        .find(|node| node.local_id == board_id)
+                        .expect("saved Artboard");
+                    let actual = archive
+                        .render_document_layer_svg(board, configuration, render_budget)
+                        .await
+                        .expect("render saved adjustment");
+                    let expected = evaluate_cpu_svg(&graph, configuration, render_budget, None)
+                        .await
+                        .expect("render pinned adjustment");
+                    assert_eq!(
+                        saved_raster_image_element(actual),
+                        saved_raster_image_element(expected)
+                    );
+                    assert_eq!(archive.original_bytes(), zip.as_ref());
+                }
+            }
         });
     }
 
