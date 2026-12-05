@@ -87,6 +87,49 @@ pub(crate) const MERGE_NODE_NAME: &str = "Merge";
 pub(crate) const MERGE_NODE_IDENTIFIER: &str = "NETWORK:Merge";
 pub(crate) const ARTBOARD_NODE_NAME: &str = "Artboard";
 pub(crate) const ARTBOARD_NODE_IDENTIFIER: &str = "NETWORK:Artboard";
+pub(crate) const SPLIT_VEC2_NODE_NAME: &str = "Split Vec2";
+pub(crate) const SPLIT_VEC2_NODE_IDENTIFIER: &str = "NETWORK:Split Vec2";
+
+pub(crate) fn split_vec2_node_definition() -> Option<&'static DocumentNodeDefinition> {
+    use graphite_std::extract_xy::{XY, extract_xy};
+
+    let definition = resolve_network_node_type(SPLIT_VEC2_NODE_NAME)?;
+    let template = &definition.node_template;
+    let NodeTemplateImplementation::Network(network) = &template.implementation else {
+        return None;
+    };
+    if template.inputs.as_slice() != [NodeInput::value(TaggedValue::DVec2(DVec2::ZERO), true)]
+        || template.output_names.as_slice() != ["", "X", "Y"]
+        || !matches!(
+            template.node_type_metadata,
+            NodeTypePersistentMetadata::Node(_)
+        )
+        || network.reference.as_deref() != Some(SPLIT_VEC2_NODE_NAME)
+        || !network.scope_injections.is_empty()
+        || network.nodes.len() != 2
+        || network.exports.as_slice()
+            != [
+                NodeInput::value(TaggedValue::None, false),
+                NodeInput::node(NodeId(0), 0),
+                NodeInput::node(NodeId(1), 0),
+            ]
+    {
+        return None;
+    }
+    [(NodeId(0), XY::X), (NodeId(1), XY::Y)]
+        .into_iter()
+        .all(|(id, axis)| {
+            network.nodes.get(&id).is_some_and(|node| {
+                matches!(&node.implementation,
+                    NodeTemplateImplementation::ProtoNode(identifier) if identifier == &extract_xy::IDENTIFIER)
+                    && node.inputs.as_slice() == [
+                        NodeInput::import(item!(DVec2), 0),
+                        NodeInput::value(TaggedValue::XY(axis), false),
+                    ]
+            })
+        })
+        .then_some(definition)
+}
 
 pub(crate) fn path_node_definition() -> Option<&'static DocumentNodeDefinition> {
     let definition = resolve_network_node_type("Path")?;
@@ -491,6 +534,31 @@ mod tests {
         assert!(network.nodes.is_empty());
         assert!(network.exports.is_empty());
         assert_eq!(network.reference.as_deref(), Some("Custom Node"));
+    }
+
+    #[test]
+    fn at_gra_node_288_1_joins_pinned_split_vec2_and_ordered_exports() {
+        let catalog = GraphiteNodeCatalog::load().expect("pinned catalog");
+        let groups = catalog.search(SPLIT_VEC2_NODE_NAME);
+        let entry = groups
+            .iter()
+            .flat_map(|group| &group.nodes)
+            .find(|entry| entry.identifier == SPLIT_VEC2_NODE_IDENTIFIER)
+            .expect("pinned network identity");
+        assert_eq!(entry.category, "Math: Vec2");
+        let template = split_vec2_node_definition()
+            .expect("pinned Split Vec2")
+            .default_node_template();
+        assert_eq!(template.output_names, ["", "X", "Y"]);
+        assert_eq!(
+            template.inputs,
+            [NodeInput::value(TaggedValue::DVec2(DVec2::ZERO), true)]
+        );
+        assert_eq!(template.input_metadata.len(), 1);
+        assert_eq!(
+            template.input_metadata[0].persistent_metadata.input_name,
+            "Vec2"
+        );
     }
 
     #[test]

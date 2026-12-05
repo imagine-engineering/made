@@ -115,8 +115,9 @@ use crate::evaluate::{
 
 use crate::registry::{
     ARTBOARD_NODE_IDENTIFIER, ARTBOARD_NODE_NAME, CUSTOM_NODE_IDENTIFIER, CUSTOM_NODE_NAME,
-    MERGE_NODE_IDENTIFIER, MERGE_NODE_NAME, artboard_node_definition, custom_node_definition,
-    merge_node_definition, path_node_definition,
+    MERGE_NODE_IDENTIFIER, MERGE_NODE_NAME, SPLIT_VEC2_NODE_IDENTIFIER, artboard_node_definition,
+    custom_node_definition, merge_node_definition, path_node_definition,
+    split_vec2_node_definition,
 };
 
 mod xz;
@@ -4191,6 +4192,7 @@ impl InspectedGddV1 {
         let definition = catalog_copy_node_definition(identifier)
             .ok_or(GddArchiveError::UnsupportedCatalogNodeDefinition)?;
         if identifier == CUSTOM_NODE_IDENTIFIER
+            || identifier == SPLIT_VEC2_NODE_IDENTIFIER
             || matches!(
                 definition.node_template.node_type_metadata,
                 NodeTypePersistentMetadata::Layer(_)
@@ -4208,8 +4210,12 @@ impl InspectedGddV1 {
                     .await;
             }
             let mut template = definition.default_node_template();
-            template.node_type_metadata =
-                NodeTypePersistentMetadata::layer(IVec2::from_array(position));
+            let position = IVec2::from_array(position);
+            template.node_type_metadata = if identifier == SPLIT_VEC2_NODE_IDENTIFIER {
+                NodeTypePersistentMetadata::node(position)
+            } else {
+                NodeTypePersistentMetadata::layer(position)
+            };
             return self
                 .insert_graph_node_templates_in_copy(
                     network,
@@ -9051,6 +9057,9 @@ fn catalog_copy_node_definition(identifier: &str) -> Option<&'static DocumentNod
     }
     if identifier == ARTBOARD_NODE_IDENTIFIER {
         return artboard_node_definition();
+    }
+    if identifier == SPLIT_VEC2_NODE_IDENTIFIER {
+        return split_vec2_node_definition();
     }
     let identifier = identifier.strip_prefix("PROTONODE:")?;
     let identifier = ProtoNodeIdentifier::with_owned_string(identifier.to_owned());
@@ -15647,6 +15656,148 @@ mod tests {
             assert_eq!(nested_value.network_id(), nested.id);
             assert_eq!(nested_value.nested_network(), None);
             assert_eq!(original.original_bytes(), bytes.as_ref());
+        });
+    }
+
+    #[test]
+    fn at_gra_node_288_2_saves_the_exact_split_vec2_and_can_undo_it() {
+        use graphite_document_graph_storage::Position;
+
+        futures::executor::block_on(async {
+            let original = create_gdd_folder(820, 402, "Split Vec2".into(), budget())
+                .await
+                .expect("empty saved graph");
+            let copy = original
+                .insert_root_catalog_node_in_copy(SPLIT_VEC2_NODE_IDENTIFIER, [6, -9], budget())
+                .await
+                .expect("copy with exact Split Vec2 template");
+            let archive: Arc<[u8]> = copy
+                .export_archive(ArchiveFormat::Zip, budget().max_archive_bytes)
+                .expect("export composed graph")
+                .into();
+            let saved = open_gdd_zip(&archive, budget())
+                .await
+                .expect("reopen saved graph");
+            let inspection = saved.graph_inspection().await.expect("network inspection");
+            let parent = inspection
+                .nodes
+                .iter()
+                .find(|node| node.network_path.is_empty())
+                .expect("Split Vec2 parent");
+            assert_eq!(parent.output_names, ["", "X", "Y"]);
+            let graph = saved.runtime_graph().await.expect("saved metadata");
+            assert!(graph.nodes.iter().any(|node| {
+                node.storage_id == parent.storage_id()
+                    && node.position == Some(Position::Absolute([6, -9]))
+            }));
+            let nested = parent.nested_network().expect("owned network");
+            for axis in [XY::X, XY::Y] {
+                let child = inspection
+                    .nodes
+                    .iter()
+                    .find(|node| node.network_id() == nested && node.axis_input() == Some(axis))
+                    .expect("exact source Extract XY");
+                assert!(matches!(
+                    child.input_ports()[0].source,
+                    Some(GddGraphPortSource::Import(0))
+                ));
+                assert!(matches!(
+                    saved.preview_graph_numeric_output(child).await,
+                    Ok(GddNumericValue::Number(0.))
+                ));
+            }
+            let undo = saved
+                .move_history_in_copy(GddHistoryDirection::Undo, budget())
+                .await
+                .expect("undo composite insertion");
+            assert!(undo.graph_nodes().await.expect("undone graph").is_empty());
+            let redo = undo
+                .move_history_in_copy(GddHistoryDirection::Redo, budget())
+                .await
+                .expect("redo composite insertion");
+            assert!(
+                redo.document
+                    .registry()
+                    .value_equal(saved.document.registry())
+            );
+            assert!(
+                original
+                    .graph_nodes()
+                    .await
+                    .expect("source graph")
+                    .is_empty()
+            );
+        });
+    }
+
+    #[test]
+    fn at_gra_node_288_3_preserves_empty_x_and_y_split_vec2_exports() {
+        use graphite_document_graph_storage::NoMetadata;
+        use graphite_resource::ResourceRegistry;
+
+        futures::executor::block_on(async {
+            let source = split_vec2_node_definition().expect("pinned definition");
+            let node_id = NodeId(42);
+            let resources = HashMapResourceStorage::new();
+            for (output, expected) in [(0, None), (1, Some(3.)), (2, Some(4.))] {
+                let node = source
+                    .node_template_input_override([Some(NodeInput::value(
+                        TaggedValue::DVec2(DVec2::new(3., 4.)),
+                        true,
+                    ))])
+                    .into_parts()
+                    .0;
+                let network = NodeNetwork {
+                    nodes: [(node_id, node)].into_iter().collect(),
+                    exports: vec![NodeInput::node(node_id, output)],
+                    ..Default::default()
+                };
+                let mut document = document();
+                document
+                    .commit_from_runtime(
+                        &network,
+                        &NoMetadata,
+                        &ResourceRegistry::new(),
+                        &resources,
+                    )
+                    .expect("save source composite and addressed output");
+                let archive: Arc<[u8]> = document
+                    .export_to_bytes(
+                        ExportFormat::Zip,
+                        ExportOptions::default(),
+                        &resources,
+                        None,
+                    )
+                    .await
+                    .expect("export source graph")
+                    .into();
+                let saved = open_gdd_zip(&archive, budget())
+                    .await
+                    .expect("reopen source graph");
+                let nodes = saved.graph_nodes().await.expect("inspect source graph");
+                let owner = nodes
+                    .iter()
+                    .find(|node| node.local_id == node_id)
+                    .expect("Split Vec2 node");
+                assert!(matches!(
+                    saved.prepare_document_numeric_output(owner, 3).await,
+                    Err(GddArchiveError::StaleGraphNode)
+                ));
+                let prepared = saved.prepare_document_numeric_output(owner, output).await;
+                if let Some(expected) = expected {
+                    let result = prepared
+                        .expect("compile addressed component")
+                        .evaluate()
+                        .await
+                        .expect("evaluate addressed component");
+                    assert!(result.same_value(&GddNumericValue::Number(expected)));
+                } else {
+                    assert!(matches!(
+                        prepared,
+                        Err(GddArchiveError::UnsupportedGraphNumericPreview)
+                    ));
+                }
+            }
         });
     }
 

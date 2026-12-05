@@ -22437,6 +22437,78 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn at_gra_node_288_workspace_inserts_and_inspects_the_pinned_split_vec2(
+        cx: &mut TestAppContext,
+    ) {
+        let blank = create_gdd_folder(621, 187, "Made".into(), ARCHIVE_BUDGET)
+            .await
+            .expect("source folder");
+        let original = blank
+            .export_archive(ArchiveFormat::Zip, ARCHIVE_BUDGET.max_archive_bytes)
+            .expect("source ZIP");
+        let (workspace, window) = native_workspace(cx).await;
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let path = PathBuf::from("/project/split-vec2.gdd.zip");
+        filesystem
+            .write(&path, &original)
+            .await
+            .expect("source archive");
+        let item = workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(path.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open source archive")
+            .downcast::<GraphiteDocumentItem>()
+            .expect("native Graphite document");
+        paint(window);
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        click(window, "GRAPHITE-NODE-CATALOG");
+        click(window, "GRAPHITE-NODE-CATALOG-SEARCH");
+        window.simulate_input("Split Vec2");
+        window.run_until_parked();
+        paint(window);
+        click(window, "GRAPHITE-NODE-CATALOG-ADD-Split Vec2");
+        choose_copy_node(window, "GRAPHITE-GDD-NODE-COPY-ITEM-0");
+        let network = item.read_with(window, |item, _| {
+            let NodeCopyPanel::Ready(form) = &item.node_copy else { panic!("Split Vec2 Inspector") };
+            let parent = form.selected_node().expect("inserted Split Vec2");
+            assert_eq!(
+                [0, 1, 2].map(|index| parent.output_name(index)),
+                [None, Some("X"), Some("Y")]
+            );
+            assert!(matches!(parent.input_ports(), [port] if port.name.as_deref() == Some("Vec2") && port.exposed));
+            parent.nested_network().expect("owned Split Vec2 network")
+        });
+        click(window, "GRAPHITE-GDD-ENTER-NETWORK");
+        item.read_with(window, |item, _| {
+            let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                panic!("Split Vec2 network")
+            };
+            let scope = form.active_network().expect("active Split Vec2 network");
+            assert_eq!(scope.id, network);
+            assert_eq!((scope.import_count, scope.export_count), (1, 3));
+            assert!(!scope.can_extend_ports_in_copy());
+            let axes = form
+                .nodes
+                .iter()
+                .filter(|node| node.network_id() == network)
+                .map(GddGraphNode::axis_input)
+                .collect::<Vec<_>>();
+            assert_eq!(axes, [Some(XY::X), Some(XY::Y)]);
+        });
+        assert_eq!(
+            filesystem
+                .load_bytes(&path)
+                .await
+                .expect("unchanged source"),
+            original
+        );
+    }
+
+    #[gpui::test]
     async fn at_gra_node_282_2_workspace_adds_the_pinned_artboard_from_the_catalog(
         cx: &mut TestAppContext,
     ) {
