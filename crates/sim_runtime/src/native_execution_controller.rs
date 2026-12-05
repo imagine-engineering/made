@@ -18673,10 +18673,37 @@ impl NativeControllerState {
                                                 )
                                             })
                                         },
-                                    )
-                                    .map_err(|error| {
-                                        NativeImageRuntimeError::Asset(error.to_string())
-                                    })?;
+                                    );
+                                let committed = match committed {
+                                    Ok(committed) => committed,
+                                    Err(error @ OutputCommitError::PrecommitValidation(_)) => {
+                                        event_inputs.clear();
+                                        event_inputs.push(ExecutionActuatorEventInput {
+                                            node_id: None,
+                                            kind: AttemptEventKind::Failed {
+                                                failure: ExecutionFailure::new(
+                                                    "native_output_precommit_rejected",
+                                                    error.to_string(),
+                                                )
+                                                .with_origin(ExecutionFailureOrigin::Validation),
+                                            },
+                                            data: None,
+                                            at: completed_at,
+                                        });
+                                        validator.validate(&event_inputs).map_err(|error| {
+                                            NativeImageRuntimeError::Execution(error.to_string())
+                                        })?;
+                                        return Ok((
+                                            event_inputs,
+                                            ProviderSessionCompletionCleanup::Abort,
+                                        ));
+                                    }
+                                    Err(error) => {
+                                        return Err(NativeImageRuntimeError::Asset(
+                                            error.to_string(),
+                                        ));
+                                    }
+                                };
                                 if committed.len() != proposals.len() {
                                     return Err(NativeImageRuntimeError::Execution(
                                         "native output commit omitted a prepared proposal"
@@ -19128,25 +19155,28 @@ fn committed_event_inputs(
                 .or_insert(0_usize);
             let output_index = *next_output_index;
             *next_output_index += 1;
-            inputs.push(ExecutionActuatorEventInput {
-                node_id: Some(proposal.node_id.clone()),
-                kind: AttemptEventKind::Preview {
-                    preview: ExecutionPreview {
-                        preview_id: proposal.proposal_id(),
-                        node_id: proposal.node_id.clone(),
-                        revision: 1,
-                        frame_index: Some(frame_index),
-                        output_index: Some(output_index),
-                        media_kind,
-                        media_type: proposal.media_type().to_owned(),
-                        width: Some(proposal.output.width()),
-                        height: Some(proposal.output.height()),
-                        encoded_bytes: proposal.output.content().to_vec(),
+            let preview_bytes = proposal.output.content();
+            if preview_bytes.len() <= sim_types::MAX_ENCODED_PREVIEW_BYTES {
+                inputs.push(ExecutionActuatorEventInput {
+                    node_id: Some(proposal.node_id.clone()),
+                    kind: AttemptEventKind::Preview {
+                        preview: ExecutionPreview {
+                            preview_id: proposal.proposal_id(),
+                            node_id: proposal.node_id.clone(),
+                            revision: 1,
+                            frame_index: Some(frame_index),
+                            output_index: Some(output_index),
+                            media_kind,
+                            media_type: proposal.media_type().to_owned(),
+                            width: Some(proposal.output.width()),
+                            height: Some(proposal.output.height()),
+                            encoded_bytes: preview_bytes.to_vec(),
+                        },
                     },
-                },
-                data: None,
-                at,
-            });
+                    data: None,
+                    at,
+                });
+            }
         }
         inputs.push(ExecutionActuatorEventInput {
             node_id: Some(proposal.node_id.clone()),
@@ -21378,6 +21408,106 @@ mod tests {
         assert_eq!(output.media_kind, OutputMediaKind::Video);
         assert_eq!(output.media_type, "video/webm");
         assert_eq!(output.name, "preview_00001_.webm");
+        Ok(())
+    }
+
+    #[test]
+    fn committed_outputs_survive_the_inline_preview_limit() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut proposals = Vec::new();
+        let mut prepared_outputs = Vec::new();
+        for (index, byte_size) in [
+            sim_types::MAX_ENCODED_PREVIEW_BYTES + 1,
+            sim_types::MAX_ENCODED_PREVIEW_BYTES,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let proposal_id = Uuid::from_u128(index as u128 + 100);
+            proposals.push(NativeImageOutputProposal::new(
+                NodeId::from("shader"),
+                OutputProposal::new(
+                    proposal_id,
+                    AssetNamespace::Temporary,
+                    "GLSLShader",
+                    "png",
+                    0,
+                    1200,
+                    1200,
+                    vec![1; byte_size],
+                )?,
+            )?);
+            prepared_outputs.push(PreparedOutput {
+                operation_id: Uuid::from_u128(index as u128 + 200),
+                identity: crate::AssetIdentity::new(
+                    "profile",
+                    AssetNamespace::Temporary,
+                    format!("GLSLShader_{index:05}_.png"),
+                )?,
+                sha256: "a".repeat(64),
+                byte_size: u64::try_from(byte_size)?,
+                collision_counter: 1,
+            });
+        }
+
+        let at = Utc::now();
+        let profile_id = ProfileId(Uuid::nil());
+        let prompt_id = PromptId(Uuid::from_u128(1));
+        let attempt_id = AttemptId(Uuid::from_u128(2));
+        let mut record = crate::AttemptRecord::queued(profile_id, prompt_id, attempt_id);
+        record.apply(AttemptEvent {
+            profile_id,
+            prompt_id,
+            attempt_id,
+            sequence: 0,
+            node_id: None,
+            at,
+            kind: AttemptEventKind::Started,
+            data: None,
+        })?;
+
+        let mut previews = Vec::new();
+        let mut outputs = Vec::new();
+        for (offset, event) in committed_event_inputs(&proposals, &prepared_outputs, at)?
+            .into_iter()
+            .enumerate()
+        {
+            match &event.kind {
+                AttemptEventKind::Preview { preview } => {
+                    previews.push((preview.output_index, preview.encoded_bytes.len()));
+                }
+                AttemptEventKind::OutputAvailable { output } => {
+                    outputs.push((output.output_id, output.availability.clone()));
+                }
+                _ => return Err("unexpected committed output event".into()),
+            }
+            record.apply(AttemptEvent {
+                profile_id,
+                prompt_id,
+                attempt_id,
+                sequence: u64::try_from(offset)? + 1,
+                node_id: event.node_id,
+                at,
+                kind: event.kind,
+                data: event.data,
+            })?;
+        }
+
+        assert_eq!(previews, [(Some(1), sim_types::MAX_ENCODED_PREVIEW_BYTES)]);
+        assert_eq!(outputs.len(), proposals.len());
+        for ((output_id, availability), (proposal, prepared)) in outputs
+            .into_iter()
+            .zip(proposals.iter().zip(&prepared_outputs))
+        {
+            assert_eq!(output_id, proposal.proposal_id());
+            assert_eq!(
+                availability,
+                ExecutionOutputAvailability::Ready {
+                    reference: prepared.identity.to_reference()?,
+                    byte_length: prepared.byte_size,
+                }
+            );
+        }
         Ok(())
     }
 
@@ -25409,6 +25539,205 @@ mod tests {
             Some(&json!({"worker_reported_cancelled": true}))
         );
         assert!(!canonical_cancellation.is_cancelled());
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_output_precommit_fails_attempt_after_rolling_back()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_temporary, roots) = fixture_roots()?;
+        let profile_id = ProfileId(Uuid::parse_str(&roots.profile_id)?);
+        let registry = native_image_registry_projection()?;
+        let mut plan = PromptCompiler::new(&registry).compile(fixture_prompt())?;
+        plan.prompt_id = PromptId(Uuid::from_u128(0x1991));
+        let attempt_id = AttemptId(Uuid::from_u128(0x1992));
+        let mut presentation_service =
+            ExecutionPresentationService::new_with_first_attempt_id(16, attempt_id)?;
+        presentation_service.initialize_profile(
+            profile_id,
+            ExecutionDataSource::Live,
+            ExecutionSnapshotStatus::Ready,
+        )?;
+        let queue_command = ExecutionControlCommand {
+            request_id: RequestId(Uuid::from_u128(0x1993)),
+            profile_id,
+            expected_revision: None,
+            kind: ExecutionControlCommandKind::Queue {
+                plan: plan.clone(),
+                priority: 0,
+                front: false,
+            },
+        };
+        presentation_service.submit(queue_command.clone())?;
+        presentation_service.apply_ack(ExecutionCommandAck {
+            request_id: queue_command.request_id,
+            profile_id,
+            outcome: ExecutionCommandOutcome::Accepted {
+                assigned_attempt_id: Some(attempt_id),
+            },
+        })?;
+        let lease = presentation_service
+            .next_queued_attempt(profile_id)?
+            .ok_or("missing queued execution lease")?;
+        presentation_service.apply_actuator_event(
+            profile_id,
+            plan.prompt_id,
+            attempt_id,
+            None,
+            AttemptEventKind::Started,
+            None,
+            Utc::now(),
+        )?;
+        let node_id = NodeId::from("3");
+        let prior_preview = ExecutionPreview {
+            preview_id: Uuid::from_u128(0x1996),
+            node_id: node_id.clone(),
+            revision: 1,
+            frame_index: Some(0),
+            output_index: Some(0),
+            media_kind: OutputMediaKind::Image,
+            media_type: "image/png".to_owned(),
+            width: Some(2),
+            height: Some(2),
+            encoded_bytes: vec![1],
+        };
+        presentation_service.apply_actuator_event(
+            profile_id,
+            plan.prompt_id,
+            attempt_id,
+            Some(node_id.clone()),
+            AttemptEventKind::Preview {
+                preview: prior_preview,
+            },
+            None,
+            Utc::now(),
+        )?;
+        let presentation = crate::ExecutionPresentationOwner::ephemeral(presentation_service);
+        let config = NativeExecutionControllerConfig::new(
+            fixture_asset_service(&roots)?,
+            presentation.clone(),
+            WorkerLaunchConfig::new(
+                PathBuf::from("unused-native-image-worker"),
+                profile_id,
+                WorkerId(Uuid::from_u128(0x1994)),
+                NATIVE_IMAGE_REGISTRY_VERSION,
+                1024,
+            ),
+            true,
+        )?;
+        let roots = config.roots()?;
+        let event_bus = ExecutionEventBus::new(8)?;
+        let events = event_bus.subscribe();
+        let model_source_registry = fixture_model_source_registry(&config, &roots.profile_id)?;
+        let proposal_id = Uuid::from_u128(0x1997);
+        let proposal = NativeImageOutputProposal::new(
+            node_id,
+            OutputProposal::new(
+                proposal_id,
+                AssetNamespace::Temporary,
+                "rejected",
+                "png",
+                0,
+                2,
+                2,
+                vec![1],
+            )?,
+        )?;
+        let mut state = NativeControllerState {
+            output_committer: config.output_committer.clone(),
+            config,
+            event_bus,
+            supervisor: None,
+            active: Some(ActiveNativeExecution {
+                profile_id,
+                prompt_id: plan.prompt_id,
+                attempt_id,
+                cancellation: lease.cancellation,
+                compiled_plan_sha256: "0".repeat(64),
+                provider_node_ids: BTreeSet::new(),
+                node_ids: BTreeSet::new(),
+                model_source_binding: fixture_model_source_binding(),
+                model_resource_reconstruction: BTreeMap::new(),
+                model_transform_reconstruction: BTreeMap::new(),
+                model_training_reconstruction: BTreeMap::new(),
+                conditioning_control_reconstruction: BTreeMap::new(),
+                native_audio_reconstruction: BTreeMap::new(),
+                output_proposals: BTreeMap::from([(proposal_id, proposal)]),
+                output_proposal_bytes: 1,
+            }),
+            input_authorization: authorize_native_input_reader(&roots.profile_id)?,
+            output_authorization: authorize_native_output_committer(&roots.profile_id)?,
+            provider_streams: ProviderRuntimeStreamService::new(),
+            provider_bridge_attempt: Arc::new(Mutex::new(None)),
+            model_source_registry,
+            model_source_service_id: fixture_model_source_binding().service_id(),
+            model_source_service_generation: 1,
+            next_model_source_attempt_generation: 0,
+            handle_store_identity: NativeHandleStoreIdentity::new(Uuid::new_v4(), Uuid::new_v4())?,
+            previous_handle_store_identity: None,
+        };
+        let event = NativeImageWorkerEvent::Completed {
+            result: NativeImageWorkerResult::from_execution_report(
+                ExecutionReport {
+                    profile_id,
+                    prompt_id: plan.prompt_id,
+                    attempt_id,
+                    state: AttemptState::Succeeded,
+                    outputs: BTreeMap::new(),
+                    ui_outputs: BTreeMap::new(),
+                    events: Vec::new(),
+                    cache_hits: 0,
+                    error: None,
+                    handle_lease: None,
+                },
+                vec![proposal_id],
+                1,
+            )?,
+        };
+        let envelope = sim_types::WorkerEnvelope {
+            version: sim_types::WORKER_PROTOCOL_VERSION,
+            profile_id,
+            worker_id: WorkerId(Uuid::from_u128(0x1994)),
+            request_id: RequestId(Uuid::from_u128(0x1995)),
+            prompt_id: Some(plan.prompt_id),
+            attempt_id: Some(attempt_id),
+            sequence: 1,
+            registry_version: NATIVE_IMAGE_REGISTRY_VERSION.to_owned(),
+            message: sim_types::WorkerMessage::Event {
+                event: postcard::to_stdvec(&event)?,
+            },
+            extensions: BTreeMap::new(),
+        };
+
+        smol::block_on(state.apply_worker_event(envelope))?;
+        let snapshot = presentation.snapshot(profile_id)?;
+        let attempt = snapshot
+            .attempts
+            .iter()
+            .find(|attempt| attempt.attempt_id == attempt_id)
+            .ok_or("failed attempt disappeared")?;
+        assert_eq!(attempt.state, AttemptState::Failed);
+        let failure = attempt.failure.as_ref().ok_or("missing terminal failure")?;
+        assert_eq!(failure.code, "native_output_precommit_rejected");
+        assert_eq!(failure.origin, ExecutionFailureOrigin::Validation);
+        assert!(failure.message.contains("revision"));
+        assert!(attempt.outputs.is_empty());
+        assert!(state.active.is_none());
+        assert!(matches!(
+            events.try_recv()?.kind,
+            AttemptEventKind::Failed { .. }
+        ));
+        assert!(events.try_recv().is_err());
+        let temporary_root = roots.test_root_path(AssetNamespace::Temporary)?;
+        assert!(
+            std::fs::read_dir(temporary_root.join(".zed-output-staging"))?
+                .next()
+                .is_none()
+        );
+        for entry in std::fs::read_dir(temporary_root)? {
+            let entry = entry?;
+            assert_ne!(entry.path().extension(), Some(std::ffi::OsStr::new("png")));
+        }
         Ok(())
     }
 
