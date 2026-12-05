@@ -22631,6 +22631,111 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn at_gra_node_288_workspace_runs_a_connected_mapped_split_vec2(cx: &mut TestAppContext) {
+        use graphite_document_graph_storage::NoMetadata;
+        use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::{
+            resolve_network_node_type, resolve_proto_node_type,
+        };
+        use graphite_graph_craft::document::{NodeId, NodeInput, NodeNetwork, value::TaggedValue};
+        use graphite_resource::ResourceRegistry;
+        use graphite_std::math_nodes::combine_vec_2;
+
+        let source_id = NodeId(7);
+        let split_id = NodeId(11);
+        let source = resolve_proto_node_type(combine_vec_2::IDENTIFIER)
+            .expect("pinned Combine Vec2")
+            .node_template_input_override([
+                None,
+                Some(NodeInput::value(
+                    TaggedValue::Numbers(vec![3., 0., -2.]),
+                    true,
+                )),
+                Some(NodeInput::value(
+                    TaggedValue::Numbers(vec![4., -1., 1.]),
+                    true,
+                )),
+            ])
+            .into_parts()
+            .0;
+        let split = resolve_network_node_type("Split Vec2")
+            .expect("pinned Split Vec2")
+            .node_template_input_override([Some(NodeInput::node(source_id, 0))])
+            .into_parts()
+            .0;
+        let graph = NodeNetwork {
+            nodes: [(source_id, source), (split_id, split)]
+                .into_iter()
+                .collect(),
+            exports: vec![NodeInput::node(split_id, 2)],
+            ..Default::default()
+        };
+        let mut owner = GddV1::create_in(
+            AnyContainer::Memory(MemoryBackend::new()),
+            GddV1Layout,
+            Default::default(),
+            638,
+            "Pinned Graphite".into(),
+            "Pinned library".into(),
+        )
+        .expect("source graph");
+        let resources = HashMapResourceStorage::new();
+        owner
+            .commit_from_runtime(&graph, &NoMetadata, &ResourceRegistry::new(), &resources)
+            .expect("save the pinned connected vector graph");
+        let history = owner.session().history().count();
+        let original = owner
+            .export_to_bytes(
+                ExportFormat::Zip,
+                ExportOptions::default(),
+                &resources,
+                None,
+            )
+            .await
+            .expect("original ZIP");
+        let (workspace, window) = native_workspace(cx).await;
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let path = PathBuf::from("/project/split-mapped-output.gdd.zip");
+        filesystem
+            .write(&path, &original)
+            .await
+            .expect("original archive");
+        let item = workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(path.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open saved Graphite graph")
+            .downcast::<GraphiteDocumentItem>()
+            .expect("native Inspector");
+        choose_copy_node(window, "GRAPHITE-GDD-NODE-COPY-ITEM-0");
+        click(window, "GRAPHITE-GDD-TOGGLE-SAVED-GRAPH");
+        for selector in ["GRAPHITE-GDD-RUN-GRAPH", "GRAPHITE-GDD-FORCE-RUN-GRAPH"] {
+            click(window, selector);
+            item.read_with(window, |item, cx| {
+                let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                    panic!("ready Graphite graph")
+                };
+                assert!(matches!(
+                    &form.document_run,
+                    NodeOutputPreview::Ready(GddNumericValue::NumberList(values))
+                        if values.as_ref() == [4., -1., 1.]
+                ));
+                assert_eq!(form.snapshot.history_len(), history);
+                assert!(!item.is_dirty(cx));
+            });
+        }
+        assert_eq!(
+            filesystem
+                .load_bytes(&path)
+                .await
+                .expect("unchanged source ZIP"),
+            original
+        );
+    }
+
+    #[gpui::test]
     async fn at_gra_node_288_workspace_selects_a_secondary_document_output(
         cx: &mut TestAppContext,
     ) {

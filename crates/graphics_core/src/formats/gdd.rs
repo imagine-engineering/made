@@ -1072,6 +1072,7 @@ const SAVED_TEXT_OUTLINE_PROTOTYPES: [ProtoNodeIdentifier; 2] = [
     text_to_vector_glyphs::IDENTIFIER,
 ];
 const MAX_PREVIEW_VALUES: usize = 1024;
+const MAX_NUMERIC_PREVIEW_NODES: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GddArtworkTextLayout {
@@ -10616,12 +10617,10 @@ fn saved_split_vec2_input(
         return None;
     }
     let saved = interface.document_node(&node_id, path)?;
-    let [
-        input @ NodeInput::Value {
-            tagged_value,
-            exposed,
-        },
-    ] = saved.inputs.as_slice()
+    let NodeInput::Value {
+        tagged_value,
+        exposed,
+    } = pinned_split_vec2_input(saved)?
     else {
         return None;
     };
@@ -10631,13 +10630,20 @@ fn saved_split_vec2_input(
     if !components.is_finite() {
         return None;
     }
-    let mut expected =
-        split_vec2_node_definition()?.node_template_input_override([Some(input.clone())]);
-    expected.normalize_stored_types();
-    (*saved == expected.into_parts().0).then_some(GddSplitVec2Input {
+    Some(GddSplitVec2Input {
         components: components.to_array(),
         exposed: *exposed,
     })
+}
+
+fn pinned_split_vec2_input(document: &DocumentNode) -> Option<&NodeInput> {
+    let [input] = document.inputs.as_slice() else {
+        return None;
+    };
+    let mut expected =
+        split_vec2_node_definition()?.node_template_input_override([Some(input.clone())]);
+    expected.normalize_stored_types();
+    (*document == expected.into_parts().0).then_some(input)
 }
 
 fn enclosing_network_inputs<'a>(root: &'a NodeNetwork, path: &[NodeId]) -> Option<&'a [NodeInput]> {
@@ -11600,6 +11606,23 @@ fn document_numeric_export_network(
         if !document.visible || document.context_features != Default::default() {
             return Err(GddArchiveError::UnsupportedGraphNumericPreview);
         }
+        if matches!(output_index, 1 | 2)
+            && let Some(NodeInput::Node {
+                node_id: upstream,
+                output_index: 0,
+            }) = pinned_split_vec2_input(document)
+        {
+            let mut detached = numeric_preview_network(network, *upstream, imports)?;
+            const SPLIT_VEC2_NODE_COUNT: usize = 3;
+            if detached.nodes.len() + SPLIT_VEC2_NODE_COUNT > MAX_NUMERIC_PREVIEW_NODES {
+                return Err(GddArchiveError::GraphNumericPreviewBudget);
+            }
+            if detached.nodes.insert(node_id, document.clone()).is_some() {
+                return Err(GddArchiveError::CyclicGraphNumericPreview);
+            }
+            detached.exports = vec![NodeInput::node(node_id, output_index)];
+            return Ok((detached, path));
+        }
         let Some(NodeInput::Node {
             node_id: source_id,
             output_index: source_output,
@@ -11681,14 +11704,13 @@ fn collect_numeric_preview_node(
     detached: &mut NodeNetwork,
     visiting: &mut BTreeSet<NodeId>,
 ) -> Result<(), GddArchiveError> {
-    const MAX_PREVIEW_NODES: usize = 32;
     if detached.nodes.contains_key(&node_id) {
         return Ok(());
     }
     if !visiting.insert(node_id) {
         return Err(GddArchiveError::CyclicGraphNumericPreview);
     }
-    if detached.nodes.len() + visiting.len() > MAX_PREVIEW_NODES {
+    if detached.nodes.len() + visiting.len() > MAX_NUMERIC_PREVIEW_NODES {
         return Err(GddArchiveError::GraphNumericPreviewBudget);
     }
     let document = source
@@ -16093,6 +16115,133 @@ mod tests {
                 .expect("original document wire");
             assert_eq!(owner.storage_id(), first_id);
             assert_eq!(output, 1);
+        });
+    }
+
+    #[test]
+    fn at_gra_node_288_3_evaluates_saved_connections_to_split_vec2() {
+        use graphite_document_graph_storage::NoMetadata;
+        use graphite_resource::ResourceRegistry;
+
+        futures::executor::block_on(async {
+            let combine =
+                resolve_proto_node_type(combine_vec_2::IDENTIFIER).expect("pinned Combine Vec2");
+            let split = split_vec2_node_definition().expect("pinned Split Vec2");
+            let resources = HashMapResourceStorage::new();
+            let source_id = NodeId(31);
+            let split_id = NodeId(32);
+            let parent_graph = |x: TaggedValue, y: TaggedValue, output: usize| {
+                let combine = combine
+                    .node_template_input_override([
+                        None,
+                        Some(NodeInput::value(x, true)),
+                        Some(NodeInput::value(y, true)),
+                    ])
+                    .into_parts()
+                    .0;
+                let split = split
+                    .node_template_input_override([Some(NodeInput::node(source_id, 0))])
+                    .into_parts()
+                    .0;
+                NodeNetwork {
+                    nodes: [(source_id, combine), (split_id, split)]
+                        .into_iter()
+                        .collect(),
+                    exports: vec![NodeInput::node(split_id, output)],
+                    ..Default::default()
+                }
+            };
+            for (network, output, expected) in [
+                (
+                    parent_graph(TaggedValue::Number(3.), TaggedValue::Number(4.), 1),
+                    1,
+                    Some(GddNumericValue::Number(3.)),
+                ),
+                (
+                    parent_graph(TaggedValue::Number(3.), TaggedValue::Number(4.), 2),
+                    2,
+                    Some(GddNumericValue::Number(4.)),
+                ),
+                (
+                    parent_graph(
+                        TaggedValue::Numbers(vec![3., 0., -2.]),
+                        TaggedValue::Numbers(vec![4., -1., 1.]),
+                        1,
+                    ),
+                    1,
+                    Some(GddNumericValue::NumberList(vec![3., 0., -2.].into())),
+                ),
+                (
+                    parent_graph(
+                        TaggedValue::Numbers(vec![3., 0., -2.]),
+                        TaggedValue::Numbers(vec![4., -1., 1.]),
+                        2,
+                    ),
+                    2,
+                    Some(GddNumericValue::NumberList(vec![4., -1., 1.].into())),
+                ),
+                (
+                    parent_graph(TaggedValue::Number(3.), TaggedValue::Number(4.), 0),
+                    0,
+                    None,
+                ),
+                (
+                    parent_graph(
+                        TaggedValue::String("unsupported".into()),
+                        TaggedValue::Number(4.),
+                        2,
+                    ),
+                    2,
+                    None,
+                ),
+            ] {
+                let mut owner = document();
+                owner
+                    .commit_from_runtime(
+                        &network,
+                        &NoMetadata,
+                        &ResourceRegistry::new(),
+                        &resources,
+                    )
+                    .expect("save exact connected profiles");
+                let archive: Arc<[u8]> = owner
+                    .export_to_bytes(
+                        ExportFormat::Zip,
+                        ExportOptions::default(),
+                        &resources,
+                        None,
+                    )
+                    .await
+                    .expect("save connected Graphite archive")
+                    .into();
+                let saved = open_gdd_zip(&archive, budget()).await.expect("reopen wire");
+                let inspection = saved.graph_inspection().await.expect("saved graph");
+                let root = inspection
+                    .networks
+                    .iter()
+                    .find(|network| network.id == ROOT_NETWORK)
+                    .expect("root graph");
+                let (node, ordinal) = root
+                    .connected_export(&inspection.nodes)
+                    .expect("addressed output");
+                assert_eq!(node.local_id, split_id);
+                assert_eq!(ordinal, output);
+                assert!(node.split_vec2_input().is_none());
+                let result = saved.prepare_document_numeric_output(node, ordinal).await;
+                if let Some(expected) = expected {
+                    let actual = result
+                        .expect("compile exact wired branch")
+                        .evaluate()
+                        .await
+                        .expect("run exact wired branch");
+                    assert!(actual.same_value(&expected));
+                } else {
+                    assert!(matches!(
+                        result,
+                        Err(GddArchiveError::UnsupportedGraphNumericPreview)
+                    ));
+                }
+            }
         });
     }
 
