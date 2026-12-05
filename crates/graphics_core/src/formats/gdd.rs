@@ -663,6 +663,30 @@ impl GddCanvasArtworkHit {
     }
 }
 
+pub struct GddCanvasPathAnchor {
+    snapshot: Arc<()>,
+    storage_id: StorageNodeId,
+    point: PointId,
+    pane_to_path: DAffine2,
+}
+
+impl GddCanvasPathAnchor {
+    pub fn point(&self) -> PointId {
+        self.point
+    }
+
+    pub fn matches_node(&self, node: &GddGraphNode) -> bool {
+        Arc::ptr_eq(&self.snapshot, &node.snapshot)
+            && node.network_path.is_empty()
+            && self.storage_id == node.storage_id
+    }
+
+    pub fn path_delta(&self, pane_delta: DVec2) -> Option<DVec2> {
+        let delta = self.pane_to_path.transform_vector2(pane_delta);
+        delta.is_finite().then_some(delta)
+    }
+}
+
 pub struct GddArtboardCanvasOverlay {
     pub name: String,
     pub outline: [DVec2; 4],
@@ -5932,6 +5956,61 @@ impl InspectedGddV1 {
             snapshot: self.snapshot.clone(),
             layer_path,
             name: interface.display_name(&layer.to_node(), &[]),
+        })
+    }
+
+    pub fn pick_canvas_path_anchor(
+        &self,
+        document: &DocumentMessageHandler,
+        selection: &GddCanvasArtworkHit,
+        point: DVec2,
+    ) -> Option<GddCanvasPathAnchor> {
+        use graphite_editor::{
+            consts::SELECTION_THRESHOLD,
+            messages::{
+                portfolio::document::utility_types::network_interface::storage_metadata::StorageMetadataView,
+                tool::common_functionality::{
+                    graph_modification_utils::NodeGraphLayer, shape_editor::ShapeState,
+                },
+            },
+        };
+
+        if !Arc::ptr_eq(&selection.snapshot, &self.snapshot) || !point.is_finite() {
+            return None;
+        }
+        let selected_id = *selection.layer_path.last()?;
+        let interface = &document.network_interface;
+        let metadata = document.metadata();
+        let storage = StorageMetadataView::new(interface);
+        let layer = metadata
+            .all_layers()
+            .find(|layer| storage.storage_node_id(&[], layer.to_node()) == Some(selected_id))?;
+        if interface.selected_nodes().layer_locked(layer, interface)
+            || !interface.selected_nodes().layer_visible(layer, interface)
+        {
+            return None;
+        }
+        let path = NodeGraphLayer::new(layer, interface)
+            .upstream_visible_node_id_from_name_in_layer(&DefinitionIdentifier::Network(
+                "Path".into(),
+            ))?;
+        metadata.vector_modify.get(&path)?;
+        let storage_id = storage.storage_node_id(&[], path)?;
+        let pane_to_path = metadata
+            .transform_to_viewport_if_feeds(layer, interface)
+            .inverse();
+        if !pane_to_path.is_finite() {
+            return None;
+        }
+        let mut shape = ShapeState::default();
+        shape.set_selected_layers(vec![layer]);
+        let (_, target) =
+            shape.find_nearest_point_indices(interface, point, SELECTION_THRESHOLD)?;
+        Some(GddCanvasPathAnchor {
+            snapshot: self.snapshot.clone(),
+            storage_id,
+            point: target.as_anchor()?,
+            pane_to_path,
         })
     }
 
@@ -23289,7 +23368,8 @@ mod tests {
             large_rectangle,
             small_fill,
             large_fill,
-        ] = [1, 2, 3, 4, 5, 6, 7, 8, 9].map(NodeId);
+            small_transform,
+        ] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(NodeId);
         let connect = |id| Some(NodeInput::node(id, 0));
         let layer = |behind, paint| {
             merge_node_definition()
@@ -23346,7 +23426,30 @@ mod tests {
                         .into_parts()
                         .0,
                 ),
-                (small_layer, layer(connect(large_layer), small_fill)),
+                (small_layer, layer(connect(large_layer), small_transform)),
+                (
+                    small_transform,
+                    resolve_proto_node_type(transform::IDENTIFIER)
+                        .expect("pinned Transform")
+                        .node_template_input_override([
+                            connect(small_fill),
+                            Some(NodeInput::value(
+                                TaggedValue::DVec2(DVec2::new(40., 44.)),
+                                false,
+                            )),
+                            Some(NodeInput::value(TaggedValue::Number(19.), false)),
+                            Some(NodeInput::value(
+                                TaggedValue::DVec2(DVec2::new(1.2, 0.7)),
+                                false,
+                            )),
+                            Some(NodeInput::value(
+                                TaggedValue::DVec2(DVec2::new(8., 0.)),
+                                false,
+                            )),
+                        ])
+                        .into_parts()
+                        .0,
+                ),
                 (large_layer, layer(None, large_fill)),
                 (small_path, path(small_rectangle)),
                 (large_path, path(large_rectangle)),
@@ -23451,6 +23554,111 @@ mod tests {
                     .expect("archive after Canvas evaluation"),
                 original_files
             );
+        });
+    }
+
+    #[test]
+    fn at_r12_2_picks_the_path_anchor_in_source_coordinates_at_each_scale() {
+        use graphite_editor::messages::tool::common_functionality::graph_modification_utils::NodeGraphLayer;
+
+        futures::executor::block_on(async {
+            let archive = saved_path_monitor_fixture().await;
+            let nodes = archive.graph_nodes().await.expect("saved path nodes");
+            let other = saved_path_monitor_fixture().await;
+            let mut camera = PTZ::default();
+            camera.set_tilt(0.31);
+            camera.set_zoom(1.4);
+            for scale in [1., 1.5, 2.] {
+                let resolution = UVec2::splat((256. * scale) as u32);
+                let frame = archive
+                    .render_document_canvas_svg(
+                        resolution,
+                        scale,
+                        Some(camera),
+                        CpuSvgEvaluationBudget {
+                            max_viewport_pixels: 512 * 512,
+                            max_output_bytes: 64 * 1024,
+                        },
+                    )
+                    .await
+                    .expect("pinned Canvas at the requested pixel scale");
+                let source = frame.snapping_document.expect("Canvas source vector data");
+                let interface = &source.network_interface;
+                let path = source
+                    .metadata()
+                    .vector_modify
+                    .iter()
+                    .find_map(|(&id, vector)| {
+                        let [minimum, maximum] =
+                            vector.bounding_box_with_transform(DAffine2::IDENTITY)?;
+                        ((maximum - minimum).x == 16.).then_some(id)
+                    })
+                    .expect("small source Path");
+                let layer = source
+                    .metadata()
+                    .all_layers()
+                    .find(|&layer| {
+                        NodeGraphLayer::new(layer, interface)
+                            .upstream_visible_node_id_from_name_in_layer(
+                                &DefinitionIdentifier::Network("Path".into()),
+                            )
+                            == Some(path)
+                    })
+                    .expect("the Path's editable artwork layer");
+                let geometry = interface
+                    .compute_modified_vector(layer)
+                    .expect("source editable vector");
+                let layer_to_pane = source
+                    .metadata()
+                    .transform_to_viewport_if_feeds(layer, interface);
+                let [minimum, maximum] = geometry
+                    .bounding_box_with_transform(DAffine2::IDENTITY)
+                    .expect("open the filled rectangle");
+                let pane_position = layer_to_pane.transform_point2((minimum + maximum) / 2.);
+                let selection = archive
+                    .hit_test_canvas_artwork(&source, pane_position)
+                    .expect("source artwork selection");
+                let (&point_id, &position) = geometry
+                    .point_domain
+                    .ids()
+                    .first()
+                    .zip(geometry.point_domain.positions().first())
+                    .expect("pinned Path anchor");
+                let pick = archive
+                    .pick_canvas_path_anchor(
+                        &source,
+                        &selection,
+                        layer_to_pane.transform_point2(position),
+                    )
+                    .expect("source Path anchor at logical pointer position");
+                let node = nodes
+                    .iter()
+                    .find(|node| node.local_id == path && node.network_path.is_empty())
+                    .expect("matching archive Path node");
+                assert!(pick.matches_node(node));
+                assert_eq!(pick.point(), point_id);
+                let path_delta = DVec2::new(7., -4.);
+                let pane_delta = layer_to_pane.transform_vector2(path_delta);
+                let mapped = pick
+                    .path_delta(pane_delta)
+                    .expect("finite path-space movement");
+                assert!(mapped.abs_diff_eq(path_delta, 1e-9), "{mapped:?}");
+                assert!(pick.path_delta(DVec2::new(f64::NAN, 0.)).is_none());
+                assert!(
+                    archive
+                        .pick_canvas_path_anchor(&source, &selection, DVec2::splat(-2000.))
+                        .is_none()
+                );
+                assert!(
+                    other
+                        .pick_canvas_path_anchor(
+                            &source,
+                            &selection,
+                            layer_to_pane.transform_point2(position)
+                        )
+                        .is_none()
+                );
+            }
         });
     }
 
