@@ -285,6 +285,54 @@ fn cumulative_and_derivative_workspace_authority_is_exact_and_failure_atomic()
 }
 
 #[test]
+fn empty_cumsum_preserves_shape_and_explicit_dtype_with_zero_workspace()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (backend, authority) = CpuWorkspaceAuthority::create_backend(16 * 1024 * 1024)?;
+    let cancellation = CancellationToken::default();
+    let input = upload_i64(&backend, &authority, &[3, 0], &[], &cancellation)?;
+    let execution = backend.execution_context(
+        StreamId::DEFAULT,
+        authority.authorize_workspace(0)?,
+        &cancellation,
+    );
+    let baseline = backend.memory_snapshot().current_bytes;
+    let output =
+        cumsum_with_context_exact_native(&backend, &input, -1, Some(DType::F64), &execution)?;
+    assert_eq!(output.descriptor().shape(), &[3, 0]);
+    assert_eq!(output.descriptor().dtype(), DType::F64);
+    assert!(output.contiguous_bytes()?.is_empty());
+    assert_eq!(execution.scratch.peak_bytes(), 0);
+    drop(output);
+    assert_eq!(backend.memory_snapshot().current_bytes, baseline);
+    Ok(())
+}
+
+#[test]
+fn empty_cumsum_derivatives_preserve_shape_with_zero_workspace()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (backend, authority) = CpuWorkspaceAuthority::create_backend(16 * 1024 * 1024)?;
+    let cancellation = CancellationToken::default();
+    let input = upload_f32(&backend, &authority, &[0, 3], &[], &cancellation)?;
+    let execution = backend.execution_context(
+        StreamId::DEFAULT,
+        authority.authorize_workspace(0)?,
+        &cancellation,
+    );
+    let baseline = backend.memory_snapshot().current_bytes;
+    for output in [
+        cumsum_jvp_with_context_exact_native(&backend, &input, 0, &execution)?,
+        cumsum_vjp_with_context_exact_native(&backend, &input, 0, &execution)?,
+    ] {
+        assert_eq!(output.descriptor().shape(), &[0, 3]);
+        assert_eq!(output.descriptor().dtype(), DType::F32);
+        assert!(output.contiguous_bytes()?.is_empty());
+    }
+    assert_eq!(execution.scratch.peak_bytes(), 0);
+    assert_eq!(backend.memory_snapshot().current_bytes, baseline);
+    Ok(())
+}
+
+#[test]
 fn canonical_fmod_log2_hann_and_derivatives_are_deterministic()
 -> Result<(), Box<dyn std::error::Error>> {
     let (backend, authority) = CpuWorkspaceAuthority::create_backend(16 * 1024 * 1024)?;
