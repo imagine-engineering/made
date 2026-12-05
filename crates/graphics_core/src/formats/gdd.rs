@@ -84,7 +84,7 @@ use graphite_math_nodes::{
     modulo, normalize,
 };
 use graphite_raster_nodes::{
-    adjustments::{RedGreenBlueAlpha, extract_channel},
+    adjustments::{RedGreenBlueAlpha, extract_channel, invert, make_opaque},
     std_nodes::{combine_channels, empty_image},
 };
 use graphite_std::{
@@ -1055,6 +1055,7 @@ enum SavedGraphicProfile {
     SplitChannels,
     CombineChannels,
     ExtractChannel(RedGreenBlueAlpha),
+    RasterAdjustment,
     Text,
     TextOutline,
     Path,
@@ -1610,6 +1611,12 @@ impl GddGraphNode {
                 SavedGraphicProfile::EmptyImage,
             ) => 0,
             (
+                SavedGraphicProfile::RasterAdjustment,
+                SavedGraphicProfile::EmptyImage
+                | SavedGraphicProfile::ExtractChannel(_)
+                | SavedGraphicProfile::RasterAdjustment,
+            ) => 0,
+            (
                 SavedGraphicProfile::Fill,
                 SavedGraphicProfile::Rectangle
                 | SavedGraphicProfile::Ellipse(_)
@@ -1625,7 +1632,8 @@ impl GddGraphNode {
                 SavedGraphicProfile::Text
                 | SavedGraphicProfile::EmptyImage
                 | SavedGraphicProfile::CombineChannels
-                | SavedGraphicProfile::ExtractChannel(_),
+                | SavedGraphicProfile::ExtractChannel(_)
+                | SavedGraphicProfile::RasterAdjustment,
             ) => LAYER_CONTENT_INPUT,
             (
                 target @ (SavedGraphicProfile::Fill
@@ -11355,11 +11363,12 @@ fn validate_saved_raster_work(
                 }
             }
             DocumentNodeImplementation::ProtoNode(identifier)
-                if identifier == &extract_channel::IDENTIFIER =>
+                if identifier == &extract_channel::IDENTIFIER
+                    || is_saved_simple_raster_adjustment(identifier) =>
             {
                 let input = node
                     .inputs
-                    .get(extract_channel::InputInput::INDEX)
+                    .first()
                     .ok_or(GddArchiveError::UnsupportedGraphLayerPreview)?;
                 area(
                     bounded_channel_raster_size(network, input)
@@ -11384,12 +11393,18 @@ fn bounded_channel_raster_size(network: &NodeNetwork, input: &NodeInput) -> Opti
             output_index: 0,
         } => {
             let node = network.nodes.get(node_id)?;
-            if matches!(&node.implementation, DocumentNodeImplementation::ProtoNode(identifier) if identifier == &empty_image::IDENTIFIER)
-            {
-                saved_empty_image_size(node)
-            } else {
-                None
+            let DocumentNodeImplementation::ProtoNode(identifier) = &node.implementation else {
+                return None;
+            };
+            if identifier == &empty_image::IDENTIFIER {
+                return saved_empty_image_size(node);
             }
+            if identifier == &extract_channel::IDENTIFIER
+                || is_saved_simple_raster_adjustment(identifier)
+            {
+                return bounded_channel_raster_size(network, node.inputs.first()?);
+            }
+            None
         }
         NodeInput::Node {
             node_id,
@@ -11400,6 +11415,10 @@ fn bounded_channel_raster_size(network: &NodeNetwork, input: &NodeInput) -> Opti
         }
         _ => None,
     }
+}
+
+fn is_saved_simple_raster_adjustment(identifier: &ProtoNodeIdentifier) -> bool {
+    identifier == &invert::IDENTIFIER || identifier == &make_opaque::IDENTIFIER
 }
 
 fn valid_artwork_text_dimension(size: f64) -> bool {
@@ -11928,6 +11947,21 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
                 resolve_proto_node_type(extract_channel::IDENTIFIER)?,
                 replacements,
                 SavedGraphicProfile::ExtractChannel(choice),
+            )
+        }
+        DocumentNodeImplementation::ProtoNode(identifier)
+            if is_saved_simple_raster_adjustment(identifier) =>
+        {
+            let [image] = node.inputs.as_slice() else {
+                return None;
+            };
+            (
+                resolve_proto_node_type(identifier.clone())?,
+                output_wire(image)
+                    .then_some((0, image))
+                    .into_iter()
+                    .collect(),
+                SavedGraphicProfile::RasterAdjustment,
             )
         }
         DocumentNodeImplementation::ProtoNode(identifier)
@@ -16713,6 +16747,55 @@ mod tests {
         });
     }
 
+    fn raster_adjustment_artboard(
+        [image_id, merge_id, board_id]: [NodeId; 3],
+        content: Option<NodeId>,
+    ) -> NodeNetwork {
+        let normalized = |mut template: NodeTemplate| {
+            template.normalize_stored_types();
+            template.into_parts().0
+        };
+        let image = normalized(
+            resolve_proto_node_type(empty_image::IDENTIFIER)
+                .expect("pinned Empty Image")
+                .node_template_input_override([
+                    Some(NodeInput::value(
+                        TaggedValue::DAffine2(DAffine2::from_scale(DVec2::new(4., 3.))),
+                        false,
+                    )),
+                    Some(NodeInput::value(
+                        TaggedValue::Color(Color::from_gamma_srgb_channels(0.2, 0.4, 0.6, 0.5)),
+                        false,
+                    )),
+                ]),
+        );
+        let merge = normalized(
+            merge_node_definition()
+                .expect("pinned Merge")
+                .node_template_input_override([None, content.map(|node| NodeInput::node(node, 0))]),
+        );
+        let board = normalized(
+            artboard_node_definition()
+                .expect("pinned Artboard")
+                .node_template_input_override([
+                    None,
+                    Some(NodeInput::node(merge_id, 0)),
+                    None,
+                    Some(NodeInput::value(
+                        TaggedValue::DVec2(DVec2::splat(16.)),
+                        false,
+                    )),
+                ]),
+        );
+        NodeNetwork {
+            nodes: [(image_id, image), (merge_id, merge), (board_id, board)]
+                .into_iter()
+                .collect(),
+            exports: vec![NodeInput::node(board_id, 0)],
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn at_gra_node_163_3_renders_saved_extract_channel_with_original_pixels() {
         use graphite_graph_craft::document::value::RenderOutputType;
@@ -16725,45 +16808,8 @@ mod tests {
                 template.normalize_stored_types();
                 template.into_parts().0
             };
-            let image = normalized(
-                resolve_proto_node_type(empty_image::IDENTIFIER)
-                    .expect("pinned Empty Image")
-                    .node_template_input_override([
-                        Some(NodeInput::value(
-                            TaggedValue::DAffine2(DAffine2::from_scale(DVec2::new(4., 3.))),
-                            false,
-                        )),
-                        Some(NodeInput::value(
-                            TaggedValue::Color(Color::from_gamma_srgb_channels(0.2, 0.4, 0.6, 0.5)),
-                            false,
-                        )),
-                    ]),
-            );
-            let merge = normalized(
-                merge_node_definition()
-                    .expect("pinned Merge")
-                    .node_template_input_override([None, Some(NodeInput::node(extract_id, 0))]),
-            );
-            let board = normalized(
-                artboard_node_definition()
-                    .expect("pinned Artboard")
-                    .node_template_input_override([
-                        None,
-                        Some(NodeInput::node(merge_id, 0)),
-                        None,
-                        Some(NodeInput::value(
-                            TaggedValue::DVec2(DVec2::splat(16.)),
-                            false,
-                        )),
-                    ]),
-            );
-            let mut graph = NodeNetwork {
-                nodes: [(image_id, image), (merge_id, merge), (board_id, board)]
-                    .into_iter()
-                    .collect(),
-                exports: vec![NodeInput::node(board_id, 0)],
-                ..Default::default()
-            };
+            let mut graph =
+                raster_adjustment_artboard([image_id, merge_id, board_id], Some(extract_id));
             let resources = HashMapResourceStorage::new();
             let registry = ResourceRegistry::new();
             let configuration =
@@ -16848,6 +16894,127 @@ mod tests {
                     Err(GddArchiveError::GraphLayerPreviewBudget)
                 ));
                 assert_eq!(saved.original_bytes(), archive.as_ref());
+            }
+        });
+    }
+
+    #[test]
+    fn at_gra_node_152_164_renders_saved_invert_and_make_opaque_chains() {
+        use graphite_graph_craft::document::value::RenderOutputType;
+        use graphite_resource::ResourceRegistry;
+
+        futures::executor::block_on(async {
+            let [image_id, merge_id, board_id] = [NodeId(5), NodeId(9), NodeId(11)];
+            let [first_adjustment, second_adjustment] = [NodeId(7), NodeId(13)];
+            let resources = HashMapResourceStorage::new();
+            let registry = ResourceRegistry::new();
+            let configuration =
+                canvas_render_configuration(UVec2::splat(16), 1., DAffine2::IDENTITY);
+            let render_budget = CpuSvgEvaluationBudget {
+                max_viewport_pixels: 16 * 16,
+                max_output_bytes: 64 * 1024,
+            };
+            let image_element = |output: RenderOutput| {
+                let RenderOutputType::Svg { svg, .. } = output.data else {
+                    panic!("source and saved renderer output SVG")
+                };
+                svg.lines()
+                    .find(|line| line.trim_start().starts_with("<image "))
+                    .expect("visible raster")
+                    .to_owned()
+            };
+            let mut images = BTreeSet::new();
+            for identifiers in [
+                vec![invert::IDENTIFIER],
+                vec![make_opaque::IDENTIFIER],
+                vec![invert::IDENTIFIER, make_opaque::IDENTIFIER],
+            ] {
+                let mut graph = raster_adjustment_artboard([image_id, merge_id, board_id], None);
+                let mut wires = Vec::new();
+                let mut upstream = image_id;
+                for (id, identifier) in [first_adjustment, second_adjustment]
+                    .into_iter()
+                    .zip(identifiers)
+                {
+                    let mut template = resolve_proto_node_type(identifier)
+                        .expect("pinned raster adjustment")
+                        .default_node_template();
+                    template.normalize_stored_types();
+                    graph.nodes.insert(id, template.into_parts().0);
+                    wires.push((id, 0, upstream));
+                    upstream = id;
+                }
+                wires.push((merge_id, LAYER_CONTENT_INPUT, upstream));
+                let mut owner = document();
+                owner
+                    .commit_from_runtime(&graph, &NoMetadata, &registry, &resources)
+                    .expect("save the unconnected adjustments");
+                let archive: Arc<[u8]> = owner
+                    .export_to_bytes(
+                        ExportFormat::Zip,
+                        ExportOptions::default(),
+                        &resources,
+                        None,
+                    )
+                    .await
+                    .expect("original ZIP")
+                    .into();
+                let source = open_gdd_zip(&archive, budget())
+                    .await
+                    .expect("reopen source");
+                let mut saved: Option<InspectedGddV1> = None;
+                for &(target, input, upstream) in &wires {
+                    let current = saved.as_ref().unwrap_or(&source);
+                    let nodes = current.graph_nodes().await.expect("current graph");
+                    let target_node = nodes
+                        .iter()
+                        .find(|node| node.local_id == target)
+                        .expect("wire target");
+                    let source_node = nodes
+                        .iter()
+                        .find(|node| node.local_id == upstream)
+                        .expect("wire source");
+                    let edited = current
+                        .connect_graphic_content_in_copy(target_node, source_node, budget())
+                        .await
+                        .expect("attach a pinned scalar raster");
+                    saved = Some(edited);
+                    graph
+                        .nodes
+                        .get_mut(&target)
+                        .expect("pinned comparison node")
+                        .inputs[input] = NodeInput::node(upstream, 0);
+                }
+                let saved = saved.expect("reopened connected graph");
+                let nodes = saved.graph_nodes().await.expect("saved graph");
+                let board = nodes
+                    .iter()
+                    .find(|node| node.local_id == board_id)
+                    .expect("saved Artboard");
+                let actual = saved
+                    .render_document_layer_svg(board, configuration, render_budget)
+                    .await
+                    .expect("saved adjusted raster");
+                let expected = evaluate_cpu_svg(&graph, configuration, render_budget, None)
+                    .await
+                    .expect("pinned adjusted raster");
+                let actual = image_element(actual);
+                assert_eq!(actual, image_element(expected));
+                assert!(images.insert(actual));
+                assert!(matches!(
+                    saved
+                        .render_document_layer_svg(
+                            board,
+                            canvas_render_configuration(UVec2::splat(4), 1., DAffine2::IDENTITY),
+                            CpuSvgEvaluationBudget {
+                                max_viewport_pixels: (wires.len() * 12 - 1) as u32,
+                                ..render_budget
+                            },
+                        )
+                        .await,
+                    Err(GddArchiveError::GraphLayerPreviewBudget)
+                ));
+                assert_eq!(source.original_bytes(), archive.as_ref());
             }
         });
     }
