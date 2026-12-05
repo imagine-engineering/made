@@ -3181,3 +3181,148 @@ fn linked_engine_payload_rejects_original_layer_identifier_overflow_before_sourc
     ));
     Ok(())
 }
+
+fn basic_brush_test_configuration() -> RenderConfig {
+    RenderConfig {
+        viewport: Footprint {
+            transform: DAffine2::IDENTITY,
+            resolution: UVec2::new(64, 48),
+            ..Footprint::DEFAULT
+        },
+        scale: 1.,
+        export_format: ExportFormat::Raster,
+        for_export: false,
+        render_mode: RenderMode::Normal,
+        ..RenderConfig::default()
+    }
+}
+
+#[test]
+fn at_gra_node_161_basic_brush_checks_tiled_viewport_and_work_before_render() {
+    let strokes = [Stroke {
+        position: vec![DVec2::new(8., 24.), DVec2::new(56., 24.)],
+        ..Stroke::default()
+    }];
+    let style = BasicBrushStyle {
+        color: Color::BLACK,
+        diameter: 12.,
+        hardness: 25.,
+        flow: 100.,
+    };
+    let budget = BasicBrushRenderBudget {
+        viewport: CpuSvgEvaluationBudget {
+            max_viewport_pixels: 64 * 48,
+            max_output_bytes: 64 * 1024,
+        },
+        strokes: crate::raster::BrushStrokeBudget {
+            max_strokes: 1,
+            max_samples: 2,
+        },
+        max_work: u64::from(TILE_SIZE + 6).pow(2) * 3 + 128,
+    };
+    let configuration = basic_brush_test_configuration();
+    assert!(validate_basic_brush_work(&strokes, style, configuration, budget).is_ok());
+    assert!(matches!(
+        validate_basic_brush_work(
+            &strokes,
+            style,
+            configuration,
+            BasicBrushRenderBudget {
+                max_work: budget.max_work - 1,
+                ..budget
+            }
+        ),
+        Err(BasicBrushRenderError::BudgetExceeded),
+    ));
+    let singular = RenderConfig {
+        viewport: Footprint {
+            transform: DAffine2::from_scale(DVec2::new(1., 0.)),
+            ..configuration.viewport
+        },
+        ..configuration
+    };
+    assert!(matches!(
+        validate_basic_brush_work(&strokes, style, singular, budget),
+        Err(BasicBrushRenderError::InvalidFootprint),
+    ));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires a physical Metal device"]
+fn at_gra_node_161_metal_rasterizes_the_pinned_basic_brush_chain() {
+    futures::executor::block_on(async {
+        let renderer = CanvasGpuRenderer::new()
+            .await
+            .expect("initialize Graphite Metal");
+        let adapter = renderer
+            .metal_adapter_name()
+            .expect("physical Metal adapter");
+        let configuration = basic_brush_test_configuration();
+        let budget = BasicBrushRenderBudget {
+            viewport: CpuSvgEvaluationBudget {
+                max_viewport_pixels: 64 * 48,
+                max_output_bytes: 64 * 1024,
+            },
+            strokes: crate::raster::BrushStrokeBudget {
+                max_strokes: 8,
+                max_samples: 64,
+            },
+            max_work: 1024 * 1024,
+        };
+        let strokes = vec![Stroke {
+            position: vec![
+                DVec2::new(12., 24.),
+                DVec2::new(31., 24.),
+                DVec2::new(52., 24.),
+            ],
+            pressure: graphite_std::brush::Channel::Samples(vec![0.55, 1., 0.8]),
+            seed: 31,
+            ..Stroke::default()
+        }];
+        let render = async |strokes, diameter, color| {
+            let output = renderer
+                .render_basic_brush(
+                    strokes,
+                    BasicBrushStyle {
+                        color,
+                        diameter,
+                        hardness: 35.,
+                        flow: 90.,
+                    },
+                    configuration,
+                    budget,
+                )
+                .await
+                .expect("real brush raster");
+            let RenderOutputType::Buffer {
+                data,
+                width,
+                height,
+            } = output.data
+            else {
+                panic!("Metal output has readback pixels");
+            };
+            assert_eq!((width, height), (64, 48));
+            data
+        };
+        let canvas = render(Vec::new(), 6., Color::BLACK).await;
+        let thin = render(strokes.clone(), 6., Color::BLACK).await;
+        let black = render(strokes.clone(), 16., Color::BLACK).await;
+        let red = render(strokes, 16., Color::RED).await;
+        let painted_pixels = |pixels: &[u8]| {
+            pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(canvas.as_chunks::<4>().0)
+                .filter(|(actual, background)| actual != background)
+                .count()
+        };
+        let thin = painted_pixels(&thin);
+        let thick = painted_pixels(&black);
+        assert!(thick > thin && thin > 0);
+        assert_ne!(black, red);
+        eprintln!("Basic Brush Metal adapter {adapter}, thin pixels {thin}, thick pixels {thick}");
+    });
+}

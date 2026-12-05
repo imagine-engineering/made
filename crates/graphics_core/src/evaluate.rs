@@ -35,8 +35,10 @@ use graphite_std::{
     ATTR_EDITOR_LAYER_PATH, ATTR_TRANSFORM, Artboard, Graphic,
     application_io::{ApplicationIo as _, ExportFormat, GetEditorPreferences, RenderConfig},
     bounds::RenderBoundingBox,
+    brush::{BrushCache, Stroke, basic_brush::basic_brush, brush_strokes},
     memo::IORecord,
     platform_application_io::{decode_image, editor_api, resource},
+    render_cache::TILE_SIZE,
     renderer::{
         Render as _, RenderParams, RenderSvgSegmentList as _, SvgRender, graphic_list_bounding_box,
     },
@@ -1416,6 +1418,37 @@ pub enum CanvasGpuError {
     Evaluation(#[from] CpuSvgEvaluationError),
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct BasicBrushStyle {
+    pub color: Color,
+    pub diameter: f64,
+    pub hardness: f64,
+    pub flow: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct BasicBrushRenderBudget {
+    pub viewport: CpuSvgEvaluationBudget,
+    pub strokes: crate::raster::BrushStrokeBudget,
+    pub max_work: u64,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum BasicBrushRenderError {
+    #[error("The brush renderer requires an axis-aligned, uniformly scaled raster viewport.")]
+    InvalidFootprint,
+    #[error("The brush style exceeds the finite range of the pinned rasterizer.")]
+    InvalidStyle,
+    #[error("The brush preview exceeds the padded tile or sample work budget.")]
+    BudgetExceeded,
+    #[error("The pinned Brush Strokes or Basic Brush template is unavailable.")]
+    MissingTemplate,
+    #[error(transparent)]
+    Strokes(#[from] crate::raster::BrushStrokesError),
+    #[error(transparent)]
+    Canvas(#[from] CanvasGpuError),
+}
+
 pub struct CanvasGpuRenderer {
     application_io: Arc<PlatformApplicationIo>,
 }
@@ -1432,6 +1465,25 @@ impl CanvasGpuRenderer {
         Ok(Self {
             application_io: Arc::new(application_io),
         })
+    }
+
+    pub async fn render_basic_brush(
+        &self,
+        strokes: Vec<Stroke>,
+        style: BasicBrushStyle,
+        configuration: RenderConfig,
+        budget: BasicBrushRenderBudget,
+    ) -> Result<RenderOutput, BasicBrushRenderError> {
+        validate_basic_brush_work(&strokes, style, configuration, budget)?;
+        let network = basic_brush_network(strokes, style)?;
+        Ok(self
+            .render(
+                &network,
+                configuration,
+                budget.viewport,
+                &SavedGraphResources::default(),
+            )
+            .await?)
     }
 
     #[cfg(all(test, target_os = "macos"))]
@@ -1518,6 +1570,146 @@ impl CanvasGpuRenderer {
         .await
         .unwrap_or_else(|payload| Err(source_render_panic(payload).into()))
     }
+}
+
+fn validate_basic_brush_work(
+    strokes: &[Stroke],
+    style: BasicBrushStyle,
+    configuration: RenderConfig,
+    budget: BasicBrushRenderBudget,
+) -> Result<(), BasicBrushRenderError> {
+    let footprint = configuration.viewport;
+    let transform = DAffine2::from_scale(DVec2::splat(configuration.scale)) * footprint.transform;
+    let x_axis = transform.matrix2.x_axis;
+    let y_axis = transform.matrix2.y_axis;
+    let raster_scale = x_axis.x as f32;
+    if configuration.export_format != ExportFormat::Raster
+        || configuration.for_export
+        || configuration.for_eyedropper
+        || configuration.render_mode != RenderMode::Normal
+        || !configuration.scale.is_finite()
+        || configuration.scale <= 0.
+        || !transform.is_finite()
+        || raster_scale <= 0.
+        || !raster_scale.is_finite()
+        || x_axis.x != y_axis.y
+        || x_axis.y != 0.
+        || y_axis.x != 0.
+        || footprint.resolution.min_element() == 0
+    {
+        return Err(BasicBrushRenderError::InvalidFootprint);
+    }
+    if ![style.diameter, style.hardness, style.flow]
+        .into_iter()
+        .all(f64::is_finite)
+        || !style
+            .color
+            .to_gamma_srgb_channels()
+            .into_iter()
+            .all(f32::is_finite)
+        || !(style.diameter.max(0.) as f32).is_finite()
+        || !((style.diameter.max(0.) * x_axis.x) as f32).is_finite()
+    {
+        return Err(BasicBrushRenderError::InvalidStyle);
+    }
+    crate::raster::validate_brush_stroke_samples(strokes.iter(), budget.strokes)?;
+    if u64::from(footprint.resolution.x) * u64::from(footprint.resolution.y)
+        > u64::from(budget.viewport.max_viewport_pixels)
+    {
+        return Err(BasicBrushRenderError::BudgetExceeded);
+    }
+
+    let tile_size = f64::from(TILE_SIZE);
+    let device_start = -transform.translation;
+    let device_end = device_start + footprint.resolution.as_dvec2();
+    let tile_start = (device_start / tile_size).floor();
+    let tile_end = (device_end / tile_size).ceil();
+    // The pinned tile walker visits neighboring signed tile coordinates.
+    if !tile_start.is_finite()
+        || !tile_end.is_finite()
+        || [tile_start, tile_end]
+            .iter()
+            .any(|point| point.abs().max_element() > f64::from(i32::MAX - 1))
+    {
+        return Err(BasicBrushRenderError::InvalidFootprint);
+    }
+    let tiles = tile_end - tile_start;
+    if tiles.min_element() < 1. || tiles.max_element() > f64::from(u32::MAX / TILE_SIZE) {
+        return Err(BasicBrushRenderError::InvalidFootprint);
+    }
+    // A brush region adds two texels per side plus floor/ceil padding. Charging per tile
+    // covers both merged and split render regions.
+    let padded_tile = u64::from(TILE_SIZE + 6).pow(2);
+    let texels = (tiles.x as u64 * tiles.y as u64).checked_mul(padded_tile);
+    let pixels = texels.and_then(|area| area.checked_mul(strokes.len() as u64 + 2));
+    let samples = strokes
+        .iter()
+        .map(|stroke| stroke.len() as u64)
+        .sum::<u64>();
+    // Each stylus segment can expand to at most 64 edges in the pinned pipeline.
+    let work = pixels.and_then(|pixels| {
+        samples
+            .checked_mul(64)
+            .and_then(|edges| pixels.checked_add(edges))
+    });
+    if work.is_none_or(|work| work > budget.max_work) {
+        return Err(BasicBrushRenderError::BudgetExceeded);
+    }
+    for (index, stroke) in strokes.iter().enumerate() {
+        if stroke.position.iter().any(|&point| {
+            let device = transform.transform_point2(point);
+            !device.as_vec2().is_finite()
+                || !((device - transform.translation).as_vec2()).is_finite()
+        }) {
+            return Err(crate::raster::BrushStrokesError::InvalidStroke { index }.into());
+        }
+    }
+    Ok(())
+}
+
+fn basic_brush_network(
+    strokes: Vec<Stroke>,
+    style: BasicBrushStyle,
+) -> Result<NodeNetwork, BasicBrushRenderError> {
+    use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::resolve_proto_node_type;
+
+    let [strokes_id, brush_id, layer_id] = [1, 2, 3].map(NodeId);
+    let mut strokes = resolve_proto_node_type(brush_strokes::IDENTIFIER)
+        .ok_or(BasicBrushRenderError::MissingTemplate)?
+        .node_template_input_override([
+            Some(NodeInput::value(TaggedValue::Strokes(strokes), false)),
+            Some(NodeInput::value(TaggedValue::Color(style.color), false)),
+            Some(NodeInput::value(TaggedValue::Number(style.diameter), false)),
+            Some(NodeInput::value(TaggedValue::Number(style.hardness), false)),
+            Some(NodeInput::value(TaggedValue::Number(style.flow), false)),
+        ]);
+    let mut brush = resolve_proto_node_type(basic_brush::IDENTIFIER)
+        .ok_or(BasicBrushRenderError::MissingTemplate)?
+        .node_template_input_override([
+            Some(NodeInput::node(strokes_id, 0)),
+            Some(NodeInput::value(
+                TaggedValue::BrushCache(BrushCache::default()),
+                false,
+            )),
+        ]);
+    // The pinned Canvas boundary memoizes the layer's Graphic list.
+    let mut layer = crate::registry::merge_node_definition()
+        .ok_or(BasicBrushRenderError::MissingTemplate)?
+        .node_template_input_override([None, Some(NodeInput::node(brush_id, 0))]);
+    strokes.normalize_stored_types();
+    brush.normalize_stored_types();
+    layer.normalize_stored_types();
+    Ok(NodeNetwork {
+        nodes: [
+            (strokes_id, strokes.into_parts().0),
+            (brush_id, brush.into_parts().0),
+            (layer_id, layer.into_parts().0),
+        ]
+        .into_iter()
+        .collect(),
+        exports: vec![NodeInput::node(layer_id, 0)],
+        ..Default::default()
+    })
 }
 
 fn source_network(
