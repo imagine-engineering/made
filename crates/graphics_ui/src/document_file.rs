@@ -23,14 +23,14 @@ use graphics_core::formats::{
     gdd::{
         ArchiveFormat, GddArchiveBudget, GddArchiveError, GddArtboardCanvasLayer,
         GddArtboardCanvasPick, GddArtboardGeometry, GddArtworkFill, GddArtworkFont,
-        GddArtworkTextLayout, GddCanvasArtworkHit, GddCanvasRenderTarget, GddDocumentCanvasOutput,
-        GddEllipseAxis, GddExportContent, GddGraphGeometry, GddGraphInspection,
-        GddGraphLayerPreview, GddGraphNetwork, GddGraphNode, GddGraphPortSource,
-        GddHistoryDirection, GddLayerBlendingChange, GddLayerGrouping, GddLayerOpacityKind,
-        GddLayerOrder, GddNumericGraphEvaluator, GddNumericImportKind, GddNumericValue,
-        GddPinnedNodeMove, GddRecoverySource, GddRootLayer, GddRootLayerChange, GddSavedView,
-        ImportOrExport, InspectedGddV1, StorageNodeId, create_gdd_folder, inspect_gdd_folder_files,
-        open_gdd_archive,
+        GddArtworkTextLayout, GddCanvasArtworkHit, GddCanvasRenderTarget, GddCombineVec2Input,
+        GddDocumentCanvasOutput, GddEllipseAxis, GddExportContent, GddGraphGeometry,
+        GddGraphInspection, GddGraphLayerPreview, GddGraphNetwork, GddGraphNode,
+        GddGraphPortSource, GddHistoryDirection, GddLayerBlendingChange, GddLayerGrouping,
+        GddLayerOpacityKind, GddLayerOrder, GddNumericGraphEvaluator, GddNumericImportKind,
+        GddNumericValue, GddPinnedNodeMove, GddRecoverySource, GddRootLayer, GddRootLayerChange,
+        GddSavedView, ImportOrExport, InspectedGddV1, StorageNodeId, create_gdd_folder,
+        inspect_gdd_folder_files, open_gdd_archive,
     },
     legacy::{LegacyDocumentSchema, PreservedLegacyDocument, inspect_legacy_document},
 };
@@ -1324,6 +1324,7 @@ struct NodeCopyForm {
     retained_artwork_fill: Option<(StorageNodeId, graphite_core_types::Color)>,
     color: Entity<Editor>,
     ellipse_radii: [Entity<Editor>; 2],
+    combine_vec2_components: [Entity<Editor>; 2],
     layer_opacity: [Entity<Editor>; 2],
     output_preview: NodeOutputPreview,
     document_run: NodeOutputPreview,
@@ -1381,6 +1382,9 @@ impl NodeCopyForm {
             retained_artwork_fill: None,
             color: cx.new(|cx| Editor::single_line(window, cx)),
             ellipse_radii: std::array::from_fn(|_| cx.new(|cx| Editor::single_line(window, cx))),
+            combine_vec2_components: std::array::from_fn(|_| {
+                cx.new(|cx| Editor::single_line(window, cx))
+            }),
             layer_opacity: std::array::from_fn(|_| {
                 cx.new(|cx| {
                     let mut editor = Editor::single_line(window, cx);
@@ -1948,6 +1952,7 @@ enum NetworkPortChange {
 enum NodeCopyChange {
     Rename(String),
     AxisInput(XY),
+    CombineVec2Input(XY, GddCombineVec2Input),
     ArtworkText {
         text: String,
         layout: GddArtworkTextLayout,
@@ -1992,6 +1997,11 @@ impl NodeCopyChange {
             Self::AxisInput(axis) => {
                 archive
                     .set_graph_axis_input_in_copy(node, axis, ARCHIVE_BUDGET)
+                    .await
+            }
+            Self::CombineVec2Input(axis, input) => {
+                archive
+                    .set_combine_vec2_input_in_copy(node, axis, input, ARCHIVE_BUDGET)
                     .await
             }
             Self::ArtworkText { text, layout, font } => {
@@ -5504,6 +5514,16 @@ impl GraphiteDocumentItem {
                     });
                 }
             }
+            for (axis, field) in [XY::X, XY::Y]
+                .into_iter()
+                .zip(&form.combine_vec2_components)
+            {
+                if let Some(input) = node.combine_vec2_input(axis) {
+                    field.update(cx, |editor, cx| {
+                        editor.set_text(input.value.to_string(), window, cx)
+                    });
+                }
+            }
             form.reset_artwork_text(window, cx);
             form.refresh_layer_opacity(window, cx);
             cx.notify();
@@ -7833,6 +7853,57 @@ impl GraphiteDocumentItem {
         }
     }
 
+    fn change_combine_vec2_input(
+        &mut self,
+        axis: XY,
+        change_exposure: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let NodeCopyPanel::Ready(form) = &self.node_copy else {
+            return;
+        };
+        let model = self.model.read(cx);
+        if self.copy_task.is_some()
+            || model.working.is_none()
+            || !Arc::ptr_eq(&model.revision, &form.revision)
+        {
+            return;
+        }
+        let Some(node) = form.selected_node() else {
+            return;
+        };
+        let Some(mut input) = node.combine_vec2_input(axis) else {
+            return;
+        };
+        if change_exposure {
+            input.exposed = !input.exposed;
+        } else {
+            let [x, y] = &form.combine_vec2_components;
+            let field = match axis {
+                XY::X => x,
+                XY::Y => y,
+            };
+            let Ok(value) = field.read(cx).text(cx).trim().parse::<f64>() else {
+                self.copy_feedback = Some((
+                    GddArchiveError::InvalidCombineVec2Number.to_string().into(),
+                    Color::Error,
+                ));
+                cx.notify();
+                return;
+            };
+            input.value = value;
+        }
+        self.apply_graph_edit(
+            GraphiteCopy::EditNode {
+                node: Box::new(node.clone()),
+                change: NodeCopyChange::CombineVec2Input(axis, input),
+            },
+            window,
+            cx,
+        );
+    }
+
     fn change_ellipse_radius(
         &mut self,
         axis: GddEllipseAxis,
@@ -8242,6 +8313,80 @@ impl GraphiteDocumentItem {
             div()
                 .debug_selector(move || selector.into())
                 .child(DropdownMenu::new(selector, label, menu)),
+        )
+    }
+
+    fn render_combine_vec2_inputs(
+        &self,
+        form: &NodeCopyForm,
+        node: &GddGraphNode,
+        working: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        v_flex().gap_2().children(
+            [
+                (
+                    XY::X,
+                    "X",
+                    "GRAPHITE-GDD-COMBINE-X",
+                    "GRAPHITE-GDD-APPLY-COMBINE-X",
+                    "GRAPHITE-GDD-EXPOSE-COMBINE-X",
+                ),
+                (
+                    XY::Y,
+                    "Y",
+                    "GRAPHITE-GDD-COMBINE-Y",
+                    "GRAPHITE-GDD-APPLY-COMBINE-Y",
+                    "GRAPHITE-GDD-EXPOSE-COMBINE-Y",
+                ),
+            ]
+            .into_iter()
+            .zip(&form.combine_vec2_components)
+            .filter_map(|((axis, label, field_id, apply_id, exposure_id), field)| {
+                let input = node.combine_vec2_input(axis)?;
+                let exposure_label = if input.exposed {
+                    format!("Hide {label} Port")
+                } else {
+                    format!("Expose {label} Port")
+                };
+                Some(
+                    v_flex()
+                        .gap_1()
+                        .child(Label::new(label))
+                        .when(!working || input.exposed, |row| {
+                            row.child(Label::new(input.value.to_string()))
+                        })
+                        .when(working && !input.exposed, |row| {
+                            row.child(
+                                div()
+                                    .id(field_id)
+                                    .aria_label(label)
+                                    .debug_selector(move || field_id.into())
+                                    .child(field.clone()),
+                            )
+                            .child(
+                                div().debug_selector(move || apply_id.into()).child(
+                                    Button::new(apply_id, format!("Apply {label}"))
+                                        .disabled(self.copy_task.is_some())
+                                        .on_click(cx.listener(move |item, _, window, cx| {
+                                            item.change_combine_vec2_input(axis, false, window, cx);
+                                        })),
+                                ),
+                            )
+                        })
+                        .when(working, |row| {
+                            row.child(
+                                div().debug_selector(move || exposure_id.into()).child(
+                                    Button::new(exposure_id, exposure_label)
+                                        .disabled(self.copy_task.is_some())
+                                        .on_click(cx.listener(move |item, _, window, cx| {
+                                            item.change_combine_vec2_input(axis, true, window, cx);
+                                        })),
+                                ),
+                            )
+                        }),
+                )
+            }),
         )
     }
 
@@ -9919,6 +10064,9 @@ impl GraphiteDocumentItem {
                                             )
                                     })))
                             })
+                            .when([XY::X, XY::Y].into_iter().any(|axis| selected.combine_vec2_input(axis).is_some()), |panel| {
+                                panel.child(self.render_combine_vec2_inputs(form, selected, working, cx))
+                            })
                             .when(selected.artboard_geometry().is_some(), |panel| {
                                 panel.child(self.render_artboard_geometry(form, working, cx))
                             })
@@ -10438,6 +10586,7 @@ impl GraphiteDocumentItem {
                             NodeCopyChange::NumericInput(_)
                             | NodeCopyChange::BooleanInput(_)
                             | NodeCopyChange::AxisInput(_)
+                            | NodeCopyChange::CombineVec2Input(_, _)
                             | NodeCopyChange::ArtboardGeometry(_)
                             | NodeCopyChange::FillColor(_)
                             | NodeCopyChange::ArtworkFill(_)
@@ -21776,6 +21925,148 @@ mod tests {
         assert!(
             matches!(reopened.preview_graph_numeric_output(node).await, Ok(GddNumericValue::Number(value)) if value == radians)
         );
+        assert_eq!(
+            filesystem.load_bytes(&path).await.expect("original ZIP"),
+            original
+        );
+    }
+
+    #[gpui::test]
+    async fn at_gra_node_133_workspace_edits_combine_vec2_components(cx: &mut TestAppContext) {
+        use graphite_document_graph_storage::NoMetadata;
+        use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::resolve_proto_node_type;
+        use graphite_graph_craft::document::{NodeId, NodeInput, NodeNetwork, value::TaggedValue};
+        use graphite_resource::ResourceRegistry;
+        use graphite_std::math_nodes::combine_vec_2;
+
+        let node_id = NodeId(7);
+        let node = resolve_proto_node_type(combine_vec_2::IDENTIFIER)
+            .expect("pinned Combine Vec2")
+            .node_template_input_override([
+                None,
+                Some(NodeInput::value(TaggedValue::Number(3.), true)),
+                Some(NodeInput::value(TaggedValue::Number(-4.), false)),
+            ])
+            .into_parts()
+            .0;
+        let graph = NodeNetwork {
+            nodes: [(node_id, node)].into_iter().collect(),
+            exports: vec![NodeInput::node(node_id, 0)],
+            ..Default::default()
+        };
+        let mut owner = GddV1::create_in(
+            AnyContainer::Memory(MemoryBackend::new()),
+            GddV1Layout,
+            Default::default(),
+            632,
+            "Pinned Graphite".into(),
+            "Pinned library".into(),
+        )
+        .expect("saved source vector graph");
+        let resources = HashMapResourceStorage::new();
+        owner
+            .commit_from_runtime(&graph, &NoMetadata, &ResourceRegistry::new(), &resources)
+            .expect("save exact Combine Vec2 graph");
+        let original = owner
+            .export_to_bytes(
+                ExportFormat::Zip,
+                ExportOptions::default(),
+                &resources,
+                None,
+            )
+            .await
+            .expect("original ZIP");
+        let (workspace, window) = native_workspace(cx).await;
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let path = PathBuf::from("/project/combine-vec2.gdd.zip");
+        filesystem
+            .write(&path, &original)
+            .await
+            .expect("original file");
+        let item = workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(path.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open Combine Vec2")
+            .downcast::<GraphiteDocumentItem>()
+            .expect("native Inspector");
+        choose_copy_node(window, "GRAPHITE-GDD-NODE-COPY-ITEM-0");
+        let preview = |window: &mut gpui::VisualTestContext, components, exposure| {
+            click(window, "GRAPHITE-GDD-PREVIEW-NUMERIC");
+            item.read_with(window, |item, _| {
+                let NodeCopyPanel::Ready(form) = &item.node_copy else { panic!("vector Inspector") };
+                let node = form.selected_node().expect("addressed Combine Vec2");
+                let actual = [XY::X, XY::Y].map(|axis| node.combine_vec2_input(axis).expect("scalar component"));
+                assert_eq!(actual.map(|input| input.value), components);
+                assert_eq!(actual.map(|input| input.exposed), exposure);
+                assert!(matches!(form.output_preview, NodeOutputPreview::Ready(GddNumericValue::Vector(result)) if result == components));
+                node.storage_id()
+            })
+        };
+        let address = preview(window, [3., -4.], [true, false]);
+        assert!(!item.read_with(window, |item, cx| item.is_dirty(cx)));
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        click(window, "GRAPHITE-GDD-EXPOSE-COMBINE-X");
+        assert_eq!(preview(window, [3., -4.], [false, false]), address);
+        let apply = |window: &mut gpui::VisualTestContext, field, button, draft: &str| {
+            click(window, field);
+            window.dispatch_action(editor::actions::SelectAll);
+            window.simulate_input(draft);
+            window.run_until_parked();
+            paint(window);
+            click(window, button);
+        };
+        apply(
+            window,
+            "GRAPHITE-GDD-COMBINE-X",
+            "GRAPHITE-GDD-APPLY-COMBINE-X",
+            "8.5",
+        );
+        assert_eq!(preview(window, [8.5, -4.], [false, false]), address);
+        let revision = item.read_with(window, |item, cx| item.model.read(cx).revision.clone());
+        apply(
+            window,
+            "GRAPHITE-GDD-COMBINE-Y",
+            "GRAPHITE-GDD-APPLY-COMBINE-Y",
+            "NaN",
+        );
+        item.read_with(window, |item, cx| {
+            assert!(Arc::ptr_eq(&revision, &item.model.read(cx).revision));
+            assert!(matches!(item.copy_feedback.as_ref(), Some((message, Color::Error)) if message.as_ref() == GddArchiveError::InvalidCombineVec2Number.to_string()));
+        });
+        apply(
+            window,
+            "GRAPHITE-GDD-COMBINE-Y",
+            "GRAPHITE-GDD-APPLY-COMBINE-Y",
+            "-2.25",
+        );
+        assert_eq!(preview(window, [8.5, -2.25], [false, false]), address);
+        click(window, "GRAPHITE-GDD-UNDO");
+        assert_eq!(preview(window, [8.5, -4.], [false, false]), address);
+        click(window, "GRAPHITE-GDD-REDO");
+        assert_eq!(preview(window, [8.5, -2.25], [false, false]), address);
+        click(window, "GRAPHITE-GDD-EXPOSE-COMBINE-Y");
+        assert_eq!(preview(window, [8.5, -2.25], [false, true]), address);
+        let destination = PathBuf::from("/project/edited-vec2.gdd");
+        click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+        window.simulate_new_path_selection(|_| Some(destination.clone()));
+        window.run_until_parked();
+        let saved = read_graphite_folder(filesystem.as_ref(), &destination)
+            .await
+            .expect("reopened combined components");
+        let nodes = saved.graph_nodes().await.expect("saved graph nodes");
+        let node = nodes
+            .iter()
+            .find(|node| node.storage_id() == address)
+            .expect("same Combine Vec2");
+        assert!(node.combine_vec2_input(XY::Y).expect("Y literal").exposed);
+        assert!(matches!(
+            saved.preview_graph_numeric_output(node).await,
+            Ok(GddNumericValue::Vector([8.5, -2.25]))
+        ));
         assert_eq!(
             filesystem.load_bytes(&path).await.expect("original ZIP"),
             original

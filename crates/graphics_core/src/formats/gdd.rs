@@ -270,6 +270,12 @@ pub enum GddArchiveError {
     InvalidPinnedNodeMove,
     #[error("The selected Graphite node has no supported numeric input.")]
     UnsupportedGraphNumericInput,
+    #[error("Select a literal Number input on the pinned Combine Vec2 node.")]
+    UnsupportedCombineVec2Input,
+    #[error("Hide the Graphite component port before editing its literal.")]
+    ExposedCombineVec2Input,
+    #[error("Enter a finite number for the Graphite component.")]
+    InvalidCombineVec2Number,
     #[error("Hide the Graphite Value port before editing its literal.")]
     ExposedGraphNumericInput,
     #[error("Enter a finite number for the Graphite Value input.")]
@@ -1189,6 +1195,7 @@ pub struct GddGraphNode {
     numeric_input: Option<GddNumericInput>,
     boolean_input: Option<GddGraphBooleanInput>,
     axis_input: Option<XY>,
+    combine_vec2_inputs: [Option<GddCombineVec2Input>; 2],
     artwork_text: Option<String>,
     artwork_text_layout: Option<GddArtworkTextLayout>,
     artwork_font: Option<GddArtworkFont>,
@@ -1238,6 +1245,18 @@ pub struct GddGraphBooleanInput {
     index: usize,
     pub name: &'static str,
     pub value: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct GddCombineVec2Input {
+    pub value: f64,
+    pub exposed: bool,
+}
+
+impl GddCombineVec2Input {
+    fn same_input(self, other: Self) -> bool {
+        self.value.to_bits() == other.value.to_bits() && self.exposed == other.exposed
+    }
 }
 
 #[derive(Clone)]
@@ -1621,6 +1640,14 @@ impl GddGraphNode {
         self.axis_input
     }
 
+    pub fn combine_vec2_input(&self, axis: XY) -> Option<GddCombineVec2Input> {
+        let [x, y] = self.combine_vec2_inputs;
+        match axis {
+            XY::X => x,
+            XY::Y => y,
+        }
+    }
+
     pub fn artboard_geometry(&self) -> Option<GddArtboardGeometry> {
         self.artboard_geometry
     }
@@ -1981,6 +2008,7 @@ impl InspectedGddV1 {
                     numeric_input: None,
                     boolean_input: None,
                     axis_input: None,
+                    combine_vec2_inputs: [None; 2],
                     artwork_text: None,
                     artwork_text_layout: None,
                     artwork_font: None,
@@ -2202,6 +2230,8 @@ impl InspectedGddV1 {
             {
                 node.boolean_input = graph_boolean_literal(document);
                 node.axis_input = graph_axis_literal(document);
+                node.combine_vec2_inputs =
+                    [XY::X, XY::Y].map(|axis| combine_vec2_literal(document, axis));
             }
             if path.is_empty()
                 && let Some(document) = interface.document_node(&node.local_id, path)
@@ -7443,6 +7473,54 @@ impl InspectedGddV1 {
         Ok(copy)
     }
 
+    pub async fn set_combine_vec2_input_in_copy(
+        &self,
+        node: &GddGraphNode,
+        axis: XY,
+        requested: GddCombineVec2Input,
+        budget: GddArchiveBudget,
+    ) -> Result<Self, GddArchiveError> {
+        self.check_node_edit_target(node)?;
+        let previous = node
+            .combine_vec2_input(axis)
+            .ok_or(GddArchiveError::UnsupportedCombineVec2Input)?;
+        if !requested.value.is_finite() {
+            return Err(GddArchiveError::InvalidCombineVec2Number);
+        }
+        if previous.same_input(requested) {
+            return Err(GddArchiveError::UnchangedGraphInput);
+        }
+        if (previous.exposed || requested.exposed)
+            && previous.value.to_bits() != requested.value.to_bits()
+        {
+            return Err(GddArchiveError::ExposedCombineVec2Input);
+        }
+        let path = &node.network_path;
+        let mut interface = self.runtime_graph().await?.into_interface()?;
+        let stored_input = |interface: &NodeNetworkInterface| {
+            interface
+                .document_node(&node.local_id, path)
+                .and_then(|document| combine_vec2_literal(document, axis))
+        };
+        if !stored_input(&interface).is_some_and(|actual| actual.same_input(previous)) {
+            return Err(GddArchiveError::UnsupportedCombineVec2Input);
+        }
+        let index = combine_vec2_input_index(axis);
+        interface.set_input(
+            &InputConnector::node_at_index(node.local_id, index),
+            NodeInput::value(TaggedValue::Number(requested.value), requested.exposed),
+            path,
+        );
+        let copy = self
+            .finish_graph_input(node, interface, index, None, budget)
+            .await?;
+        let saved = copy.runtime_graph().await?.into_interface()?;
+        if !stored_input(&saved).is_some_and(|actual| actual.same_input(requested)) {
+            return Err(GddArchiveError::IncompleteGraphNodeEdit);
+        }
+        Ok(copy)
+    }
+
     pub async fn set_artboard_geometry_in_copy(
         &self,
         node: &GddGraphNode,
@@ -11565,6 +11643,41 @@ fn graph_axis_literal(document: &DocumentNode) -> Option<XY> {
     };
     match **tagged_value {
         TaggedValue::XY(axis) => Some(axis),
+        _ => None,
+    }
+}
+
+fn combine_vec2_input_index(axis: XY) -> usize {
+    match axis {
+        XY::X => combine_vec_2::XInput::INDEX,
+        XY::Y => combine_vec_2::YInput::INDEX,
+    }
+}
+
+fn combine_vec2_literal(document: &DocumentNode, axis: XY) -> Option<GddCombineVec2Input> {
+    if !matches!(&document.implementation, DocumentNodeImplementation::ProtoNode(identifier)
+        if identifier == &combine_vec_2::IDENTIFIER)
+    {
+        return None;
+    }
+    let inputs = numeric_preview_inputs(document)?;
+    if !matches!(inputs.first(), Some(NodeInput::Value { tagged_value, .. })
+        if matches!(**tagged_value, TaggedValue::None))
+    {
+        return None;
+    }
+    let NodeInput::Value {
+        tagged_value,
+        exposed,
+    } = inputs.get(combine_vec2_input_index(axis))?
+    else {
+        return None;
+    };
+    match **tagged_value {
+        TaggedValue::Number(value) => Some(GddCombineVec2Input {
+            value,
+            exposed: *exposed,
+        }),
         _ => None,
     }
 }
@@ -19525,6 +19638,43 @@ mod tests {
                 .await
                 .expect("reopen typed graph");
             let nodes = saved.graph_nodes().await.expect("saved nodes");
+            let scalar = nodes
+                .iter()
+                .find(|node| node.local_id == NodeId(1))
+                .expect("scalar Combine Vec2");
+            assert!(matches!(
+                saved
+                    .set_combine_vec2_input_in_copy(
+                        scalar,
+                        XY::X,
+                        GddCombineVec2Input {
+                            value: 7.,
+                            exposed: false
+                        },
+                        budget(),
+                    )
+                    .await,
+                Err(GddArchiveError::ExposedCombineVec2Input)
+            ));
+            let mapped = nodes
+                .iter()
+                .find(|node| node.local_id == NodeId(9))
+                .expect("mapped Combine Vec2");
+            assert!(mapped.combine_vec2_input(XY::X).is_none());
+            assert!(matches!(
+                saved
+                    .set_combine_vec2_input_in_copy(
+                        mapped,
+                        XY::X,
+                        GddCombineVec2Input {
+                            value: 7.,
+                            exposed: false
+                        },
+                        budget(),
+                    )
+                    .await,
+                Err(GddArchiveError::UnsupportedCombineVec2Input)
+            ));
             for node in &nodes {
                 let value = saved.preview_graph_numeric_output(node).await;
                 let expected = match node.local_id {
