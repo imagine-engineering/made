@@ -85,8 +85,8 @@ use graphite_math_nodes::{
 };
 use graphite_raster_nodes::{
     adjustments::{
-        RedGreenBlueAlpha, exposure, extract_channel, gamma_correction, invert, make_opaque,
-        posterize, threshold,
+        RedGreenBlueAlpha, brightness_contrast, exposure, extract_channel, gamma_correction,
+        invert, make_opaque, posterize, threshold, vibrance,
     },
     std_nodes::{combine_channels, empty_image},
 };
@@ -11532,10 +11532,12 @@ fn is_saved_raster_adjustment(identifier: &ProtoNodeIdentifier) -> bool {
     [
         invert::IDENTIFIER,
         make_opaque::IDENTIFIER,
+        brightness_contrast::IDENTIFIER,
         exposure::IDENTIFIER,
         gamma_correction::IDENTIFIER,
         posterize::IDENTIFIER,
         threshold::IDENTIFIER,
+        vibrance::IDENTIFIER,
     ]
     .contains(identifier)
 }
@@ -11572,6 +11574,9 @@ fn valid_saved_raster_adjustment_parameters(
         TaggedValue::Number(value) if (*value as f32).is_finite() => Some(*value),
         _ => None,
     };
+    let in_range = |input, minimum, maximum| {
+        number(input).is_some_and(|value| (minimum..=maximum).contains(&value))
+    };
     match parameters {
         [] => identifier == &invert::IDENTIFIER || identifier == &make_opaque::IDENTIFIER,
         [levels] if identifier == &posterize::IDENTIFIER => {
@@ -11583,7 +11588,18 @@ fn valid_saved_raster_adjustment_parameters(
         }
         [minimum, maximum] if identifier == &threshold::IDENTIFIER => [minimum, maximum]
             .into_iter()
-            .all(|input| number(input).is_some_and(|value| (0. ..=100.).contains(&value))),
+            .all(|input| in_range(input, 0., 100.)),
+        [vibrance, saturation] if identifier == &vibrance::IDENTIFIER => [vibrance, saturation]
+            .into_iter()
+            .all(|input| in_range(input, -100., 100.)),
+        [brightness, contrast, classic, pivot]
+            if identifier == &brightness_contrast::IDENTIFIER =>
+        {
+            in_range(brightness, -150., 150.)
+                && in_range(contrast, -100., 100.)
+                && matches!(classic.as_value(), Some(TaggedValue::Bool(_)))
+                && number(pivot).is_some()
+        }
         [exposure, offset, gamma] if identifier == &exposure::IDENTIFIER => {
             number(exposure).is_some_and(|stops| 2_f32.powf(stops as f32).is_finite())
                 && number(offset).is_some()
@@ -17329,6 +17345,49 @@ mod tests {
 
     #[test]
     fn at_gra_node_148_149_155_157_renders_saved_color_adjustment_parameters() {
+        assert_saved_raster_adjustment_parameters([
+            (
+                exposure::IDENTIFIER,
+                vec![
+                    TaggedValue::Number(1.5),
+                    TaggedValue::Number(-0.02),
+                    TaggedValue::Number(0.85),
+                ],
+            ),
+            (
+                gamma_correction::IDENTIFIER,
+                vec![TaggedValue::Number(1.25), TaggedValue::Bool(true)],
+            ),
+            (posterize::IDENTIFIER, vec![TaggedValue::Integer(3)]),
+            (
+                threshold::IDENTIFIER,
+                vec![TaggedValue::Number(10.), TaggedValue::Number(55.)],
+            ),
+        ]);
+    }
+
+    #[test]
+    fn at_gra_node_145_158_renders_saved_brightness_contrast_and_vibrance() {
+        assert_saved_raster_adjustment_parameters([
+            (
+                brightness_contrast::IDENTIFIER,
+                vec![
+                    TaggedValue::Number(30.),
+                    TaggedValue::Number(-20.),
+                    TaggedValue::Bool(true),
+                    TaggedValue::Number(150.),
+                ],
+            ),
+            (
+                vibrance::IDENTIFIER,
+                vec![TaggedValue::Number(36.), TaggedValue::Number(-23.)],
+            ),
+        ]);
+    }
+
+    fn assert_saved_raster_adjustment_parameters(
+        cases: impl IntoIterator<Item = (ProtoNodeIdentifier, Vec<TaggedValue>)>,
+    ) {
         use graphite_resource::ResourceRegistry;
 
         futures::executor::block_on(async {
@@ -17343,25 +17402,7 @@ mod tests {
                 max_viewport_pixels: 64,
                 max_output_bytes: 64 * 1024,
             };
-            for (identifier, parameters) in [
-                (
-                    exposure::IDENTIFIER,
-                    vec![
-                        TaggedValue::Number(1.5),
-                        TaggedValue::Number(-0.02),
-                        TaggedValue::Number(0.85),
-                    ],
-                ),
-                (
-                    gamma_correction::IDENTIFIER,
-                    vec![TaggedValue::Number(1.25), TaggedValue::Bool(true)],
-                ),
-                (posterize::IDENTIFIER, vec![TaggedValue::Integer(3)]),
-                (
-                    threshold::IDENTIFIER,
-                    vec![TaggedValue::Number(10.), TaggedValue::Number(55.)],
-                ),
-            ] {
+            for (identifier, parameters) in cases {
                 let definition =
                     resolve_proto_node_type(identifier).expect("original color adjustment");
                 for parameters in [Vec::new(), parameters] {

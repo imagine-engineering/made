@@ -1329,7 +1329,7 @@ struct NodeCopyForm {
     ellipse_radii: [Entity<Editor>; 2],
     combine_vec2_components: [Entity<Editor>; 2],
     empty_image_transform: [Entity<Editor>; 3],
-    raster_adjustment_values: [Entity<Editor>; 3],
+    raster_adjustment_values: BTreeMap<usize, Entity<Editor>>,
     layer_opacity: [Entity<Editor>; 2],
     output_preview: NodeOutputPreview,
     document_run: NodeOutputPreview,
@@ -1393,9 +1393,7 @@ impl NodeCopyForm {
             empty_image_transform: std::array::from_fn(|_| {
                 cx.new(|cx| Editor::single_line(window, cx))
             }),
-            raster_adjustment_values: std::array::from_fn(|_| {
-                cx.new(|cx| Editor::single_line(window, cx))
-            }),
+            raster_adjustment_values: BTreeMap::new(),
             layer_opacity: std::array::from_fn(|_| {
                 cx.new(|cx| {
                     let mut editor = Editor::single_line(window, cx);
@@ -1444,7 +1442,7 @@ impl NodeCopyForm {
     }
 
     fn raster_adjustment_field(&self, index: usize) -> Option<&Entity<Editor>> {
-        self.raster_adjustment_values.get(index.checked_sub(1)?)
+        self.raster_adjustment_values.get(&index)
     }
 
     fn reset_artwork_text(&mut self, window: &mut Window, cx: &mut Context<GraphiteDocumentItem>) {
@@ -5598,13 +5596,20 @@ impl GraphiteDocumentItem {
                     });
                 }
             }
+            form.raster_adjustment_values.retain(|index, _| {
+                node.raster_adjustment_inputs().iter().any(|input| {
+                    input.index == *index
+                        && matches!(input.value, GddRasterAdjustmentValue::Scalar(_))
+                })
+            });
             for input in node.raster_adjustment_inputs() {
-                if let GddRasterAdjustmentValue::Scalar(value) = &input.value
-                    && let Some(field) = form.raster_adjustment_field(input.index)
-                {
-                    field.update(cx, |editor, cx| {
-                        editor.set_text(value.to_string(), window, cx)
-                    });
+                if let GddRasterAdjustmentValue::Scalar(value) = &input.value {
+                    form.raster_adjustment_values
+                        .entry(input.index)
+                        .or_insert_with(|| cx.new(|cx| Editor::single_line(window, cx)))
+                        .update(cx, |editor, cx| {
+                            editor.set_text(value.to_string(), window, cx)
+                        });
                 }
             }
             if let Some(radii) = node.ellipse_radii() {
@@ -24134,12 +24139,15 @@ mod tests {
         use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::resolve_proto_node_type;
         use graphite_graph_craft::document::{NodeId, NodeNetwork};
         use graphite_resource::ResourceRegistry;
-        use graphite_std::raster_nodes::adjustments::{gamma_correction, posterize};
+        use graphite_std::raster_nodes::adjustments::{
+            brightness_contrast, gamma_correction, posterize,
+        };
 
         let graph = NodeNetwork {
             nodes: [
                 (NodeId(5), gamma_correction::IDENTIFIER),
                 (NodeId(7), posterize::IDENTIFIER),
+                (NodeId(9), brightness_contrast::IDENTIFIER),
             ]
             .into_iter()
             .map(|(id, identifier)| {
@@ -24201,13 +24209,21 @@ mod tests {
                 .is_none()
         );
         click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
-        let edit_first = |window: &mut gpui::VisualTestContext, value: &str| {
-            click(window, "GRAPHITE-GDD-RASTER-ADJUSTMENT-INPUT-1");
+        let edit_parameter = |window: &mut gpui::VisualTestContext, field, apply, value: &str| {
+            click(window, field);
             window.dispatch_action(editor::actions::SelectAll);
             window.simulate_input(value);
             window.run_until_parked();
             paint(window);
-            click(window, "GRAPHITE-GDD-APPLY-RASTER-ADJUSTMENT-INPUT-1");
+            click(window, apply);
+        };
+        let edit_first = |window: &mut gpui::VisualTestContext, value: &str| {
+            edit_parameter(
+                window,
+                "GRAPHITE-GDD-RASTER-ADJUSTMENT-INPUT-1",
+                "GRAPHITE-GDD-APPLY-RASTER-ADJUSTMENT-INPUT-1",
+                value,
+            )
         };
         let revision = item.read_with(window, |item, cx| item.model.read(cx).revision.clone());
         edit_first(window, "0");
@@ -24243,6 +24259,16 @@ mod tests {
         assert_eq!(integer(window), 4);
         click(window, "GRAPHITE-GDD-REDO");
         assert_eq!(integer(window), 3);
+        click(window, "GRAPHITE-GDD-NODE-COPY-CHOOSE");
+        paint(window);
+        click(window, "GRAPHITE-GDD-NODE-COPY-ITEM-2");
+        click(window, "GRAPHITE-GDD-RASTER-ADJUSTMENT-INPUT-3");
+        edit_parameter(
+            window,
+            "GRAPHITE-GDD-RASTER-ADJUSTMENT-INPUT-4",
+            "GRAPHITE-GDD-APPLY-RASTER-ADJUSTMENT-INPUT-4",
+            "150",
+        );
         let edited_path = PathBuf::from("/project/edited-raster-adjustments.gdd");
         click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
         window.simulate_new_path_selection(|_| Some(edited_path.clone()));
@@ -24251,8 +24277,8 @@ mod tests {
             .await
             .expect("reopen edited adjustments");
         let nodes = saved.graph_nodes().await.expect("saved nodes");
-        let [gamma, posterize] = nodes.as_slice() else {
-            panic!("reopened Gamma Correction and Posterize")
+        let [gamma, posterize, brightness_contrast] = nodes.as_slice() else {
+            panic!("reopened Gamma Correction, Posterize, and Brightness/Contrast")
         };
         let [value, inverse] = gamma.raster_adjustment_inputs() else {
             panic!("reopened gamma and inverse");
@@ -24267,6 +24293,17 @@ mod tests {
         ));
         assert!(matches!(posterize.raster_adjustment_inputs(), [input]
             if matches!(input.value, GddRasterAdjustmentValue::Scalar(GddNumericValue::Integer(3)))));
+        let [_, _, classic, pivot] = brightness_contrast.raster_adjustment_inputs() else {
+            panic!("reopened brightness, contrast, classic mode, and pivot");
+        };
+        assert!(matches!(
+            classic.value,
+            GddRasterAdjustmentValue::Boolean(true)
+        ));
+        assert!(matches!(
+            pivot.value,
+            GddRasterAdjustmentValue::Scalar(GddNumericValue::Number(150.))
+        ));
         assert_eq!(
             filesystem.load_bytes(&path).await.expect("source ZIP"),
             original
