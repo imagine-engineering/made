@@ -83,7 +83,7 @@ use graphite_math_nodes::{
     angle_between, angle_to, combine_vec_2, cross_product, distance, dot_product, magnitude,
     modulo, normalize,
 };
-use graphite_raster_nodes::std_nodes::empty_image;
+use graphite_raster_nodes::std_nodes::{combine_channels, empty_image};
 use graphite_std::{
     Vector,
     application_io::{ExportFormat as SvgExportFormat, RenderConfig},
@@ -1048,6 +1048,7 @@ enum SavedGraphicProfile {
     Rectangle,
     EmptyImage,
     SplitChannels,
+    CombineChannels,
     Text,
     TextOutline,
     Path,
@@ -1611,7 +1612,9 @@ impl GddGraphNode {
             ) if self.is_document_output => LAYER_CONTENT_INPUT,
             (
                 SavedGraphicProfile::Layer(GddGraphLayerPreview::Merge),
-                SavedGraphicProfile::Text | SavedGraphicProfile::EmptyImage,
+                SavedGraphicProfile::Text
+                | SavedGraphicProfile::EmptyImage
+                | SavedGraphicProfile::CombineChannels,
             ) => LAYER_CONTENT_INPUT,
             (
                 target @ (SavedGraphicProfile::Fill
@@ -11138,48 +11141,82 @@ fn validate_saved_raster_work(
     network: &NodeNetwork,
     budget: CpuSvgEvaluationBudget,
 ) -> Result<(), GddArchiveError> {
-    let limit = u64::from(budget.max_viewport_pixels);
-    let mut remaining = limit;
+    let mut remaining = u64::from(budget.max_viewport_pixels);
+    let area = |size: UVec2| u64::from(size.x) * u64::from(size.y);
     for node in network.nodes.values() {
-        if matches!(&node.implementation, DocumentNodeImplementation::ProtoNode(identifier) if identifier == &empty_image::IDENTIFIER)
-        {
-            let size = saved_empty_image_size(node)
-                .ok_or(GddArchiveError::UnsupportedGraphLayerPreview)?;
-            let pixels = u64::from(size.x) * u64::from(size.y);
-            remaining = remaining
-                .checked_sub(pixels)
-                .ok_or(GddArchiveError::GraphLayerPreviewBudget)?;
-        } else if matches!(node.implementation, DocumentNodeImplementation::Network(_))
-            && pinned_split_channels_input(node).is_some()
-        {
-            let [image] = node.inputs.as_slice() else {
-                return Err(GddArchiveError::UnsupportedGraphLayerPreview);
-            };
-            if let NodeInput::Node {
-                node_id,
-                output_index: 0,
-            } = image
+        let pixels = match &node.implementation {
+            DocumentNodeImplementation::ProtoNode(identifier)
+                if identifier == &empty_image::IDENTIFIER =>
             {
-                let source = network
-                    .nodes
-                    .get(node_id)
-                    .ok_or(GddArchiveError::UnsupportedGraphLayerPreview)?;
-                if !matches!(&source.implementation, DocumentNodeImplementation::ProtoNode(identifier) if identifier == &empty_image::IDENTIFIER)
-                {
-                    return Err(GddArchiveError::UnsupportedGraphLayerPreview);
-                }
-                let size = saved_empty_image_size(source)
-                    .ok_or(GddArchiveError::UnsupportedGraphLayerPreview)?;
-                let channel_pixels = (u64::from(size.x) * u64::from(size.y))
-                    .checked_mul(4)
-                    .ok_or(GddArchiveError::GraphLayerPreviewBudget)?;
-                remaining = remaining
-                    .checked_sub(channel_pixels)
-                    .ok_or(GddArchiveError::GraphLayerPreviewBudget)?;
+                area(
+                    saved_empty_image_size(node)
+                        .ok_or(GddArchiveError::UnsupportedGraphLayerPreview)?,
+                )
             }
-        }
+            DocumentNodeImplementation::Network(_) => {
+                let Some(image) = pinned_split_channels_input(node) else {
+                    continue;
+                };
+                let size = bounded_channel_raster_size(network, image)
+                    .ok_or(GddArchiveError::UnsupportedGraphLayerPreview)?;
+                area(size)
+                    .checked_mul(4)
+                    .ok_or(GddArchiveError::GraphLayerPreviewBudget)?
+            }
+            DocumentNodeImplementation::ProtoNode(identifier)
+                if identifier == &combine_channels::IDENTIFIER =>
+            {
+                let [_, channels @ ..] = node.inputs.as_slice() else {
+                    return Err(GddArchiveError::UnsupportedGraphLayerPreview);
+                };
+                let sizes = channels
+                    .iter()
+                    .map(|input| bounded_channel_raster_size(network, input))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or(GddArchiveError::UnsupportedGraphLayerPreview)?;
+                let mut present = sizes.into_iter().filter(|size| size.x != 0 && size.y != 0);
+                if let Some(first) = present.next()
+                    && present.all(|size| size == first)
+                {
+                    area(first)
+                } else {
+                    0
+                }
+            }
+            _ => continue,
+        };
+        remaining = remaining
+            .checked_sub(pixels)
+            .ok_or(GddArchiveError::GraphLayerPreviewBudget)?;
     }
     Ok(())
+}
+
+fn bounded_channel_raster_size(network: &NodeNetwork, input: &NodeInput) -> Option<UVec2> {
+    match input {
+        // The caller admits only the pinned definitions' default, empty CPU raster literals.
+        NodeInput::Value { .. } => Some(UVec2::ZERO),
+        NodeInput::Node {
+            node_id,
+            output_index: 0,
+        } => {
+            let node = network.nodes.get(node_id)?;
+            if matches!(&node.implementation, DocumentNodeImplementation::ProtoNode(identifier) if identifier == &empty_image::IDENTIFIER)
+            {
+                saved_empty_image_size(node)
+            } else {
+                None
+            }
+        }
+        NodeInput::Node {
+            node_id,
+            output_index: 1..=4,
+        } => {
+            let input = pinned_split_channels_input(network.nodes.get(node_id)?)?;
+            bounded_channel_raster_size(network, input)
+        }
+        _ => None,
+    }
 }
 
 fn valid_artwork_text_dimension(size: f64) -> bool {
@@ -11656,6 +11693,32 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
                 resolve_proto_node_type(empty_image::IDENTIFIER)?,
                 node.inputs.iter().enumerate().collect(),
                 SavedGraphicProfile::EmptyImage,
+            )
+        }
+        DocumentNodeImplementation::ProtoNode(identifier)
+            if identifier == &combine_channels::IDENTIFIER =>
+        {
+            let [_, red, green, blue, alpha] = node.inputs.as_slice() else {
+                return None;
+            };
+            let replacements = [red, green, blue, alpha]
+                .into_iter()
+                .enumerate()
+                .filter_map(|(index, input)| {
+                    matches!(
+                        input,
+                        NodeInput::Node {
+                            output_index: 0..=4,
+                            ..
+                        }
+                    )
+                    .then_some((index + 1, input))
+                })
+                .collect();
+            (
+                resolve_proto_node_type(combine_channels::IDENTIFIER)?,
+                replacements,
+                SavedGraphicProfile::CombineChannels,
             )
         }
         DocumentNodeImplementation::ProtoNode(identifier)
@@ -16288,6 +16351,156 @@ mod tests {
             assert_eq!(nested_value.network_id(), nested.id);
             assert_eq!(nested_value.nested_network(), None);
             assert_eq!(original.original_bytes(), bytes.as_ref());
+        });
+    }
+
+    #[test]
+    fn at_gra_node_162_3_renders_saved_channel_recombination() {
+        use graphite_graph_craft::document::value::RenderOutputType;
+        use graphite_resource::ResourceRegistry;
+
+        futures::executor::block_on(async {
+            let [image_id, split_id, combine_id, merge_id, board_id] =
+                [NodeId(5), NodeId(7), NodeId(9), NodeId(11), NodeId(13)];
+            let normalized = |mut template: NodeTemplate| {
+                template.normalize_stored_types();
+                template.into_parts().0
+            };
+            let image = normalized(
+                resolve_proto_node_type(empty_image::IDENTIFIER)
+                    .expect("pinned Empty Image")
+                    .node_template_input_override([
+                        Some(NodeInput::value(
+                            TaggedValue::DAffine2(DAffine2::from_scale(DVec2::new(4., 3.))),
+                            false,
+                        )),
+                        Some(NodeInput::value(
+                            TaggedValue::Color(Color::from_gamma_srgb_channels(0.2, 0.4, 0.6, 0.5)),
+                            false,
+                        )),
+                    ]),
+            );
+            let split = normalized(
+                split_channels_node_definition()
+                    .expect("pinned Split Channels")
+                    .node_template_input_override([Some(NodeInput::node(image_id, 0))]),
+            );
+            let merge = normalized(
+                merge_node_definition()
+                    .expect("pinned Merge")
+                    .node_template_input_override([None, Some(NodeInput::node(combine_id, 0))]),
+            );
+            let board = normalized(
+                artboard_node_definition()
+                    .expect("pinned Artboard")
+                    .node_template_input_override([
+                        None,
+                        Some(NodeInput::node(merge_id, 0)),
+                        None,
+                        Some(NodeInput::value(
+                            TaggedValue::DVec2(DVec2::splat(16.)),
+                            false,
+                        )),
+                    ]),
+            );
+            let resources = HashMapResourceStorage::new();
+            let configuration =
+                canvas_render_configuration(UVec2::splat(16), 1., DAffine2::IDENTITY);
+            let render_budget = CpuSvgEvaluationBudget {
+                max_viewport_pixels: 16 * 16,
+                max_output_bytes: 64 * 1024,
+            };
+            let image_element = |svg: &str| {
+                svg.lines()
+                    .find(|line| line.trim_start().starts_with("<image "))
+                    .map(str::to_owned)
+            };
+            let mut images = BTreeSet::new();
+            for include_alpha in [true, false] {
+                let combine = normalized(
+                    resolve_proto_node_type(combine_channels::IDENTIFIER)
+                        .expect("pinned Combine Channels")
+                        .node_template_input_override([
+                            None,
+                            Some(NodeInput::node(split_id, 1)),
+                            Some(NodeInput::node(split_id, 2)),
+                            Some(NodeInput::node(split_id, 3)),
+                            include_alpha.then(|| NodeInput::node(split_id, 4)),
+                        ]),
+                );
+                let graph = NodeNetwork {
+                    nodes: [
+                        (image_id, image.clone()),
+                        (split_id, split.clone()),
+                        (combine_id, combine),
+                        (merge_id, merge.clone()),
+                        (board_id, board.clone()),
+                    ]
+                    .into_iter()
+                    .collect(),
+                    exports: vec![NodeInput::node(board_id, 0)],
+                    ..Default::default()
+                };
+                let mut owner = document();
+                owner
+                    .commit_from_runtime(&graph, &NoMetadata, &ResourceRegistry::new(), &resources)
+                    .expect("save the exact RGBA wires and retained defaults");
+                let archive: Arc<[u8]> = owner
+                    .export_to_bytes(
+                        ExportFormat::Zip,
+                        ExportOptions::default(),
+                        &resources,
+                        None,
+                    )
+                    .await
+                    .expect("export source graph")
+                    .into();
+                let saved = open_gdd_zip(&archive, budget())
+                    .await
+                    .expect("reopen raster graph");
+                let nodes = saved.graph_nodes().await.expect("saved graph");
+                let board = nodes
+                    .iter()
+                    .find(|node| node.local_id == board_id)
+                    .expect("saved artboard");
+                let actual = saved
+                    .render_document_layer_svg(board, configuration, render_budget)
+                    .await
+                    .expect("render the saved recombination");
+                let expected = evaluate_cpu_svg(&graph, configuration, render_budget, None)
+                    .await
+                    .expect("render the pinned source graph");
+                let RenderOutputType::Svg { svg: actual, .. } = actual.data else {
+                    panic!("saved SVG")
+                };
+                let RenderOutputType::Svg { svg: expected, .. } = expected.data else {
+                    panic!("source SVG")
+                };
+                let actual = image_element(&actual).expect("recombined saved raster");
+                assert_eq!(
+                    actual,
+                    image_element(&expected).expect("recombined source raster")
+                );
+                assert!(
+                    images.insert(actual),
+                    "leaving alpha unconnected gives the pinned opaque default"
+                );
+                if include_alpha {
+                    let configuration =
+                        canvas_render_configuration(UVec2::splat(4), 1., DAffine2::IDENTITY);
+                    let budget = CpuSvgEvaluationBudget {
+                        max_viewport_pixels: 71,
+                        ..render_budget
+                    };
+                    assert!(matches!(
+                        saved
+                            .render_document_layer_svg(board, configuration, budget)
+                            .await,
+                        Err(GddArchiveError::GraphLayerPreviewBudget)
+                    ));
+                }
+                assert_eq!(saved.original_bytes(), archive.as_ref());
+            }
         });
     }
 
