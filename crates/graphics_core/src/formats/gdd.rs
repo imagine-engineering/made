@@ -85,10 +85,11 @@ use graphite_math_nodes::{
 };
 use graphite_raster_nodes::{
     adjustments::{
-        AdjustmentChannel, DesaturateMethod, RedGreenBlue, RedGreenBlueAlpha, RelativeAbsolute,
-        SelectiveColorChoice, TonalRange, black_and_white, brightness_contrast, channel_mixer,
-        color_balance, desaturate, exposure, extract_channel, gamma_correction, invert, levels,
-        make_opaque, posterize, selective_color, threshold, vibrance,
+        AdjustmentChannel, DesaturateMethod, HueSaturationRange, RedGreenBlue, RedGreenBlueAlpha,
+        RelativeAbsolute, SelectiveColorChoice, TonalRange, black_and_white, brightness_contrast,
+        channel_mixer, color_balance, desaturate, exposure, extract_channel, gamma_correction,
+        hue_saturation, invert, levels, make_opaque, posterize, selective_color, threshold,
+        vibrance,
     },
     blending_nodes::color_overlay,
     std_nodes::{combine_channels, empty_image},
@@ -1328,6 +1329,7 @@ pub enum GddRasterAdjustmentValue {
     SelectiveColorGroup(SelectiveColorChoice),
     SelectiveColorMode(RelativeAbsolute),
     ColorBalanceTone(TonalRange),
+    HueSaturationRange(HueSaturationRange),
 }
 
 impl GddRasterAdjustmentValue {
@@ -1351,6 +1353,7 @@ impl GddRasterAdjustmentValue {
             TaggedValue::SelectiveColorChoice(value) => Some(Self::SelectiveColorGroup(*value)),
             TaggedValue::RelativeAbsolute(value) => Some(Self::SelectiveColorMode(*value)),
             TaggedValue::TonalRange(value) => Some(Self::ColorBalanceTone(*value)),
+            TaggedValue::HueSaturationRange(value) => Some(Self::HueSaturationRange(*value)),
             _ => None,
         }
     }
@@ -1369,6 +1372,7 @@ impl GddRasterAdjustmentValue {
             }
             (Self::SelectiveColorMode(first), Self::SelectiveColorMode(second)) => first == second,
             (Self::ColorBalanceTone(first), Self::ColorBalanceTone(second)) => first == second,
+            (Self::HueSaturationRange(first), Self::HueSaturationRange(second)) => first == second,
             _ => false,
         }
     }
@@ -1948,6 +1952,16 @@ impl GddGraphNode {
         &self.raster_adjustment_inputs
     }
 
+    pub fn hue_saturation_colorized(&self) -> bool {
+        self.raster_adjustment_inputs
+            .iter()
+            .any(|input| matches!(input.value, GddRasterAdjustmentValue::HueSaturationRange(_)))
+            && self.raster_adjustment_inputs.iter().any(|input| {
+                input.index == hue_saturation::ColorizeInput::INDEX
+                    && matches!(input.value, GddRasterAdjustmentValue::Boolean(true))
+            })
+    }
+
     pub fn visible_raster_adjustment_inputs(
         &self,
     ) -> impl Iterator<Item = &GddRasterAdjustmentInput> {
@@ -2074,6 +2088,49 @@ impl GddGraphNode {
                             color_balance::HighlightsCyanRedInput::INDEX,
                             color_balance::HighlightsYellowBlueInput::INDEX,
                         ),
+                    }
+                }
+                GddRasterAdjustmentValue::HueSaturationRange(range) => {
+                    channel_picker = Some(input);
+                    trailing_control = inputs
+                        .iter()
+                        .find(|input| input.index == hue_saturation::ColorizeInput::INDEX);
+                    if self.hue_saturation_colorized() {
+                        (
+                            hue_saturation::ColorizeHueInput::INDEX,
+                            hue_saturation::ColorizeLightnessInput::INDEX,
+                        )
+                    } else {
+                        match range {
+                            HueSaturationRange::Master => (
+                                hue_saturation::HueInput::INDEX,
+                                hue_saturation::LightnessInput::INDEX,
+                            ),
+                            HueSaturationRange::Reds => (
+                                hue_saturation::RedsHueInput::INDEX,
+                                hue_saturation::RedsFalloffEndInput::INDEX,
+                            ),
+                            HueSaturationRange::Yellows => (
+                                hue_saturation::YellowsHueInput::INDEX,
+                                hue_saturation::YellowsFalloffEndInput::INDEX,
+                            ),
+                            HueSaturationRange::Greens => (
+                                hue_saturation::GreensHueInput::INDEX,
+                                hue_saturation::GreensFalloffEndInput::INDEX,
+                            ),
+                            HueSaturationRange::Cyans => (
+                                hue_saturation::CyansHueInput::INDEX,
+                                hue_saturation::CyansFalloffEndInput::INDEX,
+                            ),
+                            HueSaturationRange::Blues => (
+                                hue_saturation::BluesHueInput::INDEX,
+                                hue_saturation::BluesFalloffEndInput::INDEX,
+                            ),
+                            HueSaturationRange::Magentas => (
+                                hue_saturation::MagentasHueInput::INDEX,
+                                hue_saturation::MagentasFalloffEndInput::INDEX,
+                            ),
+                        }
                     }
                 }
                 _ => continue,
@@ -8259,6 +8316,10 @@ impl InspectedGddV1 {
             }
             (Boolean(_), Boolean(value)) => TaggedValue::Bool(*value),
             (
+                GddRasterAdjustmentValue::HueSaturationRange(_),
+                GddRasterAdjustmentValue::HueSaturationRange(value),
+            ) => TaggedValue::HueSaturationRange(*value),
+            (
                 GddRasterAdjustmentValue::ColorBalanceTone(_),
                 GddRasterAdjustmentValue::ColorBalanceTone(value),
             ) => TaggedValue::TonalRange(*value),
@@ -11737,6 +11798,7 @@ fn is_saved_raster_adjustment(identifier: &ProtoNodeIdentifier) -> bool {
         desaturate::IDENTIFIER,
         exposure::IDENTIFIER,
         gamma_correction::IDENTIFIER,
+        hue_saturation::IDENTIFIER,
         levels::IDENTIFIER,
         posterize::IDENTIFIER,
         selective_color::IDENTIFIER,
@@ -11837,6 +11899,48 @@ fn valid_saved_raster_adjustment_parameters(
                 && matches!(tone.as_value(), Some(TaggedValue::TonalRange(_)))
                 && adjustments.len() == 9
                 && adjustments.iter().all(|input| in_range(input, -100., 100.))
+        }
+        [
+            hue,
+            saturation,
+            lightness,
+            colorize,
+            colorize_hue,
+            colorize_saturation,
+            colorize_lightness,
+            bands @ ..,
+            range,
+        ] if identifier == &hue_saturation::IDENTIFIER => {
+            let (bands, extra) = bands.as_chunks::<7>();
+            matches!(colorize, NodeInput::Value { exposed: false, .. })
+                && matches!(colorize.as_value(), Some(TaggedValue::Bool(_)))
+                && matches!(range, NodeInput::Value { exposed: false, .. })
+                && matches!(range.as_value(), Some(TaggedValue::HueSaturationRange(_)))
+                && number(hue).is_some()
+                && in_range(saturation, -100., 100.)
+                && in_range(lightness, -100., 100.)
+                && number(colorize_hue).is_some()
+                && in_range(colorize_saturation, 0., 100.)
+                && in_range(colorize_lightness, -100., 100.)
+                && bands.len() == 6
+                && extra.is_empty()
+                && bands.iter().all(
+                    |[
+                        hue,
+                        saturation,
+                        lightness,
+                        falloff_start,
+                        range_start,
+                        range_end,
+                        falloff_end,
+                    ]| {
+                        in_range(saturation, -100., 100.)
+                            && in_range(lightness, -100., 100.)
+                            && [hue, falloff_start, range_start, range_end, falloff_end]
+                                .into_iter()
+                                .all(|input| number(input).is_some())
+                    },
+                )
         }
         [monochrome, weights @ .., channel] if identifier == &channel_mixer::IDENTIFIER => {
             matches!(monochrome, NodeInput::Value { exposed: false, .. })
@@ -17838,6 +17942,57 @@ mod tests {
         assert_saved_raster_adjustment_parameters([
             (color_balance::IDENTIFIER, preserved),
             (color_balance::IDENTIFIER, changed),
+        ]);
+    }
+
+    #[test]
+    fn at_gra_node_151_3_renders_saved_hue_saturation_and_colorize() {
+        let mut ranges = default_raster_adjustment_parameters(hue_saturation::IDENTIFIER);
+        for (index, value) in [
+            (hue_saturation::HueInput::INDEX, TaggedValue::Number(16.)),
+            (
+                hue_saturation::BluesHueInput::INDEX,
+                TaggedValue::Number(-21.),
+            ),
+            (
+                hue_saturation::BluesSaturationInput::INDEX,
+                TaggedValue::Number(15.),
+            ),
+            (
+                hue_saturation::BluesFalloffStartInput::INDEX,
+                TaggedValue::Number(190.),
+            ),
+            (
+                hue_saturation::RangeInput::INDEX,
+                TaggedValue::HueSaturationRange(HueSaturationRange::Blues),
+            ),
+        ] {
+            *ranges.get_mut(index - 1).expect("pinned hue range index") = value;
+        }
+        let mut colorized = ranges.clone();
+        for (index, value) in [
+            (
+                hue_saturation::ColorizeInput::INDEX,
+                TaggedValue::Bool(true),
+            ),
+            (
+                hue_saturation::ColorizeHueInput::INDEX,
+                TaggedValue::Number(65.),
+            ),
+            (
+                hue_saturation::ColorizeSaturationInput::INDEX,
+                TaggedValue::Number(42.),
+            ),
+            (
+                hue_saturation::ColorizeLightnessInput::INDEX,
+                TaggedValue::Number(-6.),
+            ),
+        ] {
+            *colorized.get_mut(index - 1).expect("pinned colorize index") = value;
+        }
+        assert_saved_raster_adjustment_parameters([
+            (hue_saturation::IDENTIFIER, ranges),
+            (hue_saturation::IDENTIFIER, colorized),
         ]);
     }
 

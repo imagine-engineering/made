@@ -51,8 +51,8 @@ use graphite_std::{
     application_io::{ExportFormat as RenderFormat, RenderConfig},
     extract_xy::XY,
     raster_nodes::adjustments::{
-        AdjustmentChannel, DesaturateMethod, RedGreenBlue, RedGreenBlueAlpha, RelativeAbsolute,
-        SelectiveColorChoice, TonalRange,
+        AdjustmentChannel, DesaturateMethod, HueSaturationRange, RedGreenBlue, RedGreenBlueAlpha,
+        RelativeAbsolute, SelectiveColorChoice, TonalRange,
     },
     text_nodes::TextAlign,
     transform::Footprint,
@@ -5623,6 +5623,7 @@ impl GraphiteDocumentItem {
                     | GddRasterAdjustmentValue::SelectiveColorGroup(_)
                     | GddRasterAdjustmentValue::SelectiveColorMode(_)
                     | GddRasterAdjustmentValue::ColorBalanceTone(_)
+                    | GddRasterAdjustmentValue::HueSaturationRange(_)
                     | GddRasterAdjustmentValue::LevelsChannel(_) => continue,
                 };
                 form.raster_adjustment_values
@@ -8031,6 +8032,7 @@ impl GraphiteDocumentItem {
             | GddRasterAdjustmentValue::SelectiveColorGroup(_)
             | GddRasterAdjustmentValue::SelectiveColorMode(_)
             | GddRasterAdjustmentValue::ColorBalanceTone(_)
+            | GddRasterAdjustmentValue::HueSaturationRange(_)
             | GddRasterAdjustmentValue::LevelsChannel(_) => {
                 return;
             }
@@ -9163,6 +9165,7 @@ impl GraphiteDocumentItem {
                     | GddRasterAdjustmentValue::MixerChannel(_)
                     | GddRasterAdjustmentValue::SelectiveColorGroup(_)
                     | GddRasterAdjustmentValue::ColorBalanceTone(_)
+                    | GddRasterAdjustmentValue::HueSaturationRange(_)
                     | GddRasterAdjustmentValue::BlendMode(_)
                     | GddRasterAdjustmentValue::DesaturateMethod(_) => {
                         self.render_raster_adjustment_choice(node, input, window, cx)?
@@ -9308,10 +9311,34 @@ impl GraphiteDocumentItem {
                     })
                     .collect(),
             ),
+            GddRasterAdjustmentValue::HueSaturationRange(current) => (
+                "Range",
+                "graphite-gdd-hue-saturation-range",
+                "GRAPHITE-GDD-HUE-SATURATION-RANGE",
+                current.to_string(),
+                HueSaturationRange::list()
+                    .iter()
+                    .map(|group| {
+                        group
+                            .iter()
+                            .map(|(choice, option)| {
+                                (
+                                    SharedString::from(option.label),
+                                    *choice == current,
+                                    GddRasterAdjustmentValue::HueSaturationRange(*choice),
+                                )
+                            })
+                            .collect()
+                    })
+                    .collect(),
+            ),
             _ => return None,
         };
         let item = cx.entity().downgrade();
         let index = input.index;
+        let disabled = self.copy_task.is_some()
+            || (matches!(input.value, GddRasterAdjustmentValue::HueSaturationRange(_))
+                && node.hue_saturation_colorized());
         let menu = ContextMenu::build(window, cx, |mut menu, _, _| {
             for (group_index, group) in choices.into_iter().enumerate() {
                 if group_index > 0 {
@@ -9361,7 +9388,7 @@ impl GraphiteDocumentItem {
                 div().debug_selector(move || selector.into()).child(
                     DropdownMenu::new(id, selected, menu)
                         .aria_label(label)
-                        .disabled(self.copy_task.is_some()),
+                        .disabled(disabled),
                 ),
             ),
         )
@@ -25143,6 +25170,112 @@ mod tests {
                 .map(|input| input.index)
                 .collect::<Vec<_>>(),
             [11, 7, 8, 9, 10],
+        );
+        assert_eq!(
+            filesystem.load_bytes(&path).await.expect("original ZIP"),
+            original
+        );
+    }
+
+    #[gpui::test]
+    async fn at_gra_node_151_workspace_edits_saved_hue_saturation_ranges(cx: &mut TestAppContext) {
+        use graphite_std::raster_nodes::adjustments::hue_saturation;
+
+        let original = raster_adjustment_source_zip(hue_saturation::IDENTIFIER, 648).await;
+        let (workspace, window) = native_workspace(cx).await;
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let path = PathBuf::from("/project/hue-saturation.gdd.zip");
+        filesystem
+            .write(&path, &original)
+            .await
+            .expect("source Hue/Saturation document");
+        workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(path.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open source");
+        choose_copy_node(window, "GRAPHITE-GDD-NODE-COPY-ITEM-0");
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        click(window, "GRAPHITE-GDD-HUE-SATURATION-RANGE");
+        click(window, "GRAPHITE-GDD-HUE-SATURATION-RANGE-BLUES");
+        assert!(
+            window
+                .debug_bounds("GRAPHITE-GDD-RASTER-ADJUSTMENT-INPUT-1")
+                .is_none()
+        );
+        let edit_parameter = |window: &mut gpui::VisualTestContext, field, apply, value: &str| {
+            click(window, field);
+            window.dispatch_action(editor::actions::SelectAll);
+            window.simulate_input(value);
+            window.run_until_parked();
+            paint(window);
+            click(window, apply);
+        };
+        edit_parameter(
+            window,
+            "GRAPHITE-GDD-RASTER-ADJUSTMENT-INPUT-36",
+            "GRAPHITE-GDD-APPLY-RASTER-ADJUSTMENT-INPUT-36",
+            "-21",
+        );
+        click(window, "GRAPHITE-GDD-RASTER-ADJUSTMENT-INPUT-4");
+        assert!(
+            window
+                .debug_bounds("GRAPHITE-GDD-RASTER-ADJUSTMENT-INPUT-36")
+                .is_none()
+        );
+        click(window, "GRAPHITE-GDD-HUE-SATURATION-RANGE");
+        assert!(
+            window
+                .debug_bounds("GRAPHITE-GDD-HUE-SATURATION-RANGE-BLUES")
+                .is_none()
+        );
+        edit_parameter(
+            window,
+            "GRAPHITE-GDD-RASTER-ADJUSTMENT-INPUT-5",
+            "GRAPHITE-GDD-APPLY-RASTER-ADJUSTMENT-INPUT-5",
+            "65",
+        );
+        let edited_path = PathBuf::from("/project/edited-hue-saturation.gdd");
+        click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+        window.simulate_new_path_selection(|_| Some(edited_path.clone()));
+        window.run_until_parked();
+        let saved = read_graphite_folder(filesystem.as_ref(), &edited_path)
+            .await
+            .expect("reopen edited Hue/Saturation");
+        let nodes = saved.graph_nodes().await.expect("saved graph");
+        let [node] = nodes.as_slice() else {
+            panic!("reopened Hue/Saturation");
+        };
+        let parameters = node.raster_adjustment_inputs();
+        assert_eq!(parameters.len(), 50);
+        let find = |index| {
+            &parameters
+                .iter()
+                .find(|input| input.index == index)
+                .expect("saved parameter")
+                .value
+        };
+        assert!(matches!(find(4), GddRasterAdjustmentValue::Boolean(true)));
+        assert!(matches!(
+            find(5),
+            GddRasterAdjustmentValue::Scalar(GddNumericValue::Number(65.))
+        ));
+        assert!(matches!(
+            find(36),
+            GddRasterAdjustmentValue::Scalar(GddNumericValue::Number(-21.))
+        ));
+        assert!(matches!(
+            find(50),
+            GddRasterAdjustmentValue::HueSaturationRange(HueSaturationRange::Blues)
+        ));
+        assert_eq!(
+            node.visible_raster_adjustment_inputs()
+                .map(|input| input.index)
+                .collect::<Vec<_>>(),
+            [50, 5, 6, 7, 4],
         );
         assert_eq!(
             filesystem.load_bytes(&path).await.expect("original ZIP"),
