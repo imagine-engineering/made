@@ -18,8 +18,25 @@ use settings::SettingsStore;
 
 pub(crate) struct CanvasPathTool {
     pub layer_path: Vec<StorageNodeId>,
-    pub selected: Option<ManipulatorPointId>,
+    pub selected: Vec<ManipulatorPointId>,
+    pub selection_press: Option<CanvasPathSelectionPress>,
     pub drag: Option<CanvasPathAnchorDrag>,
+}
+
+impl CanvasPathTool {
+    pub fn selected_point(&self) -> Option<ManipulatorPointId> {
+        let [point] = self.selected.as_slice() else {
+            return None;
+        };
+        Some(*point)
+    }
+}
+
+pub(crate) struct CanvasPathSelectionPress {
+    pub point: ManipulatorPointId,
+    pub pane: gpui::Bounds<gpui::Pixels>,
+    pub start: DVec2,
+    pub cancelled: bool,
 }
 
 pub(crate) enum CanvasPathTarget {
@@ -94,7 +111,7 @@ pub(crate) struct CanvasPathAnchorDrag {
 
 pub(crate) fn paint_canvas_path_anchors(
     anchors: &[(graphite_std::vector::PointId, DVec2)],
-    selected: Option<graphite_std::vector::PointId>,
+    selected: &[ManipulatorPointId],
     offset: DVec2,
     origin: gpui::Point<gpui::Pixels>,
     (outline, active): (gpui::Hsla, gpui::Hsla),
@@ -104,7 +121,7 @@ pub(crate) fn paint_canvas_path_anchors(
 
     let marker_size = px(graphite_editor::consts::MANIPULATOR_GROUP_MARKER_SIZE as f32);
     for &(anchor, position) in anchors {
-        let selected = Some(anchor) == selected;
+        let selected = selected.contains(&ManipulatorPointId::Anchor(anchor));
         let position = if selected {
             position + offset
         } else {
@@ -124,7 +141,7 @@ pub(crate) fn paint_canvas_path_anchors(
 
 pub(crate) fn paint_canvas_path_handles(
     handles: &[GddCanvasPathHandleMarker],
-    selected: Option<ManipulatorPointId>,
+    selected: &[ManipulatorPointId],
     origin: gpui::Point<gpui::Pixels>,
     (outline, active): (gpui::Hsla, gpui::Hsla),
     window: &mut Window,
@@ -155,7 +172,7 @@ pub(crate) fn paint_canvas_path_handles(
         window.paint_quad(
             fill(
                 Bounds::centered_at(pixel(handle.position), size(diameter, diameter)),
-                if selected == Some(handle.point) {
+                if selected.contains(&handle.point) {
                     active
                 } else {
                     outline
