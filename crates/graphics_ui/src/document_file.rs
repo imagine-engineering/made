@@ -32,8 +32,8 @@ use graphics_core::formats::{
         GddNoisePatternChoice, GddNumericGraphEvaluator, GddNumericImportKind, GddNumericValue,
         GddPinnedNodeMove, GddRasterAdjustmentInput, GddRasterAdjustmentValue, GddRecoverySource,
         GddRootLayer, GddRootLayerChange, GddSavedView, GddSplitVec2Input, ImportOrExport,
-        InspectedGddV1, StorageNodeId, create_gdd_folder, inspect_gdd_folder_files,
-        open_gdd_archive,
+        InspectedGddV1, StorageNodeId, create_gdd_folder, create_gdd_folder_from_image,
+        inspect_gdd_folder_files, open_gdd_archive,
     },
     legacy::{LegacyDocumentSchema, PreservedLegacyDocument, inspect_legacy_document},
 };
@@ -92,6 +92,8 @@ actions!(
         OpenGraphiteFolder,
         /// Creates a new local Graphite GDD folder.
         NewGraphiteFolder,
+        /// Creates a Graphite document with an embedded image at the origin.
+        NewGraphiteFolderFromImage,
         /// Cancels the current Artboard Canvas pan.
         CancelArtboardCanvasPan,
         /// Cancels the current Artboard gesture on the Canvas.
@@ -115,6 +117,9 @@ pub(crate) fn init(cx: &mut App) {
         });
         workspace.register_action(|workspace, _: &NewGraphiteFolder, window, cx| {
             new_graphite_folder(workspace, window, cx);
+        });
+        workspace.register_action(|workspace, _: &NewGraphiteFolderFromImage, window, cx| {
+            new_graphite_folder_from_image(workspace, window, cx);
         });
     })
     .detach();
@@ -523,7 +528,9 @@ fn open_graphite_folder(
             })
             .await
             .with_context(|| format!("Opening Graphite folder {}", path.display()))?;
-        open_folder_item(workspace, &project, &path, contents, cx).await
+        open_folder_item(workspace, &project, &path, contents, cx)
+            .await
+            .map(|_| ())
     })
     .detach_and_prompt_err("Could not open Graphite folder", window, cx, |_, _, _| None);
 }
@@ -574,6 +581,7 @@ fn new_graphite_folder(
             .with_context(|| format!("Creating Graphite folder {}", path.display()))?;
         open_folder_item(workspace, &project, path, contents, cx)
             .await
+            .map(|_| ())
             .with_context(|| {
                 format!(
                     "The Graphite folder was created at {}. Opening it failed",
@@ -584,13 +592,108 @@ fn new_graphite_folder(
     .detach_and_prompt_err("New Graphite folder", window, cx, |_, _, _| None);
 }
 
+fn new_graphite_folder_from_image(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let project = workspace.project().clone();
+    let model = project.read(cx);
+    let filesystem = model.fs().clone();
+    let selection = model.is_local().then(|| {
+        cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Open Image as Graphite".into()),
+        })
+    });
+    cx.spawn_in(window, async move |workspace, cx| {
+        let Some(paths) = selection
+            .context("Open a Graphite image from a local workspace.")?
+            .await??
+        else {
+            return Ok(());
+        };
+        let [path] = paths.as_slice() else {
+            anyhow::bail!("Choose one image file.");
+        };
+        let path = path.clone();
+        let suggested_name = path
+            .file_stem()
+            .context("The image file has no name.")?
+            .to_string_lossy()
+            .into_owned();
+        let (document_id, peer_id) = uuid::Uuid::new_v4().as_u64_pair();
+        let (contents, files) = cx
+            .background_spawn({
+                let filesystem = filesystem.clone();
+                let name = suggested_name.clone();
+                async move {
+                    let limit = usize::try_from(ARCHIVE_BUDGET.max_entry_bytes)?;
+                    let bytes =
+                        read_approved_resource_file(filesystem.as_ref(), &path, limit).await?;
+                    let contents = futures::executor::block_on(create_gdd_folder_from_image(
+                        document_id,
+                        peer_id,
+                        "Made".into(),
+                        Some(name),
+                        bytes.into(),
+                        SAVED_SCENE_PIXEL_BUDGET,
+                        ARCHIVE_BUDGET,
+                    ))?;
+                    let files = contents.folder_files()?;
+                    anyhow::Ok((contents, files))
+                }
+            })
+            .await?;
+        let prompt = workspace.update_in(cx, |workspace, window, cx| {
+            ensure!(
+                workspace.project() == &project,
+                "The Graphite workspace has changed."
+            );
+            Ok::<_, anyhow::Error>(workspace.prompt_for_new_path(
+                DirectoryLister::Local(project.clone(), filesystem.clone()),
+                Some(format!("{suggested_name}.gdd")),
+                window,
+                cx,
+            ))
+        })??;
+        let Some(paths) = prompt.await? else {
+            return Ok(());
+        };
+        let [destination] = paths.as_slice() else {
+            anyhow::bail!("Choose one Graphite folder.");
+        };
+        ensure!(
+            workspace.read_with(cx, |workspace, _| workspace.project() == &project)?,
+            "The Graphite workspace has changed."
+        );
+        filesystem
+            .create_new_directory_atomically(destination.clone(), files)
+            .await
+            .with_context(|| format!("Creating Graphite folder {}", destination.display()))?;
+        let item = open_folder_item(workspace, &project, destination, contents, cx)
+            .await
+            .with_context(|| {
+                format!(
+                    "The Graphite folder was created at {}. Opening it failed",
+                    destination.display()
+                )
+            })?;
+        item.update_in(cx, |item, window, cx| item.open_scene_canvas(window, cx))?;
+        Ok(())
+    })
+    .detach_and_prompt_err("New Graphite folder from image", window, cx, |_, _, _| None);
+}
+
 async fn open_folder_item(
     workspace: WeakEntity<Workspace>,
     project: &Entity<Project>,
     path: &Path,
     contents: InspectedGddV1,
     cx: &mut AsyncWindowContext,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Entity<GraphiteDocumentItem>> {
     let name = path
         .file_name()
         .context("Graphite folder has no name")?
@@ -626,7 +729,7 @@ async fn open_folder_item(
             grid_visible: None,
             grid_options_edited: false,
         });
-        workspace.open_project_item::<GraphiteDocumentItem>(
+        let item = workspace.open_project_item::<GraphiteDocumentItem>(
             workspace.active_pane().clone(),
             model,
             true,
@@ -636,7 +739,7 @@ async fn open_folder_item(
             window,
             cx,
         );
-        anyhow::Ok(())
+        anyhow::Ok(item)
     })?
 }
 
@@ -27465,6 +27568,116 @@ mod tests {
         assert_eq!(
             filesystem.load_bytes(&photo).await.expect("dropped source"),
             data
+        );
+    }
+
+    #[gpui::test]
+    async fn at_gra_raster_001_2_opens_an_image_as_a_graphite_document_at_origin(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, window) = native_workspace(cx).await;
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let mut encoded = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut encoded, 2, 2);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .expect("PNG header")
+                .write_image_data(&[
+                    240, 22, 15, 255, 25, 205, 36, 127, 24, 42, 210, 255, 0, 0, 0, 0,
+                ])
+                .expect("distinct RGBA pixels");
+        }
+        let source = PathBuf::from("/project/Origin.png");
+        let destination = PathBuf::from("/project/Origin.gdd");
+        filesystem
+            .write(&source, &encoded)
+            .await
+            .expect("source raster");
+
+        window.dispatch_action(NewGraphiteFolderFromImage);
+        assert!(window.did_prompt_for_paths());
+        window.simulate_path_prompt_response(|_| None);
+        window.run_until_parked();
+        assert!(!window.did_prompt_for_new_path());
+
+        window.dispatch_action(NewGraphiteFolderFromImage);
+        window.simulate_path_prompt_response(|options| {
+            assert!(options.files && !options.directories && !options.multiple);
+            Some(vec![source.clone()])
+        });
+        window.run_until_parked();
+        assert!(window.did_prompt_for_new_path());
+        window.simulate_new_path_selection(|_| None);
+        window.run_until_parked();
+        assert!(
+            filesystem
+                .metadata(&destination)
+                .await
+                .expect("destination absent")
+                .is_none()
+        );
+
+        window.dispatch_action(NewGraphiteFolderFromImage);
+        window.simulate_path_prompt_response(|_| Some(vec![source.clone()]));
+        window.run_until_parked();
+        window.simulate_new_path_selection(|_| Some(destination.clone()));
+        window.run_until_parked();
+        paint(window);
+        let item = workspace.read_with(window, |workspace, cx| {
+            workspace
+                .active_item_as::<GraphiteDocumentItem>(cx)
+                .expect("new Graphite image Canvas")
+        });
+        item.read_with(window, |item, cx| {
+            assert!(!item.is_dirty(cx));
+            let canvas = item.scene_canvas.as_ref().expect("open Canvas");
+            let frame = match &canvas.frame {
+                SavedSceneFrame::Ready(frame) => frame,
+                SavedSceneFrame::Failed(error) => panic!("new Image Canvas: {error}"),
+                _ => panic!("new Image Canvas has no frame"),
+            };
+            let pixels = frame.as_bytes(0).expect("native BGRA").as_chunks::<4>().0;
+            assert!(
+                pixels
+                    .iter()
+                    .any(|[blue, green, red, _]| *red > 190 && *green < 50 && *blue < 50)
+            );
+            assert!(
+                pixels
+                    .iter()
+                    .any(|[blue, green, red, _]| *blue > 170 && *green < 75 && *red < 60)
+            );
+        });
+
+        let saved = read_graphite_folder(filesystem.as_ref(), &destination)
+            .await
+            .expect("read saved Graphite folder");
+        let nodes = saved.graph_nodes().await.expect("saved source graph");
+        let artboards: Vec<_> = nodes
+            .iter()
+            .filter_map(GddGraphNode::artboard_geometry)
+            .collect();
+        let [artboard] = artboards.as_slice() else {
+            panic!("expected a single Artboard");
+        };
+        assert_eq!(artboard.location, DVec2::ZERO);
+        assert_eq!(artboard.dimensions, DVec2::splat(2.));
+        assert!(nodes.iter().any(|node| node.display_name() == "Origin"));
+        assert!(
+            saved
+                .folder_files()
+                .expect("saved resource files")
+                .iter()
+                .any(|(_, bytes)| bytes == &encoded)
+        );
+        assert_eq!(
+            filesystem.load_bytes(&source).await.expect("original PNG"),
+            encoded
         );
     }
 

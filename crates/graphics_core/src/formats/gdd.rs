@@ -8790,16 +8790,18 @@ impl InspectedGddV1 {
         max_image_pixels: u32,
         budget: GddArchiveBudget,
     ) -> Result<(Self, Vec<StorageNodeId>), GddArchiveError> {
-        self.insert_image_in_copy(
-            name,
-            bytes,
-            selection,
-            ImagePlacement::Origin {
-                max_pixels: max_image_pixels,
-            },
-            budget,
-        )
-        .await
+        let (copy, selection, _) = self
+            .insert_image_in_copy(
+                name,
+                bytes,
+                selection,
+                ImagePlacement::Origin {
+                    max_pixels: max_image_pixels,
+                },
+                budget,
+            )
+            .await?;
+        Ok((copy, selection))
     }
 
     pub async fn insert_image_in_canvas_copy(
@@ -8812,18 +8814,20 @@ impl InspectedGddV1 {
         budget: GddArchiveBudget,
     ) -> Result<(Self, Vec<StorageNodeId>), GddArchiveError> {
         let (target, camera) = context;
-        self.insert_image_in_copy(
-            name,
-            bytes,
-            selection,
-            ImagePlacement::Canvas {
-                target,
-                camera,
-                pointer,
-            },
-            budget,
-        )
-        .await
+        let (copy, selection, _) = self
+            .insert_image_in_copy(
+                name,
+                bytes,
+                selection,
+                ImagePlacement::Canvas {
+                    target,
+                    camera,
+                    pointer,
+                },
+                budget,
+            )
+            .await?;
+        Ok((copy, selection))
     }
 
     async fn insert_image_in_copy(
@@ -8833,7 +8837,7 @@ impl InspectedGddV1 {
         selection: &[GddGraphNode],
         placement: ImagePlacement<'_>,
         budget: GddArchiveBudget,
-    ) -> Result<(Self, Vec<StorageNodeId>), GddArchiveError> {
+    ) -> Result<(Self, Vec<StorageNodeId>, UVec2), GddArchiveError> {
         if self.hot_log_len() != 0 {
             return Err(GddArchiveError::PendingGraphEdits);
         }
@@ -8886,61 +8890,64 @@ impl InspectedGddV1 {
         image.normalize_stored_types();
         transform.normalize_stored_types();
 
-        self.finish_root_layer_edit_with_resources(
-            &mut document,
-            async |document, _| {
-                let interface = &mut document.network_interface;
-                if interface.document_network().exports.is_empty() {
-                    interface.add_export(TaggedValue::None, -1, "", &[]);
-                }
-                let mut responses = VecDeque::new();
-                let layer =
-                    ModifyInputsContext::new(interface, &mut responses).create_layer(layer_id);
-                if interface.insert_node(image_id, image, &[]).is_some()
-                    || interface
-                        .insert_node(transform_id, transform, &[])
-                        .is_some()
-                {
-                    return Err(GddArchiveError::GraphNodeIdentityCollision);
-                }
-                interface.move_node_to_chain_start(&image_id, layer, &[], false);
-                interface.move_node_to_chain_start(&transform_id, layer, &[], false);
-                move_source_layer(interface, layer, parent, 0)?;
-                update_transform(interface, &transform_id, placement);
-                if let Some(name) = name {
-                    interface.set_display_name(&layer_id, name, &[]);
-                }
-                if !interface.connected_to_output(&layer_id, &[])
-                    || interface
-                        .input_from_connector(&InputConnector::layer_secondary_input(layer_id), &[])
-                        != Some(&NodeInput::node(transform_id, 0))
-                    || interface.input_from_connector(
-                        &InputConnector::node(transform_id, transform::ContentInput),
-                        &[],
-                    ) != Some(&NodeInput::node(image_id, 0))
-                    || interface
-                        .document_node(&transform_id, &[])
-                        .is_none_or(|node| {
-                            !get_current_transform(&node.inputs).abs_diff_eq(placement, 1e-8)
-                        })
-                {
-                    return Err(GddArchiveError::IncompleteGraphNodeEdit);
-                }
-                interface
-                    .selected_nodes_mut(&[])
-                    .ok_or(GddArchiveError::InvalidRootLayerGraph)?
-                    .set_selected_nodes(vec![layer_id]);
-                Ok(())
-            },
-            vec![ClipboardResource {
-                id: resource,
-                hash: Some(hash),
-                sources: vec![DataSource::Embedded],
-                data: Some(ResourceData(bytes.to_vec())),
-            }],
-            budget,
-        )
-        .await
+        let (copy, selection) = self
+            .finish_root_layer_edit_with_resources(
+                &mut document,
+                async |document, _| {
+                    let interface = &mut document.network_interface;
+                    if interface.document_network().exports.is_empty() {
+                        interface.add_export(TaggedValue::None, -1, "", &[]);
+                    }
+                    let mut responses = VecDeque::new();
+                    let layer =
+                        ModifyInputsContext::new(interface, &mut responses).create_layer(layer_id);
+                    if interface.insert_node(image_id, image, &[]).is_some()
+                        || interface
+                            .insert_node(transform_id, transform, &[])
+                            .is_some()
+                    {
+                        return Err(GddArchiveError::GraphNodeIdentityCollision);
+                    }
+                    interface.move_node_to_chain_start(&image_id, layer, &[], false);
+                    interface.move_node_to_chain_start(&transform_id, layer, &[], false);
+                    move_source_layer(interface, layer, parent, 0)?;
+                    update_transform(interface, &transform_id, placement);
+                    if let Some(name) = name {
+                        interface.set_display_name(&layer_id, name, &[]);
+                    }
+                    if !interface.connected_to_output(&layer_id, &[])
+                        || interface.input_from_connector(
+                            &InputConnector::layer_secondary_input(layer_id),
+                            &[],
+                        ) != Some(&NodeInput::node(transform_id, 0))
+                        || interface.input_from_connector(
+                            &InputConnector::node(transform_id, transform::ContentInput),
+                            &[],
+                        ) != Some(&NodeInput::node(image_id, 0))
+                        || interface
+                            .document_node(&transform_id, &[])
+                            .is_none_or(|node| {
+                                !get_current_transform(&node.inputs).abs_diff_eq(placement, 1e-8)
+                            })
+                    {
+                        return Err(GddArchiveError::IncompleteGraphNodeEdit);
+                    }
+                    interface
+                        .selected_nodes_mut(&[])
+                        .ok_or(GddArchiveError::InvalidRootLayerGraph)?
+                        .set_selected_nodes(vec![layer_id]);
+                    Ok(())
+                },
+                vec![ClipboardResource {
+                    id: resource,
+                    hash: Some(hash),
+                    sources: vec![DataSource::Embedded],
+                    data: Some(ResourceData(bytes.to_vec())),
+                }],
+                budget,
+            )
+            .await?;
+        Ok((copy, selection, size))
     }
 
     async fn image_insertion_transform(
@@ -15573,6 +15580,36 @@ pub async fn create_gdd_folder(
         crate::resources::GRAPHITE_IMAGE_SOURCE_REVISION.into(),
     )?;
     inspect_working_copy(&working, BTreeSet::new(), &budget).await
+}
+
+pub async fn create_gdd_folder_from_image(
+    document_id: u64,
+    peer_id: u64,
+    editor_version: String,
+    name: Option<String>,
+    bytes: Arc<[u8]>,
+    max_pixels: u32,
+    budget: GddArchiveBudget,
+) -> Result<InspectedGddV1, GddArchiveError> {
+    let blank = create_gdd_folder(document_id, peer_id, editor_version, budget).await?;
+    let (inserted, _, size) = blank
+        .insert_image_in_copy(
+            name,
+            bytes,
+            &[],
+            ImagePlacement::Origin { max_pixels },
+            budget,
+        )
+        .await?;
+    inserted
+        .create_document_artboard_in_copy(
+            GddArtboardGeometry {
+                location: DVec2::ZERO,
+                dimensions: size.as_dvec2(),
+            },
+            budget,
+        )
+        .await
 }
 
 async fn inspect_working_copy(
