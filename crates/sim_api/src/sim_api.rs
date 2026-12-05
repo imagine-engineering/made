@@ -1945,6 +1945,8 @@ pub enum NativeApiHostError {
     },
     #[error("native WebSocket host rejected the request: {0}")]
     WebSocket(String),
+    #[error("native WebSocket host is shutting down")]
+    WebSocketShutdown,
     #[error("native API host state is unavailable")]
     StateUnavailable,
     #[error("a native API mutation requires an idempotency key or durable operation identity")]
@@ -2038,7 +2040,10 @@ impl NativeApiHostError {
     }
 
     fn from_websocket(error: WebSocketContractError) -> Self {
-        Self::WebSocket(error.to_string())
+        match error {
+            WebSocketContractError::Shutdown => Self::WebSocketShutdown,
+            error => Self::WebSocket(error.to_string()),
+        }
     }
 
     fn into_http_response(self) -> HttpResponse {
@@ -2046,7 +2051,7 @@ impl NativeApiHostError {
         let (status, code) = match &self {
             Self::Security { status, code, .. } => (*status, *code),
             Self::Http { status, code, .. } => (*status, code.as_str()),
-            Self::WebSocket(_) => (400, "websocket_request_rejected"),
+            Self::WebSocket(_) | Self::WebSocketShutdown => (400, "websocket_request_rejected"),
             Self::StateUnavailable | Self::Persistence(_) => (503, "host_state_unavailable"),
             Self::Runtime(_) => (503, "native_runtime_unavailable"),
             Self::MutationIdentityRequired => (428, "mutation_identity_required"),

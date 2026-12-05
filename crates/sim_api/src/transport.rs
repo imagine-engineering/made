@@ -1,7 +1,7 @@
 use crate::http;
 use crate::{
     ClientId, FragmentKind, HostRequestContext, HttpBody, HttpRequest, HttpResponse, InputFragment,
-    NativeApiHost, NativeHttpServices, OutboundWireKind, ReconnectProjection,
+    NativeApiHost, NativeApiHostError, NativeHttpServices, OutboundWireKind, ReconnectProjection,
 };
 use async_channel::{Receiver, Sender, TrySendError};
 use async_tungstenite::tungstenite::{
@@ -963,36 +963,32 @@ where
             if shutting_down && !close_sent {
                 return Ok(());
             }
-            match websocket.read() {
-                Ok(Message::Text(_)) if close_sent => {}
-                Ok(Message::Text(text)) => {
-                    host.process_websocket_fragment(
-                        &client_id,
-                        InputFragment {
-                            kind: FragmentKind::Text,
-                            bytes: text.as_bytes().to_vec(),
-                            final_fragment: true,
-                        },
-                    )
-                    .map_err(|error| NativeTransportError::WebSocket(error.to_string()))?;
+            let fragment_result = match websocket.read() {
+                Ok(Message::Text(text)) if !close_sent => host.process_websocket_fragment(
+                    &client_id,
+                    InputFragment {
+                        kind: FragmentKind::Text,
+                        bytes: text.as_bytes().to_vec(),
+                        final_fragment: true,
+                    },
+                ),
+                Ok(Message::Binary(bytes)) if !close_sent => host.process_websocket_fragment(
+                    &client_id,
+                    InputFragment {
+                        kind: FragmentKind::Binary,
+                        bytes: bytes.to_vec(),
+                        final_fragment: true,
+                    },
+                ),
+                Ok(Message::Ping(bytes)) if !close_sent => {
+                    websocket
+                        .send(Message::Pong(bytes))
+                        .map_err(|error| NativeTransportError::WebSocket(error.to_string()))?;
+                    continue;
                 }
-                Ok(Message::Binary(_)) if close_sent => {}
-                Ok(Message::Binary(bytes)) => {
-                    host.process_websocket_fragment(
-                        &client_id,
-                        InputFragment {
-                            kind: FragmentKind::Binary,
-                            bytes: bytes.to_vec(),
-                            final_fragment: true,
-                        },
-                    )
-                    .map_err(|error| NativeTransportError::WebSocket(error.to_string()))?;
+                Ok(Message::Text(_) | Message::Binary(_) | Message::Ping(_) | Message::Pong(_)) => {
+                    continue;
                 }
-                Ok(Message::Ping(_)) if close_sent => {}
-                Ok(Message::Ping(bytes)) => websocket
-                    .send(Message::Pong(bytes))
-                    .map_err(|error| NativeTransportError::WebSocket(error.to_string()))?,
-                Ok(Message::Pong(_)) => {}
                 Ok(Message::Close(_)) => return Ok(()),
                 Ok(Message::Frame(_)) => {
                     return Err(NativeTransportError::WebSocket(
@@ -1008,6 +1004,7 @@ where
                     if close_sent {
                         return Ok(());
                     }
+                    continue;
                 }
                 Err(WebSocketError::Io(error))
                     if close_sent
@@ -1023,6 +1020,13 @@ where
                 Err(WebSocketError::ConnectionClosed | WebSocketError::AlreadyClosed) => {
                     return Ok(());
                 }
+                Err(error) => {
+                    return Err(NativeTransportError::WebSocket(error.to_string()));
+                }
+            };
+            // The host may stop accepting input while its close frame is still queued.
+            match fragment_result {
+                Ok(_) | Err(NativeApiHostError::WebSocketShutdown) => {}
                 Err(error) => {
                     return Err(NativeTransportError::WebSocket(error.to_string()));
                 }
@@ -1460,7 +1464,7 @@ pub(crate) mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let host = test_host(ApiSecurityConfig::loopback())?;
         let server = NativeApiServer::start(
-            host,
+            host.clone(),
             NativeApiServerConfig::new(SocketAddr::from(([127, 0, 0, 1], 0))),
         )?;
 
@@ -1506,20 +1510,13 @@ pub(crate) mod tests {
         assert_eq!(upgrade.status().as_u16(), 101);
         let status = websocket.read()?;
         assert!(matches!(status, Message::Text(_)));
+        host.shutdown("transport test shutdown")?;
+        websocket.send(Message::Text(
+            r#"{"type":"feature_flags","data":{}}"#.into(),
+        ))?;
         let shutdown = thread::spawn(move || server.shutdown());
-        websocket.send(Message::Ping(Vec::new().into()))?;
-        let mut received_close = false;
-        for _ in 0..3 {
-            match websocket.read()? {
-                Message::Close(_) => {
-                    received_close = true;
-                    break;
-                }
-                Message::Pong(_) => {}
-                message => return Err(format!("unexpected shutdown frame {message:?}").into()),
-            }
-        }
-        assert!(received_close);
+        assert!(matches!(websocket.read()?, Message::Close(_)));
+        websocket.flush()?;
         shutdown
             .join()
             .map_err(|_| NativeTransportError::ThreadPanicked)??;
