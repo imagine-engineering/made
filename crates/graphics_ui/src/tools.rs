@@ -3,11 +3,55 @@ use std::time::Instant;
 use editor::Editor;
 use gpui::{App, AppContext as _, Entity, SharedString, Window};
 use graphics_core::evaluate::BasicBrushStyle;
+use graphics_core::formats::gdd::StorageNodeId;
 use graphite_core_types::Color;
 use graphite_editor::consts::{BRUSH_FLOW_DEFAULT, BRUSH_HARDNESS_DEFAULT, BRUSH_SIZE_DEFAULT};
 use graphite_graph_craft::document::value::DVec2;
 use graphite_std::brush::{Channel, Stroke};
 use settings::SettingsStore;
+
+pub(crate) struct CanvasPathTool {
+    pub layer_path: Vec<StorageNodeId>,
+    pub selected: Option<graphite_std::vector::PointId>,
+    pub drag: Option<CanvasPathAnchorDrag>,
+}
+
+pub(crate) struct CanvasPathAnchorDrag {
+    pub anchor: graphics_core::formats::gdd::GddCanvasPathAnchor,
+    pub pane: gpui::Bounds<gpui::Pixels>,
+    pub start: DVec2,
+    pub offset: DVec2,
+}
+
+pub(crate) fn paint_canvas_path_anchors(
+    anchors: &[(graphite_std::vector::PointId, DVec2)],
+    selected: Option<graphite_std::vector::PointId>,
+    offset: DVec2,
+    origin: gpui::Point<gpui::Pixels>,
+    (outline, active): (gpui::Hsla, gpui::Hsla),
+    window: &mut Window,
+) {
+    use gpui::{Bounds, fill, point, px, size};
+
+    let marker_size = px(graphite_editor::consts::MANIPULATOR_GROUP_MARKER_SIZE as f32);
+    for &(anchor, position) in anchors {
+        let selected = Some(anchor) == selected;
+        let position = if selected {
+            position + offset
+        } else {
+            position
+        };
+        let position = position.as_vec2();
+        if !position.is_finite() {
+            continue;
+        }
+        let center = origin + point(px(position.x), px(position.y));
+        window.paint_quad(fill(
+            Bounds::centered_at(center, size(marker_size, marker_size)),
+            if selected { active } else { outline },
+        ));
+    }
+}
 
 pub(crate) fn brush_tool_enabled(cx: &App) -> bool {
     cx.try_global::<SettingsStore>()
