@@ -29,6 +29,7 @@ log.workspace = true
 editor.workspace = true
 menu.workspace = true
 project.workspace = true
+settings.workspace = true
 ui.workspace = true
 workspace.workspace = true
 theme.workspace = true
@@ -42,7 +43,6 @@ graphite-document-graph-storage.workspace = true
 png.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
 editor = { workspace = true, features = ["test-support"] }
-settings.workspace = true
 language.workspace = true
 theme_settings.workspace = true
 assets.workspace = true

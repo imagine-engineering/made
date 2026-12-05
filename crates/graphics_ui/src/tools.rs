@@ -1,0 +1,79 @@
+use std::time::Instant;
+
+use gpui::App;
+use graphite_graph_craft::document::value::DVec2;
+use graphite_std::brush::{Channel, Stroke};
+use settings::SettingsStore;
+
+pub(crate) fn brush_tool_enabled(cx: &App) -> bool {
+    cx.try_global::<SettingsStore>()
+        .and_then(|store| store.merged_settings().graphite.as_ref())
+        .and_then(|settings| settings.brush_tool)
+        .unwrap_or_default()
+}
+
+pub(crate) struct BrushSamples {
+    pub(crate) stroke: Stroke,
+    start: Instant,
+    last_pane_point: DVec2,
+    last_pressure: Option<f32>,
+}
+
+impl BrushSamples {
+    pub(crate) fn new(
+        pane_point: DVec2,
+        stroke_point: DVec2,
+        pressure: Option<f32>,
+        now: Instant,
+    ) -> Self {
+        Self {
+            stroke: Stroke {
+                position: vec![stroke_point],
+                pressure: pressure
+                    .map_or(Channel::Uniform(1.), |value| Channel::Samples(vec![value])),
+                time: Channel::Samples(vec![0.]),
+                seed: graphite_core_types::uuid::generate_uuid(),
+                ..Stroke::default()
+            },
+            start: now,
+            last_pane_point: pane_point,
+            last_pressure: pressure,
+        }
+    }
+
+    pub(crate) fn push(
+        &mut self,
+        pane_point: DVec2,
+        stroke_point: DVec2,
+        pressure: Option<f32>,
+        now: Instant,
+    ) -> bool {
+        // Keep the pinned pointer-distance and pressure-change sampling thresholds.
+        let moved = pane_point.distance(self.last_pane_point) >= 1.;
+        let pressure_changed = match (self.last_pressure, pressure) {
+            (Some(previous), Some(current)) => (current - previous).abs() >= 0.01,
+            (previous, current) => previous.is_some() != current.is_some(),
+        };
+        if pressure == Some(0.) || (!moved && !pressure_changed) {
+            return false;
+        }
+        let pressure = pressure
+            .filter(|value| value.is_finite())
+            .map(|value| value.clamp(0., 1.));
+        if let Channel::Uniform(value) = self.stroke.pressure
+            && pressure.is_some()
+        {
+            self.stroke.pressure = Channel::Samples(vec![value; self.stroke.len()]);
+        }
+        if let Channel::Samples(values) = &mut self.stroke.pressure {
+            values.push(pressure.unwrap_or(1.));
+        }
+        if let Channel::Samples(times) = &mut self.stroke.time {
+            times.push(now.saturating_duration_since(self.start).as_secs_f64());
+        }
+        self.stroke.position.push(stroke_point);
+        self.last_pane_point = pane_point;
+        self.last_pressure = pressure;
+        true
+    }
+}

@@ -254,6 +254,9 @@ pub struct SettingsContent {
 
     pub repl: Option<ReplSettingsContent>,
 
+    /// Settings for the native Graphite tools.
+    pub graphite: Option<GraphiteSettingsContent>,
+
     /// Whether or not to enable Helix mode.
     ///
     /// Default: false
@@ -1499,6 +1502,13 @@ pub struct SshPortForwardOption {
     pub local_port: u16,
     pub remote_host: Option<String>,
     pub remote_port: u16,
+}
+
+#[with_fallible_options]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema, MergeFrom)]
+pub struct GraphiteSettingsContent {
+    /// Whether to enable the Brush tool. Defaults to false.
+    pub brush_tool: Option<bool>,
 }
 
 /// Settings for configuring REPL display and behavior.

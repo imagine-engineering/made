@@ -23,15 +23,16 @@ use graphics_core::formats::{
     gdd::{
         ArchiveFormat, GddArchiveBudget, GddArchiveError, GddArtboardCanvasLayer,
         GddArtboardCanvasPick, GddArtboardGeometry, GddArtworkFill, GddArtworkFont,
-        GddArtworkTextLayout, GddCanvasArtworkHit, GddCanvasRenderTarget, GddCombineVec2Input,
-        GddDocumentCanvasOutput, GddEllipseAxis, GddExportContent, GddGraphGeometry,
-        GddGraphInputPort, GddGraphInspection, GddGraphLayerPreview, GddGraphNetwork, GddGraphNode,
-        GddGraphPortSource, GddHistoryDirection, GddLayerBlendingChange, GddLayerGrouping,
-        GddLayerOpacityKind, GddLayerOrder, GddNoisePatternChoice, GddNumericGraphEvaluator,
-        GddNumericImportKind, GddNumericValue, GddPinnedNodeMove, GddRasterAdjustmentInput,
-        GddRasterAdjustmentValue, GddRecoverySource, GddRootLayer, GddRootLayerChange,
-        GddSavedView, GddSplitVec2Input, ImportOrExport, InspectedGddV1, StorageNodeId,
-        create_gdd_folder, inspect_gdd_folder_files, open_gdd_archive,
+        GddArtworkTextLayout, GddCanvasArtworkHit, GddCanvasBrushTarget, GddCanvasRenderTarget,
+        GddCombineVec2Input, GddDocumentCanvasOutput, GddEllipseAxis, GddExportContent,
+        GddGraphGeometry, GddGraphInputPort, GddGraphInspection, GddGraphLayerPreview,
+        GddGraphNetwork, GddGraphNode, GddGraphPortSource, GddHistoryDirection,
+        GddLayerBlendingChange, GddLayerGrouping, GddLayerOpacityKind, GddLayerOrder,
+        GddNoisePatternChoice, GddNumericGraphEvaluator, GddNumericImportKind, GddNumericValue,
+        GddPinnedNodeMove, GddRasterAdjustmentInput, GddRasterAdjustmentValue, GddRecoverySource,
+        GddRootLayer, GddRootLayerChange, GddSavedView, GddSplitVec2Input, ImportOrExport,
+        InspectedGddV1, StorageNodeId, create_gdd_folder, inspect_gdd_folder_files,
+        open_gdd_archive,
     },
     legacy::{LegacyDocumentSchema, PreservedLegacyDocument, inspect_legacy_document},
 };
@@ -780,8 +781,26 @@ struct SavedSceneCanvas {
     artboard_drag: Option<SavedSceneArtboardDrag>,
     artboard_view: Option<SavedSceneArtboardView>,
     artboards: Vec<SavedSceneArtboard>,
+    brush_targets: Vec<GddCanvasBrushTarget>,
+    brush_armed: bool,
+    brush_pressure: Option<f32>,
+    brush_stroke: Option<Box<SavedSceneBrushGesture>>,
+    brush_error: Option<SharedString>,
     can_draw_artboard: bool,
     frame: SavedSceneFrame,
+}
+
+struct SavedSceneBrushGesture {
+    identity: Arc<()>,
+    node: GddGraphNode,
+    target: GddCanvasBrushTarget,
+    pane: gpui::Bounds<gpui::Pixels>,
+    camera: PTZ,
+    samples: crate::tools::BrushSamples,
+    preview: Option<Arc<RenderImage>>,
+    preview_task: Option<Task<()>>,
+    rendered_samples: usize,
+    released: bool,
 }
 
 struct SavedSceneGridFrame {
@@ -948,6 +967,7 @@ struct PreparedSceneFrame {
     image: Arc<RenderImage>,
     navigation: DocumentNavigation,
     artboards: Vec<SavedSceneArtboard>,
+    brush_targets: Vec<GddCanvasBrushTarget>,
     can_draw_artboard: bool,
     snapping_document: Option<Box<DocumentMessageHandler>>,
 }
@@ -960,7 +980,7 @@ impl PreparedSceneFrame {
         camera: Option<PTZ>,
         renderer: &SvgRenderer,
     ) -> Result<Self, String> {
-        let GddDocumentCanvasOutput { render, camera, document_size, artboards, can_draw_artboard, mut snapping_document, .. } =
+        let GddDocumentCanvasOutput { render, camera, document_size, artboards, brush_targets, can_draw_artboard, mut snapping_document } =
             futures::executor::block_on(contents.render_document_canvas(mode.target(target), camera))
             .map_err(|error| match error {
                 GddArchiveError::UnsupportedGraphLayerPreview => {
@@ -982,6 +1002,7 @@ impl PreparedSceneFrame {
                 .into_iter()
                 .map(SavedSceneArtboard::from)
                 .collect(),
+            brush_targets,
             can_draw_artboard,
             snapping_document,
         })
@@ -1034,6 +1055,7 @@ impl SavedSceneCanvas {
         if let Some(preferences) = preferences {
             self.apply_snapping_preferences(preferences);
         }
+        self.brush_targets = frame.brush_targets;
         self.frame = SavedSceneFrame::Ready(frame.image);
     }
 
@@ -1082,6 +1104,17 @@ impl SavedSceneCanvas {
             camera: navigation.camera,
             options: document.snapping_state.grid.clone(),
         })
+    }
+
+    fn retire_brush(&mut self, window: Option<&mut Window>, cx: &mut App) -> bool {
+        self.brush_pressure = None;
+        let Some(stroke) = self.brush_stroke.take() else {
+            return false;
+        };
+        if let Some(preview) = stroke.preview {
+            cx.drop_image(preview, window);
+        }
+        true
     }
 
     fn retire_grid_frame(&mut self, window: Option<&mut Window>, cx: &mut App) {
@@ -1165,6 +1198,7 @@ impl SavedSceneCanvas {
     fn retire(self, window: Option<&mut Window>, cx: &mut App) {
         let mut canvas = self;
         let mut window = window;
+        canvas.retire_brush(window.as_deref_mut(), cx);
         canvas.clear_artboard_edit(window.as_deref_mut(), cx);
         canvas.retire_grid_frame(window.as_deref_mut(), cx);
         if let SavedSceneFrame::Ready(image) = canvas.frame {
@@ -2244,9 +2278,20 @@ impl GraphiteDocumentItem {
             cx.emit(ItemEvent::UpdateTab);
             cx.notify();
         });
+        cx.observe_global::<settings::SettingsStore>(|item, cx| {
+            if !crate::tools::brush_tool_enabled(cx)
+                && let Some(canvas) = &mut item.scene_canvas
+            {
+                canvas.brush_armed = false;
+                canvas.retire_brush(None, cx);
+            }
+            cx.notify();
+        })
+        .detach();
         cx.observe_window_activation(window, |item, window, cx| {
             if !window.is_window_active() {
                 item.finish_scene_pan(true, window, cx);
+                item.cancel_scene_brush(window, cx);
                 item.cancel_scene_artboard_edit(window, cx);
                 if let Some(canvas) = &mut item.scene_canvas
                     && canvas.update_measurement_pointer(None)
@@ -2318,6 +2363,11 @@ impl GraphiteDocumentItem {
             artboard_drag: None,
             artboard_view: None,
             artboards: Vec::new(),
+            brush_targets: Vec::new(),
+            brush_armed: false,
+            brush_pressure: None,
+            brush_stroke: None,
+            brush_error: None,
             can_draw_artboard: false,
             frame: SavedSceneFrame::Empty,
         });
@@ -2365,6 +2415,7 @@ impl GraphiteDocumentItem {
             return true;
         }
         self.finish_scene_pan(true, window, cx);
+        self.cancel_scene_brush(window, cx);
         self.cancel_scene_artboard_edit(window, cx);
         if let Some(canvas) = &mut self.scene_canvas {
             let fade = self.canvas_graph_fade;
@@ -2687,7 +2738,8 @@ impl GraphiteDocumentItem {
             canvas.render_mode_error =
                 Some("The Canvas changed before the render mode was ready. Try again.".into());
         }
-        if revision_changed || target_changed {
+        if retry || revision_changed || target_changed {
+            canvas.retire_brush(Some(window), cx);
             canvas.clear_artboard_edit(Some(window), cx);
         }
         if revision_changed {
@@ -2708,6 +2760,7 @@ impl GraphiteDocumentItem {
         canvas.revision = revision.clone();
         canvas.target = target;
         canvas.artboards.clear();
+        canvas.brush_targets.clear();
         canvas.snapping_document = None;
         canvas.applied_snapping_preferences = None;
         canvas.can_draw_artboard = false;
@@ -2802,6 +2855,9 @@ impl GraphiteDocumentItem {
         let Some(canvas) = &mut self.scene_canvas else {
             return;
         };
+        if canvas.brush_stroke.is_some() {
+            return;
+        }
         if !Arc::ptr_eq(instance, &canvas.instance)
             || !Arc::ptr_eq(revision, &canvas.revision)
             || !Arc::ptr_eq(revision, &model.revision)
@@ -2886,6 +2942,9 @@ impl GraphiteDocumentItem {
         let Some(canvas) = &mut self.scene_canvas else {
             return;
         };
+        if canvas.brush_stroke.is_some() {
+            return;
+        }
         let Some((target, navigation)) = canvas.target.zip(canvas.navigation.as_mut()) else {
             return;
         };
@@ -2920,6 +2979,9 @@ impl GraphiteDocumentItem {
         let Some(canvas) = &mut self.scene_canvas else {
             return;
         };
+        if canvas.brush_stroke.is_some() {
+            return;
+        }
         let Some(navigation) = canvas.navigation else {
             return;
         };
@@ -3006,6 +3068,7 @@ impl GraphiteDocumentItem {
     }
 
     fn fit_scene_canvas(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_scene_brush(window, cx);
         if let Some(canvas) = &mut self.scene_canvas
             && canvas.camera_override.take().is_some()
         {
@@ -3015,6 +3078,292 @@ impl GraphiteDocumentItem {
             let target = canvas.target;
             self.update_scene_canvas(target, true, window, cx);
         }
+    }
+
+    fn brush_tool_target(&self, cx: &App) -> Option<(GddGraphNode, GddCanvasBrushTarget)> {
+        let canvas = self.scene_canvas.as_ref()?;
+        let model = self.model.read(cx);
+        let working = model.working.as_ref()?;
+        if !Arc::ptr_eq(&canvas.revision, &model.revision)
+            || !matches!(canvas.frame, SavedSceneFrame::Ready(_))
+            || self.canvas_render_mode.gpu.is_none()
+            || self.copy_task.is_some()
+            || canvas.graph_overlay.is_some()
+        {
+            return None;
+        }
+        let selected = match &self.node_copy {
+            NodeCopyPanel::Ready(form) => form.selected_node(),
+            _ => None,
+        };
+        let mut candidates = canvas.brush_targets.iter().filter_map(|target| {
+            let node = working
+                .inspection
+                .nodes
+                .iter()
+                .find(|node| target.matches_node(node))?;
+            Some((node, target))
+        });
+        if let Some(selected) = selected {
+            let mut selected_targets = canvas
+                .brush_targets
+                .iter()
+                .filter(|target| target.matches_node(selected));
+            if let Some(target) = selected_targets.next() {
+                return selected_targets
+                    .next()
+                    .is_none()
+                    .then(|| (selected.clone(), target.clone()));
+            }
+        }
+        let (node, target) = candidates.next()?;
+        candidates
+            .next()
+            .is_none()
+            .then(|| (node.clone(), target.clone()))
+    }
+
+    fn toggle_scene_brush(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !crate::tools::brush_tool_enabled(cx) || self.brush_tool_target(cx).is_none() {
+            return;
+        }
+        self.cancel_scene_artboard_edit(window, cx);
+        let Some(canvas) = &mut self.scene_canvas else {
+            return;
+        };
+        canvas.retire_brush(Some(window), cx);
+        canvas.brush_armed = !canvas.brush_armed;
+        canvas.brush_error = None;
+        if canvas.brush_armed {
+            canvas.pick_armed = false;
+            canvas.move_armed = false;
+            canvas.resize_armed = false;
+            canvas.draw_armed = false;
+        }
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    fn start_scene_brush(
+        &mut self,
+        instance: &Arc<()>,
+        pane: gpui::Bounds<gpui::Pixels>,
+        event: &gpui::MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !crate::tools::brush_tool_enabled(cx) {
+            return false;
+        }
+        let Some((node, target)) = self.brush_tool_target(cx) else {
+            return false;
+        };
+        let Some(canvas) = &mut self.scene_canvas else {
+            return false;
+        };
+        let Some(navigation) = canvas.navigation else {
+            return false;
+        };
+        if !canvas.brush_armed
+            || canvas.brush_stroke.is_some()
+            || canvas.pan.is_some()
+            || !Arc::ptr_eq(instance, &canvas.instance)
+            || !pane.contains(&event.position)
+        {
+            return false;
+        }
+        let pane_point = logical_vector(event.position - pane.origin);
+        let Some(stroke_point) = target.stroke_position(pane_point) else {
+            return false;
+        };
+        let pressure = canvas.brush_pressure.filter(|pressure| *pressure > 0.);
+        canvas.brush_error = None;
+        canvas.brush_stroke = Some(Box::new(SavedSceneBrushGesture {
+            identity: Arc::new(()),
+            node,
+            target,
+            pane,
+            camera: navigation.camera,
+            samples: crate::tools::BrushSamples::new(
+                pane_point,
+                stroke_point,
+                pressure,
+                cx.background_executor().now(),
+            ),
+            preview: None,
+            preview_task: None,
+            rendered_samples: 0,
+            released: false,
+        }));
+        self.focus_handle.focus(window, cx);
+        self.render_scene_brush_preview(window, cx);
+        cx.stop_propagation();
+        cx.notify();
+        true
+    }
+
+    fn move_scene_brush(
+        &mut self,
+        instance: &Arc<()>,
+        pane: gpui::Bounds<gpui::Pixels>,
+        position: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(canvas) = &mut self.scene_canvas else {
+            return;
+        };
+        if !Arc::ptr_eq(&canvas.instance, instance)
+            || !Arc::ptr_eq(&canvas.revision, &self.model.read(cx).revision)
+        {
+            return;
+        }
+        let Some(gesture) = &mut canvas.brush_stroke else {
+            return;
+        };
+        if gesture.released || gesture.pane != pane || !pane.contains(&position) {
+            return;
+        }
+        let pane_point = logical_vector(position - pane.origin);
+        if let Some(stroke_point) = gesture.target.stroke_position(pane_point)
+            && gesture.samples.push(
+                pane_point,
+                stroke_point,
+                canvas.brush_pressure,
+                cx.background_executor().now(),
+            )
+        {
+            self.render_scene_brush_preview(window, cx);
+        }
+        cx.stop_propagation();
+    }
+
+    fn finish_scene_brush(
+        &mut self,
+        instance: &Arc<()>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(canvas) = &mut self.scene_canvas else {
+            return;
+        };
+        if !Arc::ptr_eq(&canvas.instance, instance) {
+            return;
+        }
+        let Some(gesture) = &mut canvas.brush_stroke else {
+            return;
+        };
+        gesture.released = true;
+        self.render_scene_brush_preview(window, cx);
+        cx.stop_propagation();
+    }
+
+    fn render_scene_brush_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(canvas) = &mut self.scene_canvas else {
+            return;
+        };
+        let Some((gesture, target)) = canvas.brush_stroke.as_mut().zip(canvas.target) else {
+            return;
+        };
+        let model = self.model.read(cx);
+        if !Arc::ptr_eq(&canvas.revision, &model.revision)
+            || model.working.is_none()
+            || self.copy_task.is_some()
+        {
+            return;
+        }
+        if gesture.preview_task.is_some() {
+            return;
+        }
+        let Some(contents) = model.gdd_contents().cloned() else {
+            return;
+        };
+        let revision = canvas.revision.clone();
+        let count = gesture.samples.stroke.len();
+        if gesture.rendered_samples == count {
+            if gesture.released {
+                let node = gesture.node.clone();
+                let stroke = gesture.samples.stroke.clone();
+                canvas.retire_brush(Some(window), cx);
+                self.stage_working_snapshot(
+                    revision,
+                    async move {
+                        contents
+                            .append_brush_stroke_in_copy(&node, stroke, ARCHIVE_BUDGET)
+                            .await
+                    },
+                    window,
+                    cx,
+                );
+            }
+            return;
+        }
+        let identity = gesture.identity.clone();
+        let node = gesture.node.clone();
+        let stroke = gesture.samples.stroke.clone();
+        let camera = gesture.camera;
+        let mode = self.canvas_render_mode.clone();
+        let renderer = cx.svg_renderer();
+        let preview = cx.background_spawn(async move {
+            let output = futures::executor::block_on(contents.render_document_brush_stroke_draft(
+                &node,
+                &stroke,
+                mode.target(target),
+                camera,
+            ))
+            .map_err(|error| error.to_string())?;
+            target.render_image(output.render, &renderer)
+        });
+        gesture.preview_task = Some(cx.spawn_in(window, async move |item, cx| {
+            let result = preview.await;
+            if let Err(error) = item.update_in(cx, |item, window, cx| {
+                let Some(canvas) = &mut item.scene_canvas else {
+                    return;
+                };
+                if !Arc::ptr_eq(&revision, &item.model.read(cx).revision)
+                    || !canvas
+                        .brush_stroke
+                        .as_ref()
+                        .is_some_and(|gesture| Arc::ptr_eq(&identity, &gesture.identity))
+                {
+                    if let Ok(image) = result {
+                        cx.drop_image(image, Some(window));
+                    }
+                    return;
+                }
+                let Some(gesture) = &mut canvas.brush_stroke else {
+                    return;
+                };
+                gesture.preview_task = None;
+                match result {
+                    Ok(image) => {
+                        if let Some(old) = gesture.preview.replace(image) {
+                            cx.drop_image(old, Some(window));
+                        }
+                        gesture.rendered_samples = count;
+                        item.render_scene_brush_preview(window, cx);
+                    }
+                    Err(error) => {
+                        canvas.brush_error = Some(error.into());
+                        canvas.retire_brush(Some(window), cx);
+                    }
+                }
+                cx.notify();
+            }) {
+                log::debug!("Graphite Canvas closed before the Brush preview: {error:#}");
+            }
+        }));
+    }
+
+    fn cancel_scene_brush(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let cancelled = self
+            .scene_canvas
+            .as_mut()
+            .is_some_and(|canvas| canvas.retire_brush(Some(window), cx));
+        if cancelled {
+            cx.notify();
+        }
+        cancelled
     }
 
     fn start_scene_artboard_draw(
@@ -4209,7 +4558,14 @@ impl GraphiteDocumentItem {
             .map(|(placement, transform)| artboard_outline(placement, transform));
         let image = match (draft, &canvas.frame) {
             (Some(frame), _) => Some(frame.image.clone()),
-            (None, SavedSceneFrame::Ready(image)) if current => Some(image.clone()),
+            (None, SavedSceneFrame::Ready(image)) if current => Some(
+                canvas
+                    .brush_stroke
+                    .as_ref()
+                    .and_then(|gesture| gesture.preview.as_ref())
+                    .unwrap_or(image)
+                    .clone(),
+            ),
             _ => None,
         };
         let pick_image = image.clone();
@@ -4270,7 +4626,10 @@ impl GraphiteDocumentItem {
         let message = match &canvas.frame {
             SavedSceneFrame::Pending { .. } => Some(("Rendering Canvas…".into(), Color::Muted)),
             SavedSceneFrame::Failed(error) => Some((error.clone(), Color::Error)),
-            _ => None,
+            _ => canvas
+                .brush_error
+                .as_ref()
+                .map(|error| (error.clone(), Color::Error)),
         };
         let view_controls = self.render_scene_view_controls(canvas, window, cx);
         let overlay_control = visibility
@@ -4318,6 +4677,26 @@ impl GraphiteDocumentItem {
                             ),
                     )
                     .children(view_controls)
+                    .when(!canvas.brush_targets.is_empty() && !graph_overlay_open, |toolbar| {
+                        let enabled = crate::tools::brush_tool_enabled(cx);
+                        let available = self.brush_tool_target(cx).is_some();
+                        let label = if !enabled {
+                            "Brush (enable graphite.brush_tool)"
+                        } else if !available {
+                            "Brush (select an editable stroke layer)"
+                        } else if canvas.brush_armed {
+                            "Stop Brushing"
+                        } else {
+                            "Brush"
+                        };
+                        toolbar.child(
+                            div().debug_selector(|| "GRAPHITE-GDD-CANVAS-BRUSH".into()).child(
+                                Button::new("graphite-gdd-canvas-brush", label)
+                                    .disabled(!enabled || !available)
+                                    .on_click(cx.listener(|item, _, window, cx| item.toggle_scene_brush(window, cx)))
+                            )
+                        )
+                    })
                     .when(can_draw, |toolbar| {
                         toolbar.child(
                             div()
@@ -4513,6 +4892,7 @@ impl GraphiteDocumentItem {
                         (canvas.pick_armed
                             || canvas.move_armed
                             || canvas.resize_armed
+                            || canvas.brush_armed
                             || (can_draw && canvas.draw_armed))
                             && canvas.pan.is_none()
                             && canvas.artboard_drag.is_none(),
@@ -4536,6 +4916,9 @@ impl GraphiteDocumentItem {
                         gpui::MouseButton::Left,
                         cx.listener(move |item, event, window, cx| {
                             if let Some(pane) = move_bounds.get() {
+                                if item.start_scene_brush(&move_instance, pane, event, window, cx) {
+                                    return;
+                                }
                                 item.start_scene_artboard_draw(
                                     &move_instance,
                                     pane,
@@ -4933,6 +5316,9 @@ impl GraphiteDocumentItem {
         window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, window, cx| {
             if phase == gpui::DispatchPhase::Capture
                 && let Err(error) = move_item.update(cx, |item, cx| {
+                    if event.pressed_button == Some(gpui::MouseButton::Left) {
+                        item.move_scene_brush(&move_instance, pane, event.position, window, cx);
+                    }
                     item.move_scene_pan(&move_instance, event, window, cx);
                     item.move_scene_artboard(&move_instance, pane, event, window, cx);
                     if let Some(canvas) = &mut item.scene_canvas
@@ -4947,6 +5333,26 @@ impl GraphiteDocumentItem {
                 })
             {
                 log::debug!("Graphite Canvas closed during pan: {error:#}");
+            }
+        });
+        let pressure_item = item.clone();
+        let pressure_instance = instance.clone();
+        window.on_mouse_event(move |event: &gpui::MousePressureEvent, phase, window, cx| {
+            if phase == gpui::DispatchPhase::Capture
+                && pane.contains(&event.position)
+                && let Err(error) = pressure_item.update(cx, |item, cx| {
+                    if let Some(canvas) = &mut item.scene_canvas
+                        && Arc::ptr_eq(&pressure_instance, &canvas.instance)
+                    {
+                        canvas.brush_pressure = event
+                            .pressure
+                            .is_finite()
+                            .then_some(event.pressure.clamp(0., 1.));
+                        item.move_scene_brush(&pressure_instance, pane, event.position, window, cx);
+                    }
+                })
+            {
+                log::debug!("Graphite Canvas closed during Brush pressure input: {error:#}");
             }
         });
         let exit_item = item.clone();
@@ -4974,6 +5380,7 @@ impl GraphiteDocumentItem {
                         item.finish_captured_scene_pan(&release_instance, false, window, cx)
                     }
                     gpui::MouseButton::Left => {
+                        item.finish_scene_brush(&release_instance, window, cx);
                         item.finish_scene_artboard_draw(&release_instance, pane, event, window, cx);
                         item.finish_scene_artboard_drag(&release_instance, pane, event, window, cx);
                     }
@@ -4992,7 +5399,8 @@ impl GraphiteDocumentItem {
                         .scene_canvas
                         .as_ref()
                         .is_some_and(|canvas| Arc::ptr_eq(&canvas.instance, &instance))
-                        && item.cancel_scene_artboard_edit(window, cx)
+                        && (item.cancel_scene_brush(window, cx)
+                            || item.cancel_scene_artboard_edit(window, cx))
                     {
                         cx.stop_propagation();
                     }
@@ -12365,7 +12773,9 @@ impl Render for GraphiteDocumentItem {
             }))
             .on_action(
                 cx.listener(|item, _: &CancelArtboardCanvasEdit, window, cx| {
-                    if item.cancel_scene_artboard_edit(window, cx) {
+                    if item.cancel_scene_brush(window, cx)
+                        || item.cancel_scene_artboard_edit(window, cx)
+                    {
                         cx.stop_propagation();
                     } else {
                         cx.propagate();
@@ -12739,7 +13149,7 @@ impl Render for GraphiteDocumentItem {
 mod tests {
     use super::*;
     use crate::png_workflow::tests::{click, native_workspace, paint};
-    use gpui::TestAppContext;
+    use gpui::{TestAppContext, UpdateGlobal as _};
     use graphite_document_container::{AnyContainer, backends::memory::MemoryBackend};
     use graphite_document_format::{ExportFormat, ExportOptions, GddV1, GddV1Layout};
     use graphite_graph_craft::application_io::resource::HashMapResourceStorage;
@@ -25952,6 +26362,158 @@ mod tests {
             original
         );
         eprintln!("Native saved Brush Canvas opened and rendered on Metal");
+        click(window, "GRAPHITE-GDD-CANVAS-BRUSH");
+        item.read_with(window, |item, _| {
+            assert!(
+                !item
+                    .scene_canvas
+                    .as_ref()
+                    .expect("brush Canvas")
+                    .brush_armed
+            );
+        });
+        window.update(|_, cx| {
+            let result = settings::SettingsStore::update_global(cx, |settings, cx| {
+                settings.set_user_settings(r#"{"graphite":{"brush_tool":true}}"#, cx)
+            });
+            assert!(
+                crate::tools::brush_tool_enabled(cx),
+                "{:?}",
+                result.parse_status
+            );
+        });
+        paint(window);
+        click(window, "GRAPHITE-GDD-CANVAS-BRUSH");
+        item.read_with(window, |item, _| {
+            assert!(
+                !item
+                    .scene_canvas
+                    .as_ref()
+                    .expect("read-only Brush Canvas")
+                    .brush_armed
+            );
+        });
+        click(window, "GRAPHITE-GDD-CANVAS-BACK");
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+        click(window, "GRAPHITE-GDD-CANVAS-BRUSH");
+        let history = item.read_with(window, |item, cx| {
+            assert!(
+                item.scene_canvas
+                    .as_ref()
+                    .expect("editable Brush Canvas")
+                    .brush_armed
+            );
+            item.model
+                .read(cx)
+                .gdd_contents()
+                .expect("working brush")
+                .history_len()
+        });
+        let pane = window
+            .debug_bounds("GRAPHITE-GDD-DOCUMENT-CANVAS")
+            .expect("native pane");
+        let start = pane.center() + gpui::point(gpui::px(-14.), gpui::px(25.));
+        let end = pane.center() + gpui::point(gpui::px(25.), gpui::px(39.));
+        let drag = |window: &mut gpui::VisualTestContext| {
+            window.update(|window, cx| {
+                window.dispatch_event(
+                    gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                        button: gpui::MouseButton::Left,
+                        position: start,
+                        modifiers: gpui::Modifiers::default(),
+                        click_count: 1,
+                        first_mouse: false,
+                    }),
+                    cx,
+                );
+                window.dispatch_event(
+                    gpui::PlatformInput::MousePressure(gpui::MousePressureEvent {
+                        pressure: 0.45,
+                        stage: gpui::PressureStage::Normal,
+                        position: start,
+                        modifiers: gpui::Modifiers::default(),
+                    }),
+                    cx,
+                );
+                window.dispatch_event(
+                    gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                        position: end,
+                        pressed_button: Some(gpui::MouseButton::Left),
+                        modifiers: gpui::Modifiers::default(),
+                    }),
+                    cx,
+                );
+            });
+            window.run_until_parked();
+            paint(window);
+        };
+        drag(window);
+        item.read_with(window, |item, _| {
+            let gesture = item.scene_canvas.as_ref().and_then(|canvas| canvas.brush_stroke.as_ref()).expect("native stroke draft");
+            assert!(gesture.preview.is_some());
+            assert!(matches!(&gesture.samples.stroke.pressure, Channel::Samples(values) if values.contains(&0.45)));
+        });
+        window.dispatch_action(CancelArtboardCanvasEdit);
+        window.run_until_parked();
+        item.read_with(window, |item, cx| {
+            assert!(
+                item.scene_canvas
+                    .as_ref()
+                    .expect("brush Canvas")
+                    .brush_stroke
+                    .is_none()
+            );
+            assert_eq!(
+                item.model
+                    .read(cx)
+                    .gdd_contents()
+                    .expect("working brush")
+                    .history_len(),
+                history
+            );
+        });
+        drag(window);
+        window.update(|window, cx| {
+            window.dispatch_event(
+                gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                    button: gpui::MouseButton::Left,
+                    position: end,
+                    modifiers: gpui::Modifiers::default(),
+                    click_count: 1,
+                }),
+                cx,
+            );
+        });
+        window.run_until_parked();
+        paint(window);
+        item.read_with(window, |item, cx| {
+            assert!(
+                item.scene_canvas
+                    .as_ref()
+                    .expect("brush Canvas")
+                    .brush_stroke
+                    .is_none()
+            );
+            assert_eq!(
+                item.model
+                    .read(cx)
+                    .gdd_contents()
+                    .expect("working brush")
+                    .history_len(),
+                history + 1
+            );
+        });
+        assert_eq!(
+            filesystem
+                .load_bytes(&path)
+                .await
+                .expect("original brush ZIP"),
+            original
+        );
+        eprintln!(
+            "Native brush drag previewed pressure, cancelled cleanly, and committed one history step"
+        );
     }
 
     #[gpui::test]

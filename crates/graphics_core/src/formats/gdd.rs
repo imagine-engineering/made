@@ -5491,7 +5491,8 @@ impl InspectedGddV1 {
                 can_draw_artboard,
             )
             .await?;
-            output.brush_targets = self.saved_canvas_brush_targets(&detached, &ids, &output.render);
+            output.brush_targets =
+                self.saved_canvas_brush_targets(&detached, &interface, &ids, &output.render);
             if can_draw_artboard {
                 output.snapping_document = Some(self.canvas_snapping_document(
                     interface,
@@ -5648,7 +5649,7 @@ impl InspectedGddV1 {
         let has_canvas_geometry = can_draw_artboard
             || artboards.iter().any(|board| board.pick_target.is_some())
             || artboard_draft;
-        let brush_targets = self.saved_canvas_brush_targets(&detached, &ids, &render);
+        let brush_targets = self.saved_canvas_brush_targets(&detached, &interface, &ids, &render);
         Ok(GddDocumentCanvasOutput {
             snapping_document: has_canvas_geometry
                 .then(|| self.canvas_snapping_document(interface, &render, camera, logical_size)),
@@ -5729,6 +5730,7 @@ impl InspectedGddV1 {
     fn saved_canvas_brush_targets(
         &self,
         network: &NodeNetwork,
+        interface: &NodeNetworkInterface,
         ids: &BTreeMap<NodeId, StorageNodeId>,
         render: &RenderOutput,
     ) -> Vec<GddCanvasBrushTarget> {
@@ -5738,6 +5740,9 @@ impl InspectedGddV1 {
         let mut targets = Vec::new();
         let mut remaining_branches = 64;
         for (&layer_id, layer) in &network.nodes {
+            if interface.is_locked(&layer_id, &[]) {
+                continue;
+            }
             let Some(footprint) = render.metadata.upstream_footprints.get(&layer_id) else {
                 continue;
             };

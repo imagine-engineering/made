@@ -15,6 +15,7 @@ mod layers;
 mod node_catalog;
 mod png_workflow;
 mod session;
+mod tools;
 
 pub use graph::{
     CancelImageLoad, CancelMixEvaluation, GraphicsWorkspaceItem, GraphiteArtboardItem,
