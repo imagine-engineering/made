@@ -138,6 +138,8 @@ const GRAPHITE_NUMERIC_OPERATIONS: [UnaryNumericOperation; 5] = [
 const LAYER_PREVIEW_SIZE: u32 = 128;
 const LAYER_THUMBNAIL_SIZE: UVec2 = UVec2::new(96, 64);
 const SAVED_SCENE_PIXEL_BUDGET: u32 = 16 * 1024 * 1024;
+// The SVG contains base64-encoded PNGs, which need more bytes than the unencoded RGBA pixels.
+const SAVED_SCENE_SVG_BYTE_BUDGET: usize = SAVED_SCENE_PIXEL_BUDGET as usize * 6;
 
 async fn preview_layer_image(
     contents: &InspectedGddV1,
@@ -995,7 +997,7 @@ impl SavedSceneRenderMode {
             scale: target.scale,
             budget: CpuSvgEvaluationBudget {
                 max_viewport_pixels: SAVED_SCENE_PIXEL_BUDGET,
-                max_output_bytes: 64 * 1024,
+                max_output_bytes: SAVED_SCENE_SVG_BYTE_BUDGET,
             },
             raster: self
                 .gpu
@@ -27011,17 +27013,35 @@ mod tests {
             .write(&source, &original)
             .await
             .expect("source archive");
+        let (width, height) = (128, 256);
+        let mut sample = 173_u32;
+        let mut pixels = Vec::new();
+        for row in 0..height {
+            for column in 0..width {
+                sample = sample.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let [red, green, blue, _] = sample.to_be_bytes();
+                if (column - width / 2_i32).abs() <= 4 && (row - height / 2_i32).abs() <= 4 {
+                    pixels.extend([224, 48, 20, 255]);
+                } else {
+                    pixels.extend([red, green, blue, 255]);
+                }
+            }
+        }
         let mut png = Vec::new();
         {
-            let mut encoder = png::Encoder::new(&mut png, 16, 12);
+            let mut encoder = png::Encoder::new(&mut png, width as u32, height as u32);
             encoder.set_color(png::ColorType::Rgba);
             encoder.set_depth(png::BitDepth::Eight);
             encoder
                 .write_header()
                 .expect("PNG header")
-                .write_image_data(&[224, 48, 20, 255].repeat(16 * 12))
+                .write_image_data(&pixels)
                 .expect("PNG pixels");
         }
+        assert!(
+            png.len() > 64 * 1024,
+            "the image exceeds the former SVG budget"
+        );
         let photo = PathBuf::from("/project/Reference.png");
         filesystem.write(&photo, &png).await.expect("write image");
         let invalid = PathBuf::from("/project/Invalid.png");
@@ -27093,11 +27113,14 @@ mod tests {
         assert_blank(window);
         click(window, "GRAPHITE-GDD-OPEN-CANVAS");
         choose(window, Some(photo.clone()));
-        let assert_frame = |window: &gpui::VisualTestContext| {
-            item.read_with(window, |item, _| {
+        let assert_frame = |window: &gpui::VisualTestContext,
+                            document: &Entity<GraphiteDocumentItem>| {
+            document.read_with(window, |item, _| {
                 let canvas = item.scene_canvas.as_ref().expect("open Canvas");
-                let SavedSceneFrame::Ready(frame) = &canvas.frame else {
-                    panic!("inserted image in Canvas: {:?}", item.copy_feedback);
+                let frame = match &canvas.frame {
+                    SavedSceneFrame::Ready(frame) => frame,
+                    SavedSceneFrame::Failed(error) => panic!("inserted image in Canvas: {error}"),
+                    _ => panic!("inserted image in Canvas: {:?}", item.copy_feedback),
                 };
                 let dimensions = frame.size(0);
                 let width = usize::from(dimensions.width);
@@ -27110,7 +27133,7 @@ mod tests {
                 );
             });
         };
-        assert_frame(window);
+        assert_frame(window, &item);
         let layer = item.read_with(window, |item, cx| {
             assert!(item.is_dirty(cx));
             let working = item
@@ -27134,7 +27157,7 @@ mod tests {
         window.dispatch_action(editor::actions::Redo);
         window.run_until_parked();
         paint(window);
-        assert_frame(window);
+        assert_frame(window, &item);
 
         let destination = PathBuf::from("/project/image-inserted.gdd");
         let project = workspace.read_with(window, |workspace, _| workspace.project().clone());
@@ -27168,6 +27191,9 @@ mod tests {
                 .iter()
                 .any(|node| { node.storage_id() == layer && node.display_name() == "Reference" })
         );
+        paint(window);
+        click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+        assert_frame(window, &reopened);
         assert_eq!(
             filesystem
                 .load_bytes(&source)
