@@ -283,6 +283,8 @@ pub enum GddArchiveError {
     UnsupportedSplitVec2Input,
     #[error("Hide the Vec2 port before editing its literal.")]
     ExposedSplitVec2Input,
+    #[error("Connect an exposed Split Vec2 input to a supported Vec2 output in the same graph.")]
+    UnsupportedSplitVec2Connection,
     #[error("Hide the Graphite Value port before editing its literal.")]
     ExposedGraphNumericInput,
     #[error("Enter a finite number for the Graphite Value input.")]
@@ -1220,6 +1222,8 @@ pub struct GddGraphNode {
     can_set_document_artboard: bool,
     split_vec2_document_output: Option<SplitVec2DocumentOutput>,
     split_vec2_input: Option<GddSplitVec2Input>,
+    pinned_split_vec2: bool,
+    can_supply_vec2: bool,
     can_supply_numeric_export: bool,
     can_copy_graph_node: bool,
     grid_position: Option<[i32; 2]>,
@@ -1692,6 +1696,22 @@ impl GddGraphNode {
         self.split_vec2_input
     }
 
+    pub fn split_vec2_input_port(&self) -> Option<&GddGraphInputPort> {
+        self.pinned_split_vec2.then_some(())?;
+        self.input_ports.first()
+    }
+
+    pub fn can_connect_split_vec2_from(&self, source: &Self) -> bool {
+        self.same_network_as(source)
+            && self.local_id != source.local_id
+            && source.can_supply_vec2
+            && source.can_supply_numeric_export
+            && self.split_vec2_input_port().is_some_and(|port| {
+                port.exposed
+                    && !matches!(&port.source, Some(GddGraphPortSource::Node { storage_id, .. }) if *storage_id == source.storage_id)
+            })
+    }
+
     pub fn artboard_geometry(&self) -> Option<GddArtboardGeometry> {
         self.artboard_geometry
     }
@@ -2069,6 +2089,8 @@ impl InspectedGddV1 {
                     can_set_document_artboard: false,
                     split_vec2_document_output: None,
                     split_vec2_input: None,
+                    pinned_split_vec2: false,
+                    can_supply_vec2: false,
                     can_supply_numeric_export: false,
                     can_copy_graph_node: false,
                     grid_position: None,
@@ -2278,6 +2300,9 @@ impl InspectedGddV1 {
                 node.axis_input = graph_axis_literal(document);
                 node.combine_vec2_inputs =
                     [XY::X, XY::Y].map(|axis| combine_vec2_literal(document, axis));
+                node.can_supply_vec2 = matches!(&document.implementation,
+                    DocumentNodeImplementation::ProtoNode(identifier)
+                        if identifier == &combine_vec_2::IDENTIFIER || identifier == &normalize::IDENTIFIER);
             }
             if path.is_empty()
                 && let Some(document) = interface.document_node(&node.local_id, path)
@@ -2350,9 +2375,12 @@ impl InspectedGddV1 {
             node.can_supply_numeric_export = node.can_preview_numeric_output
                 && !interface.is_chain(&node.local_id, path)
                 && interface.number_of_outputs(&node.local_id, path) == 1;
-            if node.nested_network.is_some() {
-                node.split_vec2_input = saved_split_vec2_input(&interface, node.local_id, path);
-                if path.is_empty() && node.split_vec2_input.is_some() {
+            if node.nested_network.is_some()
+                && let Some(input) = saved_pinned_split_vec2_input(&interface, node.local_id, path)
+            {
+                node.pinned_split_vec2 = true;
+                node.split_vec2_input = split_vec2_literal(input);
+                if path.is_empty() {
                     node.split_vec2_document_output = split_vec2_document_output_state(
                         &interface.document_network().exports,
                         node.local_id,
@@ -5334,7 +5362,7 @@ impl InspectedGddV1 {
             return Err(GddArchiveError::UnchangedGraphInput);
         }
         let interface = self.runtime_graph().await?.into_interface()?;
-        if saved_split_vec2_input(&interface, node.local_id, &[]).is_none()
+        if saved_pinned_split_vec2_input(&interface, node.local_id, &[]).is_none()
             || split_vec2_document_output_state(
                 &interface.document_network().exports,
                 node.local_id,
@@ -5431,7 +5459,8 @@ impl InspectedGddV1 {
         }
         let path = &node.network_path;
         let mut interface = self.runtime_graph().await?.into_interface()?;
-        if !saved_split_vec2_input(&interface, node.local_id, path)
+        if !saved_pinned_split_vec2_input(&interface, node.local_id, path)
+            .and_then(split_vec2_literal)
             .is_some_and(|saved| saved.same_input(previous))
         {
             return Err(GddArchiveError::UnsupportedSplitVec2Input);
@@ -5445,9 +5474,86 @@ impl InspectedGddV1 {
             .finish_graph_input(node, interface, 0, None, budget)
             .await?;
         let reopened = copy.runtime_graph().await?.into_interface()?;
-        if !saved_split_vec2_input(&reopened, node.local_id, path)
+        if !saved_pinned_split_vec2_input(&reopened, node.local_id, path)
+            .and_then(split_vec2_literal)
             .is_some_and(|saved| saved.same_input(requested))
         {
+            return Err(GddArchiveError::IncompleteGraphNodeEdit);
+        }
+        Ok(copy)
+    }
+
+    pub async fn set_split_vec2_source_in_copy(
+        &self,
+        node: &GddGraphNode,
+        source: Option<&GddGraphNode>,
+        budget: GddArchiveBudget,
+    ) -> Result<Self, GddArchiveError> {
+        self.check_node_edit_target(node)?;
+        let path = &node.network_path;
+        if let Some(source) = source {
+            self.check_node_edit_target(source)?;
+            if !node.can_connect_split_vec2_from(source) {
+                return Err(GddArchiveError::UnsupportedSplitVec2Connection);
+            }
+        }
+        let mut interface = self.runtime_graph().await?.into_interface()?;
+        let current = saved_pinned_split_vec2_input(&interface, node.local_id, path)
+            .ok_or(GddArchiveError::UnsupportedSplitVec2Connection)?;
+        let expected = match source {
+            Some(source) => {
+                if !matches!(
+                    current,
+                    NodeInput::Value { exposed: true, .. }
+                        | NodeInput::Node {
+                            output_index: 0,
+                            ..
+                        }
+                ) {
+                    return Err(GddArchiveError::UnsupportedSplitVec2Connection);
+                }
+                NodeInput::node(source.local_id, 0)
+            }
+            None if matches!(
+                current,
+                NodeInput::Node {
+                    output_index: 0,
+                    ..
+                }
+            ) =>
+            {
+                NodeInput::value(TaggedValue::DVec2(DVec2::ZERO), true)
+            }
+            None => return Err(GddArchiveError::UnsupportedSplitVec2Connection),
+        };
+        if *current == expected {
+            return Err(GddArchiveError::UnchangedGraphInput);
+        }
+        interface.set_input(
+            &InputConnector::node_at_index(node.local_id, 0),
+            expected.clone(),
+            path,
+        );
+        if source.is_some() {
+            let graph = interface.document_network();
+            let network = graph
+                .nested_network(path)
+                .ok_or(GddArchiveError::StaleGraphNetwork)?;
+            let imports =
+                enclosing_network_inputs(graph, path).ok_or(GddArchiveError::StaleGraphNetwork)?;
+            let detached = connected_split_vec2_preview(network, node.local_id, 1, imports)?;
+            typecheck_detached_ranked_network(
+                detached,
+                &[graphite_core_types::concrete!(f64)],
+                "Split Vec2 requires a Vec2 scalar or list.",
+            )
+            .map_err(GddArchiveError::GraphExportTypeMismatch)?;
+        }
+        let copy = self
+            .finish_graph_input(node, interface, 0, None, budget)
+            .await?;
+        let saved = copy.runtime_graph().await?.into_interface()?;
+        if saved_pinned_split_vec2_input(&saved, node.local_id, path) != Some(&expected) {
             return Err(GddArchiveError::IncompleteGraphNodeEdit);
         }
         Ok(copy)
@@ -10602,11 +10708,28 @@ fn split_vec2_document_output_state(
     }
 }
 
-fn saved_split_vec2_input(
-    interface: &NodeNetworkInterface,
+fn split_vec2_literal(input: &NodeInput) -> Option<GddSplitVec2Input> {
+    let NodeInput::Value {
+        tagged_value,
+        exposed,
+    } = input
+    else {
+        return None;
+    };
+    let TaggedValue::DVec2(components) = **tagged_value else {
+        return None;
+    };
+    components.is_finite().then_some(GddSplitVec2Input {
+        components: components.to_array(),
+        exposed: *exposed,
+    })
+}
+
+fn saved_pinned_split_vec2_input<'interface>(
+    interface: &'interface NodeNetworkInterface,
     node_id: NodeId,
     path: &[NodeId],
-) -> Option<GddSplitVec2Input> {
+) -> Option<&'interface NodeInput> {
     if interface.is_layer(&node_id, path) {
         return None;
     }
@@ -10616,24 +10739,16 @@ fn saved_split_vec2_input(
     if metadata.persistent_metadata.reference.as_deref() != Some(SPLIT_VEC2_NODE_NAME) {
         return None;
     }
-    let saved = interface.document_node(&node_id, path)?;
-    let NodeInput::Value {
-        tagged_value,
-        exposed,
-    } = pinned_split_vec2_input(saved)?
-    else {
-        return None;
-    };
-    let TaggedValue::DVec2(components) = **tagged_value else {
-        return None;
-    };
-    if !components.is_finite() {
-        return None;
+    let input = pinned_split_vec2_input(interface.document_node(&node_id, path)?)?;
+    match input {
+        NodeInput::Value { tagged_value, .. } if matches!(**tagged_value, TaggedValue::DVec2(value) if value.is_finite()) => {
+            Some(input)
+        }
+        NodeInput::Node {
+            output_index: 0, ..
+        } => Some(input),
+        _ => None,
     }
-    Some(GddSplitVec2Input {
-        components: components.to_array(),
-        exposed: *exposed,
-    })
 }
 
 fn pinned_split_vec2_input(document: &DocumentNode) -> Option<&NodeInput> {
@@ -11607,21 +11722,18 @@ fn document_numeric_export_network(
             return Err(GddArchiveError::UnsupportedGraphNumericPreview);
         }
         if matches!(output_index, 1 | 2)
-            && let Some(NodeInput::Node {
-                node_id: upstream,
-                output_index: 0,
-            }) = pinned_split_vec2_input(document)
+            && matches!(
+                pinned_split_vec2_input(document),
+                Some(NodeInput::Node {
+                    output_index: 0,
+                    ..
+                })
+            )
         {
-            let mut detached = numeric_preview_network(network, *upstream, imports)?;
-            const SPLIT_VEC2_NODE_COUNT: usize = 3;
-            if detached.nodes.len() + SPLIT_VEC2_NODE_COUNT > MAX_NUMERIC_PREVIEW_NODES {
-                return Err(GddArchiveError::GraphNumericPreviewBudget);
-            }
-            if detached.nodes.insert(node_id, document.clone()).is_some() {
-                return Err(GddArchiveError::CyclicGraphNumericPreview);
-            }
-            detached.exports = vec![NodeInput::node(node_id, output_index)];
-            return Ok((detached, path));
+            return Ok((
+                connected_split_vec2_preview(network, node_id, output_index, imports)?,
+                path,
+            ));
         }
         let Some(NodeInput::Node {
             node_id: source_id,
@@ -11637,6 +11749,35 @@ fn document_numeric_export_network(
         output_index = *source_output;
     }
     Err(GddArchiveError::GraphNumericPreviewBudget)
+}
+
+fn connected_split_vec2_preview(
+    network: &NodeNetwork,
+    split_id: NodeId,
+    output: usize,
+    imports: &[NodeInput],
+) -> Result<NodeNetwork, GddArchiveError> {
+    let document = network
+        .nodes
+        .get(&split_id)
+        .ok_or(GddArchiveError::UnsupportedGraphNumericPreview)?;
+    let Some(NodeInput::Node {
+        node_id: upstream,
+        output_index: 0,
+    }) = pinned_split_vec2_input(document)
+    else {
+        return Err(GddArchiveError::UnsupportedGraphNumericPreview);
+    };
+    let mut detached = numeric_preview_network(network, *upstream, imports)?;
+    const SPLIT_VEC2_NODE_COUNT: usize = 3;
+    if detached.nodes.len() + SPLIT_VEC2_NODE_COUNT > MAX_NUMERIC_PREVIEW_NODES {
+        return Err(GddArchiveError::GraphNumericPreviewBudget);
+    }
+    if detached.nodes.insert(split_id, document.clone()).is_some() {
+        return Err(GddArchiveError::CyclicGraphNumericPreview);
+    }
+    detached.exports = vec![NodeInput::node(split_id, output)];
+    Ok(detached)
 }
 
 fn document_numeric_compilation_error(
