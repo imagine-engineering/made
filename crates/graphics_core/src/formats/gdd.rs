@@ -572,6 +572,7 @@ pub struct GddCanvasRenderTarget<'a> {
 pub struct GddCanvasBrushTarget {
     storage_id: StorageNodeId,
     group_storage_id: Option<StorageNodeId>,
+    style: crate::evaluate::BasicBrushStyle,
     snapshot: Arc<()>,
     pane_to_stroke: DAffine2,
 }
@@ -579,6 +580,14 @@ pub struct GddCanvasBrushTarget {
 impl GddCanvasBrushTarget {
     pub fn matches_node(&self, node: &GddGraphNode) -> bool {
         self.storage_id == node.storage_id && Arc::ptr_eq(&self.snapshot, &node.snapshot)
+    }
+
+    pub fn style(&self) -> crate::evaluate::BasicBrushStyle {
+        self.style
+    }
+
+    pub fn has_layer_group(&self) -> bool {
+        self.group_storage_id.is_some()
     }
 
     pub fn matches_selection(&self, node: &GddGraphNode) -> bool {
@@ -5796,10 +5805,12 @@ impl InspectedGddV1 {
             };
             targets.extend(sources.into_iter().filter_map(|(id, source)| {
                 editable_saved_brush_strokes(source)?;
+                let (_, style) = saved_brush_strokes_inputs(source)?;
                 let group = saved_brush_group(interface, id).ok()?;
                 Some(GddCanvasBrushTarget {
                     storage_id: *ids.get(&id)?,
                     group_storage_id: group.and_then(|group| ids.get(&group.to_node()).copied()),
+                    style,
                     snapshot: self.snapshot.clone(),
                     pane_to_stroke,
                 })
@@ -12195,9 +12206,9 @@ fn validate_new_brush_stroke(
         SAVED_BRUSH_STROKE_BUDGET,
     )?;
     if !style.diameter.is_finite()
-        || style.diameter < 1.
+        || style.diameter < 0.
         || !(0. ..=100.).contains(&style.hardness)
-        || !(1. ..=100.).contains(&style.flow)
+        || !(0. ..=100.).contains(&style.flow)
         || !style
             .color
             .to_gamma_srgb_channels()

@@ -1,6 +1,7 @@
 use std::time::Instant;
 
-use gpui::App;
+use editor::Editor;
+use gpui::{App, AppContext as _, Entity, SharedString, Window};
 use graphics_core::evaluate::BasicBrushStyle;
 use graphite_core_types::Color;
 use graphite_editor::consts::{BRUSH_FLOW_DEFAULT, BRUSH_HARDNESS_DEFAULT, BRUSH_SIZE_DEFAULT};
@@ -21,6 +22,61 @@ pub(crate) fn default_brush_style() -> BasicBrushStyle {
         diameter: BRUSH_SIZE_DEFAULT,
         hardness: BRUSH_HARDNESS_DEFAULT,
         flow: BRUSH_FLOW_DEFAULT,
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct BrushDiameter {
+    pub(crate) pixels: f64,
+    pub(crate) scale_with_viewport: bool,
+}
+
+impl BrushDiameter {
+    pub(crate) fn apply(self, style: BasicBrushStyle, zoom: f64) -> BasicBrushStyle {
+        BasicBrushStyle {
+            diameter: if self.scale_with_viewport {
+                self.pixels / zoom
+            } else {
+                self.pixels
+            },
+            ..style
+        }
+    }
+}
+
+pub(crate) struct BrushDiameterForm {
+    pub(crate) input: Entity<Editor>,
+    pub(crate) scale_with_viewport: bool,
+    pub(crate) error: Option<SharedString>,
+}
+
+impl BrushDiameterForm {
+    pub(crate) fn new(diameter: BrushDiameter, window: &mut Window, cx: &mut App) -> Self {
+        let input = cx.new(|cx| {
+            let mut editor = Editor::single_line(window, cx);
+            editor.set_text(diameter.pixels.to_string(), window, cx);
+            editor
+        });
+        Self {
+            input,
+            scale_with_viewport: diameter.scale_with_viewport,
+            error: None,
+        }
+    }
+
+    pub(crate) fn diameter(&self, cx: &App) -> Option<BrushDiameter> {
+        let pixels = self
+            .input
+            .read(cx)
+            .text(cx)
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|pixels| pixels.is_finite() && *pixels >= 1.)?;
+        Some(BrushDiameter {
+            pixels,
+            scale_with_viewport: self.scale_with_viewport,
+        })
     }
 }
 

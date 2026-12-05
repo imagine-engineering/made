@@ -17,7 +17,8 @@ use gpui::{
     ScrollHandle, SharedString, Subscription, SvgRenderer, Task, WeakEntity, Window, actions, img,
 };
 use graphics_core::evaluate::{
-    CanvasGpuError, CanvasGpuRenderer, CpuSvgEvaluationBudget, UnaryNumericOperation,
+    BasicBrushStyle, CanvasGpuError, CanvasGpuRenderer, CpuSvgEvaluationBudget,
+    UnaryNumericOperation,
 };
 use graphics_core::formats::{
     gdd::{
@@ -783,6 +784,8 @@ struct SavedSceneCanvas {
     artboards: Vec<SavedSceneArtboard>,
     brush_targets: Vec<GddCanvasBrushTarget>,
     brush_armed: bool,
+    brush_diameter: Option<crate::tools::BrushDiameter>,
+    brush_diameter_form: Option<crate::tools::BrushDiameterForm>,
     brush_pressure: Option<f32>,
     brush_stroke: Option<Box<SavedSceneBrushGesture>>,
     brush_error: Option<SharedString>,
@@ -805,15 +808,19 @@ struct SavedSceneBrushGesture {
 
 #[derive(Clone)]
 enum SavedSceneBrushTarget {
-    Existing(Box<GddGraphNode>, GddCanvasBrushTarget),
-    NewLayer(DAffine2),
+    Existing(
+        Box<GddGraphNode>,
+        GddCanvasBrushTarget,
+        Option<BasicBrushStyle>,
+    ),
+    NewLayer(DAffine2, BasicBrushStyle),
 }
 
 impl SavedSceneBrushTarget {
     fn stroke_position(&self, position: DVec2) -> Option<DVec2> {
         match self {
-            Self::Existing(_, target) => target.stroke_position(position),
-            Self::NewLayer(pane_to_document) => {
+            Self::Existing(_, target, _) => target.stroke_position(position),
+            Self::NewLayer(pane_to_document, _) => {
                 let position = pane_to_document.transform_point2(position);
                 position.is_finite().then_some(position)
             }
@@ -2301,6 +2308,7 @@ impl GraphiteDocumentItem {
                 && let Some(canvas) = &mut item.scene_canvas
             {
                 canvas.brush_armed = false;
+                canvas.brush_diameter_form = None;
                 canvas.retire_brush(None, cx);
             }
             cx.notify();
@@ -2383,6 +2391,8 @@ impl GraphiteDocumentItem {
             artboards: Vec::new(),
             brush_targets: Vec::new(),
             brush_armed: false,
+            brush_diameter: None,
+            brush_diameter_form: None,
             brush_pressure: None,
             brush_stroke: None,
             brush_error: None,
@@ -2762,6 +2772,7 @@ impl GraphiteDocumentItem {
         }
         if revision_changed {
             canvas.artwork_hit = None;
+            canvas.brush_diameter_form = None;
         }
         if !working_copy {
             canvas.draw_armed = false;
@@ -3169,6 +3180,7 @@ impl GraphiteDocumentItem {
         };
         canvas.retire_brush(Some(window), cx);
         canvas.brush_armed = !canvas.brush_armed;
+        canvas.brush_diameter_form = None;
         canvas.brush_error = None;
         if canvas.brush_armed {
             canvas.pick_armed = false;
@@ -3176,6 +3188,61 @@ impl GraphiteDocumentItem {
             canvas.resize_armed = false;
             canvas.draw_armed = false;
         }
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    fn toggle_brush_diameter_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let style = self
+            .brush_tool_target(cx)
+            .map(|(_, target)| target.style())
+            .unwrap_or_else(crate::tools::default_brush_style);
+        let Some(canvas) = self
+            .scene_canvas
+            .as_mut()
+            .filter(|canvas| canvas.brush_armed && canvas.brush_stroke.is_none())
+        else {
+            return;
+        };
+        if canvas.brush_diameter_form.take().is_some() {
+            self.focus_handle.focus(window, cx);
+        } else {
+            let diameter = canvas
+                .brush_diameter
+                .unwrap_or(crate::tools::BrushDiameter {
+                    pixels: style.diameter.max(1.),
+                    scale_with_viewport: false,
+                });
+            let form = crate::tools::BrushDiameterForm::new(diameter, window, cx);
+            form.input.focus_handle(cx).focus(window, cx);
+            canvas.brush_diameter_form = Some(form);
+        }
+        cx.notify();
+    }
+
+    fn apply_brush_diameter(
+        &mut self,
+        input: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(canvas) = &mut self.scene_canvas else {
+            return;
+        };
+        let Some(form) = canvas
+            .brush_diameter_form
+            .as_mut()
+            .filter(|form| form.input.entity_id() == input)
+        else {
+            return;
+        };
+        let Some(diameter) = form.diameter(cx) else {
+            form.error = Some("Enter a finite diameter of at least 1 px.".into());
+            cx.notify();
+            return;
+        };
+        canvas.brush_diameter = Some(diameter);
+        canvas.brush_diameter_form = None;
         self.focus_handle.focus(window, cx);
         cx.notify();
     }
@@ -3203,6 +3270,7 @@ impl GraphiteDocumentItem {
             return false;
         };
         if !canvas.brush_armed
+            || canvas.brush_diameter_form.is_some()
             || canvas.brush_stroke.is_some()
             || canvas.pan.is_some()
             || !Arc::ptr_eq(instance, &canvas.instance)
@@ -3211,12 +3279,35 @@ impl GraphiteDocumentItem {
         {
             return false;
         }
+        let pane_to_document = || {
+            navigation
+                .document_to_pane(scene_target.logical_size())
+                .inverse()
+        };
+        let apply_diameter = |style| {
+            canvas.brush_diameter.map_or(style, |diameter| {
+                diameter.apply(style, navigation.camera.zoom())
+            })
+        };
         let target = match existing_target {
-            Some((node, target)) => SavedSceneBrushTarget::Existing(Box::new(node), target),
+            Some((node, target)) => {
+                let saved_style = target.style();
+                let style = apply_diameter(saved_style);
+                let changed = (style.diameter - saved_style.diameter).abs()
+                    > style.diameter.abs().max(saved_style.diameter.abs()) * f64::EPSILON * 8.;
+                if changed && !target.has_layer_group() {
+                    SavedSceneBrushTarget::NewLayer(pane_to_document(), style)
+                } else {
+                    SavedSceneBrushTarget::Existing(
+                        Box::new(node),
+                        target,
+                        changed.then_some(style),
+                    )
+                }
+            }
             None if new_layer_navigation.is_some() => SavedSceneBrushTarget::NewLayer(
-                navigation
-                    .document_to_pane(scene_target.logical_size())
-                    .inverse(),
+                pane_to_document(),
+                apply_diameter(crate::tools::default_brush_style()),
             ),
             None => return false,
         };
@@ -3351,7 +3442,7 @@ impl GraphiteDocumentItem {
                         window,
                         cx,
                     );
-                } else if let SavedSceneBrushTarget::Existing(node, _) = target {
+                } else if let SavedSceneBrushTarget::Existing(node, _, None) = target {
                     self.stage_working_snapshot(
                         revision,
                         async move {
@@ -3384,29 +3475,33 @@ impl GraphiteDocumentItem {
             }
             let (output, prepared_layer) = futures::executor::block_on(async {
                 let viewport = mode.target(target);
-                match brush_target {
-                    SavedSceneBrushTarget::Existing(node, _) => Ok((
-                        contents
-                            .render_document_brush_stroke_draft(&node, &stroke, viewport, camera)
-                            .await?,
-                        None,
-                    )),
-                    SavedSceneBrushTarget::NewLayer(_) => {
-                        let prepared_layer = contents
-                            .create_brush_layer_in_copy(
-                                &[],
-                                crate::tools::default_brush_style(),
-                                stroke,
-                                ARCHIVE_BUDGET,
-                            )
-                            .await?;
-                        let output = prepared_layer
-                            .0
-                            .render_document_canvas(viewport, Some(camera))
-                            .await?;
-                        Ok::<_, GddArchiveError>((output, Some(prepared_layer)))
+                let prepared_layer = match brush_target {
+                    SavedSceneBrushTarget::Existing(node, _, None) => {
+                        return Ok((
+                            contents
+                                .render_document_brush_stroke_draft(
+                                    &node, &stroke, viewport, camera,
+                                )
+                                .await?,
+                            None,
+                        ));
                     }
-                }
+                    SavedSceneBrushTarget::Existing(node, _, Some(style)) => {
+                        contents
+                            .create_brush_group_in_copy(&node, style, stroke, ARCHIVE_BUDGET)
+                            .await?
+                    }
+                    SavedSceneBrushTarget::NewLayer(_, style) => {
+                        contents
+                            .create_brush_layer_in_copy(&[], style, stroke, ARCHIVE_BUDGET)
+                            .await?
+                    }
+                };
+                let output = prepared_layer
+                    .0
+                    .render_document_canvas(viewport, Some(camera))
+                    .await?;
+                Ok::<_, GddArchiveError>((output, Some(prepared_layer)))
             })
             .map_err(|error| error.to_string())?;
             let image = target.render_image(output.render, &renderer)?;
@@ -3456,10 +3551,10 @@ impl GraphiteDocumentItem {
     }
 
     fn cancel_scene_brush(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let cancelled = self
-            .scene_canvas
-            .as_mut()
-            .is_some_and(|canvas| canvas.retire_brush(Some(window), cx));
+        let cancelled = self.scene_canvas.as_mut().is_some_and(|canvas| {
+            let closed = canvas.brush_diameter_form.take().is_some();
+            canvas.retire_brush(Some(window), cx) || closed
+        });
         if cancelled {
             cx.notify();
         }
@@ -4554,6 +4649,76 @@ impl GraphiteDocumentItem {
         }
     }
 
+    fn render_scene_brush_diameter(
+        &self,
+        form: &crate::tools::BrushDiameterForm,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let input = form.input.entity_id();
+        v_flex()
+            .id("graphite-brush-diameter")
+            .occlude()
+            .absolute()
+            .top_9()
+            .left_2()
+            .w_64()
+            .max_w_full()
+            .p_2()
+            .gap_2()
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().colors().border)
+            .bg(cx.theme().colors().surface_background)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(Label::new("Diameter"))
+                    .child(
+                        div()
+                            .id("graphite-brush-diameter-input")
+                            .flex_1()
+                            .min_w_0()
+                            .aria_label("Brush diameter in pixels")
+                            .debug_selector(|| "GRAPHITE-GDD-BRUSH-DIAMETER-INPUT".into())
+                            .child(form.input.clone()),
+                    )
+                    .child(Label::new("px")),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "GRAPHITE-GDD-BRUSH-DIAMETER-SCALE".into())
+                    .child(
+                        Button::new("graphite-brush-diameter-scale", "Scale with Viewport")
+                            .toggle_state(form.scale_with_viewport)
+                            .on_click(cx.listener(move |item, _, _, cx| {
+                                if let Some(form) = item
+                                    .scene_canvas
+                                    .as_mut()
+                                    .and_then(|canvas| canvas.brush_diameter_form.as_mut())
+                                    .filter(|form| form.input.entity_id() == input)
+                                {
+                                    form.scale_with_viewport = !form.scale_with_viewport;
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            )
+            .when_some(form.error.clone(), |panel, error| {
+                panel.child(Label::new(error).color(Color::Error))
+            })
+            .child(
+                div()
+                    .debug_selector(|| "GRAPHITE-GDD-BRUSH-DIAMETER-APPLY".into())
+                    .child(
+                        Button::new("graphite-brush-diameter-apply", "Apply").on_click(
+                            cx.listener(move |item, _, window, cx| {
+                                item.apply_brush_diameter(input, window, cx)
+                            }),
+                        ),
+                    ),
+            )
+    }
+
     fn render_scene_canvas(
         &self,
         canvas: &SavedSceneCanvas,
@@ -4807,6 +4972,13 @@ impl GraphiteDocumentItem {
                                     }))
                             )
                         )
+                    })
+                    .when(show_brush && brush_enabled && canvas.brush_armed, |toolbar| {
+                        toolbar.child(div().debug_selector(|| "GRAPHITE-GDD-CANVAS-BRUSH-DIAMETER".into()).child(
+                            Button::new("graphite-canvas-brush-diameter", "Brush Diameter")
+                                .disabled(canvas.brush_stroke.is_some())
+                                .on_click(cx.listener(|item, _, window, cx| item.toggle_brush_diameter_form(window, cx))),
+                        ))
                     })
                     .when(can_draw, |toolbar| {
                         toolbar.child(
@@ -5205,6 +5377,7 @@ impl GraphiteDocumentItem {
                     .as_ref()
                     .map(|form| self.render_scene_grid_options(form, cx)),
             )
+            .children(canvas.brush_diameter_form.as_ref().map(|form| self.render_scene_brush_diameter(form, cx)))
     }
 
     fn apply_scene_graph_fade(
@@ -26941,6 +27114,97 @@ mod tests {
         });
         eprintln!(
             "Native Brush routed the drag to the selected layer group among two saved styles"
+        );
+
+        let history_after_append = style_history + 1;
+        click(window, "GRAPHITE-GDD-CANVAS-BRUSH-DIAMETER");
+        let (input, zoom) = styled_item.read_with(window, |item, cx| {
+            let canvas = item.scene_canvas.as_ref().expect("selected Brush Canvas");
+            let form = canvas
+                .brush_diameter_form
+                .as_ref()
+                .expect("native Brush Diameter form");
+            assert_eq!(form.input.read(cx).text(cx), "40");
+            (
+                form.input.clone(),
+                canvas.navigation.expect("Brush viewport").camera.zoom(),
+            )
+        });
+        input.update_in(window, |input, window, cx| {
+            input.set_text("NaN", window, cx)
+        });
+        paint(window);
+        click(window, "GRAPHITE-GDD-BRUSH-DIAMETER-APPLY");
+        styled_item.read_with(window, |item, cx| {
+            let form = item
+                .scene_canvas
+                .as_ref()
+                .and_then(|canvas| canvas.brush_diameter_form.as_ref())
+                .expect("invalid diameter remains editable");
+            assert!(form.error.is_some());
+            assert_eq!(
+                item.model
+                    .read(cx)
+                    .gdd_contents()
+                    .expect("unchanged GDD")
+                    .history_len(),
+                history_after_append
+            );
+        });
+        input.update_in(window, |input, window, cx| input.set_text("18", window, cx));
+        paint(window);
+        click(window, "GRAPHITE-GDD-BRUSH-DIAMETER-SCALE");
+        click(window, "GRAPHITE-GDD-BRUSH-DIAMETER-APPLY");
+        styled_item.read_with(window, |item, cx| {
+            assert!(
+                item.scene_canvas
+                    .as_ref()
+                    .and_then(|canvas| canvas.brush_diameter_form.as_ref())
+                    .is_none()
+            );
+            assert_eq!(
+                item.model
+                    .read(cx)
+                    .gdd_contents()
+                    .expect("view-only diameter option")
+                    .history_len(),
+                history_after_append
+            );
+        });
+        drag(window);
+        release(window);
+        styled_item.read_with(window, |item, cx| {
+            assert!(item.copy_feedback.is_none(), "{:?}", item.copy_feedback);
+            let canvas = item.scene_canvas.as_ref().expect("sized Brush Canvas");
+            assert!(canvas.brush_error.is_none(), "{:?}", canvas.brush_error);
+            assert_eq!(canvas.brush_targets.len(), 3);
+            let (node, target) = item
+                .brush_tool_target(cx)
+                .expect("new diameter group is selected");
+            assert_ne!(node.storage_id(), selected_stroke);
+            assert_eq!(target.style().diameter, 18. / zoom);
+            assert_eq!(target.style().color, blue);
+            let earlier = canvas
+                .brush_targets
+                .iter()
+                .any(|target| target.style().color == blue && target.style().diameter == 40.);
+            assert!(earlier);
+        });
+        window.dispatch_action(editor::actions::Undo);
+        window.run_until_parked();
+        paint(window);
+        styled_item.read_with(window, |item, _| {
+            assert_eq!(
+                item.scene_canvas
+                    .as_ref()
+                    .expect("restored Brush Canvas")
+                    .brush_targets
+                    .len(),
+                2
+            );
+        });
+        eprintln!(
+            "Native Brush Diameter applied viewport scaling to a new group, preserved the earlier style, and undid in one step"
         );
     }
 
