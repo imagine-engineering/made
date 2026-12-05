@@ -24,7 +24,11 @@ use graphite_raster_nodes::std_nodes::{
     noise_pattern,
 };
 use graphite_raster_types::{CPU, Raster};
-use graphite_std::{Graphic, graphic::FlattenRasterNode};
+use graphite_std::{
+    Graphic,
+    brush::{BrushStrokesNode, Stroke},
+    graphic::FlattenRasterNode,
+};
 use graphite_vector_types::Gradient;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -785,6 +789,73 @@ impl NoisePatternParameters {
             Item::new_from_element(self.cellular_jitter),
         )
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct BrushStrokeBudget {
+    pub max_strokes: usize,
+    pub max_samples: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum BrushStrokesError {
+    #[error("Enter finite brush style values.")]
+    InvalidStyle,
+    #[error("Stroke {index} contains inconsistent or nonfinite samples.")]
+    InvalidStroke { index: usize },
+    #[error("The inputs exceed the brush stroke or sample limit.")]
+    BudgetExceeded,
+    #[error(transparent)]
+    Evaluation(#[from] RasterEvaluationError),
+}
+
+pub fn evaluate_brush_strokes_cpu(
+    strokes: List<Stroke>,
+    colors: List<Color>,
+    diameter: f64,
+    hardness: f64,
+    flow: f64,
+    budget: BrushStrokeBudget,
+) -> Result<List<Graphic>, BrushStrokesError> {
+    if ![diameter, hardness, flow].into_iter().all(f64::is_finite)
+        || colors.element(0).is_some_and(|color| {
+            !color
+                .to_gamma_srgb_channels()
+                .into_iter()
+                .all(f32::is_finite)
+        })
+    {
+        return Err(BrushStrokesError::InvalidStyle);
+    }
+    if strokes.len().max(colors.len()) > budget.max_strokes {
+        return Err(BrushStrokesError::BudgetExceeded);
+    }
+    let mut remaining_samples = budget.max_samples;
+    for (index, stroke) in strokes.iter_element_values().enumerate() {
+        remaining_samples = remaining_samples
+            .checked_sub(stroke.len())
+            .ok_or(BrushStrokesError::BudgetExceeded)?;
+        if !stroke.is_valid()
+            || stroke.samples().any(|sample| {
+                !sample.position.is_finite()
+                    || !sample.pressure.is_finite()
+                    || !sample.tilt.is_finite()
+                    || !sample.twist.is_finite()
+                    || !sample.time.is_finite()
+            })
+        {
+            return Err(BrushStrokesError::InvalidStroke { index });
+        }
+    }
+    let node = BrushStrokesNode::new(
+        FutureWrapperNode::new(ClonedNode::new(strokes)),
+        FutureWrapperNode::new(ClonedNode::new(colors)),
+        FutureWrapperNode::new(ClonedNode::new(Item::new_from_element(diameter))),
+        FutureWrapperNode::new(ClonedNode::new(Item::new_from_element(hardness))),
+        FutureWrapperNode::new(ClonedNode::new(Item::new_from_element(flow))),
+    );
+    futures::executor::block_on(AssertUnwindSafe(node.eval(())).catch_unwind())
+        .map_err(|_| BrushStrokesError::Evaluation(RasterEvaluationError))
 }
 
 pub fn evaluate_flatten_raster(
@@ -2116,6 +2187,117 @@ mod tests {
             evaluate_noise_pattern_cpu_list(None, empty, budget)
                 .expect("empty mapped argument")
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn at_gra_node_161_2_brush_strokes_preserve_editable_paths_and_style_attributes() {
+        use graphite_core_types::list::{
+            ATTR_COLOR, ATTR_DIAMETER, ATTR_FLOW, ATTR_HARDNESS, ATTR_TRANSFORM,
+        };
+        use graphite_glam::DAffine2;
+        use graphite_std::brush::Channel;
+
+        let strokes: List<_> = [
+            Item::new_from_element(Stroke {
+                position: vec![DVec2::new(1., 2.), DVec2::new(3., 4.)],
+                pressure: Channel::Samples(vec![0.2, 0.8]),
+                seed: 41,
+                ..Stroke::default()
+            })
+            .with_attribute("label", String::from("initial stroke")),
+            Item::new_from_element(Stroke {
+                position: vec![DVec2::new(-4., 2.)],
+                seed: 42,
+                ..Stroke::default()
+            })
+            .with_attribute(
+                ATTR_TRANSFORM,
+                DAffine2::from_translation(DVec2::new(8., 2.)),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let color = Color::from_gamma_srgb_channels(0.6, 0.3, 0.2, 0.5);
+        let colors: List<_> = [color, Color::WHITE]
+            .map(Item::new_from_element)
+            .into_iter()
+            .collect();
+        let budget = BrushStrokeBudget {
+            max_strokes: 2,
+            max_samples: 3,
+        };
+        let output =
+            evaluate_brush_strokes_cpu(strokes.clone(), colors.clone(), 24., 35., 65., budget)
+                .expect("pinned Brush Strokes");
+        assert_eq!(output.len(), 1);
+        let Some(Graphic::StrokeList(retained)) = output.element(0) else {
+            panic!("source stroke list remains editable");
+        };
+        assert_eq!(retained, &strokes);
+        assert_eq!(output.attribute::<Color>(ATTR_COLOR, 0), Some(&color));
+        assert_eq!(output.attribute::<f64>(ATTR_DIAMETER, 0), Some(&24.));
+        assert_eq!(output.attribute::<f64>(ATTR_HARDNESS, 0), Some(&0.35));
+        assert_eq!(output.attribute::<f64>(ATTR_FLOW, 0), Some(&0.65));
+
+        let limited = evaluate_brush_strokes_cpu(strokes, colors, -1., 110., -5., budget)
+            .expect("pinned hard style limits");
+        assert_eq!(limited.attribute::<f64>(ATTR_DIAMETER, 0), Some(&0.));
+        assert_eq!(limited.attribute::<f64>(ATTR_HARDNESS, 0), Some(&1.));
+        assert_eq!(limited.attribute::<f64>(ATTR_FLOW, 0), Some(&0.));
+    }
+
+    #[test]
+    fn at_gra_node_161_2_validates_stroke_channels_and_sample_budget() {
+        use graphite_std::brush::Channel;
+
+        let valid = Stroke {
+            position: vec![DVec2::ZERO, DVec2::ONE],
+            ..Stroke::default()
+        };
+        let malformed = Stroke {
+            pressure: Channel::Samples(vec![1.]),
+            ..valid.clone()
+        };
+        let nonfinite = Stroke {
+            time: Channel::Uniform(f64::NAN),
+            ..valid.clone()
+        };
+        let budget = BrushStrokeBudget {
+            max_strokes: 1,
+            max_samples: 2,
+        };
+        for stroke in [malformed, nonfinite] {
+            assert_eq!(
+                evaluate_brush_strokes_cpu(
+                    List::new_from_element(stroke),
+                    List::new(),
+                    40.,
+                    0.,
+                    100.,
+                    budget
+                ),
+                Err(BrushStrokesError::InvalidStroke { index: 0 }),
+            );
+        }
+        assert_eq!(
+            evaluate_brush_strokes_cpu(
+                List::new_from_element(valid),
+                List::new(),
+                40.,
+                0.,
+                100.,
+                BrushStrokeBudget {
+                    max_samples: 1,
+                    ..budget
+                }
+            ),
+            Err(BrushStrokesError::BudgetExceeded),
+        );
+        let empty = evaluate_brush_strokes_cpu(List::new(), List::new(), 40., 0., 100., budget)
+            .expect("pinned empty stroke group");
+        assert!(
+            matches!(empty.element(0), Some(Graphic::StrokeList(strokes)) if strokes.is_empty())
         );
     }
 

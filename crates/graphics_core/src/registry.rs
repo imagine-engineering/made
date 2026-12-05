@@ -2007,6 +2007,59 @@ mod tests {
     }
 
     #[test]
+    fn at_gra_node_161_1_preserves_the_pinned_brush_strokes_contract() {
+        use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::resolve_proto_node_type;
+        use graphite_std::brush::{Stroke, brush_strokes};
+
+        let identifier = brush_strokes::IDENTIFIER;
+        assert_eq!(identifier.as_str(), "brush_nodes::BrushStrokesNode");
+        let registered = registered_node(identifier.as_str()).expect("pinned Brush Strokes");
+        assert_eq!(registered.metadata.display_name, "Brush Strokes");
+        assert_eq!(registered.metadata.category, "Raster: Brush");
+        assert!(registered.metadata.context_features.is_empty());
+        assert_eq!(
+            registered
+                .metadata
+                .fields
+                .iter()
+                .map(|field| field.name)
+                .collect::<Vec<_>>(),
+            ["Strokes", "Color", "Diameter", "Hardness", "Flow"],
+        );
+        assert_eq!(
+            registered.signatures,
+            [ranked_signature(
+                [
+                    list!(Stroke),
+                    list!(Color),
+                    item!(f64),
+                    item!(f64),
+                    item!(f64)
+                ],
+                concrete!(List<Graphic>),
+            )]
+        );
+        let template = resolve_proto_node_type(identifier)
+            .expect("source template")
+            .default_node_template();
+        assert_eq!(template.inputs.len(), 5);
+        assert_eq!(
+            template
+                .inputs
+                .iter()
+                .skip(2)
+                .map(NodeInput::as_value)
+                .collect::<Vec<_>>(),
+            [
+                &TaggedValue::Number(40.),
+                &TaggedValue::Number(0.),
+                &TaggedValue::Number(100.)
+            ]
+            .map(Some),
+        );
+    }
+
+    #[test]
     fn at_gra_node_152_1_registry_uses_original_canonical_metadata_and_input_symbol() {
         let identifier = invert::IDENTIFIER;
         assert_eq!(identifier.as_str(), "raster_nodes::adjustments::InvertNode");
