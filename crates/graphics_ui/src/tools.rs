@@ -4,8 +4,8 @@ use editor::Editor;
 use gpui::{App, AppContext as _, Entity, RenderImage, SharedString, Task, Window};
 use graphics_core::evaluate::BasicBrushStyle;
 use graphics_core::formats::gdd::{
-    GddCanvasPathAnchor, GddCanvasPathHandle, GddCanvasPathHandleMarker,
-    GddCanvasPathHandleModifiers, StorageNodeId,
+    GddCanvasPathAnchor, GddCanvasPathHandle, GddCanvasPathHandleGesture,
+    GddCanvasPathHandleMarker, GddCanvasPathPointer, StorageNodeId,
 };
 use graphite_core_types::Color;
 use graphite_editor::consts::{BRUSH_FLOW_DEFAULT, BRUSH_HARDNESS_DEFAULT, BRUSH_SIZE_DEFAULT};
@@ -22,27 +22,35 @@ pub(crate) struct CanvasPathTool {
     pub drag: Option<CanvasPathAnchorDrag>,
 }
 
-#[derive(Clone)]
 pub(crate) enum CanvasPathTarget {
     Anchor(Arc<GddCanvasPathAnchor>),
-    Handle(Arc<GddCanvasPathHandle>),
+    DirectHandle(Arc<GddCanvasPathHandle>),
+    Handle {
+        point: ManipulatorPointId,
+        gesture: Box<GddCanvasPathHandleGesture>,
+    },
 }
 
 impl CanvasPathTarget {
     pub fn point(&self) -> ManipulatorPointId {
         match self {
             Self::Anchor(anchor) => ManipulatorPointId::Anchor(anchor.point()),
-            Self::Handle(handle) => handle.point(),
+            Self::DirectHandle(handle) => handle.point(),
+            Self::Handle { point, .. } => *point,
         }
     }
 
     pub fn motion(&self, offset: DVec2, modifiers: gpui::Modifiers) -> CanvasPathMotion {
-        let is_handle = matches!(self, Self::Handle(_));
         CanvasPathMotion {
             offset,
-            handle_modifiers: GddCanvasPathHandleModifiers {
-                equidistant: is_handle && modifiers.alt,
-                snap_angle: is_handle && modifiers.shift && !modifiers.control,
+            modifiers: match self {
+                Self::Anchor(_) => gpui::Modifiers::default(),
+                Self::DirectHandle(_) | Self::Handle { .. } => gpui::Modifiers {
+                    alt: modifiers.alt,
+                    control: modifiers.control,
+                    shift: modifiers.shift,
+                    ..Default::default()
+                },
             },
         }
     }
@@ -51,7 +59,18 @@ impl CanvasPathTarget {
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct CanvasPathMotion {
     pub offset: DVec2,
-    pub handle_modifiers: GddCanvasPathHandleModifiers,
+    pub modifiers: gpui::Modifiers,
+}
+
+impl CanvasPathMotion {
+    pub fn pointer_at(self, start: DVec2) -> GddCanvasPathPointer {
+        GddCanvasPathPointer {
+            position: start + self.offset,
+            alt: self.modifiers.alt,
+            control: self.modifiers.control,
+            shift: self.modifiers.shift,
+        }
+    }
 }
 
 pub(crate) struct CanvasPathPreview {
@@ -70,6 +89,7 @@ pub(crate) struct CanvasPathAnchorDrag {
     pub preview_attempted: Option<CanvasPathMotion>,
     pub preview_task: Option<Task<()>>,
     pub preview_error: Option<SharedString>,
+    pub gesture_failed: bool,
 }
 
 pub(crate) fn paint_canvas_path_anchors(

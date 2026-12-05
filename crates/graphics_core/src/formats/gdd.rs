@@ -316,6 +316,8 @@ pub enum GddArchiveError {
     UnknownPathAnchor,
     #[error("Select a visible handle on the saved Graphite Path.")]
     UnsupportedCanvasPathHandle,
+    #[error("The source Graphite Path tool could not initialize its native environment.")]
+    SourcePathToolUnavailable,
     #[error("This Graphite Path point movement would produce invalid geometry.")]
     InvalidPathAnchorGeometry,
     #[error("Select a Graphite Text node with editable text and a supported font input.")]
@@ -957,7 +959,7 @@ impl GddCanvasPathHandleGesture {
 fn source_path_tool_executor() -> Result<&'static Mutex<NodeGraphExecutor>, GddArchiveError> {
     // The source tool's hints read the editor environment. A new executor replaces the global
     // node runtime, so initialize the tool's executor once for all detached gestures.
-    static EXECUTOR: OnceLock<Result<Mutex<NodeGraphExecutor>, &'static str>> = OnceLock::new();
+    static EXECUTOR: OnceLock<Option<Mutex<NodeGraphExecutor>>> = OnceLock::new();
     EXECUTOR
         .get_or_init(|| {
             std::panic::catch_unwind(|| {
@@ -981,12 +983,10 @@ fn source_path_tool_executor() -> Result<&'static Mutex<NodeGraphExecutor>, GddA
                 );
                 Mutex::new(NodeGraphExecutor::default())
             })
-            .map_err(
-                |_| "The source Graphite Path tool could not initialize its native environment.",
-            )
+            .ok()
         })
         .as_ref()
-        .map_err(|message| GddArchiveError::GraphLayerPreviewEvaluation((*message).into()))
+        .ok_or(GddArchiveError::SourcePathToolUnavailable)
 }
 
 fn path_handle_gesture_input(
