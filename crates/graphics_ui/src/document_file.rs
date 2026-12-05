@@ -51,7 +51,8 @@ use graphite_std::{
     application_io::{ExportFormat as RenderFormat, RenderConfig},
     extract_xy::XY,
     raster_nodes::adjustments::{
-        AdjustmentChannel, DesaturateMethod, RedGreenBlue, RedGreenBlueAlpha,
+        AdjustmentChannel, DesaturateMethod, RedGreenBlue, RedGreenBlueAlpha, RelativeAbsolute,
+        SelectiveColorChoice,
     },
     text_nodes::TextAlign,
     transform::Footprint,
@@ -5619,6 +5620,8 @@ impl GraphiteDocumentItem {
                     | GddRasterAdjustmentValue::BlendMode(_)
                     | GddRasterAdjustmentValue::DesaturateMethod(_)
                     | GddRasterAdjustmentValue::MixerChannel(_)
+                    | GddRasterAdjustmentValue::SelectiveColorGroup(_)
+                    | GddRasterAdjustmentValue::SelectiveColorMode(_)
                     | GddRasterAdjustmentValue::LevelsChannel(_) => continue,
                 };
                 form.raster_adjustment_values
@@ -8024,6 +8027,8 @@ impl GraphiteDocumentItem {
             | GddRasterAdjustmentValue::BlendMode(_)
             | GddRasterAdjustmentValue::DesaturateMethod(_)
             | GddRasterAdjustmentValue::MixerChannel(_)
+            | GddRasterAdjustmentValue::SelectiveColorGroup(_)
+            | GddRasterAdjustmentValue::SelectiveColorMode(_)
             | GddRasterAdjustmentValue::LevelsChannel(_) => {
                 return;
             }
@@ -9154,9 +9159,13 @@ impl GraphiteDocumentItem {
                     }
                     GddRasterAdjustmentValue::LevelsChannel(_)
                     | GddRasterAdjustmentValue::MixerChannel(_)
+                    | GddRasterAdjustmentValue::SelectiveColorGroup(_)
                     | GddRasterAdjustmentValue::BlendMode(_)
                     | GddRasterAdjustmentValue::DesaturateMethod(_) => {
                         self.render_raster_adjustment_choice(node, input, window, cx)?
+                    }
+                    GddRasterAdjustmentValue::SelectiveColorMode(mode) => {
+                        self.render_selective_color_mode(node, index, *mode, cx)
                     }
                 })
             }))
@@ -9254,6 +9263,27 @@ impl GraphiteDocumentItem {
                     })
                     .collect(),
             ),
+            GddRasterAdjustmentValue::SelectiveColorGroup(current) => (
+                "Colors",
+                "graphite-gdd-selective-color-group",
+                "GRAPHITE-GDD-SELECTIVE-COLOR-GROUP",
+                current.to_string(),
+                SelectiveColorChoice::list()
+                    .iter()
+                    .map(|group| {
+                        group
+                            .iter()
+                            .map(|(choice, option)| {
+                                (
+                                    SharedString::from(option.label),
+                                    *choice == current,
+                                    GddRasterAdjustmentValue::SelectiveColorGroup(*choice),
+                                )
+                            })
+                            .collect()
+                    })
+                    .collect(),
+            ),
             _ => return None,
         };
         let item = cx.entity().downgrade();
@@ -9310,6 +9340,58 @@ impl GraphiteDocumentItem {
                         .disabled(self.copy_task.is_some()),
                 ),
             ),
+        )
+    }
+
+    fn render_selective_color_mode(
+        &self,
+        node: &GddGraphNode,
+        index: usize,
+        current: RelativeAbsolute,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        div().child(
+            h_flex()
+                .id("graphite-gdd-selective-color-mode")
+                .gap_2()
+                .role(gpui::Role::RadioGroup)
+                .aria_label("Mode")
+                .child(Label::new("Mode"))
+                .children(RelativeAbsolute::list().iter().copied().flatten().map(
+                    |(mode, option)| {
+                        let mode = *mode;
+                        let name = option.label;
+                        let selector = format!(
+                            "GRAPHITE-GDD-SELECTIVE-COLOR-MODE-{}",
+                            name.to_ascii_uppercase()
+                        );
+                        let node = Box::new(node.clone());
+                        div().debug_selector(move || selector.clone()).child(
+                            Button::new(format!("graphite-gdd-selective-color-mode-{name}"), name)
+                                .aria_role(gpui::Role::RadioButton)
+                                .toggle_state(mode == current)
+                                .tab_index(0isize)
+                                .disabled(self.copy_task.is_some())
+                                .on_click(cx.listener(move |item, _, window, cx| {
+                                    if mode != current && item.model.read(cx).working.is_some() {
+                                        item.apply_graph_edit(
+                                            GraphiteCopy::EditNode {
+                                                node: node.clone(),
+                                                change: NodeCopyChange::RasterAdjustmentInput(
+                                                    index,
+                                                    GddRasterAdjustmentValue::SelectiveColorMode(
+                                                        mode,
+                                                    ),
+                                                ),
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                })),
+                        )
+                    },
+                )),
         )
     }
 
@@ -24870,6 +24952,92 @@ mod tests {
                 .map(|input| input.index)
                 .collect::<Vec<_>>(),
             [1, 2, 3, 4, 5],
+        );
+        assert_eq!(
+            filesystem.load_bytes(&path).await.expect("original ZIP"),
+            original
+        );
+    }
+
+    #[gpui::test]
+    async fn at_gra_node_156_workspace_edits_saved_selective_color_records(
+        cx: &mut TestAppContext,
+    ) {
+        use graphite_std::raster_nodes::adjustments::selective_color;
+
+        let original = raster_adjustment_source_zip(selective_color::IDENTIFIER, 646).await;
+        let (workspace, window) = native_workspace(cx).await;
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let path = PathBuf::from("/project/selective-color.gdd.zip");
+        filesystem
+            .write(&path, &original)
+            .await
+            .expect("source Selective Color document");
+        workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(path.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open source");
+        choose_copy_node(window, "GRAPHITE-GDD-NODE-COPY-ITEM-0");
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        click(window, "GRAPHITE-GDD-SELECTIVE-COLOR-GROUP");
+        click(window, "GRAPHITE-GDD-SELECTIVE-COLOR-GROUP-NEUTRALS");
+        assert!(
+            window
+                .debug_bounds("GRAPHITE-GDD-RASTER-ADJUSTMENT-INPUT-2")
+                .is_none()
+        );
+        click(window, "GRAPHITE-GDD-RASTER-ADJUSTMENT-INPUT-30");
+        window.dispatch_action(editor::actions::SelectAll);
+        window.simulate_input("-22");
+        window.run_until_parked();
+        paint(window);
+        click(window, "GRAPHITE-GDD-APPLY-RASTER-ADJUSTMENT-INPUT-30");
+        click(window, "GRAPHITE-GDD-SELECTIVE-COLOR-MODE-ABSOLUTE");
+        let edited_path = PathBuf::from("/project/edited-selective-color.gdd");
+        click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+        window.simulate_new_path_selection(|_| Some(edited_path.clone()));
+        window.run_until_parked();
+        let saved = read_graphite_folder(filesystem.as_ref(), &edited_path)
+            .await
+            .expect("reopen edited Selective Color");
+        let nodes = saved.graph_nodes().await.expect("saved graph");
+        let [node] = nodes.as_slice() else {
+            panic!("reopened Selective Color");
+        };
+        let parameters = node.raster_adjustment_inputs();
+        assert_eq!(parameters.len(), 38);
+        let find = |index| {
+            &parameters
+                .iter()
+                .find(|input| input.index == index)
+                .expect("saved parameter")
+                .value
+        };
+        assert!(matches!(
+            find(1),
+            GddRasterAdjustmentValue::SelectiveColorMode(RelativeAbsolute::Absolute)
+        ));
+        assert!(matches!(
+            find(2),
+            GddRasterAdjustmentValue::Scalar(GddNumericValue::Number(0.))
+        ));
+        assert!(matches!(
+            find(30),
+            GddRasterAdjustmentValue::Scalar(GddNumericValue::Number(-22.))
+        ));
+        assert!(matches!(
+            find(38),
+            GddRasterAdjustmentValue::SelectiveColorGroup(SelectiveColorChoice::Neutrals)
+        ));
+        assert_eq!(
+            node.visible_raster_adjustment_inputs()
+                .map(|input| input.index)
+                .collect::<Vec<_>>(),
+            [38, 30, 31, 32, 33, 1],
         );
         assert_eq!(
             filesystem.load_bytes(&path).await.expect("original ZIP"),

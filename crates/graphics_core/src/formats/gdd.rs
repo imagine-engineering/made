@@ -85,9 +85,10 @@ use graphite_math_nodes::{
 };
 use graphite_raster_nodes::{
     adjustments::{
-        AdjustmentChannel, DesaturateMethod, RedGreenBlue, RedGreenBlueAlpha, black_and_white,
-        brightness_contrast, channel_mixer, desaturate, exposure, extract_channel,
-        gamma_correction, invert, levels, make_opaque, posterize, threshold, vibrance,
+        AdjustmentChannel, DesaturateMethod, RedGreenBlue, RedGreenBlueAlpha, RelativeAbsolute,
+        SelectiveColorChoice, black_and_white, brightness_contrast, channel_mixer, desaturate,
+        exposure, extract_channel, gamma_correction, invert, levels, make_opaque, posterize,
+        selective_color, threshold, vibrance,
     },
     blending_nodes::color_overlay,
     std_nodes::{combine_channels, empty_image},
@@ -1324,6 +1325,8 @@ pub enum GddRasterAdjustmentValue {
     DesaturateMethod(DesaturateMethod),
     BlendMode(BlendMode),
     MixerChannel(RedGreenBlue),
+    SelectiveColorGroup(SelectiveColorChoice),
+    SelectiveColorMode(RelativeAbsolute),
 }
 
 impl GddRasterAdjustmentValue {
@@ -1344,6 +1347,8 @@ impl GddRasterAdjustmentValue {
             TaggedValue::DesaturateMethod(value) => Some(Self::DesaturateMethod(*value)),
             TaggedValue::BlendMode(value) => Some(Self::BlendMode(*value)),
             TaggedValue::RedGreenBlue(value) => Some(Self::MixerChannel(*value)),
+            TaggedValue::SelectiveColorChoice(value) => Some(Self::SelectiveColorGroup(*value)),
+            TaggedValue::RelativeAbsolute(value) => Some(Self::SelectiveColorMode(*value)),
             _ => None,
         }
     }
@@ -1357,6 +1362,10 @@ impl GddRasterAdjustmentValue {
             (Self::DesaturateMethod(first), Self::DesaturateMethod(second)) => first == second,
             (Self::BlendMode(first), Self::BlendMode(second)) => first == second,
             (Self::MixerChannel(first), Self::MixerChannel(second)) => first == second,
+            (Self::SelectiveColorGroup(first), Self::SelectiveColorGroup(second)) => {
+                first == second
+            }
+            (Self::SelectiveColorMode(first), Self::SelectiveColorMode(second)) => first == second,
             _ => false,
         }
     }
@@ -1943,6 +1952,7 @@ impl GddGraphNode {
         let mut leading_toggle = None;
         let mut channel_picker = None;
         let mut visible_parameters = None;
+        let mut trailing_mode = None;
         for input in inputs {
             let (start, end) = match input.value {
                 GddRasterAdjustmentValue::LevelsChannel(channel) => {
@@ -1999,6 +2009,50 @@ impl GddGraphNode {
                         }
                     }
                 }
+                GddRasterAdjustmentValue::SelectiveColorGroup(group) => {
+                    channel_picker = Some(input);
+                    trailing_mode = inputs
+                        .iter()
+                        .find(|input| input.index == selective_color::ModeInput::INDEX);
+                    match group {
+                        SelectiveColorChoice::Reds => (
+                            selective_color::RCInput::INDEX,
+                            selective_color::RKInput::INDEX,
+                        ),
+                        SelectiveColorChoice::Yellows => (
+                            selective_color::YCInput::INDEX,
+                            selective_color::YKInput::INDEX,
+                        ),
+                        SelectiveColorChoice::Greens => (
+                            selective_color::GCInput::INDEX,
+                            selective_color::GKInput::INDEX,
+                        ),
+                        SelectiveColorChoice::Cyans => (
+                            selective_color::CCInput::INDEX,
+                            selective_color::CKInput::INDEX,
+                        ),
+                        SelectiveColorChoice::Blues => (
+                            selective_color::BCInput::INDEX,
+                            selective_color::BKInput::INDEX,
+                        ),
+                        SelectiveColorChoice::Magentas => (
+                            selective_color::MCInput::INDEX,
+                            selective_color::MKInput::INDEX,
+                        ),
+                        SelectiveColorChoice::Whites => (
+                            selective_color::WCInput::INDEX,
+                            selective_color::WKInput::INDEX,
+                        ),
+                        SelectiveColorChoice::Neutrals => (
+                            selective_color::NCInput::INDEX,
+                            selective_color::NKInput::INDEX,
+                        ),
+                        SelectiveColorChoice::Blacks => (
+                            selective_color::KCInput::INDEX,
+                            selective_color::KKInput::INDEX,
+                        ),
+                    }
+                }
                 _ => continue,
             };
             visible_parameters = Some(start..=end);
@@ -2012,6 +2066,7 @@ impl GddGraphNode {
                     .as_ref()
                     .is_none_or(|range| range.contains(&input.index))
             }))
+            .chain(trailing_mode)
     }
 
     pub fn ellipse_radii(&self) -> Option<[f64; 2]> {
@@ -8181,6 +8236,14 @@ impl InspectedGddV1 {
             }
             (Boolean(_), Boolean(value)) => TaggedValue::Bool(*value),
             (
+                GddRasterAdjustmentValue::SelectiveColorGroup(_),
+                GddRasterAdjustmentValue::SelectiveColorGroup(value),
+            ) => TaggedValue::SelectiveColorChoice(*value),
+            (
+                GddRasterAdjustmentValue::SelectiveColorMode(_),
+                GddRasterAdjustmentValue::SelectiveColorMode(value),
+            ) => TaggedValue::RelativeAbsolute(*value),
+            (
                 GddRasterAdjustmentValue::MixerChannel(_),
                 GddRasterAdjustmentValue::MixerChannel(value),
             ) => TaggedValue::RedGreenBlue(*value),
@@ -11648,6 +11711,7 @@ fn is_saved_raster_adjustment(identifier: &ProtoNodeIdentifier) -> bool {
         gamma_correction::IDENTIFIER,
         levels::IDENTIFIER,
         posterize::IDENTIFIER,
+        selective_color::IDENTIFIER,
         threshold::IDENTIFIER,
         vibrance::IDENTIFIER,
     ]
@@ -11731,6 +11795,13 @@ fn valid_saved_raster_adjustment_parameters(
                 if color.to_gamma_srgb_channels().into_iter().all(f32::is_finite))
                 && matches!(mode.as_value(), Some(TaggedValue::BlendMode(_)))
                 && in_range(opacity, 0., 100.)
+        }
+        [mode, adjustments @ .., group] if identifier == &selective_color::IDENTIFIER => {
+            matches!(mode.as_value(), Some(TaggedValue::RelativeAbsolute(_)))
+                && matches!(group, NodeInput::Value { exposed: false, .. })
+                && matches!(group.as_value(), Some(TaggedValue::SelectiveColorChoice(_)))
+                && adjustments.len() == 36
+                && adjustments.iter().all(|input| number(input).is_some())
         }
         [monochrome, weights @ .., channel] if identifier == &channel_mixer::IDENTIFIER => {
             matches!(monochrome, NodeInput::Value { exposed: false, .. })
@@ -17672,6 +17743,32 @@ mod tests {
                 vec![TaggedValue::DesaturateMethod(method)],
             )
         }));
+    }
+
+    #[test]
+    fn at_gra_node_156_3_renders_saved_selective_color_records() {
+        let mut relative = default_raster_adjustment_parameters(selective_color::IDENTIFIER);
+        for (index, value) in [
+            (selective_color::RCInput::INDEX, TaggedValue::Number(28.)),
+            (selective_color::BMInput::INDEX, TaggedValue::Number(12.)),
+            (selective_color::NCInput::INDEX, TaggedValue::Number(-22.)),
+            (
+                selective_color::ColorsInput::INDEX,
+                TaggedValue::SelectiveColorChoice(SelectiveColorChoice::Neutrals),
+            ),
+        ] {
+            *relative
+                .get_mut(index - 1)
+                .expect("pinned selective color index") = value;
+        }
+        let mut absolute = relative.clone();
+        *absolute
+            .get_mut(selective_color::ModeInput::INDEX - 1)
+            .expect("pinned mode") = TaggedValue::RelativeAbsolute(RelativeAbsolute::Absolute);
+        assert_saved_raster_adjustment_parameters([
+            (selective_color::IDENTIFIER, relative),
+            (selective_color::IDENTIFIER, absolute),
+        ]);
     }
 
     #[test]
