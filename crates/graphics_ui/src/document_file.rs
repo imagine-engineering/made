@@ -28,9 +28,9 @@ use graphics_core::formats::{
         GddGraphInputPort, GddGraphInspection, GddGraphLayerPreview, GddGraphNetwork, GddGraphNode,
         GddGraphPortSource, GddHistoryDirection, GddLayerBlendingChange, GddLayerGrouping,
         GddLayerOpacityKind, GddLayerOrder, GddNumericGraphEvaluator, GddNumericImportKind,
-        GddNumericValue, GddPinnedNodeMove, GddRasterAdjustmentValue, GddRecoverySource,
-        GddRootLayer, GddRootLayerChange, GddSavedView, GddSplitVec2Input, ImportOrExport,
-        InspectedGddV1, StorageNodeId, create_gdd_folder, inspect_gdd_folder_files,
+        GddNumericValue, GddPinnedNodeMove, GddRasterAdjustmentInput, GddRasterAdjustmentValue,
+        GddRecoverySource, GddRootLayer, GddRootLayerChange, GddSavedView, GddSplitVec2Input,
+        ImportOrExport, InspectedGddV1, StorageNodeId, create_gdd_folder, inspect_gdd_folder_files,
         open_gdd_archive,
     },
     legacy::{LegacyDocumentSchema, PreservedLegacyDocument, inspect_legacy_document},
@@ -50,7 +50,7 @@ use graphite_resource::ResourceId;
 use graphite_std::{
     application_io::{ExportFormat as RenderFormat, RenderConfig},
     extract_xy::XY,
-    raster_nodes::adjustments::{AdjustmentChannel, RedGreenBlueAlpha},
+    raster_nodes::adjustments::{AdjustmentChannel, DesaturateMethod, RedGreenBlueAlpha},
     text_nodes::TextAlign,
     transform::Footprint,
     vector_types::vector::style::RenderMode,
@@ -5614,6 +5614,7 @@ impl GraphiteDocumentItem {
                         format!("{red}, {green}, {blue}, {alpha}")
                     }
                     GddRasterAdjustmentValue::Boolean(_)
+                    | GddRasterAdjustmentValue::DesaturateMethod(_)
                     | GddRasterAdjustmentValue::LevelsChannel(_) => continue,
                 };
                 form.raster_adjustment_values
@@ -8015,7 +8016,9 @@ impl GraphiteDocumentItem {
                         .with_color_channels(channels)
                         .map_err(|error| error.to_string())
                 }),
-            GddRasterAdjustmentValue::Boolean(_) | GddRasterAdjustmentValue::LevelsChannel(_) => {
+            GddRasterAdjustmentValue::Boolean(_)
+            | GddRasterAdjustmentValue::DesaturateMethod(_)
+            | GddRasterAdjustmentValue::LevelsChannel(_) => {
                 return;
             }
         };
@@ -9143,44 +9146,80 @@ impl GraphiteDocumentItem {
                                     )),
                             )
                     }
-                    GddRasterAdjustmentValue::LevelsChannel(channel) => {
-                        self.render_levels_channel(node, index, *channel, window, cx)
+                    GddRasterAdjustmentValue::LevelsChannel(_)
+                    | GddRasterAdjustmentValue::DesaturateMethod(_) => {
+                        self.render_raster_adjustment_choice(node, input, window, cx)?
                     }
                 })
             }))
     }
 
-    fn render_levels_channel(
+    fn render_raster_adjustment_choice(
         &self,
         node: &GddGraphNode,
-        index: usize,
-        current: AdjustmentChannel,
+        input: &GddRasterAdjustmentInput,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> gpui::Div {
+    ) -> Option<gpui::Div> {
+        let (label, id, selector, selected, choices) = match input.value {
+            GddRasterAdjustmentValue::LevelsChannel(current) => (
+                "Channel",
+                "graphite-gdd-levels-channel",
+                "GRAPHITE-GDD-LEVELS-CHANNEL",
+                current.to_string(),
+                AdjustmentChannel::list()
+                    .iter()
+                    .copied()
+                    .flatten()
+                    .map(|(choice, option)| {
+                        (
+                            option.label,
+                            *choice == current,
+                            GddRasterAdjustmentValue::LevelsChannel(*choice),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            GddRasterAdjustmentValue::DesaturateMethod(current) => (
+                "Method",
+                "graphite-gdd-desaturate-method",
+                "GRAPHITE-GDD-DESATURATE-METHOD",
+                current.to_string(),
+                DesaturateMethod::list()
+                    .iter()
+                    .copied()
+                    .flatten()
+                    .map(|(choice, option)| {
+                        (
+                            option.label,
+                            *choice == current,
+                            GddRasterAdjustmentValue::DesaturateMethod(*choice),
+                        )
+                    })
+                    .collect(),
+            ),
+            _ => return None,
+        };
         let item = cx.entity().downgrade();
+        let index = input.index;
         let menu = ContextMenu::build(window, cx, |mut menu, _, _| {
-            for (channel, option) in AdjustmentChannel::list().iter().copied().flatten() {
-                let channel = *channel;
-                let name = option.label;
-                let selector = format!("GRAPHITE-GDD-LEVELS-CHANNEL-{}", name.to_ascii_uppercase());
+            for (name, already_selected, value) in choices {
+                let entry_selector = format!("{selector}-{}", name.to_ascii_uppercase());
                 let item = item.clone();
                 let node = Box::new(node.clone());
                 menu = menu.custom_entry(
                     move |_, _| {
                         div()
                             .debug_selector({
-                                let selector = selector.clone();
-                                move || selector.clone()
+                                let entry_selector = entry_selector.clone();
+                                move || entry_selector.clone()
                             })
                             .p_2()
                             .child(Label::new(name))
                             .into_any_element()
                     },
                     move |window, cx| {
-                        if channel != current
-                            && let Some(item) = item.upgrade()
-                        {
+                        if !already_selected && let Some(item) = item.upgrade() {
                             item.update(cx, |item, cx| {
                                 if item.model.read(cx).working.is_some() {
                                     item.apply_graph_edit(
@@ -9188,7 +9227,7 @@ impl GraphiteDocumentItem {
                                             node: node.clone(),
                                             change: NodeCopyChange::RasterAdjustmentInput(
                                                 index,
-                                                GddRasterAdjustmentValue::LevelsChannel(channel),
+                                                value.clone(),
                                             ),
                                         },
                                         window,
@@ -9202,13 +9241,14 @@ impl GraphiteDocumentItem {
             }
             menu
         });
-        h_flex().gap_2().child(Label::new("Channel")).child(
-            div()
-                .debug_selector(|| "GRAPHITE-GDD-LEVELS-CHANNEL".into())
-                .child(
-                    DropdownMenu::new("graphite-gdd-levels-channel", current.to_string(), menu)
+        Some(
+            h_flex().gap_2().child(Label::new(label)).child(
+                div().debug_selector(move || selector.into()).child(
+                    DropdownMenu::new(id, selected, menu)
+                        .aria_label(label)
                         .disabled(self.copy_task.is_some()),
                 ),
+            ),
         )
     }
 
@@ -24576,6 +24616,86 @@ mod tests {
                 .collect::<Vec<_>>(),
             [26, 21, 22, 23, 24, 25],
         );
+        assert_eq!(
+            filesystem.load_bytes(&path).await.expect("original ZIP"),
+            original
+        );
+    }
+
+    #[gpui::test]
+    async fn at_gra_node_154_workspace_sets_the_saved_desaturate_method(cx: &mut TestAppContext) {
+        use graphite_core_types::NodeParameter;
+        use graphite_document_graph_storage::NoMetadata;
+        use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::resolve_proto_node_type;
+        use graphite_graph_craft::document::{NodeId, NodeNetwork};
+        use graphite_resource::ResourceRegistry;
+        use graphite_std::raster_nodes::adjustments::desaturate;
+
+        let node = resolve_proto_node_type(desaturate::IDENTIFIER)
+            .expect("pinned Desaturate")
+            .default_node_template()
+            .into_parts()
+            .0;
+        let graph = NodeNetwork {
+            nodes: [(NodeId(5), node)].into_iter().collect(),
+            ..Default::default()
+        };
+        let mut owner = GddV1::create_in(
+            AnyContainer::Memory(MemoryBackend::new()),
+            GddV1Layout,
+            Default::default(),
+            644,
+            "Pinned Graphite".into(),
+            "Pinned library".into(),
+        )
+        .expect("source Desaturate");
+        let resources = HashMapResourceStorage::new();
+        owner
+            .commit_from_runtime(&graph, &NoMetadata, &ResourceRegistry::new(), &resources)
+            .expect("save the original Desaturate method");
+        let original = owner
+            .export_to_bytes(
+                ExportFormat::Zip,
+                ExportOptions::default(),
+                &resources,
+                None,
+            )
+            .await
+            .expect("source ZIP");
+        let (workspace, window) = native_workspace(cx).await;
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let path = PathBuf::from("/project/desaturate.gdd.zip");
+        filesystem
+            .write(&path, &original)
+            .await
+            .expect("source Desaturate document");
+        workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(path.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open source");
+        choose_copy_node(window, "GRAPHITE-GDD-NODE-COPY-ITEM-0");
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        click(window, "GRAPHITE-GDD-DESATURATE-METHOD");
+        click(window, "GRAPHITE-GDD-DESATURATE-METHOD-LIGHTNESS (HSL)");
+        let edited_path = PathBuf::from("/project/edited-desaturate.gdd");
+        click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+        window.simulate_new_path_selection(|_| Some(edited_path.clone()));
+        window.run_until_parked();
+        let saved = read_graphite_folder(filesystem.as_ref(), &edited_path)
+            .await
+            .expect("reopen edited Desaturate");
+        let nodes = saved.graph_nodes().await.expect("saved graph");
+        let [node] = nodes.as_slice() else {
+            panic!("reopened Desaturate node");
+        };
+        assert!(matches!(node.raster_adjustment_inputs(), [method]
+            if method.index == desaturate::MethodInput::INDEX
+                && matches!(method.value,
+                    GddRasterAdjustmentValue::DesaturateMethod(DesaturateMethod::LightnessHsl))));
         assert_eq!(
             filesystem.load_bytes(&path).await.expect("original ZIP"),
             original

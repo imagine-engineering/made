@@ -85,9 +85,9 @@ use graphite_math_nodes::{
 };
 use graphite_raster_nodes::{
     adjustments::{
-        AdjustmentChannel, RedGreenBlueAlpha, black_and_white, brightness_contrast, exposure,
-        extract_channel, gamma_correction, invert, levels, make_opaque, posterize, threshold,
-        vibrance,
+        AdjustmentChannel, DesaturateMethod, RedGreenBlueAlpha, black_and_white,
+        brightness_contrast, desaturate, exposure, extract_channel, gamma_correction, invert,
+        levels, make_opaque, posterize, threshold, vibrance,
     },
     std_nodes::{combine_channels, empty_image},
 };
@@ -1320,6 +1320,7 @@ pub enum GddRasterAdjustmentValue {
     Boolean(bool),
     Color(Color),
     LevelsChannel(AdjustmentChannel),
+    DesaturateMethod(DesaturateMethod),
 }
 
 impl GddRasterAdjustmentValue {
@@ -1337,6 +1338,7 @@ impl GddRasterAdjustmentValue {
             TaggedValue::Bool(value) => Some(Self::Boolean(*value)),
             TaggedValue::Color(value) => Some(Self::Color(*value)),
             TaggedValue::AdjustmentChannel(value) => Some(Self::LevelsChannel(*value)),
+            TaggedValue::DesaturateMethod(value) => Some(Self::DesaturateMethod(*value)),
             _ => None,
         }
     }
@@ -1347,6 +1349,7 @@ impl GddRasterAdjustmentValue {
             (Self::Boolean(first), Self::Boolean(second)) => first == second,
             (Self::Color(first), Self::Color(second)) => first == second,
             (Self::LevelsChannel(first), Self::LevelsChannel(second)) => first == second,
+            (Self::DesaturateMethod(first), Self::DesaturateMethod(second)) => first == second,
             _ => false,
         }
     }
@@ -8134,6 +8137,10 @@ impl InspectedGddV1 {
             }
             (Boolean(_), Boolean(value)) => TaggedValue::Bool(*value),
             (
+                GddRasterAdjustmentValue::DesaturateMethod(_),
+                GddRasterAdjustmentValue::DesaturateMethod(value),
+            ) => TaggedValue::DesaturateMethod(*value),
+            (
                 GddRasterAdjustmentValue::LevelsChannel(_),
                 GddRasterAdjustmentValue::LevelsChannel(value),
             ) => TaggedValue::AdjustmentChannel(*value),
@@ -11582,6 +11589,7 @@ fn is_saved_raster_adjustment(identifier: &ProtoNodeIdentifier) -> bool {
         make_opaque::IDENTIFIER,
         black_and_white::IDENTIFIER,
         brightness_contrast::IDENTIFIER,
+        desaturate::IDENTIFIER,
         exposure::IDENTIFIER,
         gamma_correction::IDENTIFIER,
         levels::IDENTIFIER,
@@ -11631,6 +11639,9 @@ fn valid_saved_raster_adjustment_parameters(
         [] => identifier == &invert::IDENTIFIER || identifier == &make_opaque::IDENTIFIER,
         [levels] if identifier == &posterize::IDENTIFIER => {
             matches!(levels.as_value(), Some(TaggedValue::Integer(value)) if *value >= 2)
+        }
+        [method] if identifier == &desaturate::IDENTIFIER => {
+            matches!(method.as_value(), Some(TaggedValue::DesaturateMethod(_)))
         }
         [gamma, inverse] if identifier == &gamma_correction::IDENTIFIER => {
             number(gamma).is_some_and(|gamma| gamma >= 0.0001)
@@ -17528,6 +17539,26 @@ mod tests {
             *parameters.get_mut(index - 1).expect("pinned Levels index") = value;
         }
         assert_saved_raster_adjustment_parameters([(levels::IDENTIFIER, parameters)]);
+    }
+
+    #[test]
+    fn at_gra_node_154_3_renders_saved_desaturate_methods() {
+        let methods = [
+            DesaturateMethod::LuminanceRec709,
+            DesaturateMethod::LumaRec709,
+            DesaturateMethod::LumaRec601,
+            DesaturateMethod::LightnessOkLab,
+            DesaturateMethod::ChannelsAverage,
+            DesaturateMethod::ChannelsMinimum,
+            DesaturateMethod::ChannelsMaximum,
+            DesaturateMethod::LightnessHsl,
+        ];
+        assert_saved_raster_adjustment_parameters(methods.map(|method| {
+            (
+                desaturate::IDENTIFIER,
+                vec![TaggedValue::DesaturateMethod(method)],
+            )
+        }));
     }
 
     fn assert_saved_raster_adjustment_parameters(
