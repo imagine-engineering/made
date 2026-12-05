@@ -1666,7 +1666,7 @@ def base_tasks() -> list[dict[str, object]]:
             ],
             "The registered default and merged profile layers map to one typed active profile; invalid active values fail visibly while unknown nonactive values remain lossless. Every historical DB prefix migrates deterministically: any unexpected nonempty profile, workspace, generic-mapping, or unversioned-attempt store is retained in explicit quarantine, while active storage contains only validated typed attempts and inactive legacy migration evidence. Restart, profile isolation, recursive secret removal, nested unknown-field retention, and reject-before-overwrite cases pass twice with byte-stable named artifacts; production contains no second workspace/profile/mapping owner. Full settings/flags/localization UI, watcher conflict, and persistence failure-injection closure remains assigned to the later settings-localization and GPUI-persistence tasks.",
             "comfy-parity-protocol-foundation",
-            cargo_features={"sim_ui": "test-support", "zed": "test-support"},
+            cargo_features={"sim_ui": "test-support", "zed": "sim-test-support"},
             validation_packages=["sim_runtime", "settings_content", "settings", "sim_ui", "zed"],
             criterion_ids=["2.3", "2.4", "2.5", "21.2", "21.6", "22.2", "24.4", "28.3", "29.2", "29.4", "29.5", "30.2", "30.3", "30.6", "33.5", "39.2"],
         ),
@@ -21719,7 +21719,7 @@ def task_validation_commands(item: dict[str, object]) -> str:
         commands = [
             "cargo fmt --all -- --check",
             "env PYTHONDONTWRITEBYTECODE=1 python3 crates/sim_test_support/parity/test_regenerate_native_planning.py -v",
-            "cargo check --locked -p extension_host -p zed -p sim_api -p sim_test_support",
+            "cargo check --locked -p extension_host -p zed -p sim_api -p sim_test_support --features zed/sim",
             "cargo test --locked -p extension_host component_inventory_candidate -- --nocapture",
             "cargo test --locked -p extension_host --all-targets",
             "cargo test --locked -p sim_test_support --test provider_worker_stream_bridge -- --list",
@@ -22996,13 +22996,19 @@ def task_validation_commands(item: dict[str, object]) -> str:
             feature = cargo_features.get(package)
             feature_argument = f" --features {feature}" if feature else ""
             commands.append(f"cargo check{locked} -p {package}{feature_argument}")
-            test_support = " --features test-support" if package in {"zed", "sim_ui"} and not feature else ""
-            commands.append(f"cargo test{locked} -p {package}{feature_argument}{test_support} --all-targets")
+            test_feature = feature or {"sim_ui": "test-support", "zed": "sim-test-support"}.get(package)
+            test_argument = f" --features {test_feature}" if test_feature else ""
+            commands.append(f"cargo test{locked} -p {package}{test_argument} --all-targets")
             commands.append(f"./script/clippy -p {package}{feature_argument}")
     elif packages:
-        commands = [f"cargo check{locked} -p {' -p '.join(packages)}"]
+        # The baseline repair also validates the ordinary Sim-free Zed build.
+        sim_enabled = identifier != "comfy-parity-zed-all-target-baseline-assertion-correction"
+        zed_feature = "sim-test-support" if sim_enabled else "test-support"
+        check_features = " --features zed/sim" if sim_enabled and "zed" in packages else ""
+        commands = [f"cargo check{locked} -p {' -p '.join(packages)}{check_features}"]
         for package in packages:
-            features = " --features test-support" if package in {"zed", "sim_ui"} else ""
+            feature = {"sim_ui": "test-support", "zed": zed_feature}.get(package)
+            features = f" --features {feature}" if feature else ""
             commands.append(f"cargo test{locked} -p {package}{features} --all-targets")
         commands.append(f"./script/clippy -p {' -p '.join(packages)}")
     else:
@@ -23321,10 +23327,10 @@ def task_validation_commands(item: dict[str, object]) -> str:
             "cargo test --locked -p sim_runtime native_provider_worker_bridge_attachment -- --nocapture",
             "cargo test --locked -p sim_plugin_host private_worker_provider_bridge_attachment -- --nocapture",
             "cargo test --locked -p sim_ui --features test-support native_provider_worker_bridge_registration -- --nocapture",
-            "cargo test --locked -p zed --features test-support provider_worker_bridge_bootstrap -- --nocapture",
+            "cargo test --locked -p zed --features sim-test-support provider_worker_bridge_bootstrap -- --nocapture",
             "cargo test --locked -p sim_test_support --test ownership_consolidation val_ownership_task412_provider_runtime_stream_progress_001 -- --exact --nocapture",
-            "cargo check --locked -p sim_runtime -p sim_plugin_host -p sim_ui -p zed",
-            "cargo test --locked -p sim_runtime -p sim_plugin_host -p sim_ui -p zed --all-targets",
+            "cargo check --locked -p sim_runtime -p sim_plugin_host -p sim_ui -p zed --features zed/sim",
+            "cargo test --locked -p sim_runtime -p sim_plugin_host -p sim_ui -p zed --features zed/sim-test-support --all-targets",
             "./script/clippy -p sim_runtime -p sim_plugin_host -p sim_ui -p zed",
             "PYTHONDONTWRITEBYTECODE=1 python3 crates/sim_test_support/parity/test_regenerate_native_planning.py",
             "python3 crates/sim_test_support/parity/regenerate_all.py --check-twice",
@@ -23475,7 +23481,7 @@ def task_validation_commands(item: dict[str, object]) -> str:
             "cargo check --locked -p zed --no-default-features",
             "cargo test --locked -p zed --no-default-features",
             "cargo check --locked -p zed --features sim",
-            "cargo test --locked -p zed --features sim,sim-test-support sim_build_boundary -- --nocapture",
+            "cargo test --locked -p zed --features sim-test-support sim_build_boundary -- --nocapture",
             "./script/clippy -p zed -p extension_host",
             "PYTHONDONTWRITEBYTECODE=1 python3 crates/sim_test_support/parity/validate_backend_dependencies.py",
             "cargo test --locked -p sim_test_support --test native_release_boundary val_native_boundary_001_packaged_release -- --exact --nocapture",
@@ -24838,12 +24844,13 @@ def validation_runner(identifier: str) -> str:
         return "; ".join([
             "./script/check-sim-feature-boundary",
             "cargo check --locked -p zed",
-            "cargo test --locked -p zed --features sim,sim-test-support sim_build_boundary",
+            "cargo check --locked -p zed --features sim",
+            "cargo test --locked -p zed --features sim-test-support sim_build_boundary",
         ])
     if identifier == "VAL-DOCS-001":
         return "python3 crates/sim_test_support/parity/generate_documentation_catalogs.py"
     if identifier == "VAL-CLI-001":
-        return "cargo test -p zed --features test-support sim_cli_contract"
+        return "cargo test -p zed --features sim-test-support sim_cli_contract"
     if identifier == "VAL-FOUNDATION-001":
         return "cargo test -p sim_test_support val_foundation_001"
     if identifier == "VAL-PROTOCOL-001":
@@ -24861,7 +24868,7 @@ def validation_runner(identifier: str) -> str:
     if identifier == "VAL-MODEL-REGISTRY-001":
         return "cargo test -p sim_model val_model_registry_001"
     if identifier == "VAL-GPUI-013":
-        return "cargo test -p zed --features test-support val_gpui_013"
+        return "cargo test -p zed --features sim-test-support val_gpui_013"
     if identifier.startswith("VAL-GPUI-") or identifier == "VAL-DESKTOP-001":
         return f"cargo test -p sim_ui --features test-support {identifier.casefold().replace('-', '_')}"
     if identifier in {"VAL-HTTP-001", "VAL-WS-001", "VAL-NATIVE-API-001", "VAL-RECOVERY-004"}:
@@ -24978,22 +24985,26 @@ def write_validation() -> None:
         "VAL-DOMAIN-002",
         "VAL-DOMAIN-004",
         "VAL-DOMAIN-008",
+        "VAL-HTTP-001",
         "VAL-METADATA-001",
         "VAL-MODEL-DETECTION-001",
         "VAL-MODEL-FAMILY-001",
         "VAL-MODEL-FAMILY-FOUNDATION-001",
         "VAL-MODEL-FORMAT-001",
         "VAL-MODEL-REGISTRY-001",
+        "VAL-NATIVE-API-001",
         "VAL-NODE-001",
         "VAL-NODE-002",
         "VAL-NODE-REGISTRY-001",
         "VAL-NUMERIC-FORMATS-001",
         "VAL-PLUGIN-001",
         "VAL-RECOVERY-002",
+        "VAL-RECOVERY-004",
         "VAL-RNG-001",
         "VAL-RUNTIME-PERSISTENCE-001",
         "VAL-RUNTIME-SETTINGS-001",
         "VAL-RUNTIME-TRUST-001",
+        "VAL-WS-001",
     }
     for identifier, (title, layer, fixture, procedure) in VALIDATIONS.items():
         directory = "sim-parity" if identifier in sim_artifact_ids else "comfy-parity"

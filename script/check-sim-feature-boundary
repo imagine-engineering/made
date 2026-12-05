@@ -8,12 +8,14 @@ zed=tomllib.loads((root/'crates/zed/Cargo.toml').read_text())
 features=zed['features']; dependencies=zed['dependencies']
 expected={'graphics_ui','clock','sim_api','sim_model','sim_plugin_host','sim_runtime','sim_tensor','sim_types','sim_ui'}
 assert features['default']==['agentic-tools'], 'preserve the baseline agentic default; Sim stays opt-in'
-assert set(features['sim'])=={'dep:'+name for name in expected}
+expected_sim = {'dep:' + name for name in expected} | {'settings_ui/graphite'}
+assert set(features['sim']) == expected_sim, 'Sim must enable the declared runtime and Graphite settings'
 assert 'comfy' not in features and 'comfy-test-support' not in features
 assert all(dependencies[name].get('optional') is True for name in expected)
 for backend in ['corex','cuda','directml','metal','mlu','npu','rocm','xpu']:
     assert 'sim' in features[backend]
 assert all('sim' not in entry and 'comfy' not in entry for entry in features['test-support'])
+assert set(features['sim-test-support']) == {'sim', 'test-support', 'sim_ui/test-support'}
 extension_host=tomllib.loads((root/'crates/extension_host/Cargo.toml').read_text())
 assert 'sim_model' not in extension_host['dependencies']
 for name in ['sim_runtime','comfy_runtime']:
@@ -39,6 +41,7 @@ for profile, packages in disabled_profiles.items():
     assert not packages, f'{profile} unexpectedly includes Sim packages: {packages}'
 enabled = native_packages(tree('sim'))
 assert 'sim_ui' in enabled
+assert native_packages(tree('sim-test-support')) == enabled
 plans={}
 for platform in ['mac','linux']:
     def plan(*args):return subprocess.check_output(['bash','script/bundle-'+platform,*args,'--dry-run'],text=True).strip()
