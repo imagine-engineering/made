@@ -10,6 +10,7 @@ use graphite_core_types::{
 use graphite_raster_nodes::adjustments::{
     ExtractChannelNode, ExtractChannelNodeMapped, RedGreenBlueAlpha,
 };
+use graphite_raster_nodes::filter::BlurNode;
 use graphite_raster_nodes::std_nodes::{CombineChannelsNode, CombineChannelsNodeMapped};
 use graphite_raster_types::{CPU, Raster};
 use graphite_std::{Graphic, graphic::FlattenRasterNode};
@@ -25,6 +26,101 @@ impl fmt::Display for RasterEvaluationError {
 }
 
 impl std::error::Error for RasterEvaluationError {}
+
+#[derive(Clone, Copy, Debug)]
+pub struct BlurBudget {
+    pub max_bytes: u64,
+    pub max_samples: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum BlurError {
+    #[error("Enter a finite, nonnegative blur radius.")]
+    InvalidRadius,
+    #[error("The raster data does not match its image dimensions.")]
+    InvalidImage,
+    #[error("The blur exceeds the raster memory or work budget.")]
+    BudgetExceeded,
+    #[error(transparent)]
+    Evaluation(#[from] RasterEvaluationError),
+}
+
+pub fn evaluate_blur_cpu(
+    input: Item<Raster<CPU>>,
+    radius: f64,
+    box_blur: bool,
+    gamma: bool,
+    budget: BlurBudget,
+) -> Result<Item<Raster<CPU>>, BlurError> {
+    let image = input.element().data();
+    let pixels = u64::from(image.width) * u64::from(image.height);
+    if usize::try_from(pixels) != Ok(image.data.len()) {
+        return Err(BlurError::InvalidImage);
+    }
+    validate_blur_work(image.width, image.height, radius, box_blur, budget)?;
+    let node = BlurNode::new(
+        FutureWrapperNode::new(ClonedNode::new(input)),
+        FutureWrapperNode::new(ClonedNode::new(Item::new_from_element(radius))),
+        FutureWrapperNode::new(ClonedNode::new(Item::new_from_element(box_blur))),
+        FutureWrapperNode::new(ClonedNode::new(Item::new_from_element(gamma))),
+    );
+    futures::executor::block_on(AssertUnwindSafe(node.eval(())).catch_unwind())
+        .map_err(|_| BlurError::Evaluation(RasterEvaluationError))
+}
+
+pub(crate) fn validate_blur_work(
+    width: u32,
+    height: u32,
+    radius: f64,
+    box_blur: bool,
+    budget: BlurBudget,
+) -> Result<(), BlurError> {
+    if !radius.is_finite() || radius < 0. {
+        return Err(BlurError::InvalidRadius);
+    }
+    let width = u64::from(width);
+    let height = u64::from(height);
+    let pixels = width * height;
+    let pixel_bytes = std::mem::size_of::<Color>() as u64;
+    if radius < 0.1 {
+        return (pixels <= budget.max_bytes / pixel_bytes)
+            .then_some(())
+            .ok_or(BlurError::BudgetExceeded);
+    }
+    let index_limit = i32::MAX as u64;
+    let half_kernel = if box_blur {
+        radius.floor()
+    } else {
+        (3. * radius).ceil()
+    };
+    let maximum_offset = index_limit
+        .checked_sub(width.max(height))
+        .ok_or(BlurError::BudgetExceeded)?
+        .min(index_limit / 2);
+    // The pinned kernels use signed offsets, including the full Gaussian tap index.
+    if half_kernel > maximum_offset as f64 {
+        return Err(BlurError::BudgetExceeded);
+    }
+    let taps = 2 * half_kernel as u64 + 1;
+    let (samples_per_pixel, kernel_samples, kernel_bytes) = if box_blur {
+        (width.min(taps) + height.min(taps), 0, 0)
+    } else {
+        (2 * taps, taps, taps * std::mem::size_of::<f64>() as u64)
+    };
+    // Cover the input, both separable passes, and gamma conversion storage.
+    let bytes = pixels
+        .checked_mul(4 * pixel_bytes)
+        .and_then(|bytes| bytes.checked_add(kernel_bytes))
+        .ok_or(BlurError::BudgetExceeded)?;
+    let samples = pixels
+        .checked_mul(samples_per_pixel)
+        .and_then(|samples| samples.checked_add(kernel_samples))
+        .ok_or(BlurError::BudgetExceeded)?;
+    if bytes > budget.max_bytes || samples > budget.max_samples {
+        return Err(BlurError::BudgetExceeded);
+    }
+    Ok(())
+}
 
 pub fn evaluate_flatten_raster(
     content: List<Graphic>,
@@ -670,6 +766,96 @@ mod tests {
                 "expected gamma channel {expected}, got {actual}"
             );
         }
+    }
+
+    #[test]
+    fn at_gra_node_165_2_blurs_cpu_impulses_with_pinned_kernels_and_attributes() {
+        use graphite_core_types::list::{ATTR_OPACITY, ATTR_TRANSFORM};
+        use graphite_glam::{DAffine2, DVec2};
+
+        let transform = DAffine2::from_translation(DVec2::new(3., -4.));
+        let budget = BlurBudget {
+            max_bytes: 4096,
+            max_samples: 512,
+        };
+        for impulse in [0, 1, 4] {
+            let mut colors = [[0.; 4]; 9];
+            colors[impulse] = [0.95, 0.4, 0.15, 0.8];
+            colors[8] = [0.1, 0.3, 0.85, 0.35];
+            let original = image_item(3, 3, &colors)
+                .with_attribute(ATTR_TRANSFORM, transform)
+                .with_attribute(ATTR_OPACITY, 0.65_f64);
+            for box_blur in [false, true] {
+                for gamma in [false, true] {
+                    let radius = 1.25;
+                    let actual =
+                        evaluate_blur_cpu(original.clone(), radius, box_blur, gamma, budget)
+                            .expect("bounded blur");
+                    let expected = futures::executor::block_on(
+                        BlurNode::new(
+                            FutureWrapperNode::new(ClonedNode::new(original.clone())),
+                            FutureWrapperNode::new(ClonedNode::new(Item::new_from_element(radius))),
+                            FutureWrapperNode::new(ClonedNode::new(Item::new_from_element(
+                                box_blur,
+                            ))),
+                            FutureWrapperNode::new(ClonedNode::new(Item::new_from_element(gamma))),
+                        )
+                        .eval(()),
+                    );
+                    assert_eq!(actual.element().data().data, expected.element().data().data);
+                    assert_eq!(actual.attributes(), original.attributes());
+                    assert_eq!((actual.element().width, actual.element().height), (3, 3));
+                }
+            }
+        }
+        let mut corner = [[0.; 4]; 9];
+        corner[0] = [1., 0., 0., 1.];
+        let image = image_item(3, 3, &corner);
+        let output = evaluate_blur_cpu(image.clone(), 1., true, false, budget).expect("box blur");
+        let pixels = &output.element().data().data;
+        assert_gamma_channels(&pixels[0], [1., 0., 0., 0.25]);
+        assert_gamma_channels(&pixels[4], [1., 0., 0., 1. / 9.]);
+        assert_eq!(pixels[8], Color::TRANSPARENT);
+        let passthrough = evaluate_blur_cpu(image.clone(), 0.09, false, true, budget)
+            .expect("original small-radius passthrough");
+        assert_eq!(
+            passthrough.element().data().data,
+            image.element().data().data
+        );
+    }
+
+    #[test]
+    fn at_gra_node_165_2_rejects_blur_beyond_the_memory_and_sample_budgets() {
+        let image = image_item(3, 3, &[[0.2, 0.4, 0.6, 0.75]; 9]);
+        let exact_gaussian = BlurBudget {
+            max_bytes: 632,
+            max_samples: 133,
+        };
+        assert!(evaluate_blur_cpu(image.clone(), 1., false, false, exact_gaussian).is_ok());
+        for budget in [
+            BlurBudget {
+                max_bytes: 631,
+                ..exact_gaussian
+            },
+            BlurBudget {
+                max_samples: 132,
+                ..exact_gaussian
+            },
+        ] {
+            assert!(matches!(
+                evaluate_blur_cpu(image.clone(), 1., false, false, budget),
+                Err(BlurError::BudgetExceeded)
+            ));
+        }
+        assert!(matches!(
+            evaluate_blur_cpu(image.clone(), f64::NAN, false, false, exact_gaussian),
+            Err(BlurError::InvalidRadius)
+        ));
+        let malformed = image_item(2, 2, &[[0.; 4]; 3]);
+        assert!(matches!(
+            evaluate_blur_cpu(malformed, 1., false, false, exact_gaussian),
+            Err(BlurError::InvalidImage)
+        ));
     }
 
     #[test]

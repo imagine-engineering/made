@@ -1700,6 +1700,63 @@ mod tests {
     }
 
     #[test]
+    fn at_gra_node_165_1_preserves_pinned_blur_ports_defaults_and_signatures() {
+        use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::resolve_proto_node_type;
+        use graphite_raster_nodes::filter::blur;
+
+        let identifier = blur::IDENTIFIER;
+        assert_eq!(identifier.as_str(), "raster_nodes::filter::BlurNode");
+        assert_eq!(
+            [
+                blur::ImageFrameInput::INDEX,
+                blur::RadiusInput::INDEX,
+                blur::BoxBlurInput::INDEX,
+                blur::GammaInput::INDEX,
+            ],
+            [0, 1, 2, 3],
+        );
+        let registered = registered_node(identifier.as_str()).expect("pinned Blur");
+        assert_eq!(registered.metadata.display_name, "Blur");
+        assert_eq!(registered.metadata.category, "Raster: Filter");
+        assert!(registered.metadata.context_features.is_empty());
+        assert_eq!(
+            registered
+                .metadata
+                .fields
+                .iter()
+                .map(|field| field.name)
+                .collect::<Vec<_>>(),
+            ["Image Frame", "Radius", "Box Blur", "Gamma"],
+        );
+        let template = resolve_proto_node_type(identifier)
+            .expect("pinned definition")
+            .default_node_template();
+        assert_eq!(
+            template.inputs,
+            [
+                NodeInput::type_default(item!(Raster<CPU>), true),
+                NodeInput::value(TaggedValue::Number(0.), false),
+                NodeInput::value(TaggedValue::Bool(false), false),
+                NodeInput::value(TaggedValue::Bool(false), false),
+            ]
+        );
+        let signatures = HashSet::from([
+            ranked_signature(
+                [item!(Raster<CPU>), item!(f64), item!(bool), item!(bool)],
+                concrete!(Item<Raster<CPU>>),
+            ),
+            ranked_signature(
+                [list!(Raster<CPU>), list!(f64), list!(bool), list!(bool)],
+                concrete!(List<Raster<CPU>>),
+            ),
+        ]);
+        assert_eq!(
+            registered.signatures.into_iter().collect::<HashSet<_>>(),
+            signatures
+        );
+    }
+
+    #[test]
     fn at_gra_node_152_1_registry_uses_original_canonical_metadata_and_input_symbol() {
         let identifier = invert::IDENTIFIER;
         assert_eq!(identifier.as_str(), "raster_nodes::adjustments::InvertNode");
