@@ -110,7 +110,7 @@ use graphite_std::{
         generator_nodes::{ellipse, rectangle},
         morph, solidify_stroke, stroke,
     },
-    vector_types::vector::style::RenderMode,
+    vector_types::{GradientRamp, vector::style::RenderMode},
 };
 use zip::ZipArchive;
 
@@ -296,6 +296,8 @@ pub enum GddArchiveError {
     InvalidRasterAdjustmentInput(String),
     #[error("Enter comma-separated x and y coordinates for each curve point.")]
     InvalidGraphCurvePoints,
+    #[error("Enter one RGBA color for each of the {0} saved gradient stops.")]
+    InvalidGradientStopCount(usize),
     #[error("Enter a finite artwork font size of at least 1 px.")]
     InvalidArtworkFontSize,
     #[error("Enter finite artwork bounds of at least 1 px, or leave them empty.")]
@@ -1325,6 +1327,7 @@ pub enum GddRasterAdjustmentValue {
     Boolean(bool),
     Color(Color),
     CurvePoints(Vec<DVec2>),
+    GradientRamp(GradientRamp),
     AdjustmentChannel(AdjustmentChannel),
     DesaturateMethod(DesaturateMethod),
     BlendMode(BlendMode),
@@ -1350,6 +1353,7 @@ impl GddRasterAdjustmentValue {
             TaggedValue::Bool(value) => Some(Self::Boolean(*value)),
             TaggedValue::Color(value) => Some(Self::Color(*value)),
             TaggedValue::TransferCurve(points) => Some(Self::CurvePoints(points.clone())),
+            TaggedValue::GradientRamp(ramp) => Some(Self::GradientRamp(ramp.clone())),
             TaggedValue::AdjustmentChannel(value) => Some(Self::AdjustmentChannel(*value)),
             TaggedValue::DesaturateMethod(value) => Some(Self::DesaturateMethod(*value)),
             TaggedValue::BlendMode(value) => Some(Self::BlendMode(*value)),
@@ -1367,6 +1371,7 @@ impl GddRasterAdjustmentValue {
             (Self::Scalar(first), Self::Scalar(second)) => first.same_value(second),
             (Self::Boolean(first), Self::Boolean(second)) => first == second,
             (Self::Color(first), Self::Color(second)) => first == second,
+            (Self::GradientRamp(first), Self::GradientRamp(second)) => first == second,
             (Self::CurvePoints(first), Self::CurvePoints(second)) => first
                 .iter()
                 .map(|point| point.to_array().map(f64::to_bits))
@@ -1415,6 +1420,26 @@ pub struct GddRasterAdjustmentInput {
 }
 
 impl GddRasterAdjustmentInput {
+    pub fn with_gradient_colors(
+        &self,
+        channels: &[[f32; 4]],
+    ) -> Result<GddRasterAdjustmentValue, GddArchiveError> {
+        let GddRasterAdjustmentValue::GradientRamp(ramp) = &self.value else {
+            return Err(GddArchiveError::GraphInputTypeChanged);
+        };
+        if channels.len() != ramp.stops.color.len() {
+            return Err(GddArchiveError::InvalidGradientStopCount(
+                ramp.stops.color.len(),
+            ));
+        }
+        let mut ramp = ramp.clone();
+        for (color, channels) in ramp.stops.color.iter_mut().zip(channels) {
+            *color = apply_graph_color_channels(*color, *channels)
+                .ok_or_else(|| GddArchiveError::InvalidRasterAdjustmentInput(self.name.clone()))?;
+        }
+        Ok(GddRasterAdjustmentValue::GradientRamp(ramp))
+    }
+
     pub fn is_curves_channel(&self) -> bool {
         self.index == curves::ChannelInput::INDEX
             && matches!(self.value, GddRasterAdjustmentValue::AdjustmentChannel(_))
@@ -8362,6 +8387,10 @@ impl InspectedGddV1 {
                 TaggedValue::Integer(*value)
             }
             (Boolean(_), Boolean(value)) => TaggedValue::Bool(*value),
+            (
+                GddRasterAdjustmentValue::GradientRamp(_),
+                GddRasterAdjustmentValue::GradientRamp(value),
+            ) => TaggedValue::GradientRamp(value.clone()),
             (
                 GddRasterAdjustmentValue::CurvePoints(_),
                 GddRasterAdjustmentValue::CurvePoints(points),
@@ -18102,15 +18131,39 @@ mod tests {
             gradient_interpolation: GradientInterpolation::Smooth,
             ..Default::default()
         };
-        assert_saved_raster_adjustment_parameters([false, true].map(|reverse| {
+        let input = GddRasterAdjustmentInput {
+            index: gradient_map::GradientInput::INDEX,
+            name: "Gradient".to_owned(),
+            value: GddRasterAdjustmentValue::GradientRamp(ramp.clone()),
+        };
+        let mut channels: Vec<_> = ramp
+            .stops
+            .color
+            .iter()
+            .map(Color::to_gamma_srgb_channels)
+            .collect();
+        channels.get_mut(1).expect("interior stop")[0] = 0.42;
+        let GddRasterAdjustmentValue::GradientRamp(edited) = input
+            .with_gradient_colors(&channels)
+            .expect("edit the middle stop's red channel")
+        else {
+            panic!("saved gradient ramp");
+        };
+        let mut expected = ramp.clone();
+        let middle = expected.stops.color.get_mut(1).expect("interior stop");
+        let red = Color::from_gamma_srgb_channels(0.42, 0., 0., 1.).r();
+        *middle = Color::from_rgbaf32_unchecked(red, middle.g(), middle.b(), middle.a());
+        assert_eq!(edited, expected);
+        assert_saved_raster_adjustment_parameters([
             (
                 gradient_map::IDENTIFIER,
-                vec![
-                    TaggedValue::GradientRamp(ramp.clone()),
-                    TaggedValue::Bool(reverse),
-                ],
-            )
-        }));
+                vec![TaggedValue::GradientRamp(ramp), TaggedValue::Bool(false)],
+            ),
+            (
+                gradient_map::IDENTIFIER,
+                vec![TaggedValue::GradientRamp(edited), TaggedValue::Bool(true)],
+            ),
+        ]);
     }
 
     #[test]

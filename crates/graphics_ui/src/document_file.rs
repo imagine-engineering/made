@@ -5607,6 +5607,7 @@ impl GraphiteDocumentItem {
                             GddRasterAdjustmentValue::Scalar(_)
                                 | GddRasterAdjustmentValue::Color(_)
                                 | GddRasterAdjustmentValue::CurvePoints(_)
+                                | GddRasterAdjustmentValue::GradientRamp(_)
                         )
                 })
             });
@@ -5621,6 +5622,16 @@ impl GraphiteDocumentItem {
                         points.iter().flat_map(|point| point.to_array()).collect(),
                     )
                     .to_string(),
+                    GddRasterAdjustmentValue::GradientRamp(ramp) => ramp
+                        .stops
+                        .color
+                        .iter()
+                        .map(|color| {
+                            let [red, green, blue, alpha] = color.to_gamma_srgb_channels();
+                            format!("{red}, {green}, {blue}, {alpha}")
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" | "),
                     GddRasterAdjustmentValue::Boolean(_)
                     | GddRasterAdjustmentValue::BlendMode(_)
                     | GddRasterAdjustmentValue::DesaturateMethod(_)
@@ -8034,6 +8045,22 @@ impl GraphiteDocumentItem {
                 GddRasterAdjustmentValue::parse_curve_points(&draft)
                     .map_err(|error| error.to_string())
             }
+            GddRasterAdjustmentValue::GradientRamp(ramp) => {
+                let colors = if draft.trim().is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    draft
+                        .split('|')
+                        .take(ramp.stops.color.len() + 1)
+                        .map(|stop| crate::session::parse_color(stop, &input.name))
+                        .collect()
+                };
+                colors.and_then(|colors| {
+                    input
+                        .with_gradient_colors(&colors)
+                        .map_err(|error| error.to_string())
+                })
+            }
             GddRasterAdjustmentValue::Boolean(_)
             | GddRasterAdjustmentValue::BlendMode(_)
             | GddRasterAdjustmentValue::DesaturateMethod(_)
@@ -9101,7 +9128,8 @@ impl GraphiteDocumentItem {
                 Some(match &input.value {
                     GddRasterAdjustmentValue::Scalar(_)
                     | GddRasterAdjustmentValue::Color(_)
-                    | GddRasterAdjustmentValue::CurvePoints(_) => {
+                    | GddRasterAdjustmentValue::CurvePoints(_)
+                    | GddRasterAdjustmentValue::GradientRamp(_) => {
                         let field = form.raster_adjustment_field(index)?.clone();
                         let apply_id =
                             format!("GRAPHITE-GDD-APPLY-RASTER-ADJUSTMENT-INPUT-{index}");
@@ -9111,6 +9139,9 @@ impl GraphiteDocumentItem {
                             }
                             GddRasterAdjustmentValue::CurvePoints(_) => {
                                 SharedString::from(format!("{name} (x, y pairs)"))
+                            }
+                            GddRasterAdjustmentValue::GradientRamp(_) => {
+                                SharedString::from(format!("{name} (RGBA stops separated by |)"))
                             }
                             _ => name.clone(),
                         };
@@ -25320,14 +25351,34 @@ mod tests {
             .write(&path, &original)
             .await
             .expect("source Gradient Map document");
-        workspace
+        let item = workspace
             .update_in(window, |workspace, window, cx| {
                 workspace.open_abs_path(path.clone(), Default::default(), window, cx)
             })
             .await
-            .expect("open source");
+            .expect("open source")
+            .downcast::<GraphiteDocumentItem>()
+            .expect("native Gradient Map Inspector");
         choose_copy_node(window, "GRAPHITE-GDD-NODE-COPY-ITEM-0");
         click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        let edit = |window: &mut gpui::VisualTestContext, draft: &str| {
+            click(window, "GRAPHITE-GDD-RASTER-ADJUSTMENT-INPUT-1");
+            window.dispatch_action(editor::actions::SelectAll);
+            window.simulate_input(draft);
+            window.run_until_parked();
+            paint(window);
+            click(window, "GRAPHITE-GDD-APPLY-RASTER-ADJUSTMENT-INPUT-1");
+        };
+        let revision = item.read_with(window, |item, cx| item.model.read(cx).revision.clone());
+        edit(window, "0.2, 0.4, 0.6, 1");
+        item.read_with(window, |item, cx| {
+            assert!(Arc::ptr_eq(&revision, &item.model.read(cx).revision));
+            assert!(
+                matches!(item.copy_feedback.as_ref(), Some((message, Color::Error))
+                if message.as_ref() == GddArchiveError::InvalidGradientStopCount(2).to_string())
+            );
+        });
+        edit(window, "0.2, 0.4, 0.6, 1 | 0.85, 0.7, 0.5, 0.8");
         click(window, "GRAPHITE-GDD-RASTER-ADJUSTMENT-INPUT-2");
         let edited_path = PathBuf::from("/project/edited-gradient-map.gdd");
         click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
@@ -25340,9 +25391,22 @@ mod tests {
         let [node] = nodes.as_slice() else {
             panic!("reopened Gradient Map");
         };
-        assert!(matches!(node.raster_adjustment_inputs(), [reverse]
-            if reverse.index == gradient_map::ReverseInput::INDEX
-                && matches!(reverse.value, GddRasterAdjustmentValue::Boolean(true))));
+        let [gradient, reverse] = node.raster_adjustment_inputs() else {
+            panic!("saved gradient and direction");
+        };
+        assert_eq!(gradient.index, gradient_map::GradientInput::INDEX);
+        assert!(
+            matches!(&gradient.value, GddRasterAdjustmentValue::GradientRamp(ramp)
+            if ramp.stops.color == [
+                graphite_core_types::Color::from_gamma_srgb_channels(0.2, 0.4, 0.6, 1.),
+                graphite_core_types::Color::from_gamma_srgb_channels(0.85, 0.7, 0.5, 0.8),
+            ])
+        );
+        assert_eq!(reverse.index, gradient_map::ReverseInput::INDEX);
+        assert!(matches!(
+            reverse.value,
+            GddRasterAdjustmentValue::Boolean(true)
+        ));
         assert_eq!(
             filesystem.load_bytes(&path).await.expect("original ZIP"),
             original
