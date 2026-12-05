@@ -296,6 +296,12 @@ pub enum GddArchiveError {
     UnsupportedGraphChannelInput,
     #[error("Select an editable saved raster adjustment input.")]
     UnsupportedRasterAdjustmentInput,
+    #[error("Select an editable saved Brush Strokes node.")]
+    UnsupportedBrushStrokeInput,
+    #[error("A brush stroke must contain at least one stylus sample.")]
+    EmptyBrushStroke,
+    #[error(transparent)]
+    InvalidBrushStroke(#[from] crate::raster::BrushStrokesError),
     #[error("Enter a value within the supported range for {0}.")]
     InvalidRasterAdjustmentInput(String),
     #[error("Enter comma-separated x and y coordinates for each curve point.")]
@@ -8578,6 +8584,52 @@ impl InspectedGddV1 {
         Ok(copy)
     }
 
+    pub async fn append_brush_stroke_in_copy(
+        &self,
+        node: &GddGraphNode,
+        stroke: Stroke,
+        budget: GddArchiveBudget,
+    ) -> Result<Self, GddArchiveError> {
+        self.check_node_edit_target(node)?;
+        if stroke.is_empty() {
+            return Err(GddArchiveError::EmptyBrushStroke);
+        }
+        let path = &node.network_path;
+        let index = brush_strokes::StrokesInput::INDEX;
+        let mut interface = self.runtime_graph().await?.into_interface()?;
+        let mut strokes = interface
+            .document_node(&node.local_id, path)
+            .and_then(editable_saved_brush_strokes)
+            .ok_or(GddArchiveError::UnsupportedBrushStrokeInput)?
+            .to_vec();
+        strokes.push(stroke);
+        crate::raster::validate_brush_stroke_samples(strokes.iter(), SAVED_BRUSH_STROKE_BUDGET)?;
+        interface.set_input(
+            &InputConnector::node_at_index(node.local_id, index),
+            NodeInput::value(TaggedValue::Strokes(strokes.clone()), false),
+            path,
+        );
+        if interface
+            .document_node(&node.local_id, path)
+            .and_then(editable_saved_brush_strokes)
+            != Some(strokes.as_slice())
+        {
+            return Err(GddArchiveError::IncompleteGraphNodeEdit);
+        }
+        let copy = self
+            .finish_graph_input(node, interface, index, None, budget)
+            .await?;
+        let saved = copy.runtime_graph().await?.into_interface()?;
+        if saved
+            .document_node(&node.local_id, path)
+            .and_then(editable_saved_brush_strokes)
+            != Some(strokes.as_slice())
+        {
+            return Err(GddArchiveError::IncompleteGraphNodeEdit);
+        }
+        Ok(copy)
+    }
+
     pub async fn set_combine_vec2_input_in_copy(
         &self,
         node: &GddGraphNode,
@@ -11929,6 +11981,17 @@ fn saved_brush_strokes_inputs(
             flow: *flow,
         },
     ))
+}
+
+fn editable_saved_brush_strokes(document: &DocumentNode) -> Option<&[Stroke]> {
+    let (_, SavedGraphicProfile::BrushStrokes) = checked_saved_graphic_node(document)? else {
+        return None;
+    };
+    let input = document.inputs.get(brush_strokes::StrokesInput::INDEX)?;
+    let NodeInput::Value { exposed: false, .. } = input else {
+        return None;
+    };
+    saved_brush_strokes_inputs(document).map(|(strokes, _)| strokes)
 }
 
 fn saved_canvas_requires_gpu(network: &NodeNetwork) -> bool {
@@ -19186,6 +19249,122 @@ mod tests {
                 Some(TaggedValue::Strokes(retained)) if retained == &strokes
             ));
             assert_eq!(source.original_bytes(), original.as_ref());
+        });
+    }
+
+    #[test]
+    fn at_gra_raster_003_1_append_preserves_typed_stylus_channels_and_one_history_step() {
+        use graphite_resource::ResourceRegistry;
+        use graphite_std::brush::Channel;
+
+        futures::executor::block_on(async {
+            let id = NodeId(7);
+            let initial = Stroke {
+                position: vec![DVec2::new(4., 6.)],
+                seed: 40,
+                ..Stroke::default()
+            };
+            let sampled = Stroke {
+                position: vec![DVec2::new(8., 9.), DVec2::new(13., 10.)],
+                pressure: Channel::Samples(vec![0.2, 0.75]),
+                tilt: Channel::Samples(vec![
+                    graphite_glam::Vec2::ZERO,
+                    graphite_glam::Vec2::splat(0.25),
+                ]),
+                twist: Channel::Samples(vec![0.1, 0.4]),
+                time: Channel::Samples(vec![0.1, 0.15]),
+                seed: 41,
+            };
+            let mut template = resolve_proto_node_type(brush_strokes::IDENTIFIER)
+                .expect("pinned Brush Strokes")
+                .node_template_input_override([
+                    Some(NodeInput::value(
+                        TaggedValue::Strokes(vec![initial.clone()]),
+                        false,
+                    )),
+                    Some(NodeInput::value(TaggedValue::Color(Color::RED), false)),
+                ]);
+            template.normalize_stored_types();
+            let original_node = template.into_parts().0;
+            let graph = NodeNetwork {
+                nodes: [(id, original_node.clone())].into_iter().collect(),
+                ..Default::default()
+            };
+            let resources = HashMapResourceStorage::new();
+            let mut owner = document();
+            owner
+                .commit_from_runtime(&graph, &NoMetadata, &ResourceRegistry::new(), &resources)
+                .expect("save original Brush Strokes");
+            let bytes: Arc<[u8]> = owner
+                .export_to_bytes(
+                    ExportFormat::Zip,
+                    ExportOptions::default(),
+                    &resources,
+                    None,
+                )
+                .await
+                .expect("source brush ZIP")
+                .into();
+            let source = open_gdd_zip(&bytes, budget()).await.expect("open source");
+            let nodes = source.graph_nodes().await.expect("editable Brush Strokes");
+            let [node] = nodes.as_slice() else {
+                panic!("original Brush Strokes")
+            };
+            assert!(matches!(
+                source
+                    .append_brush_stroke_in_copy(node, Stroke::default(), budget())
+                    .await,
+                Err(GddArchiveError::EmptyBrushStroke),
+            ));
+            let malformed = Stroke {
+                pressure: Channel::Samples(vec![0.2]),
+                ..sampled.clone()
+            };
+            assert!(matches!(
+                source
+                    .append_brush_stroke_in_copy(node, malformed, budget())
+                    .await,
+                Err(GddArchiveError::InvalidBrushStroke(
+                    crate::raster::BrushStrokesError::InvalidStroke { index: 1 }
+                )),
+            ));
+            let edited = source
+                .append_brush_stroke_in_copy(node, sampled.clone(), budget())
+                .await
+                .expect("append one stroke in the working copy");
+            assert_eq!(edited.history_len(), source.history_len() + 1);
+            assert!(matches!(
+                edited
+                    .append_brush_stroke_in_copy(node, sampled.clone(), budget())
+                    .await,
+                Err(GddArchiveError::StaleGraphNode),
+            ));
+            let archive: Arc<[u8]> = edited
+                .export_archive(ArchiveFormat::Zip, budget().max_archive_bytes)
+                .expect("save the stroke")
+                .into();
+            let reopened = open_gdd_zip(&archive, budget())
+                .await
+                .expect("reopen stroke");
+            let stored = reopened.runtime_graph().await.expect("saved graph");
+            let mut expected_node = original_node.clone();
+            let index = brush_strokes::StrokesInput::INDEX;
+            expected_node.inputs[index] =
+                NodeInput::value(TaggedValue::Strokes(vec![initial, sampled]), false);
+            assert_eq!(stored.network.nodes.get(&id), Some(&expected_node));
+            let undone = reopened
+                .move_history_in_copy(GddHistoryDirection::Undo, budget())
+                .await
+                .expect("one undo");
+            let stored = undone.runtime_graph().await.expect("undone graph");
+            assert_eq!(stored.network.nodes.get(&id), Some(&original_node));
+            let redone = undone
+                .move_history_in_copy(GddHistoryDirection::Redo, budget())
+                .await
+                .expect("one redo");
+            let stored = redone.runtime_graph().await.expect("redone graph");
+            assert_eq!(stored.network.nodes.get(&id), Some(&expected_node));
+            assert_eq!(source.original_bytes(), bytes.as_ref());
         });
     }
 
