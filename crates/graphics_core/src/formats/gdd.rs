@@ -668,6 +668,7 @@ pub struct GddCanvasPathAnchor {
     storage_id: StorageNodeId,
     point: PointId,
     pane_to_path: DAffine2,
+    source_vector: Vector,
 }
 
 impl GddCanvasPathAnchor {
@@ -5994,7 +5995,7 @@ impl InspectedGddV1 {
             .upstream_visible_node_id_from_name_in_layer(&DefinitionIdentifier::Network(
                 "Path".into(),
             ))?;
-        metadata.vector_modify.get(&path)?;
+        let source_vector = metadata.vector_modify.get(&path)?;
         let storage_id = storage.storage_node_id(&[], path)?;
         let pane_to_path = metadata
             .transform_to_viewport_if_feeds(layer, interface)
@@ -6011,6 +6012,7 @@ impl InspectedGddV1 {
             storage_id,
             point: target.as_anchor()?,
             pane_to_path,
+            source_vector: source_vector.clone(),
         })
     }
 
@@ -7244,11 +7246,50 @@ impl InspectedGddV1 {
         delta: DVec2,
         budget: GddArchiveBudget,
     ) -> Result<Self, GddArchiveError> {
+        self.check_node_edit_target(node)?;
+        let interface = self.runtime_graph().await?.into_interface()?;
+        standalone_path_modification(&interface, node)?;
+        self.move_path_anchor_in_copy(node, (point, delta), interface, &Vector::default(), budget)
+            .await
+    }
+
+    pub async fn move_canvas_path_anchor_in_copy(
+        &self,
+        node: &GddGraphNode,
+        anchor: &GddCanvasPathAnchor,
+        pane_delta: DVec2,
+        budget: GddArchiveBudget,
+    ) -> Result<Self, GddArchiveError> {
+        self.check_node_edit_target(node)?;
+        if !anchor.matches_node(node) {
+            return Err(GddArchiveError::StaleGraphNode);
+        }
+        let delta = anchor
+            .path_delta(pane_delta)
+            .ok_or(GddArchiveError::InvalidPathAnchorGeometry)?;
+        let interface = self.runtime_graph().await?.into_interface()?;
+        self.move_path_anchor_in_copy(
+            node,
+            (anchor.point, delta),
+            interface,
+            &anchor.source_vector,
+            budget,
+        )
+        .await
+    }
+
+    async fn move_path_anchor_in_copy(
+        &self,
+        node: &GddGraphNode,
+        (point, delta): (PointId, DVec2),
+        mut interface: NodeNetworkInterface,
+        source_vector: &Vector,
+        budget: GddArchiveBudget,
+    ) -> Result<Self, GddArchiveError> {
         use graphite_std::{vector::misc::point_to_dvec2, vector_types::kurbo::PathSeg};
 
-        self.check_node_edit_target(node)?;
-        let mut interface = self.runtime_graph().await?.into_interface()?;
-        let original = bounded_saved_path_vector(standalone_path_modification(&interface, node)?)?;
+        let (_, modification) = saved_path_inputs(&interface, node)?;
+        let original = apply_bounded_path_modification(modification, source_vector.clone())?;
         let point_index = original
             .point_domain
             .resolve_id(point)
@@ -7292,8 +7333,9 @@ impl InspectedGddV1 {
                 );
             }
         }
-        let edited = standalone_path_modification(&interface, node)?.clone();
-        let updated = bounded_saved_path_vector(&edited)?;
+        let (_, edited) = saved_path_inputs(&interface, node)?;
+        let edited = edited.clone();
+        let updated = apply_bounded_path_modification(&edited, source_vector.clone())?;
         if updated.point_domain.ids() != original.point_domain.ids()
             || updated.segment_domain.ids() != original.segment_domain.ids()
             || updated.segment_domain.start_point() != original.segment_domain.start_point()
@@ -7305,9 +7347,8 @@ impl InspectedGddV1 {
         let copy = self
             .finish_graph_input(node, interface, 1, None, budget)
             .await?;
-        if standalone_path_modification(&copy.runtime_graph().await?.into_interface()?, node)?
-            != &edited
-        {
+        let reloaded = copy.runtime_graph().await?.into_interface()?;
+        if saved_path_inputs(&reloaded, node)?.1 != &edited {
             return Err(GddArchiveError::IncompleteGraphNodeEdit);
         }
         Ok(copy)
@@ -13962,10 +14003,10 @@ fn validate_artwork_text_layout(
     .map_err(|error| GddArchiveError::GraphLayerPreviewEvaluation(error.to_string()))
 }
 
-fn standalone_path_modification<'graph>(
+fn saved_path_inputs<'graph>(
     interface: &'graph NodeNetworkInterface,
     node: &GddGraphNode,
-) -> Result<&'graph VectorModification, GddArchiveError> {
+) -> Result<(&'graph NodeInput, &'graph VectorModification), GddArchiveError> {
     let unsupported = GddArchiveError::UnsupportedStandalonePath;
     if !node.network_path.is_empty()
         || !matches!(node.graphic_profile, Some(SavedGraphicProfile::Path))
@@ -13978,21 +14019,37 @@ fn standalone_path_modification<'graph>(
     let [source, modification] = current.inputs.as_slice() else {
         return Err(unsupported);
     };
-    if path_node_definition().and_then(|path| path.node_template.inputs.first()) != Some(source)
-        || !matches!(
-            checked_saved_graphic_node(current),
-            Some((_, SavedGraphicProfile::Path))
-        )
-    {
+    if !matches!(
+        checked_saved_graphic_node(current),
+        Some((_, SavedGraphicProfile::Path))
+    ) {
         return Err(unsupported);
     }
     match modification.as_value() {
-        Some(TaggedValue::VectorModification(modification)) => Ok(modification),
+        Some(TaggedValue::VectorModification(modification)) => Ok((source, modification)),
         _ => Err(unsupported),
     }
 }
 
+fn standalone_path_modification<'graph>(
+    interface: &'graph NodeNetworkInterface,
+    node: &GddGraphNode,
+) -> Result<&'graph VectorModification, GddArchiveError> {
+    let (source, modification) = saved_path_inputs(interface, node)?;
+    if path_node_definition().and_then(|path| path.node_template.inputs.first()) != Some(source) {
+        return Err(GddArchiveError::UnsupportedStandalonePath);
+    }
+    Ok(modification)
+}
+
 fn bounded_saved_path_vector(modification: &VectorModification) -> Result<Vector, GddArchiveError> {
+    apply_bounded_path_modification(modification, Vector::default())
+}
+
+fn apply_bounded_path_modification(
+    modification: &VectorModification,
+    mut vector: Vector,
+) -> Result<Vector, GddArchiveError> {
     if serde_json::to_writer(
         BoundedArchive {
             bytes: Cursor::new(Vec::new()),
@@ -14004,7 +14061,6 @@ fn bounded_saved_path_vector(modification: &VectorModification) -> Result<Vector
     {
         return Err(GddArchiveError::GraphLayerPreviewBudget);
     }
-    let mut vector = Vector::default();
     modification.apply(&mut vector);
     if vector.point_domain.ids().len() + vector.segment_domain.ids().len() > MAX_PREVIEW_VALUES {
         return Err(GddArchiveError::GraphLayerPreviewBudget);
@@ -23557,10 +23613,218 @@ mod tests {
         });
     }
 
-    #[test]
-    fn at_r12_2_picks_the_path_anchor_in_source_coordinates_at_each_scale() {
+    fn small_monitored_path_layer(
+        source: &DocumentMessageHandler,
+    ) -> (NodeId, LayerNodeIdentifier) {
         use graphite_editor::messages::tool::common_functionality::graph_modification_utils::NodeGraphLayer;
 
+        let path = source
+            .metadata()
+            .vector_modify
+            .iter()
+            .find_map(|(&id, vector)| {
+                let [minimum, maximum] = vector.bounding_box_with_transform(DAffine2::IDENTITY)?;
+                ((maximum - minimum).x == 16.).then_some(id)
+            })
+            .expect("small source Path");
+        let layer = source
+            .metadata()
+            .all_layers()
+            .find(|&layer| {
+                NodeGraphLayer::new(layer, &source.network_interface)
+                    .upstream_visible_node_id_from_name_in_layer(&DefinitionIdentifier::Network(
+                        "Path".into(),
+                    ))
+                    == Some(path)
+            })
+            .expect("the Path's editable artwork layer");
+        (path, layer)
+    }
+
+    #[test]
+    fn at_r12_2_moves_a_monitored_path_anchor_without_changing_its_source() {
+        futures::executor::block_on(async {
+            let original = saved_path_monitor_fixture().await;
+            let original_files = original.folder_files().expect("unchanged original GDD");
+            let render = async |archive: &InspectedGddV1| {
+                archive
+                    .render_document_canvas_svg(
+                        UVec2::splat(256),
+                        1.,
+                        None,
+                        path_monitor_viewport_budget(),
+                    )
+                    .await
+                    .expect("saved Canvas frame")
+                    .snapping_document
+                    .expect("saved Canvas geometry")
+            };
+            let canvas = render(&original).await;
+            let (path_id, layer) = small_monitored_path_layer(&canvas);
+            let path = original
+                .graph_nodes()
+                .await
+                .expect("saved Path node")
+                .into_iter()
+                .find(|node| node.local_id == path_id && node.network_path.is_empty())
+                .expect("matching saved Path");
+            let source_vector = canvas
+                .metadata()
+                .vector_modify
+                .get(&path_id)
+                .expect("monitored source rectangle");
+            let source_wire = canvas
+                .network_interface
+                .document_node(&path_id, &[])
+                .expect("Path wiring")
+                .inputs
+                .first()
+                .cloned()
+                .expect("wired geometry input");
+            let original_vector = canvas
+                .network_interface
+                .compute_modified_vector(layer)
+                .expect("source editable geometry");
+            let path_to_pane = canvas
+                .metadata()
+                .transform_to_viewport_if_feeds(layer, &canvas.network_interface);
+            let [min, max] = original_vector
+                .bounding_box_with_transform(DAffine2::IDENTITY)
+                .expect("closed source Path");
+            let selection = original
+                .hit_test_canvas_artwork(&canvas, path_to_pane.transform_point2((min + max) / 2.))
+                .expect("select the saved artwork");
+            let (point, start) = original_vector
+                .point_domain
+                .ids()
+                .iter()
+                .copied()
+                .zip(original_vector.point_domain.positions().iter().copied())
+                .next()
+                .expect("first Path anchor");
+            let anchor = original
+                .pick_canvas_path_anchor(&canvas, &selection, path_to_pane.transform_point2(start))
+                .expect("pick one visible source anchor");
+            assert_eq!(anchor.point(), point);
+
+            let delta = DVec2::new(5., -4.);
+            let pane_delta = path_to_pane.transform_vector2(delta);
+            let changed = original
+                .move_canvas_path_anchor_in_copy(&path, &anchor, pane_delta, budget())
+                .await
+                .expect("one saved anchor movement");
+            assert_eq!(changed.history_len(), original.history_len() + 1);
+            let edited_canvas = render(&changed).await;
+            let (edited_path_id, edited_layer) = small_monitored_path_layer(&edited_canvas);
+            assert_eq!(edited_path_id, path_id);
+            assert_eq!(
+                edited_canvas.metadata().vector_modify.get(&edited_path_id),
+                Some(source_vector)
+            );
+            assert_eq!(
+                edited_canvas
+                    .network_interface
+                    .document_node(&edited_path_id, &[])
+                    .expect("saved Path wiring")
+                    .inputs
+                    .first(),
+                Some(&source_wire)
+            );
+            let edited_vector = edited_canvas
+                .network_interface
+                .compute_modified_vector(edited_layer)
+                .expect("edited source vector");
+            assert_eq!(
+                edited_vector.point_domain.ids(),
+                original_vector.point_domain.ids()
+            );
+            assert_eq!(edited_vector.segment_ids(), original_vector.segment_ids());
+            assert_eq!(
+                edited_vector.segment_domain.start_point(),
+                original_vector.segment_domain.start_point()
+            );
+            assert_eq!(
+                edited_vector.segment_domain.end_point(),
+                original_vector.segment_domain.end_point()
+            );
+            for ((id, before), after) in original_vector
+                .point_domain
+                .ids()
+                .iter()
+                .zip(original_vector.point_domain.positions())
+                .zip(edited_vector.point_domain.positions())
+            {
+                let expected = if *id == point {
+                    *before + delta
+                } else {
+                    *before
+                };
+                assert!(
+                    after.abs_diff_eq(expected, 1e-9),
+                    "{after:?} != {expected:?}"
+                );
+            }
+            let changed_path = changed
+                .graph_nodes()
+                .await
+                .expect("edited node")
+                .into_iter()
+                .find(|node| node.local_id == path_id && node.network_path.is_empty())
+                .expect("same saved Path node");
+            assert_eq!(path.storage_id(), changed_path.storage_id());
+            assert!(matches!(
+                changed
+                    .move_canvas_path_anchor_in_copy(&changed_path, &anchor, pane_delta, budget())
+                    .await,
+                Err(GddArchiveError::StaleGraphNode)
+            ));
+            assert!(matches!(
+                original
+                    .move_canvas_path_anchor_in_copy(&path, &anchor, DVec2::ZERO, budget())
+                    .await,
+                Err(GddArchiveError::UnchangedGraphInput)
+            ));
+
+            let undone = changed
+                .move_history_in_copy(GddHistoryDirection::Undo, budget())
+                .await
+                .expect("one undo");
+            let undone_source = render(&undone).await;
+            assert_eq!(
+                undone_source
+                    .network_interface
+                    .compute_modified_vector(small_monitored_path_layer(&undone_source).1),
+                Some(original_vector)
+            );
+            let redone = undone
+                .move_history_in_copy(GddHistoryDirection::Redo, budget())
+                .await
+                .expect("one redo");
+            let folder = redone
+                .folder_files()
+                .expect("save Path")
+                .into_iter()
+                .map(|(path, bytes)| (path.to_string_lossy().into_owned(), bytes))
+                .collect();
+            let reopened = inspect_gdd_folder_files(folder, budget())
+                .await
+                .expect("reopen edited Path");
+            let reopened_source = render(&reopened).await;
+            assert_eq!(
+                reopened_source
+                    .network_interface
+                    .compute_modified_vector(small_monitored_path_layer(&reopened_source).1),
+                Some(edited_vector)
+            );
+            assert_eq!(
+                original.folder_files().expect("original after copy edit"),
+                original_files
+            );
+        });
+    }
+
+    #[test]
+    fn at_r12_2_picks_the_path_anchor_in_source_coordinates_at_each_scale() {
         futures::executor::block_on(async {
             let archive = saved_path_monitor_fixture().await;
             let nodes = archive.graph_nodes().await.expect("saved path nodes");
@@ -23584,27 +23848,7 @@ mod tests {
                     .expect("pinned Canvas at the requested pixel scale");
                 let source = frame.snapping_document.expect("Canvas source vector data");
                 let interface = &source.network_interface;
-                let path = source
-                    .metadata()
-                    .vector_modify
-                    .iter()
-                    .find_map(|(&id, vector)| {
-                        let [minimum, maximum] =
-                            vector.bounding_box_with_transform(DAffine2::IDENTITY)?;
-                        ((maximum - minimum).x == 16.).then_some(id)
-                    })
-                    .expect("small source Path");
-                let layer = source
-                    .metadata()
-                    .all_layers()
-                    .find(|&layer| {
-                        NodeGraphLayer::new(layer, interface)
-                            .upstream_visible_node_id_from_name_in_layer(
-                                &DefinitionIdentifier::Network("Path".into()),
-                            )
-                            == Some(path)
-                    })
-                    .expect("the Path's editable artwork layer");
+                let (path, layer) = small_monitored_path_layer(&source);
                 let geometry = interface
                     .compute_modified_vector(layer)
                     .expect("source editable vector");
