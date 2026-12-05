@@ -182,3 +182,82 @@ impl BrushSamples {
         true
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn at_r16_1_brush_samples_follow_pinned_distance_pressure_and_time() {
+        let begin = Instant::now();
+        let position = DVec2::new(20., 30.);
+        let to_stroke = |point| (point - position) * 2.;
+        let mut samples = BrushSamples::new(position, to_stroke(position), None, begin);
+
+        assert!(matches!(samples.stroke.pressure, Channel::Uniform(pressure) if pressure == 1.));
+        let small_move = position + DVec2::new(0.75, 0.);
+        assert!(!samples.push(
+            small_move,
+            to_stroke(small_move),
+            None,
+            begin + Duration::from_millis(10)
+        ));
+        let one_pixel = position + DVec2::X;
+        assert!(samples.push(
+            one_pixel,
+            to_stroke(one_pixel),
+            None,
+            begin + Duration::from_millis(16)
+        ));
+        assert!(samples.push(
+            one_pixel,
+            to_stroke(one_pixel),
+            Some(0.4),
+            begin + Duration::from_millis(24)
+        ));
+        assert!(!samples.push(
+            one_pixel,
+            to_stroke(one_pixel),
+            Some(0.405),
+            begin + Duration::from_millis(31)
+        ));
+        assert!(samples.push(
+            one_pixel,
+            to_stroke(one_pixel),
+            Some(0.415),
+            begin + Duration::from_millis(40)
+        ));
+        let distant = position + DVec2::new(9., 5.);
+        assert!(!samples.push(
+            distant,
+            to_stroke(distant),
+            Some(0.),
+            begin + Duration::from_millis(48)
+        ));
+        assert!(samples.push(
+            distant,
+            to_stroke(distant),
+            Some(0.7),
+            begin + Duration::from_millis(56)
+        ));
+        assert_eq!(
+            samples.stroke.position,
+            [
+                DVec2::ZERO,
+                to_stroke(one_pixel),
+                to_stroke(one_pixel),
+                to_stroke(one_pixel),
+                to_stroke(distant)
+            ]
+        );
+        assert!(
+            matches!(&samples.stroke.pressure, Channel::Samples(values) if values == &[1., 1., 0.4, 0.415, 0.7])
+        );
+        assert!(
+            matches!(&samples.stroke.time, Channel::Samples(times) if times == &[0., 0.016, 0.024, 0.040, 0.056])
+        );
+        assert_eq!(samples.stroke.tilt, Stroke::default().tilt);
+        assert_eq!(samples.stroke.twist, Stroke::default().twist);
+    }
+}
