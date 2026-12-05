@@ -1,6 +1,9 @@
 use std::time::Instant;
 
 use gpui::App;
+use graphics_core::evaluate::BasicBrushStyle;
+use graphite_core_types::Color;
+use graphite_editor::consts::{BRUSH_FLOW_DEFAULT, BRUSH_HARDNESS_DEFAULT, BRUSH_SIZE_DEFAULT};
 use graphite_graph_craft::document::value::DVec2;
 use graphite_std::brush::{Channel, Stroke};
 use settings::SettingsStore;
@@ -10,6 +13,15 @@ pub(crate) fn brush_tool_enabled(cx: &App) -> bool {
         .and_then(|store| store.merged_settings().graphite.as_ref())
         .and_then(|settings| settings.brush_tool)
         .unwrap_or_default()
+}
+
+pub(crate) fn default_brush_style() -> BasicBrushStyle {
+    BasicBrushStyle {
+        color: Color::BLACK,
+        diameter: BRUSH_SIZE_DEFAULT,
+        hardness: BRUSH_HARDNESS_DEFAULT,
+        flow: BRUSH_FLOW_DEFAULT,
+    }
 }
 
 pub(crate) struct BrushSamples {
