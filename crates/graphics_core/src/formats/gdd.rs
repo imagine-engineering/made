@@ -574,6 +574,26 @@ pub struct GddCanvasRenderTarget<'a> {
     pub raster: Option<(&'a CanvasGpuRenderer, RenderMode)>,
 }
 
+enum ImagePlacement<'a> {
+    Origin {
+        max_pixels: u32,
+    },
+    Canvas {
+        target: GddCanvasRenderTarget<'a>,
+        camera: PTZ,
+        pointer: Option<DVec2>,
+    },
+}
+
+impl ImagePlacement<'_> {
+    fn max_pixels(&self) -> u32 {
+        match self {
+            Self::Origin { max_pixels } => *max_pixels,
+            Self::Canvas { target, .. } => target.budget.max_viewport_pixels,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct GddCanvasBrushTarget {
     storage_id: StorageNodeId,
@@ -8770,6 +8790,50 @@ impl InspectedGddV1 {
         max_image_pixels: u32,
         budget: GddArchiveBudget,
     ) -> Result<(Self, Vec<StorageNodeId>), GddArchiveError> {
+        self.insert_image_in_copy(
+            name,
+            bytes,
+            selection,
+            ImagePlacement::Origin {
+                max_pixels: max_image_pixels,
+            },
+            budget,
+        )
+        .await
+    }
+
+    pub async fn insert_image_in_canvas_copy(
+        &self,
+        name: Option<String>,
+        bytes: Arc<[u8]>,
+        selection: &[GddGraphNode],
+        context: (GddCanvasRenderTarget<'_>, PTZ),
+        pointer: Option<DVec2>,
+        budget: GddArchiveBudget,
+    ) -> Result<(Self, Vec<StorageNodeId>), GddArchiveError> {
+        let (target, camera) = context;
+        self.insert_image_in_copy(
+            name,
+            bytes,
+            selection,
+            ImagePlacement::Canvas {
+                target,
+                camera,
+                pointer,
+            },
+            budget,
+        )
+        .await
+    }
+
+    async fn insert_image_in_copy(
+        &self,
+        name: Option<String>,
+        bytes: Arc<[u8]>,
+        selection: &[GddGraphNode],
+        placement: ImagePlacement<'_>,
+        budget: GddArchiveBudget,
+    ) -> Result<(Self, Vec<StorageNodeId>), GddArchiveError> {
         if self.hot_log_len() != 0 {
             return Err(GddArchiveError::PendingGraphEdits);
         }
@@ -8780,7 +8844,7 @@ impl InspectedGddV1 {
         {
             return Err(GddArchiveError::BudgetExceeded);
         }
-        let size = validate_saved_image(&bytes, u64::from(max_image_pixels))?;
+        let size = validate_saved_image(&bytes, u64::from(placement.max_pixels()))?;
         let mut document = self.canvas_snapping_defaults();
         document.network_interface = self.runtime_graph().await?.into_interface()?;
         load_root_layer_structure(&mut document.network_interface)?;
@@ -8795,6 +8859,17 @@ impl InspectedGddV1 {
             .ok_or(GddArchiveError::InvalidRootLayerGraph)?
             .set_selected_nodes(selected);
         let parent = document.new_layer_parent(true);
+        if parent != LayerNodeIdentifier::ROOT_PARENT
+            && document
+                .network_interface
+                .selected_nodes()
+                .layer_locked(parent, &document.network_interface)
+        {
+            return Err(GddArchiveError::LockedLayerStructure);
+        }
+        let placement = self
+            .image_insertion_transform(&mut document, parent, size.as_dvec2(), placement)
+            .await?;
         let [layer_id, image_id, transform_id] =
             allocate_root_edit_node_ids(&document.network_interface)?;
         let resource = ResourceId::new();
@@ -8831,7 +8906,6 @@ impl InspectedGddV1 {
                 interface.move_node_to_chain_start(&image_id, layer, &[], false);
                 interface.move_node_to_chain_start(&transform_id, layer, &[], false);
                 move_source_layer(interface, layer, parent, 0)?;
-                let placement = DAffine2::from_scale(size.as_dvec2());
                 update_transform(interface, &transform_id, placement);
                 if let Some(name) = name {
                     interface.set_display_name(&layer_id, name, &[]);
@@ -8846,7 +8920,9 @@ impl InspectedGddV1 {
                     ) != Some(&NodeInput::node(image_id, 0))
                     || interface
                         .document_node(&transform_id, &[])
-                        .is_none_or(|node| get_current_transform(&node.inputs) != placement)
+                        .is_none_or(|node| {
+                            !get_current_transform(&node.inputs).abs_diff_eq(placement, 1e-8)
+                        })
                 {
                     return Err(GddArchiveError::IncompleteGraphNodeEdit);
                 }
@@ -8865,6 +8941,70 @@ impl InspectedGddV1 {
             budget,
         )
         .await
+    }
+
+    async fn image_insertion_transform(
+        &self,
+        document: &mut DocumentMessageHandler,
+        parent: LayerNodeIdentifier,
+        size: DVec2,
+        placement: ImagePlacement<'_>,
+    ) -> Result<DAffine2, GddArchiveError> {
+        let ImagePlacement::Canvas {
+            target,
+            camera,
+            pointer,
+        } = placement
+        else {
+            return Ok(DAffine2::from_scale(size));
+        };
+        let logical_size = target.resolution.as_dvec2() / target.scale;
+        let center = logical_size / 2.;
+        let viewport_position = pointer.unwrap_or(center);
+        let document_to_viewport = document
+            .navigation_handler
+            .calculate_offset_transform(center, &camera);
+        if !logical_size.is_finite()
+            || logical_size.min_element() <= 0.
+            || !viewport_position.is_finite()
+            || viewport_position.min_element() < 0.
+            || !viewport_position.cmplt(logical_size).all()
+            || !document_to_viewport.is_finite()
+            || document_to_viewport.matrix2.determinant() == 0.
+        {
+            return Err(GddArchiveError::GraphLayerPreviewBudget);
+        }
+        let parent_to_document = if parent == LayerNodeIdentifier::ROOT_PARENT {
+            DAffine2::IDENTITY
+        } else {
+            let (_, detached) =
+                saved_canvas_network(document.network_interface.document_network())?;
+            let resources =
+                self.saved_graph_resources(&detached, target.budget.max_viewport_pixels)?;
+            let render =
+                Self::render_detached_canvas(&detached, &resources, target, document_to_viewport)
+                    .await?;
+            set_canvas_layer_metadata(
+                &mut document.network_interface,
+                &render,
+                document_to_viewport,
+            );
+            document.metadata().transform_to_document(parent)
+        };
+        if !parent_to_document.is_finite() || parent_to_document.matrix2.determinant() == 0. {
+            return Err(GddArchiveError::UnsupportedGraphLayerPreview);
+        }
+        let cursor = document_to_viewport
+            .inverse()
+            .transform_point2(viewport_position);
+        let mut transform = parent_to_document.inverse()
+            * DAffine2::from_translation(cursor)
+            * DAffine2::from_scale_angle_translation(size, 0., size / -2.);
+        transform.translation = transform.translation.round();
+        if !transform.is_finite() {
+            return Err(GddArchiveError::UnsupportedGraphLayerPreview);
+        }
+        Ok(transform)
     }
 
     pub async fn create_brush_layer_in_copy(
@@ -19127,6 +19267,107 @@ mod tests {
                     original
                 );
             }
+        });
+    }
+
+    #[test]
+    fn at_gra_raster_001_1_centers_an_image_in_the_selected_artboard() {
+        futures::executor::block_on(async {
+            let (_, bytes) = distinct_saved_image_png();
+            let bytes: Arc<[u8]> = bytes.into();
+            let initial = brush_creation_artboard().await;
+            let board = initial
+                .graph_nodes()
+                .await
+                .expect("original nodes")
+                .into_iter()
+                .find(|node| node.artboard_geometry().is_some())
+                .expect("original Artboard");
+            let offset = DVec2::new(31., -19.);
+            let source = initial
+                .set_artboard_geometry_in_copy(
+                    &board,
+                    GddArtboardGeometry {
+                        location: offset,
+                        ..board.artboard_geometry().expect("geometry")
+                    },
+                    budget(),
+                )
+                .await
+                .expect("offset Artboard");
+            let board = source
+                .graph_nodes()
+                .await
+                .expect("offset nodes")
+                .into_iter()
+                .find(|node| node.storage_id() == board.storage_id())
+                .expect("offset Artboard");
+            let target = GddCanvasRenderTarget {
+                resolution: UVec2::new(240, 200),
+                scale: 2.,
+                budget: CpuSvgEvaluationBudget {
+                    max_viewport_pixels: 240 * 200,
+                    max_output_bytes: 512 * 1024,
+                },
+                raster: None,
+            };
+            let mut camera = PTZ::default();
+            camera.pan = DVec2::new(-54., 6.);
+            camera.set_zoom(2.);
+            let center = target.resolution.as_dvec2() / (2. * target.scale);
+            let viewport = source
+                .canvas_snapping_defaults()
+                .navigation_handler
+                .calculate_offset_transform(center, &camera);
+            for pointer in [None, Some(center + DVec2::new(12., 16.))] {
+                let (edited, selection) = source
+                    .insert_image_in_canvas_copy(
+                        None,
+                        bytes.clone(),
+                        std::slice::from_ref(&board),
+                        (target, camera),
+                        pointer,
+                        budget(),
+                    )
+                    .await
+                    .expect("center the pinned Image in its parent");
+                let graph = edited.runtime_graph().await.expect("working graph");
+                let selected = graph
+                    .nodes
+                    .iter()
+                    .find(|node| selection.contains(&node.storage_id))
+                    .expect("selected Image layer")
+                    .local_id;
+                let interface = graph.into_interface().expect("Image graph interface");
+                let transform = interface
+                    .input_from_connector(&InputConnector::layer_secondary_input(selected), &[])
+                    .and_then(NodeInput::as_node)
+                    .and_then(|id| interface.document_node(&id, &[]))
+                    .expect("Image Transform");
+                let top_left = (viewport
+                    .inverse()
+                    .transform_point2(pointer.unwrap_or(center))
+                    - offset
+                    - DVec2::ONE)
+                    .round();
+                assert_eq!(
+                    get_current_transform(&transform.inputs),
+                    DAffine2::from_scale_angle_translation(DVec2::splat(2.), 0., top_left)
+                );
+            }
+            assert!(matches!(
+                source
+                    .insert_image_in_canvas_copy(
+                        None,
+                        bytes,
+                        &[],
+                        (target, camera),
+                        Some(DVec2::new(-1., 0.)),
+                        budget(),
+                    )
+                    .await,
+                Err(GddArchiveError::GraphLayerPreviewBudget)
+            ));
         });
     }
 
