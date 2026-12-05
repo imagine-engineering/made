@@ -827,11 +827,30 @@ pub fn evaluate_brush_strokes_cpu(
     {
         return Err(BrushStrokesError::InvalidStyle);
     }
-    if strokes.len().max(colors.len()) > budget.max_strokes {
+    if colors.len() > budget.max_strokes {
+        return Err(BrushStrokesError::BudgetExceeded);
+    }
+    validate_brush_stroke_samples(strokes.iter_element_values(), budget)?;
+    let node = BrushStrokesNode::new(
+        FutureWrapperNode::new(ClonedNode::new(strokes)),
+        FutureWrapperNode::new(ClonedNode::new(colors)),
+        FutureWrapperNode::new(ClonedNode::new(Item::new_from_element(diameter))),
+        FutureWrapperNode::new(ClonedNode::new(Item::new_from_element(hardness))),
+        FutureWrapperNode::new(ClonedNode::new(Item::new_from_element(flow))),
+    );
+    futures::executor::block_on(AssertUnwindSafe(node.eval(())).catch_unwind())
+        .map_err(|_| BrushStrokesError::Evaluation(RasterEvaluationError))
+}
+
+pub(crate) fn validate_brush_stroke_samples<'a>(
+    strokes: impl ExactSizeIterator<Item = &'a Stroke>,
+    budget: BrushStrokeBudget,
+) -> Result<(), BrushStrokesError> {
+    if strokes.len() > budget.max_strokes {
         return Err(BrushStrokesError::BudgetExceeded);
     }
     let mut remaining_samples = budget.max_samples;
-    for (index, stroke) in strokes.iter_element_values().enumerate() {
+    for (index, stroke) in strokes.enumerate() {
         remaining_samples = remaining_samples
             .checked_sub(stroke.len())
             .ok_or(BrushStrokesError::BudgetExceeded)?;
@@ -847,15 +866,7 @@ pub fn evaluate_brush_strokes_cpu(
             return Err(BrushStrokesError::InvalidStroke { index });
         }
     }
-    let node = BrushStrokesNode::new(
-        FutureWrapperNode::new(ClonedNode::new(strokes)),
-        FutureWrapperNode::new(ClonedNode::new(colors)),
-        FutureWrapperNode::new(ClonedNode::new(Item::new_from_element(diameter))),
-        FutureWrapperNode::new(ClonedNode::new(Item::new_from_element(hardness))),
-        FutureWrapperNode::new(ClonedNode::new(Item::new_from_element(flow))),
-    );
-    futures::executor::block_on(AssertUnwindSafe(node.eval(())).catch_unwind())
-        .map_err(|_| BrushStrokesError::Evaluation(RasterEvaluationError))
+    Ok(())
 }
 
 pub fn evaluate_flatten_raster(

@@ -101,6 +101,7 @@ use graphite_std::{
     Vector,
     application_io::{ExportFormat as SvgExportFormat, RenderConfig},
     blending_nodes::{blend_mode, clipping_mask, opacity},
+    brush::brush_strokes,
     extract_xy::{XY, extract_xy},
     graphic::item_at_index,
     repeat_nodes::repeat_array,
@@ -1072,6 +1073,7 @@ enum SavedGraphicProfile {
     EmptyImage,
     Mandelbrot,
     NoisePattern,
+    BrushStrokes,
     SplitChannels,
     CombineChannels,
     ExtractChannel(RedGreenBlueAlpha),
@@ -2959,7 +2961,9 @@ impl InspectedGddV1 {
                 }
                 if matches!(
                     profile,
-                    SavedGraphicProfile::RasterAdjustment | SavedGraphicProfile::NoisePattern
+                    SavedGraphicProfile::RasterAdjustment
+                        | SavedGraphicProfile::NoisePattern
+                        | SavedGraphicProfile::BrushStrokes
                 ) {
                     node.raster_adjustment_inputs = raster_adjustment_inputs(document);
                 }
@@ -8527,8 +8531,12 @@ impl InspectedGddV1 {
         let connector = InputConnector::node_at_index(node.local_id, index);
         let read_value = |interface: &NodeNetworkInterface| {
             let node = interface.document_node(&node.local_id, path)?;
-            let (_, SavedGraphicProfile::RasterAdjustment | SavedGraphicProfile::NoisePattern) =
-                checked_saved_graphic_node(node)?
+            let (
+                _,
+                SavedGraphicProfile::RasterAdjustment
+                | SavedGraphicProfile::NoisePattern
+                | SavedGraphicProfile::BrushStrokes,
+            ) = checked_saved_graphic_node(node)?
             else {
                 return None;
             };
@@ -11756,6 +11764,10 @@ fn collect_saved_layer_preview_branch(
         checked_saved_graphic_node(source_node)
             .ok_or(GddArchiveError::UnsupportedGraphLayerPreview)?
     };
+    // The pinned SVG renderer omits the stroke list before brush rasterization.
+    if matches!(profile, SavedGraphicProfile::BrushStrokes) {
+        return Err(GddArchiveError::UnsupportedGraphLayerPreview);
+    }
     for (index, input) in node.inputs.iter().enumerate() {
         if let NodeInput::Node {
             node_id,
@@ -12983,6 +12995,38 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
                 resolve_proto_node_type(rectangle::IDENTIFIER)?,
                 replacements,
                 SavedGraphicProfile::Rectangle,
+            )
+        }
+        DocumentNodeImplementation::ProtoNode(identifier)
+            if identifier == &brush_strokes::IDENTIFIER =>
+        {
+            let [strokes, color, diameter, hardness, flow] = node.inputs.as_slice() else {
+                return None;
+            };
+            let (Some(TaggedValue::Strokes(strokes)), Some(TaggedValue::Color(color))) =
+                (strokes.as_value(), color.as_value())
+            else {
+                return None;
+            };
+            if !color.to_gamma_srgb_channels().into_iter().all(f32::is_finite)
+                || ![diameter, hardness, flow].into_iter().all(|input| {
+                    matches!(input.as_value(), Some(TaggedValue::Number(value)) if value.is_finite())
+                })
+            {
+                return None;
+            }
+            crate::raster::validate_brush_stroke_samples(
+                strokes.iter(),
+                crate::raster::BrushStrokeBudget {
+                    max_strokes: 8192,
+                    max_samples: 1024 * 1024,
+                },
+            )
+            .ok()?;
+            (
+                resolve_proto_node_type(brush_strokes::IDENTIFIER)?,
+                node.inputs.iter().enumerate().collect(),
+                SavedGraphicProfile::BrushStrokes,
             )
         }
         DocumentNodeImplementation::ProtoNode(identifier)
@@ -18855,6 +18899,95 @@ mod tests {
                 ),
                 Err(GddArchiveError::GraphLayerPreviewBudget)
             ));
+        });
+    }
+
+    #[test]
+    fn at_gra_node_161_3_saved_brush_style_edits_preserve_stylus_samples() {
+        use graphite_resource::ResourceRegistry;
+        use graphite_std::brush::{Channel, Stroke};
+
+        futures::executor::block_on(async {
+            let id = NodeId(6);
+            let strokes = vec![
+                Stroke {
+                    position: vec![DVec2::ZERO, DVec2::new(12., 9.)],
+                    pressure: Channel::Samples(vec![0.25, 0.75]),
+                    seed: 17,
+                    ..Stroke::default()
+                },
+                Stroke {
+                    position: vec![DVec2::new(3., 2.)],
+                    seed: 18,
+                    ..Stroke::default()
+                },
+            ];
+            let mut template = resolve_proto_node_type(brush_strokes::IDENTIFIER)
+                .expect("pinned Brush Strokes")
+                .node_template_input_override([
+                    Some(NodeInput::value(
+                        TaggedValue::Strokes(strokes.clone()),
+                        false,
+                    )),
+                    Some(NodeInput::value(TaggedValue::Color(Color::BLACK), false)),
+                ]);
+            template.normalize_stored_types();
+            let document_node = template.into_parts().0;
+            let graph = NodeNetwork {
+                nodes: [(id, document_node.clone())].into_iter().collect(),
+                exports: vec![NodeInput::node(id, 0)],
+                ..Default::default()
+            };
+            let resources = HashMapResourceStorage::new();
+            let mut owner = document();
+            owner
+                .commit_from_runtime(&graph, &NoMetadata, &ResourceRegistry::new(), &resources)
+                .expect("original Brush Strokes");
+            let original: Arc<[u8]> = owner
+                .export_to_bytes(
+                    ExportFormat::Zip,
+                    ExportOptions::default(),
+                    &resources,
+                    None,
+                )
+                .await
+                .expect("original ZIP")
+                .into();
+            let source = open_gdd_zip(&original, budget())
+                .await
+                .expect("open source brush");
+            let nodes = source.graph_nodes().await.expect("source nodes");
+            let [brush] = nodes.as_slice() else {
+                panic!("expected one Brush Strokes node");
+            };
+            assert_eq!(brush.raster_adjustment_inputs().len(), 4);
+            let edited = source
+                .set_raster_adjustment_input_in_copy(
+                    brush,
+                    brush_strokes::DiameterInput::INDEX,
+                    GddRasterAdjustmentValue::Scalar(GddNumericValue::Number(24.)),
+                    budget(),
+                )
+                .await
+                .expect("edit only the brush diameter");
+            let saved: Arc<[u8]> = edited
+                .export_archive(ArchiveFormat::Zip, budget().max_archive_bytes)
+                .expect("save the working brush archive")
+                .into();
+            let reopened = open_gdd_zip(&saved, budget())
+                .await
+                .expect("reopen the edited brush");
+            let graph = reopened.runtime_graph().await.expect("read saved style");
+            let actual = graph.network.nodes.get(&id).expect("saved Brush Strokes");
+            let mut expected = document_node;
+            expected.inputs[brush_strokes::DiameterInput::INDEX] =
+                NodeInput::value(TaggedValue::Number(24.), false);
+            assert_eq!(actual, &expected);
+            assert!(matches!(
+                actual.inputs[brush_strokes::StrokesInput::INDEX].as_value(),
+                Some(TaggedValue::Strokes(retained)) if retained == &strokes
+            ));
+            assert_eq!(source.original_bytes(), original.as_ref());
         });
     }
 
