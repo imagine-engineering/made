@@ -1973,6 +1973,7 @@ enum NodeCopyChange {
     EllipseRadius(GddEllipseAxis, f64),
     EllipseRadiusSource(GddEllipseAxis, Option<Box<GddGraphNode>>),
     SetDocumentArtboard,
+    SetSplitVec2DocumentOutput(XY),
     ConnectGraphicContent(Box<GddGraphNode>),
     DisconnectNumericInput,
     InsertNumericOnWire(UnaryNumericOperation),
@@ -2093,6 +2094,11 @@ impl NodeCopyChange {
             Self::SetDocumentArtboard => {
                 archive
                     .set_document_artboard_in_copy(node, ARCHIVE_BUDGET)
+                    .await
+            }
+            Self::SetSplitVec2DocumentOutput(axis) => {
+                archive
+                    .set_split_vec2_document_output_in_copy(node, axis, ARCHIVE_BUDGET)
                     .await
             }
             Self::ConnectGraphicContent(source) => {
@@ -10145,6 +10151,29 @@ impl GraphiteDocumentItem {
                                     ),
                                 )
                             })
+                            .when(working && selected.can_set_split_vec2_document_output(), |panel| {
+                                panel.child(
+                                    h_flex().gap_2().children([
+                                        (XY::X, "GRAPHITE-GDD-SPLIT-OUTPUT-X", "Use X as Document Output"),
+                                        (XY::Y, "GRAPHITE-GDD-SPLIT-OUTPUT-Y", "Use Y as Document Output"),
+                                    ].map(|(axis, id, label)| {
+                                        let node = Box::new(selected.clone());
+                                        let current = selected.split_vec2_document_output() == Some(axis);
+                                        div().debug_selector(move || id.into()).child(
+                                            Button::new(id, label)
+                                                .disabled(current || self.copy_task.is_some())
+                                                .on_click(cx.listener(move |item, _, window, cx| {
+                                                    if item.model.read(cx).working.is_some() {
+                                                        item.apply_graph_edit(GraphiteCopy::EditNode {
+                                                            node: node.clone(),
+                                                            change: NodeCopyChange::SetSplitVec2DocumentOutput(axis),
+                                                        }, window, cx);
+                                                    }
+                                                })),
+                                        )
+                                    })),
+                                )
+                            })
                             .when_some(SavedNodePreview::for_node(selected), |panel, preview| {
                                 panel.child(Self::render_node_output_preview(&form.output_preview, preview, cx))
                             })
@@ -10599,6 +10628,10 @@ impl GraphiteDocumentItem {
                         change: NodeCopyChange::SetDocumentArtboard,
                         ..
                     } => "Set Artboard in",
+                    GraphiteCopy::EditNode {
+                        change: NodeCopyChange::SetSplitVec2DocumentOutput(_),
+                        ..
+                    } => "Set document output in",
                     GraphiteCopy::EditNode {
                         change: NodeCopyChange::ConnectGraphicContent(_),
                         ..
@@ -22504,6 +22537,147 @@ mod tests {
                 .load_bytes(&path)
                 .await
                 .expect("unchanged source"),
+            original
+        );
+    }
+
+    #[gpui::test]
+    async fn at_gra_node_288_workspace_selects_a_secondary_document_output(
+        cx: &mut TestAppContext,
+    ) {
+        use graphite_document_graph_storage::NodeMetadataSource;
+        use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::resolve_network_node_type;
+        use graphite_graph_craft::document::{NodeId, NodeInput, NodeNetwork, value::TaggedValue};
+        use graphite_resource::ResourceRegistry;
+
+        struct SplitVec2Metadata;
+        const OWNER: NodeId = NodeId(27);
+        impl NodeMetadataSource for SplitVec2Metadata {
+            fn reference(&self, path: &[NodeId]) -> Option<&str> {
+                (path == [OWNER]).then_some("Split Vec2")
+            }
+
+            fn output_names(&self, path: &[NodeId], local_id: NodeId) -> Vec<String> {
+                if path.is_empty() && local_id == OWNER {
+                    return ["", "X", "Y"].map(str::to_owned).into();
+                }
+                Vec::new()
+            }
+        }
+
+        let mut template = resolve_network_node_type("Split Vec2")
+            .expect("pinned Split Vec2")
+            .node_template_input_override([Some(NodeInput::value(
+                TaggedValue::DVec2(DVec2::new(3., 4.)),
+                true,
+            ))]);
+        template.normalize_stored_types();
+        let graph = NodeNetwork {
+            nodes: [(OWNER, template.into_parts().0)].into_iter().collect(),
+            ..Default::default()
+        };
+        let mut owner = GddV1::create_in(
+            AnyContainer::Memory(MemoryBackend::new()),
+            GddV1Layout,
+            Default::default(),
+            637,
+            "Pinned Graphite".into(),
+            "Pinned library".into(),
+        )
+        .expect("saved Split Vec2 graph");
+        let resources = HashMapResourceStorage::new();
+        owner
+            .commit_from_runtime(
+                &graph,
+                &SplitVec2Metadata,
+                &ResourceRegistry::new(),
+                &resources,
+            )
+            .expect("save the exact Vec2 and named network");
+        let original = owner
+            .export_to_bytes(
+                ExportFormat::Zip,
+                ExportOptions::default(),
+                &resources,
+                None,
+            )
+            .await
+            .expect("original ZIP");
+        let (workspace, window) = native_workspace(cx).await;
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let path = PathBuf::from("/project/split-output.gdd.zip");
+        filesystem
+            .write(&path, &original)
+            .await
+            .expect("original archive");
+        let item = workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(path.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open Split Vec2")
+            .downcast::<GraphiteDocumentItem>()
+            .expect("native Inspector");
+        choose_copy_node(window, "GRAPHITE-GDD-NODE-COPY-ITEM-0");
+        assert!(window.debug_bounds("GRAPHITE-GDD-SPLIT-OUTPUT-X").is_none());
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        click(window, "GRAPHITE-GDD-SPLIT-OUTPUT-X");
+        click(window, "GRAPHITE-GDD-TOGGLE-SAVED-GRAPH");
+        let verify = |window: &mut gpui::VisualTestContext,
+                      expected_axis,
+                      expected_port,
+                      expected_value| {
+            click(window, "GRAPHITE-GDD-RUN-GRAPH");
+            item.read_with(window, |item, _| {
+                let NodeCopyPanel::Ready(form) = &item.node_copy else { panic!("working Inspector") };
+                let selected = form.selected_node().expect("same Split Vec2");
+                let root = form.networks.iter().find(|network| network.parent.is_none()).expect("root graph");
+                let (connected, port) = root.connected_export(&form.nodes).expect("saved secondary output");
+                assert_eq!(connected.storage_id(), selected.storage_id());
+                assert_eq!(selected.split_vec2_document_output(), Some(expected_axis));
+                assert_eq!(port, expected_port);
+                assert!(matches!(form.document_run, NodeOutputPreview::Ready(GddNumericValue::Number(value)) if value == expected_value));
+            });
+        };
+        verify(window, XY::X, 1, 3.);
+        click(window, "GRAPHITE-GDD-SPLIT-OUTPUT-Y");
+        verify(window, XY::Y, 2, 4.);
+        click(window, "GRAPHITE-GDD-UNDO");
+        verify(window, XY::X, 1, 3.);
+        click(window, "GRAPHITE-GDD-REDO");
+        verify(window, XY::Y, 2, 4.);
+        let destination = PathBuf::from("/project/selected-secondary-output.gdd");
+        click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+        window.simulate_new_path_selection(|_| Some(destination.clone()));
+        window.run_until_parked();
+        let reopened = read_graphite_folder(filesystem.as_ref(), &destination)
+            .await
+            .expect("reopen the selected secondary output");
+        let inspection = reopened.graph_inspection().await.expect("saved graph");
+        let root = inspection
+            .networks
+            .iter()
+            .find(|network| network.parent.is_none())
+            .expect("root graph");
+        let (node, output) = root
+            .connected_export(&inspection.nodes)
+            .expect("saved secondary wire");
+        assert_eq!(output, 2);
+        let output = reopened
+            .prepare_document_numeric_output(node, output)
+            .await
+            .expect("prepare saved Y");
+        assert!(matches!(
+            output.evaluate().await,
+            Ok(GddNumericValue::Number(4.))
+        ));
+        assert_eq!(
+            filesystem
+                .load_bytes(&path)
+                .await
+                .expect("original archive"),
             original
         );
     }
