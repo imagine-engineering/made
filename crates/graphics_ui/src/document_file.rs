@@ -48,6 +48,7 @@ use graphite_graph_craft::document::value::{DAffine2, DVec2, RenderOutputType, U
 use graphite_resource::ResourceId;
 use graphite_std::{
     application_io::{ExportFormat as RenderFormat, RenderConfig},
+    extract_xy::XY,
     text_nodes::TextAlign,
     transform::Footprint,
     vector_types::vector::style::RenderMode,
@@ -1946,6 +1947,7 @@ enum NetworkPortChange {
 
 enum NodeCopyChange {
     Rename(String),
+    AxisInput(XY),
     ArtworkText {
         text: String,
         layout: GddArtworkTextLayout,
@@ -1985,6 +1987,11 @@ impl NodeCopyChange {
             Self::Rename(name) => {
                 archive
                     .rename_graph_node_in_copy(node, name, ARCHIVE_BUDGET)
+                    .await
+            }
+            Self::AxisInput(axis) => {
+                archive
+                    .set_graph_axis_input_in_copy(node, axis, ARCHIVE_BUDGET)
                     .await
             }
             Self::ArtworkText { text, layout, font } => {
@@ -9885,6 +9892,33 @@ impl GraphiteDocumentItem {
                                     ),
                                 )
                             })
+                            .when_some(selected.axis_input(), |panel, current| {
+                                panel.child(h_flex().id("graphite-gdd-axis-group").gap_2().role(gpui::Role::RadioGroup)
+                                    .aria_label("Extract XY Axis")
+                                    .child(Label::new("Axis"))
+                                    .children([
+                                        ("graphite-gdd-axis-x", "X", "GRAPHITE-GDD-AXIS-X", XY::X),
+                                        ("graphite-gdd-axis-y", "Y", "GRAPHITE-GDD-AXIS-Y", XY::Y),
+                                    ].map(|(id, label, selector, axis)| {
+                                        let node = Box::new(selected.clone());
+                                        div().debug_selector(move || selector.into())
+                                            .child(
+                                                Button::new(id, label)
+                                                    .aria_role(gpui::Role::RadioButton)
+                                                    .toggle_state(axis == current)
+                                                    .tab_index(0isize)
+                                                    .disabled(!working || self.copy_task.is_some())
+                                                    .on_click(cx.listener(move |item, _, window, cx| {
+                                                        if axis != current && item.model.read(cx).working.is_some() {
+                                                            item.apply_graph_edit(GraphiteCopy::EditNode {
+                                                                node: node.clone(),
+                                                                change: NodeCopyChange::AxisInput(axis),
+                                                            }, window, cx);
+                                                        }
+                                                    }))
+                                            )
+                                    })))
+                            })
                             .when(selected.artboard_geometry().is_some(), |panel| {
                                 panel.child(self.render_artboard_geometry(form, working, cx))
                             })
@@ -10403,6 +10437,7 @@ impl GraphiteDocumentItem {
                         change:
                             NodeCopyChange::NumericInput(_)
                             | NodeCopyChange::BooleanInput(_)
+                            | NodeCopyChange::AxisInput(_)
                             | NodeCopyChange::ArtboardGeometry(_)
                             | NodeCopyChange::FillColor(_)
                             | NodeCopyChange::ArtworkFill(_)
@@ -21741,6 +21776,115 @@ mod tests {
         assert!(
             matches!(reopened.preview_graph_numeric_output(node).await, Ok(GddNumericValue::Number(value)) if value == radians)
         );
+        assert_eq!(
+            filesystem.load_bytes(&path).await.expect("original ZIP"),
+            original
+        );
+    }
+
+    #[gpui::test]
+    async fn at_gra_node_137_workspace_edits_extract_xy_axis(cx: &mut TestAppContext) {
+        use graphite_document_graph_storage::NoMetadata;
+        use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::resolve_proto_node_type;
+        use graphite_graph_craft::document::{NodeId, NodeInput, NodeNetwork, value::TaggedValue};
+        use graphite_resource::ResourceRegistry;
+        use graphite_std::extract_xy::extract_xy;
+
+        let node_id = NodeId(7);
+        let node = resolve_proto_node_type(extract_xy::IDENTIFIER)
+            .expect("pinned Extract XY")
+            .node_template_input_override([
+                Some(NodeInput::value(
+                    TaggedValue::DVec2(DVec2::new(3., -4.)),
+                    true,
+                )),
+                None,
+            ])
+            .into_parts()
+            .0;
+        let graph = NodeNetwork {
+            nodes: [(node_id, node)].into_iter().collect(),
+            exports: vec![NodeInput::node(node_id, 0)],
+            ..Default::default()
+        };
+        let mut owner = GddV1::create_in(
+            AnyContainer::Memory(MemoryBackend::new()),
+            GddV1Layout,
+            Default::default(),
+            632,
+            "Pinned Graphite".into(),
+            "Pinned library".into(),
+        )
+        .expect("saved source vector graph");
+        let resources = HashMapResourceStorage::new();
+        owner
+            .commit_from_runtime(&graph, &NoMetadata, &ResourceRegistry::new(), &resources)
+            .expect("save exact Extract XY graph");
+        let original = owner
+            .export_to_bytes(
+                ExportFormat::Zip,
+                ExportOptions::default(),
+                &resources,
+                None,
+            )
+            .await
+            .expect("original ZIP");
+        let (workspace, window) = native_workspace(cx).await;
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let path = PathBuf::from("/project/extract-xy.gdd.zip");
+        filesystem
+            .write(&path, &original)
+            .await
+            .expect("original file");
+        let item = workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(path.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open Extract XY")
+            .downcast::<GraphiteDocumentItem>()
+            .expect("native Inspector");
+        choose_copy_node(window, "GRAPHITE-GDD-NODE-COPY-ITEM-0");
+        let preview = |window: &mut gpui::VisualTestContext, axis, expected| {
+            click(window, "GRAPHITE-GDD-PREVIEW-NUMERIC");
+            item.read_with(window, |item, _| {
+                let NodeCopyPanel::Ready(form) = &item.node_copy else { panic!("working vector inspector") };
+                let node = form.selected_node().expect("addressed Extract XY");
+                assert_eq!(node.axis_input(), Some(axis));
+                assert!(matches!(form.output_preview, NodeOutputPreview::Ready(GddNumericValue::Number(value)) if value == expected));
+                node.storage_id()
+            })
+        };
+        let y = "GRAPHITE-GDD-AXIS-Y";
+        click(window, y);
+        let address = preview(window, XY::X, 3.);
+        assert!(!item.read_with(window, |item, cx| item.is_dirty(cx)));
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        click(window, y);
+        assert_eq!(preview(window, XY::Y, -4.), address);
+        click(window, "GRAPHITE-GDD-UNDO");
+        assert_eq!(preview(window, XY::X, 3.), address);
+        click(window, "GRAPHITE-GDD-REDO");
+        assert_eq!(preview(window, XY::Y, -4.), address);
+        let destination = PathBuf::from("/project/extract-y.gdd");
+        click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+        window.simulate_new_path_selection(|_| Some(destination.clone()));
+        window.run_until_parked();
+        let saved = read_graphite_folder(filesystem.as_ref(), &destination)
+            .await
+            .expect("reopened Axis change");
+        let nodes = saved.graph_nodes().await.expect("saved graph nodes");
+        let node = nodes
+            .iter()
+            .find(|node| node.storage_id() == address)
+            .expect("same saved Extract XY");
+        assert_eq!(node.axis_input(), Some(XY::Y));
+        assert!(matches!(
+            saved.preview_graph_numeric_output(node).await,
+            Ok(GddNumericValue::Number(-4.))
+        ));
         assert_eq!(
             filesystem.load_bytes(&path).await.expect("original ZIP"),
             original

@@ -87,7 +87,7 @@ use graphite_std::{
     Vector,
     application_io::{ExportFormat as SvgExportFormat, RenderConfig},
     blending_nodes::{blend_mode, clipping_mask, opacity},
-    extract_xy::extract_xy,
+    extract_xy::{XY, extract_xy},
     graphic::item_at_index,
     repeat_nodes::repeat_array,
     text::{Font, text as artwork_text, text_to_vector, text_to_vector_glyphs},
@@ -252,6 +252,8 @@ pub enum GddArchiveError {
     UnsupportedGraphArtworkText,
     #[error("Connect this Graphite Text node to the saved Canvas to preview its font.")]
     UnsupportedArtworkFontPreview,
+    #[error("Select an Extract XY node with an editable Axis input.")]
+    UnsupportedGraphAxisInput,
     #[error("Enter a finite artwork font size of at least 1 px.")]
     InvalidArtworkFontSize,
     #[error("Enter finite artwork bounds of at least 1 px, or leave them empty.")]
@@ -1186,6 +1188,7 @@ pub struct GddGraphNode {
     pinned_order: Option<(usize, usize)>,
     numeric_input: Option<GddNumericInput>,
     boolean_input: Option<GddGraphBooleanInput>,
+    axis_input: Option<XY>,
     artwork_text: Option<String>,
     artwork_text_layout: Option<GddArtworkTextLayout>,
     artwork_font: Option<GddArtworkFont>,
@@ -1614,6 +1617,10 @@ impl GddGraphNode {
         self.boolean_input
     }
 
+    pub fn axis_input(&self) -> Option<XY> {
+        self.axis_input
+    }
+
     pub fn artboard_geometry(&self) -> Option<GddArtboardGeometry> {
         self.artboard_geometry
     }
@@ -1973,6 +1980,7 @@ impl InspectedGddV1 {
                     pinned_order: None,
                     numeric_input: None,
                     boolean_input: None,
+                    axis_input: None,
                     artwork_text: None,
                     artwork_text_layout: None,
                     artwork_font: None,
@@ -2189,10 +2197,11 @@ impl InspectedGddV1 {
                 && interface
                     .document_node(&node.local_id, path)
                     .is_some_and(|document| numeric_preview_inputs(document).is_some());
-            if node.can_preview_numeric_output {
-                node.boolean_input = interface
-                    .document_node(&node.local_id, path)
-                    .and_then(graph_boolean_literal);
+            if node.can_preview_numeric_output
+                && let Some(document) = interface.document_node(&node.local_id, path)
+            {
+                node.boolean_input = graph_boolean_literal(document);
+                node.axis_input = graph_axis_literal(document);
             }
             if path.is_empty()
                 && let Some(document) = interface.document_node(&node.local_id, path)
@@ -7395,6 +7404,45 @@ impl InspectedGddV1 {
         Ok(copy)
     }
 
+    pub async fn set_graph_axis_input_in_copy(
+        &self,
+        node: &GddGraphNode,
+        axis: XY,
+        budget: GddArchiveBudget,
+    ) -> Result<Self, GddArchiveError> {
+        self.check_node_edit_target(node)?;
+        let current = node
+            .axis_input()
+            .ok_or(GddArchiveError::UnsupportedGraphAxisInput)?;
+        if current == axis {
+            return Err(GddArchiveError::UnchangedGraphInput);
+        }
+        let path = &node.network_path;
+        let mut interface = self.runtime_graph().await?.into_interface()?;
+        let axis_literal = |interface: &NodeNetworkInterface| {
+            interface
+                .document_node(&node.local_id, path)
+                .and_then(graph_axis_literal)
+        };
+        if axis_literal(&interface) != Some(current) {
+            return Err(GddArchiveError::UnsupportedGraphAxisInput);
+        }
+        let index = extract_xy::AxisInput::INDEX;
+        interface.set_input(
+            &InputConnector::node_at_index(node.local_id, index),
+            NodeInput::value(TaggedValue::XY(axis), false),
+            path,
+        );
+        let copy = self
+            .finish_graph_input(node, interface, index, None, budget)
+            .await?;
+        let saved = copy.runtime_graph().await?.into_interface()?;
+        if axis_literal(&saved) != Some(axis) {
+            return Err(GddArchiveError::IncompleteGraphNodeEdit);
+        }
+        Ok(copy)
+    }
+
     pub async fn set_artboard_geometry_in_copy(
         &self,
         node: &GddGraphNode,
@@ -11498,6 +11546,25 @@ fn graph_boolean_literal(document: &DocumentNode) -> Option<GddGraphBooleanInput
         {
             hidden_graph_boolean(&document.inputs, ARTBOARD_CLIP_INPUT, "Clip")
         }
+        _ => None,
+    }
+}
+
+fn graph_axis_literal(document: &DocumentNode) -> Option<XY> {
+    if !matches!(&document.implementation, DocumentNodeImplementation::ProtoNode(identifier)
+        if identifier == &extract_xy::IDENTIFIER)
+    {
+        return None;
+    }
+    let NodeInput::Value {
+        tagged_value,
+        exposed: false,
+    } = numeric_preview_inputs(document)?.get(extract_xy::AxisInput::INDEX)?
+    else {
+        return None;
+    };
+    match **tagged_value {
+        TaggedValue::XY(axis) => Some(axis),
         _ => None,
     }
 }
@@ -19507,6 +19574,58 @@ mod tests {
                 .await
                 .expect("radians from affine translations");
             assert!(actual.same_value(&GddNumericValue::Number(-std::f64::consts::FRAC_PI_2)));
+        });
+    }
+
+    #[test]
+    fn at_gra_node_137_axis_edits_only_the_pinned_literal_slot() {
+        futures::executor::block_on(async {
+            let saved = create_gdd_folder(651, 124, "Extract XY".into(), budget())
+                .await
+                .expect("empty saved graph")
+                .insert_root_catalog_node_in_copy(
+                    &format!("PROTONODE:{}", extract_xy::IDENTIFIER.as_str()),
+                    [0, 0],
+                    budget(),
+                )
+                .await
+                .expect("original Extract XY");
+            let nodes = saved.graph_nodes().await.expect("saved Extract XY nodes");
+            let node = nodes
+                .iter()
+                .find(|node| node.axis_input() == Some(XY::X))
+                .expect("pinned default Axis");
+            assert!(matches!(
+                saved
+                    .set_graph_axis_input_in_copy(node, XY::X, budget())
+                    .await,
+                Err(GddArchiveError::UnchangedGraphInput)
+            ));
+            let edited = saved
+                .set_graph_axis_input_in_copy(node, XY::Y, budget())
+                .await
+                .expect("write the Y axis");
+            let before = saved.runtime_graph().await.expect("original typed slots");
+            let after = edited.runtime_graph().await.expect("edited typed slots");
+            let original = before
+                .network
+                .nodes
+                .get(&node.local_id)
+                .expect("original Extract XY");
+            let changed = after
+                .network
+                .nodes
+                .get(&node.local_id)
+                .expect("same Extract XY");
+            assert_eq!(original.inputs.first(), changed.inputs.first());
+            assert_eq!(original.implementation, changed.implementation);
+            assert_eq!(graph_axis_literal(changed), Some(XY::Y));
+            assert!(matches!(
+                edited
+                    .set_graph_axis_input_in_copy(node, XY::X, budget())
+                    .await,
+                Err(GddArchiveError::StaleGraphNode)
+            ));
         });
     }
 
