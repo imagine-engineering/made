@@ -3,27 +3,66 @@ use std::{sync::Arc, time::Instant};
 use editor::Editor;
 use gpui::{App, AppContext as _, Entity, RenderImage, SharedString, Task, Window};
 use graphics_core::evaluate::BasicBrushStyle;
-use graphics_core::formats::gdd::StorageNodeId;
+use graphics_core::formats::gdd::{
+    GddCanvasPathAnchor, GddCanvasPathHandle, GddCanvasPathHandleMarker, StorageNodeId,
+};
 use graphite_core_types::Color;
 use graphite_editor::consts::{BRUSH_FLOW_DEFAULT, BRUSH_HARDNESS_DEFAULT, BRUSH_SIZE_DEFAULT};
 use graphite_graph_craft::document::value::DVec2;
-use graphite_std::brush::{Channel, Stroke};
+use graphite_std::{
+    brush::{Channel, Stroke},
+    vector::misc::ManipulatorPointId,
+};
 use settings::SettingsStore;
 
 pub(crate) struct CanvasPathTool {
     pub layer_path: Vec<StorageNodeId>,
-    pub selected: Option<graphite_std::vector::PointId>,
+    pub selected: Option<ManipulatorPointId>,
     pub drag: Option<CanvasPathAnchorDrag>,
+}
+
+#[derive(Clone)]
+pub(crate) enum CanvasPathTarget {
+    Anchor(Arc<GddCanvasPathAnchor>),
+    Handle(Arc<GddCanvasPathHandle>),
+}
+
+impl CanvasPathTarget {
+    pub fn point(&self) -> ManipulatorPointId {
+        match self {
+            Self::Anchor(anchor) => ManipulatorPointId::Anchor(anchor.point()),
+            Self::Handle(handle) => handle.point(),
+        }
+    }
+
+    pub fn motion(&self, offset: DVec2, alt: bool) -> CanvasPathMotion {
+        CanvasPathMotion {
+            offset,
+            equidistant: alt && matches!(self, Self::Handle(_)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct CanvasPathMotion {
+    pub offset: DVec2,
+    pub equidistant: bool,
+}
+
+pub(crate) struct CanvasPathPreview {
+    pub motion: CanvasPathMotion,
+    pub image: Arc<RenderImage>,
+    pub handles: Option<Arc<[GddCanvasPathHandleMarker]>>,
 }
 
 pub(crate) struct CanvasPathAnchorDrag {
     pub identity: Arc<()>,
-    pub anchor: Arc<graphics_core::formats::gdd::GddCanvasPathAnchor>,
+    pub target: CanvasPathTarget,
     pub pane: gpui::Bounds<gpui::Pixels>,
     pub start: DVec2,
-    pub offset: DVec2,
-    pub preview: Option<(DVec2, Arc<RenderImage>)>,
-    pub preview_attempted: Option<DVec2>,
+    pub motion: CanvasPathMotion,
+    pub preview: Option<CanvasPathPreview>,
+    pub preview_attempted: Option<CanvasPathMotion>,
     pub preview_task: Option<Task<()>>,
     pub preview_error: Option<SharedString>,
 }
@@ -55,6 +94,50 @@ pub(crate) fn paint_canvas_path_anchors(
             Bounds::centered_at(center, size(marker_size, marker_size)),
             if selected { active } else { outline },
         ));
+    }
+}
+
+pub(crate) fn paint_canvas_path_handles(
+    handles: &[GddCanvasPathHandleMarker],
+    selected: Option<ManipulatorPointId>,
+    origin: gpui::Point<gpui::Pixels>,
+    (outline, active): (gpui::Hsla, gpui::Hsla),
+    window: &mut Window,
+) {
+    use gpui::{Bounds, PathBuilder, fill, point, px, size};
+
+    if handles.is_empty() {
+        return;
+    }
+    let pixel = |position: DVec2| origin + point(px(position.x as f32), px(position.y as f32));
+    let mut guides = PathBuilder::stroke(px(1.));
+    let diameter = px(graphite_editor::consts::MANIPULATOR_GROUP_MARKER_SIZE as f32);
+    for handle in handles {
+        let center = pixel(handle.position);
+        guides.move_to(center);
+        guides.line_to(pixel(handle.anchor));
+        if let Some(anchor) = handle.other_anchor {
+            guides.move_to(center);
+            guides.line_to(pixel(anchor));
+        }
+    }
+    match guides.build() {
+        Ok(path) => window.paint_path(path, outline),
+        Err(error) => log::debug!("Unable to draw Graphite Path handle guides: {error:#}"),
+    }
+
+    for handle in handles {
+        window.paint_quad(
+            fill(
+                Bounds::centered_at(pixel(handle.position), size(diameter, diameter)),
+                if selected == Some(handle.point) {
+                    active
+                } else {
+                    outline
+                },
+            )
+            .corner_radii(diameter / 2.),
+        );
     }
 }
 

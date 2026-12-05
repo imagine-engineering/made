@@ -715,6 +715,44 @@ pub struct GddCanvasPathHandleEdit {
     modifications: Vec<VectorModificationType>,
 }
 
+impl GddCanvasPathHandleEdit {
+    fn apply(
+        &self,
+        interface: &mut NodeNetworkInterface,
+        node: &GddGraphNode,
+    ) -> Result<VectorModification, GddArchiveError> {
+        if !Arc::ptr_eq(&node.snapshot, &self.snapshot) || node.storage_id != self.storage_id {
+            return Err(GddArchiveError::StaleGraphNode);
+        }
+        let (_, original) = saved_path_inputs(interface, node)?;
+        let before = apply_bounded_path_modification(original, self.source_vector.clone())?;
+        for operation in &self.modifications {
+            interface.vector_modify(&node.local_id, operation.clone());
+        }
+        let (_, edited) = saved_path_inputs(interface, node)?;
+        let edited = edited.clone();
+        let after = apply_bounded_path_modification(&edited, self.source_vector.clone())?;
+        if before.point_domain != after.point_domain
+            || before.segment_domain.ids() != after.segment_domain.ids()
+            || before.segment_domain.start_point() != after.segment_domain.start_point()
+            || before.segment_domain.end_point() != after.segment_domain.end_point()
+        {
+            return Err(GddArchiveError::InvalidPathAnchorGeometry);
+        }
+        if before == after {
+            return Err(GddArchiveError::UnchangedGraphInput);
+        }
+        Ok(edited)
+    }
+}
+
+pub struct GddCanvasPathHandleMarker {
+    pub point: ManipulatorPointId,
+    pub position: DVec2,
+    pub anchor: DVec2,
+    pub other_anchor: Option<DVec2>,
+}
+
 pub struct GddArtboardCanvasOverlay {
     pub name: String,
     pub outline: [DVec2; 4],
@@ -795,6 +833,7 @@ enum DocumentCanvasDraft<'a> {
     ArtworkText(&'a GddGraphNode, Option<ResourceId>, Option<&'a str>),
     BrushStroke(&'a GddGraphNode, &'a Stroke),
     PathAnchor(&'a GddGraphNode, &'a GddCanvasPathAnchor, DVec2),
+    PathHandle(&'a GddGraphNode, &'a GddCanvasPathHandleEdit),
 }
 
 pub struct GddNetworkView {
@@ -5565,6 +5604,22 @@ impl InspectedGddV1 {
         .await
     }
 
+    pub async fn render_document_path_handle_draft(
+        &self,
+        node: &GddGraphNode,
+        edit: &GddCanvasPathHandleEdit,
+        target: GddCanvasRenderTarget<'_>,
+        camera: PTZ,
+    ) -> Result<GddDocumentCanvasOutput, GddArchiveError> {
+        self.check_node_edit_target(node)?;
+        self.render_canvas(
+            target,
+            Some(camera),
+            Some(DocumentCanvasDraft::PathHandle(node, edit)),
+        )
+        .await
+    }
+
     async fn render_canvas(
         &self,
         target: GddCanvasRenderTarget<'_>,
@@ -5580,6 +5635,10 @@ impl InspectedGddV1 {
         let artboard_draft = matches!(
             draft,
             Some(DocumentCanvasDraft::Move(..) | DocumentCanvasDraft::Resize(..))
+        );
+        let path_draft = matches!(
+            draft,
+            Some(DocumentCanvasDraft::PathAnchor(..) | DocumentCanvasDraft::PathHandle(..))
         );
         let graph = self.runtime_graph().await?;
         let [
@@ -5610,6 +5669,9 @@ impl InspectedGddV1 {
                 delta,
                 &anchor.source_vector,
             )?;
+        }
+        if let Some(DocumentCanvasDraft::PathHandle(node, edit)) = draft {
+            edit.apply(&mut interface, node)?;
         }
         let (_, mut detached) = saved_canvas_network(interface.document_network())?;
         if let Some(DocumentCanvasDraft::ArtworkText(node, font, draft_text)) = draft {
@@ -5663,7 +5725,7 @@ impl InspectedGddV1 {
             .await?;
             output.brush_targets =
                 self.saved_canvas_brush_targets(&detached, &interface, &ids, &output.render);
-            if can_draw_artboard {
+            if can_draw_artboard || path_draft {
                 output.snapping_document = Some(self.canvas_snapping_document(
                     interface,
                     &output.render,
@@ -5822,7 +5884,8 @@ impl InspectedGddV1 {
             .collect();
         let has_canvas_geometry = can_draw_artboard
             || artboards.iter().any(|board| board.pick_target.is_some())
-            || artboard_draft;
+            || artboard_draft
+            || path_draft;
         let brush_targets = self.saved_canvas_brush_targets(&detached, &interface, &ids, &render);
         Ok(GddDocumentCanvasOutput {
             snapping_document: has_canvas_geometry.then(|| {
@@ -6237,6 +6300,75 @@ impl InspectedGddV1 {
             source_vector: source_vector.clone(),
             modifications,
         })
+    }
+
+    pub fn canvas_path_handle_markers(
+        &self,
+        document: &DocumentMessageHandler,
+        selection: &GddCanvasArtworkHit,
+    ) -> Option<Vec<GddCanvasPathHandleMarker>> {
+        use graphite_editor::consts::HIDE_HANDLE_DISTANCE;
+        use graphite_std::{
+            vector::misc::{BezierHandles, point_to_dvec2, segment_to_handles},
+            vector_types::kurbo::{Affine, ParamCurve},
+        };
+
+        let (layer, _) = self.canvas_path_layer(document, selection)?;
+        let interface = &document.network_interface;
+        let transform = document
+            .metadata()
+            .transform_to_viewport_if_feeds(layer, interface);
+        if !transform.inverse().is_finite() {
+            return None;
+        }
+        let vector = interface.compute_modified_vector(layer)?;
+        let transform = Affine::new(transform.to_cols_array());
+        let mut markers = Vec::new();
+        let visible = |position: DVec2, anchor: DVec2| {
+            position.is_finite()
+                && anchor.is_finite()
+                && position.distance_squared(anchor) > HIDE_HANDLE_DISTANCE.powi(2)
+        };
+        for (id, segment, ..) in vector.segment_iter() {
+            let segment = transform * segment;
+            let start = point_to_dvec2(segment.start());
+            let end = point_to_dvec2(segment.end());
+            match segment_to_handles(&segment) {
+                BezierHandles::Quadratic { handle }
+                    if visible(handle, start) && visible(handle, end) =>
+                {
+                    markers.push(GddCanvasPathHandleMarker {
+                        point: ManipulatorPointId::PrimaryHandle(id),
+                        position: handle,
+                        anchor: start,
+                        other_anchor: Some(end),
+                    });
+                }
+                BezierHandles::Cubic {
+                    handle_start,
+                    handle_end,
+                } => {
+                    if visible(handle_start, start) {
+                        markers.push(GddCanvasPathHandleMarker {
+                            point: ManipulatorPointId::PrimaryHandle(id),
+                            position: handle_start,
+                            anchor: start,
+                            other_anchor: None,
+                        });
+                    }
+                    if visible(handle_end, end) {
+                        markers.push(GddCanvasPathHandleMarker {
+                            point: ManipulatorPointId::EndHandle(id),
+                            position: handle_end,
+                            anchor: end,
+                            other_anchor: None,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        Some(markers)
     }
 
     pub fn canvas_path_anchor_positions(
@@ -7570,28 +7702,8 @@ impl InspectedGddV1 {
         budget: GddArchiveBudget,
     ) -> Result<Self, GddArchiveError> {
         self.check_node_edit_target(node)?;
-        if !Arc::ptr_eq(&self.snapshot, &edit.snapshot) || node.storage_id != edit.storage_id {
-            return Err(GddArchiveError::StaleGraphNode);
-        }
         let mut interface = self.runtime_graph().await?.into_interface()?;
-        let (_, original) = saved_path_inputs(&interface, node)?;
-        let before = apply_bounded_path_modification(original, edit.source_vector.clone())?;
-        for operation in &edit.modifications {
-            interface.vector_modify(&node.local_id, operation.clone());
-        }
-        let (_, edited) = saved_path_inputs(&interface, node)?;
-        let edited = edited.clone();
-        let after = apply_bounded_path_modification(&edited, edit.source_vector.clone())?;
-        if before.point_domain != after.point_domain
-            || before.segment_domain.ids() != after.segment_domain.ids()
-            || before.segment_domain.start_point() != after.segment_domain.start_point()
-            || before.segment_domain.end_point() != after.segment_domain.end_point()
-        {
-            return Err(GddArchiveError::InvalidPathAnchorGeometry);
-        }
-        if before == after {
-            return Err(GddArchiveError::UnchangedGraphInput);
-        }
+        let edited = edit.apply(&mut interface, node)?;
         let copy = self
             .finish_graph_input(node, interface, 1, None, budget)
             .await?;

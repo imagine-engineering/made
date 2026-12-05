@@ -24,16 +24,17 @@ use graphics_core::formats::{
     gdd::{
         ArchiveFormat, GddArchiveBudget, GddArchiveError, GddArtboardCanvasLayer,
         GddArtboardCanvasPick, GddArtboardGeometry, GddArtworkFill, GddArtworkFont,
-        GddArtworkTextLayout, GddCanvasArtworkHit, GddCanvasBrushTarget, GddCanvasRenderTarget,
-        GddCombineVec2Input, GddDocumentCanvasOutput, GddEllipseAxis, GddExportContent,
-        GddGraphGeometry, GddGraphInputPort, GddGraphInspection, GddGraphLayerPreview,
-        GddGraphNetwork, GddGraphNode, GddGraphPortSource, GddHistoryDirection,
-        GddLayerBlendingChange, GddLayerGrouping, GddLayerOpacityKind, GddLayerOrder,
-        GddNoisePatternChoice, GddNumericGraphEvaluator, GddNumericImportKind, GddNumericValue,
-        GddPinnedNodeMove, GddRasterAdjustmentInput, GddRasterAdjustmentValue, GddRecoverySource,
-        GddRootLayer, GddRootLayerChange, GddSavedView, GddSplitVec2Input, ImportOrExport,
-        InspectedGddV1, StorageNodeId, create_gdd_folder, create_gdd_folder_from_image,
-        inspect_gdd_folder_files, open_gdd_archive,
+        GddArtworkTextLayout, GddCanvasArtworkHit, GddCanvasBrushTarget, GddCanvasPathAnchor,
+        GddCanvasPathHandle, GddCanvasPathHandleEdit, GddCanvasRenderTarget, GddCombineVec2Input,
+        GddDocumentCanvasOutput, GddEllipseAxis, GddExportContent, GddGraphGeometry,
+        GddGraphInputPort, GddGraphInspection, GddGraphLayerPreview, GddGraphNetwork, GddGraphNode,
+        GddGraphPortSource, GddHistoryDirection, GddLayerBlendingChange, GddLayerGrouping,
+        GddLayerOpacityKind, GddLayerOrder, GddNoisePatternChoice, GddNumericGraphEvaluator,
+        GddNumericImportKind, GddNumericValue, GddPinnedNodeMove, GddRasterAdjustmentInput,
+        GddRasterAdjustmentValue, GddRecoverySource, GddRootLayer, GddRootLayerChange,
+        GddSavedView, GddSplitVec2Input, ImportOrExport, InspectedGddV1, StorageNodeId,
+        create_gdd_folder, create_gdd_folder_from_image, inspect_gdd_folder_files,
+        open_gdd_archive,
     },
     legacy::{LegacyDocumentSchema, PreservedLegacyDocument, inspect_legacy_document},
 };
@@ -84,6 +85,7 @@ use crate::graph::{
     SavedGraphDragStart, SavedGraphMenuTarget, SavedGraphView,
 };
 use crate::node_catalog::{CatalogNodeInsert, NodeCatalog};
+use crate::tools::{CanvasPathMotion, CanvasPathPreview, CanvasPathTarget};
 
 actions!(
     graphite,
@@ -896,6 +898,62 @@ struct PendingTransferCurveDrag {
     remove_on_release: bool,
 }
 
+enum CanvasPathEdit {
+    Anchor(Arc<GddCanvasPathAnchor>, DVec2),
+    Handle(Arc<GddCanvasPathHandle>, Box<GddCanvasPathHandleEdit>),
+}
+
+impl CanvasPathEdit {
+    async fn save(self, archive: &InspectedGddV1) -> Result<InspectedGddV1, GddArchiveError> {
+        let node = self.node(archive).await?;
+        match self {
+            Self::Anchor(anchor, offset) => {
+                archive
+                    .move_canvas_path_anchor_in_copy(&node, &anchor, offset, ARCHIVE_BUDGET)
+                    .await
+            }
+            Self::Handle(_, edit) => {
+                archive
+                    .move_canvas_path_handle_in_copy(&node, &edit, ARCHIVE_BUDGET)
+                    .await
+            }
+        }
+    }
+
+    async fn render(
+        self,
+        archive: &InspectedGddV1,
+        target: GddCanvasRenderTarget<'_>,
+        camera: PTZ,
+    ) -> Result<GddDocumentCanvasOutput, GddArchiveError> {
+        let node = self.node(archive).await?;
+        match self {
+            Self::Anchor(anchor, offset) => {
+                archive
+                    .render_document_path_anchor_draft(&node, &anchor, offset, target, camera)
+                    .await
+            }
+            Self::Handle(_, edit) => {
+                archive
+                    .render_document_path_handle_draft(&node, &edit, target, camera)
+                    .await
+            }
+        }
+    }
+
+    async fn node(&self, archive: &InspectedGddV1) -> Result<GddGraphNode, GddArchiveError> {
+        archive
+            .graph_nodes()
+            .await?
+            .into_iter()
+            .find(|node| match self {
+                Self::Anchor(anchor, _) => anchor.matches_node(node),
+                Self::Handle(handle, _) => handle.matches_node(node),
+            })
+            .ok_or(GddArchiveError::StaleGraphNode)
+    }
+}
+
 struct SavedSceneCanvas {
     instance: Arc<()>,
     revision: Arc<()>,
@@ -1338,8 +1396,8 @@ impl SavedSceneCanvas {
         cx: &mut App,
     ) -> Option<crate::tools::CanvasPathAnchorDrag> {
         let mut drag = self.path_tool.as_mut()?.drag.take()?;
-        if let Some((_, image)) = drag.preview.take() {
-            cx.drop_image(image, window);
+        if let Some(preview) = drag.preview.take() {
+            cx.drop_image(preview.image, window);
         }
         drag.preview_task = None;
         Some(drag)
@@ -4474,7 +4532,7 @@ impl GraphiteDocumentItem {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !pane.contains(&event.position) || event.modifiers.alt {
+        if !pane.contains(&event.position) {
             return false;
         }
         let Some(canvas) = self.scene_canvas.as_ref().filter(|canvas| {
@@ -4496,8 +4554,16 @@ impl GraphiteDocumentItem {
             return false;
         };
         let start = logical_vector(event.position - pane.origin);
-        let Some(anchor) = archive.pick_canvas_path_anchor(document, &artwork, start) else {
-            return false;
+        let target = match archive.pick_canvas_path_handle(document, &artwork, start) {
+            Some(handle) => CanvasPathTarget::Handle(Arc::new(handle)),
+            None if !event.modifiers.alt => {
+                let Some(anchor) = archive.pick_canvas_path_anchor(document, &artwork, start)
+                else {
+                    return false;
+                };
+                CanvasPathTarget::Anchor(Arc::new(anchor))
+            }
+            None => return false,
         };
         let Some(tool) = self
             .scene_canvas
@@ -4506,13 +4572,13 @@ impl GraphiteDocumentItem {
         else {
             return false;
         };
-        tool.selected = Some(anchor.point());
+        tool.selected = Some(target.point());
         tool.drag = Some(crate::tools::CanvasPathAnchorDrag {
             identity: Arc::new(()),
-            anchor: Arc::new(anchor),
+            motion: target.motion(DVec2::ZERO, false),
+            target,
             pane,
             start,
-            offset: DVec2::ZERO,
             preview: None,
             preview_attempted: None,
             preview_task: None,
@@ -4556,7 +4622,7 @@ impl GraphiteDocumentItem {
             cx.notify();
             return false;
         }
-        drag.offset = offset;
+        drag.motion = drag.target.motion(offset, event.modifiers.alt);
         self.render_scene_path_anchor_draft(window, cx);
         cx.stop_propagation();
         cx.notify();
@@ -4567,7 +4633,7 @@ impl GraphiteDocumentItem {
         &mut self,
         instance: &Arc<()>,
         pane: gpui::Bounds<gpui::Pixels>,
-        position: gpui::Point<gpui::Pixels>,
+        event: &gpui::MouseUpEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -4582,7 +4648,7 @@ impl GraphiteDocumentItem {
             return false;
         };
         let model = self.model.read(cx);
-        let delta = logical_vector(position - pane.origin) - drag.start;
+        let delta = logical_vector(event.position - pane.origin) - drag.start;
         if drag.pane == pane
             && delta.is_finite()
             && delta != DVec2::ZERO
@@ -4592,19 +4658,11 @@ impl GraphiteDocumentItem {
             && let Some(archive) = model.gdd_contents().cloned()
         {
             let revision = model.revision.clone();
+            let motion = drag.target.motion(delta, event.modifiers.alt);
+            let edit = self.prepare_scene_path_edit(drag.target, motion, cx);
             self.stage_working_snapshot(
                 revision,
-                async move {
-                    let node = archive
-                        .graph_nodes()
-                        .await?
-                        .into_iter()
-                        .find(|node| drag.anchor.matches_node(node))
-                        .ok_or(GddArchiveError::StaleGraphNode)?;
-                    archive
-                        .move_canvas_path_anchor_in_copy(&node, &drag.anchor, delta, ARCHIVE_BUDGET)
-                        .await
-                },
+                async move { edit?.save(&archive).await },
                 window,
                 cx,
             );
@@ -4614,8 +4672,32 @@ impl GraphiteDocumentItem {
         true
     }
 
+    fn prepare_scene_path_edit(
+        &self,
+        target: CanvasPathTarget,
+        motion: CanvasPathMotion,
+        cx: &App,
+    ) -> Result<CanvasPathEdit, GddArchiveError> {
+        match target {
+            CanvasPathTarget::Anchor(anchor) => Ok(CanvasPathEdit::Anchor(anchor, motion.offset)),
+            CanvasPathTarget::Handle(handle) => {
+                let (archive, document, artwork) = self
+                    .scene_path_context(cx)
+                    .ok_or(GddArchiveError::StaleGraphNode)?;
+                let edit = archive.prepare_canvas_path_handle_move(
+                    document,
+                    &artwork,
+                    &handle,
+                    motion.offset,
+                    motion.equidistant,
+                )?;
+                Ok(CanvasPathEdit::Handle(handle, Box::new(edit)))
+            }
+        }
+    }
+
     fn render_scene_path_anchor_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(canvas) = &mut self.scene_canvas else {
+        let Some(canvas) = &self.scene_canvas else {
             return;
         };
         let Some((target, navigation)) = canvas.target.zip(canvas.navigation) else {
@@ -4629,51 +4711,65 @@ impl GraphiteDocumentItem {
         }) else {
             return;
         };
-        let Some(drag) = canvas
-            .path_tool
-            .as_mut()
-            .and_then(|tool| tool.drag.as_mut())
-        else {
+        let Some(tool) = &canvas.path_tool else {
             return;
         };
-        let offset = drag.offset;
-        if offset == DVec2::ZERO {
-            if let Some((_, image)) = drag.preview.take() {
-                cx.drop_image(image, Some(window));
+        let Some(drag) = &tool.drag else {
+            return;
+        };
+        let motion = drag.motion;
+        if motion.offset == DVec2::ZERO {
+            if let Some(drag) = self
+                .scene_canvas
+                .as_mut()
+                .and_then(|canvas| canvas.path_tool.as_mut())
+                .and_then(|tool| tool.drag.as_mut())
+            {
+                if let Some(preview) = drag.preview.take() {
+                    cx.drop_image(preview.image, Some(window));
+                }
+                drag.preview_error = None;
+                drag.preview_attempted = None;
             }
-            drag.preview_error = None;
-            drag.preview_attempted = None;
             return;
         }
-        if drag.preview_task.is_some() || drag.preview_attempted == Some(offset) {
+        if drag.preview_task.is_some() || drag.preview_attempted == Some(motion) {
             return;
         }
         let revision = canvas.revision.clone();
         let identity = drag.identity.clone();
-        let anchor = drag.anchor.clone();
+        let layer_path = tool.layer_path.clone();
+        let edit = self.prepare_scene_path_edit(drag.target.clone(), motion, cx);
         let mode = self.canvas_render_mode.clone();
         let renderer = cx.svg_renderer();
         let task = cx.background_spawn(async move {
             let preview = futures::executor::block_on(async {
-                let node = contents
-                    .graph_nodes()
-                    .await?
-                    .into_iter()
-                    .find(|node| anchor.matches_node(node))
-                    .ok_or(GddArchiveError::StaleGraphNode)?;
-                contents
-                    .render_document_path_anchor_draft(
-                        &node,
-                        &anchor,
-                        offset,
-                        mode.target(target),
-                        navigation.camera,
-                    )
+                edit?
+                    .render(&contents, mode.target(target), navigation.camera)
                     .await
             })
             .map_err(|error| error.to_string())?;
-            target.render_image(preview.render, &renderer)
+            let handles = preview.snapping_document.as_deref().and_then(|document| {
+                let artwork = contents.restore_canvas_artwork_selection(document, &layer_path)?;
+                contents
+                    .canvas_path_handle_markers(document, &artwork)
+                    .map(Arc::from)
+            });
+            let image = target.render_image(preview.render, &renderer)?;
+            Ok::<_, String>(CanvasPathPreview {
+                motion,
+                image,
+                handles,
+            })
         });
+        let Some(drag) = self
+            .scene_canvas
+            .as_mut()
+            .and_then(|canvas| canvas.path_tool.as_mut())
+            .and_then(|tool| tool.drag.as_mut())
+        else {
+            return;
+        };
         drag.preview_task = Some(cx.spawn_in(window, async move |item, cx| {
             let result = task.await;
             if let Err(error) = item.update_in(cx, |item, window, cx| {
@@ -4689,28 +4785,28 @@ impl GraphiteDocumentItem {
                     .and_then(|tool| tool.drag.as_mut())
                     .filter(|drag| Arc::ptr_eq(&drag.identity, &identity));
                 let Some(drag) = current_drag else {
-                    if let Ok(image) = result {
-                        cx.drop_image(image, Some(window));
+                    if let Ok(preview) = result {
+                        cx.drop_image(preview.image, Some(window));
                     }
                     return;
                 };
                 drag.preview_task = None;
-                if drag.offset == offset {
-                    drag.preview_attempted = Some(offset);
-                    if let Some((_, old)) = drag.preview.take() {
-                        cx.drop_image(old, Some(window));
+                if drag.motion == motion {
+                    drag.preview_attempted = Some(motion);
+                    if let Some(old) = drag.preview.take() {
+                        cx.drop_image(old.image, Some(window));
                     }
                     match result {
-                        Ok(image) => {
-                            drag.preview = Some((offset, image));
+                        Ok(preview) => {
+                            drag.preview = Some(preview);
                             drag.preview_error = None;
                         }
                         Err(error) => drag.preview_error = Some(error.into()),
                     }
                     cx.notify();
                 } else {
-                    if let Ok(image) = result {
-                        cx.drop_image(image, Some(window));
+                    if let Ok(preview) = result {
+                        cx.drop_image(preview.image, Some(window));
                     }
                     item.render_scene_path_anchor_draft(window, cx);
                 }
@@ -5416,13 +5512,13 @@ impl GraphiteDocumentItem {
             .then(|| canvas.path_tool.as_ref()?.drag.as_ref())
             .flatten();
         let path_preview = path_drag.and_then(|drag| {
-            let (offset, image) = drag.preview.as_ref()?;
-            (*offset == drag.offset).then_some(image)
+            let preview = drag.preview.as_ref()?;
+            (preview.motion == drag.motion).then_some(preview)
         });
         let image = draft
             .map(|frame| &frame.image)
             .or(brush_preview)
-            .or(path_preview)
+            .or(path_preview.map(|preview| &preview.image))
             .or(match &canvas.frame {
                 SavedSceneFrame::Ready(image) if current => Some(image),
                 _ => None,
@@ -5497,11 +5593,22 @@ impl GraphiteDocumentItem {
         let mode_control = (current && matches!(canvas.frame, SavedSceneFrame::Ready(_)))
             .then(|| self.render_scene_mode_control(canvas, window, cx));
         let path_active = canvas.path_tool.is_some();
-        let path_points = self
-            .scene_path_context(cx)
+        let path_context = self.scene_path_context(cx);
+        let path_points = path_context
+            .as_ref()
             .and_then(|(archive, document, artwork)| {
-                archive.canvas_path_anchor_positions(document, &artwork)
+                archive.canvas_path_anchor_positions(document, artwork)
             });
+        let path_handles = canvas.path_tool.as_ref().and_then(|_| {
+            path_preview
+                .and_then(|preview| preview.handles.clone())
+                .or_else(|| {
+                    let (archive, document, artwork) = path_context.as_ref()?;
+                    archive
+                        .canvas_path_handle_markers(document, artwork)
+                        .map(Arc::from)
+                })
+        });
         let can_edit_path = path_points
             .as_ref()
             .is_some_and(|points| !points.is_empty());
@@ -5511,7 +5618,9 @@ impl GraphiteDocumentItem {
                 (
                     points,
                     tool.selected,
-                    tool.drag.as_ref().map_or(DVec2::ZERO, |drag| drag.offset),
+                    tool.drag
+                        .as_ref()
+                        .map_or(DVec2::ZERO, |drag| drag.motion.offset),
                 )
             });
         let path_marker_colors = (cx.theme().colors().text_accent, cx.theme().colors().text);
@@ -5980,8 +6089,13 @@ canvas.resize_armed = !canvas.resize_armed;
                                 if let Some((points, selected, offset)) = path_markers {
                                     window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
                                         crate::tools::paint_canvas_path_anchors(
-                                            &points, selected, offset, bounds.origin, path_marker_colors, window,
+                                            &points, selected.and_then(|point| point.as_anchor()), offset, bounds.origin, path_marker_colors, window,
                                         );
+                                        if let Some(handles) = path_handles {
+                                            crate::tools::paint_canvas_path_handles(
+                                                &handles, selected, bounds.origin, path_marker_colors, window,
+                                            );
+                                        }
                                     });
                                 }
                                 if edit_outline.is_some() || snap_guides.is_some() || cage.is_some() || measurement.is_some() {
@@ -6341,13 +6455,8 @@ canvas.resize_armed = !canvas.resize_armed;
                         item.finish_captured_scene_pan(&release_instance, false, window, cx)
                     }
                     gpui::MouseButton::Left => {
-                        if item.finish_scene_path_anchor(
-                            &release_instance,
-                            pane,
-                            event.position,
-                            window,
-                            cx,
-                        ) {
+                        if item.finish_scene_path_anchor(&release_instance, pane, event, window, cx)
+                        {
                             return;
                         }
                         item.finish_scene_brush(&release_instance, pane, window, cx);
@@ -14191,7 +14300,19 @@ impl Render for GraphiteDocumentItem {
                 _ => "GraphiteGdd",
             })
             .on_modifiers_changed(cx.listener(
-                |item, event: &gpui::ModifiersChangedEvent, _, cx| {
+                |item, event: &gpui::ModifiersChangedEvent, window, cx| {
+                    if let Some(drag) = item
+                        .scene_canvas
+                        .as_mut()
+                        .and_then(|canvas| canvas.path_tool.as_mut())
+                        .and_then(|tool| tool.drag.as_mut())
+                        && matches!(drag.target, CanvasPathTarget::Handle(_))
+                        && drag.motion.equidistant != event.modifiers.alt
+                    {
+                        drag.motion.equidistant = event.modifiers.alt;
+                        item.render_scene_path_anchor_draft(window, cx);
+                        cx.notify();
+                    }
                     if let Some(canvas) = &mut item.scene_canvas
                         && let Some((position, _)) = canvas.measurement_pointer
                         && canvas.update_measurement_pointer(Some((position, event.modifiers.alt)))
@@ -31649,16 +31770,16 @@ mod tests {
                     .as_ref()
                     .and_then(|tool| tool.drag.as_ref())
                     .expect("live native anchor drag");
-                assert_eq!(drag.anchor.point(), point);
-                assert!(drag.offset.abs_diff_eq(DVec2::new(20., 14.), 1e-3));
-                let (offset, preview) = drag.preview.as_ref().expect("rendered artwork draft");
-                assert_eq!(*offset, drag.offset);
+                assert_eq!(drag.target.point().as_anchor(), Some(point));
+                assert!(drag.motion.offset.abs_diff_eq(DVec2::new(20., 14.), 1e-3));
+                let preview = drag.preview.as_ref().expect("rendered artwork draft");
+                assert_eq!(preview.motion.offset, drag.motion.offset);
                 let canvas = item.scene_canvas.as_ref().expect("Canvas");
                 let SavedSceneFrame::Ready(saved_image) = &canvas.frame else {
                     panic!("saved artwork frame");
                 };
                 assert!(
-                    preview.as_bytes(0).expect("draft pixels")
+                    preview.image.as_bytes(0).expect("draft pixels")
                         != saved_image.as_bytes(0).expect("saved pixels")
                 );
                 assert!(Arc::ptr_eq(&item.model.read(cx).revision, &revision));
@@ -31724,7 +31845,7 @@ mod tests {
                 .and_then(|canvas| canvas.path_tool.as_ref())
                 .and_then(|tool| tool.drag.as_ref())
                 .and_then(|drag| drag.preview.as_ref())
-                .and_then(|(_, image)| image.as_bytes(0))
+                .and_then(|preview| preview.image.as_bytes(0))
                 .expect("last visible draft")
                 .to_vec()
         });
@@ -31803,6 +31924,247 @@ mod tests {
             .await
             .expect("reopen edited Path");
         assert_eq!(anchors(&reopened).await, edited);
+        assert_eq!(
+            filesystem
+                .load_bytes(&source)
+                .await
+                .expect("untouched source ZIP"),
+            original.as_ref()
+        );
+    }
+
+    #[gpui::test]
+    async fn at_gra_path_004_2_workspace_drags_and_reopens_a_saved_path_handle(
+        cx: &mut TestAppContext,
+    ) {
+        let SavedVectorFixture {
+            original,
+            origin,
+            curve_to_artboard,
+            ..
+        } = saved_vector_fixture(None, None).await;
+        let (workspace, window) = native_workspace(cx).await;
+        window.simulate_resize(gpui::size(px(1400.), px(1050.)));
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let source = PathBuf::from("/project/editable-vector-handle.gdd.zip");
+        filesystem
+            .write(&source, &original)
+            .await
+            .expect("source ZIP");
+        let item = workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(source.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open native F-VECTOR")
+            .downcast::<GraphiteDocumentItem>()
+            .expect("native document");
+        paint(window);
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+        let pane = window
+            .debug_bounds("GRAPHITE-GDD-DOCUMENT-CANVAS")
+            .expect("Canvas pane");
+        let curve_point = origin + curve_to_artboard.transform_point2(DVec2::new(35., 30.));
+        let artwork_position = item.read_with(window, |item, _| {
+            let canvas = item.scene_canvas.as_ref().expect("Canvas");
+            canvas
+                .navigation
+                .expect("accepted navigation")
+                .document_to_pane(canvas.target.expect("accepted viewport").logical_size())
+                .transform_point2(curve_point)
+        });
+        let in_window = |position: DVec2| {
+            pane.origin + gpui::point(px(position.x as f32), px(position.y as f32))
+        };
+        click_graph_point(
+            window,
+            in_window(artwork_position),
+            gpui::MouseButton::Left,
+            Default::default(),
+        );
+        click(window, "GRAPHITE-GDD-CANVAS-PATH-POINTS");
+
+        let geometry = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, cx| {
+                let (archive, document, artwork) =
+                    item.scene_path_context(cx).expect("editable Path");
+                let anchors = archive
+                    .canvas_path_anchor_positions(document, &artwork)
+                    .expect("saved anchors");
+                let handles = archive
+                    .canvas_path_handle_markers(document, &artwork)
+                    .expect("saved handles");
+                (
+                    anchors,
+                    handles
+                        .into_iter()
+                        .map(|handle| (handle.point, handle.position))
+                        .collect::<Vec<_>>(),
+                )
+            })
+        };
+        let (original_anchors, original_handles) = geometry(window);
+        let [(point, start), (other, other_start)] = original_handles.as_slice() else {
+            panic!("expected two cubic handles");
+        };
+        let (history, revision) = item.read_with(window, |item, cx| {
+            let model = item.model.read(cx);
+            (
+                model.gdd_contents().expect("saved document").history_len(),
+                model.revision.clone(),
+            )
+        });
+        let alt = gpui::Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        let offset = DVec2::new(19., -13.);
+        let start = in_window(*start);
+        let destination = start + gpui::point(px(offset.x as f32), px(offset.y as f32));
+        let begin_drag = |window: &mut gpui::VisualTestContext| {
+            window.simulate_mouse_down(start, gpui::MouseButton::Left, Default::default());
+            paint(window);
+            window.simulate_mouse_move(destination, gpui::MouseButton::Left, Default::default());
+            window.simulate_event(gpui::ModifiersChangedEvent {
+                modifiers: alt,
+                capslock: Default::default(),
+            });
+            window.run_until_parked();
+            paint(window);
+            item.read_with(window, |item, cx| {
+                assert!(Arc::ptr_eq(&item.model.read(cx).revision, &revision));
+                let canvas = item.scene_canvas.as_ref().expect("Canvas");
+                let drag = canvas
+                    .path_tool
+                    .as_ref()
+                    .and_then(|tool| tool.drag.as_ref())
+                    .expect("handle drag");
+                assert_eq!(drag.target.point(), *point);
+                assert!(drag.motion.equidistant);
+                assert!(drag.motion.offset.abs_diff_eq(offset, 1e-3));
+                let preview = drag.preview.as_ref().expect("rendered handle preview");
+                let handles = preview.handles.as_ref().expect("draft controls");
+                let dragged = handles
+                    .iter()
+                    .find(|handle| handle.point == *point)
+                    .expect("moved handle");
+                assert!(
+                    dragged
+                        .position
+                        .abs_diff_eq(original_handles[0].1 + offset, 1e-3)
+                );
+                let untouched = handles
+                    .iter()
+                    .find(|handle| handle.point == *other)
+                    .expect("independent handle");
+                assert!(untouched.position.abs_diff_eq(*other_start, 1e-9));
+                let SavedSceneFrame::Ready(saved) = &canvas.frame else {
+                    panic!("saved artwork");
+                };
+                let draft = preview.image.as_bytes(0).expect("draft pixels");
+                assert!(draft != saved.as_bytes(0).expect("saved pixels"));
+                assert!(!item.is_dirty(cx));
+                draft.to_vec()
+            })
+        };
+        begin_drag(window);
+        window.simulate_keystrokes("escape");
+        window.run_until_parked();
+        paint(window);
+        assert_eq!(
+            geometry(window),
+            (original_anchors.clone(), original_handles.clone())
+        );
+        item.read_with(window, |item, cx| {
+            assert!(Arc::ptr_eq(&item.model.read(cx).revision, &revision));
+            assert!(
+                item.scene_canvas
+                    .as_ref()
+                    .and_then(|canvas| canvas.path_tool.as_ref())
+                    .is_some_and(|tool| tool.drag.is_none())
+            );
+        });
+        let pixels = begin_drag(window);
+        window.simulate_mouse_up(destination, gpui::MouseButton::Left, alt);
+        window.run_until_parked();
+        paint(window);
+        let edited = geometry(window);
+        assert_eq!(edited.0, original_anchors);
+        assert_eq!(edited.1[0].0, *point);
+        assert!(
+            edited.1[0]
+                .1
+                .abs_diff_eq(original_handles[0].1 + offset, 1e-3)
+        );
+        assert_eq!(edited.1[1], (*other, *other_start));
+        let (target, camera, mode, layer_path) = item.read_with(window, |item, cx| {
+            let canvas = item.scene_canvas.as_ref().expect("committed Canvas");
+            let SavedSceneFrame::Ready(frame) = &canvas.frame else {
+                panic!("committed artwork");
+            };
+            assert!(frame.as_bytes(0).expect("saved pixels") == pixels);
+            assert_eq!(
+                item.model
+                    .read(cx)
+                    .gdd_contents()
+                    .expect("edited archive")
+                    .history_len(),
+                history + 1
+            );
+            assert!(item.is_dirty(cx));
+            (
+                canvas.target.expect("committed viewport"),
+                canvas.navigation.expect("committed navigation").camera,
+                item.canvas_render_mode.clone(),
+                canvas
+                    .path_tool
+                    .as_ref()
+                    .expect("selected Path")
+                    .layer_path
+                    .clone(),
+            )
+        });
+        window.dispatch_action(editor::actions::Undo);
+        window.run_until_parked();
+        paint(window);
+        assert_eq!(
+            geometry(window),
+            (original_anchors.clone(), original_handles)
+        );
+        window.dispatch_action(editor::actions::Redo);
+        window.run_until_parked();
+        paint(window);
+        assert_eq!(geometry(window), edited);
+
+        click(window, "GRAPHITE-GDD-CANVAS-BACK");
+        let saved = PathBuf::from("/project/edited-vector-handle.gdd");
+        click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+        window.simulate_new_path_selection(|_| Some(saved.clone()));
+        window.run_until_parked();
+        let reopened = read_graphite_folder(filesystem.as_ref(), &saved)
+            .await
+            .expect("reopen edited Path");
+        let output = reopened
+            .render_document_canvas(mode.target(target), Some(camera))
+            .await
+            .expect("render reopened Path");
+        let document = output.snapping_document.expect("reopened Path monitor");
+        let artwork = reopened
+            .restore_canvas_artwork_selection(&document, &layer_path)
+            .expect("stable layer");
+        let handles = reopened
+            .canvas_path_handle_markers(&document, &artwork)
+            .expect("reopened controls");
+        assert_eq!(
+            handles
+                .into_iter()
+                .map(|handle| (handle.point, handle.position))
+                .collect::<Vec<_>>(),
+            edited.1
+        );
         assert_eq!(
             filesystem
                 .load_bytes(&source)
