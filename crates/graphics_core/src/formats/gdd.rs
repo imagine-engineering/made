@@ -111,7 +111,7 @@ use graphite_std::{
     text_nodes::TextAlign,
     transform::Footprint,
     transform_nodes::transform,
-    vector::{PointId, VectorModification, VectorModificationType},
+    vector::{PointId, VectorModification, VectorModificationType, misc::ManipulatorPointId},
     vector_nodes::{
         auto_tangents, fill,
         generator_nodes::{ellipse, rectangle},
@@ -294,7 +294,9 @@ pub enum GddArchiveError {
     UnsupportedStandalonePath,
     #[error("This anchor does not belong to the saved Path.")]
     UnknownPathAnchor,
-    #[error("The moved Graphite anchor would have invalid geometry.")]
+    #[error("Select a visible handle on the saved Graphite Path.")]
+    UnsupportedCanvasPathHandle,
+    #[error("This Graphite Path point movement would produce invalid geometry.")]
     InvalidPathAnchorGeometry,
     #[error("Select a Graphite Text node with editable text and a supported font input.")]
     UnsupportedGraphArtworkText,
@@ -686,6 +688,31 @@ impl GddCanvasPathAnchor {
         let delta = self.pane_to_path.transform_vector2(pane_delta);
         delta.is_finite().then_some(delta)
     }
+}
+
+pub struct GddCanvasPathHandle {
+    snapshot: Arc<()>,
+    storage_id: StorageNodeId,
+    point: ManipulatorPointId,
+}
+
+impl GddCanvasPathHandle {
+    pub fn point(&self) -> ManipulatorPointId {
+        self.point
+    }
+
+    pub fn matches_node(&self, node: &GddGraphNode) -> bool {
+        Arc::ptr_eq(&self.snapshot, &node.snapshot)
+            && node.network_path.is_empty()
+            && self.storage_id == node.storage_id
+    }
+}
+
+pub struct GddCanvasPathHandleEdit {
+    snapshot: Arc<()>,
+    storage_id: StorageNodeId,
+    source_vector: Vector,
+    modifications: Vec<VectorModificationType>,
 }
 
 pub struct GddArtboardCanvasOverlay {
@@ -6061,6 +6088,157 @@ impl InspectedGddV1 {
         })
     }
 
+    pub fn pick_canvas_path_handle(
+        &self,
+        document: &DocumentMessageHandler,
+        selection: &GddCanvasArtworkHit,
+        point: DVec2,
+    ) -> Option<GddCanvasPathHandle> {
+        use graphite_editor::{
+            consts::SELECTION_THRESHOLD,
+            messages::tool::common_functionality::shape_editor::ShapeState,
+        };
+
+        if !point.is_finite() {
+            return None;
+        }
+        let (layer, path) = self.canvas_path_layer(document, selection)?;
+        let interface = &document.network_interface;
+        let metadata = document.metadata();
+        if !metadata
+            .transform_to_viewport_if_feeds(layer, interface)
+            .inverse()
+            .is_finite()
+        {
+            return None;
+        }
+        metadata.vector_modify.get(&path)?;
+        let storage_id = StorageMetadataView::new(interface).storage_node_id(&[], path)?;
+        let mut shape = ShapeState::default();
+        shape.set_selected_layers(vec![layer]);
+        let (_, point) = shape.find_nearest_point_indices(interface, point, SELECTION_THRESHOLD)?;
+        point.as_handle()?;
+        Some(GddCanvasPathHandle {
+            snapshot: self.snapshot.clone(),
+            storage_id,
+            point,
+        })
+    }
+
+    pub fn prepare_canvas_path_handle_move(
+        &self,
+        document: &DocumentMessageHandler,
+        selection: &GddCanvasArtworkHit,
+        handle: &GddCanvasPathHandle,
+        pane_delta: DVec2,
+        equidistant: bool,
+    ) -> Result<GddCanvasPathHandleEdit, GddArchiveError> {
+        use graphite_editor::messages::{
+            prelude::{DocumentMessage, GraphOperationMessage, Message, PortfolioMessage},
+            tool::common_functionality::shape_editor::ShapeState,
+        };
+
+        if !Arc::ptr_eq(&handle.snapshot, &self.snapshot) {
+            return Err(GddArchiveError::StaleGraphNode);
+        }
+        if !pane_delta.is_finite() {
+            return Err(GddArchiveError::InvalidPathAnchorGeometry);
+        }
+        if pane_delta == DVec2::ZERO {
+            return Err(GddArchiveError::UnchangedGraphInput);
+        }
+        let (layer, path) = self
+            .canvas_path_layer(document, selection)
+            .ok_or(GddArchiveError::UnsupportedCanvasPathHandle)?;
+        let interface = &document.network_interface;
+        if StorageMetadataView::new(interface).storage_node_id(&[], path) != Some(handle.storage_id)
+        {
+            return Err(GddArchiveError::StaleGraphNode);
+        }
+        let metadata = document.metadata();
+        if !metadata
+            .transform_to_viewport_if_feeds(layer, interface)
+            .inverse()
+            .is_finite()
+            || !metadata
+                .transform_to_document_if_feeds(layer, interface)
+                .inverse()
+                .is_finite()
+        {
+            return Err(GddArchiveError::InvalidPathAnchorGeometry);
+        }
+        let source_vector = metadata
+            .vector_modify
+            .get(&path)
+            .ok_or(GddArchiveError::UnsupportedCanvasPathHandle)?;
+        let vector = interface
+            .compute_modified_vector(layer)
+            .ok_or(GddArchiveError::UnsupportedCanvasPathHandle)?;
+        let point = handle
+            .point
+            .as_handle()
+            .ok_or(GddArchiveError::UnsupportedCanvasPathHandle)?;
+        let opposite = vector
+            .other_colinear_handle(point)
+            .and_then(|other| other.to_manipulator_point().get_position(&vector));
+        let mut shape = ShapeState::default();
+        shape.set_selected_layers(vec![layer]);
+        shape
+            .selected_shape_state
+            .get_mut(&layer)
+            .ok_or(GddArchiveError::UnsupportedCanvasPathHandle)?
+            .select_point(handle.point);
+        let mut responses = VecDeque::new();
+        shape.move_selected_points_and_segments(
+            Some(shape.opposing_handle_lengths(document)),
+            document,
+            pane_delta,
+            equidistant,
+            true,
+            false,
+            opposite,
+            false,
+            &mut responses,
+        );
+        let mut modifications = Vec::new();
+        for response in responses {
+            let Message::Portfolio(PortfolioMessage::Document(DocumentMessage::GraphOperation(
+                GraphOperationMessage::Vector {
+                    layer: target,
+                    modification_type,
+                },
+            ))) = response
+            else {
+                return Err(GddArchiveError::UnsupportedCanvasPathHandle);
+            };
+            if target != layer {
+                return Err(GddArchiveError::UnsupportedCanvasPathHandle);
+            }
+            let relative_position = match modification_type {
+                VectorModificationType::SetPrimaryHandle {
+                    relative_position, ..
+                }
+                | VectorModificationType::SetEndHandle {
+                    relative_position, ..
+                } => relative_position,
+                _ => return Err(GddArchiveError::UnsupportedCanvasPathHandle),
+            };
+            if !relative_position.is_finite() {
+                return Err(GddArchiveError::InvalidPathAnchorGeometry);
+            }
+            modifications.push(modification_type);
+        }
+        if modifications.is_empty() {
+            return Err(GddArchiveError::UnsupportedCanvasPathHandle);
+        }
+        Ok(GddCanvasPathHandleEdit {
+            snapshot: handle.snapshot.clone(),
+            storage_id: handle.storage_id,
+            source_vector: source_vector.clone(),
+            modifications,
+        })
+    }
+
     pub fn canvas_path_anchor_positions(
         &self,
         document: &DocumentMessageHandler,
@@ -7383,6 +7561,45 @@ impl InspectedGddV1 {
             budget,
         )
         .await
+    }
+
+    pub async fn move_canvas_path_handle_in_copy(
+        &self,
+        node: &GddGraphNode,
+        edit: &GddCanvasPathHandleEdit,
+        budget: GddArchiveBudget,
+    ) -> Result<Self, GddArchiveError> {
+        self.check_node_edit_target(node)?;
+        if !Arc::ptr_eq(&self.snapshot, &edit.snapshot) || node.storage_id != edit.storage_id {
+            return Err(GddArchiveError::StaleGraphNode);
+        }
+        let mut interface = self.runtime_graph().await?.into_interface()?;
+        let (_, original) = saved_path_inputs(&interface, node)?;
+        let before = apply_bounded_path_modification(original, edit.source_vector.clone())?;
+        for operation in &edit.modifications {
+            interface.vector_modify(&node.local_id, operation.clone());
+        }
+        let (_, edited) = saved_path_inputs(&interface, node)?;
+        let edited = edited.clone();
+        let after = apply_bounded_path_modification(&edited, edit.source_vector.clone())?;
+        if before.point_domain != after.point_domain
+            || before.segment_domain.ids() != after.segment_domain.ids()
+            || before.segment_domain.start_point() != after.segment_domain.start_point()
+            || before.segment_domain.end_point() != after.segment_domain.end_point()
+        {
+            return Err(GddArchiveError::InvalidPathAnchorGeometry);
+        }
+        if before == after {
+            return Err(GddArchiveError::UnchangedGraphInput);
+        }
+        let copy = self
+            .finish_graph_input(node, interface, 1, None, budget)
+            .await?;
+        let reloaded = copy.runtime_graph().await?.into_interface()?;
+        if saved_path_inputs(&reloaded, node)?.1 != &edited {
+            return Err(GddArchiveError::IncompleteGraphNodeEdit);
+        }
+        Ok(copy)
     }
 
     async fn move_path_anchor_in_copy(
@@ -23756,6 +23973,286 @@ mod tests {
             })
             .expect("the Path's editable artwork layer");
         (path, layer)
+    }
+
+    #[test]
+    fn at_r12_1_uses_the_source_opposing_handle_constraints() {
+        use graphite_resource::ResourceRegistry;
+        use graphite_std::{vector::HandleId, vector_types::kurbo::BezPath};
+
+        struct PathLayerMetadata;
+        impl NodeMetadataSource for PathLayerMetadata {
+            fn is_layer(&self, path: &[NodeId], id: NodeId) -> bool {
+                path.is_empty() && matches!(id, NodeId(1 | 2))
+            }
+
+            fn reference(&self, path: &[NodeId]) -> Option<&str> {
+                match path {
+                    [NodeId(1)] => Some("Artboard"),
+                    [NodeId(2)] => Some("Merge"),
+                    [NodeId(5)] => Some("Path"),
+                    _ => None,
+                }
+            }
+        }
+
+        futures::executor::block_on(async {
+            let mut outline = BezPath::new();
+            outline.move_to((16., 35.));
+            outline.curve_to((24., 46.), (50., 55.), (65., 55.));
+            outline.curve_to((93., 55.), (104., 22.), (116., 40.));
+            let mut vector = Vector::from_bezpath(outline);
+            let [first, second] = vector.segment_ids() else {
+                panic!("two joined cubics");
+            };
+            let handles = [HandleId::end(*first), HandleId::primary(*second)];
+            vector.colinear_manipulators.push(handles);
+            let connected = |id| Some(NodeInput::node(NodeId(id), 0));
+            let tagged = |value| Some(NodeInput::value(value, false));
+            let artboard = artboard_node_definition()
+                .expect("pinned Artboard")
+                .node_template_input_override([
+                    None,
+                    connected(2),
+                    tagged(TaggedValue::DVec2(DVec2::new(-50., -45.))),
+                    tagged(TaggedValue::DVec2(DVec2::new(160., 150.))),
+                ])
+                .into_parts()
+                .0;
+            let layer = merge_node_definition()
+                .expect("pinned Merge")
+                .node_template_input_override([None, connected(3)])
+                .into_parts()
+                .0;
+            let transform = resolve_proto_node_type(transform::IDENTIFIER)
+                .expect("pinned Transform")
+                .node_template_input_override([
+                    connected(4),
+                    tagged(TaggedValue::DVec2(DVec2::new(5., 10.))),
+                    tagged(TaggedValue::Number(12.)),
+                    tagged(TaggedValue::DVec2(DVec2::new(1.1, 0.7))),
+                    tagged(TaggedValue::DVec2(DVec2::new(8., 0.))),
+                ])
+                .into_parts()
+                .0;
+            let stroke = resolve_proto_node_type(stroke::IDENTIFIER)
+                .expect("pinned Stroke")
+                .node_template_input_override([
+                    connected(5),
+                    tagged(TaggedValue::Color(Color::BLUE)),
+                    tagged(TaggedValue::Number(6.)),
+                ])
+                .into_parts()
+                .0;
+            let path = path_node_definition()
+                .expect("pinned Path")
+                .node_template_input_override([
+                    None,
+                    tagged(TaggedValue::VectorModification(Box::new(
+                        VectorModification::create_from_vector(&vector),
+                    ))),
+                ])
+                .into_parts()
+                .0;
+            let network = NodeNetwork {
+                nodes: [
+                    (artboard, 1),
+                    (layer, 2),
+                    (transform, 3),
+                    (stroke, 4),
+                    (path, 5),
+                ]
+                .into_iter()
+                .map(|(node, id)| (NodeId(id), node))
+                .collect(),
+                exports: vec![NodeInput::node(NodeId(1), 0)],
+                ..Default::default()
+            };
+            let mut document = document();
+            let resources = HashMapResourceStorage::new();
+            document
+                .commit_from_runtime(
+                    &network,
+                    &PathLayerMetadata,
+                    &ResourceRegistry::new(),
+                    &resources,
+                )
+                .expect("save the source handle fixture");
+            let bytes: Arc<[u8]> = document
+                .export_to_bytes(
+                    ExportFormat::Zip,
+                    ExportOptions::default(),
+                    &resources,
+                    None,
+                )
+                .await
+                .expect("save the fixture as GDD")
+                .into();
+            let original = open_gdd_zip(&bytes, budget())
+                .await
+                .expect("reopen the saved Path");
+            let files = original.folder_files().expect("original files");
+            let frame = original
+                .render_document_canvas_svg(
+                    UVec2::splat(256),
+                    1.,
+                    None,
+                    path_monitor_viewport_budget(),
+                )
+                .await
+                .expect("render the transformed Path");
+            let canvas = frame
+                .snapping_document
+                .expect("source artwork and Monitor data");
+            let interface = &canvas.network_interface;
+            let layer = canvas
+                .metadata()
+                .all_layers()
+                .find(|layer| {
+                    interface.reference(&layer.to_node(), &[])
+                        == Some(DefinitionIdentifier::Network("Merge".into()))
+                })
+                .expect("visible curve artwork");
+            let geometry = interface
+                .compute_modified_vector(layer)
+                .expect("source cubic geometry");
+            let [moving, opposing] = handles.map(HandleId::to_manipulator_point);
+            let anchor = moving.get_anchor(&geometry).expect("joined anchor");
+            let anchor_position = geometry
+                .point_domain
+                .position_from_id(anchor)
+                .expect("anchor position");
+            let transform = canvas
+                .metadata()
+                .transform_to_viewport_if_feeds(layer, interface);
+            let selection = original
+                .hit_test_canvas_artwork(&canvas, transform.transform_point2(anchor_position))
+                .expect("select source artwork");
+            let moving_position = moving.get_position(&geometry).expect("the first handle");
+            let opposing_position = opposing
+                .get_position(&geometry)
+                .expect("the opposing handle");
+            let handle = original
+                .pick_canvas_path_handle(
+                    &canvas,
+                    &selection,
+                    transform.transform_point2(moving_position),
+                )
+                .expect("source handle hit");
+            assert_eq!(handle.point(), moving);
+            let node = original
+                .graph_nodes()
+                .await
+                .expect("saved nodes")
+                .into_iter()
+                .find(|node| handle.matches_node(node))
+                .expect("exact saved Path target");
+            let delta = DVec2::new(-3., 11.);
+            let pane_delta = transform.transform_vector2(delta);
+            let layer_to_document = canvas
+                .metadata()
+                .transform_to_document_if_feeds(layer, interface);
+            let opposing_length = layer_to_document
+                .transform_vector2(opposing_position - anchor_position)
+                .length();
+            for equidistant in [false, true] {
+                let edit = original
+                    .prepare_canvas_path_handle_move(
+                        &canvas,
+                        &selection,
+                        &handle,
+                        pane_delta,
+                        equidistant,
+                    )
+                    .expect("pinned source handle messages");
+                let changed = original
+                    .move_canvas_path_handle_in_copy(&node, &edit, budget())
+                    .await
+                    .expect("one archived handle edit");
+                assert_eq!(changed.history_len(), original.history_len() + 1);
+                assert!(matches!(
+                    changed.prepare_canvas_path_handle_move(
+                        &canvas,
+                        &selection,
+                        &handle,
+                        pane_delta,
+                        equidistant
+                    ),
+                    Err(GddArchiveError::StaleGraphNode)
+                ));
+                let changed_node = changed
+                    .graph_nodes()
+                    .await
+                    .expect("changed graph")
+                    .into_iter()
+                    .find(|candidate| candidate.storage_id() == node.storage_id())
+                    .expect("stable Path identity");
+                let changed_graph = changed
+                    .runtime_graph()
+                    .await
+                    .expect("changed graph")
+                    .into_interface()
+                    .expect("rebuild saved path");
+                let after = bounded_saved_path_vector(
+                    standalone_path_modification(&changed_graph, &changed_node)
+                        .expect("stored Path modification"),
+                )
+                .expect("editable changed vector");
+                assert_eq!(after.point_domain, geometry.point_domain);
+                assert_eq!(after.segment_domain.ids(), geometry.segment_domain.ids());
+                assert_eq!(after.colinear_manipulators, geometry.colinear_manipulators);
+                let moved = moving.get_position(&after).expect("moved control point");
+                assert!(moved.abs_diff_eq(moving_position + delta, 1e-9));
+                let opposite = opposing
+                    .get_position(&after)
+                    .expect("opposing control point");
+                let moved = layer_to_document.transform_vector2(moved - anchor_position);
+                let opposite = layer_to_document.transform_vector2(opposite - anchor_position);
+                assert!(moved.perp_dot(opposite).abs() < 1e-8);
+                assert!(moved.dot(opposite) < 0.);
+                let expected = if equidistant {
+                    moved.length()
+                } else {
+                    opposing_length
+                };
+                assert!((opposite.length() - expected).abs() < 1e-8);
+            }
+            assert!(matches!(
+                original.prepare_canvas_path_handle_move(
+                    &canvas,
+                    &selection,
+                    &handle,
+                    DVec2::ZERO,
+                    false
+                ),
+                Err(GddArchiveError::UnchangedGraphInput)
+            ));
+            assert!(matches!(
+                original.prepare_canvas_path_handle_move(
+                    &canvas,
+                    &selection,
+                    &handle,
+                    DVec2::splat(f64::INFINITY),
+                    false
+                ),
+                Err(GddArchiveError::InvalidPathAnchorGeometry)
+            ));
+            assert!(
+                original
+                    .pick_canvas_path_handle(
+                        &canvas,
+                        &selection,
+                        transform.transform_point2(anchor_position)
+                    )
+                    .is_none()
+            );
+            assert_eq!(
+                original
+                    .folder_files()
+                    .expect("unchanged original after handle edits"),
+                files
+            );
+        });
     }
 
     #[test]
