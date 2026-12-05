@@ -673,6 +673,7 @@ impl RasterPatternBudget {
         footprint: &Footprint,
         parameters: NoisePatternParameters,
     ) -> Result<bool, RasterPatternError> {
+        parameters.validate_controls()?;
         let domain = AxisAlignedBbox {
             start: DVec2::ZERO,
             end: DVec2::splat(100.),
@@ -689,7 +690,7 @@ impl RasterPatternBudget {
 }
 
 impl NoisePatternParameters {
-    fn validate_sampling(self, bounds: &AxisAlignedBbox) -> Result<u64, RasterPatternError> {
+    pub(crate) fn validate_controls(self) -> Result<(), RasterPatternError> {
         if self.seed < 0
             || !(1..=10).contains(&self.fractal_octaves)
             || [
@@ -706,6 +707,10 @@ impl NoisePatternParameters {
         {
             return Err(RasterPatternError::InvalidNoiseParameters);
         }
+        Ok(())
+    }
+
+    fn validate_sampling(self, bounds: &AxisAlignedBbox) -> Result<u64, RasterPatternError> {
         if self.noise_type == NoiseType::WhiteNoise {
             return Ok(2);
         }

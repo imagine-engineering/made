@@ -94,7 +94,7 @@ use graphite_raster_nodes::{
     blending_nodes::color_overlay,
     dehaze::dehaze,
     filter::{blur, median_filter},
-    std_nodes::{combine_channels, empty_image, mandelbrot},
+    std_nodes::{combine_channels, empty_image, mandelbrot, noise_pattern},
 };
 use graphite_std::{
     Vector,
@@ -1070,6 +1070,7 @@ enum SavedGraphicProfile {
     Rectangle,
     EmptyImage,
     Mandelbrot,
+    NoisePattern,
     SplitChannels,
     CombineChannels,
     ExtractChannel(RedGreenBlueAlpha),
@@ -5133,7 +5134,7 @@ impl InspectedGddV1 {
         let resources = self.saved_graph_resources(&detached)?;
         validate_saved_graphic_work(&detached, &resources)?;
         validate_saved_raster_work(&detached, budget)?;
-        validate_saved_mandelbrot_work(&detached, configuration, budget)?;
+        validate_saved_raster_pattern_work(&detached, configuration, budget)?;
         validate_saved_ellipse_radius_sources(&detached).await?;
         evaluate_merge_thumbnail(&detached, configuration, budget, owner, monitor, &resources)
             .await
@@ -5739,7 +5740,7 @@ impl InspectedGddV1 {
             configuration.for_export = false;
             validate_saved_graphic_work(detached, resources)?;
             validate_saved_raster_work(detached, target.budget)?;
-            validate_saved_mandelbrot_work(detached, configuration, target.budget)?;
+            validate_saved_raster_pattern_work(detached, configuration, target.budget)?;
             validate_saved_ellipse_radius_sources(detached).await?;
             return renderer
                 .render(detached, configuration, target.budget, resources)
@@ -5760,7 +5761,7 @@ impl InspectedGddV1 {
             .map_err(|error| GddArchiveError::GraphLayerPreviewEvaluation(error.to_string()))?;
         validate_saved_graphic_work(detached, resources)?;
         validate_saved_raster_work(detached, budget)?;
-        validate_saved_mandelbrot_work(detached, configuration, budget)?;
+        validate_saved_raster_pattern_work(detached, configuration, budget)?;
         validate_saved_ellipse_radius_sources(detached).await?;
         evaluate_cpu_svg_with_resources(detached, configuration, budget, None, resources)
             .await
@@ -11780,7 +11781,89 @@ fn saved_empty_image_size(node: &DocumentNode) -> Option<UVec2> {
     Some(UVec2::new(width as u32, height as u32))
 }
 
-fn validate_saved_mandelbrot_work(
+fn saved_noise_pattern_parameters(
+    node: &DocumentNode,
+) -> Option<crate::raster::NoisePatternParameters> {
+    let [
+        _,
+        clip,
+        seed,
+        scale,
+        noise_type,
+        domain_warp_type,
+        domain_warp_amplitude,
+        fractal_type,
+        fractal_octaves,
+        fractal_lacunarity,
+        fractal_gain,
+        fractal_weighted_strength,
+        fractal_ping_pong_strength,
+        cellular_distance_function,
+        cellular_return_type,
+        cellular_jitter,
+    ] = node.inputs.as_slice()
+    else {
+        return None;
+    };
+    let [
+        Some(TaggedValue::Bool(clip)),
+        Some(TaggedValue::Integer(seed)),
+        Some(TaggedValue::Number(scale)),
+        Some(TaggedValue::NoiseType(noise_type)),
+        Some(TaggedValue::DomainWarpType(domain_warp_type)),
+        Some(TaggedValue::Number(domain_warp_amplitude)),
+        Some(TaggedValue::FractalType(fractal_type)),
+        Some(TaggedValue::Integer(fractal_octaves)),
+        Some(TaggedValue::Number(fractal_lacunarity)),
+        Some(TaggedValue::Number(fractal_gain)),
+        Some(TaggedValue::Number(fractal_weighted_strength)),
+        Some(TaggedValue::Number(fractal_ping_pong_strength)),
+        Some(TaggedValue::CellularDistanceFunction(cellular_distance_function)),
+        Some(TaggedValue::CellularReturnType(cellular_return_type)),
+        Some(TaggedValue::Number(cellular_jitter)),
+    ] = [
+        clip,
+        seed,
+        scale,
+        noise_type,
+        domain_warp_type,
+        domain_warp_amplitude,
+        fractal_type,
+        fractal_octaves,
+        fractal_lacunarity,
+        fractal_gain,
+        fractal_weighted_strength,
+        fractal_ping_pong_strength,
+        cellular_distance_function,
+        cellular_return_type,
+        cellular_jitter,
+    ]
+    .map(NodeInput::as_value)
+    else {
+        return None;
+    };
+    let parameters = crate::raster::NoisePatternParameters {
+        clip: *clip,
+        seed: *seed,
+        scale: *scale,
+        noise_type: *noise_type,
+        domain_warp_type: *domain_warp_type,
+        domain_warp_amplitude: *domain_warp_amplitude,
+        fractal_type: *fractal_type,
+        fractal_octaves: *fractal_octaves,
+        fractal_lacunarity: *fractal_lacunarity,
+        fractal_gain: *fractal_gain,
+        fractal_weighted_strength: *fractal_weighted_strength,
+        fractal_ping_pong_strength: *fractal_ping_pong_strength,
+        cellular_distance_function: *cellular_distance_function,
+        cellular_return_type: *cellular_return_type,
+        cellular_jitter: *cellular_jitter,
+    };
+    parameters.validate_controls().ok()?;
+    Some(parameters)
+}
+
+fn validate_saved_raster_pattern_work(
     network: &NodeNetwork,
     configuration: RenderConfig,
     budget: CpuSvgEvaluationBudget,
@@ -11790,7 +11873,7 @@ fn validate_saved_mandelbrot_work(
         .iter()
         .filter_map(|(&id, node)| {
             matches!(&node.implementation, DocumentNodeImplementation::ProtoNode(identifier)
-            if identifier == &mandelbrot::IDENTIFIER)
+            if identifier == &mandelbrot::IDENTIFIER || identifier == &noise_pattern::IDENTIFIER)
             .then_some(id)
         })
         .collect();
@@ -11822,7 +11905,7 @@ fn validate_saved_mandelbrot_work(
     };
     let mut remaining_visits = 64_usize;
     for export in network.exports.iter().filter_map(NodeInput::as_node) {
-        charge_saved_mandelbrot_branch(
+        charge_saved_raster_pattern_branch(
             network,
             export,
             footprint,
@@ -11834,7 +11917,7 @@ fn validate_saved_mandelbrot_work(
     Ok(())
 }
 
-fn charge_saved_mandelbrot_branch(
+fn charge_saved_raster_pattern_branch(
     network: &NodeNetwork,
     id: NodeId,
     footprint: Footprint,
@@ -11854,7 +11937,7 @@ fn charge_saved_mandelbrot_branch(
         .ok_or(GddArchiveError::UnsupportedGraphLayerPreview)?;
     if !node.visible && matches!(&node.implementation, DocumentNodeImplementation::Network(_)) {
         if let Some(base) = node.inputs.first().and_then(NodeInput::as_node) {
-            charge_saved_mandelbrot_branch(
+            charge_saved_raster_pattern_branch(
                 network,
                 base,
                 footprint,
@@ -11869,15 +11952,22 @@ fn charge_saved_mandelbrot_branch(
         checked_saved_graphic_node(node).ok_or(GddArchiveError::UnsupportedGraphLayerPreview)?;
     let mut content_footprint = footprint;
     match profile {
-        SavedGraphicProfile::Mandelbrot => {
-            return remaining
-                .charge_mandelbrot(&footprint)
-                .map_err(|error| match error {
-                    crate::raster::RasterPatternError::BudgetExceeded => {
-                        GddArchiveError::GraphLayerPreviewBudget
-                    }
-                    error => GddArchiveError::GraphLayerPreviewEvaluation(error.to_string()),
-                });
+        SavedGraphicProfile::Mandelbrot | SavedGraphicProfile::NoisePattern => {
+            let work = if matches!(profile, SavedGraphicProfile::Mandelbrot) {
+                remaining.charge_mandelbrot(&footprint)
+            } else {
+                let parameters = saved_noise_pattern_parameters(node)
+                    .ok_or(GddArchiveError::UnsupportedGraphLayerPreview)?;
+                remaining
+                    .charge_noise_pattern(&footprint, parameters)
+                    .map(|_| ())
+            };
+            return work.map_err(|error| match error {
+                crate::raster::RasterPatternError::BudgetExceeded => {
+                    GddArchiveError::GraphLayerPreviewBudget
+                }
+                error => GddArchiveError::GraphLayerPreviewEvaluation(error.to_string()),
+            });
         }
         SavedGraphicProfile::Layer(GddGraphLayerPreview::Merge) => {}
         SavedGraphicProfile::Layer(GddGraphLayerPreview::Artboard { .. }) => {
@@ -11922,7 +12012,7 @@ fn charge_saved_mandelbrot_branch(
         } else {
             footprint
         };
-        charge_saved_mandelbrot_branch(
+        charge_saved_raster_pattern_branch(
             network,
             child,
             child_footprint,
@@ -12771,6 +12861,16 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
                 resolve_proto_node_type(rectangle::IDENTIFIER)?,
                 replacements,
                 SavedGraphicProfile::Rectangle,
+            )
+        }
+        DocumentNodeImplementation::ProtoNode(identifier)
+            if identifier == &noise_pattern::IDENTIFIER =>
+        {
+            saved_noise_pattern_parameters(node)?;
+            (
+                resolve_proto_node_type(noise_pattern::IDENTIFIER)?,
+                node.inputs.iter().enumerate().skip(1).collect(),
+                SavedGraphicProfile::NoisePattern,
             )
         }
         DocumentNodeImplementation::ProtoNode(identifier)
@@ -18529,14 +18629,107 @@ mod tests {
                 ..limits
             };
             let one_sample = canvas_render_configuration(UVec2::ONE, 1., DAffine2::IDENTITY);
-            assert!(validate_saved_mandelbrot_work(&graph, one_sample, small).is_ok());
+            assert!(validate_saved_raster_pattern_work(&graph, one_sample, small).is_ok());
             let large = canvas_render_configuration(
                 UVec2::splat(16),
                 1.,
                 DAffine2::from_translation(DVec2::new(-3., -4.)),
             );
             assert!(matches!(
-                validate_saved_mandelbrot_work(&graph, large, small),
+                validate_saved_raster_pattern_work(&graph, large, small),
+                Err(GddArchiveError::GraphLayerPreviewBudget)
+            ));
+        });
+    }
+
+    #[test]
+    fn at_gra_node_169_3_renders_reopened_seeded_noise_at_the_saved_footprint() {
+        use graphite_raster_nodes::adjustments::{DomainWarpType, FractalType, NoiseType};
+        use graphite_resource::ResourceRegistry;
+
+        futures::executor::block_on(async {
+            let [pattern, merge, board] = [5, 7, 9].map(NodeId);
+            let mut graph = raster_adjustment_artboard([pattern, merge, board], Some(pattern));
+            let definition =
+                resolve_proto_node_type(noise_pattern::IDENTIFIER).expect("pinned noise");
+            let resources = HashMapResourceStorage::new();
+            let limits = CpuSvgEvaluationBudget {
+                max_viewport_pixels: 1024,
+                max_output_bytes: 64 * 1024,
+            };
+            let config = canvas_render_configuration(UVec2::splat(16), 1., DAffine2::IDENTITY);
+            let mut previous = None;
+            for seed in [19, 23] {
+                let mut template = definition.default_node_template();
+                template.normalize_stored_types();
+                let mut original_node = template.into_parts().0;
+                for (index, value) in [
+                    (noise_pattern::SeedInput::INDEX, TaggedValue::Integer(seed)),
+                    (
+                        noise_pattern::NoiseTypeInput::INDEX,
+                        TaggedValue::NoiseType(NoiseType::Cellular),
+                    ),
+                    (
+                        noise_pattern::DomainWarpTypeInput::INDEX,
+                        TaggedValue::DomainWarpType(DomainWarpType::BasicGrid),
+                    ),
+                    (
+                        noise_pattern::FractalTypeInput::INDEX,
+                        TaggedValue::FractalType(FractalType::FBm),
+                    ),
+                ] {
+                    original_node.inputs[index] = NodeInput::value(value, false);
+                }
+                let mut invalid = original_node.clone();
+                invalid.inputs[noise_pattern::SeedInput::INDEX] =
+                    NodeInput::value(TaggedValue::Integer(-1), false);
+                assert!(checked_saved_graphic_node(&invalid).is_none());
+                graph.nodes.insert(pattern, original_node);
+                let mut owner = document();
+                owner
+                    .commit_from_runtime(&graph, &NoMetadata, &ResourceRegistry::new(), &resources)
+                    .expect("seeded scene");
+                let original: Arc<[u8]> = owner
+                    .export_to_bytes(
+                        ExportFormat::Zip,
+                        ExportOptions::default(),
+                        &resources,
+                        None,
+                    )
+                    .await
+                    .expect("seeded ZIP")
+                    .into();
+                let source = open_gdd_zip(&original, budget())
+                    .await
+                    .expect("reopen seeded ZIP");
+                let nodes = source.graph_nodes().await.expect("saved nodes");
+                let board = nodes
+                    .iter()
+                    .find(|node| node.local_id == board)
+                    .expect("saved artboard");
+                let actual = source
+                    .render_document_layer_svg(board, config, limits)
+                    .await
+                    .expect("saved source noise");
+                let expected = evaluate_cpu_svg(&graph, config, limits, None)
+                    .await
+                    .expect("pinned source noise");
+                let pixels = saved_raster_image_element(actual);
+                assert_eq!(pixels, saved_raster_image_element(expected));
+                assert_ne!(previous.as_ref(), Some(&pixels));
+                previous = Some(pixels);
+                assert_eq!(source.original_bytes(), original.as_ref());
+            }
+
+            assert!(matches!(
+                validate_saved_raster_pattern_work(
+                    &graph,
+                    config,
+                    CpuSvgEvaluationBudget {
+                        max_viewport_pixels: 255,
+                        ..limits
+                    },
+                ),
                 Err(GddArchiveError::GraphLayerPreviewBudget)
             ));
         });
