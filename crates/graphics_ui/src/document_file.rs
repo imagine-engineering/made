@@ -2743,9 +2743,21 @@ impl GraphiteDocumentItem {
             return;
         }
         let renderer = cx.svg_renderer();
-        let mode = self.canvas_render_mode.clone();
+        let mut mode = self.canvas_render_mode.clone();
         let render = cx.background_spawn(async move {
-            PreparedSceneFrame::render(&contents, &mode, target, camera, &renderer)
+            if mode.mode == RenderMode::Normal
+                && mode.gpu.is_none()
+                && contents
+                    .canvas_requires_gpu()
+                    .await
+                    .map_err(|error| error.to_string())?
+            {
+                let gpu = futures::executor::block_on(CanvasGpuRenderer::new())
+                    .map_err(|error| error.to_string())?;
+                mode.gpu = Some(Arc::new(gpu));
+            }
+            let frame = PreparedSceneFrame::render(&contents, &mode, target, camera, &renderer)?;
+            Ok::<_, String>((mode, frame))
         });
         let request = Arc::new(());
         canvas.frame = SavedSceneFrame::Pending {
@@ -2763,7 +2775,10 @@ impl GraphiteDocumentItem {
                         return;
                     }
                     match result {
-                        Ok(frame) => canvas.accept_frame(frame, model.snapping_preferences.as_ref()),
+                        Ok((mode, frame)) => {
+                            item.canvas_render_mode = mode;
+                            canvas.accept_frame(frame, model.snapping_preferences.as_ref());
+                        }
                         Err(error) => canvas.frame = SavedSceneFrame::Failed(error.into()),
                     }
                     cx.notify();
@@ -25774,6 +25789,169 @@ mod tests {
             filesystem.load_bytes(&path).await.expect("original ZIP"),
             original
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    #[ignore = "requires a physical Metal device"]
+    async fn at_gra_node_161_native_metal_opens_saved_brush_canvas(cx: &mut TestAppContext) {
+        use graphite_core_types::Color;
+        use graphite_document_graph_storage::NoMetadata;
+        use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::{
+            resolve_network_node_type, resolve_proto_node_type,
+        };
+        use graphite_graph_craft::document::{NodeId, NodeInput, NodeNetwork, value::TaggedValue};
+        use graphite_resource::ResourceRegistry;
+        use graphite_std::brush::{BrushCache, Channel, Stroke, basic_brush::basic_brush, brush_strokes};
+
+        let [strokes, brush, merge, board] = [5, 7, 9, 11].map(NodeId);
+        let normalize = |mut template: graphite_editor::messages::portfolio::document::utility_types::network_interface::NodeTemplate| {
+            template.normalize_stored_types();
+            template.into_parts().0
+        };
+        let graph = NodeNetwork {
+            nodes: [
+                (
+                    strokes,
+                    normalize(
+                        resolve_proto_node_type(brush_strokes::IDENTIFIER)
+                            .expect("Brush Strokes")
+                            .node_template_input_override([
+                                Some(NodeInput::value(
+                                    TaggedValue::Strokes(vec![Stroke {
+                                        position: vec![
+                                            DVec2::new(3., 8.),
+                                            DVec2::new(8., 8.),
+                                            DVec2::new(13., 8.),
+                                        ],
+                                        pressure: Channel::Samples(vec![0.7, 1., 0.8]),
+                                        seed: 81,
+                                        ..Stroke::default()
+                                    }]),
+                                    false,
+                                )),
+                                Some(NodeInput::value(TaggedValue::Color(Color::RED), false)),
+                                Some(NodeInput::value(TaggedValue::Number(4.), false)),
+                            ]),
+                    ),
+                ),
+                (
+                    brush,
+                    normalize(
+                        resolve_proto_node_type(basic_brush::IDENTIFIER)
+                            .expect("Basic Brush")
+                            .node_template_input_override([
+                                Some(NodeInput::node(strokes, 0)),
+                                Some(NodeInput::value(
+                                    TaggedValue::BrushCache(BrushCache::default()),
+                                    false,
+                                )),
+                            ]),
+                    ),
+                ),
+                (
+                    merge,
+                    normalize(
+                        resolve_network_node_type("Merge")
+                            .expect("Merge")
+                            .node_template_input_override([None, Some(NodeInput::node(brush, 0))]),
+                    ),
+                ),
+                (
+                    board,
+                    normalize(
+                        resolve_network_node_type("Artboard")
+                            .expect("Artboard")
+                            .node_template_input_override([
+                                None,
+                                Some(NodeInput::node(merge, 0)),
+                                None,
+                                Some(NodeInput::value(
+                                    TaggedValue::DVec2(DVec2::splat(16.)),
+                                    false,
+                                )),
+                            ]),
+                    ),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            exports: vec![NodeInput::node(board, 0)],
+            ..Default::default()
+        };
+        let mut owner = GddV1::create_in(
+            AnyContainer::Memory(MemoryBackend::new()),
+            GddV1Layout,
+            Default::default(),
+            655,
+            "Pinned Brush".into(),
+            "Pinned library".into(),
+        )
+        .expect("saved Brush Canvas");
+        let resources = HashMapResourceStorage::new();
+        owner
+            .commit_from_runtime(&graph, &NoMetadata, &ResourceRegistry::new(), &resources)
+            .expect("commit pinned brush graph");
+        let original = owner
+            .export_to_bytes(
+                ExportFormat::Zip,
+                ExportOptions::default(),
+                &resources,
+                None,
+            )
+            .await
+            .expect("export source brush archive");
+
+        let (workspace, window) = native_workspace(cx).await;
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let path = PathBuf::from("/project/basic-brush.gdd.zip");
+        filesystem
+            .write(&path, &original)
+            .await
+            .expect("source Brush Canvas");
+        workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(path.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open saved brush");
+        let item = workspace.read_with(window, |workspace, cx| {
+            workspace
+                .active_item_as::<GraphiteDocumentItem>(cx)
+                .expect("native Brush document")
+        });
+        paint(window);
+        click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+        item.read_with(window, |item, _| {
+            assert!(
+                item.canvas_render_mode.gpu.is_some(),
+                "GPU selected on first open"
+            );
+            let canvas = item.scene_canvas.as_ref().expect("native Brush Canvas");
+            let image = match &canvas.frame {
+                SavedSceneFrame::Ready(image) => image,
+                SavedSceneFrame::Failed(error) => panic!("native Brush Canvas: {error}"),
+                _ => panic!("completed native Brush Canvas"),
+            };
+            let pixels = image.as_bytes(0).expect("native brush BGRA pixels");
+            assert!(
+                pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|[blue, green, red, _]| *red > 180 && *green < 85 && *blue < 85)
+            );
+        });
+        assert_eq!(
+            filesystem
+                .load_bytes(&path)
+                .await
+                .expect("unchanged brush ZIP"),
+            original
+        );
+        eprintln!("Native saved Brush Canvas opened and rendered on Metal");
     }
 
     #[gpui::test]

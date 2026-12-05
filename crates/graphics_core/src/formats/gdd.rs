@@ -4,7 +4,7 @@ use std::{
     io::{self, Cursor, Read, Seek, SeekFrom, Write},
     ops::{Bound, Deref},
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use graphite_core_types::Type;
@@ -2428,6 +2428,7 @@ pub struct InspectedGddV1 {
     document: GddV1,
     recovery: GddRecoverySummary,
     snapshot: Arc<()>,
+    canvas_gpu_required: OnceLock<bool>,
 }
 
 impl PreservedGddV1 {
@@ -5223,6 +5224,15 @@ impl InspectedGddV1 {
         evaluate_merge_thumbnail(&detached, configuration, budget, owner, monitor, &resources)
             .await
             .map_err(|error| GddArchiveError::GraphLayerPreviewEvaluation(error.to_string()))
+    }
+
+    pub async fn canvas_requires_gpu(&self) -> Result<bool, GddArchiveError> {
+        if let Some(&required) = self.canvas_gpu_required.get() {
+            return Ok(required);
+        }
+        let graph = self.runtime_graph().await?;
+        let required = saved_canvas_requires_gpu(&graph.network);
+        Ok(*self.canvas_gpu_required.get_or_init(|| required))
     }
 
     pub async fn render_document_canvas_svg(
@@ -11921,6 +11931,39 @@ fn saved_brush_strokes_inputs(
     ))
 }
 
+fn saved_canvas_requires_gpu(network: &NodeNetwork) -> bool {
+    let mut visited = BTreeSet::new();
+    let mut pending: Vec<_> = network
+        .exports
+        .iter()
+        .filter_map(NodeInput::as_node)
+        .collect();
+    while let Some(id) = pending.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        let Some(node) = network.nodes.get(&id) else {
+            continue;
+        };
+        if !node.visible {
+            // The pin bypasses a hidden layer through its Base input.
+            pending.extend(node.inputs.first().and_then(NodeInput::as_node));
+            continue;
+        }
+        if matches!(&node.implementation, DocumentNodeImplementation::ProtoNode(identifier)
+            if identifier == &basic_brush::IDENTIFIER)
+            && matches!(
+                checked_saved_graphic_node(node),
+                Some((_, SavedGraphicProfile::BasicBrush))
+            )
+        {
+            return true;
+        }
+        pending.extend(node.inputs.iter().filter_map(NodeInput::as_node));
+    }
+    false
+}
+
 fn validate_saved_gpu_brush_work(
     network: &NodeNetwork,
     configuration: RenderConfig,
@@ -14754,6 +14797,7 @@ async fn open_staged_gdd(entries: StagedArchive) -> Result<InspectedGddV1, GddAr
         document,
         recovery,
         snapshot: Arc::new(()),
+        canvas_gpu_required: OnceLock::new(),
     })
 }
 
@@ -19143,6 +19187,31 @@ mod tests {
             ));
             assert_eq!(source.original_bytes(), original.as_ref());
         });
+    }
+
+    #[test]
+    fn at_gra_node_161_saved_canvas_requires_gpu_only_for_reachable_brush() {
+        use graphite_std::brush::BrushCache;
+
+        let [strokes, brush, layer, board] = [5, 7, 9, 11].map(NodeId);
+        let mut graph = raster_adjustment_artboard([strokes, layer, board], Some(brush));
+        let mut template = resolve_proto_node_type(basic_brush::IDENTIFIER)
+            .expect("pinned Basic Brush")
+            .node_template_input_override([
+                Some(NodeInput::node(strokes, 0)),
+                Some(NodeInput::value(
+                    TaggedValue::BrushCache(BrushCache::default()),
+                    false,
+                )),
+            ]);
+        template.normalize_stored_types();
+        graph.nodes.insert(brush, template.into_parts().0);
+        assert!(saved_canvas_requires_gpu(&graph));
+        graph.nodes.get_mut(&layer).expect("saved layer").visible = false;
+        assert!(!saved_canvas_requires_gpu(&graph));
+        graph.nodes.get_mut(&layer).expect("saved layer").visible = true;
+        graph.exports = vec![NodeInput::node(strokes, 0)];
+        assert!(!saved_canvas_requires_gpu(&graph));
     }
 
     #[cfg(target_os = "macos")]
