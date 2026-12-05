@@ -27684,6 +27684,195 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[ignore = "requires a physical Metal device"]
     #[gpui::test]
+    async fn at_gra_raster_001_2_native_metal_reopens_the_f_raster_alpha_edge_and_impulse(
+        cx: &mut TestAppContext,
+    ) {
+        use graphite_std::render_cache::TILE_SIZE;
+        let width = TILE_SIZE * 3 + 32;
+        let height = TILE_SIZE * 2 + 32;
+        let impulse = UVec2::new(TILE_SIZE * 2, TILE_SIZE);
+        let pixels = image::RgbaImage::from_fn(width, height, |x, y| {
+            image::Rgba(if y < TILE_SIZE / 2 && x < 256 {
+                [if x == 0 { 0 } else { 255 }, 0, 0, x as u8]
+            } else if [x, y] == impulse.to_array() {
+                [12, 242, 18, 255]
+            } else if x >= TILE_SIZE * 3 {
+                [22, 42, 224, 255]
+            } else {
+                [16, 24, 32, 255]
+            })
+        });
+        let mut encoded = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut encoded, width, height);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .expect("F-RASTER header")
+                .write_image_data(pixels.as_raw())
+                .expect("encode F-RASTER");
+        }
+
+        let (workspace, window) = native_workspace(cx).await;
+        window.simulate_resize(gpui::size(px(1700.), px(940.)));
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let image = PathBuf::from("/project/f-raster.png");
+        let destination = PathBuf::from("/project/f-raster.gdd");
+        filesystem
+            .write(&image, &encoded)
+            .await
+            .expect("source F-RASTER");
+        window.dispatch_action(NewGraphiteFolderFromImage);
+        window.simulate_path_prompt_response(|_| Some(vec![image.clone()]));
+        window.run_until_parked();
+        window.simulate_new_path_selection(|_| Some(destination.clone()));
+        window.run_until_parked();
+        paint(window);
+        let item = workspace.read_with(window, |workspace, cx| {
+            workspace
+                .active_item_as::<GraphiteDocumentItem>(cx)
+                .expect("the new F-RASTER document")
+        });
+        let size = DVec2::new(f64::from(width), f64::from(height));
+        let mut camera = PTZ::default();
+        camera.pan = size / -2.;
+        item.update_in(window, |item, window, cx| {
+            let canvas = item.scene_canvas.as_mut().expect("new image Canvas");
+            canvas.camera_override = Some(camera);
+            let target = canvas.target;
+            item.update_scene_canvas(target, true, window, cx);
+        });
+        window.run_until_parked();
+        paint(window);
+
+        let sample = |window: &gpui::VisualTestContext, coordinates: &[[u32; 2]]| {
+            item.read_with(window, |item, cx| {
+                assert!(!item.is_dirty(cx));
+                let canvas = item.scene_canvas.as_ref().expect("F-RASTER Canvas");
+                let target = canvas.target.expect("measured Canvas");
+                let navigation = canvas.navigation.expect("accepted camera");
+                assert_eq!(navigation.camera, camera);
+                let transform = navigation.document_to_pane(target.logical_size());
+                let frame = match &canvas.frame {
+                    SavedSceneFrame::Ready(frame) => frame,
+                    SavedSceneFrame::Failed(error) => panic!("F-RASTER Canvas: {error}"),
+                    _ => panic!("F-RASTER Canvas has no frame"),
+                };
+                let pixels = frame.as_bytes(0).expect("native BGRA").as_chunks::<4>().0;
+                coordinates
+                    .iter()
+                    .map(|[x, y]| {
+                        let point = DVec2::new(f64::from(*x) + 0.5, f64::from(*y) + 0.5);
+                        let pixel = (transform.transform_point2(point) * target.scale)
+                            .floor()
+                            .as_uvec2();
+                        let [blue, green, red, alpha] = *pixels
+                            .get((pixel.y * target.resolution.x + pixel.x) as usize)
+                            .expect("pixel inside the Canvas");
+                        [red, green, blue, alpha]
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
+        let coordinates = [
+            [0, 16],
+            [64, 16],
+            [192, 16],
+            [250, 16],
+            [impulse.x - 2, impulse.y],
+            [impulse.x - 1, impulse.y],
+            impulse.to_array(),
+            [impulse.x + 1, impulse.y],
+            [impulse.x + 2, impulse.y],
+            [TILE_SIZE * 3 - 1, height - 4],
+            [TILE_SIZE * 3, height - 4],
+        ];
+        let verify = |renderer: &str, samples: Vec<[u8; 4]>| {
+            let [
+                transparent,
+                light,
+                dark,
+                opaque,
+                background_before,
+                before,
+                spike,
+                after,
+                background_after,
+                left,
+                right,
+            ] = samples.as_slice()
+            else {
+                panic!("F-RASTER samples");
+            };
+            assert!(
+                transparent[..3].iter().all(|channel| *channel > 245),
+                "{renderer}: {samples:?}"
+            );
+            assert!(
+                light[0] > 245 && dark[0] > 245 && light[1] > dark[1] && dark[1] > 5,
+                "{renderer}: {samples:?}"
+            );
+            assert!(
+                opaque[0] > 245 && opaque[1] < 10 && opaque[2] < 10,
+                "{renderer}: {samples:?}"
+            );
+            assert!(
+                spike[1] > 140
+                    && u16::from(spike[1]) >= u16::from(before[1].max(after[1])) + 40
+                    && background_before[1] < 50
+                    && background_after[1] < 50,
+                "{renderer}: {samples:?}"
+            );
+            assert!(left[2] < 95 && right[2] > 195, "{renderer}: {samples:?}");
+        };
+        verify("CPU SVG", sample(window, &coordinates));
+        let select = |window: &mut gpui::VisualTestContext, mode: &'static str| {
+            click(window, "GRAPHITE-GDD-CANVAS-VIEW-MODE");
+            click(window, mode);
+            window.run_until_parked();
+            paint(window);
+        };
+        select(window, "MENU_ITEM-Normal");
+        item.read_with(window, |item, _| {
+            assert!(
+                item.canvas_render_mode.gpu.is_some(),
+                "expected a physical Metal Canvas"
+            );
+        });
+        verify("Metal", sample(window, &coordinates));
+
+        click(window, "GRAPHITE-GDD-CANVAS-BACK");
+        window.dispatch_action(OpenGraphiteFolder);
+        window.simulate_path_prompt_response(|_| Some(vec![destination.clone()]));
+        window.run_until_parked();
+        let saved = read_graphite_folder(filesystem.as_ref(), &destination)
+            .await
+            .expect("reopened F-RASTER");
+        assert!(
+            saved
+                .folder_files()
+                .expect("saved resource entries")
+                .iter()
+                .any(|(_, bytes)| bytes == &encoded)
+        );
+        assert_eq!(
+            filesystem
+                .load_bytes(&image)
+                .await
+                .expect("unchanged F-RASTER source"),
+            encoded
+        );
+        eprintln!(
+            "F-RASTER alpha ramp, single-pixel impulse, and tile edge passed on CPU SVG and physical Metal"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[ignore = "requires a physical Metal device"]
+    #[gpui::test]
     async fn at_gra_node_161_native_metal_paints_the_first_stroke_on_a_blank_canvas(
         cx: &mut TestAppContext,
     ) {
