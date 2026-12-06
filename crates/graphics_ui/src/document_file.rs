@@ -1785,6 +1785,11 @@ impl SavedSceneCanvas {
     }
 }
 
+enum SavedArtboardStackEdit {
+    Remove,
+    Wrap { place_at_origin: bool },
+}
+
 enum SavedSceneFrame {
     Empty,
     Blank,
@@ -10597,8 +10602,14 @@ canvas.resize_armed = !canvas.resize_armed;
                 self.group_saved_layers(operation, window, cx)
             }
             SavedGraphAction::ConvertToInfiniteCanvas => {
-                self.convert_saved_layers_to_infinite_canvas(window, cx)
+                self.edit_saved_artboard_stack(SavedArtboardStackEdit::Remove, window, cx)
             }
+            SavedGraphAction::WrapContentInArtboard { place_at_origin } => self
+                .edit_saved_artboard_stack(
+                    SavedArtboardStackEdit::Wrap { place_at_origin },
+                    window,
+                    cx,
+                ),
             SavedGraphAction::ExpandLayerStrokes => self.expand_saved_layer_strokes(window, cx),
             SavedGraphAction::ApplyLayerOpacity(kind) => {
                 self.apply_saved_layer_opacity(kind, window, cx)
@@ -10869,8 +10880,9 @@ canvas.resize_armed = !canvas.resize_armed;
         );
     }
 
-    fn convert_saved_layers_to_infinite_canvas(
+    fn edit_saved_artboard_stack(
         &mut self,
+        edit: SavedArtboardStackEdit,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -10882,9 +10894,11 @@ canvas.resize_armed = !canvas.resize_armed;
             || self.copy_task.is_some()
             || form.pending_canvas_source.is_some()
             || !Arc::ptr_eq(&form.revision, &model.revision)
-            || !form
-                .saved_layer_rows()
-                .is_some_and(|rows| rows.iter().any(|(_, layer)| layer.is_artboard))
+            || !form.saved_layer_rows().is_some_and(|rows| {
+                !rows.is_empty()
+                    && rows.iter().any(|(_, layer)| layer.is_artboard)
+                        == matches!(edit, SavedArtboardStackEdit::Remove)
+            })
         {
             return;
         }
@@ -10893,9 +10907,20 @@ canvas.resize_armed = !canvas.resize_armed;
         self.stage_working_snapshot(
             revision,
             async move {
-                futures::executor::block_on(
-                    snapshot.remove_document_artboards_in_copy(ARCHIVE_BUDGET),
-                )
+                match edit {
+                    SavedArtboardStackEdit::Wrap { place_at_origin } => {
+                        futures::executor::block_on(
+                            snapshot.wrap_document_content_in_artboard_in_copy(
+                                place_at_origin,
+                                None,
+                                ARCHIVE_BUDGET,
+                            ),
+                        )
+                    }
+                    SavedArtboardStackEdit::Remove => futures::executor::block_on(
+                        snapshot.remove_document_artboards_in_copy(ARCHIVE_BUDGET),
+                    ),
+                }
             },
             window,
             cx,
@@ -44663,6 +44688,177 @@ mod tests {
         );
         assert_eq!(boards, after.0);
         assert_artwork(&after.1, &artwork);
+        assert_eq!(
+            filesystem.load_bytes(&source).await.expect("original ZIP"),
+            original
+        );
+    }
+
+    #[gpui::test]
+    async fn at_gra_tool_013_2_workspace_wraps_imported_f_layers(cx: &mut TestAppContext) {
+        let framed = open_gdd_archive(
+            &layer_order_archive_with_transforms(true).await.into(),
+            ARCHIVE_BUDGET,
+        )
+        .await
+        .expect("pinned F-LAYERS");
+        let original = framed
+            .remove_document_artboards_in_copy(ARCHIVE_BUDGET)
+            .await
+            .expect("unframed artwork")
+            .export_archive(ArchiveFormat::Zip, ARCHIVE_BUDGET.max_archive_bytes)
+            .expect("export unframed fixture");
+        let (workspace, window) = native_workspace(cx).await;
+        window.simulate_resize(gpui::size(px(1500.), px(1100.)));
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let source = PathBuf::from("/project/imported-layers.gdd.zip");
+        filesystem
+            .write(&source, &original)
+            .await
+            .expect("source ZIP");
+        let item = workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(source.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open unframed artwork")
+            .downcast::<GraphiteDocumentItem>()
+            .expect("Graphite document");
+        let open_graph = |window: &mut gpui::VisualTestContext| {
+            if window.debug_bounds("GRAPHITE-GDD-SAVED-GRAPH").is_none() {
+                click(window, "GRAPHITE-GDD-TOGGLE-SAVED-GRAPH");
+            }
+        };
+        let wrap = "MENU_ITEM-Wrap Content in Artboard";
+        let wrap_at_origin = "MENU_ITEM-Wrap Content in Artboard at Origin";
+        let root_layer = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, _| {
+                let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                    panic!("native Layers")
+                };
+                let (index, _) = form
+                    .saved_layer_rows()
+                    .expect("source rows")
+                    .into_iter()
+                    .find(|(_, layer)| layer.parent.is_none())
+                    .expect("root layer");
+                format!("GRAPHITE-GDD-SAVED-LAYER-{index}")
+            })
+        };
+        let context_menu = |window: &mut gpui::VisualTestContext| {
+            open_graph(window);
+            let selector = Box::leak(root_layer(window).into_boxed_str());
+            let point = window
+                .debug_bounds(selector)
+                .expect("visible root layer")
+                .center();
+            click_graph_point(window, point, gpui::MouseButton::Right, Default::default());
+        };
+        choose_copy_node(window, "GRAPHITE-GDD-NODE-COPY-ITEM-0");
+        context_menu(window);
+        assert!(window.debug_bounds(wrap).is_none());
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        let render_geometry = |window: &mut gpui::VisualTestContext| {
+            click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+            let geometry = item.read_with(window, |item, _| {
+                let canvas = item.scene_canvas.as_ref().expect("native Canvas");
+                let document = canvas
+                    .snapping_document
+                    .as_deref()
+                    .expect("source document geometry");
+                let interface = &document.network_interface;
+                let metadata = document.metadata();
+                let bounds = interface
+                    .document_bounds_document_space(false)
+                    .expect("editable artwork bounds");
+                let red = metadata
+                    .all_layers()
+                    .find(|layer| interface.display_name(&layer.to_node(), &[]) == "Red")
+                    .expect("saved artwork");
+                let red_bounds = metadata
+                    .bounding_box_document(red)
+                    .expect("Red artwork bounds");
+                (bounds, red_bounds)
+            });
+            click(window, "GRAPHITE-GDD-CANVAS-BACK");
+            geometry
+        };
+        let (bounds, red) = render_geometry(window);
+        assert_ne!(bounds[0].round(), DVec2::ZERO);
+        let dimensions = (bounds[1] - bounds[0]).round();
+        let snapshot = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, cx| {
+                item.model
+                    .read(cx)
+                    .gdd_contents()
+                    .expect("working archive")
+                    .clone()
+            })
+        };
+        let artboards = async |archive: &InspectedGddV1| {
+            archive
+                .graph_nodes()
+                .await
+                .expect("saved graph")
+                .into_iter()
+                .filter_map(|node| node.artboard_geometry())
+                .collect::<Vec<_>>()
+        };
+        for (selector, origin, displacement) in [
+            (wrap, bounds[0].round(), DVec2::ZERO),
+            (wrap_at_origin, DVec2::ZERO, -bounds[0].round()),
+        ] {
+            context_menu(window);
+            click(window, selector);
+            let (archive, (_, shifted)) = (snapshot(window), render_geometry(window));
+            assert_eq!(
+                artboards(&archive).await,
+                [GddArtboardGeometry {
+                    location: origin,
+                    dimensions
+                }]
+            );
+            for (former, current) in red.iter().zip(shifted) {
+                assert!((*former + displacement).abs_diff_eq(current, 1e-6));
+            }
+            click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+            window.dispatch_action(editor::actions::Undo);
+            window.run_until_parked();
+            paint(window);
+            assert!(artboards(&snapshot(window)).await.is_empty());
+            window.dispatch_action(editor::actions::Redo);
+            window.run_until_parked();
+            paint(window);
+            assert_eq!(
+                artboards(&snapshot(window)).await,
+                [GddArtboardGeometry {
+                    location: origin,
+                    dimensions
+                }]
+            );
+            if selector == wrap {
+                window.dispatch_action(editor::actions::Undo);
+                window.run_until_parked();
+                paint(window);
+            }
+            click(window, "GRAPHITE-GDD-CANVAS-BACK");
+        }
+        click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+        let destination = PathBuf::from("/project/wrapped-import.gdd");
+        window.simulate_new_path_selection(|_| Some(destination.clone()));
+        window.run_until_parked();
+        let reopened = read_graphite_folder(filesystem.as_ref(), &destination)
+            .await
+            .expect("reopen framed artwork");
+        assert_eq!(
+            artboards(&reopened).await,
+            [GddArtboardGeometry {
+                location: DVec2::ZERO,
+                dimensions
+            }]
+        );
         assert_eq!(
             filesystem.load_bytes(&source).await.expect("original ZIP"),
             original

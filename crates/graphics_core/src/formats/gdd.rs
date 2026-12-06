@@ -10489,6 +10489,27 @@ impl InspectedGddV1 {
         Ok(snapshot)
     }
 
+    pub async fn wrap_document_content_in_artboard_in_copy(
+        &self,
+        place_artboard_at_origin: bool,
+        artboard_canvas: Option<(IVec2, IVec2)>,
+        budget: GddArchiveBudget,
+    ) -> Result<Self, GddArchiveError> {
+        if self.hot_log_len() != 0 {
+            return Err(GddArchiveError::PendingGraphEdits);
+        }
+        let mut document = self.render_layer_edit_geometry(&budget).await?;
+        let (snapshot, _) = self
+            .finish_root_layer_edit(
+                &mut document,
+                |document| wrap_source_artwork(document, place_artboard_at_origin, artboard_canvas),
+                budget,
+            )
+            .await?;
+        snapshot.render_layer_edit_geometry(&budget).await?;
+        Ok(snapshot)
+    }
+
     pub async fn set_document_artboard_in_copy(
         &self,
         node: &GddGraphNode,
@@ -15958,6 +15979,127 @@ fn remove_source_artboards(document: &mut DocumentMessageHandler) -> Result<(), 
             .iter()
             .any(|id| !interface.connected_to_output(id, &[]))
     {
+        return Err(GddArchiveError::IncompleteGraphNodeEdit);
+    }
+    Ok(())
+}
+
+fn wrap_source_artwork(
+    document: &mut DocumentMessageHandler,
+    place_artboard_at_origin: bool,
+    artboard_canvas: Option<(IVec2, IVec2)>,
+) -> Result<(), GddArchiveError> {
+    use graphite_editor::messages::prelude::*;
+
+    let interface = &mut document.network_interface;
+    if !matches!(
+        classify_document_artboard_source(interface)?,
+        DocumentArtboardSource::Graphic | DocumentArtboardSource::Layers(_)
+    ) {
+        return Err(GddArchiveError::UnsupportedArtboardStack);
+    }
+    let [former_output] = interface.document_network().exports.as_slice() else {
+        return Err(GddArchiveError::UnsupportedArtboardStack);
+    };
+    let former_output = former_output.clone();
+    let mut commands = VecDeque::new();
+    plan_document_layer_command(
+        document,
+        DocumentMessage::WrapContentInArtboard {
+            place_artboard_at_origin,
+            artboard_canvas,
+        },
+        &mut commands,
+    );
+    let Some(Message::Portfolio(PortfolioMessage::Document(DocumentMessage::NodeGraph(
+        NodeGraphMessage::InsertNode {
+            node_id,
+            mut node_template,
+        },
+    )))) = commands.pop_front()
+    else {
+        return Err(GddArchiveError::UnchangedLayerStructure);
+    };
+    if matches!(node_id, NodeId(0) | NodeId(u64::MAX))
+        || document
+            .network_interface
+            .document_node(&node_id, &[])
+            .is_some()
+    {
+        return Err(GddArchiveError::GraphNodeIdentityCollision);
+    }
+    node_template.normalize_stored_types();
+    document
+        .network_interface
+        .insert_node(node_id, *node_template, &[]);
+    if !document.network_interface.is_artboard(&node_id, &[]) {
+        return Err(GddArchiveError::IncompleteGraphNodeEdit);
+    }
+    for command in commands {
+        let Message::Portfolio(PortfolioMessage::Document(command)) = command else {
+            return Err(GddArchiveError::UnsupportedRootLayerEdit);
+        };
+        match command {
+            DocumentMessage::NodeGraph(NodeGraphMessage::ShiftNodePosition {
+                node_id: id,
+                x,
+                y,
+            }) if id == node_id => {
+                document.network_interface.shift_absolute_node_position(
+                    &node_id,
+                    IVec2::new(x, y),
+                    &[],
+                );
+            }
+            resize @ DocumentMessage::GraphOperation(GraphOperationMessage::ResizeArtboard {
+                layer,
+                ..
+            }) if layer.to_node() == node_id => {
+                apply_document_layer_commands(document, VecDeque::from([resize.into()]))?;
+            }
+            DocumentMessage::NodeGraph(NodeGraphMessage::InsertNodeBetween {
+                node_id: id,
+                input_connector: InputConnector::Export(0),
+                insert_node_input_index: LAYER_CONTENT_INPUT,
+            }) if id == node_id => {
+                let interface = &mut document.network_interface;
+                interface.insert_node_between(
+                    &node_id,
+                    &InputConnector::Export(0),
+                    LAYER_CONTENT_INPUT,
+                    &[],
+                );
+                if interface
+                    .input_from_connector(&InputConnector::layer_secondary_input(node_id), &[])
+                    != Some(&former_output)
+                {
+                    return Err(GddArchiveError::IncompleteGraphNodeEdit);
+                }
+            }
+            DocumentMessage::GraphOperation(
+                transform_message @ GraphOperationMessage::TransformChange {
+                    layer,
+                    transform,
+                    transform_in: TransformIn::Local,
+                    skip_rerender: false,
+                },
+            ) if layer.to_node() == node_id && transform.is_finite() => {
+                GraphOperationMessageHandler::default().process_message(
+                    transform_message,
+                    &mut VecDeque::new(),
+                    GraphOperationMessageContext {
+                        network_interface: &mut document.network_interface,
+                        collapsed: &mut document.collapsed,
+                        node_graph: &mut document.node_graph_handler,
+                    },
+                );
+            }
+            _ => return Err(GddArchiveError::UnsupportedRootLayerEdit),
+        }
+    }
+    let interface = &mut document.network_interface;
+    load_root_layer_structure(interface)?;
+    if interface.document_network().exports.as_slice() != [NodeInput::node(node_id, 0)] {
         return Err(GddArchiveError::IncompleteGraphNodeEdit);
     }
     Ok(())

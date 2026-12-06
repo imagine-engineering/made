@@ -169,6 +169,9 @@ pub(crate) enum SavedGraphAction {
     ReorderLayers(GddLayerOrder),
     GroupLayers(GddLayerGrouping),
     ConvertToInfiniteCanvas,
+    WrapContentInArtboard {
+        place_at_origin: bool,
+    },
     ExpandLayerStrokes,
     ApplyLayerOpacity(GddLayerOpacityKind),
     ToggleLayerClipping(usize),
@@ -920,6 +923,7 @@ pub(crate) fn render_saved_graph(
             let keyboard_blend = dispatch.clone();
             let keyboard_morph = dispatch.clone();
             let editing = view.working && view.can_start_connection && can_select;
+            let can_wrap = editing && !layers.iter().any(|layer| layer.is_artboard);
             let selected = layers.iter().any(|layer| {
                 nodes_by_id
                     .get(&layer.storage_id)
@@ -1202,22 +1206,43 @@ pub(crate) fn render_saved_graph(
                             collapsed_depth = Some(layer.depth);
                         }
                         let dispatch = dispatch.clone();
-                        let artboard_menu = (editing && layer.is_artboard).then(|| {
+                        let artboard_menu = (editing && layer.is_artboard
+                            || can_wrap && layer.parent.is_none())
+                        .then(|| {
                             let dispatch = dispatch.clone();
+                            let is_artboard = layer.is_artboard;
                             move |window: &mut Window, cx: &mut App| {
                                 let dispatch = dispatch.clone();
-                                ContextMenu::build(window, cx, |menu, _, _| {
-                                    menu.entry(
-                                        "Convert to Infinite Canvas",
-                                        None,
-                                        move |window, cx| {
+                                ContextMenu::build(window, cx, move |mut menu, _, _| {
+                                    if is_artboard {
+                                        return menu.entry(
+                                            "Convert to Infinite Canvas",
+                                            None,
+                                            move |window, cx| {
+                                                dispatch(
+                                                    SavedGraphAction::ConvertToInfiniteCanvas,
+                                                    window,
+                                                    cx,
+                                                );
+                                            },
+                                        );
+                                    }
+                                    for (label, place_at_origin) in [
+                                        ("Wrap Content in Artboard", false),
+                                        ("Wrap Content in Artboard at Origin", true),
+                                    ] {
+                                        let dispatch = dispatch.clone();
+                                        menu = menu.entry(label, None, move |window, cx| {
                                             dispatch(
-                                                SavedGraphAction::ConvertToInfiniteCanvas,
+                                                SavedGraphAction::WrapContentInArtboard {
+                                                    place_at_origin,
+                                                },
                                                 window,
                                                 cx,
                                             );
-                                        },
-                                    )
+                                        });
+                                    }
+                                    menu
                                 })
                             }
                         });
