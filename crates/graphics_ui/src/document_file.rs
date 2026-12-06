@@ -63,6 +63,7 @@ use graphite_std::{
     },
     text_nodes::TextAlign,
     transform::Footprint,
+    transform::ReferencePoint,
     vector_types::vector::style::RenderMode,
 };
 use project::{DirectoryLister, Project, ProjectEntryId, ProjectPath, Worktree};
@@ -4592,6 +4593,7 @@ impl GraphiteDocumentItem {
         canvas.path_tool = Some(crate::tools::CanvasPathTool {
             layer_path,
             selected: Vec::new(),
+            pivot: ReferencePoint::None,
             selection_press: None,
             position_form: None,
             drag: None,
@@ -5149,6 +5151,7 @@ impl GraphiteDocumentItem {
             &[],
             GddCanvasPathTransformStart {
                 operation,
+                pivot: tool.pivot,
                 viewport_size: viewport.logical_size(),
                 viewport_scale: viewport.scale,
                 position: start,
@@ -6189,6 +6192,90 @@ impl GraphiteDocumentItem {
             )
     }
 
+    fn render_scene_path_pivot(
+        &self,
+        canvas: &SavedSceneCanvas,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        const OPTIONS: &[(ReferencePoint, &str)] = &[
+            (ReferencePoint::None, "Average"),
+            (ReferencePoint::TopLeft, "Top Left"),
+            (ReferencePoint::TopCenter, "Top Center"),
+            (ReferencePoint::TopRight, "Top Right"),
+            (ReferencePoint::CenterLeft, "Center Left"),
+            (ReferencePoint::Center, "Center"),
+            (ReferencePoint::CenterRight, "Center Right"),
+            (ReferencePoint::BottomLeft, "Bottom Left"),
+            (ReferencePoint::BottomCenter, "Bottom Center"),
+            (ReferencePoint::BottomRight, "Bottom Right"),
+        ];
+        self.scene_path_context(cx)?;
+        let tool = canvas.path_tool.as_ref().filter(|tool| {
+            tool.drag.is_none() && tool.selection_press.is_none() && tool.selected.len() > 1
+        })?;
+        let current = tool.pivot;
+        let label = OPTIONS
+            .iter()
+            .find_map(|(point, label)| (*point == current).then_some(*label))?;
+        let instance = canvas.instance.clone();
+        let revision = canvas.revision.clone();
+        let selection: Arc<[_]> = tool.selected.clone().into();
+        let item = cx.weak_entity();
+        let menu = ContextMenu::build(window, cx, |mut menu, _, _| {
+            for &(point, label) in OPTIONS {
+                let item = item.clone();
+                let instance = instance.clone();
+                let revision = revision.clone();
+                let selection = selection.clone();
+                menu = menu.toggleable_entry(
+                    label,
+                    current == point,
+                    IconPosition::Start,
+                    None,
+                    move |window, cx| {
+                        if let Err(error) = item.update(cx, |item, cx| {
+                            let Some(tool) = item
+                                .scene_canvas
+                                .as_mut()
+                                .filter(|canvas| {
+                                    Arc::ptr_eq(&canvas.instance, &instance)
+                                        && Arc::ptr_eq(&canvas.revision, &revision)
+                                        && Arc::ptr_eq(&item.model.read(cx).revision, &revision)
+                                })
+                                .and_then(|canvas| canvas.path_tool.as_mut())
+                                .filter(|tool| {
+                                    tool.drag.is_none()
+                                        && tool.selection_press.is_none()
+                                        && tool.selected.as_slice() == selection.as_ref()
+                                })
+                            else {
+                                return;
+                            };
+                            tool.pivot = point;
+                            item.focus_handle.focus(window, cx);
+                            cx.notify();
+                        }) {
+                            log::debug!(
+                                "Graphite Canvas closed before changing the Path pivot: {error:#}"
+                            );
+                        }
+                    },
+                );
+            }
+            menu
+        });
+        Some(
+            div()
+                .debug_selector(|| "GRAPHITE-GDD-PATH-PIVOT".into())
+                .child(DropdownMenu::new(
+                    "graphite-path-pivot",
+                    format!("Pivot ({label})"),
+                    menu,
+                )),
+        )
+    }
+
     fn render_scene_path_position(
         &self,
         form: &crate::tools::CanvasPathPositionForm,
@@ -6466,6 +6553,7 @@ impl GraphiteDocumentItem {
             .map(|visibility| self.render_scene_overlays_control(canvas, visibility, window, cx));
         let mode_control = (current && matches!(canvas.frame, SavedSceneFrame::Ready(_)))
             .then(|| self.render_scene_mode_control(canvas, window, cx));
+        let path_pivot = self.render_scene_path_pivot(canvas, window, cx);
         let path_active = canvas.path_tool.is_some();
         let path_context = self.scene_path_context(cx);
         let handle_constraint = path_context
@@ -7073,6 +7161,7 @@ canvas.resize_armed = !canvas.resize_armed;
                                     item.toggle_scene_path_tool(window, cx);
                                 })))
                         ))
+                        .children(path_pivot)
                         .when(path_position.is_some(), |controls| controls.child(
                             div().debug_selector(|| "GRAPHITE-GDD-CANVAS-PATH-POSITION".into())
                                 .child(Button::new("graphite-gdd-canvas-path-position", "Point Position")
@@ -33723,11 +33812,27 @@ mod tests {
     async fn at_gra_path_018_2_workspace_previews_and_commits_grab_rotate_scale(
         cx: &mut TestAppContext,
     ) {
-        check_native_path_topology_edit(cx, NativePathTopologyTest::Transform).await;
+        check_native_path_topology_edit(
+            cx,
+            NativePathTopologyTest::Transform(ReferencePoint::None),
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_path_019_2_workspace_applies_the_selected_reference_pivot(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_path_topology_edit(
+            cx,
+            NativePathTopologyTest::Transform(ReferencePoint::TopLeft),
+        )
+        .await;
     }
 
     enum NativePathTopologyTest {
-        Transform,
+        Transform(ReferencePoint),
         Coordinate(XY),
         Nudge,
         Break,
@@ -33834,7 +33939,7 @@ mod tests {
             )
         });
         let edit_count = match edit {
-            NativePathTopologyTest::Transform => 3,
+            NativePathTopologyTest::Transform(_) => 3,
             NativePathTopologyTest::Nudge => 2,
             _ => 1,
         };
@@ -33899,8 +34004,11 @@ mod tests {
                 }
             }
             nudged
-        } else if matches!(edit, NativePathTopologyTest::Transform) {
+        } else if let NativePathTopologyTest::Transform(reference) = edit {
+            let pivot_control = "GRAPHITE-GDD-PATH-PIVOT";
+            assert!(window.debug_bounds(pivot_control).is_none());
             choose_point(window, *endpoint);
+            assert!(window.debug_bounds(pivot_control).is_none());
             let second = anchor_position(window, *joining);
             let window_point = |position: DVec2| {
                 pane.origin + gpui::point(px(position.x as f32), px(position.y as f32))
@@ -33914,6 +34022,21 @@ mod tests {
                     ..Default::default()
                 },
             );
+            if reference == ReferencePoint::TopLeft {
+                click(window, pivot_control);
+                click(window, "MENU_ITEM-Top Left");
+                item.read_with(window, |item, cx| {
+                    let tool = item
+                        .scene_canvas
+                        .as_ref()
+                        .and_then(|canvas| canvas.path_tool.as_ref())
+                        .expect("Path tool");
+                    assert_eq!(tool.pivot, reference);
+                    assert!(Arc::ptr_eq(&item.model.read(cx).revision, &baseline.0));
+                    assert!(!item.is_dirty(cx));
+                });
+                assert_eq!(saved_vector(window), before);
+            }
             let move_pointer = |window: &mut gpui::VisualTestContext, position| {
                 window.update(|window, cx| {
                     window.dispatch_event(
@@ -33962,7 +34085,11 @@ mod tests {
                     anchor_position(window, *endpoint),
                     anchor_position(window, *joining),
                 ];
-                let pivot = (positions[0] + positions[1]) / 2.;
+                let pivot = if reference == ReferencePoint::TopLeft {
+                    positions[0].min(positions[1])
+                } else {
+                    (positions[0] + positions[1]) / 2.
+                };
                 let start = pivot + DVec2::new(52., 0.);
                 let (finish, expected) = match key {
                     "g" => (

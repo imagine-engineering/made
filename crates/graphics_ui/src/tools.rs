@@ -12,6 +12,7 @@ use graphite_editor::consts::{BRUSH_FLOW_DEFAULT, BRUSH_HARDNESS_DEFAULT, BRUSH_
 use graphite_graph_craft::document::value::DVec2;
 use graphite_std::{
     brush::{Channel, Stroke},
+    transform::ReferencePoint,
     vector::misc::ManipulatorPointId,
 };
 use settings::SettingsStore;
@@ -19,6 +20,7 @@ use settings::SettingsStore;
 pub(crate) struct CanvasPathTool {
     pub layer_path: Vec<StorageNodeId>,
     pub selected: Vec<ManipulatorPointId>,
+    pub pivot: ReferencePoint,
     pub selection_press: Option<CanvasPathSelectionPress>,
     pub position_form: Option<CanvasPathPositionForm>,
     pub drag: Option<CanvasPathAnchorDrag>,

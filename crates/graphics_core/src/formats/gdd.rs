@@ -69,7 +69,7 @@ use graphite_editor::{
             ViewportMessageHandler,
         },
         tool::{
-            common_functionality::shape_editor::ShapeState,
+            common_functionality::{pivot::PivotGizmo, shape_editor::ShapeState},
             tool_messages::path_tool::{PathOptionsUpdate, PathOverlayMode, PathTool},
             transform_layer::{
                 TransformLayerMessage, TransformLayerMessageHandler,
@@ -134,7 +134,7 @@ use graphite_std::{
     repeat_nodes::repeat_array,
     text::{Font, text as artwork_text, text_to_vector, text_to_vector_glyphs},
     text_nodes::TextAlign,
-    transform::Footprint,
+    transform::{Footprint, ReferencePoint},
     transform_nodes::transform,
     vector::{
         PointId, SegmentId, VectorModification, VectorModificationType, misc::ManipulatorPointId,
@@ -968,6 +968,7 @@ impl GddCanvasPathHandleGesture {
 
 pub struct GddCanvasPathTransformStart {
     pub operation: TransformType,
+    pub pivot: ReferencePoint,
     pub viewport_size: DVec2,
     pub viewport_scale: f64,
     pub position: DVec2,
@@ -7211,6 +7212,7 @@ impl InspectedGddV1 {
     ) -> Result<GddCanvasPathTransformGesture, GddArchiveError> {
         let GddCanvasPathTransformStart {
             operation,
+            pivot,
             viewport_size,
             viewport_scale,
             position: start,
@@ -7305,6 +7307,14 @@ impl InspectedGddV1 {
             shape,
         };
         source_path_tool_executor()?;
+        if let Some(position) = Option::<DVec2>::from(pivot) {
+            let mut pivot_gizmo = PivotGizmo::default();
+            pivot_gizmo.state.enabled = true;
+            pivot_gizmo.pivot.old_pivot_position = pivot;
+            pivot_gizmo.pivot.last_non_none_reference_point = pivot;
+            pivot_gizmo.pivot.set_normalized_position(position);
+            gesture.dispatch(TransformLayerMessage::SetPivotGizmo { pivot_gizmo })?;
+        }
         gesture.dispatch(TransformLayerMessage::BeginGRS { operation })?;
         if !gesture.handler.is_transforming() {
             return Err(GddArchiveError::UnsupportedCanvasPathTransform);
