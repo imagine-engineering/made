@@ -22,12 +22,13 @@ use graphics_core::evaluate::{
 };
 use graphics_core::formats::{
     gdd::{
-        ArchiveFormat, GddArchiveBudget, GddArchiveError, GddArtboardCanvasLayer,
-        GddArtboardCanvasPick, GddArtboardGeometry, GddArtworkFill, GddArtworkFont,
-        GddArtworkTextLayout, GddCanvasArtworkHit, GddCanvasArtworkNudge,
-        GddCanvasArtworkTransform, GddCanvasBrushTarget, GddCanvasDrawingEdit,
-        GddCanvasDrawingGesture, GddCanvasDrawingTool, GddCanvasDrawnLayer, GddCanvasPathAnchor,
-        GddCanvasPathDeleteMode, GddCanvasPathEdit, GddCanvasPathHandle, GddCanvasPathHandleEdit,
+        ArchiveFormat, DEFAULT_DRAWING_SHAPE_SIDES, DRAWING_SHAPE_SIDES, GddArchiveBudget,
+        GddArchiveError, GddArtboardCanvasLayer, GddArtboardCanvasPick, GddArtboardGeometry,
+        GddArtworkFill, GddArtworkFont, GddArtworkTextLayout, GddCanvasArtworkHit,
+        GddCanvasArtworkNudge, GddCanvasArtworkTransform, GddCanvasBrushTarget,
+        GddCanvasDrawingEdit, GddCanvasDrawingGesture, GddCanvasDrawingSettings,
+        GddCanvasDrawingTool, GddCanvasDrawnLayer, GddCanvasPathAnchor, GddCanvasPathDeleteMode,
+        GddCanvasPathEdit, GddCanvasPathHandle, GddCanvasPathHandleEdit,
         GddCanvasPathHandleModifiers, GddCanvasPathPointer, GddCanvasPathTransformStart,
         GddCanvasRenderTarget, GddCanvasShape, GddCanvasShapePaint, GddCanvasToolReadyStatus,
         GddCanvasWorkingColorAction, GddCombineVec2Input, GddDocumentCanvasOutput, GddEllipseAxis,
@@ -1049,6 +1050,7 @@ pub(crate) struct GraphiteDocumentItem {
     scene_canvas: Option<SavedSceneCanvas>,
     canvas_working_colors: [graphite_core_types::Color; 2],
     canvas_shape_mode: GddCanvasShape,
+    canvas_shape_sides: Option<u32>,
     canvas_shape_paint: HashMap<GddCanvasShape, GddCanvasShapePaint>,
     canvas_render_mode: SavedSceneRenderMode,
     canvas_graph_fade: f64,
@@ -1186,7 +1188,7 @@ struct SavedSceneCanvas {
     fill_hover: Option<SavedSceneFillOverlay>,
     freehand_weight: Option<f64>,
     spline_weight: Option<f64>,
-    drawing_weight_form: Option<SavedDrawingWeightForm>,
+    drawing_option_form: Option<SavedDrawingOptionForm>,
     artwork_transform: Option<CanvasArtworkTransformForm>,
     artwork_nudge: Option<CanvasArtworkNudgeForm>,
     artwork_transform_pivot: ReferencePoint,
@@ -1212,7 +1214,7 @@ struct SavedFillColorsForm {
     error: Option<SharedString>,
 }
 
-struct SavedDrawingWeightForm {
+struct SavedDrawingOptionForm {
     tool: GddCanvasDrawingTool,
     input: Entity<Editor>,
     error: Option<SharedString>,
@@ -1559,16 +1561,15 @@ impl SavedSceneCanvas {
         }
     }
 
-    fn drawing_weight_tool(&self) -> Option<GddCanvasDrawingTool> {
+    fn drawing_option_tool(&self) -> Option<GddCanvasDrawingTool> {
         self.path_tool
             .as_ref()
             .filter(|tool| tool.drag.is_none())
             .and_then(|tool| tool.drawing_tool)
-            .filter(|tool| {
-                matches!(
-                    tool,
-                    GddCanvasDrawingTool::Freehand | GddCanvasDrawingTool::Spline
-                )
+            .filter(|tool| match tool {
+                GddCanvasDrawingTool::Freehand | GddCanvasDrawingTool::Spline => true,
+                GddCanvasDrawingTool::Shape(shape) => shape.has_side_count(),
+                GddCanvasDrawingTool::Pen => false,
             })
     }
 
@@ -1698,7 +1699,7 @@ impl SavedSceneCanvas {
         drop(self.take_path_anchor_drag(window.as_deref_mut(), cx));
         self.clear_fill_hover(window, cx);
         self.path_tool = None;
-        self.drawing_weight_form = None;
+        self.drawing_option_form = None;
         self.artwork_transform = None;
         self.artwork_nudge = None;
         self.fill_armed = false;
@@ -2927,6 +2928,7 @@ impl GraphiteDocumentItem {
             scene_canvas: None,
             canvas_working_colors: graphics_core::formats::gdd::DEFAULT_CANVAS_WORKING_COLORS,
             canvas_shape_mode: GddCanvasShape::Polygon,
+            canvas_shape_sides: None,
             canvas_shape_paint: HashMap::new(),
             canvas_render_mode: SavedSceneRenderMode::default(),
             canvas_graph_fade: 80.,
@@ -2984,7 +2986,7 @@ impl GraphiteDocumentItem {
             fill_hover: None,
             freehand_weight: None,
             spline_weight: None,
-            drawing_weight_form: None,
+            drawing_option_form: None,
             artwork_transform: None,
             artwork_nudge: None,
             artwork_transform_pivot: ReferencePoint::Center,
@@ -5881,6 +5883,7 @@ impl GraphiteDocumentItem {
             menu
         });
         div()
+            .occlude()
             .debug_selector(|| "GRAPHITE-GDD-CANVAS-SHAPE-MODE".into())
             .child(DropdownMenu::new(
                 "graphite-gdd-canvas-shape-mode",
@@ -6066,7 +6069,7 @@ impl GraphiteDocumentItem {
         cx.notify();
     }
 
-    fn toggle_scene_drawing_weight(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_scene_drawing_option(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(canvas) = self
             .scene_canvas
             .as_mut()
@@ -6074,22 +6077,29 @@ impl GraphiteDocumentItem {
         else {
             return;
         };
-        let Some(tool) = canvas.drawing_weight_tool() else {
+        let Some(tool) = canvas.drawing_option_tool() else {
             return;
         };
-        if canvas.drawing_weight_form.take().is_some() {
+        if canvas.drawing_option_form.take().is_some() {
             self.focus_handle.focus(window, cx);
         } else {
-            let weight = canvas
-                .drawing_weight(tool)
-                .unwrap_or(graphite_editor::consts::DEFAULT_STROKE_WIDTH);
+            let value = match tool {
+                GddCanvasDrawingTool::Shape(_) => self
+                    .canvas_shape_sides
+                    .unwrap_or(DEFAULT_DRAWING_SHAPE_SIDES)
+                    .to_string(),
+                _ => canvas
+                    .drawing_weight(tool)
+                    .unwrap_or(graphite_editor::consts::DEFAULT_STROKE_WIDTH)
+                    .to_string(),
+            };
             let input = cx.new(|cx| {
                 let mut editor = Editor::single_line(window, cx);
-                editor.set_text(weight.to_string(), window, cx);
+                editor.set_text(value, window, cx);
                 editor
             });
             input.focus_handle(cx).focus(window, cx);
-            canvas.drawing_weight_form = Some(SavedDrawingWeightForm {
+            canvas.drawing_option_form = Some(SavedDrawingOptionForm {
                 tool,
                 input,
                 error: None,
@@ -6098,7 +6108,7 @@ impl GraphiteDocumentItem {
         cx.notify();
     }
 
-    fn apply_scene_drawing_weight(
+    fn apply_scene_drawing_option(
         &mut self,
         input: EntityId,
         window: &mut Window,
@@ -6111,32 +6121,43 @@ impl GraphiteDocumentItem {
         else {
             return;
         };
-        let tool = canvas.drawing_weight_tool();
+        let tool = canvas.drawing_option_tool();
         let Some(form) = canvas
-            .drawing_weight_form
+            .drawing_option_form
             .as_mut()
             .filter(|form| Some(form.tool) == tool && form.input.entity_id() == input)
         else {
             return;
         };
-        let max = graphics_core::formats::gdd::MAX_DRAWING_STROKE_WEIGHT;
         let text = form.input.read(cx).text(cx);
-        if let Some(weight) = graphite_core_types::misc::parse_f64(text.trim())
-            .filter(|weight| (0. ..=max).contains(weight))
-        {
-            match form.tool {
-                GddCanvasDrawingTool::Freehand => canvas.freehand_weight = Some(weight),
-                GddCanvasDrawingTool::Spline => canvas.spline_weight = Some(weight),
-                GddCanvasDrawingTool::Pen | GddCanvasDrawingTool::Shape(_) => return,
+        let result = match form.tool {
+            GddCanvasDrawingTool::Shape(_) => text
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|sides| DRAWING_SHAPE_SIDES.contains(sides))
+                .map(|sides| self.canvas_shape_sides = Some(sides))
+                .ok_or(GddArchiveError::InvalidDrawingShapeSides),
+            GddCanvasDrawingTool::Freehand | GddCanvasDrawingTool::Spline => {
+                let max = graphics_core::formats::gdd::MAX_DRAWING_STROKE_WEIGHT;
+                let destination = if form.tool == GddCanvasDrawingTool::Freehand {
+                    &mut canvas.freehand_weight
+                } else {
+                    &mut canvas.spline_weight
+                };
+                graphite_core_types::misc::parse_f64(text.trim())
+                    .filter(|weight| (0. ..=max).contains(weight))
+                    .map(|weight| *destination = Some(weight))
+                    .ok_or(GddArchiveError::InvalidDrawingStrokeWeight)
             }
-            canvas.drawing_weight_form = None;
-            self.focus_handle.focus(window, cx);
-        } else {
-            form.error = Some(
-                GddArchiveError::InvalidDrawingStrokeWeight
-                    .to_string()
-                    .into(),
-            );
+            GddCanvasDrawingTool::Pen => return,
+        };
+        match result {
+            Ok(()) => {
+                canvas.drawing_option_form = None;
+                self.focus_handle.focus(window, cx);
+            }
+            Err(error) => form.error = Some(error.to_string().into()),
         }
         cx.notify();
     }
@@ -6200,15 +6221,16 @@ impl GraphiteDocumentItem {
             artwork.as_ref(),
             (viewport.logical_size(), viewport.scale),
             drawing_tool,
-            (
-                weight,
-                if matches!(drawing_tool, GddCanvasDrawingTool::Shape(_)) {
+            GddCanvasDrawingSettings {
+                stroke_weight: weight,
+                colors: if matches!(drawing_tool, GddCanvasDrawingTool::Shape(_)) {
                     self.canvas_working_colors
                 } else {
                     graphics_core::formats::gdd::DEFAULT_CANVAS_WORKING_COLORS
                 },
                 shape_paint,
-            ),
+                shape_sides: self.canvas_shape_sides.filter(|_| matches!(drawing_tool, GddCanvasDrawingTool::Shape(shape) if shape.has_side_count())),
+            },
             pointer,
         );
         let Some(tool) = self
@@ -9143,12 +9165,26 @@ impl GraphiteDocumentItem {
             })
     }
 
-    fn render_scene_drawing_weight(
+    fn render_scene_drawing_option(
         &self,
-        form: &SavedDrawingWeightForm,
+        form: &SavedDrawingOptionForm,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let input = form.input.entity_id();
+        let sides = matches!(form.tool, GddCanvasDrawingTool::Shape(_));
+        let (label, description, selector) = if sides {
+            (
+                "Sides",
+                "Shape side count",
+                "GRAPHITE-GDD-DRAWING-SIDES-INPUT",
+            )
+        } else {
+            (
+                "Stroke weight",
+                "Stroke weight in pixels",
+                "GRAPHITE-GDD-DRAWING-WEIGHT-INPUT",
+            )
+        };
         v_flex()
             .id("graphite-drawing-weight")
             .occlude()
@@ -9166,12 +9202,12 @@ impl GraphiteDocumentItem {
             .child(
                 h_flex()
                     .gap_2()
-                    .child(Label::new("Stroke weight").size(LabelSize::Small))
+                    .child(Label::new(label).size(LabelSize::Small))
                     .child(
                         div()
                             .id("graphite-drawing-weight-input")
-                            .debug_selector(|| "GRAPHITE-GDD-DRAWING-WEIGHT-INPUT".into())
-                            .aria_label("Stroke weight in pixels")
+                            .debug_selector(|| selector.into())
+                            .aria_label(description)
                             .flex_1()
                             .min_w_0()
                             .px_1()
@@ -9186,11 +9222,11 @@ impl GraphiteDocumentItem {
                                     }
                                     match event.keystroke.key.as_str() {
                                         "enter" => {
-                                            item.apply_scene_drawing_weight(input, window, cx);
+                                            item.apply_scene_drawing_option(input, window, cx);
                                             cx.stop_propagation();
                                         }
                                         "escape" => {
-                                            item.toggle_scene_drawing_weight(window, cx);
+                                            item.toggle_scene_drawing_option(window, cx);
                                             cx.stop_propagation();
                                         }
                                         _ => {}
@@ -9199,11 +9235,13 @@ impl GraphiteDocumentItem {
                             ))
                             .child(form.input.clone()),
                     )
-                    .child(Label::new("px").size(LabelSize::Small)),
+                    .when(!sides, |row| {
+                        row.child(Label::new("px").size(LabelSize::Small))
+                    }),
             )
             .child(
                 Button::new("graphite-drawing-weight-apply", "Apply").on_click(cx.listener(
-                    move |item, _, window, cx| item.apply_scene_drawing_weight(input, window, cx),
+                    move |item, _, window, cx| item.apply_scene_drawing_option(input, window, cx),
                 )),
             )
             .when_some(form.error.clone(), |view, error| {
@@ -10221,6 +10259,14 @@ canvas.resize_armed = !canvas.resize_armed;
                                 .child(self.render_scene_shape_mode(canvas, window, cx))
                         })
                         .when_some(active_shape, |controls, shape| controls.child(self.render_scene_shape_paint(canvas, shape, window, cx)))
+                        .when(active_shape.is_some_and(GddCanvasShape::has_side_count), |controls| controls.child(
+                            div().occlude().debug_selector(|| "GRAPHITE-GDD-CANVAS-DRAWING-SIDES".into())
+                                .child(Button::new("graphite-drawing-sides-control", "Sides")
+                                    .toggle_state(canvas.drawing_option_form.is_some())
+                                    .on_click(cx.listener(|item, _, window, cx| {
+                                        item.toggle_scene_drawing_option(window, cx);
+                                    }))),
+                        ))
                         .when(can_draw_path || line_active || rectangle_active || ellipse_active, |controls| {
                             controls.children([
                                 (GddCanvasShape::Line, "graphite-gdd-canvas-line-tool", "GRAPHITE-GDD-CANVAS-LINE-TOOL", "Line", line_active),
@@ -10306,12 +10352,12 @@ canvas.resize_armed = !canvas.resize_armed;
                                         item.toggle_scene_path_tool(Some(GddCanvasDrawingTool::Freehand), window, cx);
                                     }))),
                         ))
-                        .when(canvas.drawing_weight_tool().is_some(), |controls| controls.child(
+                        .when(canvas.drawing_option_tool().is_some_and(|tool| !matches!(tool, GddCanvasDrawingTool::Shape(_))), |controls| controls.child(
                             div().occlude().debug_selector(|| "GRAPHITE-GDD-CANVAS-DRAWING-WEIGHT".into())
                                 .child(Button::new("graphite-drawing-weight-control", "Stroke Weight")
-                                    .toggle_state(canvas.drawing_weight_form.is_some())
+                                    .toggle_state(canvas.drawing_option_form.is_some())
                                     .on_click(cx.listener(|item, _, window, cx| {
-                                        item.toggle_scene_drawing_weight(window, cx);
+                                        item.toggle_scene_drawing_option(window, cx);
                                     }))),
                         ))
                         .when(can_edit_path || path_active, |controls| controls.child(
@@ -10371,7 +10417,7 @@ canvas.resize_armed = !canvas.resize_armed;
                     .map(|form| self.render_scene_grid_options(form, cx)),
             )
             .children(canvas.brush_options_form.as_ref().map(|form| self.render_scene_brush_options(form, cx)))
-            .children(canvas.drawing_weight_form.as_ref().map(|form| self.render_scene_drawing_weight(form, cx)))
+            .children(canvas.drawing_option_form.as_ref().map(|form| self.render_scene_drawing_option(form, cx)))
             .children(canvas.artwork_transform.as_ref().map(|form| self.render_scene_artwork_transform(form, canvas.artwork_transform_pivot, window, cx)))
             .when_some(tool_status.filter(|status| !status.hints.is_empty()), |view, status| {
                 view.child(
@@ -14594,7 +14640,7 @@ canvas.resize_armed = !canvas.resize_armed;
         let field_focused = self
             .scene_canvas
             .as_ref()
-            .and_then(|canvas| canvas.drawing_weight_form.as_ref())
+            .and_then(|canvas| canvas.drawing_option_form.as_ref())
             .is_some_and(|form| editor_focused(&form.input))
             || self
                 .scene_canvas
@@ -18888,6 +18934,7 @@ impl Item for GraphiteDocumentItem {
             item.canvas_render_mode = self.canvas_render_mode.clone();
             item.canvas_graph_fade = self.canvas_graph_fade;
             item.canvas_shape_mode = self.canvas_shape_mode;
+            item.canvas_shape_sides = self.canvas_shape_sides;
             item.canvas_shape_paint = self.canvas_shape_paint.clone();
             item
         })))
@@ -37952,7 +37999,7 @@ mod tests {
             item.read_with(window, |item, cx| {
                 let canvas = item.scene_canvas.as_ref().expect("Canvas");
                 let form = canvas
-                    .drawing_weight_form
+                    .drawing_option_form
                     .as_ref()
                     .expect("Stroke weight editor");
                 assert!(form.error.is_some());
@@ -37963,7 +38010,7 @@ mod tests {
             item.read_with(window, |item, cx| {
                 let canvas = item.scene_canvas.as_ref().expect("Canvas");
                 assert_eq!(canvas.drawing_weight(drawing_tool), Some(weight));
-                assert!(canvas.drawing_weight_form.is_none());
+                assert!(canvas.drawing_option_form.is_none());
                 assert!(Arc::ptr_eq(&item.model.read(cx).revision, &revision));
                 assert!(!item.is_dirty(cx));
             });
@@ -38191,6 +38238,14 @@ mod tests {
 
     #[gpui::test]
     #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_r13_4_workspace_sets_and_retains_the_source_shape_side_count(
+        cx: &mut TestAppContext,
+    ) {
+        check_workspace_draws_shape(cx, GddCanvasShape::Star, None, Some(1000)).await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
     async fn at_gra_shape_011_2_workspace_retains_per_mode_shape_paint(cx: &mut TestAppContext) {
         check_workspace_draws_shape(
             cx,
@@ -38200,6 +38255,7 @@ mod tests {
                 stroke_enabled: Some(false),
                 colors_swapped: true,
             }),
+            None,
         )
         .await;
     }
@@ -38277,13 +38333,14 @@ mod tests {
     }
 
     async fn check_workspace_draws_editable_shape(cx: &mut TestAppContext, shape: GddCanvasShape) {
-        check_workspace_draws_shape(cx, shape, None).await;
+        check_workspace_draws_shape(cx, shape, None, None).await;
     }
 
     async fn check_workspace_draws_shape(
         cx: &mut TestAppContext,
         shape: GddCanvasShape,
         shape_paint: Option<GddCanvasShapePaint>,
+        shape_sides: Option<u32>,
     ) {
         use graphite_core_types::{Color, NodeParameter};
         use graphite_document_graph_storage::NodeMetadataSource;
@@ -38449,6 +38506,44 @@ mod tests {
         window.simulate_keystrokes(key);
         paint(window);
         assert!(window.debug_bounds(selector).is_some());
+        if let Some(sides) = shape_sides {
+            click(window, "GRAPHITE-GDD-CANVAS-DRAWING-SIDES");
+            let enter_sides = |window: &mut gpui::VisualTestContext, value: &str| {
+                click(window, "GRAPHITE-GDD-DRAWING-SIDES-INPUT");
+                window.dispatch_action(editor::actions::SelectAll);
+                window.simulate_input(value);
+                window.simulate_keystrokes("enter");
+                paint(window);
+            };
+            enter_sides(window, "1001");
+            item.read_with(window, |item, _| {
+                let form = item
+                    .scene_canvas
+                    .as_ref()
+                    .and_then(|canvas| canvas.drawing_option_form.as_ref())
+                    .expect("active sides field");
+                assert!(form.error.is_some());
+                assert!(item.canvas_shape_sides.is_none());
+            });
+            assert_unchanged(window);
+            enter_sides(window, &sides.to_string());
+            click(window, "GRAPHITE-GDD-CANVAS-SHAPE-MODE");
+            click(window, "MENU_ITEM-Polygon");
+            click(window, "GRAPHITE-GDD-CANVAS-DRAWING-SIDES");
+            item.read_with(window, |item, cx| {
+                let canvas = item.scene_canvas.as_ref().expect("Canvas");
+                let form = canvas
+                    .drawing_option_form
+                    .as_ref()
+                    .expect("shared sides field");
+                assert_eq!(form.input.read(cx).text(cx), sides.to_string());
+            });
+            window.simulate_keystrokes("escape");
+            paint(window);
+            click(window, "GRAPHITE-GDD-CANVAS-SHAPE-MODE");
+            click(window, "MENU_ITEM-Star");
+            assert_unchanged(window);
+        }
         let begin = |window: &mut gpui::VisualTestContext| {
             window.simulate_mouse_down(
                 position(start),
@@ -38642,15 +38737,18 @@ mod tests {
                     *value
                 })
                 .collect();
+            let sides = shape_sides.unwrap_or(DEFAULT_DRAWING_SHAPE_SIDES);
             let vertices = match shape {
-                GddCanvasShape::Polygon => Some((regular_polygon::SidesInput::INDEX, 5)),
-                GddCanvasShape::Star => Some((star::SidesInput::INDEX, 10)),
+                GddCanvasShape::Polygon => {
+                    Some((regular_polygon::SidesInput::INDEX, sides as usize))
+                }
+                GddCanvasShape::Star => Some((star::SidesInput::INDEX, 2 * sides as usize)),
                 _ => None,
             };
             if let Some((sides_index, vertices)) = vertices {
                 assert_eq!(
                     node.inputs.get(sides_index).and_then(NodeInput::as_value),
-                    Some(&TaggedValue::Integer(5)),
+                    Some(&TaggedValue::Integer(i64::from(sides))),
                 );
                 let vector = document
                     .metadata()

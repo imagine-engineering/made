@@ -398,6 +398,8 @@ pub enum GddArchiveError {
     LockedCanvasFill,
     #[error("Enter a valid nonnegative stroke weight.")]
     InvalidDrawingStrokeWeight,
+    #[error("Enter a whole side count between 3 and 1000")]
+    InvalidDrawingShapeSides,
     #[error("The source Graphite Path tool could not initialize its native environment.")]
     SourcePathToolUnavailable,
     #[error("This Graphite Path point movement would produce invalid geometry.")]
@@ -1496,7 +1498,21 @@ pub struct GddCanvasShapePaint {
     pub colors_swapped: bool,
 }
 
+pub struct GddCanvasDrawingSettings {
+    pub stroke_weight: Option<f64>,
+    pub colors: [Color; 2],
+    pub shape_paint: GddCanvasShapePaint,
+    pub shape_sides: Option<u32>,
+}
+
+pub const DEFAULT_DRAWING_SHAPE_SIDES: u32 = 5;
+pub const DRAWING_SHAPE_SIDES: std::ops::RangeInclusive<u32> = 3..=1000;
+
 impl GddCanvasShape {
+    pub fn has_side_count(self) -> bool {
+        matches!(self, Self::Polygon | Self::Star)
+    }
+
     pub fn defaults_to_fill(self) -> bool {
         self.source_type().defaults_to_fill()
     }
@@ -9709,7 +9725,12 @@ impl InspectedGddV1 {
         selection: Option<&GddCanvasArtworkHit>,
         (viewport_size, viewport_scale): (DVec2, f64),
         tool: GddCanvasDrawingTool,
-        (stroke_weight, colors, shape_paint): (Option<f64>, [Color; 2], GddCanvasShapePaint),
+        GddCanvasDrawingSettings {
+            stroke_weight,
+            colors,
+            shape_paint,
+            shape_sides,
+        }: GddCanvasDrawingSettings,
         pointer: GddCanvasPathPointer,
     ) -> Result<GddCanvasDrawingGesture, GddArchiveError> {
         if !pointer.position.is_finite()
@@ -9851,8 +9872,14 @@ impl InspectedGddV1 {
             .set_selected_nodes(selected.iter().map(|layer| layer.to_node()).collect());
         gesture.shape.set_selected_layers(selected);
         gesture.dispatch(working_color, pointer)?;
-        if matches!(gesture.tool, SourceCanvasDrawingTool::Shape(..)) {
+        if let SourceCanvasDrawingTool::Shape(shape, _) = &gesture.tool {
+            if shape_sides.is_some_and(|sides| {
+                !shape.has_side_count() || !DRAWING_SHAPE_SIDES.contains(&sides)
+            }) {
+                return Err(GddArchiveError::InvalidDrawingShapeSides);
+            }
             let options = [
+                shape_sides.map(ShapeOptionsUpdate::Vertices),
                 shape_paint
                     .fill_enabled
                     .map(ShapeOptionsUpdate::FillEnabled),
@@ -20666,7 +20693,7 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
                 return None;
             };
             if !matches!(sides.as_value(), Some(TaggedValue::Integer(sides))
-                if (2..=(MAX_PREVIEW_VALUES / 2) as i64).contains(sides))
+                if (2..=i64::from(*DRAWING_SHAPE_SIDES.end())).contains(sides))
                 || ![*outer, *inner].into_iter().all(valid_saved_ellipse_radius)
             {
                 return None;
