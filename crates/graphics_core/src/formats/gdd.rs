@@ -1549,6 +1549,7 @@ pub struct GddCanvasDrawingSettings {
     pub arc_type: Option<ArcType>,
     pub arrow_dimensions: Option<GddCanvasArrowDimensions>,
     pub spiral_turns: Option<f64>,
+    pub spiral_type: Option<SpiralType>,
     pub grid_type: Option<ShapeGridType>,
 }
 
@@ -2359,7 +2360,22 @@ impl GddCanvasDrawingGesture {
             }) {
                 return Ok(None);
             }
-            if shape == GddCanvasShape::Grid && checked_saved_graphic_node(geometry).is_none() {
+            if shape == GddCanvasShape::Spiral
+                && geometry
+                    .input(spiral::SpiralTypeInput)
+                    .and_then(NodeInput::as_value)
+                    == Some(&TaggedValue::SpiralType(SpiralType::Logarithmic))
+                && geometry
+                    .input(spiral::OuterRadiusInput)
+                    .and_then(NodeInput::as_value)
+                    == Some(&TaggedValue::Number(LOGARITHMIC_SPIRAL_INNER_RADIUS))
+            {
+                // The source arc-length integral divides by growth, which is zero for equal radii.
+                return Ok(None);
+            }
+            if matches!(shape, GddCanvasShape::Grid | GddCanvasShape::Spiral)
+                && checked_saved_graphic_node(geometry).is_none()
+            {
                 return Err(GddArchiveError::InvalidCanvasShapeGeometry);
             }
         } else if self.inserted_points.is_empty() || self.inserted_segments.is_empty() {
@@ -10048,6 +10064,7 @@ impl InspectedGddV1 {
             arc_type,
             arrow_dimensions,
             spiral_turns,
+            spiral_type,
             grid_type,
         }: GddCanvasDrawingSettings,
         pointer: GddCanvasPathPointer,
@@ -10220,6 +10237,9 @@ impl InspectedGddV1 {
                     .then_some(ShapeOptionsUpdate::ShapeType(ShapeType::Spiral)),
                 shape_sides.map(ShapeOptionsUpdate::Vertices),
                 spiral_turns.map(ShapeOptionsUpdate::Turns),
+                spiral_type
+                    .filter(|_| *shape == GddCanvasShape::Spiral)
+                    .map(ShapeOptionsUpdate::SpiralType),
                 grid_type
                     .filter(|_| *shape == GddCanvasShape::Grid)
                     .map(ShapeOptionsUpdate::GridType),
@@ -18822,6 +18842,18 @@ fn valid_isometric_grid_coordinates(
     })
 }
 
+const LOGARITHMIC_SPIRAL_INNER_RADIUS: f64 = 0.1;
+
+fn valid_logarithmic_spiral_radius(radius: f64, turns: f64) -> bool {
+    if radius <= LOGARITHMIC_SPIRAL_INNER_RADIUS || !valid_saved_spiral_radius(radius) {
+        return false;
+    }
+    let exponent = (radius / LOGARITHMIC_SPIRAL_INNER_RADIUS).ln();
+    let growth = exponent / (turns * std::f64::consts::TAU);
+    let integral_scale = (LOGARITHMIC_SPIRAL_INNER_RADIUS / growth) * (1. + growth * growth).sqrt();
+    (integral_scale * exponent.exp()).is_finite()
+}
+
 fn valid_saved_spiral_radius(radius: f64) -> bool {
     // The Archimedean path uses squared radii in its arc-length integral. With a
     // zero inner radius, requiring normal growth also keeps its denominator nonzero.
@@ -20992,13 +21024,22 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
             )
         }
         DocumentNodeImplementation::ProtoNode(identifier) if identifier == &spiral::IDENTIFIER => {
+            let TaggedValue::SpiralType(spiral_mode) =
+                node.input(spiral::SpiralTypeInput)?.as_value()?
+            else {
+                return None;
+            };
+            let inner = match spiral_mode {
+                SpiralType::Archimedean => 0.,
+                SpiralType::Logarithmic => LOGARITHMIC_SPIRAL_INNER_RADIUS,
+            };
             let expected = [
                 (
                     spiral::SpiralTypeInput::INDEX,
-                    TaggedValue::SpiralType(SpiralType::Archimedean),
+                    TaggedValue::SpiralType(*spiral_mode),
                 ),
                 (spiral::StartAngleInput::INDEX, TaggedValue::Number(0.)),
-                (spiral::InnerRadiusInput::INDEX, TaggedValue::Number(0.)),
+                (spiral::InnerRadiusInput::INDEX, TaggedValue::Number(inner)),
                 (
                     spiral::AngularResolutionInput::INDEX,
                     TaggedValue::Number(90.),
@@ -21013,15 +21054,22 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
                 replacements.push((index, input));
             }
             let turns = node.input(spiral::TurnsInput)?;
-            if !matches!(turns.as_value(), Some(TaggedValue::Number(value)) if DRAWING_SPIRAL_TURNS.contains(value))
-            {
+            let TaggedValue::Number(turn_count) = turns.as_value()? else {
+                return None;
+            };
+            if !DRAWING_SPIRAL_TURNS.contains(turn_count) {
                 return None;
             }
             replacements.push((spiral::TurnsInput::INDEX, turns));
             let outer_radius = node.input(spiral::OuterRadiusInput)?;
-            if !matches!(outer_radius.as_value(), Some(TaggedValue::Number(radius))
-                if valid_saved_spiral_radius(*radius))
-            {
+            let TaggedValue::Number(radius) = outer_radius.as_value()? else {
+                return None;
+            };
+            let valid_radius = match spiral_mode {
+                SpiralType::Archimedean => valid_saved_spiral_radius(*radius),
+                SpiralType::Logarithmic => valid_logarithmic_spiral_radius(*radius, *turn_count),
+            };
+            if !valid_radius {
                 return None;
             }
             replacements.push((spiral::OuterRadiusInput::INDEX, outer_radius));

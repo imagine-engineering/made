@@ -69,7 +69,9 @@ use graphite_editor::messages::{
 };
 use graphite_graph_craft::document::value::{DAffine2, DVec2, RenderOutputType, UVec2};
 use graphite_resource::ResourceId;
-use graphite_std::vector::misc::{ArcType as ShapeArcType, GridType as ShapeGridType};
+use graphite_std::vector::misc::{
+    ArcType as ShapeArcType, GridType as ShapeGridType, SpiralType as ShapeSpiralType,
+};
 use graphite_std::{
     application_io::{ExportFormat as RenderFormat, RenderConfig},
     extract_xy::XY,
@@ -1061,6 +1063,7 @@ pub(crate) struct GraphiteDocumentItem {
     canvas_arc_type: ShapeArcType,
     canvas_arrow_dimensions: GddCanvasArrowDimensions,
     canvas_spiral_turns: f64,
+    canvas_spiral_type: ShapeSpiralType,
     canvas_grid_type: ShapeGridType,
     canvas_shape_paint: HashMap<GddCanvasShape, GddCanvasShapePaint>,
     canvas_render_mode: SavedSceneRenderMode,
@@ -2994,6 +2997,7 @@ impl GraphiteDocumentItem {
             canvas_arc_type: ShapeArcType::Open,
             canvas_arrow_dimensions: GddCanvasArrowDimensions::default(),
             canvas_spiral_turns: DEFAULT_DRAWING_SPIRAL_TURNS,
+            canvas_spiral_type: ShapeSpiralType::Archimedean,
             canvas_grid_type: ShapeGridType::Rectangular,
             canvas_shape_paint: HashMap::new(),
             canvas_render_mode: SavedSceneRenderMode::default(),
@@ -5958,6 +5962,64 @@ impl GraphiteDocumentItem {
             ))
     }
 
+    fn render_scene_spiral_type(
+        &self,
+        canvas: &SavedSceneCanvas,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let item = cx.weak_entity();
+        let menu = ContextMenu::build(window, cx, |mut menu, _, _| {
+            for (spiral_type, label) in [
+                (ShapeSpiralType::Archimedean, "Archimedean"),
+                (ShapeSpiralType::Logarithmic, "Logarithmic"),
+            ] {
+                let item = item.clone();
+                let instance = canvas.instance.clone();
+                let revision = canvas.revision.clone();
+                menu = menu.toggleable_entry(
+                    label,
+                    self.canvas_spiral_type == spiral_type,
+                    IconPosition::Start,
+                    None,
+                    move |window, cx| {
+                        if let Err(error) = item.update(cx, |item, cx| {
+                            let active = item.scene_canvas.as_ref().is_some_and(|canvas| {
+                                Arc::ptr_eq(&instance, &canvas.instance)
+                                    && Arc::ptr_eq(&revision, &canvas.revision)
+                                    && canvas.path_tool.as_ref().is_some_and(|tool| {
+                                        tool.drawing_tool
+                                            == Some(GddCanvasDrawingTool::Shape(
+                                                GddCanvasShape::Spiral,
+                                            ))
+                                            && tool.drag.is_none()
+                                    })
+                            });
+                            if active && item.scene_vector_document(cx).is_some() {
+                                item.canvas_spiral_type = spiral_type;
+                                item.focus_handle.focus(window, cx);
+                                cx.notify();
+                            }
+                        }) {
+                            log::debug!(
+                                "Graphite Canvas closed before editing Spiral Type: {error:#}"
+                            );
+                        }
+                    },
+                );
+            }
+            menu
+        });
+        div()
+            .occlude()
+            .debug_selector(|| "GRAPHITE-GDD-CANVAS-SPIRAL-TYPE".into())
+            .child(DropdownMenu::new(
+                "graphite-gdd-canvas-spiral-type",
+                "Spiral Type",
+                menu,
+            ))
+    }
+
     fn render_scene_grid_type(
         &self,
         canvas: &SavedSceneCanvas,
@@ -6553,6 +6615,8 @@ impl GraphiteDocumentItem {
                     .then_some(self.canvas_arrow_dimensions),
                 spiral_turns: matches!(drawing_tool, GddCanvasDrawingTool::Shape(GddCanvasShape::Spiral))
                     .then_some(self.canvas_spiral_turns),
+                spiral_type: matches!(drawing_tool, GddCanvasDrawingTool::Shape(GddCanvasShape::Spiral))
+                    .then_some(self.canvas_spiral_type),
                 grid_type: matches!(drawing_tool, GddCanvasDrawingTool::Shape(GddCanvasShape::Grid))
                     .then_some(self.canvas_grid_type),
             },
@@ -10622,7 +10686,8 @@ canvas.resize_armed = !canvas.resize_armed;
                             controls.child(self.render_scene_grid_type(canvas, cx))
                         })
                         .when(active_shape == Some(GddCanvasShape::Spiral), |controls| {
-                            controls.child(
+                            controls.child(self.render_scene_spiral_type(canvas, window, cx))
+                                .child(
                                 div().occlude().debug_selector(|| "GRAPHITE-GDD-SPIRAL-TURNS".into()).child(
                                     Button::new("graphite-drawing-spiral-turns", "Turns")
                                         .toggle_state(canvas.drawing_option_form.as_ref().is_some_and(|form| form.option == DrawingOption::SpiralTurns))
@@ -19481,6 +19546,7 @@ impl Item for GraphiteDocumentItem {
             item.canvas_shape_mode = self.canvas_shape_mode;
             item.canvas_shape_sides = self.canvas_shape_sides;
             item.canvas_spiral_turns = self.canvas_spiral_turns;
+            item.canvas_spiral_type = self.canvas_spiral_type;
             item.canvas_grid_type = self.canvas_grid_type;
             item.canvas_shape_paint = self.canvas_shape_paint.clone();
             item
@@ -38836,6 +38902,7 @@ mod tests {
         arc_type: Option<ShapeArcType>,
         arrow_dimensions: Option<GddCanvasArrowDimensions>,
         spiral_turns: bool,
+        logarithmic_spiral: bool,
         grid_drawing: Option<IsometricGridFixture>,
     }
 
@@ -38984,6 +39051,20 @@ mod tests {
 
     #[gpui::test]
     #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_r13_7_workspace_draws_and_reopens_a_logarithmic_spiral(cx: &mut TestAppContext) {
+        check_workspace_draws_shape(
+            cx,
+            GddCanvasShape::Spiral,
+            ShapeDrawingFixture {
+                logarithmic_spiral: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
     async fn at_gra_shape_005_2_workspace_draws_and_reopens_an_editable_spiral(
         cx: &mut TestAppContext,
     ) {
@@ -39089,6 +39170,7 @@ mod tests {
             arc_type,
             arrow_dimensions,
             spiral_turns,
+            logarithmic_spiral,
             grid_drawing,
         }: ShapeDrawingFixture,
     ) {
@@ -39383,6 +39465,33 @@ mod tests {
             assert_eq!(turns(window), 7.5);
             assert_unchanged(window);
         }
+        if logarithmic_spiral {
+            click(window, "GRAPHITE-GDD-CANVAS-SPIRAL-TYPE");
+            click(window, "MENU_ITEM-Logarithmic");
+            assert_eq!(
+                item.read_with(window, |item, _| item.canvas_spiral_type),
+                ShapeSpiralType::Logarithmic
+            );
+            window.simulate_keystrokes("m");
+            paint(window);
+            assert!(
+                window
+                    .debug_bounds("GRAPHITE-GDD-CANVAS-SPIRAL-TYPE")
+                    .is_none()
+            );
+            window.simulate_keystrokes("y");
+            paint(window);
+            assert!(
+                window
+                    .debug_bounds("GRAPHITE-GDD-CANVAS-SPIRAL-TYPE")
+                    .is_some()
+            );
+            assert_eq!(
+                item.read_with(window, |item, _| item.canvas_spiral_type),
+                ShapeSpiralType::Logarithmic
+            );
+            assert_unchanged(window);
+        }
         if grid_drawing.is_some() {
             click(window, "GRAPHITE-GDD-GRID-ISOMETRIC");
             assert_eq!(
@@ -39607,6 +39716,10 @@ mod tests {
             DEFAULT_DRAWING_SPIRAL_TURNS
         };
         let delta = finish - start;
+        let spiral_radius = DVec2::new(37., 21.).length();
+        let logarithmic_inner: f64 = 0.1;
+        let logarithmic_witness = logarithmic_inner
+            * (spiral_radius / logarithmic_inner).powf(4. / expected_spiral_turns);
         let shape_origin = match shape {
             GddCanvasShape::Circle => start + delta.signum() * delta.abs().max_element() / 2.,
             GddCanvasShape::Spiral
@@ -39618,6 +39731,9 @@ mod tests {
         let hit_point = match shape {
             GddCanvasShape::Arc if arc_type == Some(ArcType::PieSlice) => {
                 shape_origin - DVec2::new(delta.x.abs() / 4., 0.)
+            }
+            GddCanvasShape::Spiral if logarithmic_spiral => {
+                start + DVec2::new(logarithmic_witness * delta.length() / spiral_radius, 0.)
             }
             GddCanvasShape::Spiral => {
                 start + DVec2::new(delta.length() / expected_spiral_turns, 0.)
@@ -39695,11 +39811,15 @@ mod tests {
                     vec![
                         (spiral::TurnsInput::INDEX, expected_spiral_turns),
                         (spiral::StartAngleInput::INDEX, 0.),
-                        (spiral::InnerRadiusInput::INDEX, 0.),
                         (
-                            spiral::OuterRadiusInput::INDEX,
-                            DVec2::new(37., 21.).length(),
+                            spiral::InnerRadiusInput::INDEX,
+                            if logarithmic_spiral {
+                                logarithmic_inner
+                            } else {
+                                0.
+                            },
                         ),
+                        (spiral::OuterRadiusInput::INDEX, spiral_radius),
                         (spiral::AngularResolutionInput::INDEX, 90.),
                     ],
                 ),
@@ -39812,7 +39932,11 @@ mod tests {
                 assert_eq!(
                     node.input(spiral::SpiralTypeInput)
                         .and_then(NodeInput::as_value),
-                    Some(&TaggedValue::SpiralType(SpiralType::Archimedean)),
+                    Some(&TaggedValue::SpiralType(if logarithmic_spiral {
+                        SpiralType::Logarithmic
+                    } else {
+                        SpiralType::Archimedean
+                    })),
                 );
                 let vector = document
                     .metadata()
@@ -39822,6 +39946,17 @@ mod tests {
                 let segments = if spiral_turns { 34 } else { 20 };
                 assert_eq!(vector.point_domain.ids().len(), segments + 1);
                 assert_eq!(vector.segment_domain.ids().len(), segments);
+                if logarithmic_spiral {
+                    assert!(
+                        vector
+                            .point_domain
+                            .positions()
+                            .get(16)
+                            .is_some_and(|point| {
+                                point.abs_diff_eq(DVec2::new(logarithmic_witness, 0.), 1e-3)
+                            })
+                    );
+                }
             }
             if shape == GddCanvasShape::Grid {
                 let expected_type = if grid_drawing.is_some() {
