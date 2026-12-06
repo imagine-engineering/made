@@ -6374,21 +6374,28 @@ impl GraphiteDocumentItem {
             .path_tool
             .as_ref()
             .and_then(|tool| tool.drag.as_ref())
-            && matches!(&drag.target, CanvasPathTarget::Drawing(gesture) if gesture.awaits_confirmation())
         {
-            if drag.pane != pane {
-                return self.cancel_scene_path_anchor(window, cx);
+            // The modal transform confirms on a Canvas press or Enter. A global release
+            // can belong to a toolbar button that needs to cancel the draft instead.
+            if drag.target.is_transform() {
+                return false;
             }
-            let motion = drag.target.motion(
-                logical_vector(event.position - pane.origin) - drag.start,
-                event.modifiers,
-            );
-            return self.step_scene_click_drawing(
-                motion,
-                GddCanvasPathDrawingGesture::release,
-                window,
-                cx,
-            );
+            if matches!(&drag.target, CanvasPathTarget::Drawing(gesture) if gesture.awaits_confirmation())
+            {
+                if drag.pane != pane {
+                    return self.cancel_scene_path_anchor(window, cx);
+                }
+                let motion = drag.target.motion(
+                    logical_vector(event.position - pane.origin) - drag.start,
+                    event.modifiers,
+                );
+                return self.step_scene_click_drawing(
+                    motion,
+                    GddCanvasPathDrawingGesture::release,
+                    window,
+                    cx,
+                );
+            }
         }
         let Some(drag) = canvas.take_path_anchor_drag(Some(window), cx) else {
             return false;
@@ -6415,9 +6422,7 @@ impl GraphiteDocumentItem {
                 CanvasPathTarget::Handle { gesture, .. } => gesture
                     .finish(motion.pointer_at(drag.start))
                     .map(|edit| edit.map(|edit| CanvasPathEdit::Handle(Box::new(edit)))),
-                CanvasPathTarget::Transform(gesture) => gesture
-                    .finish()
-                    .map(|edit| edit.map(|edit| CanvasPathEdit::Path(Box::new(edit)))),
+                CanvasPathTarget::Transform(_) => Ok(None),
                 CanvasPathTarget::Drawing(gesture) => {
                     let edit = gesture.finish(motion.pointer_at(drag.start));
                     self.stage_scene_drawing_edit(archive, revision, edit, window, cx);
@@ -37149,7 +37154,10 @@ mod tests {
     ) {
         check_native_path_topology_edit(
             cx,
-            NativePathTopologyTest::Transform(ReferencePoint::None),
+            NativePathTopologyTest::Transform {
+                reference: ReferencePoint::None,
+                cancel_on_tool_switch: false,
+            },
         )
         .await;
     }
@@ -37161,7 +37169,25 @@ mod tests {
     ) {
         check_native_path_topology_edit(
             cx,
-            NativePathTopologyTest::Transform(ReferencePoint::TopLeft),
+            NativePathTopologyTest::Transform {
+                reference: ReferencePoint::TopLeft,
+                cancel_on_tool_switch: false,
+            },
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_xform_009_2_workspace_cancels_transforms_when_switching_tools(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_path_topology_edit(
+            cx,
+            NativePathTopologyTest::Transform {
+                reference: ReferencePoint::None,
+                cancel_on_tool_switch: true,
+            },
         )
         .await;
     }
@@ -39602,7 +39628,10 @@ mod tests {
         Cut,
         Paste,
         Slide,
-        Transform(ReferencePoint),
+        Transform {
+            reference: ReferencePoint,
+            cancel_on_tool_switch: bool,
+        },
         Coordinate(XY),
         Nudge,
         Break,
@@ -39935,7 +39964,7 @@ mod tests {
             }
         }
         let edit_count = match edit {
-            NativePathTopologyTest::Transform(_) => 3,
+            NativePathTopologyTest::Transform { .. } => 3,
             NativePathTopologyTest::Nudge => 2,
             _ => 1,
         };
@@ -40412,24 +40441,32 @@ mod tests {
                 }
             }
             slid
-        } else if let NativePathTopologyTest::Transform(reference) = edit {
+        } else if let NativePathTopologyTest::Transform {
+            reference,
+            cancel_on_tool_switch,
+        } = edit
+        {
             let pivot_control = "GRAPHITE-GDD-PATH-PIVOT";
             assert!(window.debug_bounds(pivot_control).is_none());
-            choose_point(window, *endpoint);
-            assert!(window.debug_bounds(pivot_control).is_none());
-            let second = anchor_position(window, *joining);
             let window_point = |position: DVec2| {
                 pane.origin + gpui::point(px(position.x as f32), px(position.y as f32))
             };
-            click_graph_point(
-                window,
-                window_point(second),
-                gpui::MouseButton::Left,
-                gpui::Modifiers {
-                    shift: true,
-                    ..Default::default()
-                },
-            );
+            let select_anchors = |window: &mut gpui::VisualTestContext| {
+                choose_point(window, *endpoint);
+                assert!(window.debug_bounds(pivot_control).is_none());
+                let second = anchor_position(window, *joining);
+                click_graph_point(
+                    window,
+                    window_point(second),
+                    gpui::MouseButton::Left,
+                    gpui::Modifiers {
+                        shift: true,
+                        ..Default::default()
+                    },
+                );
+                second
+            };
+            let second = select_anchors(window);
             if reference == ReferencePoint::TopLeft {
                 click(window, pivot_control);
                 click(window, "MENU_ITEM-Top Left");
@@ -40530,6 +40567,28 @@ mod tests {
                         "{key}: {actual:?} != {expected:?}"
                     );
                 }
+                if cancel_on_tool_switch {
+                    click(window, "GRAPHITE-GDD-CANVAS-SELECT-TOOL");
+                    window.run_until_parked();
+                    paint(window);
+                    item.read_with(window, |item, cx| {
+                        let canvas = item.scene_canvas.as_ref().expect("Canvas");
+                        assert!(canvas.select_tool_active());
+                        assert!(canvas.path_tool.is_none());
+                        assert!(item.copy_task.is_none());
+                        let model = item.model.read(cx);
+                        assert!(Arc::ptr_eq(&model.revision, &baseline.0));
+                        assert_eq!(
+                            model.gdd_contents().expect("source archive").history_len(),
+                            baseline.1
+                        );
+                        assert!(!item.is_dirty(cx));
+                    });
+                    click(window, "GRAPHITE-GDD-CANVAS-PATH-POINTS");
+                    assert_eq!(saved_vector(window), before);
+                    select_anchors(window);
+                    continue;
+                }
                 if key == "r" {
                     pick(window, finish);
                 } else {
@@ -40554,6 +40613,47 @@ mod tests {
                         "{key}: {actual:?} != {expected:?}"
                     );
                 }
+            }
+            if cancel_on_tool_switch {
+                click(window, "GRAPHITE-GDD-CANVAS-SELECT-TOOL");
+                for (key, value) in [("r", "37"), ("s", "1.25")] {
+                    window.simulate_keystrokes(key);
+                    paint(window);
+                    assert!(
+                        window
+                            .debug_bounds("GRAPHITE-GDD-ARTWORK-TRANSFORM-VALUE")
+                            .is_some()
+                    );
+                    window.simulate_input(value);
+                    click(window, "GRAPHITE-GDD-CANVAS-FILL-TOOL");
+                    window.run_until_parked();
+                    paint(window);
+                    assert!(
+                        window
+                            .debug_bounds("GRAPHITE-GDD-ARTWORK-TRANSFORM-VALUE")
+                            .is_none()
+                    );
+                    item.read_with(window, |item, cx| {
+                        let canvas = item.scene_canvas.as_ref().expect("Canvas");
+                        assert!(canvas.fill_armed);
+                        assert!(canvas.artwork_transform.is_none());
+                        let model = item.model.read(cx);
+                        assert!(Arc::ptr_eq(&model.revision, &baseline.0));
+                        assert_eq!(
+                            model.gdd_contents().expect("source archive").history_len(),
+                            baseline.1
+                        );
+                        assert!(!item.is_dirty(cx));
+                    });
+                    click(window, "GRAPHITE-GDD-CANVAS-SELECT-TOOL");
+                }
+                click(window, "GRAPHITE-GDD-CANVAS-PATH-POINTS");
+                assert_eq!(saved_vector(window), before);
+                assert_eq!(
+                    filesystem.load_bytes(&source).await.expect("original ZIP"),
+                    original.as_ref()
+                );
+                return;
             }
             assert_ne!(
                 initial,
