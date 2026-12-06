@@ -1790,6 +1790,30 @@ enum SavedArtboardStackEdit {
     Wrap { place_at_origin: bool },
 }
 
+fn canvas_nudge_delta(event: &gpui::KeyDownEvent) -> Option<DVec2> {
+    use graphite_editor::consts::{BIG_NUDGE_AMOUNT, NUDGE_AMOUNT};
+
+    let modifiers = event.keystroke.modifiers;
+    if modifiers.alt || modifiers.control || modifiers.platform || modifiers.function {
+        return None;
+    }
+    let direction = match event.keystroke.key.as_str() {
+        "left" => -DVec2::X,
+        "right" => DVec2::X,
+        "up" => -DVec2::Y,
+        "down" => DVec2::Y,
+        _ => return None,
+    };
+    Some(
+        direction
+            * if modifiers.shift {
+                BIG_NUDGE_AMOUNT
+            } else {
+                NUDGE_AMOUNT
+            },
+    )
+}
+
 enum SavedSceneFrame {
     Empty,
     Blank,
@@ -5281,7 +5305,7 @@ impl GraphiteDocumentItem {
 
     fn scene_gradient_selection(&self, canvas: &SavedSceneCanvas) -> Option<StorageNodeId> {
         canvas.gradient_layer.or_else(|| {
-            self.scene_fill_selection(&canvas.revision)
+            self.scene_layer_selection(&canvas.revision)
                 .first()
                 .map(GddGraphNode::storage_id)
         })
@@ -5629,7 +5653,7 @@ impl GraphiteDocumentItem {
         false
     }
 
-    fn scene_fill_selection(&self, revision: &Arc<()>) -> Vec<GddGraphNode> {
+    fn scene_layer_selection(&self, revision: &Arc<()>) -> Vec<GddGraphNode> {
         match &self.node_copy {
             NodeCopyPanel::Ready(form) if Arc::ptr_eq(&form.revision, revision) => {
                 form.selected_layer_nodes().unwrap_or_default()
@@ -5684,7 +5708,7 @@ impl GraphiteDocumentItem {
                 context.clone(),
                 pointer,
                 self.canvas_working_colors,
-                &self.scene_fill_selection(&canvas.revision),
+                &self.scene_layer_selection(&canvas.revision),
             )?;
             Ok(CanvasFillOverlay::decode(context)?.map(|pattern| (pattern, target)))
         };
@@ -5747,7 +5771,7 @@ impl GraphiteDocumentItem {
                 modifiers: event.modifiers,
             }
             .pointer_at(logical_vector(event.position - pane.origin));
-            let selection = self.scene_fill_selection(&canvas.revision);
+            let selection = self.scene_layer_selection(&canvas.revision);
             let edit = archive.prepare_canvas_fill(
                 document,
                 (viewport.logical_size(), viewport.scale),
@@ -6973,26 +6997,81 @@ impl GraphiteDocumentItem {
         }
     }
 
+    fn nudge_scene_artwork(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.focus_handle.is_focused(window) || self.copy_task.is_some() {
+            return false;
+        }
+        let Some(delta) = canvas_nudge_delta(event) else {
+            return false;
+        };
+        let Some((_, document)) = self.scene_vector_document(cx) else {
+            return false;
+        };
+        let Some(canvas) = self
+            .scene_canvas
+            .as_ref()
+            .filter(|canvas| canvas.select_tool_active())
+        else {
+            return false;
+        };
+        let Some(navigation) = canvas.navigation else {
+            return false;
+        };
+        let mut selection = self.scene_layer_selection(&canvas.revision);
+        if selection.is_empty()
+            && let NodeCopyPanel::Ready(form) = &self.node_copy
+            && Arc::ptr_eq(&form.revision, &canvas.revision)
+            && form.pending_canvas_source.is_none()
+            && let Some(node) = form.selected_node()
+            && node.is_document_layer(document)
+        {
+            selection.push(node.clone());
+        }
+        if selection.is_empty()
+            || selection
+                .iter()
+                .any(|node| node.artboard_geometry().is_some())
+        {
+            return false;
+        }
+        let revision = canvas.revision.clone();
+        let Some(snapshot) = self.model.read(cx).gdd_contents().cloned() else {
+            return false;
+        };
+        self.stage_working_layer_snapshot(
+            revision,
+            async move {
+                snapshot
+                    .nudge_canvas_artwork_in_copy(
+                        &selection,
+                        delta,
+                        navigation.camera.tilt(),
+                        ARCHIVE_BUDGET,
+                    )
+                    .await
+            },
+            window,
+            cx,
+        );
+        true
+    }
+
     fn nudge_scene_path(
         &mut self,
         event: &gpui::KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        use graphite_editor::consts::{BIG_NUDGE_AMOUNT, NUDGE_AMOUNT};
         if !self.focus_handle.is_focused(window) {
             return false;
         }
-        let modifiers = event.keystroke.modifiers;
-        if modifiers.alt || modifiers.control || modifiers.platform || modifiers.function {
+        let Some(delta) = canvas_nudge_delta(event) else {
             return false;
-        }
-        let direction = match event.keystroke.key.as_str() {
-            "left" => -DVec2::X,
-            "right" => DVec2::X,
-            "up" => -DVec2::Y,
-            "down" => DVec2::Y,
-            _ => return false,
         };
         let Some(tool) = self
             .scene_canvas
@@ -7007,17 +7086,7 @@ impl GraphiteDocumentItem {
         let Some((archive, document, artwork)) = self.scene_path_context(cx) else {
             return false;
         };
-        let amount = if modifiers.shift {
-            BIG_NUDGE_AMOUNT
-        } else {
-            NUDGE_AMOUNT
-        };
-        let edit = archive.prepare_canvas_path_nudge(
-            document,
-            &artwork,
-            &tool.selected,
-            direction * amount,
-        );
+        let edit = archive.prepare_canvas_path_nudge(document, &artwork, &tool.selected, delta);
         let model = self.model.read(cx);
         let Some(archive) = model.gdd_contents().cloned() else {
             return false;
@@ -17709,6 +17778,7 @@ impl Render for GraphiteDocumentItem {
             .on_key_down(cx.listener(|item, event: &gpui::KeyDownEvent, window, cx| {
                 if item.handle_scene_path_transform_key(event, window, cx)
                     || item.nudge_scene_path(event, window, cx)
+                    || item.nudge_scene_artwork(event, window, cx)
                 {
                     cx.stop_propagation();
                 }
@@ -44862,6 +44932,195 @@ mod tests {
         assert_eq!(
             filesystem.load_bytes(&source).await.expect("original ZIP"),
             original
+        );
+    }
+
+    #[gpui::test]
+    async fn at_gra_xform_001_2_workspace_nudges_selected_artwork(cx: &mut TestAppContext) {
+        use graphite_document_graph_storage::NodeMetadataSource;
+        use graphite_editor::messages::portfolio::document::utility_types::network_interface::storage_metadata::StorageMetadataView;
+
+        let SavedVectorFixture {
+            original,
+            origin,
+            rectangle_to_artboard,
+            ..
+        } = saved_vector_fixture_with_full_path(None, None, false).await;
+        let (workspace, window) = native_workspace(cx).await;
+        window.simulate_resize(gpui::size(px(1400.), px(1050.)));
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let source = PathBuf::from("/project/nudge-artwork.gdd.zip");
+        filesystem
+            .write(&source, &original)
+            .await
+            .expect("source ZIP");
+        let item = workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(source.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open F-VECTOR")
+            .downcast::<GraphiteDocumentItem>()
+            .expect("Graphite document");
+        paint(window);
+        click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+        window.simulate_keystrokes("right");
+        window.run_until_parked();
+        item.read_with(window, |item, cx| assert!(!item.is_dirty(cx)));
+        click(window, "GRAPHITE-GDD-CANVAS-BACK");
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+        click(window, "GRAPHITE-GDD-CANVAS-SELECT-TOOL");
+        let pane = window
+            .debug_bounds("GRAPHITE-GDD-DOCUMENT-CANVAS")
+            .expect("Canvas");
+        let centre = origin + rectangle_to_artboard.transform_point2(DVec2::ZERO);
+        let (position, layer, target, navigation, mode) = item.read_with(window, |item, cx| {
+            let canvas = item.scene_canvas.as_ref().expect("Canvas");
+            let target = canvas.target.expect("viewport");
+            let navigation = canvas.navigation.expect("camera");
+            let local = navigation
+                .document_to_pane(target.logical_size())
+                .transform_point2(centre);
+            let archive = item.model.read(cx).gdd_contents().expect("working archive");
+            let hit = archive
+                .hit_test_canvas_artwork(
+                    canvas
+                        .snapping_document
+                        .as_deref()
+                        .expect("source document"),
+                    local,
+                )
+                .expect("rectangular artwork");
+            (
+                pane.origin + gpui::point(px(local.x as f32), px(local.y as f32)),
+                *hit.layer_path().last().expect("saved layer"),
+                target,
+                navigation,
+                item.canvas_render_mode.clone(),
+            )
+        });
+        let inspect = |document: &DocumentMessageHandler| {
+            let interface = &document.network_interface;
+            let storage = StorageMetadataView::new(interface);
+            let layer = document
+                .metadata()
+                .all_layers()
+                .find(|candidate| storage.storage_node_id(&[], candidate.to_node()) == Some(layer))
+                .expect("same saved layer");
+            let metadata = document.metadata();
+            (
+                metadata
+                    .bounding_box_document(layer)
+                    .expect("rectangular artwork bounds"),
+                metadata.downstream_transform_to_document(layer),
+            )
+        };
+        let current = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, _| {
+                let canvas = item.scene_canvas.as_ref().expect("Canvas");
+                assert_eq!(canvas.navigation.expect("camera").camera, navigation.camera);
+                inspect(
+                    canvas
+                        .snapping_document
+                        .as_deref()
+                        .expect("source document"),
+                )
+            })
+        };
+        let (before, downstream) = current(window);
+        let document_delta = |delta| {
+            downstream.transform_vector2(DVec2::from_angle(-navigation.camera.tilt()).rotate(delta))
+        };
+        let check = |window: &gpui::VisualTestContext, delta: DVec2| {
+            let delta = document_delta(delta);
+            for (original, actual) in before.iter().zip(current(window).0) {
+                assert!(
+                    (*original + delta).abs_diff_eq(actual, 1e-6),
+                    "expected {delta:?}, got {actual:?} from {original:?}"
+                );
+            }
+        };
+        click_graph_point(
+            window,
+            position,
+            gpui::MouseButton::Left,
+            Default::default(),
+        );
+        check(window, DVec2::ZERO);
+        let revision = window.update(|window, cx| {
+            let item = item.read(cx);
+            let canvas = item.scene_canvas.as_ref().expect("Canvas");
+            assert!(
+                item.focus_handle.is_focused(window),
+                "Canvas focus after selecting artwork"
+            );
+            assert!(canvas.select_tool_active());
+            assert_eq!(
+                canvas
+                    .artwork_hit
+                    .as_ref()
+                    .and_then(|hit| hit.layer_path().last()),
+                Some(&layer)
+            );
+            item.model.read(cx).revision.clone()
+        });
+        window.simulate_keystrokes("right");
+        window.run_until_parked();
+        paint(window);
+        item.read_with(window, |item, cx| {
+            assert!(
+                !Arc::ptr_eq(&item.model.read(cx).revision, &revision),
+                "arrow did not apply an artwork edit: {:?}",
+                item.copy_feedback,
+            );
+        });
+        check(window, DVec2::X);
+        window.simulate_keystrokes("shift-down");
+        window.run_until_parked();
+        paint(window);
+        let combined = DVec2::new(1., 10.);
+        check(window, combined);
+        window.dispatch_action(editor::actions::Undo);
+        window.run_until_parked();
+        paint(window);
+        check(window, DVec2::X);
+        window.dispatch_action(editor::actions::Undo);
+        window.run_until_parked();
+        paint(window);
+        check(window, DVec2::ZERO);
+        for expected in [DVec2::X, combined] {
+            window.dispatch_action(editor::actions::Redo);
+            window.run_until_parked();
+            paint(window);
+            check(window, expected);
+        }
+        click(window, "GRAPHITE-GDD-CANVAS-BACK");
+        click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+        let destination = PathBuf::from("/project/nudged-artwork.gdd");
+        window.simulate_new_path_selection(|_| Some(destination.clone()));
+        window.run_until_parked();
+        let reopened = read_graphite_folder(filesystem.as_ref(), &destination)
+            .await
+            .expect("reopen moved artwork");
+        let output = reopened
+            .render_document_canvas(mode.target(target), Some(navigation.camera))
+            .await
+            .expect("reopen Canvas");
+        let (actual, _) = inspect(
+            output
+                .snapping_document
+                .as_deref()
+                .expect("saved source document"),
+        );
+        for (original, actual) in before.iter().zip(actual) {
+            assert!((*original + document_delta(combined)).abs_diff_eq(actual, 1e-6));
+        }
+        assert_eq!(
+            filesystem.load_bytes(&source).await.expect("original ZIP"),
+            original.as_ref()
         );
     }
 

@@ -3861,6 +3861,14 @@ impl GddGraphNode {
         }
     }
 
+    pub fn is_document_layer(&self, document: &DocumentMessageHandler) -> bool {
+        let storage = StorageMetadataView::new(&document.network_interface);
+        document
+            .metadata()
+            .all_layers()
+            .any(|layer| storage.storage_node_id(&[], layer.to_node()) == Some(self.storage_id()))
+    }
+
     pub fn can_preview_merge_thumbnail(&self) -> bool {
         self.can_preview_merge_thumbnail
     }
@@ -12803,6 +12811,94 @@ impl InspectedGddV1 {
                 apply_document_layer_commands(document, commands)?;
                 if *document.network_interface.document_network() == before {
                     return Err(GddArchiveError::UnchangedLayerStroke);
+                }
+                Ok(())
+            },
+            budget,
+        )
+        .await
+    }
+
+    pub async fn nudge_canvas_artwork_in_copy(
+        &self,
+        nodes: &[GddGraphNode],
+        delta: DVec2,
+        camera_tilt: f64,
+        budget: GddArchiveBudget,
+    ) -> Result<(Self, Vec<StorageNodeId>), GddArchiveError> {
+        use graphite_editor::messages::{input_mapper::utility_types::keyboard::Key, prelude::*};
+
+        if self.hot_log_len() != 0 {
+            return Err(GddArchiveError::PendingGraphEdits);
+        }
+        if !delta.is_finite() || delta == DVec2::ZERO || !camera_tilt.is_finite() {
+            return Err(GddArchiveError::UnsupportedRootLayerEdit);
+        }
+        let mut document = self.canvas_snapping_defaults();
+        document.network_interface = self.runtime_graph().await?.into_interface()?;
+        load_root_layer_structure(&mut document.network_interface)?;
+        let selection = self.validate_layer_order_selection(&document, nodes)?;
+        if selection
+            .iter()
+            .any(|id| document.network_interface.is_artboard(id, &[]))
+        {
+            return Err(GddArchiveError::UnsupportedRootLayerEdit);
+        }
+        document.document_ptz.set_tilt(camera_tilt);
+        document
+            .network_interface
+            .selected_nodes_mut(&[])
+            .ok_or(GddArchiveError::InvalidRootLayerGraph)?
+            .set_selected_nodes(selection);
+        self.finish_root_layer_edit(
+            &mut document,
+            |document| {
+                let mut commands = VecDeque::new();
+                plan_document_layer_command(
+                    document,
+                    DocumentMessage::NudgeSelectedLayers {
+                        delta_x: delta.x,
+                        delta_y: delta.y,
+                        resize: Key::Alt,
+                        resize_opposite: Key::Control,
+                    },
+                    &mut commands,
+                );
+                let mut moved = false;
+                for command in commands {
+                    match command {
+                        Message::Portfolio(PortfolioMessage::Document(
+                            DocumentMessage::GraphOperation(
+                                operation @ GraphOperationMessage::TransformChange {
+                                    transform,
+                                    transform_in: TransformIn::Local,
+                                    skip_rerender: false,
+                                    ..
+                                },
+                            ),
+                        )) if transform.is_finite() => {
+                            GraphOperationMessageHandler::default().process_message(
+                                operation,
+                                &mut VecDeque::new(),
+                                GraphOperationMessageContext {
+                                    network_interface: &mut document.network_interface,
+                                    collapsed: &mut document.collapsed,
+                                    node_graph: &mut document.node_graph_handler,
+                                },
+                            );
+                            moved = true;
+                        }
+                        Message::Portfolio(PortfolioMessage::Document(
+                            DocumentMessage::AddTransaction,
+                        ))
+                        | Message::Tool(ToolMessage::Select(
+                            SelectToolMessage::ShiftSelectedNodes { .. },
+                        )) => {}
+                        _ => return Err(GddArchiveError::UnsupportedRootLayerEdit),
+                    }
+                }
+                if !moved {
+                    return Err(GddArchiveError::UnchangedLayerStructure);
                 }
                 Ok(())
             },
