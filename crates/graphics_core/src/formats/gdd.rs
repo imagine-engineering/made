@@ -1,7 +1,7 @@
 use graphite_editor::messages::frontend::utility_types::MouseCursorIcon;
 use graphite_editor::messages::tool::common_functionality::{
+    gizmos::gizmo_manager::{GizmoManager, ShapeGizmoHandlers},
     gizmos::shape_gizmos::circle_arc_radius_handle::{RadiusHandle, RadiusHandleState},
-    shapes::{arc_shape::ArcGizmoHandler, shape_utility::ShapeGizmoHandler},
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
@@ -385,6 +385,8 @@ pub enum GddArchiveError {
     UnsupportedCanvasCircleRadius,
     #[error("The selected Arc does not support this handle edit")]
     UnsupportedCanvasArcGizmo,
+    #[error("This Spiral does not have editable Canvas handles")]
+    UnsupportedCanvasSpiralGizmo,
     #[error("The shape dimensions or transform are outside the Canvas limits.")]
     InvalidCanvasShapeGeometry,
     #[error("Select an editable Graphite Rectangle with literal dimensions.")]
@@ -1845,31 +1847,89 @@ const ARC_GIZMO_INPUTS: [usize; 3] = [
     arc::SweepAngleInput::INDEX,
 ];
 
+const SPIRAL_GIZMO_INPUTS: [usize; 3] = [
+    spiral::StartAngleInput::INDEX,
+    spiral::TurnsInput::INDEX,
+    spiral::OuterRadiusInput::INDEX,
+];
+
+#[derive(Clone, Copy)]
+enum CanvasShapeGizmo {
+    Arc,
+    Spiral,
+}
+
+impl CanvasShapeGizmo {
+    fn parameters(self, profile: SavedGraphicProfile) -> Option<[f64; 3]> {
+        match (self, profile) {
+            (Self::Arc, SavedGraphicProfile::Arc { parameters, .. }) => Some(parameters),
+            (
+                Self::Spiral,
+                SavedGraphicProfile::Spiral {
+                    start_angle,
+                    turns,
+                    outer_radius,
+                    ..
+                },
+            ) => Some([start_angle, turns, outer_radius]),
+            _ => None,
+        }
+    }
+
+    fn inputs(self) -> [usize; 3] {
+        match self {
+            Self::Arc => ARC_GIZMO_INPUTS,
+            Self::Spiral => SPIRAL_GIZMO_INPUTS,
+        }
+    }
+
+    fn accepts(self, inputs: [bool; 3]) -> bool {
+        match self {
+            Self::Arc => matches!(inputs, [true, false, false] | [false, true, true]),
+            Self::Spiral => matches!(inputs, [_, true, true]),
+        }
+    }
+
+    fn unavailable(self) -> GddArchiveError {
+        match self {
+            Self::Arc => GddArchiveError::UnsupportedCanvasArcGizmo,
+            Self::Spiral => GddArchiveError::UnsupportedCanvasSpiralGizmo,
+        }
+    }
+}
+
 #[derive(Clone)]
-pub struct GddCanvasArcGizmoEdit {
+pub struct GddCanvasShapeGizmoEdit {
+    kind: CanvasShapeGizmo,
     snapshot: Arc<()>,
     storage_id: StorageNodeId,
     previous: [f64; 3],
     parameters: [f64; 3],
 }
 
-impl GddCanvasArcGizmoEdit {
+impl GddCanvasShapeGizmoEdit {
     fn apply(
         &self,
         interface: &mut NodeNetworkInterface,
         generator: NodeId,
     ) -> Result<Vec<(usize, InputConnector, NodeInput)>, GddArchiveError> {
-        let Some((mut expected, SavedGraphicProfile::Arc { parameters, .. })) = interface
+        let Some((mut expected, profile)) = interface
             .document_node(&generator, &[])
             .and_then(checked_saved_graphic_node)
         else {
-            return Err(GddArchiveError::UnsupportedCanvasArcGizmo);
+            return Err(self.kind.unavailable());
         };
+        let parameters = self
+            .kind
+            .parameters(profile)
+            .ok_or_else(|| self.kind.unavailable())?;
         if parameters.map(f64::to_bits) != self.previous.map(f64::to_bits) {
             return Err(GddArchiveError::StaleGraphNode);
         }
         let mut changes = Vec::new();
-        for (index, (value, previous)) in ARC_GIZMO_INPUTS
+        for (index, (value, previous)) in self
+            .kind
+            .inputs()
             .into_iter()
             .zip(self.parameters.into_iter().zip(self.previous))
         {
@@ -1879,9 +1939,9 @@ impl GddCanvasArcGizmoEdit {
             let input = expected
                 .inputs
                 .get_mut(index)
-                .ok_or(GddArchiveError::UnsupportedCanvasArcGizmo)?;
+                .ok_or_else(|| self.kind.unavailable())?;
             if input.is_exposed() {
-                return Err(GddArchiveError::UnsupportedCanvasArcGizmo);
+                return Err(self.kind.unavailable());
             }
             *input = NodeInput::value(TaggedValue::Number(value), false);
             changes.push((
@@ -1891,7 +1951,7 @@ impl GddCanvasArcGizmoEdit {
             ));
         }
         if checked_saved_graphic_node(&expected).is_none() {
-            return Err(GddArchiveError::UnsupportedCanvasArcGizmo);
+            return Err(self.kind.unavailable());
         }
         for (_, connector, input) in &changes {
             interface.set_input(connector, input.clone(), &[]);
@@ -1903,33 +1963,35 @@ impl GddCanvasArcGizmoEdit {
     }
 }
 
-struct CanvasArcGizmoTarget {
+struct CanvasShapeGizmoTarget {
     layer: LayerNodeIdentifier,
     generator: NodeId,
     parameters: [f64; 3],
-    handler: ArcGizmoHandler,
+    handler: ShapeGizmoHandlers,
+    kind: CanvasShapeGizmo,
 }
 
-pub struct GddCanvasArcGizmoGesture {
+pub struct GddCanvasShapeGizmoGesture {
     document: Box<DocumentMessageHandler>,
-    handle: ArcGizmoHandler,
+    handle: ShapeGizmoHandlers,
     layer: LayerNodeIdentifier,
     generator: NodeId,
     start: DVec2,
     position: DVec2,
-    edit: GddCanvasArcGizmoEdit,
+    edit: GddCanvasShapeGizmoEdit,
 }
 
-impl GddCanvasArcGizmoGesture {
+impl GddCanvasShapeGizmoGesture {
     pub fn move_pointer(&mut self, pointer: GddCanvasPathPointer) -> Result<(), GddArchiveError> {
         if !pointer.position.is_finite() {
-            return Err(GddArchiveError::UnsupportedCanvasArcGizmo);
+            return Err(self.edit.kind.unavailable());
         }
         let mut input = InputPreprocessorMessageHandler::default();
         input.mouse.position = pointer.position;
         let mut responses = VecDeque::new();
         self.handle
             .handle_update(self.start, &self.document, &input, &mut responses);
+        self.position = pointer.position;
         if responses.is_empty() {
             return Ok(());
         }
@@ -1945,29 +2007,32 @@ impl GddCanvasArcGizmoGesture {
                         input,
                     },
                 ))) if !render => {
-                    let field = ARC_GIZMO_INPUTS
+                    let field = self
+                        .edit
+                        .kind
+                        .inputs()
                         .iter()
                         .position(|index| {
                             input_connector == InputConnector::node_at_index(self.generator, *index)
                         })
-                        .ok_or(GddArchiveError::UnsupportedCanvasArcGizmo)?;
+                        .ok_or_else(|| self.edit.kind.unavailable())?;
                     let (Some(seen), Some(parameter)) =
                         (inputs.get_mut(field), next.get_mut(field))
                     else {
-                        return Err(GddArchiveError::UnsupportedCanvasArcGizmo);
+                        return Err(self.edit.kind.unavailable());
                     };
                     let NodeInput::Value {
                         exposed: false,
                         tagged_value,
                     } = input
                     else {
-                        return Err(GddArchiveError::UnsupportedCanvasArcGizmo);
+                        return Err(self.edit.kind.unavailable());
                     };
                     let TaggedValue::Number(value) = *tagged_value else {
-                        return Err(GddArchiveError::UnsupportedCanvasArcGizmo);
+                        return Err(self.edit.kind.unavailable());
                     };
                     if *seen || !value.is_finite() {
-                        return Err(GddArchiveError::UnsupportedCanvasArcGizmo);
+                        return Err(self.edit.kind.unavailable());
                     }
                     *seen = true;
                     *parameter = value;
@@ -1975,20 +2040,19 @@ impl GddCanvasArcGizmoGesture {
                 Message::Portfolio(PortfolioMessage::Document(DocumentMessage::NodeGraph(
                     NodeGraphMessage::RunDocumentGraph,
                 ))) if !render => render = true,
-                _ => return Err(GddArchiveError::UnsupportedCanvasArcGizmo),
+                _ => return Err(self.edit.kind.unavailable()),
             }
         }
-        if !render || !matches!(inputs, [true, false, false] | [false, true, true]) {
-            return Err(GddArchiveError::UnsupportedCanvasArcGizmo);
+        if !render || !self.edit.kind.accepts(inputs) {
+            return Err(self.edit.kind.unavailable());
         }
-        let draft = GddCanvasArcGizmoEdit {
+        let draft = GddCanvasShapeGizmoEdit {
             previous: current,
             parameters: next,
             ..self.edit.clone()
         };
         draft.apply(&mut self.document.network_interface, self.generator)?;
         self.edit.parameters = next;
-        self.position = pointer.position;
         Ok(())
     }
 
@@ -2007,15 +2071,17 @@ impl GddCanvasArcGizmoGesture {
         );
         let cursor = self
             .handle
-            .mouse_cursor_icon()
+            .gizmo_cursor_icon()
             .unwrap_or(MouseCursorIcon::Crosshair);
-        let guides = (cursor == MouseCursorIcon::EWResize).then(|| {
-            GddCanvasShapeRadiusGuides::new(&self.document, self.layer, self.edit.parameters[0])
-        });
+        let guides = (matches!(self.edit.kind, CanvasShapeGizmo::Arc)
+            && cursor == MouseCursorIcon::EWResize)
+            .then(|| {
+                GddCanvasShapeRadiusGuides::new(&self.document, self.layer, self.edit.parameters[0])
+            });
         (cursor, guides)
     }
 
-    pub fn edit(&self) -> Option<GddCanvasArcGizmoEdit> {
+    pub fn edit(&self) -> Option<GddCanvasShapeGizmoEdit> {
         (self.edit.previous.map(f64::to_bits) != self.edit.parameters.map(f64::to_bits))
             .then(|| self.edit.clone())
     }
@@ -2023,7 +2089,7 @@ impl GddCanvasArcGizmoGesture {
     pub fn finish(
         mut self,
         pointer: GddCanvasPathPointer,
-    ) -> Result<Option<GddCanvasArcGizmoEdit>, GddArchiveError> {
+    ) -> Result<Option<GddCanvasShapeGizmoEdit>, GddArchiveError> {
         if self.position != pointer.position {
             self.move_pointer(pointer)?;
         }
@@ -3587,7 +3653,7 @@ enum DocumentCanvasDraft<'a> {
     PathEdit(&'a GddGraphNode, &'a GddCanvasPathEdit),
     DrawnLayer(&'a GddCanvasDrawnLayer),
     CircleRadius(&'a GddCanvasCircleRadiusEdit),
-    ArcGizmo(&'a GddCanvasArcGizmoEdit),
+    ShapeGizmo(&'a GddCanvasShapeGizmoEdit),
 }
 
 pub struct GddNetworkView {
@@ -8857,9 +8923,9 @@ impl InspectedGddV1 {
         .await
     }
 
-    pub async fn render_document_arc_gizmo_draft(
+    pub async fn render_document_shape_gizmo_draft(
         &self,
-        edit: &GddCanvasArcGizmoEdit,
+        edit: &GddCanvasShapeGizmoEdit,
         target: GddCanvasRenderTarget<'_>,
         camera: PTZ,
     ) -> Result<GddDocumentCanvasOutput, GddArchiveError> {
@@ -8869,7 +8935,7 @@ impl InspectedGddV1 {
         self.render_canvas(
             target,
             Some(camera),
-            Some(DocumentCanvasDraft::ArcGizmo(edit)),
+            Some(DocumentCanvasDraft::ShapeGizmo(edit)),
         )
         .await
     }
@@ -8898,7 +8964,7 @@ impl InspectedGddV1 {
                     | DocumentCanvasDraft::PathEdit(..)
                     | DocumentCanvasDraft::DrawnLayer(..)
                     | DocumentCanvasDraft::CircleRadius(..)
-                    | DocumentCanvasDraft::ArcGizmo(..)
+                    | DocumentCanvasDraft::ShapeGizmo(..)
             )
         );
         let graph = self.runtime_graph().await?;
@@ -8944,7 +9010,7 @@ impl InspectedGddV1 {
                 .map_err(|_| GddArchiveError::UnsupportedCanvasDrawingGesture)?
                 .clone();
         }
-        if let Some(DocumentCanvasDraft::ArcGizmo(edit)) = draft {
+        if let Some(DocumentCanvasDraft::ShapeGizmo(edit)) = draft {
             let generator = ids
                 .iter()
                 .find_map(|(node, storage)| (*storage == edit.storage_id).then_some(*node))
@@ -11641,6 +11707,12 @@ impl InspectedGddV1 {
             return Ok(None);
         };
         let interface = &document.network_interface;
+        if !matches!(
+            GizmoManager::detect_shape_handler(layer, document),
+            Some(ShapeGizmoHandlers::Circle(_))
+        ) {
+            return Ok(None);
+        }
         let Some(generator) = get_circle_id(layer, interface) else {
             return Ok(None);
         };
@@ -11732,31 +11804,43 @@ impl InspectedGddV1 {
         .await
     }
 
-    fn canvas_arc_gizmo_target(
+    fn canvas_shape_gizmo_target(
         &self,
         document: &DocumentMessageHandler,
         selection: &GddCanvasArtworkHit,
         pointer: GddCanvasPathPointer,
-    ) -> Result<Option<CanvasArcGizmoTarget>, GddArchiveError> {
-        use graphite_editor::messages::tool::common_functionality::graph_modification_utils::get_arc_id;
+    ) -> Result<Option<CanvasShapeGizmoTarget>, GddArchiveError> {
+        use graphite_editor::messages::tool::common_functionality::graph_modification_utils::{
+            get_arc_id, get_spiral_id,
+        };
 
         let layer = self.canvas_shape_gizmo_layer(document, selection)?;
         let Some(layer) = layer.filter(|_| pointer.position.is_finite()) else {
             return Ok(None);
         };
         let interface = &document.network_interface;
-        let Some(generator) = get_arc_id(layer, interface) else {
+        let Some(mut handler) = GizmoManager::detect_shape_handler(layer, document) else {
+            return Ok(None);
+        };
+        let (kind, generator) = match handler {
+            ShapeGizmoHandlers::Arc(_) => (CanvasShapeGizmo::Arc, get_arc_id(layer, interface)),
+            ShapeGizmoHandlers::Spiral(_) => {
+                (CanvasShapeGizmo::Spiral, get_spiral_id(layer, interface))
+            }
+            _ => return Ok(None),
+        };
+        let Some(generator) = generator else {
             return Ok(None);
         };
         let Some(node) = interface.document_node(&generator, &[]) else {
             return Ok(None);
         };
-        let Some((_, SavedGraphicProfile::Arc { parameters, .. })) =
-            checked_saved_graphic_node(node)
+        let Some(parameters) =
+            checked_saved_graphic_node(node).and_then(|(_, profile)| kind.parameters(profile))
         else {
             return Ok(None);
         };
-        if ARC_GIZMO_INPUTS.iter().any(|index| {
+        if kind.inputs().iter().any(|index| {
             !matches!(
                 node.inputs.get(*index),
                 Some(NodeInput::Value { exposed: false, .. }),
@@ -11764,17 +11848,17 @@ impl InspectedGddV1 {
         }) {
             return Ok(None);
         }
-        let mut handler = ArcGizmoHandler::default();
         handler.handle_state(layer, pointer.position, document, &mut VecDeque::new());
-        Ok(Some(CanvasArcGizmoTarget {
+        Ok(Some(CanvasShapeGizmoTarget {
             layer,
             generator,
             parameters,
             handler,
+            kind,
         }))
     }
 
-    pub fn canvas_arc_gizmo_hover(
+    pub fn canvas_shape_gizmo_hover(
         &self,
         document: &DocumentMessageHandler,
         selection: &GddCanvasArtworkHit,
@@ -11782,12 +11866,13 @@ impl InspectedGddV1 {
         context: &mut graphite_editor::messages::portfolio::document::overlays::utility_types::OverlayContext,
     ) -> Result<Option<(MouseCursorIcon, Option<GddCanvasShapeRadiusGuides>)>, GddArchiveError>
     {
-        let Some(CanvasArcGizmoTarget {
+        let Some(CanvasShapeGizmoTarget {
             layer,
             parameters,
             handler,
+            kind,
             ..
-        }) = self.canvas_arc_gizmo_target(document, selection, pointer)?
+        }) = self.canvas_shape_gizmo_target(document, selection, pointer)?
         else {
             return Ok(None);
         };
@@ -11802,25 +11887,26 @@ impl InspectedGddV1 {
             context,
         );
         let cursor = handler
-            .mouse_cursor_icon()
+            .gizmo_cursor_icon()
             .unwrap_or(MouseCursorIcon::Crosshair);
-        let guides = (cursor == MouseCursorIcon::EWResize)
+        let guides = (matches!(kind, CanvasShapeGizmo::Arc) && cursor == MouseCursorIcon::EWResize)
             .then(|| GddCanvasShapeRadiusGuides::new(document, layer, parameters[0]));
         Ok(Some((cursor, guides)))
     }
 
-    pub fn start_canvas_arc_gizmo(
+    pub fn start_canvas_shape_gizmo(
         &self,
         document: &DocumentMessageHandler,
         selection: &GddCanvasArtworkHit,
         pointer: GddCanvasPathPointer,
-    ) -> Result<Option<GddCanvasArcGizmoGesture>, GddArchiveError> {
-        let Some(CanvasArcGizmoTarget {
+    ) -> Result<Option<GddCanvasShapeGizmoGesture>, GddArchiveError> {
+        let Some(CanvasShapeGizmoTarget {
             layer,
             generator,
             parameters,
             handler: mut handle,
-        }) = self.canvas_arc_gizmo_target(document, selection, pointer)?
+            kind,
+        }) = self.canvas_shape_gizmo_target(document, selection, pointer)?
         else {
             return Ok(None);
         };
@@ -11830,15 +11916,16 @@ impl InspectedGddV1 {
         handle.handle_click();
         let storage_id = StorageMetadataView::new(&document.network_interface)
             .storage_node_id(&[], generator)
-            .ok_or(GddArchiveError::UnsupportedCanvasArcGizmo)?;
-        Ok(Some(GddCanvasArcGizmoGesture {
+            .ok_or_else(|| kind.unavailable())?;
+        Ok(Some(GddCanvasShapeGizmoGesture {
             document: detached_canvas_document(document)?,
             handle,
             layer,
             generator,
             start: pointer.position,
             position: pointer.position,
-            edit: GddCanvasArcGizmoEdit {
+            edit: GddCanvasShapeGizmoEdit {
+                kind,
                 snapshot: self.snapshot.clone(),
                 storage_id,
                 previous: parameters,
@@ -11847,9 +11934,9 @@ impl InspectedGddV1 {
         }))
     }
 
-    pub async fn set_canvas_arc_gizmo_in_copy(
+    pub async fn set_canvas_shape_gizmo_in_copy(
         &self,
-        edit: &GddCanvasArcGizmoEdit,
+        edit: &GddCanvasShapeGizmoEdit,
         budget: GddArchiveBudget,
     ) -> Result<Self, GddArchiveError> {
         if !Arc::ptr_eq(&self.snapshot, &edit.snapshot) {

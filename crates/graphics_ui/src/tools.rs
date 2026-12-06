@@ -4,10 +4,10 @@ use editor::Editor;
 use gpui::{App, AppContext as _, Entity, RenderImage, SharedString, Task, Window};
 use graphics_core::evaluate::BasicBrushStyle;
 use graphics_core::formats::gdd::{
-    GddCanvasArcGizmoGesture, GddCanvasArtworkTransform, GddCanvasCircleRadiusGesture,
-    GddCanvasDrawingGesture, GddCanvasDrawingTool, GddCanvasFillEdit, GddCanvasPathAnchor,
-    GddCanvasPathHandle, GddCanvasPathHandleGesture, GddCanvasPathHandleMarker,
-    GddCanvasPathPointer, GddCanvasPathTransformGesture, StorageNodeId,
+    GddCanvasArtworkTransform, GddCanvasCircleRadiusGesture, GddCanvasDrawingGesture,
+    GddCanvasDrawingTool, GddCanvasFillEdit, GddCanvasPathAnchor, GddCanvasPathHandle,
+    GddCanvasPathHandleGesture, GddCanvasPathHandleMarker, GddCanvasPathPointer,
+    GddCanvasPathTransformGesture, GddCanvasShapeGizmoGesture, StorageNodeId,
 };
 use graphite_core_types::Color;
 use graphite_editor::{
@@ -133,7 +133,7 @@ pub(crate) enum CanvasPathTarget {
     Transform(Box<GddCanvasPathTransformGesture>),
     Drawing(Box<GddCanvasDrawingGesture>),
     CircleRadius(Box<GddCanvasCircleRadiusGesture>),
-    ArcGizmo(Box<GddCanvasArcGizmoGesture>),
+    ShapeGizmo(Box<GddCanvasShapeGizmoGesture>),
     Handle {
         point: ManipulatorPointId,
         gesture: Box<GddCanvasPathHandleGesture>,
@@ -146,7 +146,7 @@ impl CanvasPathTarget {
             Self::Anchor(anchor) => Some(ManipulatorPointId::Anchor(anchor.point())),
             Self::DirectHandle(handle) => Some(handle.point()),
             Self::Handle { point, .. } => Some(*point),
-            Self::Transform(_) | Self::Drawing(_) | Self::CircleRadius(_) | Self::ArcGizmo(_) => {
+            Self::Transform(_) | Self::Drawing(_) | Self::CircleRadius(_) | Self::ShapeGizmo(_) => {
                 None
             }
         }
@@ -171,7 +171,7 @@ impl CanvasPathTarget {
                 | Self::Transform(_)
                 | Self::Drawing(_)
                 | Self::CircleRadius(_)
-                | Self::ArcGizmo(_) => gpui::Modifiers {
+                | Self::ShapeGizmo(_) => gpui::Modifiers {
                     alt: modifiers.alt,
                     control: modifiers.control,
                     shift: modifiers.shift,
