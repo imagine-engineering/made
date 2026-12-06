@@ -580,6 +580,12 @@ pub enum GddArchiveError {
     InvalidSpiralResolution,
     #[error("The Spiral Angular Resolution did not change")]
     UnchangedSpiralResolution,
+    #[error("This Spiral does not have an editable literal Start Angle")]
+    UnsupportedSpiralStartAngle,
+    #[error("Enter a finite Spiral Start Angle within the geometry budget")]
+    InvalidSpiralStartAngle,
+    #[error("The Spiral Start Angle did not change")]
+    UnchangedSpiralStartAngle,
     #[error("This Arrow does not have editable literal dimensions")]
     UnsupportedArrowDimension,
     #[error("Enter a nonnegative Arrow dimension that can be rendered")]
@@ -3678,6 +3684,7 @@ enum SavedGraphicProfile {
         turns: f64,
         outer_radius: f64,
         angular_resolution: f64,
+        start_angle: f64,
     },
     Grid,
     Arrow {
@@ -3779,6 +3786,7 @@ pub enum GddShapeParameter {
     ArcSweepAngle,
     SpiralTurns,
     SpiralResolution,
+    SpiralStartAngle,
     ArrowShaftWidth,
     ArrowHeadWidth,
     ArrowHeadLength,
@@ -3797,6 +3805,7 @@ impl GddShapeParameter {
             | Self::CircleRadius
             | Self::ArcRadius
             | Self::SpiralTurns
+            | Self::SpiralStartAngle
             | Self::ArrowShaftWidth
             | Self::PolygonRadius
             | Self::StarOuterRadius => 0,
@@ -3822,6 +3831,7 @@ impl GddShapeParameter {
             Self::ArcSweepAngle => arc::SweepAngleInput::INDEX,
             Self::SpiralTurns => spiral::TurnsInput::INDEX,
             Self::SpiralResolution => spiral::AngularResolutionInput::INDEX,
+            Self::SpiralStartAngle => spiral::StartAngleInput::INDEX,
             Self::ArrowShaftWidth => arrow::ShaftWidthInput::INDEX,
             Self::ArrowHeadWidth => arrow::HeadWidthInput::INDEX,
             Self::ArrowHeadLength => arrow::HeadLengthInput::INDEX,
@@ -3862,8 +3872,18 @@ impl GddShapeParameter {
                     turns,
                     outer_radius,
                     angular_resolution,
+                    ..
                 },
             ) => Some([Some(turns), Some(angular_resolution), Some(outer_radius)]),
+            (
+                Self::SpiralStartAngle,
+                SavedGraphicProfile::Spiral {
+                    turns,
+                    angular_resolution,
+                    start_angle,
+                    ..
+                },
+            ) => Some([Some(start_angle), Some(turns), Some(angular_resolution)]),
             (
                 Self::PolygonRadius | Self::PolygonSides,
                 SavedGraphicProfile::Polygon { radius, sides },
@@ -3903,6 +3923,11 @@ impl GddShapeParameter {
                 GddArchiveError::UnsupportedShapeRadius,
                 GddArchiveError::InvalidShapeRadius,
                 GddArchiveError::UnchangedShapeRadius,
+            ],
+            Self::SpiralStartAngle => [
+                GddArchiveError::UnsupportedSpiralStartAngle,
+                GddArchiveError::InvalidSpiralStartAngle,
+                GddArchiveError::UnchangedSpiralStartAngle,
             ],
             Self::SpiralResolution => [
                 GddArchiveError::UnsupportedSpiralResolution,
@@ -3945,7 +3970,7 @@ impl GddShapeParameter {
             | Self::StarInnerRadius => {
                 valid_saved_ellipse_radius(value).then_some(TaggedValue::Number(value))
             }
-            Self::ArcStartAngle | Self::ArcSweepAngle => {
+            Self::ArcStartAngle | Self::ArcSweepAngle | Self::SpiralStartAngle => {
                 value.is_finite().then_some(TaggedValue::Number(value))
             }
             Self::SpiralTurns => {
@@ -5235,6 +5260,13 @@ impl GddGraphNode {
     pub fn arrow_dimensions(&self) -> Option<[f64; 3]> {
         match self.graphic_profile? {
             SavedGraphicProfile::Arrow { dimensions, .. } => Some(dimensions),
+            _ => None,
+        }
+    }
+
+    pub fn spiral_start_angle(&self) -> Option<f64> {
+        match self.graphic_profile? {
+            SavedGraphicProfile::Spiral { start_angle, .. } => Some(start_angle),
             _ => None,
         }
     }
@@ -16008,7 +16040,13 @@ impl InspectedGddV1 {
             .is_exposed();
         interface.set_input(&connector, NodeInput::value(literal, exposed), path);
         if exact_parameters(&interface) != Some(expected) {
-            return Err(GddArchiveError::IncompleteGraphNodeEdit);
+            return Err(
+                if matches!(parameter, GddShapeParameter::SpiralStartAngle) {
+                    GddArchiveError::InvalidSpiralStartAngle
+                } else {
+                    GddArchiveError::IncompleteGraphNodeEdit
+                },
+            );
         }
         let copy = self
             .finish_graph_input(node, interface, index, None, budget)
@@ -19021,6 +19059,47 @@ fn bounded_saved_spiral(turns: f64, angular_resolution: f64) -> bool {
             <= (MAX_PREVIEW_VALUES - 2) as f64
 }
 
+fn valid_saved_spiral_start(
+    mode: SpiralType,
+    inner_radius: f64,
+    outer_radius: f64,
+    turns: f64,
+    start_angle: f64,
+    angular_resolution: f64,
+) -> bool {
+    use graphite_std::{vector::algorithms::shapes::spiral_bezpath, vector_types::kurbo::PathEl};
+
+    if start_angle == 0. {
+        return true;
+    }
+    let start = start_angle.to_radians();
+    let end = start + turns * std::f64::consts::TAU;
+    let step = angular_resolution.to_radians();
+    let magnitude = start.abs().max(end.abs());
+    // The largest representable spacing bounds how far each source step may round down.
+    let minimum_step = step - (magnitude.next_up() - magnitude);
+    if !start.is_finite()
+        || !end.is_finite()
+        || end <= start
+        || minimum_step <= 0.
+        || ((end - start) / minimum_step).ceil() > (MAX_PREVIEW_VALUES - 2) as f64
+    {
+        return false;
+    }
+
+    spiral_bezpath(inner_radius, outer_radius, turns, start, step, mode)
+        .elements()
+        .iter()
+        .all(|element| match *element {
+            PathEl::MoveTo(point) | PathEl::LineTo(point) => point.is_finite(),
+            PathEl::QuadTo(control, point) => control.is_finite() && point.is_finite(),
+            PathEl::CurveTo(first, second, point) => {
+                first.is_finite() && second.is_finite() && point.is_finite()
+            }
+            PathEl::ClosePath => true,
+        })
+}
+
 fn valid_saved_spiral_radius(radius: f64) -> bool {
     // The Archimedean path uses squared radii in its arc-length integral. With a
     // zero inner radius, requiring normal growth also keeps its denominator nonzero.
@@ -21205,7 +21284,6 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
                     spiral::SpiralTypeInput::INDEX,
                     TaggedValue::SpiralType(*spiral_mode),
                 ),
-                (spiral::StartAngleInput::INDEX, TaggedValue::Number(0.)),
                 (spiral::InnerRadiusInput::INDEX, TaggedValue::Number(inner)),
             ];
             let mut replacements = Vec::with_capacity(expected.len() + 2);
@@ -21237,10 +21315,24 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
                 SpiralType::Archimedean => valid_saved_spiral_radius(*radius),
                 SpiralType::Logarithmic => valid_logarithmic_spiral_radius(*radius, *turn_count),
             };
-            if !valid_radius {
+            let start_angle = node.input(spiral::StartAngleInput)?;
+            let TaggedValue::Number(start) = start_angle.as_value()? else {
+                return None;
+            };
+            if !valid_radius
+                || !valid_saved_spiral_start(
+                    *spiral_mode,
+                    inner,
+                    *radius,
+                    *turn_count,
+                    *start,
+                    *angle_step,
+                )
+            {
                 return None;
             }
             replacements.push((spiral::OuterRadiusInput::INDEX, outer_radius));
+            replacements.push((spiral::StartAngleInput::INDEX, start_angle));
             (
                 resolve_proto_node_type(spiral::IDENTIFIER)?,
                 replacements,
@@ -21248,6 +21340,7 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
                     turns: *turn_count,
                     outer_radius: *radius,
                     angular_resolution: *angle_step,
+                    start_angle: *start,
                 },
             )
         }
