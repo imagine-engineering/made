@@ -739,6 +739,8 @@ impl GddCanvasArtworkHit {
     }
 }
 
+pub const DEFAULT_CANVAS_WORKING_COLORS: [Color; 2] = [Color::BLACK, Color::WHITE];
+
 pub struct GddCanvasFillEdit {
     snapshot: Arc<()>,
     layer: StorageNodeId,
@@ -1076,6 +1078,7 @@ impl GddCanvasPathDrawingGesture {
                             &mut self.shape,
                             &self.viewport,
                             message,
+                            DEFAULT_CANVAS_WORKING_COLORS,
                         )?);
                     }
                     (SourcePathDrawingTool::Freehand(tool), message @ ToolMessage::Freehand(_)) => {
@@ -1086,6 +1089,7 @@ impl GddCanvasPathDrawingGesture {
                             &mut self.shape,
                             &self.viewport,
                             message,
+                            DEFAULT_CANVAS_WORKING_COLORS,
                         )?);
                     }
                     (SourcePathDrawingTool::Spline(tool), message @ ToolMessage::Spline(_)) => {
@@ -1096,6 +1100,7 @@ impl GddCanvasPathDrawingGesture {
                             &mut self.shape,
                             &self.viewport,
                             message,
+                            DEFAULT_CANVAS_WORKING_COLORS,
                         )?);
                     }
                     _ => {}
@@ -1737,6 +1742,7 @@ fn dispatch_source_path_tool(
         shape,
         viewport,
         ToolMessage::Path(message),
+        DEFAULT_CANVAS_WORKING_COLORS,
     )
 }
 
@@ -1747,6 +1753,7 @@ fn dispatch_source_canvas_tool<Handler>(
     shape: &mut ShapeState,
     viewport: &ViewportMessageHandler,
     message: ToolMessage,
+    [primary_color, secondary_color]: [Color; 2],
 ) -> Result<VecDeque<Message>, GddArchiveError>
 where
     Handler: for<'context, 'borrow> MessageHandler<
@@ -1767,8 +1774,8 @@ where
             document,
             document_id: DocumentId(0),
             global_tool_data: &DocumentToolData {
-                primary_color: Color::BLACK,
-                secondary_color: Color::WHITE,
+                primary_color,
+                secondary_color,
             },
             input,
             fonts: &FontsMessageHandler::default(),
@@ -7350,6 +7357,7 @@ impl InspectedGddV1 {
         source: &DocumentMessageHandler,
         (viewport_size, viewport_scale): (DVec2, f64),
         pointer: GddCanvasPathPointer,
+        colors: [Color; 2],
     ) -> Result<Option<GddCanvasFillEdit>, GddArchiveError> {
         if !pointer.position.is_finite()
             || !viewport_size.is_finite()
@@ -7386,6 +7394,7 @@ impl InspectedGddV1 {
             &mut ShapeState::default(),
             &viewport,
             ToolMessage::Fill(message),
+            colors,
         )?;
         let mut operations = responses.into_iter().filter_map(|response| match response {
             Message::Portfolio(PortfolioMessage::Document(DocumentMessage::GraphOperation(
