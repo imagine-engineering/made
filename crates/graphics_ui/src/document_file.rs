@@ -36,10 +36,11 @@ use graphics_core::formats::{
         GddHistoryDirection, GddLayerBlendingChange, GddLayerGrouping, GddLayerOpacityKind,
         GddLayerOrder, GddNoisePatternChoice, GddNumericGraphEvaluator, GddNumericImportKind,
         GddNumericValue, GddPinnedNodeMove, GddRasterAdjustmentInput, GddRasterAdjustmentValue,
-        GddRecoverySource, GddRootLayer, GddRootLayerChange, GddSavedView, GddShapeDimension,
-        GddSplitVec2Input, ImportOrExport, InspectedGddV1, StorageNodeId, canvas_tool_ready_status,
-        change_canvas_working_colors, create_gdd_folder, create_gdd_folder_from_image,
-        inspect_gdd_folder_files, open_gdd_archive,
+        GddRecoverySource, GddRectangleCornerChange, GddRectangleCorners, GddRootLayer,
+        GddRootLayerChange, GddSavedView, GddShapeDimension, GddSplitVec2Input, ImportOrExport,
+        InspectedGddV1, StorageNodeId, canvas_tool_ready_status, change_canvas_working_colors,
+        create_gdd_folder, create_gdd_folder_from_image, inspect_gdd_folder_files,
+        open_gdd_archive,
     },
     legacy::{LegacyDocumentSchema, PreservedLegacyDocument, inspect_legacy_document},
 };
@@ -2003,6 +2004,7 @@ struct NodeCopyForm {
     retained_artwork_fill: Option<(StorageNodeId, graphite_core_types::Color)>,
     color: Entity<Editor>,
     shape_dimensions: [Entity<Editor>; 2],
+    rectangle_corner_radii: Entity<Editor>,
     combine_vec2_components: [Entity<Editor>; 2],
     empty_image_transform: [Entity<Editor>; 3],
     raster_adjustment_values: BTreeMap<usize, Entity<Editor>>,
@@ -2063,6 +2065,7 @@ impl NodeCopyForm {
             retained_artwork_fill: None,
             color: cx.new(|cx| Editor::single_line(window, cx)),
             shape_dimensions: std::array::from_fn(|_| cx.new(|cx| Editor::single_line(window, cx))),
+            rectangle_corner_radii: cx.new(|cx| Editor::single_line(window, cx)),
             combine_vec2_components: std::array::from_fn(|_| {
                 cx.new(|cx| Editor::single_line(window, cx))
             }),
@@ -2664,6 +2667,7 @@ enum NodeCopyChange {
     EmptyImageTransform(DAffine2),
     ArtworkFill(Option<graphite_core_types::Color>),
     ShapeDimension(GddShapeDimension, f64),
+    RectangleCorners(GddRectangleCornerChange),
     EllipseRadiusSource(GddEllipseAxis, Option<Box<GddGraphNode>>),
     SetDocumentArtboard,
     SetSplitVec2DocumentOutput(XY),
@@ -2756,6 +2760,9 @@ impl NodeCopyChange {
             }
             Self::ArtworkFill(color) => {
                 Box::pin(archive.set_graph_artwork_fill_in_copy(node, color, ARCHIVE_BUDGET))
+            }
+            Self::RectangleCorners(change) => {
+                Box::pin(archive.set_rectangle_corners_in_copy(node, change, ARCHIVE_BUDGET))
             }
             Self::ShapeDimension(dimension, value) => Box::pin(
                 archive.set_shape_dimension_in_copy(node, dimension, value, ARCHIVE_BUDGET),
@@ -11199,6 +11206,17 @@ canvas.resize_armed = !canvas.resize_armed;
                         editor.set_read_only(!input.enabled);
                     });
             }
+            if let Some(corners) = node.rectangle_corners() {
+                let [top_left, ..] = corners.radii;
+                let text = if corners.individual {
+                    corners.radii.map(|radius| radius.to_string()).join(", ")
+                } else {
+                    top_left.to_string()
+                };
+                form.rectangle_corner_radii.update(cx, |editor, cx| {
+                    editor.set_text(text, window, cx);
+                });
+            }
             if let Some(dimensions) = node.rectangle_dimensions().or_else(|| node.ellipse_radii()) {
                 for (field, dimension) in form.shape_dimensions.iter().zip(dimensions) {
                     field.update(cx, |editor, cx| {
@@ -14058,6 +14076,51 @@ canvas.resize_armed = !canvas.resize_armed;
         );
     }
 
+    fn apply_rectangle_corner_radii(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.copy_task.is_some() || self.model.read(cx).working.is_none() {
+            return;
+        }
+        let NodeCopyPanel::Ready(form) = &self.node_copy else {
+            return;
+        };
+        let text = form.rectangle_corner_radii.read(cx).text(cx);
+        match GddRectangleCornerChange::parse_radii(&text) {
+            Ok(change) => self.change_rectangle_corners(change, window, cx),
+            Err(error) => {
+                self.copy_feedback = Some((error.to_string().into(), Color::Error));
+                cx.notify();
+            }
+        }
+    }
+
+    fn change_rectangle_corners(
+        &mut self,
+        change: GddRectangleCornerChange,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.copy_task.is_some() || self.model.read(cx).working.is_none() {
+            return;
+        }
+        let NodeCopyPanel::Ready(form) = &self.node_copy else {
+            return;
+        };
+        let Some(node) = form
+            .selected_node()
+            .filter(|node| node.rectangle_corners().is_some())
+        else {
+            return;
+        };
+        self.apply_graph_edit(
+            GraphiteCopy::EditNode {
+                node: Box::new(node.clone()),
+                change: NodeCopyChange::RectangleCorners(change),
+            },
+            window,
+            cx,
+        );
+    }
+
     fn change_shape_dimension(
         &mut self,
         dimension: GddShapeDimension,
@@ -14342,6 +14405,7 @@ canvas.resize_armed = !canvas.resize_armed;
                 [&form.name, &form.value, &form.position, &form.artwork_text, &form.color].into_iter().any(editor_focused)
                     || form.artwork_bounds.iter().any(editor_focused)
                     || form.shape_dimensions.iter().any(editor_focused)
+                    || editor_focused(&form.rectangle_corner_radii)
                     || form.port_rename.as_ref().is_some_and(|rename| editor_focused(&rename.name)));
         if field_focused || self.model.read(cx).working.is_none() {
             cx.propagate();
@@ -14788,6 +14852,95 @@ canvas.resize_armed = !canvas.resize_armed;
                     },
                 ),
         )
+    }
+
+    fn render_rectangle_corners(
+        &self,
+        form: &NodeCopyForm,
+        corners: GddRectangleCorners,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let label = if corners.individual {
+            "Corner radii (px)"
+        } else {
+            "Corner radius (px)"
+        };
+        v_flex()
+            .gap_2()
+            .child(
+                div()
+                    .debug_selector(|| "GRAPHITE-GDD-RECTANGLE-INDIVIDUAL-CORNERS".into())
+                    .child(
+                        Switch::new(
+                            "graphite-gdd-rectangle-individual-corners",
+                            ToggleState::from(corners.individual),
+                        )
+                        .label("Individual corners")
+                        .label_position(SwitchLabelPosition::End)
+                        .tab_index(0isize)
+                        .disabled(self.copy_task.is_some())
+                        .on_click(cx.listener(
+                            |item, state: &ToggleState, window, cx| {
+                                item.change_rectangle_corners(
+                                    GddRectangleCornerChange::Individual(state.selected()),
+                                    window,
+                                    cx,
+                                );
+                            },
+                        )),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(Label::new(label))
+                    .child(
+                        div()
+                            .id("graphite-gdd-rectangle-corner-radii")
+                            .aria_label(label)
+                            .debug_selector(|| "GRAPHITE-GDD-RECTANGLE-CORNER-RADII".into())
+                            .child(form.rectangle_corner_radii.clone()),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "GRAPHITE-GDD-APPLY-RECTANGLE-CORNER-RADII".into())
+                            .child(
+                                Button::new(
+                                    "graphite-gdd-apply-rectangle-corner-radii",
+                                    "Apply Corner Radii",
+                                )
+                                .disabled(self.copy_task.is_some())
+                                .on_click(cx.listener(
+                                    |item, _, window, cx| {
+                                        item.apply_rectangle_corner_radii(window, cx)
+                                    },
+                                )),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "GRAPHITE-GDD-RECTANGLE-CLAMP-CORNERS".into())
+                    .child(
+                        Switch::new(
+                            "graphite-gdd-rectangle-clamp-corners",
+                            ToggleState::from(corners.clamped),
+                        )
+                        .label("Clamp corner radii")
+                        .label_position(SwitchLabelPosition::End)
+                        .tab_index(0isize)
+                        .disabled(self.copy_task.is_some())
+                        .on_click(cx.listener(
+                            |item, state: &ToggleState, window, cx| {
+                                item.change_rectangle_corners(
+                                    GddRectangleCornerChange::Clamped(state.selected()),
+                                    window,
+                                    cx,
+                                );
+                            },
+                        )),
+                    ),
+            )
     }
 
     fn render_ellipse_radius_source(
@@ -17322,6 +17475,9 @@ canvas.resize_armed = !canvas.resize_armed;
                             .when(selected.rectangle_dimensions().is_some() || selected.ellipse_radii().is_some(), |panel| {
                                 panel.child(self.render_shape_dimensions(form, selected.rectangle_dimensions().is_some(), working, cx))
                             })
+                            .when_some(selected.rectangle_corners().filter(|_| working), |panel, corners| {
+                                panel.child(self.render_rectangle_corners(form, corners, cx))
+                            })
                             .children([GddEllipseAxis::X, GddEllipseAxis::Y].into_iter().filter_map(|axis| {
                                 self.render_ellipse_radius_source(form, selected, axis, window, cx)
                             }))
@@ -17882,6 +18038,7 @@ canvas.resize_armed = !canvas.resize_armed;
                             | NodeCopyChange::ArtworkFill(_)
                             | NodeCopyChange::ArtboardBackground(_)
                             | NodeCopyChange::ShapeDimension(_, _)
+                            | NodeCopyChange::RectangleCorners(_)
                             | NodeCopyChange::EllipseRadiusSource(_, _),
                         ..
                     } => "Edited",
@@ -45528,7 +45685,7 @@ mod tests {
             "Ellipse",
             "GRAPHITE-NODE-CATALOG-ADD-Ellipse",
             [0, 0, 0, 255],
-            Some(GddCanvasShape::Ellipse),
+            Some(PaintedShapeEdit::Dimensions(GddCanvasShape::Ellipse)),
         )
         .await;
     }
@@ -45540,7 +45697,19 @@ mod tests {
             "Rectangle",
             "GRAPHITE-NODE-CATALOG-ADD-Rectangle",
             [0, 0, 0, 255],
-            Some(GddCanvasShape::Rectangle),
+            Some(PaintedShapeEdit::Dimensions(GddCanvasShape::Rectangle)),
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    async fn at_r13_11_workspace_edits_and_reopens_rectangle_corners(cx: &mut TestAppContext) {
+        verify_painted_artboard(
+            cx,
+            "Rectangle",
+            "GRAPHITE-NODE-CATALOG-ADD-Rectangle",
+            [0, 0, 0, 255],
+            Some(PaintedShapeEdit::RectangleCorners),
         )
         .await;
     }
@@ -47348,12 +47517,18 @@ mod tests {
         );
     }
 
+    #[derive(Clone, Copy)]
+    enum PaintedShapeEdit {
+        Dimensions(GddCanvasShape),
+        RectangleCorners,
+    }
+
     async fn verify_painted_artboard(
         cx: &mut TestAppContext,
         shape: &'static str,
         add_shape: &'static str,
         expected_lower_sample: [u8; 4],
-        edit_dimensions: Option<GddCanvasShape>,
+        edit: Option<PaintedShapeEdit>,
     ) {
         use graphics_core::formats::gdd::GddGraphPortSource;
 
@@ -47478,9 +47653,14 @@ mod tests {
                 assert!(item.copy_feedback.is_none(), "{:?}", item.copy_feedback)
             });
         }
-        if let Some(kind) = edit_dimensions {
+        if let Some(edit) = edit {
             select(window, shape);
-            verify_shape_dimension_edits(&item, window, kind);
+            match edit {
+                PaintedShapeEdit::Dimensions(kind) => {
+                    verify_shape_dimension_edits(&item, window, kind)
+                }
+                PaintedShapeEdit::RectangleCorners => verify_rectangle_corner_edits(&item, window),
+            }
             select(window, "Artboard");
         }
         let preview = "GRAPHITE-GDD-PREVIEW-ARTBOARD";
@@ -47551,7 +47731,7 @@ mod tests {
                 sample(left + inset, top + below),
                 expected_lower_sample.as_slice()
             );
-            if edit_dimensions.is_some() {
+            if matches!(edit, Some(PaintedShapeEdit::Dimensions(_))) {
                 let right = (60. * canvas_scale).round() as usize;
                 assert_eq!(sample(left + right, top + inset), painting.as_slice());
             }
@@ -47591,7 +47771,7 @@ mod tests {
             pixels.get(offset..offset + 4),
             Some(expected_lower_sample.as_slice())
         );
-        if edit_dimensions.is_some() {
+        if matches!(edit, Some(PaintedShapeEdit::Dimensions(_))) {
             let offset = (20 * 1920 + 60) * 4;
             assert_eq!(pixels.get(offset..offset + 4), Some(painting.as_slice()));
         }
@@ -47623,12 +47803,24 @@ mod tests {
             Some(GddGraphLayerPreview::Artboard { origin, size })
                 if origin == DVec2::ZERO && size == DVec2::new(1920.,1080.)
         ));
-        match edit_dimensions {
-            Some(GddCanvasShape::Ellipse) => {
+        match edit {
+            Some(PaintedShapeEdit::Dimensions(GddCanvasShape::Ellipse)) => {
                 assert_eq!(find(shape).ellipse_radii(), Some([72.5, 52.5]))
             }
-            Some(GddCanvasShape::Rectangle) => {
+            Some(PaintedShapeEdit::Dimensions(GddCanvasShape::Rectangle)) => {
                 assert_eq!(find(shape).rectangle_dimensions(), Some([147.5, 130.25]))
+            }
+            Some(PaintedShapeEdit::RectangleCorners) => {
+                let corners = find(shape)
+                    .rectangle_corners()
+                    .expect("saved working Rectangle");
+                assert_eq!(
+                    (corners.radii, corners.individual, corners.clamped),
+                    ([2., 4., 6., 8.], true, false)
+                );
+                assert_eq!(find(shape).rectangle_dimensions(), Some([100., 100.]));
+                let offset = (49 * 1920 + 49) * 4;
+                assert_eq!(pixels.get(offset..offset + 4), Some(background.as_slice()));
             }
             None => {}
         }
@@ -47650,6 +47842,67 @@ mod tests {
                 .expect("original entries"),
             original
         );
+    }
+
+    fn verify_rectangle_corner_edits(
+        item: &Entity<GraphiteDocumentItem>,
+        window: &mut gpui::VisualTestContext,
+    ) {
+        let state = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, _| {
+                let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                    panic!("ready Rectangle Inspector");
+                };
+                let node = form.selected_node().expect("selected Rectangle");
+                assert_eq!(node.rectangle_dimensions(), Some([100., 100.]));
+                let corners = node
+                    .rectangle_corners()
+                    .expect("admitted Rectangle corners");
+                (corners.radii, corners.individual, corners.clamped)
+            })
+        };
+        let apply_radii = |window: &mut gpui::VisualTestContext, text: &str| {
+            click(window, "GRAPHITE-GDD-RECTANGLE-CORNER-RADII");
+            window.dispatch_action(editor::actions::SelectAll);
+            window.simulate_input(text);
+            window.run_until_parked();
+            paint(window);
+            click(window, "GRAPHITE-GDD-APPLY-RECTANGLE-CORNER-RADII");
+        };
+        let individual = "GRAPHITE-GDD-RECTANGLE-INDIVIDUAL-CORNERS";
+        let clamp = "GRAPHITE-GDD-RECTANGLE-CLAMP-CORNERS";
+        assert_eq!(state(window), ([0.; 4], false, true));
+        apply_radii(window, "8");
+        assert_eq!(state(window), ([8.; 4], false, true));
+        click(window, individual);
+        assert_eq!(state(window), ([8.; 4], true, true));
+        let revision = item.read_with(window, |item, cx| item.model.read(cx).revision.clone());
+        apply_radii(window, "8, broken");
+        item.read_with(window, |item, cx| {
+            assert!(Arc::ptr_eq(&revision, &item.model.read(cx).revision));
+            assert!(
+                matches!(item.copy_feedback.as_ref(), Some((message, Color::Error))
+                if message.as_ref() == GddArchiveError::InvalidRectangleCorners.to_string())
+            );
+        });
+        assert_eq!(state(window), ([8.; 4], true, true));
+        let radii = [2., 4., 6., 8.];
+        apply_radii(window, "2, 4, 6, 8");
+        assert_eq!(state(window), (radii, true, true));
+        click(window, clamp);
+        assert_eq!(state(window), (radii, true, false));
+        click(window, "GRAPHITE-GDD-UNDO");
+        assert_eq!(state(window), (radii, true, true));
+        click(window, "GRAPHITE-GDD-REDO");
+        assert_eq!(state(window), (radii, true, false));
+        click(window, individual);
+        assert_eq!(state(window), ([2.; 4], false, false));
+        click(window, "GRAPHITE-GDD-UNDO");
+        assert_eq!(state(window), (radii, true, false));
+        click(window, "GRAPHITE-GDD-REDO");
+        assert_eq!(state(window), ([2.; 4], false, false));
+        click(window, "GRAPHITE-GDD-UNDO");
+        assert_eq!(state(window), (radii, true, false));
     }
 
     fn verify_shape_dimension_edits(

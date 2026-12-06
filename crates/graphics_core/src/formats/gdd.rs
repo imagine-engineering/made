@@ -164,7 +164,8 @@ use graphite_std::{
         morph, solidify_stroke, spline, stroke,
     },
     vector_types::{
-        Gradient, GradientForm, GradientRamp, GradientSettings, vector::style::RenderMode,
+        Gradient, GradientForm, GradientRamp, GradientSettings,
+        vector::{misc::BoxCorners, style::RenderMode},
     },
 };
 use zip::ZipArchive;
@@ -376,6 +377,10 @@ pub enum GddArchiveError {
     InvalidRectangleDimension,
     #[error("The Rectangle dimension is already set to this value.")]
     UnchangedRectangleDimension,
+    #[error("Select a Graphite Rectangle with literal corner settings.")]
+    UnsupportedRectangleCorners,
+    #[error("Enter finite Rectangle corner radii.")]
+    InvalidRectangleCorners,
     #[error("Fill requires editable vector artwork or a supported color layer.")]
     UnsupportedCanvasFill,
     #[error("The Gradient tool requires supported editable vector artwork.")]
@@ -3294,7 +3299,7 @@ pub enum GddGraphLayerPreview {
 
 #[derive(Clone, Copy)]
 enum SavedGraphicProfile {
-    Rectangle([f64; 2]),
+    Rectangle([f64; 2], GddRectangleCorners),
     ColorValue,
     GradientValue,
     GradientForm,
@@ -3339,6 +3344,35 @@ pub enum GddEllipseAxis {
 }
 
 #[derive(Clone, Copy)]
+pub struct GddRectangleCorners {
+    pub radii: [f64; 4],
+    pub individual: bool,
+    pub clamped: bool,
+}
+
+pub enum GddRectangleCornerChange {
+    Radii(Vec<f64>),
+    Individual(bool),
+    Clamped(bool),
+}
+
+impl GddRectangleCornerChange {
+    pub fn parse_radii(text: &str) -> Result<Self, GddArchiveError> {
+        let radii = text
+            .split([',', ' '])
+            .filter(|part| !part.is_empty())
+            .take(MAX_PREVIEW_VALUES + 1)
+            .map(graphite_core_types::misc::parse_f64)
+            .collect::<Option<Vec<_>>>()
+            .ok_or(GddArchiveError::InvalidRectangleCorners)?;
+        if !valid_saved_rectangle_corners(&radii) {
+            return Err(GddArchiveError::InvalidRectangleCorners);
+        }
+        Ok(Self::Radii(radii))
+    }
+}
+
+#[derive(Clone, Copy)]
 pub enum GddShapeDimension {
     RectangleWidth,
     RectangleHeight,
@@ -3365,7 +3399,7 @@ impl GddShapeDimension {
         match (self, profile) {
             (
                 Self::RectangleWidth | Self::RectangleHeight,
-                SavedGraphicProfile::Rectangle(values),
+                SavedGraphicProfile::Rectangle(values, _),
             )
             | (Self::EllipseRadius(_), SavedGraphicProfile::Ellipse(values)) => Some(values),
             _ => None,
@@ -4148,7 +4182,7 @@ impl GddGraphNode {
             ) if self.local_id != source.local_id => 0,
             (
                 SavedGraphicProfile::Fill,
-                SavedGraphicProfile::Rectangle(_)
+                SavedGraphicProfile::Rectangle(..)
                 | SavedGraphicProfile::Ellipse(_)
                 | SavedGraphicProfile::EllipseList
                 | SavedGraphicProfile::EllipseWired,
@@ -4603,7 +4637,14 @@ impl GddGraphNode {
 
     pub fn rectangle_dimensions(&self) -> Option<[f64; 2]> {
         match self.graphic_profile? {
-            SavedGraphicProfile::Rectangle(dimensions) => Some(dimensions),
+            SavedGraphicProfile::Rectangle(dimensions, _) => Some(dimensions),
+            _ => None,
+        }
+    }
+
+    pub fn rectangle_corners(&self) -> Option<GddRectangleCorners> {
+        match self.graphic_profile? {
+            SavedGraphicProfile::Rectangle(_, corners) => Some(corners),
             _ => None,
         }
     }
@@ -15158,6 +15199,106 @@ impl InspectedGddV1 {
         Ok(copy)
     }
 
+    pub async fn set_rectangle_corners_in_copy(
+        &self,
+        node: &GddGraphNode,
+        change: GddRectangleCornerChange,
+        budget: GddArchiveBudget,
+    ) -> Result<Self, GddArchiveError> {
+        self.check_node_edit_target(node)?;
+        let corners = node
+            .rectangle_corners()
+            .ok_or(GddArchiveError::UnsupportedRectangleCorners)?;
+        let values = match change {
+            GddRectangleCornerChange::Radii(radii) => {
+                if (!corners.individual && radii.len() != 1)
+                    || !valid_saved_rectangle_corners(&radii)
+                {
+                    return Err(GddArchiveError::InvalidRectangleCorners);
+                }
+                vec![(
+                    rectangle::CornerRadiusInput::INDEX,
+                    TaggedValue::BoxCorners(radii),
+                )]
+            }
+            GddRectangleCornerChange::Individual(individual) => {
+                if individual == corners.individual {
+                    return Err(GddArchiveError::UnchangedGraphInput);
+                }
+                let [top_left, ..] = corners.radii;
+                let radii = if individual {
+                    corners.radii.to_vec()
+                } else {
+                    vec![top_left]
+                };
+                vec![
+                    (
+                        rectangle::IndividualCornerRadiiInput::INDEX,
+                        TaggedValue::Bool(individual),
+                    ),
+                    (
+                        rectangle::CornerRadiusInput::INDEX,
+                        TaggedValue::BoxCorners(radii),
+                    ),
+                ]
+            }
+            GddRectangleCornerChange::Clamped(clamped) => {
+                vec![(rectangle::ClampedInput::INDEX, TaggedValue::Bool(clamped))]
+            }
+        };
+
+        let mut interface = self.runtime_graph().await?.into_interface()?;
+        let path = &node.network_path;
+        let mut inputs = Vec::with_capacity(values.len());
+        for (index, value) in values {
+            let connector = InputConnector::node_at_index(node.local_id, index);
+            let current = interface
+                .input_from_connector(&connector, path)
+                .ok_or(GddArchiveError::UnsupportedRectangleCorners)?;
+            let input = NodeInput::value(value, current.is_exposed());
+            if current != &input {
+                interface.set_input(&connector, input.clone(), path);
+                inputs.push((index, connector, input));
+            }
+        }
+        if inputs.is_empty() {
+            return Err(GddArchiveError::UnchangedGraphInput);
+        }
+        if !matches!(
+            interface
+                .document_node(&node.local_id, path)
+                .and_then(checked_saved_graphic_node),
+            Some((_, SavedGraphicProfile::Rectangle(..)))
+        ) {
+            return Err(GddArchiveError::InvalidRectangleCorners);
+        }
+        let edits = inputs
+            .iter()
+            .map(|(_, connector, input)| write_graph_connector(path, *connector, input.clone()))
+            .collect::<Vec<_>>();
+        let mut changed_indices: BTreeSet<usize> =
+            inputs.iter().map(|(index, _, _)| *index).collect();
+        let (owner, staged) = self.fork_working_copy(&budget).await?;
+        let batch = prepare_graph_node_edit(&owner, &interface, &edits)?;
+        if batch.ops.len() != edits.len()
+            || batch.ops.iter().any(|edit| {
+                !matches!(edit, RegistryDelta::ChangeNodeInput { id, index, .. }
+                if *id == node.storage_id && usize::try_from(*index).ok()
+                    .is_some_and(|index| changed_indices.remove(&index)))
+            })
+        {
+            return Err(GddArchiveError::IncompleteGraphNodeEdit);
+        }
+        let copy = finish_graph_node_edit(owner, staged, batch, &budget).await?;
+        let actual = copy.runtime_graph().await?.into_interface()?;
+        if inputs.iter().any(|(_, connector, input)| {
+            actual.input_from_connector(connector, path) != Some(input)
+        }) {
+            return Err(GddArchiveError::IncompleteGraphNodeEdit);
+        }
+        Ok(copy)
+    }
+
     pub async fn set_ellipse_radius_source_in_copy(
         &self,
         node: &GddGraphNode,
@@ -17993,6 +18134,11 @@ fn collect_saved_layer_preview_branch(
     Ok(())
 }
 
+fn valid_saved_rectangle_corners(radii: &[f64]) -> bool {
+    // The generator derives curve anchors from each corner position and radius.
+    radii.len() <= MAX_PREVIEW_VALUES && radii.iter().all(|radius| (radius * 2.).is_finite())
+}
+
 fn valid_saved_ellipse_radius(radius: f64) -> bool {
     // The source forms the diameter by subtracting the two opposite radii.
     (radius * 2.).is_finite()
@@ -20143,7 +20289,7 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
         {
             let indices = [rectangle::WidthInput::INDEX, rectangle::HeightInput::INDEX];
             let mut dimensions = [0.; 2];
-            let mut replacements = Vec::with_capacity(indices.len());
+            let mut replacements = Vec::with_capacity(indices.len() + 3);
             for (index, dimension) in indices.into_iter().zip(&mut dimensions) {
                 let input = node.inputs.get(index)?;
                 let TaggedValue::Number(value) = input.as_value()? else {
@@ -20155,10 +20301,41 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
                 *dimension = *value;
                 replacements.push((index, input));
             }
+            let radius_input = node.input(rectangle::CornerRadiusInput)?;
+            let individual_input = node.input(rectangle::IndividualCornerRadiiInput)?;
+            let clamp_input = node.input(rectangle::ClampedInput)?;
+            let (
+                TaggedValue::BoxCorners(radius),
+                TaggedValue::Bool(individual),
+                TaggedValue::Bool(clamped),
+            ) = (
+                radius_input.as_value()?,
+                individual_input.as_value()?,
+                clamp_input.as_value()?,
+            )
+            else {
+                return None;
+            };
+            if !valid_saved_rectangle_corners(radius) {
+                return None;
+            }
+            let corners = GddRectangleCorners {
+                radii: BoxCorners::from(radius.clone()).to_corner_values(),
+                individual: *individual,
+                clamped: *clamped,
+            };
+            replacements.extend([
+                (rectangle::CornerRadiusInput::INDEX, radius_input),
+                (
+                    rectangle::IndividualCornerRadiiInput::INDEX,
+                    individual_input,
+                ),
+                (rectangle::ClampedInput::INDEX, clamp_input),
+            ]);
             (
                 resolve_proto_node_type(rectangle::IDENTIFIER)?,
                 replacements,
-                SavedGraphicProfile::Rectangle(dimensions),
+                SavedGraphicProfile::Rectangle(dimensions, corners),
             )
         }
         DocumentNodeImplementation::ProtoNode(identifier)
@@ -32178,7 +32355,7 @@ mod tests {
                 .find(|node| {
                     matches!(
                         node.graphic_profile,
-                        Some(SavedGraphicProfile::Rectangle(_))
+                        Some(SavedGraphicProfile::Rectangle(..))
                     )
                 })
                 .expect("pinned Rectangle");
@@ -33511,7 +33688,7 @@ mod tests {
                     .expect("pinned Merge");
                 let nodes = graph.graph_nodes().await.expect("saved addresses");
                 let profiles: [fn(Option<SavedGraphicProfile>) -> bool; 3] = [
-                    |profile| matches!(profile, Some(SavedGraphicProfile::Rectangle(_))),
+                    |profile| matches!(profile, Some(SavedGraphicProfile::Rectangle(..))),
                     |profile| matches!(profile, Some(SavedGraphicProfile::Fill)),
                     |profile| {
                         matches!(
