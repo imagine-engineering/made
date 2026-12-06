@@ -586,10 +586,10 @@ pub enum GddArchiveError {
     InvalidArrowDimension,
     #[error("The Arrow dimension already has this value")]
     UnchangedArrowDimension,
-    #[error("This Arrow does not have an editable literal endpoint")]
-    UnsupportedArrowEndpoint,
-    #[error("Enter an Arrow endpoint whose squared distance from the origin is finite")]
-    InvalidArrowEndpoint,
+    #[error("This shape does not have an editable literal endpoint")]
+    UnsupportedShapeEndpoint,
+    #[error("Enter a shape endpoint whose squared distance from the origin is finite")]
+    InvalidShapeEndpoint,
     #[error("This shape does not have an editable literal side count")]
     UnsupportedShapeSides,
     #[error("Enter a whole side count within the supported range for this shape")]
@@ -3684,7 +3684,7 @@ enum SavedGraphicProfile {
         endpoint: DVec2,
         dimensions: [f64; 3],
     },
-    Line,
+    Line(DVec2),
     Rectangle([f64; 2], GddRectangleCorners),
     ColorValue,
     GradientValue,
@@ -3755,6 +3755,16 @@ impl GddRectangleCornerChange {
             return Err(GddArchiveError::InvalidRectangleCorners);
         }
         Ok(Self::Radii(radii))
+    }
+}
+
+impl SavedGraphicProfile {
+    fn shape_endpoint(self) -> Option<(GddCanvasShape, DVec2)> {
+        match self {
+            Self::Arrow { endpoint, .. } => Some((GddCanvasShape::Arrow, endpoint)),
+            Self::Line(endpoint) => Some((GddCanvasShape::Line, endpoint)),
+            _ => None,
+        }
     }
 }
 
@@ -4721,7 +4731,7 @@ impl GddGraphNode {
                 | SavedGraphicProfile::Spiral { .. }
                 | SavedGraphicProfile::Grid
                 | SavedGraphicProfile::Arrow { .. }
-                | SavedGraphicProfile::Line
+                | SavedGraphicProfile::Line(_)
                 | SavedGraphicProfile::Rectangle(..)
                 | SavedGraphicProfile::Ellipse(_)
                 | SavedGraphicProfile::EllipseList
@@ -5218,11 +5228,8 @@ impl GddGraphNode {
         }
     }
 
-    pub fn arrow_endpoint(&self) -> Option<DVec2> {
-        match self.graphic_profile? {
-            SavedGraphicProfile::Arrow { endpoint, .. } => Some(endpoint),
-            _ => None,
-        }
+    pub fn shape_endpoint(&self) -> Option<(GddCanvasShape, DVec2)> {
+        self.graphic_profile?.shape_endpoint()
     }
 
     pub fn arrow_dimensions(&self) -> Option<[f64; 3]> {
@@ -15840,18 +15847,18 @@ impl InspectedGddV1 {
         Ok(copy)
     }
 
-    pub async fn set_arrow_endpoint_in_copy(
+    pub async fn set_shape_endpoint_in_copy(
         &self,
         node: &GddGraphNode,
         endpoint: DVec2,
         budget: GddArchiveBudget,
     ) -> Result<Self, GddArchiveError> {
         self.check_node_edit_target(node)?;
-        let previous = node
-            .arrow_endpoint()
-            .ok_or(GddArchiveError::UnsupportedArrowEndpoint)?;
+        let (shape, previous) = node
+            .shape_endpoint()
+            .ok_or(GddArchiveError::UnsupportedShapeEndpoint)?;
         if !endpoint.length_squared().is_finite() {
-            return Err(GddArchiveError::InvalidArrowEndpoint);
+            return Err(GddArchiveError::InvalidShapeEndpoint);
         }
         if endpoint == previous {
             return Err(GddArchiveError::UnchangedGraphInput);
@@ -15861,26 +15868,22 @@ impl InspectedGddV1 {
         let mut interface = self.runtime_graph().await?.into_interface()?;
         let document = interface
             .document_node(&node.local_id, path)
-            .ok_or(GddArchiveError::UnsupportedArrowEndpoint)?;
-        let (
-            mut expected,
-            SavedGraphicProfile::Arrow {
-                endpoint: current, ..
-            },
-        ) = checked_saved_graphic_node(document)
-            .ok_or(GddArchiveError::UnsupportedArrowEndpoint)?
-        else {
-            return Err(GddArchiveError::UnsupportedArrowEndpoint);
-        };
-        if current != previous {
-            return Err(GddArchiveError::UnsupportedArrowEndpoint);
+            .ok_or(GddArchiveError::UnsupportedShapeEndpoint)?;
+        let (mut expected, profile) = checked_saved_graphic_node(document)
+            .ok_or(GddArchiveError::UnsupportedShapeEndpoint)?;
+        if profile.shape_endpoint() != Some((shape, previous)) {
+            return Err(GddArchiveError::UnsupportedShapeEndpoint);
         }
-        let index = arrow::ArrowToInput::INDEX;
+        let index = match shape {
+            GddCanvasShape::Arrow => arrow::ArrowToInput::INDEX,
+            GddCanvasShape::Line => line::LineToInput::INDEX,
+            _ => return Err(GddArchiveError::UnsupportedShapeEndpoint),
+        };
         let connector = InputConnector::node_at_index(node.local_id, index);
         let input = expected
             .inputs
             .get_mut(index)
-            .ok_or(GddArchiveError::UnsupportedArrowEndpoint)?;
+            .ok_or(GddArchiveError::UnsupportedShapeEndpoint)?;
         *input = NodeInput::value(TaggedValue::DVec2(endpoint), input.is_exposed());
         interface.set_input(&connector, input.clone(), path);
         if interface.document_node(&node.local_id, path) != Some(&expected) {
@@ -21290,16 +21293,16 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
         }
         DocumentNodeImplementation::ProtoNode(identifier) if identifier == &line::IDENTIFIER => {
             let endpoint = node.input(line::LineToInput)?;
-            if !endpoint
-                .as_value()
-                .is_some_and(|value| GddCanvasShape::Line.valid_input(value, true))
-            {
+            let TaggedValue::DVec2(endpoint_value) = endpoint.as_value()? else {
+                return None;
+            };
+            if !endpoint_value.length_squared().is_finite() {
                 return None;
             }
             (
                 resolve_proto_node_type(line::IDENTIFIER)?,
                 vec![(line::LineToInput::INDEX, endpoint)],
-                SavedGraphicProfile::Line,
+                SavedGraphicProfile::Line(*endpoint_value),
             )
         }
         DocumentNodeImplementation::ProtoNode(identifier) if identifier == &grid::IDENTIFIER => {

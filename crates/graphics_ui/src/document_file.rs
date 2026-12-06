@@ -2736,7 +2736,7 @@ enum NodeCopyChange {
     ArtworkFill(Option<graphite_core_types::Color>),
     ShapeParameter(GddShapeParameter, f64),
     ArcType(ShapeArcType),
-    ArrowEndpoint(DVec2),
+    ShapeEndpoint(DVec2),
     RectangleCorners(GddRectangleCornerChange),
     EllipseRadiusSource(GddEllipseAxis, Option<Box<GddGraphNode>>),
     SetDocumentArtboard,
@@ -2837,8 +2837,8 @@ impl NodeCopyChange {
             Self::ShapeParameter(dimension, value) => Box::pin(
                 archive.set_shape_parameter_in_copy(node, dimension, value, ARCHIVE_BUDGET),
             ),
-            Self::ArrowEndpoint(endpoint) => {
-                Box::pin(archive.set_arrow_endpoint_in_copy(node, endpoint, ARCHIVE_BUDGET))
+            Self::ShapeEndpoint(endpoint) => {
+                Box::pin(archive.set_shape_endpoint_in_copy(node, endpoint, ARCHIVE_BUDGET))
             }
             Self::ArcType(arc_type) => {
                 Box::pin(archive.set_arc_type_in_copy(node, arc_type, ARCHIVE_BUDGET))
@@ -11810,8 +11810,8 @@ canvas.resize_armed = !canvas.resize_armed;
                     .map(|input| GddNumericValue::Vector(input.components).to_string())
             });
             let literal = literal.or_else(|| {
-                node.arrow_endpoint()
-                    .map(|endpoint| GddNumericValue::Vector(endpoint.to_array()).to_string())
+                node.shape_endpoint()
+                    .map(|(_, endpoint)| GddNumericValue::Vector(endpoint.to_array()).to_string())
             });
             if let Some(literal) = literal {
                 form.value
@@ -14418,7 +14418,7 @@ canvas.resize_armed = !canvas.resize_armed;
         }
     }
 
-    fn change_arrow_endpoint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn change_shape_endpoint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.copy_task.is_some() {
             return;
         }
@@ -14428,7 +14428,7 @@ canvas.resize_armed = !canvas.resize_armed;
         let Some(node) = form.selected_node() else {
             return;
         };
-        let Some(endpoint) = node.arrow_endpoint() else {
+        let Some((_, endpoint)) = node.shape_endpoint() else {
             return;
         };
         let input =
@@ -14441,7 +14441,7 @@ canvas.resize_armed = !canvas.resize_armed;
             Ok(components) => self.apply_graph_edit(
                 GraphiteCopy::EditNode {
                     node: Box::new(node.clone()),
-                    change: NodeCopyChange::ArrowEndpoint(DVec2::from_array(components)),
+                    change: NodeCopyChange::ShapeEndpoint(DVec2::from_array(components)),
                 },
                 window,
                 cx,
@@ -18440,23 +18440,24 @@ canvas.resize_armed = !canvas.resize_armed;
                                 || selected.polygon_radius().is_some() || selected.star_radii().is_some() || selected.arc_parameters().is_some() || selected.arrow_dimensions().is_some() || selected.spiral_turns().is_some(), |panel| {
                                 panel.child(self.render_shape_parameters(form, selected, working, cx))
                             })
-                            .when(selected.arrow_endpoint().is_some(), |panel| {
+                            .when_some(selected.shape_endpoint(), |panel, (shape, _)| {
+                                let name = if shape == GddCanvasShape::Line { "Line To" } else { "Arrow To" };
                                 panel
-                                    .child(Label::new("Arrow To (x, y)"))
+                                    .child(Label::new(format!("{name} (x, y)")))
                                     .child(div()
-                                        .debug_selector(|| "GRAPHITE-GDD-ARROW-ENDPOINT".into())
-                                        .id("graphite-gdd-arrow-endpoint")
-                                        .aria_label("Arrow To")
+                                        .debug_selector(|| "GRAPHITE-GDD-SHAPE-ENDPOINT".into())
+                                        .id("graphite-gdd-shape-endpoint")
+                                        .aria_label(name)
                                         .child(form.value.clone()))
                                     .child(div()
-                                        .debug_selector(|| "GRAPHITE-GDD-APPLY-ARROW-ENDPOINT".into())
+                                        .debug_selector(|| "GRAPHITE-GDD-APPLY-SHAPE-ENDPOINT".into())
                                         .child(Button::new(
-                                            "graphite-gdd-apply-arrow-endpoint",
-                                            if working { "Apply Arrow To" } else { "Save Arrow To in a Copy" },
+                                            "graphite-gdd-apply-shape-endpoint",
+                                            if working { format!("Apply {name}") } else { format!("Save {name} in a Copy") },
                                         )
                                         .disabled(self.copy_task.is_some())
                                         .on_click(cx.listener(|item, _, window, cx| {
-                                            item.change_arrow_endpoint(window, cx);
+                                            item.change_shape_endpoint(window, cx);
                                         }))))
                             })
                             .when_some(selected.arc_type(), |panel, arc_type| {
@@ -19026,7 +19027,7 @@ canvas.resize_armed = !canvas.resize_armed;
                             | NodeCopyChange::ArtboardBackground(_)
                             | NodeCopyChange::ShapeParameter(_, _)
                             | NodeCopyChange::ArcType(_)
-                            | NodeCopyChange::ArrowEndpoint(_)
+                            | NodeCopyChange::ShapeEndpoint(_)
                             | NodeCopyChange::RectangleCorners(_)
                             | NodeCopyChange::EllipseRadiusSource(_, _),
                         ..
@@ -47970,6 +47971,128 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn at_r13_10_workspace_edits_and_reopens_saved_line_endpoint(cx: &mut TestAppContext) {
+        use graphite_core_types::NodeParameter;
+        use graphite_std::vector_nodes::generator_nodes::line;
+
+        let (workspace, window) = native_workspace(cx).await;
+        window.simulate_resize(gpui::size(px(1160.), px(1400.)));
+        window.run_until_parked();
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let source = PathBuf::from("/project/saved-line-source.gdd");
+        window.dispatch_action(NewGraphiteFolder);
+        window.run_until_parked();
+        window.simulate_new_path_selection(|_| Some(source.clone()));
+        window.run_until_parked();
+        let item = workspace
+            .read_with(window, |workspace, cx| {
+                workspace.active_item_as::<GraphiteDocumentItem>(cx)
+            })
+            .expect("new native working document");
+        let original = read_graphite_folder(filesystem.as_ref(), &source)
+            .await
+            .expect("new folder")
+            .folder_files()
+            .expect("original folder entries");
+        paint(window);
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        click(window, "GRAPHITE-NODE-CATALOG");
+        click(window, "GRAPHITE-NODE-CATALOG-SEARCH");
+        window.simulate_input("Line");
+        window.run_until_parked();
+        paint(window);
+        click(window, "GRAPHITE-NODE-CATALOG-ADD-Line");
+        click(window, "GRAPHITE-NODE-CATALOG");
+        click(window, "GRAPHITE-GDD-NODE-COPY");
+        click(window, "GRAPHITE-GDD-NODE-COPY-CHOOSE");
+        click(window, "GRAPHITE-GDD-NODE-COPY-ITEM-0");
+
+        let state = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, cx| {
+                let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                    panic!("ready Line Inspector");
+                };
+                let node = form.selected_node().expect("selected Line");
+                let port = node
+                    .input_ports()
+                    .iter()
+                    .find(|port| port.index == line::LineToInput::INDEX)
+                    .expect("pinned Line To connector");
+                assert!(port.source.is_none());
+                let archive = item.model.read(cx).gdd_contents().expect("working graph");
+                (
+                    node.shape_endpoint(),
+                    node.storage_id(),
+                    port.exposed,
+                    archive.history_len(),
+                    archive.can_move_history(GddHistoryDirection::Redo),
+                )
+            })
+        };
+        let set_endpoint = |window: &mut gpui::VisualTestContext, text: &str| {
+            click(window, "GRAPHITE-GDD-SHAPE-ENDPOINT");
+            window.dispatch_action(editor::actions::SelectAll);
+            window.simulate_input(text);
+            click(window, "GRAPHITE-GDD-APPLY-SHAPE-ENDPOINT");
+        };
+
+        let (initial, identity, exposed, mut history, _) = state(window);
+        assert_eq!(initial, Some((GddCanvasShape::Line, DVec2::splat(100.))));
+        for rejected in ["1.0e308, 0", "inf, -0.5"] {
+            set_endpoint(window, rejected);
+            assert_eq!(state(window), (initial, identity, exposed, history, false));
+            item.read_with(window, |item, _| assert!(item.copy_feedback.is_some()));
+        }
+        let mut previous = initial;
+        for (text, endpoint) in [
+            ("0, 0", DVec2::ZERO),
+            ("-32.25, 48.5", DVec2::new(-32.25, 48.5)),
+        ] {
+            set_endpoint(window, text);
+            history += 1;
+            let changed = Some((GddCanvasShape::Line, endpoint));
+            let edited = (changed, identity, exposed, history, false);
+            assert_eq!(state(window), edited);
+            click(window, "GRAPHITE-GDD-UNDO");
+            assert_eq!(state(window), (previous, identity, exposed, history, true));
+            click(window, "GRAPHITE-GDD-REDO");
+            assert_eq!(state(window), edited);
+            previous = changed;
+        }
+
+        let destination = PathBuf::from("/project/saved-line-endpoint.gdd");
+        click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+        window.simulate_new_path_selection(|_| Some(destination.clone()));
+        window.run_until_parked();
+        let reopened = read_graphite_folder(filesystem.as_ref(), &destination)
+            .await
+            .expect("reopened Line");
+        let inspection = reopened
+            .graph_inspection()
+            .await
+            .expect("reopened editable graph");
+        let node = inspection
+            .nodes
+            .iter()
+            .find(|node| node.storage_id() == identity)
+            .expect("same Line");
+        assert_eq!(
+            node.shape_endpoint(),
+            Some((GddCanvasShape::Line, DVec2::new(-32.25, 48.5)))
+        );
+        assert_eq!(
+            read_graphite_folder(filesystem.as_ref(), &source)
+                .await
+                .expect("retained input folder")
+                .folder_files()
+                .expect("original entries"),
+            original,
+        );
+    }
+
+    #[gpui::test]
     async fn at_r13_9_workspace_edits_and_reopens_saved_arrow_endpoint(cx: &mut TestAppContext) {
         verify_painted_artboard(
             cx,
@@ -50234,7 +50357,10 @@ mod tests {
             }
             Some(PaintedShapeEdit::ArrowEndpoint) => {
                 let arrow = find(shape);
-                assert_eq!(arrow.arrow_endpoint(), Some(DVec2::splat(127.25)));
+                assert_eq!(
+                    arrow.shape_endpoint(),
+                    Some((GddCanvasShape::Arrow, DVec2::splat(127.25)))
+                );
                 assert_eq!(arrow.arrow_dimensions(), Some([10., 30., 20.]));
             }
             Some(PaintedShapeEdit::GridCells) => {
@@ -50393,7 +50519,7 @@ mod tests {
                 assert!(port.source.is_none());
                 let archive = item.model.read(cx).gdd_contents().expect("working graph");
                 (
-                    node.arrow_endpoint(),
+                    node.shape_endpoint().map(|(_, endpoint)| endpoint),
                     node.arrow_dimensions(),
                     node.storage_id(),
                     port.exposed,
@@ -50403,10 +50529,10 @@ mod tests {
             })
         };
         let set_endpoint = |window: &mut gpui::VisualTestContext, value: &str| {
-            click(window, "GRAPHITE-GDD-ARROW-ENDPOINT");
+            click(window, "GRAPHITE-GDD-SHAPE-ENDPOINT");
             window.dispatch_action(editor::actions::SelectAll);
             window.simulate_input(value);
-            click(window, "GRAPHITE-GDD-APPLY-ARROW-ENDPOINT");
+            click(window, "GRAPHITE-GDD-APPLY-SHAPE-ENDPOINT");
         };
 
         let (mut previous, dimensions, identity, exposed, mut history, _) = state(window);
