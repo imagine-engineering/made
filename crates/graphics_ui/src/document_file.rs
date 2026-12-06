@@ -116,6 +116,7 @@ actions!(
         OpenGraphiteFolder,
         /// Activates the Select tool in the Graphite Canvas.
         ActivateCanvasSelectTool,
+        ActivateCanvasShapeTool,
         ActivateCanvasRectangleTool,
         ActivateCanvasEllipseTool,
         /// Activates the Pen tool in the Graphite Canvas.
@@ -191,6 +192,7 @@ pub(crate) fn init(cx: &mut App) {
     };
     cx.bind_keys([
         gpui::KeyBinding::new("v", ActivateCanvasSelectTool, Some("GraphiteCanvas")),
+        gpui::KeyBinding::new("y", ActivateCanvasShapeTool, Some("GraphiteCanvas")),
         gpui::KeyBinding::new("m", ActivateCanvasRectangleTool, Some("GraphiteCanvas")),
         gpui::KeyBinding::new("e", ActivateCanvasEllipseTool, Some("GraphiteCanvas")),
         gpui::KeyBinding::new("p", ActivateCanvasPenTool, Some("GraphiteCanvas")),
@@ -9374,6 +9376,8 @@ impl GraphiteDocumentItem {
         let spline_active = drawing_tool == Some(GddCanvasDrawingTool::Spline);
         let can_edit_vector = self.scene_vector_document(cx).is_some();
         let can_draw_path = !canvas.artboards.is_empty() && can_edit_vector;
+        let polygon_active =
+            drawing_tool == Some(GddCanvasDrawingTool::Shape(GddCanvasShape::Polygon));
         let rectangle_active =
             drawing_tool == Some(GddCanvasDrawingTool::Shape(GddCanvasShape::Rectangle));
         let ellipse_active =
@@ -9756,6 +9760,7 @@ canvas.resize_armed = !canvas.resize_armed;
                             || pen_active
                             || freehand_active
                             || spline_active
+                            || polygon_active
                             || rectangle_active
                             || ellipse_active
                             || (can_draw && canvas.draw_armed))
@@ -10024,8 +10029,9 @@ canvas.resize_armed = !canvas.resize_armed;
                             .on_click(cx.listener(|item, _, window, cx| {
                                 item.activate_scene_select_tool(window, cx);
                             }))))
-                        .when(can_draw_path || rectangle_active || ellipse_active, |controls| {
+                        .when(can_draw_path || polygon_active || rectangle_active || ellipse_active, |controls| {
                             controls.children([
+                                (GddCanvasShape::Polygon, "graphite-gdd-canvas-polygon-tool", "GRAPHITE-GDD-CANVAS-POLYGON-TOOL", "Polygon", polygon_active),
                                 (GddCanvasShape::Rectangle, "graphite-gdd-canvas-rectangle-tool", "GRAPHITE-GDD-CANVAS-RECTANGLE-TOOL", "Rectangle", rectangle_active),
                                 (GddCanvasShape::Ellipse, "graphite-gdd-canvas-ellipse-tool", "GRAPHITE-GDD-CANVAS-ELLIPSE-TOOL", "Ellipse", ellipse_active),
                             ].map(|(shape, id, selector, label, active)| {
@@ -18760,6 +18766,17 @@ impl Render for GraphiteDocumentItem {
                 cx.listener(|item, _: &ActivateCanvasSelectTool, window, cx| {
                     if item.focus_handle.is_focused(window)
                         && item.activate_scene_select_tool(window, cx)
+                    {
+                        cx.stop_propagation();
+                    } else {
+                        cx.propagate();
+                    }
+                }),
+            )
+            .on_action(
+                cx.listener(|item, _: &ActivateCanvasShapeTool, window, cx| {
+                    if item.focus_handle.is_focused(window)
+                        && item.activate_scene_shape_tool(GddCanvasShape::Polygon, window, cx)
                     {
                         cx.stop_propagation();
                     } else {
@@ -37914,6 +37931,14 @@ mod tests {
 
     #[gpui::test]
     #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_shape_001_2_workspace_draws_and_reopens_an_editable_polygon(
+        cx: &mut TestAppContext,
+    ) {
+        check_workspace_draws_editable_shape(cx, GddCanvasShape::Polygon).await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
     async fn at_gra_shape_009_2_workspace_draws_and_reopens_an_editable_rectangle(
         cx: &mut TestAppContext,
     ) {
@@ -37934,13 +37959,14 @@ mod tests {
         use graphite_editor::messages::{
             portfolio::document::utility_types::network_interface::storage_metadata::StorageMetadataView,
             tool::common_functionality::graph_modification_utils::{
-                get_ellipse_id, get_fill_color, get_rectangle_id, get_stroke_color,
+                get_ellipse_id, get_fill_color, get_polygon_id, get_rectangle_id, get_stroke_color,
             },
         };
         use graphite_graph_craft::document::{NodeInput, value::TaggedValue};
-        use graphite_std::vector_nodes::generator_nodes::{ellipse, rectangle};
+        use graphite_std::vector_nodes::generator_nodes::{ellipse, rectangle, regular_polygon};
 
         let (key, selector) = match shape {
+            GddCanvasShape::Polygon => ("y", "GRAPHITE-GDD-CANVAS-POLYGON-TOOL"),
             GddCanvasShape::Rectangle => ("m", "GRAPHITE-GDD-CANVAS-RECTANGLE-TOOL"),
             GddCanvasShape::Ellipse => ("e", "GRAPHITE-GDD-CANVAS-ELLIPSE-TOOL"),
         };
@@ -38107,34 +38133,63 @@ mod tests {
                 .expect("saved shape layer");
             assert_eq!(get_fill_color(layer, interface), Some(Color::WHITE));
             assert_eq!(get_stroke_color(layer, interface), Some(Some(Color::BLACK)));
-            let (generator, indices, expected) = match shape {
+            let (generator, sizing) = match shape {
+                GddCanvasShape::Polygon => (
+                    get_polygon_id(layer, interface),
+                    vec![(regular_polygon::RadiusInput::INDEX, 10.5)],
+                ),
                 GddCanvasShape::Rectangle => (
                     get_rectangle_id(layer, interface),
-                    [rectangle::WidthInput::INDEX, rectangle::HeightInput::INDEX],
-                    [37., 21.],
+                    vec![
+                        (rectangle::WidthInput::INDEX, 37.),
+                        (rectangle::HeightInput::INDEX, 21.),
+                    ],
                 ),
                 GddCanvasShape::Ellipse => (
                     get_ellipse_id(layer, interface),
-                    [ellipse::RadiusXInput::INDEX, ellipse::RadiusYInput::INDEX],
-                    [18.5, 10.5],
+                    vec![
+                        (ellipse::RadiusXInput::INDEX, 18.5),
+                        (ellipse::RadiusYInput::INDEX, 10.5),
+                    ],
                 ),
             };
             let generator = generator.expect("editable parametric source");
             let node = interface
                 .document_node(&generator, &[])
                 .expect("shape generator");
-            let dimensions = indices.map(|index| {
-                let Some(TaggedValue::Number(value)) =
-                    node.inputs.get(index).and_then(NodeInput::as_value)
-                else {
-                    panic!("literal shape dimension");
-                };
-                *value
-            });
-            for (actual, expected) in dimensions.into_iter().zip(expected) {
+            let dimensions: Vec<_> = sizing
+                .into_iter()
+                .map(|(index, expected)| {
+                    let Some(TaggedValue::Number(value)) =
+                        node.inputs.get(index).and_then(NodeInput::as_value)
+                    else {
+                        panic!("literal shape dimension");
+                    };
+                    assert!(
+                        (*value - expected).abs() < 1e-3,
+                        "{value} expected {expected}"
+                    );
+                    *value
+                })
+                .collect();
+            if shape == GddCanvasShape::Polygon {
+                assert_eq!(
+                    node.input(regular_polygon::SidesInput)
+                        .and_then(NodeInput::as_value),
+                    Some(&TaggedValue::Integer(5)),
+                );
+                let vector = document
+                    .metadata()
+                    .layer_vector_data
+                    .get(&layer)
+                    .expect("evaluated polygon");
+                assert_eq!(vector.point_domain.ids().len(), 5);
+                assert_eq!(vector.segment_domain.ids().len(), 5);
+                let matrix = document.metadata().transform_to_viewport(layer).matrix2;
+                let aspect = matrix.x_axis.length() / matrix.y_axis.length();
                 assert!(
-                    (actual - expected).abs() < 1e-3,
-                    "{actual} expected {expected}"
+                    (aspect - 37. / 21.).abs() < 1e-3,
+                    "{aspect} expected source aspect"
                 );
             }
             let placed_center = document
@@ -45685,7 +45740,7 @@ mod tests {
             "Ellipse",
             "GRAPHITE-NODE-CATALOG-ADD-Ellipse",
             [0, 0, 0, 255],
-            Some(PaintedShapeEdit::Dimensions(GddCanvasShape::Ellipse)),
+            Some(PaintedShapeEdit::Dimensions(ShapeDimensionFixture::Ellipse)),
         )
         .await;
     }
@@ -45697,7 +45752,9 @@ mod tests {
             "Rectangle",
             "GRAPHITE-NODE-CATALOG-ADD-Rectangle",
             [0, 0, 0, 255],
-            Some(PaintedShapeEdit::Dimensions(GddCanvasShape::Rectangle)),
+            Some(PaintedShapeEdit::Dimensions(
+                ShapeDimensionFixture::Rectangle,
+            )),
         )
         .await;
     }
@@ -47519,8 +47576,14 @@ mod tests {
 
     #[derive(Clone, Copy)]
     enum PaintedShapeEdit {
-        Dimensions(GddCanvasShape),
+        Dimensions(ShapeDimensionFixture),
         RectangleCorners,
+    }
+
+    #[derive(Clone, Copy)]
+    enum ShapeDimensionFixture {
+        Rectangle,
+        Ellipse,
     }
 
     async fn verify_painted_artboard(
@@ -47804,10 +47867,10 @@ mod tests {
                 if origin == DVec2::ZERO && size == DVec2::new(1920.,1080.)
         ));
         match edit {
-            Some(PaintedShapeEdit::Dimensions(GddCanvasShape::Ellipse)) => {
+            Some(PaintedShapeEdit::Dimensions(ShapeDimensionFixture::Ellipse)) => {
                 assert_eq!(find(shape).ellipse_radii(), Some([72.5, 52.5]))
             }
-            Some(PaintedShapeEdit::Dimensions(GddCanvasShape::Rectangle)) => {
+            Some(PaintedShapeEdit::Dimensions(ShapeDimensionFixture::Rectangle)) => {
                 assert_eq!(find(shape).rectangle_dimensions(), Some([147.5, 130.25]))
             }
             Some(PaintedShapeEdit::RectangleCorners) => {
@@ -47908,10 +47971,10 @@ mod tests {
     fn verify_shape_dimension_edits(
         item: &Entity<GraphiteDocumentItem>,
         window: &mut gpui::VisualTestContext,
-        kind: GddCanvasShape,
+        kind: ShapeDimensionFixture,
     ) {
         let (fields, apply, initial, inputs, invalid, error) = match kind {
-            GddCanvasShape::Ellipse => (
+            ShapeDimensionFixture::Ellipse => (
                 [
                     "GRAPHITE-GDD-ELLIPSE-RADIUS-X",
                     "GRAPHITE-GDD-ELLIPSE-RADIUS-Y",
@@ -47925,7 +47988,7 @@ mod tests {
                 ["invalid", "1.7976931348623157e308"],
                 GddArchiveError::InvalidEllipseRadius,
             ),
-            GddCanvasShape::Rectangle => (
+            ShapeDimensionFixture::Rectangle => (
                 [
                     "GRAPHITE-GDD-RECTANGLE-WIDTH",
                     "GRAPHITE-GDD-RECTANGLE-HEIGHT",
@@ -47947,8 +48010,8 @@ mod tests {
                 };
                 let node = form.selected_node().expect("selected shape node");
                 match kind {
-                    GddCanvasShape::Ellipse => node.ellipse_radii(),
-                    GddCanvasShape::Rectangle => node.rectangle_dimensions(),
+                    ShapeDimensionFixture::Ellipse => node.ellipse_radii(),
+                    ShapeDimensionFixture::Rectangle => node.rectangle_dimensions(),
                 }
             })
         };

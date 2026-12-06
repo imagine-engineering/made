@@ -160,7 +160,7 @@ use graphite_std::{
     },
     vector_nodes::{
         auto_tangents, fill,
-        generator_nodes::{ellipse, rectangle},
+        generator_nodes::{ellipse, rectangle, regular_polygon},
         morph, solidify_stroke, spline, stroke,
     },
     vector_types::{
@@ -371,6 +371,8 @@ pub enum GddArchiveError {
     UnsupportedCanvasPathInsertion,
     #[error("Draw inside an editable Artboard or at an open endpoint on the selected Path.")]
     UnsupportedCanvasDrawingGesture,
+    #[error("The shape dimensions or transform are outside the Canvas limits.")]
+    InvalidCanvasShapeGeometry,
     #[error("Select an editable Graphite Rectangle with literal dimensions.")]
     UnsupportedRectangleDimension,
     #[error("Rectangle dimensions must be finite and nonnegative.")]
@@ -1458,6 +1460,7 @@ pub enum GddCanvasDrawingTool {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GddCanvasShape {
+    Polygon,
     Rectangle,
     Ellipse,
 }
@@ -1465,20 +1468,30 @@ pub enum GddCanvasShape {
 impl GddCanvasShape {
     fn source_type(self) -> ShapeType {
         match self {
+            Self::Polygon => ShapeType::Polygon,
             Self::Rectangle => ShapeType::Rectangle,
             Self::Ellipse => ShapeType::Ellipse,
         }
     }
 
-    fn input_indices(self) -> [usize; 2] {
+    fn input_indices(self) -> &'static [usize] {
         match self {
-            Self::Rectangle => [rectangle::WidthInput::INDEX, rectangle::HeightInput::INDEX],
-            Self::Ellipse => [ellipse::RadiusXInput::INDEX, ellipse::RadiusYInput::INDEX],
+            Self::Polygon => &[regular_polygon::RadiusInput::INDEX],
+            Self::Rectangle => &[rectangle::WidthInput::INDEX, rectangle::HeightInput::INDEX],
+            Self::Ellipse => &[ellipse::RadiusXInput::INDEX, ellipse::RadiusYInput::INDEX],
+        }
+    }
+
+    fn valid_dimension(self, value: f64) -> bool {
+        match self {
+            Self::Polygon => valid_saved_ellipse_radius(value),
+            Self::Rectangle | Self::Ellipse => value.is_finite() && value >= 0.,
         }
     }
 
     fn matches_template(self, template: &NodeTemplate) -> bool {
         let identifier = match self {
+            Self::Polygon => regular_polygon::IDENTIFIER,
             Self::Rectangle => rectangle::IDENTIFIER,
             Self::Ellipse => ellipse::IDENTIFIER,
         };
@@ -1658,7 +1671,7 @@ impl GddCanvasDrawingGesture {
         if node_id != generator
             || !shape.input_indices().contains(&input_index)
             || !matches!(&input, NodeInput::Value { exposed: false, .. })
-            || !matches!(input.as_value(), Some(TaggedValue::Number(value)) if value.is_finite() && *value >= 0.)
+            || !matches!(input.as_value(), Some(TaggedValue::Number(value)) if shape.valid_dimension(*value))
         {
             return Err(GddArchiveError::UnsupportedCanvasDrawingGesture);
         }
@@ -1708,6 +1721,27 @@ impl GddCanvasDrawingGesture {
                 if self.source.is_none()
                     && self.layer.is_some_and(|(active, _)| active == layer) =>
             {
+                if matches!(
+                    self.tool,
+                    SourceCanvasDrawingTool::Shape(GddCanvasShape::Polygon, _)
+                ) && let GraphOperationMessage::TransformSet { transform, .. } = &operation
+                    && (!transform.is_finite() || transform.matrix2.determinant() == 0.)
+                {
+                    // The pinned Polygon tool emits a zero radius when one drag dimension vanishes.
+                    // Its aspect ratio can be nonfinite until the pointer moves away from that axis.
+                    if let Some((_, generator)) = self.layer
+                        && self
+                            .document
+                            .network_interface
+                            .document_node(&generator, &[])
+                            .and_then(|node| node.input(regular_polygon::RadiusInput))
+                            .and_then(NodeInput::as_value)
+                            == Some(&TaggedValue::Number(0.))
+                    {
+                        return Ok(());
+                    }
+                    return Err(GddArchiveError::InvalidCanvasShapeGeometry);
+                }
                 let changes_transform =
                     matches!(operation, GraphOperationMessage::TransformSet { .. });
                 GraphOperationMessageHandler::default().process_message(
@@ -2026,9 +2060,9 @@ impl GddCanvasDrawingGesture {
                 .network_interface
                 .document_node(&generator, &[])
                 .ok_or(GddArchiveError::UnsupportedCanvasDrawingGesture)?;
-            if !shape.input_indices().into_iter().all(|index| {
+            if !shape.input_indices().iter().copied().all(|index| {
                 matches!(geometry.inputs.get(index).and_then(NodeInput::as_value),
-                    Some(TaggedValue::Number(value)) if value.is_finite() && *value > 0.)
+                    Some(TaggedValue::Number(value)) if shape.valid_dimension(*value) && *value != 0.)
             }) {
                 return Ok(None);
             }
@@ -3299,6 +3333,7 @@ pub enum GddGraphLayerPreview {
 
 #[derive(Clone, Copy)]
 enum SavedGraphicProfile {
+    Polygon,
     Rectangle([f64; 2], GddRectangleCorners),
     ColorValue,
     GradientValue,
@@ -4182,7 +4217,8 @@ impl GddGraphNode {
             ) if self.local_id != source.local_id => 0,
             (
                 SavedGraphicProfile::Fill,
-                SavedGraphicProfile::Rectangle(..)
+                SavedGraphicProfile::Polygon
+                | SavedGraphicProfile::Rectangle(..)
                 | SavedGraphicProfile::Ellipse(_)
                 | SavedGraphicProfile::EllipseList
                 | SavedGraphicProfile::EllipseWired,
@@ -20282,6 +20318,27 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
                     .into_iter()
                     .collect(),
                 SavedGraphicProfile::TextOutline,
+            )
+        }
+        DocumentNodeImplementation::ProtoNode(identifier)
+            if identifier == &regular_polygon::IDENTIFIER =>
+        {
+            let sides = node.input(regular_polygon::SidesInput)?;
+            let radius = node.input(regular_polygon::RadiusInput)?;
+            if !matches!(sides.as_value(), Some(TaggedValue::Integer(sides))
+                if (3..=MAX_PREVIEW_VALUES as i64).contains(sides))
+                || !matches!(radius.as_value(), Some(TaggedValue::Number(radius))
+                    if valid_saved_ellipse_radius(*radius))
+            {
+                return None;
+            }
+            (
+                resolve_proto_node_type(regular_polygon::IDENTIFIER)?,
+                vec![
+                    (regular_polygon::SidesInput::INDEX, sides),
+                    (regular_polygon::RadiusInput::INDEX, radius),
+                ],
+                SavedGraphicProfile::Polygon,
             )
         }
         DocumentNodeImplementation::ProtoNode(identifier)
