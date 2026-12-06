@@ -160,12 +160,15 @@ use graphite_std::{
     },
     vector_nodes::{
         auto_tangents, fill,
-        generator_nodes::{circle, ellipse, rectangle, regular_polygon, star},
+        generator_nodes::{arc, circle, ellipse, rectangle, regular_polygon, spiral, star},
         morph, solidify_stroke, spline, stroke,
     },
     vector_types::{
         Gradient, GradientForm, GradientRamp, GradientSettings,
-        vector::{misc::BoxCorners, style::RenderMode},
+        vector::{
+            misc::{BoxCorners, SpiralType},
+            style::RenderMode,
+        },
     },
 };
 use zip::ZipArchive;
@@ -1463,6 +1466,8 @@ pub enum GddCanvasShape {
     Polygon,
     Star,
     Circle,
+    Arc,
+    Spiral,
     Rectangle,
     Ellipse,
 }
@@ -1473,6 +1478,8 @@ impl GddCanvasShape {
             Self::Polygon => ShapeType::Polygon,
             Self::Star => ShapeType::Star,
             Self::Circle => ShapeType::Circle,
+            Self::Arc => ShapeType::Arc,
+            Self::Spiral => ShapeType::Spiral,
             Self::Rectangle => ShapeType::Rectangle,
             Self::Ellipse => ShapeType::Ellipse,
         }
@@ -1483,6 +1490,8 @@ impl GddCanvasShape {
             Self::Polygon => &[regular_polygon::RadiusInput::INDEX],
             Self::Star => &[star::Radius1Input::INDEX, star::Radius2Input::INDEX],
             Self::Circle => &[circle::RadiusInput::INDEX],
+            Self::Arc => &[arc::RadiusInput::INDEX],
+            Self::Spiral => &[spiral::OuterRadiusInput::INDEX],
             Self::Rectangle => &[rectangle::WidthInput::INDEX, rectangle::HeightInput::INDEX],
             Self::Ellipse => &[ellipse::RadiusXInput::INDEX, ellipse::RadiusYInput::INDEX],
         }
@@ -1491,7 +1500,8 @@ impl GddCanvasShape {
     fn valid_dimension(self, value: f64) -> bool {
         match self {
             Self::Polygon | Self::Star => valid_saved_ellipse_radius(value),
-            Self::Circle => value >= 0. && valid_saved_ellipse_radius(value),
+            Self::Circle | Self::Arc => value >= 0. && valid_saved_ellipse_radius(value),
+            Self::Spiral => value == 0. || valid_saved_default_spiral_radius(value),
             Self::Rectangle | Self::Ellipse => value.is_finite() && value >= 0.,
         }
     }
@@ -1501,6 +1511,8 @@ impl GddCanvasShape {
             Self::Polygon => regular_polygon::IDENTIFIER,
             Self::Star => star::IDENTIFIER,
             Self::Circle => circle::IDENTIFIER,
+            Self::Arc => arc::IDENTIFIER,
+            Self::Spiral => spiral::IDENTIFIER,
             Self::Rectangle => rectangle::IDENTIFIER,
             Self::Ellipse => ellipse::IDENTIFIER,
         };
@@ -1731,7 +1743,7 @@ impl GddCanvasDrawingGesture {
                     && self.layer.is_some_and(|(active, _)| active == layer) =>
             {
                 if let SourceCanvasDrawingTool::Shape(
-                    shape @ (GddCanvasShape::Polygon | GddCanvasShape::Star),
+                    shape @ (GddCanvasShape::Polygon | GddCanvasShape::Star | GddCanvasShape::Arc),
                     _,
                 ) = &self.tool
                     && let GraphOperationMessage::TransformSet { transform, .. } = &operation
@@ -3347,6 +3359,8 @@ enum SavedGraphicProfile {
     Polygon,
     Star,
     Circle,
+    Arc,
+    Spiral,
     Rectangle([f64; 2], GddRectangleCorners),
     ColorValue,
     GradientValue,
@@ -4233,6 +4247,8 @@ impl GddGraphNode {
                 SavedGraphicProfile::Polygon
                 | SavedGraphicProfile::Star
                 | SavedGraphicProfile::Circle
+                | SavedGraphicProfile::Arc
+                | SavedGraphicProfile::Spiral
                 | SavedGraphicProfile::Rectangle(..)
                 | SavedGraphicProfile::Ellipse(_)
                 | SavedGraphicProfile::EllipseList
@@ -18190,6 +18206,12 @@ fn valid_saved_rectangle_corners(radii: &[f64]) -> bool {
     radii.len() <= MAX_PREVIEW_VALUES && radii.iter().all(|radius| (radius * 2.).is_finite())
 }
 
+fn valid_saved_default_spiral_radius(radius: f64) -> bool {
+    // The Archimedean path uses squared radii in its arc-length integral. With a
+    // zero inner radius, requiring normal growth also keeps its denominator nonzero.
+    radius > 0. && (radius * 2.).powi(2).is_normal()
+}
+
 fn valid_saved_ellipse_radius(radius: f64) -> bool {
     // The source forms the diameter by subtracting the two opposite radii.
     (radius * 2.).is_finite()
@@ -20346,6 +20368,65 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
                 resolve_proto_node_type(circle::IDENTIFIER)?,
                 vec![(circle::RadiusInput::INDEX, radius)],
                 SavedGraphicProfile::Circle,
+            )
+        }
+        DocumentNodeImplementation::ProtoNode(identifier) if identifier == &spiral::IDENTIFIER => {
+            let expected = [
+                (
+                    spiral::SpiralTypeInput::INDEX,
+                    TaggedValue::SpiralType(SpiralType::Archimedean),
+                ),
+                (spiral::TurnsInput::INDEX, TaggedValue::Number(5.)),
+                (spiral::StartAngleInput::INDEX, TaggedValue::Number(0.)),
+                (spiral::InnerRadiusInput::INDEX, TaggedValue::Number(0.)),
+                (
+                    spiral::AngularResolutionInput::INDEX,
+                    TaggedValue::Number(90.),
+                ),
+            ];
+            let mut replacements = Vec::with_capacity(expected.len() + 1);
+            for (index, value) in expected {
+                let input = node.inputs.get(index)?;
+                if input.as_value() != Some(&value) {
+                    return None;
+                }
+                replacements.push((index, input));
+            }
+            let outer_radius = node.input(spiral::OuterRadiusInput)?;
+            if !matches!(outer_radius.as_value(), Some(TaggedValue::Number(radius))
+                if valid_saved_default_spiral_radius(*radius))
+            {
+                return None;
+            }
+            replacements.push((spiral::OuterRadiusInput::INDEX, outer_radius));
+            (
+                resolve_proto_node_type(spiral::IDENTIFIER)?,
+                replacements,
+                SavedGraphicProfile::Spiral,
+            )
+        }
+        DocumentNodeImplementation::ProtoNode(identifier) if identifier == &arc::IDENTIFIER => {
+            let radius = node.input(arc::RadiusInput)?;
+            let start_angle = node.input(arc::StartAngleInput)?;
+            let sweep_angle = node.input(arc::SweepAngleInput)?;
+            let arc_type = node.input(arc::ArcTypeInput)?;
+            if !matches!(radius.as_value(), Some(TaggedValue::Number(value)) if valid_saved_ellipse_radius(*value))
+                || ![start_angle, sweep_angle].into_iter().all(|input| {
+                    matches!(input.as_value(), Some(TaggedValue::Number(value)) if value.is_finite())
+                })
+                || !matches!(arc_type.as_value(), Some(TaggedValue::ArcType(_)))
+            {
+                return None;
+            }
+            (
+                resolve_proto_node_type(arc::IDENTIFIER)?,
+                vec![
+                    (arc::RadiusInput::INDEX, radius),
+                    (arc::StartAngleInput::INDEX, start_angle),
+                    (arc::SweepAngleInput::INDEX, sweep_angle),
+                    (arc::ArcTypeInput::INDEX, arc_type),
+                ],
+                SavedGraphicProfile::Arc,
             )
         }
         DocumentNodeImplementation::ProtoNode(identifier) if identifier == &star::IDENTIFIER => {

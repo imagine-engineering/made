@@ -5843,6 +5843,8 @@ impl GraphiteDocumentItem {
                 (GddCanvasShape::Polygon, "Polygon"),
                 (GddCanvasShape::Star, "Star"),
                 (GddCanvasShape::Circle, "Circle"),
+                (GddCanvasShape::Arc, "Arc"),
+                (GddCanvasShape::Spiral, "Spiral"),
             ] {
                 let item = item.clone();
                 let instance = canvas.instance.clone();
@@ -9431,7 +9433,11 @@ impl GraphiteDocumentItem {
         let generic_shape_active = matches!(
             drawing_tool,
             Some(GddCanvasDrawingTool::Shape(
-                GddCanvasShape::Polygon | GddCanvasShape::Star | GddCanvasShape::Circle
+                GddCanvasShape::Polygon
+                    | GddCanvasShape::Star
+                    | GddCanvasShape::Circle
+                    | GddCanvasShape::Arc
+                    | GddCanvasShape::Spiral
             ))
         );
         let rectangle_active =
@@ -38005,6 +38011,22 @@ mod tests {
 
     #[gpui::test]
     #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_shape_005_2_workspace_draws_and_reopens_an_editable_spiral(
+        cx: &mut TestAppContext,
+    ) {
+        check_workspace_draws_editable_shape(cx, GddCanvasShape::Spiral).await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_shape_004_2_workspace_draws_and_reopens_an_editable_arc(
+        cx: &mut TestAppContext,
+    ) {
+        check_workspace_draws_editable_shape(cx, GddCanvasShape::Arc).await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
     async fn at_gra_shape_003_2_workspace_draws_and_reopens_an_editable_circle(
         cx: &mut TestAppContext,
     ) {
@@ -38041,19 +38063,23 @@ mod tests {
         use graphite_editor::messages::{
             portfolio::document::utility_types::network_interface::storage_metadata::StorageMetadataView,
             tool::common_functionality::graph_modification_utils::{
-                get_circle_id, get_ellipse_id, get_fill_color, get_polygon_id, get_rectangle_id,
-                get_star_id, get_stroke_color,
+                get_arc_id, get_circle_id, get_ellipse_id, get_fill_color, get_polygon_id,
+                get_rectangle_id, get_spiral_id, get_star_id, get_stroke_color,
             },
         };
         use graphite_graph_craft::document::{NodeInput, value::TaggedValue};
         use graphite_std::vector_nodes::generator_nodes::{
-            circle, ellipse, rectangle, regular_polygon, star,
+            arc, circle, ellipse, rectangle, regular_polygon, spiral, star,
         };
 
+        use graphite_vector_types::vector::misc::{ArcType, SpiralType};
+
         let (key, selector) = match shape {
-            GddCanvasShape::Polygon | GddCanvasShape::Star | GddCanvasShape::Circle => {
-                ("y", "GRAPHITE-GDD-CANVAS-SHAPE-TOOL")
-            }
+            GddCanvasShape::Polygon
+            | GddCanvasShape::Star
+            | GddCanvasShape::Circle
+            | GddCanvasShape::Arc
+            | GddCanvasShape::Spiral => ("y", "GRAPHITE-GDD-CANVAS-SHAPE-TOOL"),
             GddCanvasShape::Rectangle => ("m", "GRAPHITE-GDD-CANVAS-RECTANGLE-TOOL"),
             GddCanvasShape::Ellipse => ("e", "GRAPHITE-GDD-CANVAS-ELLIPSE-TOOL"),
         };
@@ -38143,6 +38169,8 @@ mod tests {
         let menu_item = match shape {
             GddCanvasShape::Star => Some("MENU_ITEM-Star"),
             GddCanvasShape::Circle => Some("MENU_ITEM-Circle"),
+            GddCanvasShape::Arc => Some("MENU_ITEM-Arc"),
+            GddCanvasShape::Spiral => Some("MENU_ITEM-Spiral"),
             _ => None,
         };
         if let Some(menu_item) = menu_item {
@@ -38225,16 +38253,21 @@ mod tests {
         draft(window);
         release(window, finish);
 
-        let midpoint = if shape == GddCanvasShape::Circle {
-            let delta = finish - start;
-            start + delta.signum() * delta.abs().max_element() / 2.
+        let delta = finish - start;
+        let shape_origin = match shape {
+            GddCanvasShape::Circle => start + delta.signum() * delta.abs().max_element() / 2.,
+            GddCanvasShape::Spiral => start,
+            _ => start.midpoint(finish),
+        };
+        let hit_point = if shape == GddCanvasShape::Spiral {
+            start + DVec2::new(delta.length() / 5., 0.)
         } else {
-            start.midpoint(finish)
+            shape_origin
         };
         let inspect = |archive: &InspectedGddV1, document: &DocumentMessageHandler| {
             let hit = archive
-                .hit_test_canvas_artwork(document, midpoint)
-                .expect("filled new shape");
+                .hit_test_canvas_artwork(document, hit_point)
+                .expect("rendered new shape");
             assert_eq!(hit.layer_path().len(), 2, "shape belongs to the Artboard");
             let interface = &document.network_interface;
             let storage = StorageMetadataView::new(interface);
@@ -38246,7 +38279,10 @@ mod tests {
                         == hit.layer_path().last()
                 })
                 .expect("saved shape layer");
-            assert_eq!(get_fill_color(layer, interface), Some(Color::WHITE));
+            assert_eq!(
+                get_fill_color(layer, interface),
+                (shape != GddCanvasShape::Spiral).then_some(Color::WHITE),
+            );
             assert_eq!(get_stroke_color(layer, interface), Some(Some(Color::BLACK)));
             let (generator, sizing) = match shape {
                 GddCanvasShape::Star => (
@@ -38254,6 +38290,27 @@ mod tests {
                     vec![
                         (star::Radius1Input::INDEX, 10.5),
                         (star::Radius2Input::INDEX, 5.25),
+                    ],
+                ),
+                GddCanvasShape::Spiral => (
+                    get_spiral_id(layer, interface),
+                    vec![
+                        (spiral::TurnsInput::INDEX, 5.),
+                        (spiral::StartAngleInput::INDEX, 0.),
+                        (spiral::InnerRadiusInput::INDEX, 0.),
+                        (
+                            spiral::OuterRadiusInput::INDEX,
+                            DVec2::new(37., 21.).length(),
+                        ),
+                        (spiral::AngularResolutionInput::INDEX, 90.),
+                    ],
+                ),
+                GddCanvasShape::Arc => (
+                    get_arc_id(layer, interface),
+                    vec![
+                        (arc::RadiusInput::INDEX, 10.5),
+                        (arc::StartAngleInput::INDEX, 0.),
+                        (arc::SweepAngleInput::INDEX, 270.),
                     ],
                 ),
                 GddCanvasShape::Circle => (
@@ -38322,13 +38379,46 @@ mod tests {
                     "{aspect} expected source aspect"
                 );
             }
-            let placed_center = document
+            if shape == GddCanvasShape::Arc {
+                assert_eq!(
+                    node.input(arc::ArcTypeInput).and_then(NodeInput::as_value),
+                    Some(&TaggedValue::ArcType(ArcType::Open)),
+                );
+                let vector = document
+                    .metadata()
+                    .layer_vector_data
+                    .get(&layer)
+                    .expect("evaluated arc");
+                assert_eq!(vector.point_domain.ids().len(), 7);
+                assert_eq!(vector.segment_domain.ids().len(), 6);
+                let matrix = document.metadata().transform_to_viewport(layer).matrix2;
+                let aspect = matrix.x_axis.length() / matrix.y_axis.length();
+                assert!(
+                    (aspect - 37. / 21.).abs() < 1e-3,
+                    "{aspect} expected source aspect"
+                );
+            }
+            if shape == GddCanvasShape::Spiral {
+                assert_eq!(
+                    node.input(spiral::SpiralTypeInput)
+                        .and_then(NodeInput::as_value),
+                    Some(&TaggedValue::SpiralType(SpiralType::Archimedean)),
+                );
+                let vector = document
+                    .metadata()
+                    .layer_vector_data
+                    .get(&layer)
+                    .expect("evaluated spiral");
+                assert_eq!(vector.point_domain.ids().len(), 21);
+                assert_eq!(vector.segment_domain.ids().len(), 20);
+            }
+            let placed_origin = document
                 .metadata()
                 .transform_to_viewport(layer)
                 .transform_point2(DVec2::ZERO);
             assert!(
-                placed_center.abs_diff_eq(midpoint, 1e-3),
-                "{placed_center:?} expected {midpoint:?}"
+                placed_origin.abs_diff_eq(shape_origin, 1e-3),
+                "{placed_origin:?} expected {shape_origin:?}"
             );
             (
                 hit.layer_path().to_vec(),
@@ -38367,7 +38457,7 @@ mod tests {
                             .snapping_document
                             .as_deref()
                             .expect("rendered Canvas"),
-                        midpoint,
+                        hit_point,
                     )
                     .is_none()
             );
