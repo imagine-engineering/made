@@ -6,7 +6,7 @@ use graphics_core::evaluate::BasicBrushStyle;
 use graphics_core::formats::gdd::{
     GddCanvasPathAnchor, GddCanvasPathHandle, GddCanvasPathHandleGesture,
     GddCanvasPathHandleMarker, GddCanvasPathPointer, GddCanvasPathTransformGesture,
-    GddCanvasPenExtension, StorageNodeId,
+    GddCanvasPenGesture, StorageNodeId,
 };
 use graphite_core_types::Color;
 use graphite_editor::{
@@ -92,7 +92,7 @@ pub(crate) enum CanvasPathTarget {
     Anchor(Arc<GddCanvasPathAnchor>),
     DirectHandle(Arc<GddCanvasPathHandle>),
     Transform(Box<GddCanvasPathTransformGesture>),
-    Pen(Box<GddCanvasPenExtension>),
+    Pen(Box<GddCanvasPenGesture>),
     Handle {
         point: ManipulatorPointId,
         gesture: Box<GddCanvasPathHandleGesture>,
