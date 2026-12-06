@@ -2085,6 +2085,49 @@ mod tests {
     }
 
     #[test]
+    fn at_gra_node_257_1_resolves_the_pinned_spline_profiles() {
+        use graphite_core_types::list::Item;
+        use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::resolve_proto_node_type;
+        use graphite_std::vector_nodes::spline;
+
+        let identifier = spline::IDENTIFIER;
+        let registered = registered_node(identifier.as_str()).expect("pinned Spline");
+        assert_eq!(registered.metadata.display_name, "Spline");
+        assert_eq!(registered.metadata.category, "Vector: Modifier");
+        assert!(registered.metadata.context_features.is_empty());
+        assert_eq!(
+            registered
+                .metadata
+                .fields
+                .iter()
+                .map(|field| field.name)
+                .collect::<Vec<_>>(),
+            ["Content"]
+        );
+        let expected = [
+            ranked_signature([item!(Graphic)], concrete!(Item<Graphic>)),
+            ranked_signature([list!(Graphic)], concrete!(List<Graphic>)),
+            ranked_signature([item!(Vector)], concrete!(Item<Vector>)),
+            ranked_signature([list!(Vector)], concrete!(List<Vector>)),
+        ];
+        assert_eq!(registered.signatures, expected);
+        let definition =
+            resolve_proto_node_type(identifier.clone()).expect("pinned Spline editor definition");
+        assert_eq!(
+            definition.node_template.implementation,
+            NodeTemplateImplementation::ProtoNode(identifier)
+        );
+        assert_eq!(
+            definition.node_template.inputs,
+            vec![NodeInput::type_default(list!(Graphic), true)]
+        );
+        assert_eq!(
+            definition.node_template.call_argument,
+            concrete!(Context<'static>)
+        );
+    }
+
+    #[test]
     fn at_gra_node_161_1_preserves_the_pinned_brush_strokes_contract() {
         use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::resolve_proto_node_type;
         use graphite_std::brush::{Stroke, brush_strokes};

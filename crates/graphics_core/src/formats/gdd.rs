@@ -152,7 +152,7 @@ use graphite_std::{
     vector_nodes::{
         auto_tangents, fill,
         generator_nodes::{ellipse, rectangle},
-        morph, solidify_stroke, stroke,
+        morph, solidify_stroke, spline, stroke,
     },
     vector_types::{GradientRamp, vector::style::RenderMode},
 };
@@ -2434,6 +2434,7 @@ enum SavedGraphicProfile {
     InterpolationMorph,
     OriginsToPolyline,
     AutoTangents,
+    Spline,
     SolidifyStroke,
     StrokeItemAtIndex,
     Layer(GddGraphLayerPreview),
@@ -18101,6 +18102,22 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
                 SavedGraphicProfile::InterpolationMorph,
             )
         }
+        DocumentNodeImplementation::ProtoNode(identifier) if identifier == &spline::IDENTIFIER => {
+            let [content] = node.inputs.as_slice() else {
+                return None;
+            };
+            let definition = resolve_proto_node_type(spline::IDENTIFIER)?;
+            if !output_wire(content)
+                && definition.node_template.inputs.as_slice() != std::slice::from_ref(content)
+            {
+                return None;
+            }
+            (
+                definition,
+                vec![(spline::ContentInput::INDEX, content)],
+                SavedGraphicProfile::Spline,
+            )
+        }
         DocumentNodeImplementation::ProtoNode(identifier)
             if identifier == &auto_tangents::IDENTIFIER =>
         {
@@ -27056,6 +27073,187 @@ mod tests {
             max_viewport_pixels: 256 * 256,
             max_output_bytes: 64 * 1024,
         }
+    }
+
+    #[test]
+    fn at_gra_node_257_2_renders_and_reopens_the_pinned_spline() {
+        use graphite_core_types::{Context, Node, list::Item};
+        use graphite_resource::ResourceRegistry;
+        use graphite_std::vector_types::kurbo::BezPath;
+
+        struct SplineLayers;
+        impl NodeMetadataSource for SplineLayers {
+            fn is_layer(&self, path: &[NodeId], id: NodeId) -> bool {
+                path.is_empty() && matches!(id, NodeId(1 | 2))
+            }
+
+            fn reference(&self, path: &[NodeId]) -> Option<&str> {
+                match path {
+                    [NodeId(1)] => Some("Artboard"),
+                    [NodeId(2)] => Some("Merge"),
+                    [NodeId(3)] => Some("Path"),
+                    _ => None,
+                }
+            }
+        }
+
+        futures::executor::block_on(async {
+            let mut outlines = BezPath::new();
+            outlines.move_to((10., 10.));
+            outlines.line_to((45., 10.));
+            outlines.line_to((45., 45.));
+            outlines.line_to((10., 45.));
+            outlines.close_path();
+            outlines.move_to((20., 20.));
+            outlines.line_to((20., 33.));
+            outlines.line_to((33., 33.));
+            outlines.line_to((33., 20.));
+            outlines.close_path();
+            outlines.move_to((65., 12.));
+            outlines.line_to((98., 43.));
+            outlines.line_to((65., 43.));
+            outlines.line_to((98., 12.));
+            outlines.close_path();
+            outlines.move_to((11., 58.));
+            outlines.line_to((31., 72.));
+            outlines.line_to((31., 72.));
+            outlines.line_to((55., 57.));
+
+            let vector = Vector::from_bezpath(outlines);
+            let path = path_node_definition()
+                .expect("pinned Path")
+                .node_template_input_override([
+                    None,
+                    Some(NodeInput::value(
+                        TaggedValue::VectorModification(Box::new(
+                            VectorModification::create_from_vector(&vector),
+                        )),
+                        false,
+                    )),
+                ])
+                .into_parts()
+                .0;
+            let connect = |id| Some(NodeInput::node(NodeId(id), 0));
+            let artboard = artboard_node_definition()
+                .expect("pinned Artboard")
+                .node_template_input_override([
+                    None,
+                    connect(2),
+                    None,
+                    Some(NodeInput::value(
+                        TaggedValue::DVec2(DVec2::splat(120.)),
+                        false,
+                    )),
+                ])
+                .into_parts()
+                .0;
+            let layer = merge_node_definition()
+                .expect("pinned Merge")
+                .node_template_input_override([None, connect(5)])
+                .into_parts()
+                .0;
+            let spline = resolve_proto_node_type(spline::IDENTIFIER)
+                .expect("pinned Spline")
+                .node_template_input_override([connect(3)])
+                .into_parts()
+                .0;
+            let stroke = resolve_proto_node_type(stroke::IDENTIFIER)
+                .expect("pinned Stroke")
+                .node_template_input_override([
+                    connect(4),
+                    Some(NodeInput::value(TaggedValue::Color(Color::BLUE), false)),
+                ])
+                .into_parts()
+                .0;
+            let network = NodeNetwork {
+                nodes: [
+                    (NodeId(1), artboard),
+                    (NodeId(2), layer),
+                    (NodeId(3), path),
+                    (NodeId(4), spline),
+                    (NodeId(5), stroke),
+                ]
+                .into_iter()
+                .collect(),
+                exports: vec![NodeInput::node(NodeId(1), 0)],
+                ..Default::default()
+            };
+
+            let mut owner = document();
+            let resources = HashMapResourceStorage::new();
+            owner
+                .commit_from_runtime(
+                    &network,
+                    &SplineLayers,
+                    &ResourceRegistry::new(),
+                    &resources,
+                )
+                .expect("source spline graph");
+            let archive: Arc<[u8]> = owner
+                .export_to_bytes(
+                    ExportFormat::Zip,
+                    ExportOptions::default(),
+                    &resources,
+                    None,
+                )
+                .await
+                .expect("save original spline")
+                .into();
+            let original = open_gdd_zip(&archive, budget())
+                .await
+                .expect("reopen original spline");
+            let files = original.folder_files().expect("source files");
+            let frame = original
+                .render_document_canvas_svg(
+                    UVec2::splat(256),
+                    1.,
+                    None,
+                    path_monitor_viewport_budget(),
+                )
+                .await
+                .expect("render saved Spline");
+            let source = frame.snapping_document.expect("canvas geometry");
+            let interface = &source.network_interface;
+            let layer = source
+                .metadata()
+                .all_layers()
+                .find(|layer| !interface.is_artboard(&layer.to_node(), &[]))
+                .expect("Spline artwork layer");
+            let authored = interface
+                .compute_modified_vector(layer)
+                .expect("editable spline anchors");
+            let oracle = graphite_std::vector_nodes::SplineNode::new(crate::Input(
+                Item::new_from_element(authored.clone()),
+            ))
+            .eval(Context::default())
+            .await
+            .into_element();
+            let rendered = source
+                .metadata()
+                .layer_vector_data
+                .get(&layer)
+                .expect("evaluated spline geometry");
+            assert_eq!(rendered.point_domain, oracle.point_domain);
+            assert_eq!(rendered.segment_domain, oracle.segment_domain);
+            assert_eq!(rendered.point_domain, authored.point_domain);
+            assert_ne!(
+                authored.segment_domain.handles(),
+                rendered.segment_domain.handles()
+            );
+            assert_eq!(rendered.stroke_bezpath_iter().count(), 4);
+            assert_eq!(original.folder_files().expect("source after render"), files);
+
+            let mut invalid = network;
+            invalid
+                .nodes
+                .get_mut(&NodeId(4))
+                .expect("Spline node")
+                .inputs[0] = NodeInput::value(TaggedValue::Number(1.), false);
+            assert!(matches!(
+                saved_canvas_network(&invalid),
+                Err(GddArchiveError::UnsupportedGraphLayerPreview)
+            ));
+        });
     }
 
     #[test]
