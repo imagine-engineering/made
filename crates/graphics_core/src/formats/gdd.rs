@@ -566,6 +566,8 @@ pub enum GddArchiveError {
     InvalidArcAngle,
     #[error("The Arc angle already has this value")]
     UnchangedArcAngle,
+    #[error("This Arc does not have an editable literal Arc Type")]
+    UnsupportedArcType,
     #[error("This Arrow does not have editable literal dimensions")]
     UnsupportedArrowDimension,
     #[error("Enter a nonnegative Arrow dimension that can be rendered")]
@@ -3627,10 +3629,19 @@ pub enum GddGraphLayerPreview {
 
 #[derive(Clone, Copy)]
 enum SavedGraphicProfile {
-    Polygon { radius: f64, sides: i64 },
-    Star { radii: [f64; 2], sides: i64 },
+    Polygon {
+        radius: f64,
+        sides: i64,
+    },
+    Star {
+        radii: [f64; 2],
+        sides: i64,
+    },
     Circle(f64),
-    Arc([f64; 3]),
+    Arc {
+        parameters: [f64; 3],
+        arc_type: ArcType,
+    },
     Spiral,
     Grid,
     Arrow([f64; 3]),
@@ -3781,7 +3792,7 @@ impl GddShapeParameter {
             }
             (
                 Self::ArcRadius | Self::ArcStartAngle | Self::ArcSweepAngle,
-                SavedGraphicProfile::Arc(parameters),
+                SavedGraphicProfile::Arc { parameters, .. },
             )
             | (
                 Self::ArrowShaftWidth | Self::ArrowHeadWidth | Self::ArrowHeadLength,
@@ -4634,7 +4645,7 @@ impl GddGraphNode {
                 SavedGraphicProfile::Polygon { .. }
                 | SavedGraphicProfile::Star { .. }
                 | SavedGraphicProfile::Circle(_)
-                | SavedGraphicProfile::Arc(_)
+                | SavedGraphicProfile::Arc { .. }
                 | SavedGraphicProfile::Spiral
                 | SavedGraphicProfile::Grid
                 | SavedGraphicProfile::Arrow(_)
@@ -5142,9 +5153,16 @@ impl GddGraphNode {
         }
     }
 
+    pub fn arc_type(&self) -> Option<ArcType> {
+        match self.graphic_profile? {
+            SavedGraphicProfile::Arc { arc_type, .. } => Some(arc_type),
+            _ => None,
+        }
+    }
+
     pub fn arc_parameters(&self) -> Option<[f64; 3]> {
         match self.graphic_profile? {
-            SavedGraphicProfile::Arc(parameters) => Some(parameters),
+            SavedGraphicProfile::Arc { parameters, .. } => Some(parameters),
             _ => None,
         }
     }
@@ -15715,6 +15733,63 @@ impl InspectedGddV1 {
         Ok(copy)
     }
 
+    pub async fn set_arc_type_in_copy(
+        &self,
+        node: &GddGraphNode,
+        arc_type: ArcType,
+        budget: GddArchiveBudget,
+    ) -> Result<Self, GddArchiveError> {
+        self.check_node_edit_target(node)?;
+        let Some(SavedGraphicProfile::Arc {
+            parameters,
+            arc_type: original,
+        }) = node.graphic_profile
+        else {
+            return Err(GddArchiveError::UnsupportedArcType);
+        };
+        if arc_type == original {
+            return Err(GddArchiveError::UnchangedGraphInput);
+        }
+        let parameters = parameters.map(f64::to_bits);
+        let path = node.network_path.as_slice();
+        let inspect = |interface: &NodeNetworkInterface| {
+            let document = interface.document_node(&node.local_id, path)?;
+            match checked_saved_graphic_node(document)?.1 {
+                SavedGraphicProfile::Arc {
+                    parameters,
+                    arc_type,
+                } => Some((parameters.map(f64::to_bits), arc_type)),
+                _ => None,
+            }
+        };
+        let mut interface = self.runtime_graph().await?.into_interface()?;
+        if inspect(&interface) != Some((parameters, original)) {
+            return Err(GddArchiveError::UnsupportedArcType);
+        }
+        let index = arc::ArcTypeInput::INDEX;
+        let connector = InputConnector::node_at_index(node.local_id, index);
+        let exposed = interface
+            .input_from_connector(&connector, path)
+            .ok_or(GddArchiveError::UnsupportedArcType)?
+            .is_exposed();
+        interface.set_input(
+            &connector,
+            NodeInput::value(TaggedValue::ArcType(arc_type), exposed),
+            path,
+        );
+        let expected = Some((parameters, arc_type));
+        if inspect(&interface) != expected {
+            return Err(GddArchiveError::IncompleteGraphNodeEdit);
+        }
+        let copy = self
+            .finish_graph_input(node, interface, index, None, budget)
+            .await?;
+        if inspect(&copy.runtime_graph().await?.into_interface()?) != expected {
+            return Err(GddArchiveError::IncompleteGraphNodeEdit);
+        }
+        Ok(copy)
+    }
+
     pub async fn set_shape_parameter_in_copy(
         &self,
         node: &GddGraphNode,
@@ -21070,10 +21145,12 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
                 TaggedValue::Number(radius_value),
                 TaggedValue::Number(start_value),
                 TaggedValue::Number(sweep_value),
+                TaggedValue::ArcType(closure),
             ) = (
                 radius.as_value()?,
                 start_angle.as_value()?,
                 sweep_angle.as_value()?,
+                arc_type.as_value()?,
             )
             else {
                 return None;
@@ -21081,7 +21158,6 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
             if !valid_saved_ellipse_radius(*radius_value)
                 || !start_value.is_finite()
                 || !sweep_value.is_finite()
-                || !matches!(arc_type.as_value(), Some(TaggedValue::ArcType(_)))
             {
                 return None;
             }
@@ -21093,7 +21169,10 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
                     (arc::SweepAngleInput::INDEX, sweep_angle),
                     (arc::ArcTypeInput::INDEX, arc_type),
                 ],
-                SavedGraphicProfile::Arc([*radius_value, *start_value, *sweep_value]),
+                SavedGraphicProfile::Arc {
+                    parameters: [*radius_value, *start_value, *sweep_value],
+                    arc_type: *closure,
+                },
             )
         }
         DocumentNodeImplementation::ProtoNode(identifier) if identifier == &star::IDENTIFIER => {

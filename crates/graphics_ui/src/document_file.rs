@@ -1262,6 +1262,12 @@ impl DrawingOption {
     }
 }
 
+const ARC_TYPE_CHOICES: [(ShapeArcType, &str); 3] = [
+    (ShapeArcType::Open, "Open"),
+    (ShapeArcType::Closed, "Closed"),
+    (ShapeArcType::PieSlice, "Pie Slice"),
+];
+
 struct SavedDrawingOptionForm {
     tool: GddCanvasDrawingTool,
     option: DrawingOption,
@@ -2726,6 +2732,7 @@ enum NodeCopyChange {
     EmptyImageTransform(DAffine2),
     ArtworkFill(Option<graphite_core_types::Color>),
     ShapeParameter(GddShapeParameter, f64),
+    ArcType(ShapeArcType),
     RectangleCorners(GddRectangleCornerChange),
     EllipseRadiusSource(GddEllipseAxis, Option<Box<GddGraphNode>>),
     SetDocumentArtboard,
@@ -2826,6 +2833,9 @@ impl NodeCopyChange {
             Self::ShapeParameter(dimension, value) => Box::pin(
                 archive.set_shape_parameter_in_copy(node, dimension, value, ARCHIVE_BUDGET),
             ),
+            Self::ArcType(arc_type) => {
+                Box::pin(archive.set_arc_type_in_copy(node, arc_type, ARCHIVE_BUDGET))
+            }
             Self::EllipseRadiusSource(axis, source) => Box::pin(async move {
                 archive
                     .set_ellipse_radius_source_in_copy(
@@ -6007,11 +6017,7 @@ impl GraphiteDocumentItem {
     ) -> gpui::Div {
         let item = cx.weak_entity();
         let menu = ContextMenu::build(window, cx, |mut menu, _, _| {
-            for (arc_type, label) in [
-                (ShapeArcType::Open, "Open"),
-                (ShapeArcType::Closed, "Closed"),
-                (ShapeArcType::PieSlice, "Pie Slice"),
-            ] {
+            for (arc_type, label) in ARC_TYPE_CHOICES {
                 let item = item.clone();
                 let instance = canvas.instance.clone();
                 let revision = canvas.revision.clone();
@@ -15416,6 +15422,82 @@ canvas.resize_armed = !canvas.resize_armed;
         )
     }
 
+    fn render_saved_arc_type(
+        &self,
+        node: &GddGraphNode,
+        current: ShapeArcType,
+        working: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let item = cx.weak_entity();
+        let revision = self.model.read(cx).revision.clone();
+        let current_label = ARC_TYPE_CHOICES
+            .iter()
+            .find_map(|(choice, label)| (*choice == current).then_some(*label))
+            .unwrap_or("Arc Type");
+        let menu = ContextMenu::build(window, cx, |mut menu, _, _| {
+            for (arc_type, label) in ARC_TYPE_CHOICES {
+                let item = item.clone();
+                let revision = revision.clone();
+                let address = node.storage_id();
+                menu = menu.toggleable_entry(
+                    label,
+                    current == arc_type,
+                    IconPosition::Start,
+                    None,
+                    move |window, cx| {
+                        if current == arc_type {
+                            return;
+                        }
+                        if let Err(error) = item.update(cx, |item, cx| {
+                            let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                                return;
+                            };
+                            if !Arc::ptr_eq(&revision, &item.model.read(cx).revision) {
+                                return;
+                            }
+                            let Some(node) = form
+                                .selected_node()
+                                .filter(|node| node.storage_id() == address)
+                            else {
+                                return;
+                            };
+                            item.apply_graph_edit(
+                                GraphiteCopy::EditNode {
+                                    node: Box::new(node.clone()),
+                                    change: NodeCopyChange::ArcType(arc_type),
+                                },
+                                window,
+                                cx,
+                            );
+                        }) {
+                            log::debug!(
+                                "Graphite Inspector closed before editing Arc Type: {error:#}"
+                            );
+                        }
+                    },
+                );
+            }
+            menu
+        });
+        div()
+            .debug_selector(|| "GRAPHITE-GDD-SAVED-ARC-TYPE".into())
+            .child(
+                DropdownMenu::new(
+                    "graphite-gdd-saved-arc-type",
+                    if working {
+                        current_label
+                    } else {
+                        "Save Arc Type in a Copy"
+                    },
+                    menu,
+                )
+                .disabled(self.copy_task.is_some())
+                .aria_label("Arc Type"),
+            )
+    }
+
     fn render_shape_parameters(
         &self,
         form: &NodeCopyForm,
@@ -18227,6 +18309,9 @@ canvas.resize_armed = !canvas.resize_armed;
                                 || selected.polygon_radius().is_some() || selected.star_radii().is_some() || selected.arc_parameters().is_some() || selected.arrow_dimensions().is_some(), |panel| {
                                 panel.child(self.render_shape_parameters(form, selected, working, cx))
                             })
+                            .when_some(selected.arc_type(), |panel, arc_type| {
+                                panel.child(self.render_saved_arc_type(selected, arc_type, working, window, cx))
+                            })
                             .when_some(selected.rectangle_corners().filter(|_| working), |panel, corners| {
                                 panel.child(self.render_rectangle_corners(form, corners, cx))
                             })
@@ -18790,6 +18875,7 @@ canvas.resize_armed = !canvas.resize_armed;
                             | NodeCopyChange::ArtworkFill(_)
                             | NodeCopyChange::ArtboardBackground(_)
                             | NodeCopyChange::ShapeParameter(_, _)
+                            | NodeCopyChange::ArcType(_)
                             | NodeCopyChange::RectangleCorners(_)
                             | NodeCopyChange::EllipseRadiusSource(_, _),
                         ..
@@ -47484,6 +47570,18 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn at_r13_6_workspace_edits_and_reopens_saved_arc_type(cx: &mut TestAppContext) {
+        verify_painted_artboard(
+            cx,
+            "Arc",
+            "GRAPHITE-NODE-CATALOG-ADD-Arc",
+            [0, 0, 0, 255],
+            Some(PaintedShapeEdit::ArcType),
+        )
+        .await;
+    }
+
+    #[gpui::test]
     async fn at_r13_6_workspace_edits_and_reopens_arc_parameters(cx: &mut TestAppContext) {
         verify_painted_artboard(
             cx,
@@ -49330,6 +49428,7 @@ mod tests {
         Radius(SingleRadiusFixture),
         Sides { before: i64, after: i64 },
         Parameters(SavedShapeParameterFixture),
+        ArcType,
         RectangleCorners,
     }
 
@@ -49498,6 +49597,7 @@ mod tests {
                 PaintedShapeEdit::Sides { before, after } => {
                     verify_saved_shape_side_edits(&item, window, before, after)
                 }
+                PaintedShapeEdit::ArcType => verify_saved_arc_type(&item, window),
                 PaintedShapeEdit::Parameters(fixture) => {
                     verify_saved_shape_parameters(&item, window, fixture)
                 }
@@ -49544,6 +49644,21 @@ mod tests {
             else {
                 panic!("fitted document Canvas");
             };
+            if matches!(edit, Some(PaintedShapeEdit::ArcType)) {
+                use graphite_document_graph_storage::NodeMetadataSource;
+                use graphite_editor::messages::portfolio::document::utility_types::network_interface::storage_metadata::StorageMetadataView;
+
+                let document = item.scene_canvas.as_ref()
+                    .and_then(|canvas| canvas.snapping_document.as_deref())
+                    .expect("rendered source Arc Canvas");
+                let storage = StorageMetadataView::new(&document.network_interface);
+                let layer = document.metadata().all_layers().find(|layer| {
+                    storage.storage_node_id(&[], layer.to_node()) == addresses.get("Merge").copied()
+                }).expect("painted Arc layer");
+                let vector = document.metadata().layer_vector_data.get(&layer).expect("painted Arc geometry");
+                assert_eq!(vector.point_domain.ids().len(), 8);
+                assert_eq!(vector.segment_domain.ids().len(), 8);
+            }
             let size = image.size(0);
             let width = size.width.0 as usize;
             let height = size.height.0 as usize;
@@ -49676,6 +49791,11 @@ mod tests {
                     assert_eq!(node.polygon_radius(), Some(50.));
                 }
             }
+            Some(PaintedShapeEdit::ArcType) => {
+                let arc = find(shape);
+                assert_eq!(arc.arc_type(), Some(ShapeArcType::PieSlice));
+                assert_eq!(arc.arc_parameters(), Some([50., 0., 270.]));
+            }
             Some(PaintedShapeEdit::Parameters(SavedShapeParameterFixture::Arc)) => {
                 assert_eq!(find(shape).arc_parameters(), Some([107.25, -400.5, 271.25]));
                 let offset = (60 * 1920 + 60) * 4;
@@ -49800,6 +49920,72 @@ mod tests {
         );
         click(window, "GRAPHITE-GDD-REDO");
         assert_eq!(state(window), expected);
+    }
+
+    fn verify_saved_arc_type(
+        item: &Entity<GraphiteDocumentItem>,
+        window: &mut gpui::VisualTestContext,
+    ) {
+        use graphite_core_types::NodeParameter;
+        use graphite_std::vector_nodes::generator_nodes::arc;
+
+        let state = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, cx| {
+                let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                    panic!("ready Arc Inspector");
+                };
+                let node = form.selected_node().expect("selected Arc");
+                let contents = item.model.read(cx).gdd_contents().expect("working graph");
+                let port = node
+                    .input_ports()
+                    .iter()
+                    .find(|port| port.index == arc::ArcTypeInput::INDEX)
+                    .expect("Arc Type connector");
+                (
+                    node.arc_type(),
+                    node.arc_parameters(),
+                    node.storage_id(),
+                    port.exposed,
+                    contents.history_len(),
+                    contents.can_move_history(GddHistoryDirection::Redo),
+                )
+            })
+        };
+        let (mut current, dimensions, identity, exposed, mut history_len, _) = state(window);
+        assert_eq!(current, Some(ShapeArcType::Open));
+        assert_eq!(dimensions, Some([50., 0., 270.]));
+        for (value, entry) in [
+            (ShapeArcType::Closed, "MENU_ITEM-Closed"),
+            (ShapeArcType::Open, "MENU_ITEM-Open"),
+            (ShapeArcType::PieSlice, "MENU_ITEM-Pie Slice"),
+        ] {
+            click(window, "GRAPHITE-GDD-SAVED-ARC-TYPE");
+            click(window, entry);
+            history_len += 1;
+            let edited = (
+                Some(value),
+                dimensions,
+                identity,
+                exposed,
+                history_len,
+                false,
+            );
+            assert_eq!(state(window), edited);
+            click(window, "GRAPHITE-GDD-UNDO");
+            assert_eq!(
+                state(window),
+                (current, dimensions, identity, exposed, history_len, true)
+            );
+            click(window, "GRAPHITE-GDD-REDO");
+            assert_eq!(state(window), edited);
+            current = Some(value);
+        }
+        click(window, "GRAPHITE-GDD-SAVED-ARC-TYPE");
+        click(window, "MENU_ITEM-Pie Slice");
+        assert_eq!(
+            state(window),
+            (current, dimensions, identity, exposed, history_len, false)
+        );
     }
 
     fn verify_saved_shape_parameters(
