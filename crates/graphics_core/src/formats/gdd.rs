@@ -82,7 +82,8 @@ use graphite_editor::{
             common_functionality::{
                 graph_modification_utils::get_fill_color, pivot::PivotGizmo,
                 shape_editor::ShapeState, shapes::shape_utility::ShapeType,
-                stroke_options::StrokeOptionsUpdate, utility_functions::closest_open_path_endpoint,
+                stroke_options::StrokeOptionsUpdate, transformation_cage::BoundingBoxManager,
+                utility_functions::closest_open_path_endpoint,
             },
             tool_messages::{
                 eyedropper_tool::{EyedropperTool, EyedropperToolMessage, PrimarySecondary},
@@ -93,6 +94,7 @@ use graphite_editor::{
                 pen_tool::PenTool,
                 shape_tool::{ShapeOptionsUpdate, ShapeTool, ShapeToolData, ShapeToolMessage},
                 spline_tool::{SplineOptionsUpdate, SplineTool, SplineToolMessage},
+                text_tool::{TextTool, TextToolMessage},
             },
             transform_layer::{
                 TransformLayerMessage, TransformLayerMessageHandler,
@@ -109,6 +111,7 @@ use graphite_editor::{
         clipboard::utility_types::{
             ClipboardItem, ClipboardLayer, ClipboardResource, ClipboardVectorEntry, ResourceData,
         },
+        portfolio::document::overlays::utility_types::OverlayContext,
         prelude::NavigationMessageHandler,
         tool::common_functionality::graph_modification_utils::{
             get_blend_mode, get_clip_mode, get_fill, get_fill_id, get_opacity,
@@ -451,6 +454,8 @@ pub enum GddArchiveError {
     InvalidArtworkFontSize,
     #[error("Enter finite artwork bounds of at least 1 px, or leave them empty.")]
     InvalidArtworkTextBounds,
+    #[error("The selected Graphite Text frame cannot be resized.")]
+    UnsupportedCanvasTextBounds,
     #[error("Select a Graphite Fill node with an editable solid Paint input.")]
     UnsupportedGraphFillColor,
     #[error("Enter finite sRGB fill channels between 0 and 1.")]
@@ -1452,6 +1457,13 @@ impl GddCanvasTextDraft {
         }
     }
 
+    pub fn selected_layer(&self) -> Option<StorageNodeId> {
+        match self {
+            Self::Create(_) => None,
+            Self::Edit(selection) => Some(selection.layer),
+        }
+    }
+
     pub fn initial_text(&self) -> &str {
         match self {
             Self::Create(_) => "",
@@ -2265,6 +2277,368 @@ fn canvas_shape_placement(
         .map_or(DAffine2::IDENTITY, |node| {
             get_current_transform(&node.inputs)
         })
+}
+
+const TEXT_BOUNDS_INPUTS: [usize; 4] = [
+    artwork_text::HasMaxWidthInput::INDEX,
+    artwork_text::MaxWidthInput::INDEX,
+    artwork_text::HasMaxHeightInput::INDEX,
+    artwork_text::MaxHeightInput::INDEX,
+];
+
+#[derive(Clone, Copy, PartialEq)]
+struct CanvasTextBoundsGeometry {
+    layout: GddArtworkTextLayout,
+    placement: DAffine2,
+}
+
+fn saved_canvas_text_bounds(
+    interface: &NodeNetworkInterface,
+    layer: LayerNodeIdentifier,
+) -> Option<(NodeId, CanvasTextBoundsGeometry)> {
+    use graphite_editor::messages::tool::common_functionality::graph_modification_utils::get_text_id;
+
+    let generator = get_text_id(layer, interface)?;
+    let node = interface.document_node(&generator, &[])?;
+    let (_, layout) = saved_artwork_text_literals(node)?;
+    if TEXT_BOUNDS_INPUTS
+        .into_iter()
+        .any(|index| node.inputs.get(index).is_none_or(NodeInput::is_exposed))
+    {
+        return None;
+    }
+    let placement = match canvas_text_bounds_transform(interface, layer) {
+        Some(transform) => {
+            let node = interface.document_node(&transform, &[])?;
+            let literal = |index| {
+                node.inputs
+                    .get(index)
+                    .and_then(NodeInput::as_non_exposed_value)
+            };
+            if !matches!(
+                literal(transform::TranslationInput::INDEX),
+                Some(TaggedValue::DVec2(_))
+            ) || !matches!(
+                literal(transform::RotationInput::INDEX),
+                Some(TaggedValue::Number(_))
+            ) || !matches!(
+                literal(transform::ScaleInput::INDEX),
+                Some(TaggedValue::DVec2(_))
+            ) || !matches!(
+                literal(transform::SkewInput::INDEX),
+                Some(TaggedValue::DVec2(_))
+            ) {
+                return None;
+            }
+            get_current_transform(&node.inputs)
+        }
+        None => DAffine2::IDENTITY,
+    };
+    placement
+        .inverse()
+        .is_finite()
+        .then_some((generator, CanvasTextBoundsGeometry { layout, placement }))
+}
+
+fn canvas_text_bounds_transform(
+    interface: &NodeNetworkInterface,
+    layer: LayerNodeIdentifier,
+) -> Option<NodeId> {
+    let definition = DefinitionIdentifier::ProtoNode(transform::IDENTIFIER);
+    ModifyInputsContext::locate_node_in_layer_chain(&definition, layer, interface)
+}
+
+struct CanvasTextBoundsTarget {
+    layer: LayerNodeIdentifier,
+    generator: NodeId,
+    geometry: CanvasTextBoundsGeometry,
+    cage: BoundingBoxManager,
+}
+
+fn canvas_text_bounds_cursor(cage: &BoundingBoxManager, position: DVec2) -> MouseCursorIcon {
+    let mut input = InputPreprocessorMessageHandler::default();
+    input.mouse.position = position;
+    cage.get_cursor(&input, false, false, None)
+}
+
+#[derive(Clone)]
+pub struct GddCanvasTextBoundsEdit {
+    snapshot: Arc<()>,
+    layer: StorageNodeId,
+    generator: StorageNodeId,
+    previous: CanvasTextBoundsGeometry,
+    next: CanvasTextBoundsGeometry,
+}
+
+impl GddCanvasTextBoundsEdit {
+    fn target(
+        &self,
+        interface: &mut NodeNetworkInterface,
+    ) -> Result<(LayerNodeIdentifier, NodeId, CanvasTextBoundsGeometry), GddArchiveError> {
+        load_root_layer_structure(interface)?;
+        let storage = StorageMetadataView::new(interface);
+        let layer = interface
+            .document_metadata()
+            .all_layers()
+            .find(|layer| storage.storage_node_id(&[], layer.to_node()) == Some(self.layer))
+            .ok_or(GddArchiveError::StaleGraphNode)?;
+        let (generator, geometry) = saved_canvas_text_bounds(interface, layer)
+            .ok_or(GddArchiveError::UnsupportedCanvasTextBounds)?;
+        if storage.storage_node_id(&[], generator) != Some(self.generator)
+            || interface.selected_nodes().layer_locked(layer, interface)
+            || !interface.selected_nodes().layer_visible(layer, interface)
+        {
+            return Err(GddArchiveError::StaleGraphNode);
+        }
+        Ok((layer, generator, geometry))
+    }
+
+    fn verify(&self, interface: &mut NodeNetworkInterface) -> Result<(), GddArchiveError> {
+        let (_, _, actual) = self.target(interface)?;
+        if actual.layout != self.next.layout
+            || !actual.placement.abs_diff_eq(self.next.placement, 1e-9)
+        {
+            return Err(GddArchiveError::IncompleteGraphNodeEdit);
+        }
+        Ok(())
+    }
+
+    fn apply(&self, interface: &mut NodeNetworkInterface) -> Result<(), GddArchiveError> {
+        let (layer, generator, current) = self.target(interface)?;
+        if current.layout != self.previous.layout
+            || !current.placement.abs_diff_eq(self.previous.placement, 1e-9)
+        {
+            return Err(GddArchiveError::StaleGraphNode);
+        }
+        let (Some(width), Some(height)) = (self.next.layout.max_width, self.next.layout.max_height)
+        else {
+            return Err(GddArchiveError::InvalidArtworkTextBounds);
+        };
+        if ![width, height]
+            .into_iter()
+            .all(valid_artwork_text_dimension)
+            || !self.next.placement.inverse().is_finite()
+        {
+            return Err(GddArchiveError::InvalidArtworkTextBounds);
+        }
+        let mut expected = interface
+            .document_node(&generator, &[])
+            .ok_or(GddArchiveError::StaleGraphNode)?
+            .clone();
+        let values = [
+            TaggedValue::Bool(true),
+            TaggedValue::Number(width),
+            TaggedValue::Bool(true),
+            TaggedValue::Number(height),
+        ];
+        let mut updates = Vec::new();
+        for (index, value) in TEXT_BOUNDS_INPUTS.into_iter().zip(values) {
+            let expected_input = expected
+                .inputs
+                .get_mut(index)
+                .ok_or(GddArchiveError::UnsupportedCanvasTextBounds)?;
+            let input = NodeInput::value(value, false);
+            if *expected_input != input {
+                *expected_input = input.clone();
+                updates.push((InputConnector::node_at_index(generator, index), input));
+            }
+        }
+        if saved_artwork_text_literals(&expected).is_none() {
+            return Err(GddArchiveError::InvalidArtworkTextBounds);
+        }
+        if !self
+            .next
+            .placement
+            .matrix2
+            .abs_diff_eq(current.placement.matrix2, 1e-9)
+        {
+            return Err(GddArchiveError::InvalidArtworkTextBounds);
+        }
+        if !self
+            .next
+            .placement
+            .translation
+            .abs_diff_eq(current.placement.translation, 1e-9)
+        {
+            if let Some(transform) = canvas_text_bounds_transform(interface, layer) {
+                interface.set_input(
+                    &InputConnector::node(transform, transform::TranslationInput),
+                    NodeInput::value(TaggedValue::DVec2(self.next.placement.translation), false),
+                    &[],
+                );
+            } else {
+                let mut responses = VecDeque::new();
+                ModifyInputsContext::new_with_layer(layer, interface, &mut responses)
+                    .ok_or(GddArchiveError::UnsupportedCanvasTextBounds)?
+                    .transform_set(self.next.placement, TransformIn::Local, true);
+            }
+        }
+        for (connector, input) in updates {
+            interface.set_input(&connector, input, &[]);
+        }
+        if interface.document_node(&generator, &[]) != Some(&expected) {
+            return Err(GddArchiveError::IncompleteGraphNodeEdit);
+        }
+        self.verify(interface)
+    }
+}
+
+pub struct GddCanvasTextBoundsGesture {
+    document: Box<DocumentMessageHandler>,
+    tool: TextTool,
+    input: InputPreprocessorMessageHandler,
+    viewport: ViewportMessageHandler,
+    shape: ShapeState,
+    layer: LayerNodeIdentifier,
+    generator: NodeId,
+    viewport_to_parent: DAffine2,
+    rendered_to_saved: DAffine2,
+    cage: BoundingBoxManager,
+    next_cage_transform: DAffine2,
+    last: GddCanvasPathPointer,
+    edit: GddCanvasTextBoundsEdit,
+}
+
+impl GddCanvasTextBoundsGesture {
+    fn dispatch(
+        &mut self,
+        pointer: GddCanvasPathPointer,
+        message: TextToolMessage,
+    ) -> Result<VecDeque<Message>, GddArchiveError> {
+        if !pointer.position.is_finite() {
+            return Err(GddArchiveError::InvalidArtworkTextBounds);
+        }
+        self.input.mouse.position = pointer.position;
+        self.input.keyboard = Default::default();
+        for (key, pressed) in [(Key::Alt, pointer.alt), (Key::Shift, pointer.shift)] {
+            if pressed {
+                self.input.keyboard.set(key as usize);
+            }
+        }
+        dispatch_source_canvas_tool(
+            &mut self.tool,
+            &mut self.document,
+            &self.input,
+            &mut self.shape,
+            &self.viewport,
+            ToolMessage::Text(message),
+            DEFAULT_CANVAS_WORKING_COLORS,
+        )
+    }
+
+    pub fn move_pointer(&mut self, pointer: GddCanvasPathPointer) -> Result<(), GddArchiveError> {
+        let replies = self.dispatch(
+            pointer,
+            TextToolMessage::PointerMove {
+                center: Key::Alt,
+                lock_ratio: Key::Shift,
+            },
+        )?;
+        let [has_width, width, has_height, height] =
+            TEXT_BOUNDS_INPUTS.map(|index| InputConnector::node_at_index(self.generator, index));
+        let mut flags = [false; 2];
+        let mut dimensions = [None; 2];
+        let mut placement = None;
+        for reply in replies {
+            match reply {
+                Message::Portfolio(PortfolioMessage::Document(DocumentMessage::NodeGraph(
+                    NodeGraphMessage::SetInput {
+                        input_connector,
+                        input,
+                    },
+                ))) => match input.as_value() {
+                    Some(TaggedValue::Bool(true)) if input_connector == has_width => {
+                        flags[0] = true
+                    }
+                    Some(TaggedValue::Bool(true)) if input_connector == has_height => {
+                        flags[1] = true
+                    }
+                    Some(TaggedValue::Number(value))
+                        if input_connector == width && valid_artwork_text_dimension(*value) =>
+                    {
+                        dimensions[0] = Some(*value)
+                    }
+                    Some(TaggedValue::Number(value))
+                        if input_connector == height && valid_artwork_text_dimension(*value) =>
+                    {
+                        dimensions[1] = Some(*value)
+                    }
+                    _ => return Err(GddArchiveError::InvalidArtworkTextBounds),
+                },
+                Message::Portfolio(PortfolioMessage::Document(
+                    DocumentMessage::GraphOperation(GraphOperationMessage::TransformSet {
+                        layer,
+                        transform,
+                        transform_in: TransformIn::Viewport,
+                        skip_rerender: false,
+                    }),
+                )) if layer == self.layer => placement = Some(transform),
+                _ => {}
+            }
+        }
+        let ([true, true], [Some(width), Some(height)], Some(transform)) =
+            (flags, dimensions, placement)
+        else {
+            return Err(GddArchiveError::UnsupportedCanvasTextBounds);
+        };
+        let placement = self.viewport_to_parent * transform * self.rendered_to_saved;
+        if !placement.inverse().is_finite() {
+            return Err(GddArchiveError::InvalidArtworkTextBounds);
+        }
+        self.edit.next = CanvasTextBoundsGeometry {
+            placement,
+            layout: GddArtworkTextLayout {
+                max_width: Some(width),
+                max_height: Some(height),
+                ..self.edit.previous.layout
+            },
+        };
+        self.next_cage_transform = transform;
+        self.last = pointer;
+        Ok(())
+    }
+
+    pub fn overlays(&self, context: &mut OverlayContext) -> MouseCursorIcon {
+        let mut cage = BoundingBoxManager {
+            bounds: self.cage.bounds,
+            transform: self.cage.transform,
+            ..Default::default()
+        };
+        if let Some(edit) = self.edit()
+            && let (Some(width), Some(height)) =
+                (edit.next.layout.max_width, edit.next.layout.max_height)
+        {
+            cage.bounds[1] = cage.bounds[0] + DVec2::new(width, height);
+            cage.transform = self.next_cage_transform;
+        }
+        cage.render_overlays(context, true);
+        let mut input = InputPreprocessorMessageHandler::default();
+        input.mouse.position = self.last.position;
+        self.cage.get_cursor(&input, false, true, None)
+    }
+
+    pub fn edit(&self) -> Option<GddCanvasTextBoundsEdit> {
+        (self.edit.previous != self.edit.next).then(|| self.edit.clone())
+    }
+
+    pub fn finish(
+        mut self,
+        pointer: GddCanvasPathPointer,
+    ) -> Result<Option<GddCanvasTextBoundsEdit>, GddArchiveError> {
+        if self.last != pointer {
+            self.move_pointer(pointer)?;
+        }
+        let replies = self.dispatch(pointer, TextToolMessage::DragStop)?;
+        if !replies.iter().any(|reply| {
+            matches!(
+                reply,
+                Message::Portfolio(PortfolioMessage::Document(DocumentMessage::EndTransaction))
+            )
+        }) {
+            return Ok(None);
+        }
+        Ok(self.edit())
+    }
 }
 
 const GRID_RESIZE_INPUTS: [usize; 2] = [grid::ColumnsInput::INDEX, grid::RowsInput::INDEX];
@@ -13199,6 +13573,181 @@ impl InspectedGddV1 {
                 next: geometry,
             },
         }))
+    }
+
+    pub fn canvas_text_bounds_selection(
+        &self,
+        document: &DocumentMessageHandler,
+        layer_id: StorageNodeId,
+    ) -> Option<GddCanvasArtworkHit> {
+        let storage = StorageMetadataView::new(&document.network_interface);
+        let layer = document
+            .metadata()
+            .all_layers()
+            .find(|layer| storage.storage_node_id(&[], layer.to_node()) == Some(layer_id))?;
+        self.canvas_artwork_hit_for_layer(document, layer)
+    }
+
+    fn canvas_text_bounds_target(
+        &self,
+        document: &DocumentMessageHandler,
+        selection: &GddCanvasArtworkHit,
+    ) -> Result<Option<CanvasTextBoundsTarget>, GddArchiveError> {
+        use graphite_std::math::quad::Quad;
+
+        let Some(layer) = self.canvas_shape_gizmo_layer(document, selection)? else {
+            return Ok(None);
+        };
+        let interface = &document.network_interface;
+        let metadata = document.metadata();
+        let Some(frame) = metadata.text_frames.get(&layer) else {
+            return Ok(None);
+        };
+        let Some((generator, geometry)) = saved_canvas_text_bounds(interface, layer) else {
+            return Ok(None);
+        };
+        let transform = metadata.transform_to_viewport(layer);
+        let quad = *frame * Quad::from_box([DVec2::ZERO, DVec2::ONE]);
+        let bounds = [quad.0[0], quad.0[2]];
+        if bounds.iter().any(|bound| !bound.is_finite())
+            || (bounds[1] - bounds[0]).min_element() <= 0.
+            || !transform.inverse().is_finite()
+        {
+            return Ok(None);
+        }
+        Ok(Some(CanvasTextBoundsTarget {
+            layer,
+            generator,
+            geometry,
+            cage: BoundingBoxManager {
+                bounds,
+                transform,
+                ..Default::default()
+            },
+        }))
+    }
+
+    pub fn canvas_text_bounds_overlay(
+        &self,
+        document: &DocumentMessageHandler,
+        selection: &GddCanvasArtworkHit,
+        position: DVec2,
+        context: &mut OverlayContext,
+    ) -> Result<Option<MouseCursorIcon>, GddArchiveError> {
+        let Some(mut target) = self.canvas_text_bounds_target(document, selection)? else {
+            return Ok(None);
+        };
+        if !context.visibility_settings.transform_cage() {
+            return Ok(None);
+        }
+        target.cage.render_overlays(context, true);
+        Ok(Some(canvas_text_bounds_cursor(&target.cage, position)))
+    }
+
+    pub fn start_canvas_text_bounds(
+        &self,
+        rendered: &DocumentMessageHandler,
+        selection: &GddCanvasArtworkHit,
+        pointer: GddCanvasPathPointer,
+        context: OverlayContext,
+    ) -> Result<Option<GddCanvasTextBoundsGesture>, GddArchiveError> {
+        let Some(CanvasTextBoundsTarget {
+            layer,
+            generator,
+            geometry,
+            cage,
+        }) = self.canvas_text_bounds_target(rendered, selection)?
+        else {
+            return Ok(None);
+        };
+        if !context.visibility_settings.transform_cage()
+            || !pointer.position.is_finite()
+            || cage.check_selected_edges(pointer.position).is_none()
+        {
+            return Ok(None);
+        }
+        let storage = StorageMetadataView::new(&rendered.network_interface);
+        let layer_id = storage
+            .storage_node_id(&[], layer.to_node())
+            .ok_or(GddArchiveError::StaleGraphNode)?;
+        let generator_id = storage
+            .storage_node_id(&[], generator)
+            .ok_or(GddArchiveError::StaleGraphNode)?;
+        let metadata = rendered.metadata();
+        let viewport_to_parent = metadata.downstream_transform_to_viewport(layer).inverse();
+        // The source viewport transform operation preserves a rendered Text item's baseline offset.
+        let rendered_to_saved = metadata
+            .local_transforms
+            .get(&layer.to_node())
+            .copied()
+            .unwrap_or_default()
+            .inverse()
+            * geometry.placement;
+        if !viewport_to_parent.is_finite() || !rendered_to_saved.is_finite() {
+            return Err(GddArchiveError::InvalidArtworkTextBounds);
+        }
+
+        let mut document = detached_canvas_document(rendered)?;
+        document
+            .network_interface
+            .selected_nodes_mut(&[])
+            .ok_or(GddArchiveError::StaleGraphNode)?
+            .set_selected_nodes(vec![layer.to_node()]);
+        let mut gesture = GddCanvasTextBoundsGesture {
+            document,
+            tool: TextTool::default(),
+            input: InputPreprocessorMessageHandler::default(),
+            viewport: context.viewport,
+            shape: ShapeState::default(),
+            layer,
+            generator,
+            viewport_to_parent,
+            rendered_to_saved,
+            next_cage_transform: cage.transform,
+            cage,
+            last: pointer,
+            edit: GddCanvasTextBoundsEdit {
+                snapshot: self.snapshot.clone(),
+                layer: layer_id,
+                generator: generator_id,
+                previous: geometry,
+                next: geometry,
+            },
+        };
+        gesture.dispatch(pointer, TextToolMessage::Overlays { context })?;
+        let replies = gesture.dispatch(pointer, TextToolMessage::DragStart)?;
+        if !replies.iter().any(|reply| {
+            matches!(
+                reply,
+                Message::Portfolio(PortfolioMessage::Document(
+                    DocumentMessage::StartTransaction
+                ))
+            )
+        }) {
+            return Err(GddArchiveError::UnsupportedCanvasTextBounds);
+        }
+        Ok(Some(gesture))
+    }
+
+    pub async fn set_canvas_text_bounds_in_copy(
+        &self,
+        edit: &GddCanvasTextBoundsEdit,
+        budget: GddArchiveBudget,
+    ) -> Result<(Self, StorageNodeId), GddArchiveError> {
+        if !Arc::ptr_eq(&self.snapshot, &edit.snapshot) {
+            return Err(GddArchiveError::StaleGraphNode);
+        }
+        let mut document = self.canvas_snapping_defaults();
+        document.network_interface = self.runtime_graph().await?.into_interface()?;
+        let (copy, _) = self
+            .finish_root_layer_edit(
+                &mut document,
+                |document| edit.apply(&mut document.network_interface),
+                budget,
+            )
+            .await?;
+        edit.verify(&mut copy.runtime_graph().await?.into_interface()?)?;
+        Ok((copy, edit.layer))
     }
 
     pub fn canvas_shape_endpoint_hover(

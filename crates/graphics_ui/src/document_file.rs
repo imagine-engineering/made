@@ -33,16 +33,16 @@ use graphics_core::formats::{
         GddCanvasPathEdit, GddCanvasPathHandle, GddCanvasPathHandleEdit,
         GddCanvasPathHandleModifiers, GddCanvasPathPointer, GddCanvasPathTransformStart,
         GddCanvasRenderTarget, GddCanvasShape, GddCanvasShapeEndpointEdit, GddCanvasShapeGizmoEdit,
-        GddCanvasShapePaint, GddCanvasTextDraft, GddCanvasToolReadyStatus,
-        GddCanvasWorkingColorAction, GddCombineVec2Input, GddDocumentCanvasOutput, GddEllipseAxis,
-        GddExportContent, GddGraphGeometry, GddGraphInputPort, GddGraphInspection,
-        GddGraphLayerPreview, GddGraphNetwork, GddGraphNode, GddGraphPortSource,
-        GddHistoryDirection, GddLayerBlendingChange, GddLayerGrouping, GddLayerOpacityKind,
-        GddLayerOrder, GddNoisePatternChoice, GddNumericGraphEvaluator, GddNumericImportKind,
-        GddNumericValue, GddPinnedNodeMove, GddRasterAdjustmentInput, GddRasterAdjustmentValue,
-        GddRecoverySource, GddRectangleCornerChange, GddRectangleCorners, GddRootLayer,
-        GddRootLayerChange, GddSavedView, GddShapeParameter, GddSplitVec2Input, ImportOrExport,
-        InspectedGddV1, StorageNodeId, adjacent_drawing_shape_side_count,
+        GddCanvasShapePaint, GddCanvasTextBoundsGesture, GddCanvasTextDraft,
+        GddCanvasToolReadyStatus, GddCanvasWorkingColorAction, GddCombineVec2Input,
+        GddDocumentCanvasOutput, GddEllipseAxis, GddExportContent, GddGraphGeometry,
+        GddGraphInputPort, GddGraphInspection, GddGraphLayerPreview, GddGraphNetwork, GddGraphNode,
+        GddGraphPortSource, GddHistoryDirection, GddLayerBlendingChange, GddLayerGrouping,
+        GddLayerOpacityKind, GddLayerOrder, GddNoisePatternChoice, GddNumericGraphEvaluator,
+        GddNumericImportKind, GddNumericValue, GddPinnedNodeMove, GddRasterAdjustmentInput,
+        GddRasterAdjustmentValue, GddRecoverySource, GddRectangleCornerChange, GddRectangleCorners,
+        GddRootLayer, GddRootLayerChange, GddSavedView, GddShapeParameter, GddSplitVec2Input,
+        ImportOrExport, InspectedGddV1, StorageNodeId, adjacent_drawing_shape_side_count,
         adjacent_drawing_spiral_turns, canvas_tool_ready_status, change_canvas_working_colors,
         create_gdd_folder, create_gdd_folder_from_image, inspect_gdd_folder_files,
         open_gdd_archive,
@@ -1261,7 +1261,8 @@ struct SavedSceneCanvas {
     path_tool: Option<crate::tools::CanvasPathTool>,
     fill_armed: bool,
     text_armed: bool,
-    text_press: Option<(gpui::Bounds<gpui::Pixels>, GddCanvasPathPointer)>,
+    text_bounds_layer: Option<StorageNodeId>,
+    text_press: Option<SavedCanvasTextPress>,
     text_draft: Option<SavedCanvasTextDraft>,
     ready_tool_status: Option<(ToolType, GddCanvasToolReadyStatus)>,
     eyedropper_armed: bool,
@@ -1292,6 +1293,13 @@ struct SavedSceneCanvas {
     brush_error: Option<SharedString>,
     can_draw_artboard: bool,
     frame: SavedSceneFrame,
+}
+
+struct SavedCanvasTextPress {
+    pane: gpui::Bounds<gpui::Pixels>,
+    start: GddCanvasPathPointer,
+    resize: Option<Box<GddCanvasTextBoundsGesture>>,
+    view: SavedScenePlacement,
 }
 
 struct SavedCanvasTextDraft {
@@ -1875,6 +1883,7 @@ impl SavedSceneCanvas {
         self.artwork_transform = None;
         self.artwork_nudge = None;
         self.text_armed = false;
+        self.text_bounds_layer = None;
         self.text_press = None;
         self.text_draft = None;
         self.fill_armed = false;
@@ -3172,6 +3181,7 @@ impl GraphiteDocumentItem {
             path_tool: None,
             fill_armed: false,
             text_armed: false,
+            text_bounds_layer: None,
             text_press: None,
             text_draft: None,
             ready_tool_status: None,
@@ -5050,6 +5060,85 @@ impl GraphiteDocumentItem {
         Some((model.gdd_contents()?, canvas.snapping_document.as_deref()?))
     }
 
+    fn scene_text_bounds_selection(
+        &self,
+        canvas: &SavedSceneCanvas,
+        contents: &InspectedGddV1,
+        document: &DocumentMessageHandler,
+    ) -> Option<GddCanvasArtworkHit> {
+        if let Some(layer) = canvas.text_bounds_layer {
+            return contents.canvas_text_bounds_selection(document, layer);
+        }
+        if let Some(hit) = &canvas.artwork_hit {
+            return Some(hit.clone());
+        }
+        let selection = self.scene_layer_selection(&canvas.revision);
+        let [layer] = selection.as_slice() else {
+            return None;
+        };
+        contents.canvas_text_bounds_selection(document, layer.storage_id())
+    }
+
+    fn scene_text_bounds_handles(
+        &self,
+        canvas: &SavedSceneCanvas,
+        pane: gpui::Bounds<gpui::Pixels>,
+        window: &Window,
+        cx: &App,
+    ) -> Option<(gpui::CursorStyle, Arc<CanvasOverlay>)> {
+        if !canvas.text_armed || canvas.text_draft.is_some() {
+            return None;
+        }
+        let (contents, document) = self.scene_text_document(cx)?;
+        let target = canvas.target?;
+        let visibility = canvas.overlay_visibility(self.model.read(cx))?;
+        if !visibility.transform_cage() {
+            return None;
+        }
+        let draw = || -> anyhow::Result<Option<_>> {
+            let mut context =
+                source_overlay_context(target.logical_size(), target.scale, visibility)?;
+            let cursor = if let Some(press) = &canvas.text_press
+                && let Some(resize) = &press.resize
+            {
+                resize.overlays(&mut context)
+            } else {
+                let Some(selection) = self.scene_text_bounds_selection(canvas, contents, document)
+                else {
+                    return Ok(None);
+                };
+                let Some(cursor) = contents.canvas_text_bounds_overlay(
+                    document,
+                    &selection,
+                    logical_vector(window.mouse_position() - pane.origin),
+                    &mut context,
+                )?
+                else {
+                    return Ok(None);
+                };
+                cursor
+            };
+            let scene = context.take_scene();
+            let overlay =
+                CanvasOverlay::decode(scene.encoding(), target.scale, &SOURCE_HANDLE_BUDGET)?;
+            let cursor = match cursor {
+                MouseCursorIcon::NSResize => gpui::CursorStyle::ResizeUpDown,
+                MouseCursorIcon::EWResize => gpui::CursorStyle::ResizeLeftRight,
+                MouseCursorIcon::NESWResize => gpui::CursorStyle::ResizeUpRightDownLeft,
+                MouseCursorIcon::NWSEResize => gpui::CursorStyle::ResizeUpLeftDownRight,
+                _ => gpui::CursorStyle::IBeam,
+            };
+            Ok((!overlay.is_empty()).then(|| (cursor, Arc::new(overlay))))
+        };
+        match draw() {
+            Ok(overlay) => overlay,
+            Err(error) => {
+                log::debug!("Unable to draw Graphite Text bounds: {error:#}");
+                None
+            }
+        }
+    }
+
     fn activate_scene_text_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.scene_text_document(cx).is_none() || !self.activate_scene_select_tool(window, cx) {
             return false;
@@ -5069,21 +5158,93 @@ impl GraphiteDocumentItem {
         event: &gpui::MouseDownEvent,
         cx: &mut Context<Self>,
     ) -> bool {
-        let editable = self.scene_text_document(cx).is_some();
-        let Some(canvas) = self.scene_canvas.as_mut().filter(|canvas| {
+        let Some(canvas) = self.scene_canvas.as_ref().filter(|canvas| {
             canvas.text_armed
                 && canvas.text_draft.is_none()
                 && Arc::ptr_eq(&canvas.instance, instance)
         }) else {
             return false;
         };
-        if editable && pane.contains(&event.position) {
-            canvas.text_press = Some((
-                pane,
-                canvas_text_pointer(event.position - pane.origin, event.modifiers),
-            ));
+        cx.stop_propagation();
+        let Some((contents, document)) = self.scene_text_document(cx) else {
+            return true;
+        };
+        let Some((target, camera)) = canvas.placement_target() else {
+            return true;
+        };
+        if !pane.contains(&event.position) {
+            return true;
+        }
+        let start = canvas_text_pointer(event.position - pane.origin, event.modifiers);
+        let resize = (|| -> anyhow::Result<_> {
+            let Some(visibility) = canvas
+                .overlay_visibility(self.model.read(cx))
+                .filter(OverlaysVisibilitySettings::transform_cage)
+            else {
+                return Ok(None);
+            };
+            let Some(selection) = self.scene_text_bounds_selection(canvas, contents, document)
+            else {
+                return Ok(None);
+            };
+            let context = source_overlay_context(target.logical_size(), target.scale, visibility)?;
+            Ok(contents
+                .start_canvas_text_bounds(document, &selection, start, context)?
+                .map(Box::new))
+        })();
+        match resize {
+            Ok(resize) => {
+                if let Some(canvas) = &mut self.scene_canvas {
+                    canvas.text_press = Some(SavedCanvasTextPress {
+                        pane,
+                        start,
+                        resize,
+                        view: SavedScenePlacement {
+                            instance: instance.clone(),
+                            target,
+                            camera,
+                        },
+                    });
+                }
+            }
+            Err(error) => self.copy_feedback = Some((error.to_string().into(), Color::Error)),
+        }
+        cx.notify();
+        true
+    }
+
+    fn move_scene_text_bounds(
+        &mut self,
+        instance: &Arc<()>,
+        pane: gpui::Bounds<gpui::Pixels>,
+        event: &gpui::MouseMoveEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(canvas) = self
+            .scene_canvas
+            .as_mut()
+            .filter(|canvas| canvas.text_armed && Arc::ptr_eq(&canvas.instance, instance))
+        else {
+            return false;
+        };
+        let Some(press) = canvas
+            .text_press
+            .as_mut()
+            .filter(|press| press.pane == pane)
+        else {
+            return false;
+        };
+        let Some(resize) = &mut press.resize else {
+            return false;
+        };
+        let pointer = canvas_text_pointer(event.position - pane.origin, event.modifiers);
+        if let Err(error) = resize.move_pointer(pointer) {
+            self.copy_feedback = Some((error.to_string().into(), Color::Error));
+        } else {
+            self.copy_feedback = None;
         }
         cx.stop_propagation();
+        cx.notify();
         true
     }
 
@@ -5102,22 +5263,29 @@ impl GraphiteDocumentItem {
         else {
             return false;
         };
-        let Some((pressed_pane, start)) = canvas.text_press.take() else {
+        let Some(SavedCanvasTextPress {
+            pane: pressed_pane,
+            start,
+            resize,
+            view,
+        }) = canvas.text_press.take()
+        else {
             return false;
         };
         cx.stop_propagation();
-        let Some((target, camera)) = canvas.placement_target() else {
-            return true;
-        };
-        if pane != pressed_pane || !pane.contains(&event.position) {
+        if pane != pressed_pane
+            || !pane.contains(&event.position)
+            || !view.matches(self.scene_canvas.as_ref())
+        {
+            cx.notify();
             return true;
         }
-        let revision = canvas.revision.clone();
-        let view = SavedScenePlacement {
-            instance: instance.clone(),
-            target,
-            camera,
-        };
+        let target = view.target;
+        let revision = self.model.read(cx).revision.clone();
+        let pointer = canvas_text_pointer(event.position - pane.origin, event.modifiers);
+        if let Some(resize) = resize {
+            return self.finish_scene_text_bounds(*resize, pointer, view, revision, window, cx);
+        }
         let Some((contents, document)) = self.scene_text_document(cx) else {
             return true;
         };
@@ -5126,7 +5294,7 @@ impl GraphiteDocumentItem {
             (target.logical_size(), target.scale),
             self.canvas_working_colors,
             start,
-            canvas_text_pointer(event.position - pane.origin, event.modifiers),
+            pointer,
         );
         match planned {
             Ok(Some(edit)) => {
@@ -5137,6 +5305,7 @@ impl GraphiteDocumentItem {
                 });
                 editor.focus_handle(cx).focus(window, cx);
                 if let Some(canvas) = &mut self.scene_canvas {
+                    canvas.text_bounds_layer = edit.selected_layer();
                     canvas.text_draft = Some(SavedCanvasTextDraft {
                         view,
                         revision,
@@ -5149,6 +5318,51 @@ impl GraphiteDocumentItem {
             Err(error) => self.copy_feedback = Some((error.to_string().into(), Color::Error)),
         }
         cx.notify();
+        true
+    }
+
+    fn finish_scene_text_bounds(
+        &mut self,
+        resize: GddCanvasTextBoundsGesture,
+        pointer: GddCanvasPathPointer,
+        view: SavedScenePlacement,
+        revision: Arc<()>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let edit = match resize.finish(pointer) {
+            Ok(Some(edit)) => edit,
+            Ok(None) => {
+                cx.notify();
+                return true;
+            }
+            Err(error) => {
+                self.copy_feedback = Some((error.to_string().into(), Color::Error));
+                cx.notify();
+                return true;
+            }
+        };
+        let Some(contents) = self
+            .scene_text_document(cx)
+            .map(|(contents, _)| contents.clone())
+        else {
+            return true;
+        };
+        let staged = cx.background_spawn(async move {
+            let (contents, layer) = contents
+                .set_canvas_text_bounds_in_copy(&edit, ARCHIVE_BUDGET)
+                .await?;
+            let inspection = contents.graph_inspection().await?;
+            anyhow::Ok(PreparedWorkingSnapshot {
+                contents: Arc::new(contents),
+                inspection,
+                cut_clipboard: None,
+                layer_selection: Some(vec![layer]),
+                canvas_placement: Some(view),
+                path_selection: None,
+            })
+        });
+        self.install_working_snapshot(revision, staged, window, cx);
         true
     }
 
@@ -10611,6 +10825,7 @@ impl GraphiteDocumentItem {
                     self.scene_circle_radius_handles(&instance, pane, window, cx)
                         .map(|handles| (gpui::CursorStyle::ResizeLeftRight, handles))
                 })
+                .or_else(|| self.scene_text_bounds_handles(canvas, pane, window, cx))
                 .map(|(cursor, handles)| (pane, cursor, handles))
         });
         let shape_cursor = shape_gizmo.as_ref().map(|(_, cursor, _)| *cursor);
@@ -11757,7 +11972,8 @@ canvas.resize_armed = !canvas.resize_armed;
         window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, window, cx| {
             if phase == gpui::DispatchPhase::Capture
                 && let Err(error) = move_item.update(cx, |item, cx| {
-                    if item.move_scene_eyedropper(&move_instance, pane, event, cx)
+                    if item.move_scene_text_bounds(&move_instance, pane, event, cx)
+                        || item.move_scene_eyedropper(&move_instance, pane, event, cx)
                         || item.move_scene_gradient(&move_instance, pane, event, cx)
                         || item.move_scene_path_anchor(&move_instance, pane, event, window, cx)
                     {
@@ -11784,6 +12000,7 @@ canvas.resize_armed = !canvas.resize_armed;
                                 .then_some((event.position, event.modifiers.alt)),
                         );
                         if moved
+                            || canvas.text_armed
                             || canvas.path_tool.as_ref().is_some_and(|tool| {
                                 canvas.artwork_hit.is_some()
                                     && matches!(
@@ -40261,7 +40478,33 @@ pub(crate) mod tests {
         .await;
     }
 
+    enum CanvasTextFixtureOperation {
+        Create,
+        EditExisting,
+        ResizeFrame,
+    }
+
     pub(crate) async fn verify_create_canvas_text(cx: &mut TestAppContext, edit_existing: bool) {
+        let operation = if edit_existing {
+            CanvasTextFixtureOperation::EditExisting
+        } else {
+            CanvasTextFixtureOperation::Create
+        };
+        verify_canvas_text_fixture(cx, operation).await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_text_003_2_workspace_resizes_saved_text_with_native_modifiers(
+        cx: &mut TestAppContext,
+    ) {
+        verify_canvas_text_fixture(cx, CanvasTextFixtureOperation::ResizeFrame).await;
+    }
+
+    async fn verify_canvas_text_fixture(
+        cx: &mut TestAppContext,
+        operation: CanvasTextFixtureOperation,
+    ) {
         let SavedVectorFixture {
             original, origin, ..
         } = saved_vector_fixture_with_full_path(None, None, false).await;
@@ -40502,7 +40745,7 @@ pub(crate) mod tests {
         assert_eq!(text_snapshot(&redone, body), frame_text);
 
         let mut title = title;
-        if edit_existing {
+        if matches!(operation, CanvasTextFixtureOperation::EditExisting) {
             use graphite_document_graph_storage::NodeMetadataSource;
             use graphite_editor::messages::{
                 portfolio::document::utility_types::network_interface::storage_metadata::StorageMetadataView,
@@ -40585,6 +40828,181 @@ pub(crate) mod tests {
             title = edited_text;
         }
 
+        let mut frame_text = frame_text;
+        let mut reopened_frame = None;
+        if matches!(operation, CanvasTextFixtureOperation::ResizeFrame) {
+            use graphite_document_graph_storage::NodeMetadataSource;
+            use graphite_editor::messages::{
+                portfolio::document::utility_types::network_interface::storage_metadata::StorageMetadataView,
+                tool::common_functionality::graph_modification_utils::get_text_id,
+            };
+
+            let frame_transform = |window: &gpui::VisualTestContext| {
+                item.read_with(window, |item, _| {
+                    let source = item
+                        .scene_canvas
+                        .as_ref()
+                        .and_then(|canvas| canvas.snapping_document.as_ref())
+                        .expect("rendered Text Canvas");
+                    let storage = StorageMetadataView::new(&source.network_interface);
+                    let (layer, frame) = source
+                        .metadata()
+                        .text_frames
+                        .iter()
+                        .find(|(layer, _)| {
+                            get_text_id(**layer, &source.network_interface)
+                                .and_then(|node| storage.storage_node_id(&[], node))
+                                == Some(frame_text.0)
+                        })
+                        .expect("addressed Text frame");
+                    let viewport = source.metadata().transform_to_viewport(*layer) * *frame;
+                    (
+                        storage
+                            .storage_node_id(&[], layer.to_node())
+                            .expect("stable Text layer"),
+                        transform.inverse() * viewport,
+                    )
+                })
+            };
+            let in_document = |point| point - origin;
+            let (layer, initial) = frame_transform(window);
+            let initial_size = initial.transform_vector2(DVec2::ONE);
+            assert!(initial_size.abs_diff_eq(DVec2::new(60., 36.), 1e-3));
+            let click_body = in_document(initial.transform_point2(DVec2::splat(0.5)));
+            place(window, click_body, click_body);
+            click(window, "GRAPHITE-GDD-CANVAS-TEXT-CANCEL");
+            let before_resize = snapshot(window);
+            let handle = in_document(initial.transform_point2(DVec2::ONE));
+            let destination = handle + DVec2::new(30., 26.);
+            let begin = |window: &mut gpui::VisualTestContext| {
+                window.simulate_mouse_move(position(handle), None, Default::default());
+                paint(window);
+                window.simulate_mouse_down(
+                    position(handle),
+                    gpui::MouseButton::Left,
+                    Default::default(),
+                );
+                item.read_with(window, |item, _| {
+                    let press = item
+                        .scene_canvas
+                        .as_ref()
+                        .and_then(|canvas| canvas.text_press.as_ref())
+                        .expect("native Text handle press");
+                    assert!(
+                        press.resize.is_some(),
+                        "the source frame handle must win over Text placement"
+                    );
+                });
+            };
+            let move_handle = |window: &mut gpui::VisualTestContext,
+                               modifiers,
+                               unchanged: &Arc<InspectedGddV1>| {
+                window.simulate_mouse_move(
+                    position(destination),
+                    gpui::MouseButton::Left,
+                    modifiers,
+                );
+                paint(window);
+                assert!(Arc::ptr_eq(&snapshot(window), unchanged));
+                assert!(
+                    window
+                        .debug_bounds("GRAPHITE-GDD-CANVAS-TEXT-EDITOR")
+                        .is_none()
+                );
+            };
+            let release = |window: &mut gpui::VisualTestContext, point, modifiers| {
+                window.simulate_mouse_up(position(point), gpui::MouseButton::Left, modifiers);
+                window.run_until_parked();
+                paint(window);
+            };
+            begin(window);
+            release(window, handle, Default::default());
+            assert!(Arc::ptr_eq(&snapshot(window), &before_resize));
+            begin(window);
+            move_handle(window, Default::default(), &before_resize);
+            window.simulate_keystrokes("escape");
+            release(window, destination, Default::default());
+            assert!(Arc::ptr_eq(&snapshot(window), &before_resize));
+
+            let center = gpui::Modifiers {
+                alt: true,
+                ..Default::default()
+            };
+            let ratio = gpui::Modifiers {
+                shift: true,
+                ..Default::default()
+            };
+            let mut latest = frame_text.clone();
+            for (modifiers, dimensions, translation) in [
+                (
+                    gpui::Modifiers::default(),
+                    DVec2::new(90., 62.),
+                    DVec2::ZERO,
+                ),
+                (ratio, DVec2::new(62. * 60. / 36., 62.), DVec2::ZERO),
+                (center, DVec2::new(120., 88.), DVec2::new(-30., -26.)),
+            ] {
+                let unchanged = snapshot(window);
+                begin(window);
+                move_handle(window, modifiers, &unchanged);
+                release(window, destination, modifiers);
+                let resized = snapshot(window);
+                assert!(
+                    resized.history_len() > before_resize.history_len(),
+                    "Text bounds gesture should commit: {:?}",
+                    item.read_with(window, |item, _| item.copy_feedback.clone())
+                );
+                let graph = resized.graph_nodes().await.expect("resized Text graph");
+                latest = text_snapshot(&graph, body);
+                assert_eq!(latest.0, frame_text.0);
+                assert_eq!(latest.2, frame_text.2);
+                assert_eq!(latest.1.size, frame_text.1.size);
+                assert_eq!(latest.1.alignment, frame_text.1.alignment);
+                let size = DVec2::new(
+                    latest.1.max_width.expect("persisted width"),
+                    latest.1.max_height.expect("persisted height"),
+                );
+                assert!(
+                    size.abs_diff_eq(dimensions, 1e-3),
+                    "{size:?} versus {dimensions:?}"
+                );
+                assert_eq!(text_snapshot(&graph, title), point_text);
+                let (resized_layer, resized_frame) = frame_transform(window);
+                assert_eq!(resized_layer, layer);
+                assert!(
+                    resized_frame
+                        .translation
+                        .abs_diff_eq(initial.translation + translation, 1e-3)
+                );
+                assert!(
+                    resized_frame
+                        .transform_vector2(DVec2::ONE)
+                        .abs_diff_eq(dimensions, 1e-3)
+                );
+                window.dispatch_action(editor::actions::Undo);
+                window.run_until_parked();
+                paint(window);
+                let graph = snapshot(window)
+                    .graph_nodes()
+                    .await
+                    .expect("one Undo of Text bounds");
+                assert_eq!(text_snapshot(&graph, body), frame_text);
+                let (restored_layer, restored_frame) = frame_transform(window);
+                assert_eq!(restored_layer, layer);
+                assert!(restored_frame.abs_diff_eq(initial, 1e-3));
+            }
+            window.dispatch_action(editor::actions::Redo);
+            window.run_until_parked();
+            paint(window);
+            let graph = snapshot(window)
+                .graph_nodes()
+                .await
+                .expect("one Redo of Text bounds");
+            assert_eq!(text_snapshot(&graph, body), latest);
+            reopened_frame = Some(frame_transform(window));
+            frame_text = latest;
+        }
+
         click(window, "GRAPHITE-GDD-CANVAS-BACK");
         let destination = PathBuf::from("/project/f-text-canvas.gdd");
         click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
@@ -40596,12 +41014,26 @@ pub(crate) mod tests {
         let graph = reopened.graph_nodes().await.expect("reopened Text graph");
         assert_eq!(text_snapshot(&graph, title), point_text);
         assert_eq!(text_snapshot(&graph, body), frame_text);
-        assert!(
-            reopened
-                .render_document_canvas(mode.target(target), Some(camera))
-                .await
-                .is_ok()
-        );
+        let rendered = reopened
+            .render_document_canvas(mode.target(target), Some(camera))
+            .await
+            .expect("rendered reopened Text graph");
+        if let Some((layer_id, expected_frame)) = reopened_frame {
+            use graphite_document_graph_storage::NodeMetadataSource;
+            use graphite_editor::messages::portfolio::document::utility_types::network_interface::storage_metadata::StorageMetadataView;
+
+            let document = rendered.snapping_document.expect("reopened Canvas source");
+            let storage = StorageMetadataView::new(&document.network_interface);
+            let (layer, frame) = document
+                .metadata()
+                .text_frames
+                .iter()
+                .find(|(layer, _)| storage.storage_node_id(&[], layer.to_node()) == Some(layer_id))
+                .expect("reopened Text frame and layer identity");
+            let actual =
+                transform.inverse() * document.metadata().transform_to_viewport(*layer) * *frame;
+            assert!(actual.abs_diff_eq(expected_frame, 1e-3));
+        }
         assert_eq!(
             filesystem.load_bytes(&source).await.expect("original ZIP"),
             original.as_ref()
