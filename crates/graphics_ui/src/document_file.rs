@@ -33,18 +33,19 @@ use graphics_core::formats::{
         GddCanvasPathEdit, GddCanvasPathHandle, GddCanvasPathHandleEdit,
         GddCanvasPathHandleModifiers, GddCanvasPathPointer, GddCanvasPathTransformStart,
         GddCanvasRenderTarget, GddCanvasShape, GddCanvasShapeEndpointEdit, GddCanvasShapeGizmoEdit,
-        GddCanvasShapePaint, GddCanvasToolReadyStatus, GddCanvasWorkingColorAction,
-        GddCombineVec2Input, GddDocumentCanvasOutput, GddEllipseAxis, GddExportContent,
-        GddGraphGeometry, GddGraphInputPort, GddGraphInspection, GddGraphLayerPreview,
-        GddGraphNetwork, GddGraphNode, GddGraphPortSource, GddHistoryDirection,
-        GddLayerBlendingChange, GddLayerGrouping, GddLayerOpacityKind, GddLayerOrder,
-        GddNoisePatternChoice, GddNumericGraphEvaluator, GddNumericImportKind, GddNumericValue,
-        GddPinnedNodeMove, GddRasterAdjustmentInput, GddRasterAdjustmentValue, GddRecoverySource,
-        GddRectangleCornerChange, GddRectangleCorners, GddRootLayer, GddRootLayerChange,
-        GddSavedView, GddShapeParameter, GddSplitVec2Input, ImportOrExport, InspectedGddV1,
-        StorageNodeId, adjacent_drawing_shape_side_count, adjacent_drawing_spiral_turns,
-        canvas_tool_ready_status, change_canvas_working_colors, create_gdd_folder,
-        create_gdd_folder_from_image, inspect_gdd_folder_files, open_gdd_archive,
+        GddCanvasShapePaint, GddCanvasTextPlacement, GddCanvasToolReadyStatus,
+        GddCanvasWorkingColorAction, GddCombineVec2Input, GddDocumentCanvasOutput, GddEllipseAxis,
+        GddExportContent, GddGraphGeometry, GddGraphInputPort, GddGraphInspection,
+        GddGraphLayerPreview, GddGraphNetwork, GddGraphNode, GddGraphPortSource,
+        GddHistoryDirection, GddLayerBlendingChange, GddLayerGrouping, GddLayerOpacityKind,
+        GddLayerOrder, GddNoisePatternChoice, GddNumericGraphEvaluator, GddNumericImportKind,
+        GddNumericValue, GddPinnedNodeMove, GddRasterAdjustmentInput, GddRasterAdjustmentValue,
+        GddRecoverySource, GddRectangleCornerChange, GddRectangleCorners, GddRootLayer,
+        GddRootLayerChange, GddSavedView, GddShapeParameter, GddSplitVec2Input, ImportOrExport,
+        InspectedGddV1, StorageNodeId, adjacent_drawing_shape_side_count,
+        adjacent_drawing_spiral_turns, canvas_tool_ready_status, change_canvas_working_colors,
+        create_gdd_folder, create_gdd_folder_from_image, inspect_gdd_folder_files,
+        open_gdd_archive,
     },
     legacy::{LegacyDocumentSchema, PreservedLegacyDocument, inspect_legacy_document},
 };
@@ -123,6 +124,10 @@ actions!(
         OpenGraphiteFolder,
         /// Activates the Select tool in the Graphite Canvas.
         ActivateCanvasSelectTool,
+        /// Activates the Text tool in the Graphite Canvas.
+        ActivateCanvasTextTool,
+        /// Finishes the active Graphite Text placement.
+        FinishCanvasTextPlacement,
         ActivateCanvasShapeTool,
         DecreaseCanvasShapeSides,
         IncreaseCanvasShapeSides,
@@ -202,6 +207,21 @@ pub(crate) fn init(cx: &mut App) {
     };
     cx.bind_keys([
         gpui::KeyBinding::new("v", ActivateCanvasSelectTool, Some("GraphiteCanvas")),
+        gpui::KeyBinding::new("t", ActivateCanvasTextTool, Some("GraphiteCanvas")),
+        gpui::KeyBinding::new(
+            "escape",
+            FinishCanvasTextPlacement,
+            Some("GraphiteCanvasText"),
+        ),
+        gpui::KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-enter"
+            } else {
+                "ctrl-enter"
+            },
+            FinishCanvasTextPlacement,
+            Some("GraphiteCanvasText"),
+        ),
         gpui::KeyBinding::new("y", ActivateCanvasShapeTool, Some("GraphiteCanvas")),
         gpui::KeyBinding::new("]", IncreaseCanvasShapeSides, Some("GraphiteCanvas")),
         gpui::KeyBinding::new("[", DecreaseCanvasShapeSides, Some("GraphiteCanvas")),
@@ -1240,6 +1260,9 @@ struct SavedSceneCanvas {
     artwork_hit: Option<GddCanvasArtworkHit>,
     path_tool: Option<crate::tools::CanvasPathTool>,
     fill_armed: bool,
+    text_armed: bool,
+    text_press: Option<(gpui::Bounds<gpui::Pixels>, GddCanvasPathPointer)>,
+    text_draft: Option<SavedCanvasTextDraft>,
     ready_tool_status: Option<(ToolType, GddCanvasToolReadyStatus)>,
     eyedropper_armed: bool,
     eyedropper_press: Option<SavedCanvasEyedropperPress>,
@@ -1269,6 +1292,25 @@ struct SavedSceneCanvas {
     brush_error: Option<SharedString>,
     can_draw_artboard: bool,
     frame: SavedSceneFrame,
+}
+
+struct SavedCanvasTextDraft {
+    view: SavedScenePlacement,
+    revision: Arc<()>,
+    placement: GddCanvasTextPlacement,
+    editor: Entity<Editor>,
+}
+
+fn canvas_text_pointer(
+    position: gpui::Point<gpui::Pixels>,
+    modifiers: gpui::Modifiers,
+) -> GddCanvasPathPointer {
+    GddCanvasPathPointer {
+        position: logical_vector(position),
+        alt: modifiers.alt,
+        control: modifiers.control,
+        shift: modifiers.shift,
+    }
 }
 
 struct SavedFillColorsForm {
@@ -1706,6 +1748,7 @@ impl SavedSceneCanvas {
         self.graph_overlay.is_none()
             && self.path_tool.is_none()
             && !self.fill_armed
+            && !self.text_armed
             && !self.eyedropper_armed
             && !self.gradient_armed
             && !self.brush_armed
@@ -1831,6 +1874,9 @@ impl SavedSceneCanvas {
         self.drawing_option_form = None;
         self.artwork_transform = None;
         self.artwork_nudge = None;
+        self.text_armed = false;
+        self.text_press = None;
+        self.text_draft = None;
         self.fill_armed = false;
         self.ready_tool_status = None;
         self.eyedropper_armed = false;
@@ -3125,6 +3171,9 @@ impl GraphiteDocumentItem {
             artwork_hit: None,
             path_tool: None,
             fill_armed: false,
+            text_armed: false,
+            text_press: None,
+            text_draft: None,
             ready_tool_status: None,
             eyedropper_armed: false,
             eyedropper_press: None,
@@ -3525,6 +3574,8 @@ impl GraphiteDocumentItem {
         }
         if retry || revision_changed || target_changed {
             canvas.fill_press = None;
+            canvas.text_press = None;
+            canvas.text_draft = None;
             canvas.retire_brush(Some(window), cx);
             canvas.clear_artboard_edit(Some(window), cx);
             drop(canvas.take_path_anchor_drag(Some(window), cx));
@@ -4980,6 +5031,212 @@ impl GraphiteDocumentItem {
             canvas.artwork_hit.clone()
         }?;
         Some((archive, document, artwork))
+    }
+
+    fn scene_text_document<'a>(
+        &'a self,
+        cx: &'a App,
+    ) -> Option<(&'a Arc<InspectedGddV1>, &'a DocumentMessageHandler)> {
+        let canvas = self.scene_canvas.as_ref()?;
+        let model = self.model.read(cx);
+        if model.working.is_none()
+            || self.copy_task.is_some()
+            || !Arc::ptr_eq(&canvas.revision, &model.revision)
+            || canvas.placement_target().is_none()
+            || self.canvas_render_mode.mode != RenderMode::Normal
+        {
+            return None;
+        }
+        Some((model.gdd_contents()?, canvas.snapping_document.as_deref()?))
+    }
+
+    fn activate_scene_text_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.scene_text_document(cx).is_none() || !self.activate_scene_select_tool(window, cx) {
+            return false;
+        }
+        if let Some(canvas) = &mut self.scene_canvas {
+            canvas.text_armed = true;
+        }
+        self.set_scene_ready_tool_status(ToolType::Text);
+        cx.notify();
+        true
+    }
+
+    fn start_scene_text_placement(
+        &mut self,
+        instance: &Arc<()>,
+        pane: gpui::Bounds<gpui::Pixels>,
+        event: &gpui::MouseDownEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let editable = self.scene_text_document(cx).is_some();
+        let Some(canvas) = self.scene_canvas.as_mut().filter(|canvas| {
+            canvas.text_armed
+                && canvas.text_draft.is_none()
+                && Arc::ptr_eq(&canvas.instance, instance)
+        }) else {
+            return false;
+        };
+        if editable && pane.contains(&event.position) {
+            canvas.text_press = Some((
+                pane,
+                canvas_text_pointer(event.position - pane.origin, event.modifiers),
+            ));
+        }
+        cx.stop_propagation();
+        true
+    }
+
+    fn finish_scene_text_placement(
+        &mut self,
+        instance: &Arc<()>,
+        pane: gpui::Bounds<gpui::Pixels>,
+        event: &gpui::MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(canvas) = self
+            .scene_canvas
+            .as_mut()
+            .filter(|canvas| canvas.text_armed && Arc::ptr_eq(&canvas.instance, instance))
+        else {
+            return false;
+        };
+        let Some((pressed_pane, start)) = canvas.text_press.take() else {
+            return false;
+        };
+        cx.stop_propagation();
+        let Some((target, camera)) = canvas.placement_target() else {
+            return true;
+        };
+        if pane != pressed_pane || !pane.contains(&event.position) {
+            return true;
+        }
+        let revision = canvas.revision.clone();
+        let view = SavedScenePlacement {
+            instance: instance.clone(),
+            target,
+            camera,
+        };
+        let Some((contents, document)) = self.scene_text_document(cx) else {
+            return true;
+        };
+        let planned = contents.plan_canvas_text_placement(
+            document,
+            (target.logical_size(), target.scale),
+            self.canvas_working_colors,
+            start,
+            canvas_text_pointer(event.position - pane.origin, event.modifiers),
+        );
+        match planned {
+            Ok(Some(placement)) => {
+                let editor = cx.new(|cx| Editor::auto_height(2, 8, window, cx));
+                editor.focus_handle(cx).focus(window, cx);
+                if let Some(canvas) = &mut self.scene_canvas {
+                    canvas.text_draft = Some(SavedCanvasTextDraft {
+                        view,
+                        revision,
+                        placement,
+                        editor,
+                    });
+                }
+            }
+            Ok(None) => {}
+            Err(error) => self.copy_feedback = Some((error.to_string().into(), Color::Error)),
+        }
+        cx.notify();
+        true
+    }
+
+    fn discard_scene_text_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(canvas) = &mut self.scene_canvas else {
+            return false;
+        };
+        let pressed = canvas.text_press.take().is_some();
+        let drafting = canvas.text_draft.take().is_some();
+        if pressed || drafting {
+            self.copy_feedback = None;
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+        }
+        pressed || drafting
+    }
+
+    fn apply_scene_text_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(draft) = self
+            .scene_canvas
+            .as_ref()
+            .and_then(|canvas| canvas.text_draft.as_ref())
+        else {
+            return false;
+        };
+        let composing = draft.editor.update(cx, |editor, cx| {
+            gpui::EntityInputHandler::marked_text_range(editor, window, cx).is_some()
+        });
+        if composing {
+            self.copy_feedback = Some((
+                "Finish the current text composition before applying it.".into(),
+                Color::Error,
+            ));
+            cx.notify();
+            return true;
+        }
+        let text = draft.editor.read(cx).text(cx);
+        if text.is_empty() {
+            return self.discard_scene_text_draft(window, cx);
+        }
+        if let Err(error) = draft.placement.validate_text(&text, ARCHIVE_BUDGET) {
+            self.copy_feedback = Some((error.to_string().into(), Color::Error));
+            cx.notify();
+            return true;
+        }
+        let Some(contents) = self
+            .scene_text_document(cx)
+            .map(|(contents, _)| contents.clone())
+        else {
+            return self.discard_scene_text_draft(window, cx);
+        };
+        if !draft.view.matches(self.scene_canvas.as_ref())
+            || !Arc::ptr_eq(&draft.revision, &self.model.read(cx).revision)
+        {
+            return self.discard_scene_text_draft(window, cx);
+        }
+        let Some(draft) = self
+            .scene_canvas
+            .as_mut()
+            .and_then(|canvas| canvas.text_draft.take())
+        else {
+            return false;
+        };
+        let mode = self.canvas_render_mode.clone();
+        let SavedCanvasTextDraft {
+            view,
+            revision,
+            placement,
+            ..
+        } = draft;
+        self.focus_handle.focus(window, cx);
+        let staged = cx.background_spawn(async move {
+            let (contents, selection) =
+                futures::executor::block_on(contents.create_canvas_text_in_copy(
+                    placement,
+                    text,
+                    mode.target(view.target),
+                    view.camera,
+                    ARCHIVE_BUDGET,
+                ))?;
+            let inspection = contents.graph_inspection().await?;
+            anyhow::Ok(PreparedWorkingSnapshot {
+                contents: Arc::new(contents),
+                inspection,
+                cut_clipboard: None,
+                layer_selection: Some(selection),
+                canvas_placement: Some(view),
+                path_selection: None,
+            })
+        });
+        self.install_working_snapshot(revision, staged, window, cx);
+        true
     }
 
     fn activate_scene_select_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -8827,6 +9084,7 @@ impl GraphiteDocumentItem {
             return;
         };
         if canvas.fill_armed
+            || canvas.text_armed
             || canvas.pan.is_some()
             || canvas.graph_overlay.is_some()
             || canvas.artboard_view.is_some()
@@ -9075,6 +9333,60 @@ impl GraphiteDocumentItem {
                 "View Mode",
                 menu,
             ))
+    }
+
+    fn render_scene_text_draft(
+        &self,
+        draft: &SavedCanvasTextDraft,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let viewport = draft.view.target.logical_size();
+        let width = viewport.x.min(300.);
+        let origin = draft.placement.viewport_origin().clamp(
+            DVec2::ZERO,
+            DVec2::new((viewport.x - width).max(0.), (viewport.y - 92.).max(0.)),
+        );
+        v_flex()
+            .absolute()
+            .left(px(origin.x as f32))
+            .top(px(origin.y as f32))
+            .w(px(width as f32))
+            .gap_1()
+            .p_2()
+            .rounded_md()
+            .occlude()
+            .bg(cx.theme().colors().editor_background)
+            .border_1()
+            .border_color(cx.theme().colors().border_focused)
+            .child(
+                div()
+                    .debug_selector(|| "GRAPHITE-GDD-CANVAS-TEXT-EDITOR".into())
+                    .child(draft.editor.clone()),
+            )
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .debug_selector(|| "GRAPHITE-GDD-CANVAS-TEXT-APPLY".into())
+                            .child(Button::new("graphite-canvas-text-apply", "Apply").on_click(
+                                cx.listener(|item, _, window, cx| {
+                                    item.apply_scene_text_draft(window, cx);
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "GRAPHITE-GDD-CANVAS-TEXT-CANCEL".into())
+                            .child(
+                                Button::new("graphite-canvas-text-cancel", "Cancel").on_click(
+                                    cx.listener(|item, _, window, cx| {
+                                        item.discard_scene_text_draft(window, cx);
+                                    }),
+                                ),
+                            ),
+                    ),
+            )
     }
 
     fn render_scene_grid_options(
@@ -10286,6 +10598,7 @@ impl GraphiteDocumentItem {
         let tool_cursor = tool_status.and_then(|status| match status.cursor {
             MouseCursorIcon::Default => Some(gpui::CursorStyle::Arrow),
             MouseCursorIcon::Crosshair => Some(gpui::CursorStyle::Crosshair),
+            MouseCursorIcon::Text => Some(gpui::CursorStyle::IBeam),
             _ => None,
         });
         let shape_gizmo = canvas.pane_bounds.get().and_then(|pane| {
@@ -10317,6 +10630,7 @@ impl GraphiteDocumentItem {
         let spline_active = drawing_tool == Some(GddCanvasDrawingTool::Spline);
         let can_edit_vector = self.scene_vector_document(cx).is_some();
         let can_draw_path = !canvas.artboards.is_empty() && can_edit_vector;
+        let can_place_text = self.scene_text_document(cx).is_some();
         let generic_shape_active = matches!(
             drawing_tool,
             Some(GddCanvasDrawingTool::Shape(
@@ -10740,7 +11054,8 @@ canvas.resize_armed = !canvas.resize_armed;
                         gpui::MouseButton::Left,
                         cx.listener(move |item, event, window, cx| {
                             if let Some(pane) = move_bounds.get() {
-                                if item.start_scene_eyedropper(&move_instance, pane, event, window, cx)
+                                if item.start_scene_text_placement(&move_instance, pane, event, cx)
+                                    || item.start_scene_eyedropper(&move_instance, pane, event, window, cx)
                                     || item.start_scene_fill(&move_instance, pane, event, window, cx)
                                     || item.start_scene_gradient(&move_instance, pane, event, window, cx)
                                     || item.start_scene_path_anchor(&move_instance, pane, event, window, cx)
@@ -10974,6 +11289,9 @@ canvas.resize_armed = !canvas.resize_armed;
                             .trigger(|_, _, _| div().absolute()),
                     )
                     .when_some(eyedropper_preview, |pane, preview| pane.child(preview))
+                    .when_some(canvas.text_draft.as_ref(), |pane, draft| {
+                        pane.child(self.render_scene_text_draft(draft, cx))
+                    })
                     .when_some(canvas.graph_overlay.as_ref(), |pane, overlay| {
                         pane.child(self.render_scene_graph_overlay(&overlay.identity, target, window, cx))
                     }),
@@ -10988,6 +11306,15 @@ canvas.resize_armed = !canvas.resize_armed;
                             .on_click(cx.listener(|item, _, window, cx| {
                                 item.activate_scene_select_tool(window, cx);
                             }))))
+                        .when(can_place_text || canvas.text_armed, |controls| controls.child(
+                            div().occlude().debug_selector(|| "GRAPHITE-GDD-CANVAS-TEXT-TOOL".into()).child(
+                                Button::new("graphite-gdd-canvas-text-tool", "Text")
+                                    .toggle_state(canvas.text_armed).disabled(!can_place_text)
+                                    .on_click(cx.listener(|item, _, window, cx| {
+                                        item.activate_scene_text_tool(window, cx);
+                                    })),
+                            ),
+                        ))
                         .when(can_draw_path || generic_shape_active, |controls| {
                             controls
                                 .child(div().occlude().debug_selector(|| "GRAPHITE-GDD-CANVAS-SHAPE-TOOL".into())
@@ -11526,15 +11853,25 @@ canvas.resize_armed = !canvas.resize_armed;
                         item.finish_captured_scene_pan(&release_instance, false, window, cx)
                     }
                     gpui::MouseButton::Left => {
-                        if item.finish_scene_eyedropper(&release_instance, pane, event, window, cx)
-                            || item.finish_scene_gradient(
-                                &release_instance,
-                                pane,
-                                event,
-                                window,
-                                cx,
-                            )
-                            || item.finish_scene_fill(&release_instance, pane, event, window, cx)
+                        if item.finish_scene_text_placement(
+                            &release_instance,
+                            pane,
+                            event,
+                            window,
+                            cx,
+                        ) || item.finish_scene_eyedropper(
+                            &release_instance,
+                            pane,
+                            event,
+                            window,
+                            cx,
+                        ) || item.finish_scene_gradient(
+                            &release_instance,
+                            pane,
+                            event,
+                            window,
+                            cx,
+                        ) || item.finish_scene_fill(&release_instance, pane, event, window, cx)
                             || item.finish_scene_path_anchor(
                                 &release_instance,
                                 pane,
@@ -11564,7 +11901,9 @@ canvas.resize_armed = !canvas.resize_armed;
                         .scene_canvas
                         .as_ref()
                         .is_some_and(|canvas| Arc::ptr_eq(&canvas.instance, &instance))
-                        && (item.cancel_scene_eyedropper(cx)
+                        && (item.apply_scene_text_draft(window, cx)
+                            || item.discard_scene_text_draft(window, cx)
+                            || item.cancel_scene_eyedropper(cx)
                             || item.cancel_scene_gradient(cx)
                             || item.cancel_scene_fill(cx)
                             || item.confirm_scene_spline(window, cx)
@@ -15516,8 +15855,13 @@ canvas.resize_armed = !canvas.resize_armed;
         let field_focused = self
             .scene_canvas
             .as_ref()
-            .and_then(|canvas| canvas.drawing_option_form.as_ref())
-            .is_some_and(|form| editor_focused(&form.input))
+            .and_then(|canvas| canvas.text_draft.as_ref())
+            .is_some_and(|draft| editor_focused(&draft.editor))
+            || self
+                .scene_canvas
+                .as_ref()
+                .and_then(|canvas| canvas.drawing_option_form.as_ref())
+                .is_some_and(|form| editor_focused(&form.input))
             || self
                 .scene_canvas
                 .as_ref()
@@ -20177,6 +20521,9 @@ impl Render for GraphiteDocumentItem {
                 Some(canvas) if canvas.path_tool.is_some() && canvas.graph_overlay.is_none() => {
                     "GraphiteGdd GraphiteCanvas GraphiteCanvasPathTool"
                 }
+                Some(canvas) if canvas.text_armed => {
+                    "GraphiteGdd GraphiteCanvas GraphiteCanvasText"
+                }
                 Some(canvas) if canvas.eyedropper_armed => {
                     "GraphiteGdd GraphiteCanvas GraphiteCanvasEyedropper"
                 }
@@ -20249,6 +20596,25 @@ impl Render for GraphiteDocumentItem {
             .on_action(
                 cx.listener(|item, _: &ToggleCanvasGraphOverlay, window, cx| {
                     if item.toggle_scene_graph_overlay(window, cx) {
+                        cx.stop_propagation();
+                    } else {
+                        cx.propagate();
+                    }
+                }),
+            )
+            .on_action(cx.listener(|item, _: &ActivateCanvasTextTool, window, cx| {
+                if item.focus_handle.is_focused(window) && item.activate_scene_text_tool(window, cx)
+                {
+                    cx.stop_propagation();
+                } else {
+                    cx.propagate();
+                }
+            }))
+            .on_action(
+                cx.listener(|item, _: &FinishCanvasTextPlacement, window, cx| {
+                    if item.apply_scene_text_draft(window, cx)
+                        || item.discard_scene_text_draft(window, cx)
+                    {
                         cx.stop_propagation();
                     } else {
                         cx.propagate();
@@ -39889,6 +40255,269 @@ pub(crate) mod tests {
             },
         )
         .await;
+    }
+
+    pub(crate) async fn verify_create_canvas_text(cx: &mut TestAppContext) {
+        let SavedVectorFixture {
+            original, origin, ..
+        } = saved_vector_fixture_with_full_path(None, None, false).await;
+        let (workspace, window) = native_workspace(cx).await;
+        window.simulate_resize(gpui::size(px(1380.), px(1000.)));
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let source = PathBuf::from("/project/f-text-canvas-source.gdd.zip");
+        filesystem
+            .write(&source, &original)
+            .await
+            .expect("source ZIP");
+        let item = workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(source.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open F-TEXT source")
+            .downcast::<GraphiteDocumentItem>()
+            .expect("native Graphite document");
+        paint(window);
+        click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+        assert!(
+            window
+                .debug_bounds("GRAPHITE-GDD-CANVAS-TEXT-TOOL")
+                .is_none()
+        );
+        window.simulate_keystrokes("t");
+        paint(window);
+        assert!(
+            window
+                .debug_bounds("GRAPHITE-GDD-CANVAS-TEXT-EDITOR")
+                .is_none()
+        );
+        click(window, "GRAPHITE-GDD-CANVAS-BACK");
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+        let pane = window
+            .debug_bounds("GRAPHITE-GDD-DOCUMENT-CANVAS")
+            .expect("Canvas pane");
+        let (target, camera, transform, mode, snapping) = item.read_with(window, |item, _| {
+            let canvas = item.scene_canvas.as_ref().expect("Canvas");
+            let target = canvas.target.expect("Canvas target");
+            let navigation = canvas.navigation.expect("Canvas camera");
+            let snapping = canvas
+                .snapping_document
+                .as_ref()
+                .expect("source document")
+                .snapping_state
+                .snapping_enabled;
+            (
+                target,
+                navigation.camera,
+                navigation.document_to_pane(target.logical_size()),
+                item.canvas_render_mode.clone(),
+                snapping,
+            )
+        });
+        if snapping {
+            click(window, "GRAPHITE-GDD-CANVAS-SNAPPING");
+        }
+        let position = |point: DVec2| {
+            let position = transform.transform_point2(origin + point);
+            pane.origin + gpui::point(px(position.x as f32), px(position.y as f32))
+        };
+        let snapshot = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, cx| {
+                item.model
+                    .read(cx)
+                    .gdd_contents()
+                    .expect("editable archive")
+                    .clone()
+            })
+        };
+        let baseline = snapshot(window);
+        window.simulate_keystrokes("t");
+        paint(window);
+        window.run_until_parked();
+        paint(window);
+        assert!(
+            window
+                .debug_bounds("GRAPHITE-GDD-CANVAS-TEXT-TOOL")
+                .is_some()
+        );
+        item.read_with(window, |item, cx| {
+            let canvas = item.scene_canvas.as_ref().expect("Text Canvas");
+            assert!(canvas.text_armed);
+            assert!(
+                item.scene_text_document(cx).is_some(),
+                "editable Text Canvas"
+            );
+        });
+        let place = |window: &mut gpui::VisualTestContext, start, finish| {
+            window.simulate_mouse_move(position(start), None, Default::default());
+            paint(window);
+            window.simulate_mouse_down(
+                position(start),
+                gpui::MouseButton::Left,
+                Default::default(),
+            );
+            item.read_with(window, |item, _| {
+                let canvas = item.scene_canvas.as_ref().expect("Text Canvas");
+                assert!(
+                    canvas.text_press.is_some(),
+                    "Text press at {:?}, Canvas {:?}",
+                    position(start),
+                    pane
+                );
+            });
+            if start != finish {
+                window.simulate_mouse_move(
+                    position(finish),
+                    gpui::MouseButton::Left,
+                    Default::default(),
+                );
+                window.run_until_parked();
+                paint(window);
+                assert!(
+                    window
+                        .debug_bounds("GRAPHITE-GDD-CANVAS-TEXT-EDITOR")
+                        .is_none()
+                );
+            }
+            window.simulate_mouse_up(
+                position(finish),
+                gpui::MouseButton::Left,
+                Default::default(),
+            );
+            window.run_until_parked();
+            paint(window);
+            item.read_with(window, |item, _| {
+                let canvas = item.scene_canvas.as_ref().expect("Text Canvas");
+                assert!(
+                    canvas.text_draft.is_some(),
+                    "Text gesture {start:?} to {finish:?}: {:?}",
+                    item.copy_feedback
+                );
+            });
+            assert!(
+                window
+                    .debug_bounds("GRAPHITE-GDD-CANVAS-TEXT-EDITOR")
+                    .is_some()
+            );
+        };
+        let click_origin = DVec2::new(22., 18.);
+        place(window, click_origin, click_origin);
+        window.simulate_input(&"a".repeat(1025));
+        paint(window);
+        click(window, "GRAPHITE-GDD-CANVAS-TEXT-APPLY");
+        assert!(
+            window
+                .debug_bounds("GRAPHITE-GDD-CANVAS-TEXT-EDITOR")
+                .is_some()
+        );
+        assert!(item.read_with(window, |item, _| item.copy_feedback.is_some()));
+        assert!(Arc::ptr_eq(&snapshot(window), &baseline));
+        click(window, "GRAPHITE-GDD-CANVAS-TEXT-CANCEL");
+        assert!(Arc::ptr_eq(&snapshot(window), &baseline));
+        assert!(
+            window
+                .debug_bounds("GRAPHITE-GDD-CANVAS-TEXT-EDITOR")
+                .is_none()
+        );
+
+        let text_snapshot = |graph: &[GddGraphNode], text: &str| {
+            let node = graph
+                .iter()
+                .find(|node| node.artwork_text() == Some(text))
+                .expect("editable Text source");
+            let layout = node.artwork_text_layout().expect("typed layout");
+            let font = node.artwork_font().expect("pinned font").clone();
+            (node.storage_id(), layout, font)
+        };
+        place(window, click_origin, click_origin);
+        let title = "Lato e\u{301}";
+        window.simulate_input(title);
+        paint(window);
+        assert!(Arc::ptr_eq(&snapshot(window), &baseline));
+        click(window, "GRAPHITE-GDD-CANVAS-TEXT-APPLY");
+        let first = snapshot(window);
+        assert!(first.history_len() > baseline.history_len());
+        let first_graph = first.graph_nodes().await.expect("first Text graph");
+        let point_text = text_snapshot(&first_graph, title);
+        assert_eq!(
+            point_text.1,
+            GddArtworkTextLayout {
+                size: 24.,
+                max_width: None,
+                max_height: None,
+                alignment: TextAlign::AlignLeft
+            }
+        );
+        let GddArtworkFont::Resource {
+            id: first_font,
+            authored: Some(font),
+            embedded: true,
+        } = &point_text.2
+        else {
+            panic!("embedded default source font")
+        };
+        assert_eq!(&font.font_family, "Lato");
+        assert_eq!(&font.font_style, "Regular (400)");
+        assert!(
+            first
+                .embedded_artwork_fonts()
+                .iter()
+                .any(|(id, _)| id == first_font)
+        );
+
+        let frame_origin = DVec2::new(92., 66.);
+        place(window, frame_origin, frame_origin + DVec2::new(60., 36.));
+        let body = "Line one\nLine two";
+        window.simulate_input(body);
+        paint(window);
+        assert!(Arc::ptr_eq(&snapshot(window), &first));
+        click(window, "GRAPHITE-GDD-CANVAS-TEXT-APPLY");
+        let second = snapshot(window);
+        let second_graph = second.graph_nodes().await.expect("bounded Text graph");
+        let frame_text = text_snapshot(&second_graph, body);
+        assert_eq!(text_snapshot(&second_graph, title), point_text);
+        assert_eq!(frame_text.1.size, 24.);
+        assert_eq!(frame_text.1.alignment, TextAlign::AlignLeft);
+        assert!((frame_text.1.max_width.expect("bounded width") - 60.).abs() < 1e-3);
+        assert!((frame_text.1.max_height.expect("bounded height") - 36.).abs() < 1e-3);
+        assert_ne!(frame_text.0, point_text.0);
+
+        window.dispatch_action(editor::actions::Undo);
+        window.run_until_parked();
+        paint(window);
+        let undone = snapshot(window).graph_nodes().await.expect("one Undo");
+        assert_eq!(text_snapshot(&undone, title), point_text);
+        assert!(undone.iter().all(|node| node.artwork_text() != Some(body)));
+        window.dispatch_action(editor::actions::Redo);
+        window.run_until_parked();
+        paint(window);
+        let redone = snapshot(window).graph_nodes().await.expect("one Redo");
+        assert_eq!(text_snapshot(&redone, body), frame_text);
+
+        click(window, "GRAPHITE-GDD-CANVAS-BACK");
+        let destination = PathBuf::from("/project/f-text-canvas.gdd");
+        click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+        window.simulate_new_path_selection(|_| Some(destination.clone()));
+        window.run_until_parked();
+        let reopened = read_graphite_folder(filesystem.as_ref(), &destination)
+            .await
+            .expect("editable folder");
+        let graph = reopened.graph_nodes().await.expect("reopened Text graph");
+        assert_eq!(text_snapshot(&graph, title), point_text);
+        assert_eq!(text_snapshot(&graph, body), frame_text);
+        assert!(
+            reopened
+                .render_document_canvas(mode.target(target), Some(camera))
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            filesystem.load_bytes(&source).await.expect("original ZIP"),
+            original.as_ref()
+        );
     }
 
     pub(crate) async fn verify_shared_native_shapes(cx: &mut TestAppContext) {

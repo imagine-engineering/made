@@ -541,6 +541,8 @@ pub enum GddArchiveError {
     GraphNumericPreviewEvaluation(String),
     #[error("Graphite preview requires a supported saved artwork graph.")]
     UnsupportedGraphLayerPreview,
+    #[error("The Graphite Text placement could not be created.")]
+    InvalidCanvasTextPlacement,
     #[error("The saved layer graph exceeds the preview budget.")]
     GraphLayerPreviewBudget,
     #[error("Graphite could not render the saved layer graph. {0}")]
@@ -1427,6 +1429,54 @@ pub struct GddCanvasPathPointer {
     pub alt: bool,
     pub control: bool,
     pub shift: bool,
+}
+
+pub struct GddCanvasTextPlacement {
+    snapshot: Arc<()>,
+    id: NodeId,
+    parent: LayerNodeIdentifier,
+    insert_index: usize,
+    font: Font,
+    typesetting: graphite_std::text::TypesettingConfig,
+    color: Option<Color>,
+    transform: DAffine2,
+}
+
+const CANVAS_DEFAULT_FONT_BYTES: &[u8] =
+    include_bytes!("../../../../assets/fonts/lato/Lato-Regular.ttf");
+
+impl GddCanvasTextPlacement {
+    pub fn viewport_origin(&self) -> DVec2 {
+        self.transform.translation
+    }
+
+    fn layout(&self) -> GddArtworkTextLayout {
+        GddArtworkTextLayout {
+            size: self.typesetting.font_size,
+            max_width: self.typesetting.max_width,
+            max_height: self.typesetting.max_height,
+            alignment: self.typesetting.align,
+        }
+    }
+
+    pub fn validate_text(
+        &self,
+        text: &str,
+        budget: GddArchiveBudget,
+    ) -> Result<(), GddArchiveError> {
+        if text.is_empty()
+            || text.len() > MAX_PREVIEW_VALUES
+            || text.len() as u64 > budget.max_entry_bytes
+            || self.font != Font::default()
+        {
+            return Err(GddArchiveError::InvalidCanvasTextPlacement);
+        }
+        validate_artwork_text_layout(
+            text,
+            self.layout(),
+            &Resource::new(CANVAS_DEFAULT_FONT_BYTES),
+        )
+    }
 }
 
 pub struct GddCanvasPathHandleGesture {
@@ -11470,6 +11520,158 @@ impl InspectedGddV1 {
         })
     }
 
+    pub fn plan_canvas_text_placement(
+        &self,
+        rendered: &DocumentMessageHandler,
+        (viewport_size, viewport_scale): (DVec2, f64),
+        colors: [Color; 2],
+        start: GddCanvasPathPointer,
+        end: GddCanvasPathPointer,
+    ) -> Result<Option<GddCanvasTextPlacement>, GddArchiveError> {
+        use graphite_editor::messages::tool::tool_messages::text_tool::{
+            TextTool, TextToolMessage,
+        };
+
+        if !start.position.is_finite()
+            || !end.position.is_finite()
+            || !viewport_size.is_finite()
+            || viewport_size.min_element() <= 0.
+            || !viewport_scale.is_finite()
+            || viewport_scale <= 0.
+        {
+            return Err(GddArchiveError::InvalidCanvasTextPlacement);
+        }
+        let mut document = detached_canvas_document(rendered)?;
+        let mut viewport = ViewportMessageHandler::default();
+        viewport.process_message(
+            ViewportMessage::Update {
+                x: 0.,
+                y: 0.,
+                width: viewport_size.x,
+                height: viewport_size.y,
+                scale: viewport_scale,
+            },
+            &mut VecDeque::new(),
+            (),
+        );
+        let mut tool = TextTool::default();
+        let mut input = InputPreprocessorMessageHandler::default();
+        let mut shape = ShapeState::default();
+        let mut send = |pointer: GddCanvasPathPointer, message| {
+            input.mouse.position = pointer.position;
+            input.keyboard = Default::default();
+            for (key, pressed) in [(Key::Alt, pointer.alt), (Key::Shift, pointer.shift)] {
+                if pressed {
+                    input.keyboard.set(key as usize);
+                }
+            }
+            dispatch_source_canvas_tool(
+                &mut tool,
+                &mut document,
+                &input,
+                &mut shape,
+                &viewport,
+                ToolMessage::Text(message),
+                colors,
+            )
+        };
+        let updates = send(start, TextToolMessage::WorkingColorChanged)?;
+        for message in updates {
+            if let Message::Tool(ToolMessage::Text(
+                update @ TextToolMessage::UpdateOptions { .. },
+            )) = message
+            {
+                send(start, update)?;
+            }
+        }
+        send(start, TextToolMessage::DragStart)?;
+        if start.position != end.position {
+            send(
+                end,
+                TextToolMessage::PointerMove {
+                    center: Key::Alt,
+                    lock_ratio: Key::Shift,
+                },
+            )?;
+        }
+        let mut new_layer = None;
+        let mut fill = None;
+        let mut placement = None;
+        for message in send(end, TextToolMessage::DragStop)? {
+            match message {
+                Message::Portfolio(PortfolioMessage::Document(
+                    DocumentMessage::GraphOperation(
+                        operation @ GraphOperationMessage::NewTextLayer { .. },
+                    ),
+                )) => {
+                    if new_layer.replace(operation).is_some() {
+                        return Err(GddArchiveError::InvalidCanvasTextPlacement);
+                    }
+                }
+                Message::Portfolio(PortfolioMessage::Document(
+                    DocumentMessage::GraphOperation(GraphOperationMessage::FillColorSet {
+                        layer,
+                        color,
+                    }),
+                )) => {
+                    if fill.replace((layer, color)).is_some() {
+                        return Err(GddArchiveError::InvalidCanvasTextPlacement);
+                    }
+                }
+                Message::Defer(DeferMessage::AfterGraphRun { messages }) => {
+                    for message in messages {
+                        if let Message::Portfolio(PortfolioMessage::Document(
+                            DocumentMessage::GraphOperation(GraphOperationMessage::TransformSet {
+                                layer,
+                                transform,
+                                transform_in: TransformIn::Viewport,
+                                ..
+                            }),
+                        )) = message
+                            && placement.replace((layer, transform)).is_some()
+                        {
+                            return Err(GddArchiveError::InvalidCanvasTextPlacement);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(GraphOperationMessage::NewTextLayer {
+            id,
+            text,
+            font,
+            typesetting,
+            parent,
+            insert_index,
+        }) = new_layer
+        else {
+            return Ok(None);
+        };
+        let (Some((fill_layer, color)), Some((placement_layer, transform))) = (fill, placement)
+        else {
+            return Err(GddArchiveError::InvalidCanvasTextPlacement);
+        };
+        if fill_layer.to_node() != id
+            || placement_layer.to_node() != id
+            || !text.is_empty()
+            || !transform.is_finite()
+            || !transform.inverse().is_finite()
+        {
+            return Err(GddArchiveError::InvalidCanvasTextPlacement);
+        }
+        Ok(Some(GddCanvasTextPlacement {
+            snapshot: self.snapshot.clone(),
+            id,
+            parent,
+            insert_index,
+            font,
+            typesetting,
+            color,
+            transform,
+        }))
+    }
+
     pub fn start_canvas_drawing(
         &self,
         document: &DocumentMessageHandler,
@@ -14535,6 +14737,186 @@ impl InspectedGddV1 {
             )
             .await?;
         Ok(copy)
+    }
+
+    pub async fn create_canvas_text_in_copy(
+        &self,
+        placement: GddCanvasTextPlacement,
+        text: String,
+        target: GddCanvasRenderTarget<'_>,
+        camera: PTZ,
+        budget: GddArchiveBudget,
+    ) -> Result<(Self, Vec<StorageNodeId>), GddArchiveError> {
+        use graphite_editor::messages::{
+            prelude::ResourceMessage,
+            tool::common_functionality::graph_modification_utils::get_text_id,
+        };
+
+        if !Arc::ptr_eq(&self.snapshot, &placement.snapshot) {
+            return Err(GddArchiveError::StaleGraphNode);
+        }
+        placement.validate_text(&text, budget)?;
+        let layout = placement.layout();
+        let GddCanvasTextPlacement {
+            id,
+            parent,
+            insert_index,
+            font,
+            typesetting,
+            color,
+            transform,
+            ..
+        } = placement;
+        let bytes = CANVAS_DEFAULT_FONT_BYTES;
+
+        let mut document = self.canvas_snapping_defaults();
+        document.network_interface = self.runtime_graph().await?.into_interface()?;
+        load_root_layer_structure(&mut document.network_interface)?;
+        if matches!(id, NodeId(0) | NodeId(u64::MAX))
+            || document.network_interface.document_node(&id, &[]).is_some()
+        {
+            return Err(GddArchiveError::GraphNodeIdentityCollision);
+        }
+        let mut proposed = detached_canvas_document(&document)?;
+        if proposed
+            .network_interface
+            .document_network()
+            .exports
+            .is_empty()
+        {
+            proposed
+                .network_interface
+                .add_export(TaggedValue::None, -1, "", &[]);
+        }
+        let mut pending = VecDeque::new();
+        GraphOperationMessageHandler::default().process_message(
+            GraphOperationMessage::NewTextLayer {
+                id,
+                text: text.clone(),
+                font: font.clone(),
+                typesetting,
+                parent,
+                insert_index,
+            },
+            &mut pending,
+            GraphOperationMessageContext {
+                network_interface: &mut proposed.network_interface,
+                collapsed: &mut proposed.collapsed,
+                node_graph: &mut proposed.node_graph_handler,
+            },
+        );
+        let mut registered = pending.into_iter().filter_map(|message| match message {
+            Message::Portfolio(PortfolioMessage::Document(DocumentMessage::Resource(
+                ResourceMessage::AddFont { resource_id, font },
+            ))) => Some((resource_id, font)),
+            _ => None,
+        });
+        let (resource_id, requested_font) = registered
+            .next()
+            .ok_or(GddArchiveError::IncompleteGraphNodeEdit)?;
+        if requested_font != font
+            || registered.next().is_some()
+            || self
+                .document
+                .registry()
+                .resources
+                .contains_key(&resource_id)
+        {
+            return Err(GddArchiveError::IncompleteGraphNodeEdit);
+        }
+        let layer = LayerNodeIdentifier::new_unchecked(id);
+        let interface = &mut proposed.network_interface;
+        load_root_layer_structure(interface)?;
+        if !interface.connected_to_output(&id, &[]) {
+            return Err(GddArchiveError::IncompleteGraphNodeEdit);
+        }
+        let text_node =
+            get_text_id(layer, interface).ok_or(GddArchiveError::IncompleteGraphNodeEdit)?;
+        let font_connector = InputConnector::node(text_node, artwork_text::FontInput);
+        if !matches!(interface.input_from_connector(&font_connector, &[]).and_then(NodeInput::as_value),
+            Some(TaggedValue::Resource(found)) if *found == resource_id)
+        {
+            return Err(GddArchiveError::IncompleteGraphNodeEdit);
+        }
+        let resource = ClipboardResource {
+            id: resource_id,
+            hash: Some(ResourceHash::from(bytes)),
+            sources: vec![
+                DataSource::Embedded,
+                DataSource::Font {
+                    family: font.font_family.clone(),
+                    style: Some(font.font_style.clone()),
+                },
+            ],
+            data: Some(ResourceData(bytes.to_vec())),
+        };
+        let (copy, selection) = self
+            .finish_root_layer_edit_with_resources(
+                &mut document,
+                async move |document, resources| {
+                    document.network_interface = proposed.network_interface;
+                    load_root_layer_structure(&mut document.network_interface)?;
+                    let mut responses = VecDeque::new();
+                    ModifyInputsContext::new_with_layer(
+                        layer,
+                        &mut document.network_interface,
+                        &mut responses,
+                    )
+                    .ok_or(GddArchiveError::InvalidCanvasTextPlacement)?
+                    .fill_color_set(color);
+                    let logical_size = target.resolution.as_dvec2() / target.scale;
+                    let camera_transform = document
+                        .navigation_handler
+                        .calculate_offset_transform(logical_size / 2., &camera);
+                    let (_, detached) =
+                        saved_canvas_network(document.network_interface.document_network())?;
+                    let saved_resources = collect_saved_graph_resources(
+                        &detached,
+                        target.budget.max_viewport_pixels,
+                        |id, kind| resources.load(id, kind),
+                    )?;
+                    let output = Self::render_detached_canvas(
+                        &detached,
+                        &saved_resources,
+                        target,
+                        camera_transform,
+                    )
+                    .await?;
+                    set_canvas_layer_metadata(
+                        &mut document.network_interface,
+                        &output.render,
+                        camera_transform,
+                    );
+                    let mut responses = VecDeque::new();
+                    ModifyInputsContext::new_with_layer(
+                        layer,
+                        &mut document.network_interface,
+                        &mut responses,
+                    )
+                    .ok_or(GddArchiveError::InvalidCanvasTextPlacement)?
+                    .transform_set(transform, TransformIn::Viewport, false);
+                    document
+                        .network_interface
+                        .selected_nodes_mut(&[])
+                        .ok_or(GddArchiveError::InvalidRootLayerGraph)?
+                        .set_selected_nodes(vec![id]);
+                    Ok(())
+                },
+                vec![resource],
+                budget,
+            )
+            .await?;
+        if selection.len() != 1
+            || !copy.graph_nodes().await?.iter().any(|node| {
+                node.artwork_text() == Some(text.as_str())
+                    && node.artwork_text_layout() == Some(layout)
+                    && node.artwork_font_resource() == Some(resource_id)
+            })
+            || copy.load_saved_artwork_font(resource_id)?.as_ref() != bytes
+        {
+            return Err(GddArchiveError::IncompleteGraphNodeEdit);
+        }
+        Ok((copy, selection))
     }
 
     pub async fn create_canvas_drawn_layer_in_copy(

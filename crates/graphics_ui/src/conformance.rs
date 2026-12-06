@@ -17675,3 +17675,9 @@ async fn at_r12_3_native_path_preserves_topology_through_cancel_cut_and_paste(
 async fn at_r13_13_native_shape_aliases_keep_all_ten_generators_editable(cx: &mut TestAppContext) {
     crate::document_file::tests::verify_shared_native_shapes(cx).await;
 }
+
+#[gpui::test]
+#[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+async fn at_gra_text_001_2_create_editable_canvas_text(cx: &mut gpui::TestAppContext) {
+    crate::document_file::tests::verify_create_canvas_text(cx).await;
+}
