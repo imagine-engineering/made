@@ -4,9 +4,9 @@ use editor::Editor;
 use gpui::{App, AppContext as _, Entity, RenderImage, SharedString, Task, Window};
 use graphics_core::evaluate::BasicBrushStyle;
 use graphics_core::formats::gdd::{
-    GddCanvasFillEdit, GddCanvasPathAnchor, GddCanvasPathDrawingGesture, GddCanvasPathDrawingTool,
-    GddCanvasPathHandle, GddCanvasPathHandleGesture, GddCanvasPathHandleMarker,
-    GddCanvasPathPointer, GddCanvasPathTransformGesture, StorageNodeId,
+    GddCanvasArtworkTransform, GddCanvasFillEdit, GddCanvasPathAnchor, GddCanvasPathDrawingGesture,
+    GddCanvasPathDrawingTool, GddCanvasPathHandle, GddCanvasPathHandleGesture,
+    GddCanvasPathHandleMarker, GddCanvasPathPointer, GddCanvasPathTransformGesture, StorageNodeId,
 };
 use graphite_core_types::Color;
 use graphite_editor::{
@@ -26,7 +26,8 @@ pub(crate) struct CanvasFillPress {
     pub pane: gpui::Bounds<gpui::Pixels>,
 }
 
-pub(crate) struct CanvasArtworkRotationForm {
+pub(crate) struct CanvasArtworkTransformForm {
+    pub operation: GddCanvasArtworkTransform,
     pub revision: Arc<()>,
     pub selection: Vec<StorageNodeId>,
     pub input: Entity<Editor>,

@@ -540,8 +540,10 @@ pub enum GddArchiveError {
     UnsupportedRootLayerEdit,
     #[error("Enter a rotation angle in degrees that changes the artwork.")]
     InvalidCanvasRotationAngle,
-    #[error("The selected artwork could not use this Graphite rotation.")]
-    InvalidCanvasArtworkRotation,
+    #[error("Enter a finite scale factor other than zero or one.")]
+    InvalidCanvasScaleFactor,
+    #[error("The selected artwork could not use this Graphite transform.")]
+    UnsupportedCanvasArtworkTransform,
     #[error("The Graphite layer already has this setting.")]
     UnchangedRootLayer,
     #[error("The selected Graphite layers are already in that order.")]
@@ -1898,7 +1900,13 @@ impl GddCanvasPathDrawingGesture {
     }
 }
 
-pub struct GddCanvasArtworkRotation {
+#[derive(Clone, Copy)]
+pub enum GddCanvasArtworkTransform {
+    Rotate,
+    Scale,
+}
+
+pub struct GddCanvasArtworkTransformEdit {
     snapshot: Arc<()>,
     nodes: Vec<GddGraphNode>,
     transforms: BTreeMap<LayerNodeIdentifier, DAffine2>,
@@ -12917,26 +12925,35 @@ impl InspectedGddV1 {
         .await
     }
 
-    pub fn prepare_canvas_artwork_rotation(
+    pub fn prepare_canvas_artwork_transform(
         &self,
         source: &DocumentMessageHandler,
         nodes: &[GddGraphNode],
-        degrees: &str,
+        operation: GddCanvasArtworkTransform,
+        value: &str,
         reference: ReferencePoint,
-    ) -> Result<GddCanvasArtworkRotation, GddArchiveError> {
+    ) -> Result<GddCanvasArtworkTransformEdit, GddArchiveError> {
         if self.hot_log_len() != 0 {
             return Err(GddArchiveError::PendingGraphEdits);
         }
-        let degrees = degrees.trim();
-        let degrees = degrees.strip_prefix('+').unwrap_or(degrees);
-        if degrees.len() > 64
-            || !degrees
-                .parse::<f64>()
-                .is_ok_and(|angle| angle.is_finite() && angle.rem_euclid(360.) != 0.)
+        let invalid_value = || match operation {
+            GddCanvasArtworkTransform::Rotate => GddArchiveError::InvalidCanvasRotationAngle,
+            GddCanvasArtworkTransform::Scale => GddArchiveError::InvalidCanvasScaleFactor,
+        };
+        let value = value.trim();
+        let value = value.strip_prefix('+').unwrap_or(value);
+        if value.len() > 64
+            || !value.parse::<f64>().is_ok_and(|value| {
+                value.is_finite()
+                    && match operation {
+                        GddCanvasArtworkTransform::Rotate => value.rem_euclid(360.) != 0.,
+                        GddCanvasArtworkTransform::Scale => value != 0. && value != 1.,
+                    }
+            })
         {
-            return Err(GddArchiveError::InvalidCanvasRotationAngle);
+            return Err(invalid_value());
         }
-        let typed = degrees
+        let typed = value
             .bytes()
             .map(|symbol| match symbol {
                 b'0'..=b'9' => Ok(TransformLayerMessage::TypeDigit {
@@ -12944,11 +12961,11 @@ impl InspectedGddV1 {
                 }),
                 b'-' => Ok(TransformLayerMessage::TypeNegate),
                 b'.' => Ok(TransformLayerMessage::TypeDecimalPoint),
-                _ => Err(GddArchiveError::InvalidCanvasRotationAngle),
+                _ => Err(invalid_value()),
             })
             .collect::<Result<Vec<_>, _>>()?;
         let normalized_pivot = Option::<DVec2>::from(reference)
-            .ok_or(GddArchiveError::InvalidCanvasArtworkRotation)?;
+            .ok_or(GddArchiveError::UnsupportedCanvasArtworkTransform)?;
         let layers = self.resolve_root_layer_selection(source, nodes)?;
         let interface = &source.network_interface;
         if layers.iter().any(|layer| {
@@ -12990,7 +13007,10 @@ impl InspectedGddV1 {
         source_path_tool_executor()?;
         let program = [
             TransformLayerMessage::SetPivotGizmo { pivot_gizmo },
-            TransformLayerMessage::BeginRotate,
+            match operation {
+                GddCanvasArtworkTransform::Rotate => TransformLayerMessage::BeginRotate,
+                GddCanvasArtworkTransform::Scale => TransformLayerMessage::BeginScale,
+            },
         ]
         .into_iter()
         .chain(typed)
@@ -13020,7 +13040,7 @@ impl InspectedGddV1 {
                             | TransformLayerMessage::PointerMove { .. }),
                         )) => pending.push_back(command),
                         Message::Tool(ToolMessage::TransformLayer(_)) => {
-                            return Err(GddArchiveError::InvalidCanvasArtworkRotation);
+                            return Err(GddArchiveError::UnsupportedCanvasArtworkTransform);
                         }
                         Message::Portfolio(PortfolioMessage::Document(
                             DocumentMessage::GraphOperation(GraphOperationMessage::TransformSet {
@@ -13034,34 +13054,39 @@ impl InspectedGddV1 {
                         }
                         Message::Portfolio(PortfolioMessage::Document(
                             DocumentMessage::GraphOperation(_),
-                        )) => return Err(GddArchiveError::InvalidCanvasArtworkRotation),
+                        )) => return Err(GddArchiveError::UnsupportedCanvasArtworkTransform),
                         _ => {}
                     }
                 }
             }
         }
-        if transforms.is_empty() || handler.is_transforming() {
-            return Err(GddArchiveError::InvalidCanvasArtworkRotation);
+        if transforms.is_empty()
+            || handler.is_transforming()
+            || transforms
+                .values()
+                .any(|transform| !transform.inverse().is_finite())
+        {
+            return Err(GddArchiveError::UnsupportedCanvasArtworkTransform);
         }
-        Ok(GddCanvasArtworkRotation {
+        Ok(GddCanvasArtworkTransformEdit {
             snapshot: self.snapshot.clone(),
             nodes: nodes.to_vec(),
             transforms,
         })
     }
 
-    pub async fn rotate_canvas_artwork_in_copy(
+    pub async fn transform_canvas_artwork_in_copy(
         &self,
-        rotation: GddCanvasArtworkRotation,
+        edit: GddCanvasArtworkTransformEdit,
         budget: GddArchiveBudget,
     ) -> Result<(Self, Vec<StorageNodeId>), GddArchiveError> {
-        if !Arc::ptr_eq(&rotation.snapshot, &self.snapshot) {
+        if !Arc::ptr_eq(&edit.snapshot, &self.snapshot) {
             return Err(GddArchiveError::StaleGraphNode);
         }
         let mut document = self.canvas_snapping_defaults();
         document.network_interface = self.runtime_graph().await?.into_interface()?;
         load_root_layer_structure(&mut document.network_interface)?;
-        let selected = self.validate_layer_order_selection(&document, &rotation.nodes)?;
+        let selected = self.validate_layer_order_selection(&document, &edit.nodes)?;
         document
             .network_interface
             .selected_nodes_mut(&[])
@@ -13070,7 +13095,7 @@ impl InspectedGddV1 {
         self.finish_root_layer_edit(
             &mut document,
             |document| {
-                for (layer, transform) in rotation.transforms {
+                for (layer, transform) in edit.transforms {
                     GraphOperationMessageHandler::default().process_message(
                         GraphOperationMessage::TransformSet {
                             layer,

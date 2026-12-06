@@ -24,21 +24,22 @@ use graphics_core::formats::{
     gdd::{
         ArchiveFormat, GddArchiveBudget, GddArchiveError, GddArtboardCanvasLayer,
         GddArtboardCanvasPick, GddArtboardGeometry, GddArtworkFill, GddArtworkFont,
-        GddArtworkTextLayout, GddCanvasArtworkHit, GddCanvasBrushTarget, GddCanvasDrawnPathLayer,
-        GddCanvasPathAnchor, GddCanvasPathDeleteMode, GddCanvasPathDrawingEdit,
-        GddCanvasPathDrawingGesture, GddCanvasPathDrawingTool, GddCanvasPathEdit,
-        GddCanvasPathHandle, GddCanvasPathHandleEdit, GddCanvasPathHandleModifiers,
-        GddCanvasPathPointer, GddCanvasPathTransformStart, GddCanvasRenderTarget,
-        GddCanvasToolReadyStatus, GddCanvasWorkingColorAction, GddCombineVec2Input,
-        GddDocumentCanvasOutput, GddEllipseAxis, GddExportContent, GddGraphGeometry,
-        GddGraphInputPort, GddGraphInspection, GddGraphLayerPreview, GddGraphNetwork, GddGraphNode,
-        GddGraphPortSource, GddHistoryDirection, GddLayerBlendingChange, GddLayerGrouping,
-        GddLayerOpacityKind, GddLayerOrder, GddNoisePatternChoice, GddNumericGraphEvaluator,
-        GddNumericImportKind, GddNumericValue, GddPinnedNodeMove, GddRasterAdjustmentInput,
-        GddRasterAdjustmentValue, GddRecoverySource, GddRootLayer, GddRootLayerChange,
-        GddSavedView, GddSplitVec2Input, ImportOrExport, InspectedGddV1, StorageNodeId,
-        canvas_tool_ready_status, change_canvas_working_colors, create_gdd_folder,
-        create_gdd_folder_from_image, inspect_gdd_folder_files, open_gdd_archive,
+        GddArtworkTextLayout, GddCanvasArtworkHit, GddCanvasArtworkTransform, GddCanvasBrushTarget,
+        GddCanvasDrawnPathLayer, GddCanvasPathAnchor, GddCanvasPathDeleteMode,
+        GddCanvasPathDrawingEdit, GddCanvasPathDrawingGesture, GddCanvasPathDrawingTool,
+        GddCanvasPathEdit, GddCanvasPathHandle, GddCanvasPathHandleEdit,
+        GddCanvasPathHandleModifiers, GddCanvasPathPointer, GddCanvasPathTransformStart,
+        GddCanvasRenderTarget, GddCanvasToolReadyStatus, GddCanvasWorkingColorAction,
+        GddCombineVec2Input, GddDocumentCanvasOutput, GddEllipseAxis, GddExportContent,
+        GddGraphGeometry, GddGraphInputPort, GddGraphInspection, GddGraphLayerPreview,
+        GddGraphNetwork, GddGraphNode, GddGraphPortSource, GddHistoryDirection,
+        GddLayerBlendingChange, GddLayerGrouping, GddLayerOpacityKind, GddLayerOrder,
+        GddNoisePatternChoice, GddNumericGraphEvaluator, GddNumericImportKind, GddNumericValue,
+        GddPinnedNodeMove, GddRasterAdjustmentInput, GddRasterAdjustmentValue, GddRecoverySource,
+        GddRootLayer, GddRootLayerChange, GddSavedView, GddSplitVec2Input, ImportOrExport,
+        InspectedGddV1, StorageNodeId, canvas_tool_ready_status, change_canvas_working_colors,
+        create_gdd_folder, create_gdd_folder_from_image, inspect_gdd_folder_files,
+        open_gdd_archive,
     },
     legacy::{LegacyDocumentSchema, PreservedLegacyDocument, inspect_legacy_document},
 };
@@ -103,7 +104,7 @@ use crate::graph::{
 };
 use crate::node_catalog::{CatalogNodeInsert, NodeCatalog};
 use crate::tools::{
-    CanvasArtworkRotationForm, CanvasPathMotion, CanvasPathPreview, CanvasPathTarget,
+    CanvasArtworkTransformForm, CanvasPathMotion, CanvasPathPreview, CanvasPathTarget,
 };
 
 actions!(
@@ -1174,8 +1175,8 @@ struct SavedSceneCanvas {
     freehand_weight: Option<f64>,
     spline_weight: Option<f64>,
     drawing_weight_form: Option<SavedDrawingWeightForm>,
-    artwork_rotation: Option<CanvasArtworkRotationForm>,
-    artwork_rotation_pivot: ReferencePoint,
+    artwork_transform: Option<CanvasArtworkTransformForm>,
+    artwork_transform_pivot: ReferencePoint,
     artboard_draw: Option<SavedSceneArtboardDraw>,
     artboard_drag: Option<SavedSceneArtboardDrag>,
     artboard_view: Option<SavedSceneArtboardView>,
@@ -1679,7 +1680,7 @@ impl SavedSceneCanvas {
         self.clear_fill_hover(window, cx);
         self.path_tool = None;
         self.drawing_weight_form = None;
-        self.artwork_rotation = None;
+        self.artwork_transform = None;
         self.fill_armed = false;
         self.ready_tool_status = None;
         self.eyedropper_armed = false;
@@ -3009,8 +3010,8 @@ impl GraphiteDocumentItem {
             freehand_weight: None,
             spline_weight: None,
             drawing_weight_form: None,
-            artwork_rotation: None,
-            artwork_rotation_pivot: ReferencePoint::Center,
+            artwork_transform: None,
+            artwork_transform_pivot: ReferencePoint::Center,
             artboard_draw: None,
             artboard_drag: None,
             artboard_view: None,
@@ -7028,19 +7029,23 @@ impl GraphiteDocumentItem {
         selection
     }
 
-    fn start_scene_artwork_rotation(
+    fn start_scene_artwork_transform(
         &mut self,
         event: &gpui::KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if event.keystroke.key != "r"
-            || event.keystroke.modifiers != gpui::Modifiers::default()
+        if event.keystroke.modifiers != gpui::Modifiers::default()
             || event.is_held
             || !self.focus_handle.is_focused(window)
         {
             return false;
         }
+        let operation = match event.keystroke.key.as_str() {
+            "r" => GddCanvasArtworkTransform::Rotate,
+            "s" => GddCanvasArtworkTransform::Scale,
+            _ => return false,
+        };
         let Some(canvas) = self
             .scene_canvas
             .as_ref()
@@ -7050,7 +7055,7 @@ impl GraphiteDocumentItem {
         };
         if self.model.read(cx).working.is_none() {
             self.copy_feedback = Some((
-                "Open a working copy to rotate artwork.".into(),
+                "Open a working copy to transform artwork.".into(),
                 Color::Error,
             ));
             cx.notify();
@@ -7067,7 +7072,8 @@ impl GraphiteDocumentItem {
         let input = cx.new(|cx| Editor::single_line(window, cx));
         input.focus_handle(cx).focus(window, cx);
         if let Some(canvas) = &mut self.scene_canvas {
-            canvas.artwork_rotation = Some(CanvasArtworkRotationForm {
+            canvas.artwork_transform = Some(CanvasArtworkTransformForm {
+                operation,
                 revision,
                 selection: selection.iter().map(GddGraphNode::storage_id).collect(),
                 input,
@@ -7079,7 +7085,7 @@ impl GraphiteDocumentItem {
         true
     }
 
-    fn close_scene_artwork_rotation(
+    fn close_scene_artwork_transform(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -7087,7 +7093,7 @@ impl GraphiteDocumentItem {
         if self
             .scene_canvas
             .as_mut()
-            .and_then(|canvas| canvas.artwork_rotation.take())
+            .and_then(|canvas| canvas.artwork_transform.take())
             .is_none()
         {
             return false;
@@ -7097,7 +7103,7 @@ impl GraphiteDocumentItem {
         true
     }
 
-    fn apply_scene_artwork_rotation(
+    fn apply_scene_artwork_transform(
         &mut self,
         input: EntityId,
         window: &mut Window,
@@ -7111,7 +7117,7 @@ impl GraphiteDocumentItem {
             return;
         };
         let Some(form) = canvas
-            .artwork_rotation
+            .artwork_transform
             .as_ref()
             .filter(|form| form.input.entity_id() == input)
         else {
@@ -7119,10 +7125,10 @@ impl GraphiteDocumentItem {
         };
         let Some((archive, document)) = self.scene_vector_document(cx) else {
             self.copy_feedback = Some((
-                "The Canvas changed. Select the artwork again to rotate it.".into(),
+                "The Canvas changed. Select the artwork again and retry the transform.".into(),
                 Color::Error,
             ));
-            self.close_scene_artwork_rotation(window, cx);
+            self.close_scene_artwork_transform(window, cx);
             return;
         };
         let selection = self.scene_selected_artwork(canvas, document);
@@ -7133,29 +7139,30 @@ impl GraphiteDocumentItem {
                 .eq(form.selection.iter().copied())
         {
             self.copy_feedback = Some((
-                "The artwork selection changed. Open Rotate again.".into(),
+                "The artwork selection changed. Restart the transform.".into(),
                 Color::Error,
             ));
-            self.close_scene_artwork_rotation(window, cx);
+            self.close_scene_artwork_transform(window, cx);
             return;
         }
-        let degrees = form.input.read(cx).text(cx);
-        let rotation = archive.prepare_canvas_artwork_rotation(
+        let value = form.input.read(cx).text(cx);
+        let edit = archive.prepare_canvas_artwork_transform(
             document,
             &selection,
-            &degrees,
-            canvas.artwork_rotation_pivot,
+            form.operation,
+            &value,
+            canvas.artwork_transform_pivot,
         );
-        match rotation {
-            Ok(rotation) => {
+        match edit {
+            Ok(edit) => {
                 let archive = archive.clone();
                 let revision = canvas.revision.clone();
-                self.close_scene_artwork_rotation(window, cx);
+                self.close_scene_artwork_transform(window, cx);
                 self.stage_working_layer_snapshot(
                     revision,
                     async move {
                         archive
-                            .rotate_canvas_artwork_in_copy(rotation, ARCHIVE_BUDGET)
+                            .transform_canvas_artwork_in_copy(edit, ARCHIVE_BUDGET)
                             .await
                     },
                     window,
@@ -7166,7 +7173,7 @@ impl GraphiteDocumentItem {
                 if let Some(form) = self
                     .scene_canvas
                     .as_mut()
-                    .and_then(|canvas| canvas.artwork_rotation.as_mut())
+                    .and_then(|canvas| canvas.artwork_transform.as_mut())
                 {
                     form.error = Some(error.to_string().into());
                 }
@@ -8444,9 +8451,9 @@ impl GraphiteDocumentItem {
             })
     }
 
-    fn render_scene_artwork_rotation(
+    fn render_scene_artwork_transform(
         &self,
-        form: &CanvasArtworkRotationForm,
+        form: &CanvasArtworkTransformForm,
         pivot: ReferencePoint,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -8462,6 +8469,10 @@ impl GraphiteDocumentItem {
             (ReferencePoint::BottomCenter, "Bottom Center"),
             (ReferencePoint::BottomRight, "Bottom Right"),
         ];
+        let (value_label, button_label) = match form.operation {
+            GddCanvasArtworkTransform::Rotate => ("Degrees", "Rotate"),
+            GddCanvasArtworkTransform::Scale => ("Scale factor", "Scale"),
+        };
         let input = form.input.entity_id();
         let label = PIVOTS
             .iter()
@@ -8481,12 +8492,12 @@ impl GraphiteDocumentItem {
                             let Some(canvas) = &mut item.scene_canvas else {
                                 return;
                             };
-                            let Some(form) = canvas.artwork_rotation.as_ref()
+                            let Some(form) = canvas.artwork_transform.as_ref()
                                 .filter(|form| form.input.entity_id() == input)
                             else {
                                 return;
                             };
-                            canvas.artwork_rotation_pivot = point;
+                            canvas.artwork_transform_pivot = point;
                             form.input.focus_handle(cx).focus(window, cx);
                             cx.notify();
                         }) {
@@ -8498,7 +8509,7 @@ impl GraphiteDocumentItem {
             menu
         });
         v_flex()
-            .id("graphite-artwork-rotation")
+            .id("graphite-artwork-transform")
             .occlude()
             .absolute()
             .bottom_12()
@@ -8513,7 +8524,7 @@ impl GraphiteDocumentItem {
             .bg(cx.theme().colors().surface_background)
             .capture_action(
                 cx.listener(|item, _: &editor::actions::Cancel, window, cx| {
-                    if item.close_scene_artwork_rotation(window, cx) {
+                    if item.close_scene_artwork_transform(window, cx) {
                         cx.stop_propagation();
                     }
                 }),
@@ -8525,11 +8536,11 @@ impl GraphiteDocumentItem {
                     }
                     match event.keystroke.key.as_str() {
                         "enter" => {
-                            item.apply_scene_artwork_rotation(input, window, cx);
+                            item.apply_scene_artwork_transform(input, window, cx);
                             cx.stop_propagation();
                         }
                         "escape" => {
-                            item.close_scene_artwork_rotation(window, cx);
+                            item.close_scene_artwork_transform(window, cx);
                             cx.stop_propagation();
                         }
                         _ => {}
@@ -8539,12 +8550,12 @@ impl GraphiteDocumentItem {
             .child(
                 h_flex()
                     .gap_2()
-                    .child(Label::new("Degrees").size(LabelSize::Small))
+                    .child(Label::new(value_label).size(LabelSize::Small))
                     .child(
                         div()
-                            .id("graphite-artwork-rotation-angle")
-                            .debug_selector(|| "GRAPHITE-GDD-ROTATION-ANGLE".into())
-                            .aria_label("Rotation in degrees")
+                            .id("graphite-artwork-transform-value")
+                            .debug_selector(|| "GRAPHITE-GDD-ARTWORK-TRANSFORM-VALUE".into())
+                            .aria_label(value_label)
                             .flex_1()
                             .min_w_0()
                             .px_1()
@@ -8561,18 +8572,20 @@ impl GraphiteDocumentItem {
                     .child(Label::new("Pivot").size(LabelSize::Small))
                     .child(
                         div()
-                            .debug_selector(|| "GRAPHITE-GDD-ROTATION-PIVOT".into())
+                            .debug_selector(|| "GRAPHITE-GDD-ARTWORK-TRANSFORM-PIVOT".into())
                             .child(DropdownMenu::new(
-                                "graphite-artwork-rotation-pivot",
+                                "graphite-artwork-transform-pivot",
                                 label,
                                 menu,
                             )),
                     ),
             )
             .child(
-                Button::new("graphite-artwork-rotation-apply", "Rotate").on_click(cx.listener(
-                    move |item, _, window, cx| item.apply_scene_artwork_rotation(input, window, cx),
-                )),
+                Button::new("graphite-artwork-transform-apply", button_label).on_click(
+                    cx.listener(move |item, _, window, cx| {
+                        item.apply_scene_artwork_transform(input, window, cx)
+                    }),
+                ),
             )
             .when_some(form.error.clone(), |view, error| {
                 view.child(Label::new(error).color(Color::Error))
@@ -9735,7 +9748,7 @@ canvas.resize_armed = !canvas.resize_armed;
             )
             .children(canvas.brush_options_form.as_ref().map(|form| self.render_scene_brush_options(form, cx)))
             .children(canvas.drawing_weight_form.as_ref().map(|form| self.render_scene_drawing_weight(form, cx)))
-            .children(canvas.artwork_rotation.as_ref().map(|form| self.render_scene_artwork_rotation(form, canvas.artwork_rotation_pivot, window, cx)))
+            .children(canvas.artwork_transform.as_ref().map(|form| self.render_scene_artwork_transform(form, canvas.artwork_transform_pivot, window, cx)))
             .when_some(tool_status.filter(|status| !status.hints.is_empty()), |view, status| {
                 view.child(
                     div().absolute().bottom_12().left_3().max_w_full().px_2().py_1()
@@ -18078,7 +18091,7 @@ impl Render for GraphiteDocumentItem {
             })
             .on_key_down(cx.listener(|item, event: &gpui::KeyDownEvent, window, cx| {
                 if item.handle_scene_path_transform_key(event, window, cx)
-                    || item.start_scene_artwork_rotation(event, window, cx)
+                    || item.start_scene_artwork_transform(event, window, cx)
                     || item.nudge_scene_path(event, window, cx)
                     || item.nudge_scene_artwork(event, window, cx)
                 {
@@ -45430,21 +45443,70 @@ mod tests {
     async fn at_gra_xform_002_2_workspace_rotates_selected_artwork_about_a_chosen_pivot(
         cx: &mut TestAppContext,
     ) {
+        verify_native_artwork_transform(
+            cx,
+            NativeArtworkTransformCase {
+                key: "r",
+                value: "-30.5",
+                invalid: "invalid",
+                motion: DAffine2::from_angle((-30.5f64).to_radians()),
+                invalid_error: GddArchiveError::InvalidCanvasRotationAngle,
+                pivot: ReferencePoint::TopLeft,
+                test_source_path: false,
+            },
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    async fn at_gra_xform_003_2_workspace_scales_selected_artwork_with_editable_geometry(
+        cx: &mut TestAppContext,
+    ) {
+        verify_native_artwork_transform(
+            cx,
+            NativeArtworkTransformCase {
+                key: "s",
+                value: "1.6",
+                invalid: "0",
+                motion: DAffine2::from_scale(DVec2::splat(1.6)),
+                invalid_error: GddArchiveError::InvalidCanvasScaleFactor,
+                pivot: ReferencePoint::Center,
+                test_source_path: true,
+            },
+        )
+        .await;
+    }
+
+    struct NativeArtworkTransformCase {
+        key: &'static str,
+        value: &'static str,
+        invalid: &'static str,
+        motion: DAffine2,
+        invalid_error: GddArchiveError,
+        pivot: ReferencePoint,
+        test_source_path: bool,
+    }
+
+    async fn verify_native_artwork_transform(
+        cx: &mut TestAppContext,
+        case: NativeArtworkTransformCase,
+    ) {
         use graphite_document_graph_storage::NodeMetadataSource;
         use graphite_editor::messages::portfolio::document::utility_types::network_interface::storage_metadata::StorageMetadataView;
 
         let SavedVectorFixture {
             original,
             origin,
+            curve_to_artboard,
             rectangle_to_artboard,
             ..
-        } = saved_vector_fixture_with_full_path(None, None, false).await;
+        } = saved_vector_fixture_with_full_path(None, None, case.test_source_path).await;
         let (workspace, window) = native_workspace(cx).await;
         window.simulate_resize(gpui::size(px(1400.), px(1050.)));
         let filesystem = workspace.read_with(window, |workspace, cx| {
             workspace.project().read(cx).fs().clone()
         });
-        let source = PathBuf::from("/project/rotate-artwork.gdd.zip");
+        let source = PathBuf::from("/project/transform-artwork.gdd.zip");
         filesystem
             .write(&source, &original)
             .await
@@ -45460,16 +45522,20 @@ mod tests {
         paint(window);
         click(window, "GRAPHITE-GDD-OPEN-CANVAS");
         click(window, "GRAPHITE-GDD-CANVAS-SELECT-TOOL");
-        window.simulate_keystrokes("r");
+        window.simulate_keystrokes(case.key);
         window.run_until_parked();
         item.read_with(window, |item, cx| {
             assert!(!item.is_dirty(cx));
             assert!(matches!(
                 item.copy_feedback.as_ref(),
-                Some((message, Color::Error)) if message.as_ref() == "Open a working copy to rotate artwork."
+                Some((message, Color::Error)) if message.as_ref() == "Open a working copy to transform artwork."
             ));
         });
-        assert!(window.debug_bounds("GRAPHITE-GDD-ROTATION-ANGLE").is_none());
+        assert!(
+            window
+                .debug_bounds("GRAPHITE-GDD-ARTWORK-TRANSFORM-VALUE")
+                .is_none()
+        );
         click(window, "GRAPHITE-GDD-CANVAS-BACK");
         click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
         click(window, "GRAPHITE-GDD-OPEN-CANVAS");
@@ -45477,14 +45543,19 @@ mod tests {
         let pane = window
             .debug_bounds("GRAPHITE-GDD-DOCUMENT-CANVAS")
             .expect("Canvas");
-        let centre = origin + rectangle_to_artboard.transform_point2(DVec2::ZERO);
+        let pick = if case.test_source_path {
+            curve_to_artboard.transform_point2(DVec2::new(35., 30.))
+        } else {
+            rectangle_to_artboard.transform_point2(DVec2::ZERO)
+        };
+        let artwork_point = origin + pick;
         let (position, layer, target, navigation, mode) = item.read_with(window, |item, cx| {
             let canvas = item.scene_canvas.as_ref().expect("Canvas");
             let target = canvas.target.expect("viewport");
             let navigation = canvas.navigation.expect("camera");
             let local = navigation
                 .document_to_pane(target.logical_size())
-                .transform_point2(centre);
+                .transform_point2(artwork_point);
             let archive = item.model.read(cx).gdd_contents().expect("working archive");
             let hit = archive
                 .hit_test_canvas_artwork(
@@ -45494,7 +45565,7 @@ mod tests {
                         .expect("source document"),
                     local,
                 )
-                .expect("rectangular artwork");
+                .expect("selectable artwork");
             (
                 pane.origin + gpui::point(px(local.x as f32), px(local.y as f32)),
                 *hit.layer_path().last().expect("saved layer"),
@@ -45516,6 +45587,7 @@ mod tests {
                 metadata
                     .bounding_box_with_transform(layer, DAffine2::IDENTITY)
                     .expect("editable artwork bounds"),
+                interface.compute_modified_vector(layer),
             )
         };
         let current = |window: &gpui::VisualTestContext| {
@@ -45530,64 +45602,130 @@ mod tests {
                 )
             })
         };
-        let (before, bounds) = current(window);
+        let (before, bounds, original_vector) = current(window);
         click_graph_point(
             window,
             position,
             gpui::MouseButton::Left,
             Default::default(),
         );
-        let pivot = before.transform_point2(bounds[0]);
+        let pivot_in_layer = match case.pivot {
+            ReferencePoint::TopLeft => bounds[0],
+            ReferencePoint::Center => bounds[0].midpoint(bounds[1]),
+            reference => panic!("unexpected pivot for this native fixture: {reference:?}"),
+        };
+        let pivot = before.transform_point2(pivot_in_layer);
         let expected = DAffine2::from_translation(pivot)
-            * DAffine2::from_angle((-30.5f64).to_radians())
+            * case.motion
             * DAffine2::from_translation(-pivot)
             * before;
 
-        window.simulate_keystrokes("r");
+        window.simulate_keystrokes(case.key);
         paint(window);
-        assert!(window.debug_bounds("GRAPHITE-GDD-ROTATION-ANGLE").is_some());
+        assert!(
+            window
+                .debug_bounds("GRAPHITE-GDD-ARTWORK-TRANSFORM-VALUE")
+                .is_some()
+        );
         window.simulate_input("102");
         window.simulate_keystrokes("escape");
         paint(window);
-        assert!(window.debug_bounds("GRAPHITE-GDD-ROTATION-ANGLE").is_none());
+        assert!(
+            window
+                .debug_bounds("GRAPHITE-GDD-ARTWORK-TRANSFORM-VALUE")
+                .is_none()
+        );
         assert!(current(window).0.abs_diff_eq(before, 1e-6));
         item.read_with(window, |item, cx| assert!(!item.is_dirty(cx)));
 
-        window.simulate_keystrokes("r");
+        if case.test_source_path {
+            window.simulate_keystrokes(case.key);
+            paint(window);
+            window.simulate_input(case.value);
+            let rectangle = origin + rectangle_to_artboard.transform_point2(DVec2::ZERO);
+            let local = navigation
+                .document_to_pane(target.logical_size())
+                .transform_point2(rectangle);
+            click_graph_point(
+                window,
+                pane.origin + gpui::point(px(local.x as f32), px(local.y as f32)),
+                gpui::MouseButton::Left,
+                Default::default(),
+            );
+            window.run_until_parked();
+            paint(window);
+            click(window, "GRAPHITE-GDD-ARTWORK-TRANSFORM-VALUE");
+            window.simulate_keystrokes("enter");
+            window.run_until_parked();
+            paint(window);
+            item.read_with(window, |item, cx| {
+                assert!(!item.is_dirty(cx));
+                assert!(matches!(
+                    item.copy_feedback.as_ref(),
+                    Some((message, Color::Error)) if message.as_ref() == "The artwork selection changed. Restart the transform."
+                ));
+            });
+            assert!(current(window).0.abs_diff_eq(before, 1e-6));
+            click_graph_point(
+                window,
+                position,
+                gpui::MouseButton::Left,
+                Default::default(),
+            );
+        }
+
+        window.simulate_keystrokes(case.key);
         paint(window);
-        click(window, "GRAPHITE-GDD-ROTATION-PIVOT");
-        click(window, "MENU_ITEM-Top Left");
-        window.simulate_input("invalid");
+        if case.pivot == ReferencePoint::TopLeft {
+            click(window, "GRAPHITE-GDD-ARTWORK-TRANSFORM-PIVOT");
+            click(window, "MENU_ITEM-Top Left");
+        }
+        window.simulate_input(case.invalid);
         window.simulate_keystrokes("enter");
         window.run_until_parked();
         paint(window);
-        assert!(window.debug_bounds("GRAPHITE-GDD-ROTATION-ANGLE").is_some());
+        assert!(
+            window
+                .debug_bounds("GRAPHITE-GDD-ARTWORK-TRANSFORM-VALUE")
+                .is_some()
+        );
         item.read_with(window, |item, cx| {
             assert!(!item.is_dirty(cx));
             let canvas = item.scene_canvas.as_ref().expect("Canvas");
-            assert_eq!(canvas.artwork_rotation_pivot, ReferencePoint::TopLeft);
-            let form = canvas.artwork_rotation.as_ref().expect("rotation form");
+            assert_eq!(canvas.artwork_transform_pivot, case.pivot);
+            let form = canvas.artwork_transform.as_ref().expect("rotation form");
             assert_eq!(
                 form.error.as_deref(),
-                Some(
-                    GddArchiveError::InvalidCanvasRotationAngle
-                        .to_string()
-                        .as_str()
-                )
+                Some(case.invalid_error.to_string().as_str())
             );
         });
-        click(window, "GRAPHITE-GDD-ROTATION-ANGLE");
+        click(window, "GRAPHITE-GDD-ARTWORK-TRANSFORM-VALUE");
         window.dispatch_action(editor::actions::SelectAll);
-        window.simulate_input("-30.5");
+        window.simulate_input(case.value);
         window.simulate_keystrokes("enter");
         window.run_until_parked();
         paint(window);
-        let after = current(window).0;
+        let (after, _, changed_vector) = current(window);
         assert!(
             after.abs_diff_eq(expected, 1e-6),
             "expected {expected:?}, got {after:?}"
         );
-        assert!(after.transform_point2(bounds[0]).abs_diff_eq(pivot, 1e-6));
+        assert!(
+            after
+                .transform_point2(pivot_in_layer)
+                .abs_diff_eq(pivot, 1e-6)
+        );
+
+        if case.test_source_path {
+            let original = original_vector.as_ref().expect("source Path geometry");
+            let changed = changed_vector.as_ref().expect("scaled Path geometry");
+            assert_f_path_fixture(original);
+            assert_f_path_topology(original, changed);
+            assert_eq!(
+                original.segment_domain.handles(),
+                changed.segment_domain.handles()
+            );
+        }
 
         window.dispatch_action(editor::actions::Undo);
         window.run_until_parked();
@@ -45600,24 +45738,32 @@ mod tests {
 
         click(window, "GRAPHITE-GDD-CANVAS-BACK");
         click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
-        let destination = PathBuf::from("/project/rotated-artwork.gdd");
+        let destination = PathBuf::from("/project/transformed-artwork.gdd");
         window.simulate_new_path_selection(|_| Some(destination.clone()));
         window.run_until_parked();
         let reopened = read_graphite_folder(filesystem.as_ref(), &destination)
             .await
-            .expect("reopen rotated artwork");
+            .expect("reopen transformed artwork");
         let output = reopened
             .render_document_canvas(mode.target(target), Some(navigation.camera))
             .await
             .expect("reopen Canvas");
-        let actual = inspect(
+        let (actual, _, reopened_vector) = inspect(
             output
                 .snapping_document
                 .as_deref()
                 .expect("saved source document"),
-        )
-        .0;
+        );
         assert!(actual.abs_diff_eq(expected, 1e-6));
+        if case.test_source_path {
+            let original = original_vector.as_ref().expect("source Path geometry");
+            let reopened = reopened_vector.as_ref().expect("reopened Path geometry");
+            assert_f_path_topology(original, reopened);
+            assert_eq!(
+                original.segment_domain.handles(),
+                reopened.segment_domain.handles()
+            );
+        }
         assert_eq!(
             filesystem.load_bytes(&source).await.expect("original ZIP"),
             original.as_ref()
