@@ -55,7 +55,8 @@ use graphite_editor::messages::portfolio::fonts::utility_types::{
     FontCatalogFamily, FontCatalogStyle,
 };
 use graphite_editor::messages::tool::tool_messages::{
-    gradient_tool::GradientOptionsUpdate, path_tool::PathOverlayMode,
+    eyedropper_tool::PrimarySecondary, gradient_tool::GradientOptionsUpdate,
+    path_tool::PathOverlayMode,
 };
 use graphite_graph_craft::document::value::{DAffine2, DVec2, RenderOutputType, UVec2};
 use graphite_resource::ResourceId;
@@ -114,6 +115,10 @@ actions!(
         ActivateCanvasFillTool,
         /// Cancels a pending Fill gesture.
         CancelCanvasFill,
+        /// Activates the Eyedropper tool in the Graphite Canvas.
+        ActivateCanvasEyedropperTool,
+        /// Cancels a pending Graphite Eyedropper sample.
+        CancelCanvasEyedropper,
         /// Activates the Gradient tool in the Graphite Canvas.
         ActivateCanvasGradientTool,
         /// Cancels the active Graphite Gradient gesture.
@@ -175,6 +180,12 @@ pub(crate) fn init(cx: &mut App) {
         gpui::KeyBinding::new("n", ActivateCanvasFreehandTool, Some("GraphiteCanvas")),
         gpui::KeyBinding::new("f", ActivateCanvasFillTool, Some("GraphiteCanvas")),
         gpui::KeyBinding::new("escape", CancelCanvasFill, Some("GraphiteCanvasFill")),
+        gpui::KeyBinding::new("i", ActivateCanvasEyedropperTool, Some("GraphiteCanvas")),
+        gpui::KeyBinding::new(
+            "escape",
+            CancelCanvasEyedropper,
+            Some("GraphiteCanvasEyedropper"),
+        ),
         gpui::KeyBinding::new("h", ActivateCanvasGradientTool, Some("GraphiteCanvas")),
         gpui::KeyBinding::new(
             "escape",
@@ -1138,6 +1149,8 @@ struct SavedSceneCanvas {
     artwork_hit: Option<GddCanvasArtworkHit>,
     path_tool: Option<crate::tools::CanvasPathTool>,
     fill_armed: bool,
+    eyedropper_armed: bool,
+    eyedropper_press: Option<SavedCanvasEyedropperPress>,
     gradient_armed: bool,
     gradient_layer: Option<StorageNodeId>,
     gradient_drag: Option<SavedCanvasGradientDrag>,
@@ -1215,6 +1228,12 @@ struct SavedGradientControls {
     instance: Arc<()>,
     revision: Arc<()>,
     selection: StorageNodeId,
+}
+
+struct SavedCanvasEyedropperPress {
+    pane: gpui::Bounds<gpui::Pixels>,
+    image: Arc<RenderImage>,
+    secondary: bool,
 }
 
 struct SavedCanvasGradientDrag {
@@ -1521,6 +1540,7 @@ impl SavedSceneCanvas {
         self.graph_overlay.is_none()
             && self.path_tool.is_none()
             && !self.fill_armed
+            && !self.eyedropper_armed
             && !self.gradient_armed
             && !self.brush_armed
             && !self.pick_armed
@@ -1644,6 +1664,8 @@ impl SavedSceneCanvas {
         self.path_tool = None;
         self.drawing_weight_form = None;
         self.fill_armed = false;
+        self.eyedropper_armed = false;
+        self.eyedropper_press = None;
         self.gradient_armed = false;
         self.gradient_layer = None;
         self.gradient_drag = None;
@@ -2839,6 +2861,7 @@ impl GraphiteDocumentItem {
                 item.cancel_scene_artboard_edit(window, cx);
                 item.cancel_transfer_curve_drag(cx);
                 item.cancel_scene_path_anchor(window, cx);
+                item.cancel_scene_eyedropper(cx);
                 item.cancel_scene_gradient(cx);
                 if let Some(canvas) = &mut item.scene_canvas
                     && canvas.update_measurement_pointer(None)
@@ -2911,6 +2934,8 @@ impl GraphiteDocumentItem {
             artwork_hit: None,
             path_tool: None,
             fill_armed: false,
+            eyedropper_armed: false,
+            eyedropper_press: None,
             gradient_armed: false,
             gradient_layer: None,
             gradient_drag: None,
@@ -3328,6 +3353,7 @@ impl GraphiteDocumentItem {
         }
         canvas.revision = revision.clone();
         canvas.clear_fill_hover(Some(window), cx);
+        canvas.eyedropper_press = None;
         canvas.target = target;
         canvas.gradient_drag = None;
         canvas.artboards.clear();
@@ -3569,6 +3595,7 @@ impl GraphiteDocumentItem {
             return;
         }
         drop(canvas.take_path_anchor_drag(Some(window), cx));
+        canvas.eyedropper_press = None;
         canvas.gradient_drag = None;
         canvas.pan = Some(SavedScenePan {
             start: event.position,
@@ -4867,6 +4894,172 @@ impl GraphiteDocumentItem {
             (_, None) => form.error = Some("Enter a valid CSS color for Secondary.".into()),
         }
         cx.notify();
+    }
+
+    fn toggle_scene_eyedropper(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.scene_vector_document(cx).is_none() {
+            return false;
+        }
+        let activate = self
+            .scene_canvas
+            .as_ref()
+            .is_some_and(|canvas| !canvas.eyedropper_armed);
+        if !self.activate_scene_select_tool(window, cx) {
+            return false;
+        }
+        if let Some(canvas) = &mut self.scene_canvas {
+            canvas.eyedropper_armed = activate;
+        }
+        cx.notify();
+        true
+    }
+
+    fn start_scene_eyedropper(
+        &mut self,
+        instance: &Arc<()>,
+        pane: gpui::Bounds<gpui::Pixels>,
+        event: &gpui::MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let ready = self.scene_vector_document(cx).is_some();
+        let Some(canvas) = self.scene_canvas.as_mut().filter(|canvas| {
+            canvas.eyedropper_armed
+                && Arc::ptr_eq(&canvas.instance, instance)
+                && pane.contains(&event.position)
+        }) else {
+            return false;
+        };
+        canvas.eyedropper_press = None;
+        if ready
+            && canvas.target == SavedSceneTarget::measure(pane.size, window.scale_factor())
+            && let SavedSceneFrame::Ready(image) = &canvas.frame
+        {
+            canvas.eyedropper_press = Some(SavedCanvasEyedropperPress {
+                pane,
+                image: image.clone(),
+                secondary: event.modifiers.shift,
+            });
+            self.copy_feedback = None;
+        }
+        self.focus_handle.focus(window, cx);
+        cx.stop_propagation();
+        cx.notify();
+        true
+    }
+
+    fn finish_scene_eyedropper(
+        &mut self,
+        instance: &Arc<()>,
+        pane: gpui::Bounds<gpui::Pixels>,
+        event: &gpui::MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(press) = self
+            .scene_canvas
+            .as_mut()
+            .filter(|canvas| canvas.eyedropper_armed && Arc::ptr_eq(&canvas.instance, instance))
+            .and_then(|canvas| canvas.eyedropper_press.take())
+        else {
+            return false;
+        };
+        match self.sample_scene_eyedropper(&press, pane, event, window, cx) {
+            Ok(Some((choice, color))) => {
+                let index = match choice {
+                    PrimarySecondary::Primary => 0,
+                    PrimarySecondary::Secondary => 1,
+                };
+                if let Some(canvas) = &mut self.scene_canvas {
+                    canvas.fill_colors[index] = color;
+                }
+            }
+            Ok(None) => {}
+            Err(error) => self.copy_feedback = Some((error.into(), Color::Error)),
+        }
+        cx.stop_propagation();
+        cx.notify();
+        true
+    }
+
+    fn sample_scene_eyedropper(
+        &self,
+        press: &SavedCanvasEyedropperPress,
+        pane: gpui::Bounds<gpui::Pixels>,
+        event: &gpui::MouseUpEvent,
+        window: &Window,
+        cx: &App,
+    ) -> Result<Option<(PrimarySecondary, graphite_core_types::Color)>, String> {
+        if press.pane != pane
+            || !pane.contains(&event.position)
+            || press.secondary != event.modifiers.shift
+        {
+            return Ok(None);
+        }
+        let (archive, document) = self
+            .scene_vector_document(cx)
+            .ok_or("The Canvas changed before the color was sampled.")?;
+        let canvas = self
+            .scene_canvas
+            .as_ref()
+            .ok_or("The Canvas closed before the color was sampled.")?;
+        let Some(target) = canvas.target.filter(|target| {
+            Some(*target) == SavedSceneTarget::measure(pane.size, window.scale_factor())
+        }) else {
+            return Err("The Canvas was resized before the color was sampled.".into());
+        };
+        if !matches!(&canvas.frame, SavedSceneFrame::Ready(image) if Arc::ptr_eq(image, &press.image))
+        {
+            return Err("The Canvas image changed before the color was sampled.".into());
+        }
+        let position = logical_vector(event.position - pane.origin);
+        let pixel = (position * target.scale).floor();
+        if !pixel.is_finite()
+            || !pixel.cmpge(DVec2::ZERO).all()
+            || !pixel.cmplt(target.resolution.as_dvec2()).all()
+        {
+            return Ok(None);
+        }
+        let pixel = pixel.as_uvec2();
+        let index = usize::try_from(
+            u64::from(pixel.y) * u64::from(target.resolution.x) + u64::from(pixel.x),
+        )
+        .map_err(|_| "The Canvas color sample is outside the render budget.")?;
+        let [blue, green, red, alpha] = press
+            .image
+            .as_bytes(0)
+            .and_then(|bytes| bytes.as_chunks::<4>().0.get(index))
+            .copied()
+            .ok_or("The Canvas color sample is unavailable.")?;
+        if alpha != u8::MAX {
+            return Err("Sample an opaque pixel inside the Canvas artwork.".into());
+        }
+        let pointer = CanvasPathMotion {
+            offset: DVec2::ZERO,
+            modifiers: event.modifiers,
+        }
+        .pointer_at(position);
+        archive
+            .sample_canvas_eyedropper_color(
+                document,
+                (target.logical_size(), target.scale),
+                pointer,
+                canvas.fill_colors,
+                [red, green, blue],
+            )
+            .map_err(|error| error.to_string())
+    }
+
+    fn cancel_scene_eyedropper(&mut self, cx: &mut Context<Self>) -> bool {
+        let cancelled = self
+            .scene_canvas
+            .as_mut()
+            .and_then(|canvas| canvas.eyedropper_press.take())
+            .is_some();
+        if cancelled {
+            cx.notify();
+        }
+        cancelled
     }
 
     fn toggle_scene_gradient_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -8537,7 +8730,8 @@ canvas.resize_armed = !canvas.resize_armed;
                         gpui::MouseButton::Left,
                         cx.listener(move |item, event, window, cx| {
                             if let Some(pane) = move_bounds.get() {
-                                if item.start_scene_fill(&move_instance, pane, event, window, cx)
+                                if item.start_scene_eyedropper(&move_instance, pane, event, window, cx)
+                                    || item.start_scene_fill(&move_instance, pane, event, window, cx)
                                     || item.start_scene_gradient(&move_instance, pane, event, window, cx)
                                     || item.start_scene_path_anchor(&move_instance, pane, event, window, cx)
                                     || item.start_scene_brush(&move_instance, pane, event, window, cx)
@@ -8784,6 +8978,14 @@ canvas.resize_armed = !canvas.resize_armed;
                                     .toggle_state(canvas.fill_armed)
                                     .on_click(cx.listener(|item, _, window, cx| {
                                         item.toggle_scene_fill_tool(window, cx);
+                                    }))),
+                        ))
+                        .when(can_edit_vector || canvas.eyedropper_armed, |controls| controls.child(
+                            div().occlude().debug_selector(|| "GRAPHITE-GDD-CANVAS-EYEDROPPER-TOOL".into())
+                                .child(Button::new("graphite-gdd-canvas-eyedropper-tool", "Eyedropper")
+                                    .toggle_state(canvas.eyedropper_armed)
+                                    .on_click(cx.listener(|item, _, window, cx| {
+                                        item.toggle_scene_eyedropper(window, cx);
                                     }))),
                         ))
                         .when(can_edit_vector || canvas.gradient_armed, |controls| controls.child(
@@ -9202,7 +9404,14 @@ canvas.resize_armed = !canvas.resize_armed;
                         item.finish_captured_scene_pan(&release_instance, false, window, cx)
                     }
                     gpui::MouseButton::Left => {
-                        if item.finish_scene_gradient(&release_instance, pane, event, window, cx)
+                        if item.finish_scene_eyedropper(&release_instance, pane, event, window, cx)
+                            || item.finish_scene_gradient(
+                                &release_instance,
+                                pane,
+                                event,
+                                window,
+                                cx,
+                            )
                             || item.finish_scene_fill(&release_instance, pane, event, window, cx)
                             || item.finish_scene_path_anchor(
                                 &release_instance,
@@ -9233,7 +9442,8 @@ canvas.resize_armed = !canvas.resize_armed;
                         .scene_canvas
                         .as_ref()
                         .is_some_and(|canvas| Arc::ptr_eq(&canvas.instance, &instance))
-                        && (item.cancel_scene_gradient(cx)
+                        && (item.cancel_scene_eyedropper(cx)
+                            || item.cancel_scene_gradient(cx)
                             || item.cancel_scene_fill(cx)
                             || item.confirm_scene_spline(window, cx)
                             || item.cancel_scene_path_anchor(window, cx)
@@ -17151,6 +17361,9 @@ impl Render for GraphiteDocumentItem {
                 Some(canvas) if canvas.path_tool.is_some() && canvas.graph_overlay.is_none() => {
                     "GraphiteGdd GraphiteCanvas GraphiteCanvasPathTool"
                 }
+                Some(canvas) if canvas.eyedropper_armed => {
+                    "GraphiteGdd GraphiteCanvas GraphiteCanvasEyedropper"
+                }
                 Some(canvas) if canvas.gradient_armed => {
                     "GraphiteGdd GraphiteCanvas GraphiteCanvasGradient"
                 }
@@ -17268,6 +17481,24 @@ impl Render for GraphiteDocumentItem {
                     }
                 }),
             )
+            .on_action(
+                cx.listener(|item, _: &ActivateCanvasEyedropperTool, window, cx| {
+                    if item.focus_handle.is_focused(window)
+                        && item.toggle_scene_eyedropper(window, cx)
+                    {
+                        cx.stop_propagation();
+                    } else {
+                        cx.propagate();
+                    }
+                }),
+            )
+            .on_action(cx.listener(|item, _: &CancelCanvasEyedropper, _, cx| {
+                if item.cancel_scene_eyedropper(cx) {
+                    cx.stop_propagation();
+                } else {
+                    cx.propagate();
+                }
+            }))
             .on_action(cx.listener(|item, _: &CancelCanvasGradient, _, cx| {
                 if item.cancel_scene_gradient(cx) {
                     cx.stop_propagation();
@@ -36887,6 +37118,134 @@ mod tests {
         assert_eq!(
             filesystem.load_bytes(&source).await.expect("original ZIP"),
             original
+        );
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_tool_007_2_workspace_samples_rendered_artwork_without_overlays(
+        cx: &mut TestAppContext,
+    ) {
+        use graphite_core_types::Color;
+
+        let SavedVectorFixture { original, .. } =
+            saved_vector_fixture_with_full_path(None, None, false).await;
+        let (workspace, window) = native_workspace(cx).await;
+        window.simulate_resize(gpui::size(px(1400.), px(1050.)));
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let source = PathBuf::from("/project/eyedropper-vector.gdd.zip");
+        filesystem
+            .write(&source, &original)
+            .await
+            .expect("source ZIP");
+        let item = workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(source.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open saved vector scene")
+            .downcast::<GraphiteDocumentItem>()
+            .expect("Graphite document");
+        paint(window);
+        click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+        assert!(
+            window
+                .debug_bounds("GRAPHITE-GDD-CANVAS-EYEDROPPER-TOOL")
+                .is_none()
+        );
+        click(window, "GRAPHITE-GDD-CANVAS-BACK");
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+        click(window, "GRAPHITE-GDD-CANVAS-GRID");
+        window.run_until_parked();
+        paint(window);
+        click(window, "GRAPHITE-GDD-CANVAS-SELECT-TOOL");
+        window.simulate_keystrokes("i");
+        paint(window);
+        let pane = window
+            .debug_bounds("GRAPHITE-GDD-DOCUMENT-CANVAS")
+            .expect("Canvas");
+        let (position, original_colors, revision) = item.read_with(window, |item, cx| {
+            let canvas = item.scene_canvas.as_ref().expect("Canvas");
+            assert!(canvas.eyedropper_armed);
+            let target = canvas.target.expect("measured Canvas");
+            let SavedSceneFrame::Ready(image) = &canvas.frame else {
+                panic!("saved artwork image");
+            };
+            let grid = canvas
+                .grid_frame
+                .as_ref()
+                .expect("visible source grid")
+                .image
+                .as_ref()
+                .expect("source grid render")
+                .as_ref()
+                .expect("source grid pixels");
+            let pixels = image
+                .as_bytes(0)
+                .expect("artwork pixels")
+                .as_chunks::<4>()
+                .0;
+            let grid = grid.as_bytes(0).expect("grid pixels").as_chunks::<4>().0;
+            let width = target.resolution.x as usize;
+            let index = pixels
+                .iter()
+                .zip(grid)
+                .enumerate()
+                .find(|(_, (pixel, overlay))| **pixel == [0, 0, 255, 255] && overlay[3] > 0)
+                .map(|(index, _)| index)
+                .expect("grid over red artwork");
+            let x = ((index % width) as f64 + 0.5) / target.scale;
+            let y = ((index / width) as f64 + 0.5) / target.scale;
+            (
+                pane.origin + gpui::point(px(x as f32), px(y as f32)),
+                canvas.fill_colors,
+                item.model.read(cx).revision.clone(),
+            )
+        });
+        let colors = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, cx| {
+                assert!(!item.is_dirty(cx));
+                assert!(Arc::ptr_eq(&item.model.read(cx).revision, &revision));
+                item.scene_canvas.as_ref().expect("Canvas").fill_colors
+            })
+        };
+        window.simulate_mouse_down(position, gpui::MouseButton::Left, Default::default());
+        assert_eq!(colors(window), original_colors);
+        window.simulate_keystrokes("escape");
+        window.simulate_mouse_up(position, gpui::MouseButton::Left, Default::default());
+        window.run_until_parked();
+        assert_eq!(colors(window), original_colors);
+
+        let secondary = gpui::Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        click_graph_point(window, position, gpui::MouseButton::Left, secondary);
+        assert_eq!(colors(window), [original_colors[0], Color::RED]);
+        click_graph_point(
+            window,
+            position,
+            gpui::MouseButton::Left,
+            Default::default(),
+        );
+        assert_eq!(colors(window), [Color::RED, Color::RED]);
+        window.simulate_keystrokes("f");
+        paint(window);
+        item.read_with(window, |item, _| {
+            let canvas = item.scene_canvas.as_ref().expect("Canvas");
+            assert!(canvas.fill_armed && !canvas.eyedropper_armed);
+            assert_eq!(canvas.fill_colors, [Color::RED, Color::RED]);
+        });
+        assert_eq!(
+            filesystem
+                .load_bytes(&source)
+                .await
+                .expect("original ZIP")
+                .as_slice(),
+            original.as_ref()
         );
     }
 

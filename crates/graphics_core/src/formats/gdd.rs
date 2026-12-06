@@ -67,8 +67,8 @@ use graphite_editor::{
         input_mapper::utility_types::keyboard::Key,
         prelude::{
             ClipboardMessage, DeferMessage, DocumentId, DocumentMessage, FontsMessageHandler,
-            GraphOperationMessage, InputPreprocessorMessageHandler, Message, MessageHandler,
-            NodeGraphMessage, PathToolMessage, PenToolMessage, PortfolioMessage,
+            FrontendMessage, GraphOperationMessage, InputPreprocessorMessageHandler, Message,
+            MessageHandler, NodeGraphMessage, PathToolMessage, PenToolMessage, PortfolioMessage,
             PreferencesMessageHandler, ToolMessage, ViewportMessage, ViewportMessageHandler,
         },
         tool::{
@@ -78,6 +78,7 @@ use graphite_editor::{
                 utility_functions::closest_open_path_endpoint,
             },
             tool_messages::{
+                eyedropper_tool::{EyedropperTool, EyedropperToolMessage, PrimarySecondary},
                 fill_tool::{FillTool, FillToolMessage},
                 freehand_tool::{FreehandOptionsUpdate, FreehandTool, FreehandToolMessage},
                 gradient_tool::{GradientOptionsUpdate, GradientTool, GradientToolMessage},
@@ -7969,6 +7970,95 @@ impl InspectedGddV1 {
             snapshot: self.snapshot.clone(),
             layer,
             paint,
+        }))
+    }
+
+    pub fn sample_canvas_eyedropper_color(
+        &self,
+        source: &DocumentMessageHandler,
+        (viewport_size, viewport_scale): (DVec2, f64),
+        pointer: GddCanvasPathPointer,
+        colors: [Color; 2],
+        [red, green, blue]: [u8; 3],
+    ) -> Result<Option<(PrimarySecondary, Color)>, GddArchiveError> {
+        if !viewport_size.is_finite()
+            || viewport_size.min_element() <= 0.
+            || !viewport_scale.is_finite()
+            || viewport_scale <= 0.
+            || !pointer.position.is_finite()
+            || !pointer.position.cmpge(DVec2::ZERO).all()
+            || !pointer.position.cmplt(viewport_size).all()
+        {
+            return Ok(None);
+        }
+        let mut viewport = ViewportMessageHandler::default();
+        viewport.process_message(
+            ViewportMessage::Update {
+                x: 0.,
+                y: 0.,
+                width: viewport_size.x,
+                height: viewport_size.y,
+                scale: viewport_scale,
+            },
+            &mut VecDeque::new(),
+            (),
+        );
+        let mut tool = EyedropperTool::default();
+        let mut document = detached_canvas_path_document(source)?;
+        let mut shape = ShapeState::default();
+        let mut input = InputPreprocessorMessageHandler::default();
+        input.mouse.position = pointer.position;
+        let mut dispatch = |message| {
+            dispatch_source_canvas_tool(
+                &mut tool,
+                &mut document,
+                &input,
+                &mut shape,
+                &viewport,
+                ToolMessage::Eyedropper(message),
+                colors,
+            )
+        };
+        let [begin, end] = if pointer.shift {
+            [
+                EyedropperToolMessage::SampleSecondaryColorBegin,
+                EyedropperToolMessage::SampleSecondaryColorEnd,
+            ]
+        } else {
+            [
+                EyedropperToolMessage::SamplePrimaryColorBegin,
+                EyedropperToolMessage::SamplePrimaryColorEnd,
+            ]
+        };
+        dispatch(begin)?;
+        if !dispatch(end)?.into_iter().any(|message| {
+            matches!(
+                message,
+                Message::Portfolio(PortfolioMessage::SubmitEyedropperPreviewRender)
+            )
+        }) {
+            return Ok(None);
+        }
+        let responses = dispatch(EyedropperToolMessage::PreviewImage {
+            data: vec![red, green, blue, u8::MAX],
+            width: 1,
+            height: 1,
+        })?;
+        Ok(responses.into_iter().find_map(|message| match message {
+            Message::Frontend(FrontendMessage::UpdateEyedropperSamplingState {
+                image: Some(image),
+                set_color_choice: Some(choice),
+                ..
+            }) if image.width == 1 && image.height == 1 => {
+                let [red, green, blue, _] = image.data.as_slice() else {
+                    return None;
+                };
+                Some((
+                    choice,
+                    graphite_core_types::color::SRGBA8::new_opaque(*red, *green, *blue).into(),
+                ))
+            }
+            _ => None,
         }))
     }
 
