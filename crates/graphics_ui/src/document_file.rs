@@ -17742,7 +17742,11 @@ impl Render for GraphiteDocumentItem {
             .on_action(
                 cx.listener(|item, _: &ActivateCanvasGradientTool, window, cx| {
                     if item.focus_handle.is_focused(window)
-                        && item.toggle_scene_gradient_tool(window, cx)
+                        && (item
+                            .scene_canvas
+                            .as_ref()
+                            .is_some_and(|canvas| canvas.gradient_armed)
+                            || item.toggle_scene_gradient_tool(window, cx))
                     {
                         cx.stop_propagation();
                     } else {
@@ -17753,7 +17757,11 @@ impl Render for GraphiteDocumentItem {
             .on_action(
                 cx.listener(|item, _: &ActivateCanvasEyedropperTool, window, cx| {
                     if item.focus_handle.is_focused(window)
-                        && item.toggle_scene_eyedropper(window, cx)
+                        && (item
+                            .scene_canvas
+                            .as_ref()
+                            .is_some_and(|canvas| canvas.eyedropper_armed)
+                            || item.toggle_scene_eyedropper(window, cx))
                     {
                         cx.stop_propagation();
                     } else {
@@ -17808,7 +17816,13 @@ impl Render for GraphiteDocumentItem {
                 }),
             )
             .on_action(cx.listener(|item, _: &ActivateCanvasFillTool, window, cx| {
-                if item.focus_handle.is_focused(window) && item.toggle_scene_fill_tool(window, cx) {
+                if item.focus_handle.is_focused(window)
+                    && (item
+                        .scene_canvas
+                        .as_ref()
+                        .is_some_and(|canvas| canvas.fill_armed)
+                        || item.toggle_scene_fill_tool(window, cx))
+                {
                     cx.stop_propagation();
                 } else {
                     cx.propagate();
@@ -37069,6 +37083,235 @@ mod tests {
         paint(window);
         assert_eq!(colors(window), [Color::BLACK, Color::WHITE]);
         assert_ne!(custom.id, hover(window).id);
+        assert_eq!(
+            filesystem
+                .load_bytes(&source)
+                .await
+                .expect("original ZIP")
+                .as_slice(),
+            original.as_ref()
+        );
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_tool_011_2_workspace_retires_gestures_when_switching_native_tools(
+        cx: &mut TestAppContext,
+    ) {
+        use graphite_core_types::Color;
+        use graphite_document_graph_storage::NodeMetadataSource;
+        use graphite_editor::messages::{
+            portfolio::document::utility_types::network_interface::storage_metadata::StorageMetadataView,
+            tool::common_functionality::graph_modification_utils::get_fill_color,
+        };
+
+        let SavedVectorFixture {
+            original,
+            origin,
+            rectangle_to_artboard,
+            ..
+        } = saved_vector_fixture_with_full_path(None, None, false).await;
+        let (workspace, window) = native_workspace(cx).await;
+        window.simulate_resize(gpui::size(px(1200.), px(900.)));
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let source = PathBuf::from("/project/tool-lifecycle.gdd.zip");
+        filesystem
+            .write(&source, &original)
+            .await
+            .expect("source ZIP");
+        let item = workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(source.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open saved vector scene")
+            .downcast::<GraphiteDocumentItem>()
+            .expect("Graphite document");
+        paint(window);
+        click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+        window.simulate_keystrokes("f");
+        paint(window);
+        item.read_with(window, |item, cx| {
+            let canvas = item.scene_canvas.as_ref().expect("read-only Canvas");
+            assert!(!canvas.fill_armed && !item.is_dirty(cx));
+        });
+        click(window, "GRAPHITE-GDD-CANVAS-BACK");
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+        click(window, "GRAPHITE-GDD-CANVAS-SELECT-TOOL");
+        let pane = window
+            .debug_bounds("GRAPHITE-GDD-DOCUMENT-CANVAS")
+            .expect("Canvas");
+        let (target, navigation, mode, revision, colors) = item.read_with(window, |item, cx| {
+            let canvas = item.scene_canvas.as_ref().expect("Canvas");
+            (
+                canvas.target.expect("viewport"),
+                canvas.navigation.expect("camera"),
+                item.canvas_render_mode.clone(),
+                item.model.read(cx).revision.clone(),
+                item.canvas_working_colors,
+            )
+        });
+        let document_to_pane = navigation.document_to_pane(target.logical_size());
+        let centre = origin + rectangle_to_artboard.transform_point2(DVec2::ZERO);
+        let canvas_point = |point| {
+            let point = document_to_pane.transform_point2(point);
+            pane.origin + gpui::point(px(point.x as f32), px(point.y as f32))
+        };
+        let from = canvas_point(centre);
+        let to = canvas_point(centre + DVec2::new(18., 9.));
+        let assert_clean = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, cx| {
+                let canvas = item.scene_canvas.as_ref().expect("Canvas");
+                assert!(
+                    canvas.fill_press.is_none()
+                        && canvas.gradient_drag.is_none()
+                        && canvas.eyedropper_press.is_none()
+                );
+                assert!(Arc::ptr_eq(&item.model.read(cx).revision, &revision));
+                assert_eq!(item.canvas_working_colors, colors);
+                assert!(!item.is_dirty(cx));
+            });
+        };
+        let inspect_fill = |archive: &InspectedGddV1, document: &DocumentMessageHandler| {
+            let hit = archive
+                .hit_test_canvas_artwork(document, document_to_pane.transform_point2(centre))
+                .expect("rectangle artwork");
+            let interface = &document.network_interface;
+            let storage = StorageMetadataView::new(interface);
+            let layer = document
+                .metadata()
+                .all_layers()
+                .find(|layer| {
+                    storage.storage_node_id(&[], layer.to_node()).as_ref()
+                        == hit.layer_path().last()
+                })
+                .expect("source vector layer");
+            get_fill_color(layer, interface).expect("typed Fill color")
+        };
+        let fill = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, cx| {
+                let model = item.model.read(cx);
+                let archive = model.gdd_contents().expect("working GDD");
+                let document = item
+                    .scene_canvas
+                    .as_ref()
+                    .expect("Canvas")
+                    .snapping_document
+                    .as_deref()
+                    .expect("source document");
+                inspect_fill(archive, document)
+            })
+        };
+        let original_fill = fill(window);
+        assert_eq!(original_fill, Color::RED);
+        window.simulate_keystrokes("f");
+        paint(window);
+        window.simulate_mouse_down(from, gpui::MouseButton::Left, Default::default());
+        item.read_with(window, |item, _| {
+            assert!(
+                item.scene_canvas
+                    .as_ref()
+                    .expect("Canvas")
+                    .fill_press
+                    .is_some()
+            )
+        });
+        window.simulate_keystrokes("f");
+        paint(window);
+        item.read_with(window, |item, _| {
+            let canvas = item.scene_canvas.as_ref().expect("Canvas");
+            assert!(canvas.fill_armed && canvas.fill_press.is_some());
+        });
+        window.simulate_keystrokes("h");
+        paint(window);
+        window.simulate_mouse_up(from, gpui::MouseButton::Left, Default::default());
+        window.run_until_parked();
+        assert_clean(window);
+
+        window.simulate_mouse_down(from, gpui::MouseButton::Left, Default::default());
+        window.simulate_mouse_move(to, Some(gpui::MouseButton::Left), Default::default());
+        paint(window);
+        item.read_with(window, |item, _| {
+            assert!(
+                item.scene_canvas
+                    .as_ref()
+                    .expect("Canvas")
+                    .gradient_drag
+                    .is_some()
+            )
+        });
+        window.simulate_keystrokes("h");
+        paint(window);
+        item.read_with(window, |item, _| {
+            let canvas = item.scene_canvas.as_ref().expect("Canvas");
+            assert!(canvas.gradient_armed && canvas.gradient_drag.is_some());
+        });
+        window.simulate_keystrokes("i");
+        paint(window);
+        window.simulate_mouse_up(to, gpui::MouseButton::Left, Default::default());
+        window.run_until_parked();
+        assert_clean(window);
+
+        window.simulate_mouse_down(from, gpui::MouseButton::Left, Default::default());
+        item.read_with(window, |item, _| {
+            assert!(
+                item.scene_canvas
+                    .as_ref()
+                    .expect("Canvas")
+                    .eyedropper_press
+                    .is_some()
+            )
+        });
+        window.simulate_keystrokes("i");
+        paint(window);
+        item.read_with(window, |item, _| {
+            let canvas = item.scene_canvas.as_ref().expect("Canvas");
+            assert!(canvas.eyedropper_armed && canvas.eyedropper_press.is_some());
+        });
+        window.simulate_keystrokes("v");
+        paint(window);
+        window.simulate_mouse_up(from, gpui::MouseButton::Left, Default::default());
+        window.run_until_parked();
+        assert_clean(window);
+        assert_eq!(fill(window), original_fill);
+
+        window.simulate_keystrokes("f");
+        paint(window);
+        click_graph_point(window, from, gpui::MouseButton::Left, Default::default());
+        assert_eq!(fill(window), colors[0]);
+        window.dispatch_action(editor::actions::Undo);
+        window.run_until_parked();
+        paint(window);
+        assert_eq!(fill(window), original_fill);
+        window.dispatch_action(editor::actions::Redo);
+        window.run_until_parked();
+        paint(window);
+        assert_eq!(fill(window), colors[0]);
+        click(window, "GRAPHITE-GDD-CANVAS-BACK");
+        click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+        let destination = PathBuf::from("/project/tool-lifecycle.gdd");
+        window.simulate_new_path_selection(|_| Some(destination.clone()));
+        window.run_until_parked();
+        let reopened = read_graphite_folder(filesystem.as_ref(), &destination)
+            .await
+            .expect("reopen filled artwork");
+        let output = reopened
+            .render_document_canvas(mode.target(target), Some(navigation.camera))
+            .await
+            .expect("render reopened artwork");
+        assert_eq!(
+            inspect_fill(
+                &reopened,
+                output
+                    .snapping_document
+                    .as_deref()
+                    .expect("reopened Canvas document")
+            ),
+            colors[0]
+        );
         assert_eq!(
             filesystem
                 .load_bytes(&source)
