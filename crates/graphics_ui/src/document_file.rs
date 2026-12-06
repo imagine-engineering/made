@@ -1,6 +1,6 @@
 use std::{
     cell::Cell,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     future::Future,
     path::{Path, PathBuf},
     rc::Rc,
@@ -29,7 +29,7 @@ use graphics_core::formats::{
         GddCanvasDrawingGesture, GddCanvasDrawingTool, GddCanvasDrawnLayer, GddCanvasPathAnchor,
         GddCanvasPathDeleteMode, GddCanvasPathEdit, GddCanvasPathHandle, GddCanvasPathHandleEdit,
         GddCanvasPathHandleModifiers, GddCanvasPathPointer, GddCanvasPathTransformStart,
-        GddCanvasRenderTarget, GddCanvasShape, GddCanvasToolReadyStatus,
+        GddCanvasRenderTarget, GddCanvasShape, GddCanvasShapePaint, GddCanvasToolReadyStatus,
         GddCanvasWorkingColorAction, GddCombineVec2Input, GddDocumentCanvasOutput, GddEllipseAxis,
         GddExportContent, GddGraphGeometry, GddGraphInputPort, GddGraphInspection,
         GddGraphLayerPreview, GddGraphNetwork, GddGraphNode, GddGraphPortSource,
@@ -1049,6 +1049,7 @@ pub(crate) struct GraphiteDocumentItem {
     scene_canvas: Option<SavedSceneCanvas>,
     canvas_working_colors: [graphite_core_types::Color; 2],
     canvas_shape_mode: GddCanvasShape,
+    canvas_shape_paint: HashMap<GddCanvasShape, GddCanvasShapePaint>,
     canvas_render_mode: SavedSceneRenderMode,
     canvas_graph_fade: f64,
     node_catalog: NodeCatalogPanel,
@@ -2926,6 +2927,7 @@ impl GraphiteDocumentItem {
             scene_canvas: None,
             canvas_working_colors: graphics_core::formats::gdd::DEFAULT_CANVAS_WORKING_COLORS,
             canvas_shape_mode: GddCanvasShape::Polygon,
+            canvas_shape_paint: HashMap::new(),
             canvas_render_mode: SavedSceneRenderMode::default(),
             canvas_graph_fade: 80.,
             node_catalog: NodeCatalogPanel::Closed,
@@ -5887,6 +5889,95 @@ impl GraphiteDocumentItem {
             ))
     }
 
+    fn render_scene_shape_paint(
+        &self,
+        canvas: &SavedSceneCanvas,
+        shape: GddCanvasShape,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let current = self
+            .canvas_shape_paint
+            .get(&shape)
+            .copied()
+            .unwrap_or_default();
+        let fill_enabled = current
+            .fill_enabled
+            .unwrap_or_else(|| shape.defaults_to_fill());
+        let stroke_enabled = current.stroke_enabled.unwrap_or(true);
+        let entries = [
+            (shape != GddCanvasShape::Line).then_some((
+                "Fill",
+                fill_enabled,
+                GddCanvasShapePaint {
+                    fill_enabled: Some(!fill_enabled),
+                    ..current
+                },
+            )),
+            Some((
+                "Stroke",
+                stroke_enabled,
+                GddCanvasShapePaint {
+                    stroke_enabled: Some(!stroke_enabled),
+                    ..current
+                },
+            )),
+            (shape != GddCanvasShape::Line).then_some((
+                "Swap Fill and Stroke",
+                current.colors_swapped,
+                GddCanvasShapePaint {
+                    colors_swapped: !current.colors_swapped,
+                    ..current
+                },
+            )),
+        ];
+        let item = cx.weak_entity();
+        let menu = ContextMenu::build(window, cx, |mut menu, _, _| {
+            for (label, enabled, next) in entries.into_iter().flatten() {
+                let item = item.clone();
+                let instance = canvas.instance.clone();
+                let revision = canvas.revision.clone();
+                menu = menu.toggleable_entry(
+                    label,
+                    enabled,
+                    IconPosition::Start,
+                    None,
+                    move |window, cx| {
+                        if let Err(error) = item.update(cx, |item, cx| {
+                            let same_tool = item.scene_canvas.as_ref().is_some_and(|canvas| {
+                                Arc::ptr_eq(&instance, &canvas.instance)
+                                    && Arc::ptr_eq(&revision, &canvas.revision)
+                                    && canvas.path_tool.as_ref().is_some_and(|tool| {
+                                        tool.drawing_tool
+                                            == Some(GddCanvasDrawingTool::Shape(shape))
+                                            && tool.drag.is_none()
+                                    })
+                            });
+                            if same_tool && item.scene_vector_document(cx).is_some() {
+                                item.canvas_shape_paint.insert(shape, next);
+                                item.focus_handle.focus(window, cx);
+                                cx.notify();
+                            }
+                        }) {
+                            log::debug!(
+                                "Graphite Canvas closed before editing Shape paint: {error:#}"
+                            );
+                        }
+                    },
+                );
+            }
+            menu
+        });
+        div()
+            .occlude()
+            .debug_selector(|| "GRAPHITE-GDD-CANVAS-SHAPE-PAINT".into())
+            .child(DropdownMenu::new(
+                "graphite-gdd-canvas-shape-paint",
+                "Shape Paint",
+                menu,
+            ))
+    }
+
     fn activate_scene_shape_tool(
         &mut self,
         shape: GddCanvasShape,
@@ -6096,6 +6187,14 @@ impl GraphiteDocumentItem {
             .scene_canvas
             .as_ref()
             .and_then(|canvas| canvas.drawing_weight(drawing_tool));
+        let shape_paint = match drawing_tool {
+            GddCanvasDrawingTool::Shape(shape) => self
+                .canvas_shape_paint
+                .get(&shape)
+                .copied()
+                .unwrap_or_default(),
+            _ => GddCanvasShapePaint::default(),
+        };
         let gesture = archive.start_canvas_drawing(
             document,
             artwork.as_ref(),
@@ -6108,6 +6207,7 @@ impl GraphiteDocumentItem {
                 } else {
                     graphics_core::formats::gdd::DEFAULT_CANVAS_WORKING_COLORS
                 },
+                shape_paint,
             ),
             pointer,
         );
@@ -9429,6 +9529,17 @@ impl GraphiteDocumentItem {
         let path_handle_overlay = self.render_scene_path_handle_overlay(canvas, window, cx);
         let path_pivot = self.render_scene_path_pivot(canvas, window, cx);
         let drawing_tool = canvas.path_tool.as_ref().and_then(|tool| tool.drawing_tool);
+        let active_shape = match drawing_tool {
+            Some(GddCanvasDrawingTool::Shape(shape))
+                if canvas
+                    .path_tool
+                    .as_ref()
+                    .is_some_and(|tool| tool.drag.is_none()) =>
+            {
+                Some(shape)
+            }
+            _ => None,
+        };
         let pen_active = drawing_tool == Some(GddCanvasDrawingTool::Pen);
         let freehand_active = drawing_tool == Some(GddCanvasDrawingTool::Freehand);
         let spline_active = drawing_tool == Some(GddCanvasDrawingTool::Spline);
@@ -10109,6 +10220,7 @@ canvas.resize_armed = !canvas.resize_armed;
                                         }))))
                                 .child(self.render_scene_shape_mode(canvas, window, cx))
                         })
+                        .when_some(active_shape, |controls, shape| controls.child(self.render_scene_shape_paint(canvas, shape, window, cx)))
                         .when(can_draw_path || line_active || rectangle_active || ellipse_active, |controls| {
                             controls.children([
                                 (GddCanvasShape::Line, "graphite-gdd-canvas-line-tool", "GRAPHITE-GDD-CANVAS-LINE-TOOL", "Line", line_active),
@@ -18727,6 +18839,7 @@ impl Item for GraphiteDocumentItem {
             item.canvas_render_mode = self.canvas_render_mode.clone();
             item.canvas_graph_fade = self.canvas_graph_fade;
             item.canvas_shape_mode = self.canvas_shape_mode;
+            item.canvas_shape_paint = self.canvas_shape_paint.clone();
             item
         })))
     }
@@ -38029,6 +38142,21 @@ mod tests {
 
     #[gpui::test]
     #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_shape_011_2_workspace_retains_per_mode_shape_paint(cx: &mut TestAppContext) {
+        check_workspace_draws_shape(
+            cx,
+            GddCanvasShape::Circle,
+            Some(GddCanvasShapePaint {
+                fill_enabled: None,
+                stroke_enabled: Some(false),
+                colors_swapped: true,
+            }),
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
     async fn at_gra_shape_007_2_workspace_draws_and_reopens_an_editable_arrow(
         cx: &mut TestAppContext,
     ) {
@@ -38100,6 +38228,14 @@ mod tests {
     }
 
     async fn check_workspace_draws_editable_shape(cx: &mut TestAppContext, shape: GddCanvasShape) {
+        check_workspace_draws_shape(cx, shape, None).await;
+    }
+
+    async fn check_workspace_draws_shape(
+        cx: &mut TestAppContext,
+        shape: GddCanvasShape,
+        shape_paint: Option<GddCanvasShapePaint>,
+    ) {
         use graphite_core_types::{Color, NodeParameter};
         use graphite_document_graph_storage::NodeMetadataSource;
         use graphite_editor::messages::{
@@ -38224,6 +38360,13 @@ mod tests {
         if let Some(menu_item) = menu_item {
             click(window, "GRAPHITE-GDD-CANVAS-SHAPE-MODE");
             click(window, menu_item);
+            if shape_paint.is_some() {
+                click(window, "GRAPHITE-GDD-CANVAS-SHAPE-PAINT");
+                click(window, "MENU_ITEM-Swap Fill and Stroke");
+                click(window, "GRAPHITE-GDD-CANVAS-SHAPE-PAINT");
+                click(window, "MENU_ITEM-Stroke");
+                assert_unchanged(window);
+            }
             window.simulate_keystrokes("m");
             paint(window);
             item.read_with(window, |item, _| {
@@ -38238,6 +38381,21 @@ mod tests {
                 );
                 assert_eq!(item.canvas_shape_mode, shape);
             });
+            if let Some(shape_paint) = shape_paint {
+                click(window, "GRAPHITE-GDD-CANVAS-SHAPE-PAINT");
+                click(window, "MENU_ITEM-Fill");
+                assert_unchanged(window);
+                item.read_with(window, |item, _| {
+                    assert_eq!(item.canvas_shape_paint.get(&shape), Some(&shape_paint));
+                    assert_eq!(
+                        item.canvas_shape_paint.get(&GddCanvasShape::Rectangle),
+                        Some(&GddCanvasShapePaint {
+                            fill_enabled: Some(false),
+                            ..Default::default()
+                        })
+                    );
+                });
+            }
         }
         window.simulate_keystrokes(key);
         paint(window);
@@ -38331,15 +38489,29 @@ mod tests {
                         == hit.layer_path().last()
                 })
                 .expect("saved shape layer");
+            let paint = shape_paint.unwrap_or_default();
             assert_eq!(
                 get_fill_color(layer, interface),
-                (!matches!(
-                    shape,
-                    GddCanvasShape::Spiral | GddCanvasShape::Grid | GddCanvasShape::Line
-                ))
-                .then_some(Color::WHITE),
+                paint
+                    .fill_enabled
+                    .unwrap_or_else(|| shape.defaults_to_fill())
+                    .then_some(if paint.colors_swapped {
+                        Color::BLACK
+                    } else {
+                        Color::WHITE
+                    }),
             );
-            assert_eq!(get_stroke_color(layer, interface), Some(Some(Color::BLACK)));
+            assert_eq!(
+                get_stroke_color(layer, interface).flatten(),
+                paint
+                    .stroke_enabled
+                    .unwrap_or(true)
+                    .then_some(if paint.colors_swapped {
+                        Color::WHITE
+                    } else {
+                        Color::BLACK
+                    }),
+            );
             let (generator, sizing) = match shape {
                 GddCanvasShape::Star => (
                     get_star_id(layer, interface),

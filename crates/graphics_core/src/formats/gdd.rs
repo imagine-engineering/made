@@ -86,7 +86,7 @@ use graphite_editor::{
                 gradient_tool::{GradientOptionsUpdate, GradientTool, GradientToolMessage},
                 path_tool::{PathOptionsUpdate, PathOverlayMode, PathTool},
                 pen_tool::PenTool,
-                shape_tool::{ShapeTool, ShapeToolMessage},
+                shape_tool::{ShapeOptionsUpdate, ShapeTool, ShapeToolMessage},
                 spline_tool::{SplineOptionsUpdate, SplineTool, SplineToolMessage},
             },
             transform_layer::{
@@ -1463,7 +1463,7 @@ pub enum GddCanvasDrawingTool {
     Shape(GddCanvasShape),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GddCanvasShape {
     Polygon,
     Star,
@@ -1477,7 +1477,18 @@ pub enum GddCanvasShape {
     Ellipse,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GddCanvasShapePaint {
+    pub fill_enabled: Option<bool>,
+    pub stroke_enabled: Option<bool>,
+    pub colors_swapped: bool,
+}
+
 impl GddCanvasShape {
+    pub fn defaults_to_fill(self) -> bool {
+        self.source_type().defaults_to_fill()
+    }
+
     fn source_type(self) -> ShapeType {
         match self {
             Self::Polygon => ShapeType::Polygon,
@@ -9628,7 +9639,7 @@ impl InspectedGddV1 {
         selection: Option<&GddCanvasArtworkHit>,
         (viewport_size, viewport_scale): (DVec2, f64),
         tool: GddCanvasDrawingTool,
-        (stroke_weight, colors): (Option<f64>, [Color; 2]),
+        (stroke_weight, colors, shape_paint): (Option<f64>, [Color; 2], GddCanvasShapePaint),
         pointer: GddCanvasPathPointer,
     ) -> Result<GddCanvasDrawingGesture, GddArchiveError> {
         if !pointer.position.is_finite()
@@ -9770,6 +9781,25 @@ impl InspectedGddV1 {
             .set_selected_nodes(selected.iter().map(|layer| layer.to_node()).collect());
         gesture.shape.set_selected_layers(selected);
         gesture.dispatch(working_color, pointer)?;
+        if matches!(gesture.tool, SourceCanvasDrawingTool::Shape(..)) {
+            let options = [
+                shape_paint
+                    .fill_enabled
+                    .map(ShapeOptionsUpdate::FillEnabled),
+                shape_paint
+                    .stroke_enabled
+                    .map(ShapeOptionsUpdate::StrokeEnabled),
+                shape_paint
+                    .colors_swapped
+                    .then_some(ShapeOptionsUpdate::SwapFillAndStroke),
+            ];
+            for options in options.into_iter().flatten() {
+                gesture.dispatch(
+                    ToolMessage::Shape(ShapeToolMessage::UpdateOptions { options }),
+                    pointer,
+                )?;
+            }
+        }
         gesture.press(pointer)?;
         Ok(gesture)
     }
