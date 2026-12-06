@@ -558,6 +558,12 @@ pub enum GddArchiveError {
     InvalidShapeRadius,
     #[error("The shape radius already has this value")]
     UnchangedShapeRadius,
+    #[error("This Arc does not have editable literal angles")]
+    UnsupportedArcAngle,
+    #[error("Enter a finite Arc angle in degrees")]
+    InvalidArcAngle,
+    #[error("The Arc angle already has this value")]
+    UnchangedArcAngle,
     #[error("This shape does not have an editable literal side count")]
     UnsupportedShapeSides,
     #[error("Enter a whole side count within the supported range for this shape")]
@@ -3525,7 +3531,7 @@ enum SavedGraphicProfile {
     Polygon { radius: f64, sides: i64 },
     Star { radii: [f64; 2], sides: i64 },
     Circle(f64),
-    Arc,
+    Arc([f64; 3]),
     Spiral,
     Grid,
     Arrow,
@@ -3609,6 +3615,9 @@ pub enum GddShapeParameter {
     RectangleHeight,
     EllipseRadius(GddEllipseAxis),
     CircleRadius,
+    ArcRadius,
+    ArcStartAngle,
+    ArcSweepAngle,
     PolygonRadius,
     StarOuterRadius,
     StarInnerRadius,
@@ -3622,13 +3631,15 @@ impl GddShapeParameter {
             Self::RectangleWidth
             | Self::EllipseRadius(GddEllipseAxis::X)
             | Self::CircleRadius
+            | Self::ArcRadius
             | Self::PolygonRadius
             | Self::StarOuterRadius => 0,
             Self::RectangleHeight
             | Self::EllipseRadius(GddEllipseAxis::Y)
+            | Self::ArcStartAngle
             | Self::StarInnerRadius
             | Self::PolygonSides => 1,
-            Self::StarSides => 2,
+            Self::ArcSweepAngle | Self::StarSides => 2,
         }
     }
 
@@ -3638,6 +3649,9 @@ impl GddShapeParameter {
             Self::RectangleHeight => rectangle::HeightInput::INDEX,
             Self::EllipseRadius(axis) => axis.input_index(),
             Self::CircleRadius => circle::RadiusInput::INDEX,
+            Self::ArcRadius => arc::RadiusInput::INDEX,
+            Self::ArcStartAngle => arc::StartAngleInput::INDEX,
+            Self::ArcSweepAngle => arc::SweepAngleInput::INDEX,
             Self::PolygonRadius => regular_polygon::RadiusInput::INDEX,
             Self::StarOuterRadius => star::Radius1Input::INDEX,
             Self::StarInnerRadius => star::Radius2Input::INDEX,
@@ -3658,6 +3672,10 @@ impl GddShapeParameter {
             (Self::CircleRadius, SavedGraphicProfile::Circle(radius)) => {
                 Some([Some(radius), None, None])
             }
+            (
+                Self::ArcRadius | Self::ArcStartAngle | Self::ArcSweepAngle,
+                SavedGraphicProfile::Arc(parameters),
+            ) => Some(parameters.map(Some)),
             (
                 Self::PolygonRadius | Self::PolygonSides,
                 SavedGraphicProfile::Polygon { radius, sides },
@@ -3690,10 +3708,18 @@ impl GddShapeParameter {
                 GddArchiveError::InvalidCircleRadius,
                 GddArchiveError::UnchangedCircleRadius,
             ],
-            Self::PolygonRadius | Self::StarOuterRadius | Self::StarInnerRadius => [
+            Self::ArcRadius
+            | Self::PolygonRadius
+            | Self::StarOuterRadius
+            | Self::StarInnerRadius => [
                 GddArchiveError::UnsupportedShapeRadius,
                 GddArchiveError::InvalidShapeRadius,
                 GddArchiveError::UnchangedShapeRadius,
+            ],
+            Self::ArcStartAngle | Self::ArcSweepAngle => [
+                GddArchiveError::UnsupportedArcAngle,
+                GddArchiveError::InvalidArcAngle,
+                GddArchiveError::UnchangedArcAngle,
             ],
             Self::PolygonSides | Self::StarSides => [
                 GddArchiveError::UnsupportedShapeSides,
@@ -3710,10 +3736,14 @@ impl GddShapeParameter {
             }
             Self::EllipseRadius(_)
             | Self::CircleRadius
+            | Self::ArcRadius
             | Self::PolygonRadius
             | Self::StarOuterRadius
             | Self::StarInnerRadius => {
                 valid_saved_ellipse_radius(value).then_some(TaggedValue::Number(value))
+            }
+            Self::ArcStartAngle | Self::ArcSweepAngle => {
+                value.is_finite().then_some(TaggedValue::Number(value))
             }
             Self::PolygonSides | Self::StarSides => {
                 let range = if matches!(self, Self::PolygonSides) {
@@ -4485,7 +4515,7 @@ impl GddGraphNode {
                 SavedGraphicProfile::Polygon { .. }
                 | SavedGraphicProfile::Star { .. }
                 | SavedGraphicProfile::Circle(_)
-                | SavedGraphicProfile::Arc
+                | SavedGraphicProfile::Arc(_)
                 | SavedGraphicProfile::Spiral
                 | SavedGraphicProfile::Grid
                 | SavedGraphicProfile::Arrow
@@ -4982,6 +5012,13 @@ impl GddGraphNode {
     pub fn circle_radius(&self) -> Option<f64> {
         match self.graphic_profile? {
             SavedGraphicProfile::Circle(radius) => Some(radius),
+            _ => None,
+        }
+    }
+
+    pub fn arc_parameters(&self) -> Option<[f64; 3]> {
+        match self.graphic_profile? {
+            SavedGraphicProfile::Arc(parameters) => Some(parameters),
             _ => None,
         }
     }
@@ -11570,6 +11607,7 @@ impl InspectedGddV1 {
                     rectangle::IDENTIFIER,
                     ellipse::IDENTIFIER,
                     circle::IDENTIFIER,
+                    arc::IDENTIFIER,
                     regular_polygon::IDENTIFIER,
                     star::IDENTIFIER,
                 ]
@@ -20815,10 +20853,21 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
             let start_angle = node.input(arc::StartAngleInput)?;
             let sweep_angle = node.input(arc::SweepAngleInput)?;
             let arc_type = node.input(arc::ArcTypeInput)?;
-            if !matches!(radius.as_value(), Some(TaggedValue::Number(value)) if valid_saved_ellipse_radius(*value))
-                || ![start_angle, sweep_angle].into_iter().all(|input| {
-                    matches!(input.as_value(), Some(TaggedValue::Number(value)) if value.is_finite())
-                })
+            let (
+                TaggedValue::Number(radius_value),
+                TaggedValue::Number(start_value),
+                TaggedValue::Number(sweep_value),
+            ) = (
+                radius.as_value()?,
+                start_angle.as_value()?,
+                sweep_angle.as_value()?,
+            )
+            else {
+                return None;
+            };
+            if !valid_saved_ellipse_radius(*radius_value)
+                || !start_value.is_finite()
+                || !sweep_value.is_finite()
                 || !matches!(arc_type.as_value(), Some(TaggedValue::ArcType(_)))
             {
                 return None;
@@ -20831,7 +20880,7 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
                     (arc::SweepAngleInput::INDEX, sweep_angle),
                     (arc::ArcTypeInput::INDEX, arc_type),
                 ],
-                SavedGraphicProfile::Arc,
+                SavedGraphicProfile::Arc([*radius_value, *start_value, *sweep_value]),
             )
         }
         DocumentNodeImplementation::ProtoNode(identifier) if identifier == &star::IDENTIFIER => {

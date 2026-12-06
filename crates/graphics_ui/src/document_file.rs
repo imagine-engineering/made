@@ -11697,6 +11697,7 @@ canvas.resize_armed = !canvas.resize_armed;
                 .flatten()
                 .chain(node.circle_radius())
                 .chain(node.polygon_radius())
+                .chain(node.arc_parameters().into_iter().flatten())
                 .map(|value| value.to_string())
                 .chain(node.shape_sides().map(|value| value.to_string()));
             for (field, value) in form.shape_parameters.iter().zip(parameters) {
@@ -14634,7 +14635,11 @@ canvas.resize_armed = !canvas.resize_armed;
                     GddShapeParameter::PolygonSides | GddShapeParameter::StarSides => {
                         GddArchiveError::InvalidShapeSides
                     }
-                    GddShapeParameter::PolygonRadius
+                    GddShapeParameter::ArcStartAngle | GddShapeParameter::ArcSweepAngle => {
+                        GddArchiveError::InvalidArcAngle
+                    }
+                    GddShapeParameter::ArcRadius
+                    | GddShapeParameter::PolygonRadius
                     | GddShapeParameter::StarOuterRadius
                     | GddShapeParameter::StarInnerRadius => GddArchiveError::InvalidShapeRadius,
                     GddShapeParameter::RectangleWidth | GddShapeParameter::RectangleHeight => {
@@ -15295,6 +15300,33 @@ canvas.resize_armed = !canvas.resize_armed;
                 "Apply Radius",
                 "Save Radius in a Copy",
             )]
+        } else if node.arc_parameters().is_some() {
+            &[
+                (
+                    GddShapeParameter::ArcRadius,
+                    "Radius (px)",
+                    "GRAPHITE-GDD-ARC-RADIUS",
+                    "GRAPHITE-GDD-APPLY-ARC-RADIUS",
+                    "Apply Radius",
+                    "Save Radius in a Copy",
+                ),
+                (
+                    GddShapeParameter::ArcStartAngle,
+                    "Start Angle (°)",
+                    "GRAPHITE-GDD-ARC-START-ANGLE",
+                    "GRAPHITE-GDD-APPLY-ARC-START-ANGLE",
+                    "Apply Start Angle",
+                    "Save Start Angle in a Copy",
+                ),
+                (
+                    GddShapeParameter::ArcSweepAngle,
+                    "Sweep Angle (°)",
+                    "GRAPHITE-GDD-ARC-SWEEP-ANGLE",
+                    "GRAPHITE-GDD-APPLY-ARC-SWEEP-ANGLE",
+                    "Apply Sweep Angle",
+                    "Save Sweep Angle in a Copy",
+                ),
+            ]
         } else if node.polygon_radius().is_some() {
             &[
                 (
@@ -18014,7 +18046,7 @@ canvas.resize_armed = !canvas.resize_armed;
                                 )
                             })
                             .when(selected.rectangle_dimensions().is_some() || selected.ellipse_radii().is_some() || selected.circle_radius().is_some()
-                                || selected.polygon_radius().is_some() || selected.star_radii().is_some(), |panel| {
+                                || selected.polygon_radius().is_some() || selected.star_radii().is_some() || selected.arc_parameters().is_some(), |panel| {
                                 panel.child(self.render_shape_parameters(form, selected, working, cx))
                             })
                             .when_some(selected.rectangle_corners().filter(|_| working), |panel, corners| {
@@ -47041,6 +47073,18 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn at_r13_6_workspace_edits_and_reopens_arc_parameters(cx: &mut TestAppContext) {
+        verify_painted_artboard(
+            cx,
+            "Arc",
+            "GRAPHITE-NODE-CATALOG-ADD-Arc",
+            [0, 0, 0, 255],
+            Some(PaintedShapeEdit::ArcParameters),
+        )
+        .await;
+    }
+
+    #[gpui::test]
     async fn at_r13_5_workspace_edits_and_reopens_circle_radius(cx: &mut TestAppContext) {
         verify_painted_artboard(
             cx,
@@ -48872,6 +48916,7 @@ mod tests {
         Dimensions(ShapeDimensionFixture),
         Radius(SingleRadiusFixture),
         Sides { before: i64, after: i64 },
+        ArcParameters,
         RectangleCorners,
     }
 
@@ -49015,7 +49060,11 @@ mod tests {
                     .expect("source connector selector"),
             );
             item.read_with(window, |item, _| {
-                assert!(item.copy_feedback.is_none(), "{:?}", item.copy_feedback)
+                assert!(
+                    item.copy_feedback.is_none(),
+                    "{target} ← {source}: {:?}",
+                    item.copy_feedback
+                )
             });
         }
         if let Some(edit) = edit {
@@ -49030,6 +49079,7 @@ mod tests {
                 PaintedShapeEdit::Sides { before, after } => {
                     verify_saved_shape_side_edits(&item, window, before, after)
                 }
+                PaintedShapeEdit::ArcParameters => verify_saved_arc_edits(&item, window),
                 PaintedShapeEdit::RectangleCorners => verify_rectangle_corner_edits(&item, window),
             }
             select(window, "Artboard");
@@ -49205,6 +49255,13 @@ mod tests {
                     assert_eq!(node.polygon_radius(), Some(50.));
                 }
             }
+            Some(PaintedShapeEdit::ArcParameters) => {
+                assert_eq!(find(shape).arc_parameters(), Some([107.25, -400.5, 271.25]));
+                let offset = (60 * 1920 + 60) * 4;
+                assert_eq!(pixels.get(offset..offset + 4), Some(painting.as_slice()));
+                let offset = (90 * 1920 + 90) * 4;
+                assert_eq!(pixels.get(offset..offset + 4), Some(background.as_slice()));
+            }
             Some(PaintedShapeEdit::RectangleCorners) => {
                 let corners = find(shape)
                     .rectangle_corners()
@@ -49310,6 +49367,92 @@ mod tests {
         );
         click(window, "GRAPHITE-GDD-REDO");
         assert_eq!(state(window), expected);
+    }
+
+    fn verify_saved_arc_edits(
+        item: &Entity<GraphiteDocumentItem>,
+        window: &mut gpui::VisualTestContext,
+    ) {
+        let state = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, cx| {
+                let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                    panic!("ready Arc Inspector");
+                };
+                let node = form.selected_node().expect("selected Arc");
+                let parameters = node.arc_parameters().expect("literal Arc parameters");
+                let ports = node
+                    .input_ports()
+                    .iter()
+                    .map(|port| (port.index, port.exposed, port.source.clone()))
+                    .collect::<Vec<_>>();
+                let contents = item.model.read(cx).gdd_contents().expect("working graph");
+                (
+                    parameters,
+                    node.storage_id(),
+                    ports,
+                    contents.history_len(),
+                    contents.can_move_history(GddHistoryDirection::Redo),
+                )
+            })
+        };
+        let enter = |window: &mut gpui::VisualTestContext, field, apply, value: &str| {
+            click(window, field);
+            window.dispatch_action(editor::actions::SelectAll);
+            window.simulate_input(value);
+            click(window, apply);
+        };
+        let (mut values, identity, ports, mut history_len, _) = state(window);
+        assert_eq!(values, [50., 0., 270.]);
+        assert!(ports.iter().all(|(_, _, source)| source.is_none()));
+        for (index, (field, apply, invalid, value)) in [
+            (
+                "GRAPHITE-GDD-ARC-RADIUS",
+                "GRAPHITE-GDD-APPLY-ARC-RADIUS",
+                "1.0e308",
+                107.25,
+            ),
+            (
+                "GRAPHITE-GDD-ARC-START-ANGLE",
+                "GRAPHITE-GDD-APPLY-ARC-START-ANGLE",
+                "NaN",
+                -400.5,
+            ),
+            (
+                "GRAPHITE-GDD-ARC-SWEEP-ANGLE",
+                "GRAPHITE-GDD-APPLY-ARC-SWEEP-ANGLE",
+                "inf",
+                271.25,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            enter(window, field, apply, invalid);
+            assert_eq!(
+                state(window),
+                (values, identity, ports.clone(), history_len, false)
+            );
+            item.read_with(window, |item, _| assert!(item.copy_feedback.is_some()));
+            let before = values;
+            let entered = f64::to_string(&value);
+            enter(window, field, apply, &entered);
+            values[index] = value;
+            history_len += 1;
+            assert_eq!(
+                state(window),
+                (values, identity, ports.clone(), history_len, false)
+            );
+            click(window, "GRAPHITE-GDD-UNDO");
+            assert_eq!(
+                state(window),
+                (before, identity, ports.clone(), history_len, true)
+            );
+            click(window, "GRAPHITE-GDD-REDO");
+            assert_eq!(
+                state(window),
+                (values, identity, ports.clone(), history_len, false)
+            );
+        }
     }
 
     fn verify_rectangle_corner_edits(
