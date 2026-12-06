@@ -11787,6 +11787,7 @@ canvas.resize_armed = !canvas.resize_armed;
                 .chain(node.circle_radius())
                 .chain(node.polygon_radius())
                 .chain(node.arc_parameters().into_iter().flatten())
+                .chain(node.arrow_dimensions().into_iter().flatten())
                 .map(|value| value.to_string())
                 .chain(node.shape_sides().map(|value| value.to_string()));
             for (field, value) in form.shape_parameters.iter().zip(parameters) {
@@ -14727,6 +14728,9 @@ canvas.resize_armed = !canvas.resize_armed;
                     GddShapeParameter::ArcStartAngle | GddShapeParameter::ArcSweepAngle => {
                         GddArchiveError::InvalidArcAngle
                     }
+                    GddShapeParameter::ArrowShaftWidth
+                    | GddShapeParameter::ArrowHeadWidth
+                    | GddShapeParameter::ArrowHeadLength => GddArchiveError::InvalidArrowDimension,
                     GddShapeParameter::ArcRadius
                     | GddShapeParameter::PolygonRadius
                     | GddShapeParameter::StarOuterRadius
@@ -15389,6 +15393,33 @@ canvas.resize_armed = !canvas.resize_armed;
                 "Apply Radius",
                 "Save Radius in a Copy",
             )]
+        } else if node.arrow_dimensions().is_some() {
+            &[
+                (
+                    GddShapeParameter::ArrowShaftWidth,
+                    "Shaft Width (px)",
+                    "GRAPHITE-GDD-ARROW-SHAFT-WIDTH",
+                    "GRAPHITE-GDD-APPLY-ARROW-SHAFT-WIDTH",
+                    "Apply Shaft Width",
+                    "Save Shaft Width in a Copy",
+                ),
+                (
+                    GddShapeParameter::ArrowHeadWidth,
+                    "Head Width (px)",
+                    "GRAPHITE-GDD-ARROW-HEAD-WIDTH-PROPERTY",
+                    "GRAPHITE-GDD-APPLY-ARROW-HEAD-WIDTH",
+                    "Apply Head Width",
+                    "Save Head Width in a Copy",
+                ),
+                (
+                    GddShapeParameter::ArrowHeadLength,
+                    "Head Length (px)",
+                    "GRAPHITE-GDD-ARROW-HEAD-LENGTH-PROPERTY",
+                    "GRAPHITE-GDD-APPLY-ARROW-HEAD-LENGTH",
+                    "Apply Head Length",
+                    "Save Head Length in a Copy",
+                ),
+            ]
         } else if node.arc_parameters().is_some() {
             &[
                 (
@@ -18135,7 +18166,7 @@ canvas.resize_armed = !canvas.resize_armed;
                                 )
                             })
                             .when(selected.rectangle_dimensions().is_some() || selected.ellipse_radii().is_some() || selected.circle_radius().is_some()
-                                || selected.polygon_radius().is_some() || selected.star_radii().is_some() || selected.arc_parameters().is_some(), |panel| {
+                                || selected.polygon_radius().is_some() || selected.star_radii().is_some() || selected.arc_parameters().is_some() || selected.arrow_dimensions().is_some(), |panel| {
                                 panel.child(self.render_shape_parameters(form, selected, working, cx))
                             })
                             .when_some(selected.rectangle_corners().filter(|_| working), |panel, corners| {
@@ -47279,13 +47310,29 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn at_r13_9_workspace_edits_and_reopens_arrow_dimensions(cx: &mut TestAppContext) {
+        verify_painted_artboard(
+            cx,
+            "Arrow",
+            "GRAPHITE-NODE-CATALOG-ADD-Arrow",
+            [255; 4],
+            Some(PaintedShapeEdit::Parameters(
+                SavedShapeParameterFixture::Arrow,
+            )),
+        )
+        .await;
+    }
+
+    #[gpui::test]
     async fn at_r13_6_workspace_edits_and_reopens_arc_parameters(cx: &mut TestAppContext) {
         verify_painted_artboard(
             cx,
             "Arc",
             "GRAPHITE-NODE-CATALOG-ADD-Arc",
             [0, 0, 0, 255],
-            Some(PaintedShapeEdit::ArcParameters),
+            Some(PaintedShapeEdit::Parameters(
+                SavedShapeParameterFixture::Arc,
+            )),
         )
         .await;
     }
@@ -49122,8 +49169,14 @@ mod tests {
         Dimensions(ShapeDimensionFixture),
         Radius(SingleRadiusFixture),
         Sides { before: i64, after: i64 },
-        ArcParameters,
+        Parameters(SavedShapeParameterFixture),
         RectangleCorners,
+    }
+
+    #[derive(Clone, Copy)]
+    enum SavedShapeParameterFixture {
+        Arc,
+        Arrow,
     }
 
     #[derive(Clone, Copy)]
@@ -49285,7 +49338,9 @@ mod tests {
                 PaintedShapeEdit::Sides { before, after } => {
                     verify_saved_shape_side_edits(&item, window, before, after)
                 }
-                PaintedShapeEdit::ArcParameters => verify_saved_arc_edits(&item, window),
+                PaintedShapeEdit::Parameters(fixture) => {
+                    verify_saved_shape_parameters(&item, window, fixture)
+                }
                 PaintedShapeEdit::RectangleCorners => verify_rectangle_corner_edits(&item, window),
             }
             select(window, "Artboard");
@@ -49461,12 +49516,24 @@ mod tests {
                     assert_eq!(node.polygon_radius(), Some(50.));
                 }
             }
-            Some(PaintedShapeEdit::ArcParameters) => {
+            Some(PaintedShapeEdit::Parameters(SavedShapeParameterFixture::Arc)) => {
                 assert_eq!(find(shape).arc_parameters(), Some([107.25, -400.5, 271.25]));
                 let offset = (60 * 1920 + 60) * 4;
                 assert_eq!(pixels.get(offset..offset + 4), Some(painting.as_slice()));
                 let offset = (90 * 1920 + 90) * 4;
                 assert_eq!(pixels.get(offset..offset + 4), Some(background.as_slice()));
+            }
+            Some(PaintedShapeEdit::Parameters(SavedShapeParameterFixture::Arrow)) => {
+                assert_eq!(find(shape).arrow_dimensions(), Some([54.5, 84.5, 34.25]));
+                for (x, y, expected) in [
+                    (75, 28, painting),
+                    (75, 50, background),
+                    (94, 2, painting),
+                    (114, 2, background),
+                ] {
+                    let offset = (y * 1920 + x) * 4;
+                    assert_eq!(pixels.get(offset..offset + 4), Some(expected.as_slice()));
+                }
             }
             Some(PaintedShapeEdit::RectangleCorners) => {
                 let corners = find(shape)
@@ -49575,17 +49642,22 @@ mod tests {
         assert_eq!(state(window), expected);
     }
 
-    fn verify_saved_arc_edits(
+    fn verify_saved_shape_parameters(
         item: &Entity<GraphiteDocumentItem>,
         window: &mut gpui::VisualTestContext,
+        fixture: SavedShapeParameterFixture,
     ) {
+        let parameters: fn(&GddGraphNode) -> Option<[f64; 3]> = match fixture {
+            SavedShapeParameterFixture::Arc => GddGraphNode::arc_parameters,
+            SavedShapeParameterFixture::Arrow => GddGraphNode::arrow_dimensions,
+        };
         let state = |window: &gpui::VisualTestContext| {
             item.read_with(window, |item, cx| {
                 let NodeCopyPanel::Ready(form) = &item.node_copy else {
-                    panic!("ready Arc Inspector");
+                    panic!("ready shape Inspector");
                 };
-                let node = form.selected_node().expect("selected Arc");
-                let parameters = node.arc_parameters().expect("literal Arc parameters");
+                let node = form.selected_node().expect("selected shape");
+                let parameters = parameters(node).expect("literal shape parameters");
                 let ports = node
                     .input_ports()
                     .iter()
@@ -49608,31 +49680,77 @@ mod tests {
             click(window, apply);
         };
         let (mut values, identity, ports, mut history_len, _) = state(window);
-        assert_eq!(values, [50., 0., 270.]);
+        let (defaults, cases) = match fixture {
+            SavedShapeParameterFixture::Arc => (
+                [50., 0., 270.],
+                [
+                    (
+                        "GRAPHITE-GDD-ARC-RADIUS",
+                        "GRAPHITE-GDD-APPLY-ARC-RADIUS",
+                        "1.0e308",
+                        107.25,
+                    ),
+                    (
+                        "GRAPHITE-GDD-ARC-START-ANGLE",
+                        "GRAPHITE-GDD-APPLY-ARC-START-ANGLE",
+                        "NaN",
+                        -400.5,
+                    ),
+                    (
+                        "GRAPHITE-GDD-ARC-SWEEP-ANGLE",
+                        "GRAPHITE-GDD-APPLY-ARC-SWEEP-ANGLE",
+                        "inf",
+                        271.25,
+                    ),
+                ],
+            ),
+            SavedShapeParameterFixture::Arrow => (
+                [10., 30., 20.],
+                [
+                    (
+                        "GRAPHITE-GDD-ARROW-SHAFT-WIDTH",
+                        "GRAPHITE-GDD-APPLY-ARROW-SHAFT-WIDTH",
+                        "-1",
+                        54.5,
+                    ),
+                    (
+                        "GRAPHITE-GDD-ARROW-HEAD-WIDTH-PROPERTY",
+                        "GRAPHITE-GDD-APPLY-ARROW-HEAD-WIDTH",
+                        "1.0e308",
+                        84.5,
+                    ),
+                    (
+                        "GRAPHITE-GDD-ARROW-HEAD-LENGTH-PROPERTY",
+                        "GRAPHITE-GDD-APPLY-ARROW-HEAD-LENGTH",
+                        "inf",
+                        34.25,
+                    ),
+                ],
+            ),
+        };
+        assert_eq!(values, defaults);
         assert!(ports.iter().all(|(_, _, source)| source.is_none()));
-        for (index, (field, apply, invalid, value)) in [
-            (
-                "GRAPHITE-GDD-ARC-RADIUS",
-                "GRAPHITE-GDD-APPLY-ARC-RADIUS",
-                "1.0e308",
-                107.25,
-            ),
-            (
-                "GRAPHITE-GDD-ARC-START-ANGLE",
-                "GRAPHITE-GDD-APPLY-ARC-START-ANGLE",
-                "NaN",
-                -400.5,
-            ),
-            (
-                "GRAPHITE-GDD-ARC-SWEEP-ANGLE",
-                "GRAPHITE-GDD-APPLY-ARC-SWEEP-ANGLE",
-                "inf",
-                271.25,
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        if matches!(fixture, SavedShapeParameterFixture::Arrow) {
+            let (field, apply, _, _) = cases[0];
+            enter(window, field, apply, "0");
+            values[0] = 0.;
+            history_len += 1;
+            assert_eq!(
+                state(window),
+                (values, identity, ports.clone(), history_len, false)
+            );
+            click(window, "GRAPHITE-GDD-UNDO");
+            assert_eq!(
+                state(window),
+                (defaults, identity, ports.clone(), history_len, true)
+            );
+            click(window, "GRAPHITE-GDD-REDO");
+            assert_eq!(
+                state(window),
+                (values, identity, ports.clone(), history_len, false)
+            );
+        }
+        for (index, (field, apply, invalid, value)) in cases.into_iter().enumerate() {
             enter(window, field, apply, invalid);
             assert_eq!(
                 state(window),

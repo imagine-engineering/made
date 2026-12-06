@@ -566,6 +566,12 @@ pub enum GddArchiveError {
     InvalidArcAngle,
     #[error("The Arc angle already has this value")]
     UnchangedArcAngle,
+    #[error("This Arrow does not have editable literal dimensions")]
+    UnsupportedArrowDimension,
+    #[error("Enter a nonnegative Arrow dimension that can be rendered")]
+    InvalidArrowDimension,
+    #[error("The Arrow dimension already has this value")]
+    UnchangedArrowDimension,
     #[error("This shape does not have an editable literal side count")]
     UnsupportedShapeSides,
     #[error("Enter a whole side count within the supported range for this shape")]
@@ -3599,7 +3605,7 @@ enum SavedGraphicProfile {
     Arc([f64; 3]),
     Spiral,
     Grid,
-    Arrow,
+    Arrow([f64; 3]),
     Line,
     Rectangle([f64; 2], GddRectangleCorners),
     ColorValue,
@@ -3683,6 +3689,9 @@ pub enum GddShapeParameter {
     ArcRadius,
     ArcStartAngle,
     ArcSweepAngle,
+    ArrowShaftWidth,
+    ArrowHeadWidth,
+    ArrowHeadLength,
     PolygonRadius,
     StarOuterRadius,
     StarInnerRadius,
@@ -3697,14 +3706,16 @@ impl GddShapeParameter {
             | Self::EllipseRadius(GddEllipseAxis::X)
             | Self::CircleRadius
             | Self::ArcRadius
+            | Self::ArrowShaftWidth
             | Self::PolygonRadius
             | Self::StarOuterRadius => 0,
             Self::RectangleHeight
             | Self::EllipseRadius(GddEllipseAxis::Y)
             | Self::ArcStartAngle
+            | Self::ArrowHeadWidth
             | Self::StarInnerRadius
             | Self::PolygonSides => 1,
-            Self::ArcSweepAngle | Self::StarSides => 2,
+            Self::ArcSweepAngle | Self::ArrowHeadLength | Self::StarSides => 2,
         }
     }
 
@@ -3717,6 +3728,9 @@ impl GddShapeParameter {
             Self::ArcRadius => arc::RadiusInput::INDEX,
             Self::ArcStartAngle => arc::StartAngleInput::INDEX,
             Self::ArcSweepAngle => arc::SweepAngleInput::INDEX,
+            Self::ArrowShaftWidth => arrow::ShaftWidthInput::INDEX,
+            Self::ArrowHeadWidth => arrow::HeadWidthInput::INDEX,
+            Self::ArrowHeadLength => arrow::HeadLengthInput::INDEX,
             Self::PolygonRadius => regular_polygon::RadiusInput::INDEX,
             Self::StarOuterRadius => star::Radius1Input::INDEX,
             Self::StarInnerRadius => star::Radius2Input::INDEX,
@@ -3740,6 +3754,10 @@ impl GddShapeParameter {
             (
                 Self::ArcRadius | Self::ArcStartAngle | Self::ArcSweepAngle,
                 SavedGraphicProfile::Arc(parameters),
+            )
+            | (
+                Self::ArrowShaftWidth | Self::ArrowHeadWidth | Self::ArrowHeadLength,
+                SavedGraphicProfile::Arrow(parameters),
             ) => Some(parameters.map(Some)),
             (
                 Self::PolygonRadius | Self::PolygonSides,
@@ -3786,6 +3804,11 @@ impl GddShapeParameter {
                 GddArchiveError::InvalidArcAngle,
                 GddArchiveError::UnchangedArcAngle,
             ],
+            Self::ArrowShaftWidth | Self::ArrowHeadWidth | Self::ArrowHeadLength => [
+                GddArchiveError::UnsupportedArrowDimension,
+                GddArchiveError::InvalidArrowDimension,
+                GddArchiveError::UnchangedArrowDimension,
+            ],
             Self::PolygonSides | Self::StarSides => [
                 GddArchiveError::UnsupportedShapeSides,
                 GddArchiveError::InvalidShapeSides,
@@ -3809,6 +3832,9 @@ impl GddShapeParameter {
             }
             Self::ArcStartAngle | Self::ArcSweepAngle => {
                 value.is_finite().then_some(TaggedValue::Number(value))
+            }
+            Self::ArrowShaftWidth | Self::ArrowHeadWidth | Self::ArrowHeadLength => {
+                valid_saved_arrow_dimension(value).then_some(TaggedValue::Number(value))
             }
             Self::PolygonSides | Self::StarSides => {
                 let range = if matches!(self, Self::PolygonSides) {
@@ -4583,7 +4609,7 @@ impl GddGraphNode {
                 | SavedGraphicProfile::Arc(_)
                 | SavedGraphicProfile::Spiral
                 | SavedGraphicProfile::Grid
-                | SavedGraphicProfile::Arrow
+                | SavedGraphicProfile::Arrow(_)
                 | SavedGraphicProfile::Line
                 | SavedGraphicProfile::Rectangle(..)
                 | SavedGraphicProfile::Ellipse(_)
@@ -5077,6 +5103,13 @@ impl GddGraphNode {
     pub fn circle_radius(&self) -> Option<f64> {
         match self.graphic_profile? {
             SavedGraphicProfile::Circle(radius) => Some(radius),
+            _ => None,
+        }
+    }
+
+    pub fn arrow_dimensions(&self) -> Option<[f64; 3]> {
+        match self.graphic_profile? {
+            SavedGraphicProfile::Arrow(dimensions) => Some(dimensions),
             _ => None,
         }
     }
@@ -11683,6 +11716,7 @@ impl InspectedGddV1 {
                     ellipse::IDENTIFIER,
                     circle::IDENTIFIER,
                     arc::IDENTIFIER,
+                    arrow::IDENTIFIER,
                     regular_polygon::IDENTIFIER,
                     star::IDENTIFIER,
                 ]
@@ -18655,6 +18689,10 @@ fn valid_saved_spiral_radius(radius: f64) -> bool {
     radius > 0. && (radius * 2.).powi(2).is_normal()
 }
 
+fn valid_saved_arrow_dimension(value: f64) -> bool {
+    value >= 0. && value.powi(2).is_finite()
+}
+
 fn valid_saved_ellipse_radius(radius: f64) -> bool {
     // The source forms the diameter by subtracting the two opposite radii.
     (radius * 2.).is_finite()
@@ -20859,10 +20897,23 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
             let shaft_width = node.input(arrow::ShaftWidthInput)?;
             let head_width = node.input(arrow::HeadWidthInput)?;
             let head_length = node.input(arrow::HeadLengthInput)?;
-            if !endpoint.as_value().is_some_and(|value| GddCanvasShape::Arrow.valid_input(value, true))
-                || ![shaft_width, head_width, head_length].into_iter().all(|input| {
-                    matches!(input.as_value(), Some(TaggedValue::Number(length)) if *length >= 0. && length.powi(2).is_finite())
-                })
+            let (
+                TaggedValue::Number(shaft),
+                TaggedValue::Number(width),
+                TaggedValue::Number(length),
+            ) = (
+                shaft_width.as_value()?,
+                head_width.as_value()?,
+                head_length.as_value()?,
+            )
+            else {
+                return None;
+            };
+            let dimensions = [*shaft, *width, *length];
+            if !endpoint
+                .as_value()
+                .is_some_and(|value| GddCanvasShape::Arrow.valid_input(value, true))
+                || !dimensions.into_iter().all(valid_saved_arrow_dimension)
             {
                 return None;
             }
@@ -20874,7 +20925,7 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
                     (arrow::HeadWidthInput::INDEX, head_width),
                     (arrow::HeadLengthInput::INDEX, head_length),
                 ],
-                SavedGraphicProfile::Arrow,
+                SavedGraphicProfile::Arrow(dimensions),
             )
         }
         DocumentNodeImplementation::ProtoNode(identifier) if identifier == &line::IDENTIFIER => {
