@@ -25,25 +25,26 @@ use graphics_core::formats::{
         ArchiveFormat, DEFAULT_DRAWING_SHAPE_SIDES, DEFAULT_DRAWING_SPIRAL_TURNS,
         DRAWING_ARROW_DIMENSION_RANGE, DRAWING_SHAPE_SIDES, DRAWING_SPIRAL_TURNS, GddArchiveBudget,
         GddArchiveError, GddArtboardCanvasLayer, GddArtboardCanvasPick, GddArtboardGeometry,
-        GddArtworkFill, GddArtworkFont, GddArtworkTextLayout, GddCanvasArrowDimensions,
-        GddCanvasArtworkHit, GddCanvasArtworkNudge, GddCanvasArtworkTransform,
-        GddCanvasBrushTarget, GddCanvasCircleRadiusEdit, GddCanvasDrawingEdit,
-        GddCanvasDrawingGesture, GddCanvasDrawingSettings, GddCanvasDrawingTool,
-        GddCanvasDrawnLayer, GddCanvasPathAnchor, GddCanvasPathDeleteMode, GddCanvasPathEdit,
-        GddCanvasPathHandle, GddCanvasPathHandleEdit, GddCanvasPathHandleModifiers,
-        GddCanvasPathPointer, GddCanvasPathTransformStart, GddCanvasRenderTarget, GddCanvasShape,
-        GddCanvasShapePaint, GddCanvasToolReadyStatus, GddCanvasWorkingColorAction,
-        GddCombineVec2Input, GddDocumentCanvasOutput, GddEllipseAxis, GddExportContent,
-        GddGraphGeometry, GddGraphInputPort, GddGraphInspection, GddGraphLayerPreview,
-        GddGraphNetwork, GddGraphNode, GddGraphPortSource, GddHistoryDirection,
-        GddLayerBlendingChange, GddLayerGrouping, GddLayerOpacityKind, GddLayerOrder,
-        GddNoisePatternChoice, GddNumericGraphEvaluator, GddNumericImportKind, GddNumericValue,
-        GddPinnedNodeMove, GddRasterAdjustmentInput, GddRasterAdjustmentValue, GddRecoverySource,
-        GddRectangleCornerChange, GddRectangleCorners, GddRootLayer, GddRootLayerChange,
-        GddSavedView, GddShapeParameter, GddSplitVec2Input, ImportOrExport, InspectedGddV1,
-        StorageNodeId, adjacent_drawing_shape_side_count, adjacent_drawing_spiral_turns,
-        canvas_tool_ready_status, change_canvas_working_colors, create_gdd_folder,
-        create_gdd_folder_from_image, inspect_gdd_folder_files, open_gdd_archive,
+        GddArtworkFill, GddArtworkFont, GddArtworkTextLayout, GddCanvasArcGizmoEdit,
+        GddCanvasArrowDimensions, GddCanvasArtworkHit, GddCanvasArtworkNudge,
+        GddCanvasArtworkTransform, GddCanvasBrushTarget, GddCanvasCircleRadiusEdit,
+        GddCanvasDrawingEdit, GddCanvasDrawingGesture, GddCanvasDrawingSettings,
+        GddCanvasDrawingTool, GddCanvasDrawnLayer, GddCanvasPathAnchor, GddCanvasPathDeleteMode,
+        GddCanvasPathEdit, GddCanvasPathHandle, GddCanvasPathHandleEdit,
+        GddCanvasPathHandleModifiers, GddCanvasPathPointer, GddCanvasPathTransformStart,
+        GddCanvasRenderTarget, GddCanvasShape, GddCanvasShapePaint, GddCanvasToolReadyStatus,
+        GddCanvasWorkingColorAction, GddCombineVec2Input, GddDocumentCanvasOutput, GddEllipseAxis,
+        GddExportContent, GddGraphGeometry, GddGraphInputPort, GddGraphInspection,
+        GddGraphLayerPreview, GddGraphNetwork, GddGraphNode, GddGraphPortSource,
+        GddHistoryDirection, GddLayerBlendingChange, GddLayerGrouping, GddLayerOpacityKind,
+        GddLayerOrder, GddNoisePatternChoice, GddNumericGraphEvaluator, GddNumericImportKind,
+        GddNumericValue, GddPinnedNodeMove, GddRasterAdjustmentInput, GddRasterAdjustmentValue,
+        GddRecoverySource, GddRectangleCornerChange, GddRectangleCorners, GddRootLayer,
+        GddRootLayerChange, GddSavedView, GddShapeParameter, GddSplitVec2Input, ImportOrExport,
+        InspectedGddV1, StorageNodeId, adjacent_drawing_shape_side_count,
+        adjacent_drawing_spiral_turns, canvas_tool_ready_status, change_canvas_working_colors,
+        create_gdd_folder, create_gdd_folder_from_image, inspect_gdd_folder_files,
+        open_gdd_archive,
     },
     legacy::{LegacyDocumentSchema, PreservedLegacyDocument, inspect_legacy_document},
 };
@@ -328,7 +329,7 @@ const GRAPHITE_NUMERIC_OPERATIONS: [UnaryNumericOperation; 5] = [
     UnaryNumericOperation::Sign,
 ];
 
-const GRADIENT_HANDLE_BUDGET: OverlayBudget = OverlayBudget {
+const SOURCE_HANDLE_BUDGET: OverlayBudget = OverlayBudget {
     paths: 512,
     segments: 16_384,
 };
@@ -1089,6 +1090,7 @@ enum CanvasPathEdit {
     Path(Box<GddCanvasPathEdit>),
     DrawnLayer(Box<GddCanvasDrawnLayer>),
     CircleRadius(GddCanvasCircleRadiusEdit),
+    ArcGizmo(GddCanvasArcGizmoEdit),
 }
 
 impl CanvasPathEdit {
@@ -1109,6 +1111,11 @@ impl CanvasPathEdit {
             Self::Path(edit) => {
                 archive
                     .edit_canvas_path_in_copy(&edit, ARCHIVE_BUDGET)
+                    .await
+            }
+            Self::ArcGizmo(edit) => {
+                archive
+                    .set_canvas_arc_gizmo_in_copy(&edit, ARCHIVE_BUDGET)
                     .await
             }
             Self::CircleRadius(edit) => {
@@ -1148,6 +1155,11 @@ impl CanvasPathEdit {
                     .render_document_path_draft(&node, edit, target, camera)
                     .await
             }
+            Self::ArcGizmo(edit) => {
+                archive
+                    .render_document_arc_gizmo_draft(edit, target, camera)
+                    .await
+            }
             Self::CircleRadius(edit) => {
                 archive
                     .render_document_circle_radius_draft(edit, target, camera)
@@ -1170,7 +1182,7 @@ impl CanvasPathEdit {
                 Self::Anchor(anchor, _) => anchor.matches_node(node),
                 Self::Handle(edit) => edit.matches_node(node),
                 Self::Path(edit) => edit.matches_node(node),
-                Self::DrawnLayer(_) | Self::CircleRadius(_) => false,
+                Self::DrawnLayer(_) | Self::CircleRadius(_) | Self::ArcGizmo(_) => false,
             })
             .ok_or(GddArchiveError::StaleGraphNode)
     }
@@ -5528,7 +5540,7 @@ impl GraphiteDocumentItem {
             .filter(|canvas| Arc::ptr_eq(&canvas.instance, instance))?;
         let artwork = canvas.artwork_hit.as_ref()?;
         let tool = canvas.path_tool.as_ref()?;
-        if tool.drawing_tool != Some(GddCanvasDrawingTool::Shape(GddCanvasShape::Circle)) {
+        if !matches!(tool.drawing_tool, Some(GddCanvasDrawingTool::Shape(_))) {
             return None;
         }
         let target = canvas.target?;
@@ -5556,7 +5568,7 @@ impl GraphiteDocumentItem {
                 archive.canvas_circle_radius_hover_guides(document, artwork, pointer)?
             };
             guides
-                .map(|guides| CanvasOverlay::for_circle_radius(guides, target.scale))
+                .map(|guides| CanvasOverlay::for_shape_radius(guides, target.scale))
                 .transpose()
                 .map(|overlay| overlay.filter(|overlay| !overlay.is_empty()))
         };
@@ -5564,6 +5576,71 @@ impl GraphiteDocumentItem {
             Ok(overlay) => overlay.map(Arc::new),
             Err(error) => {
                 log::debug!("Unable to draw Graphite Circle radius handles: {error:#}");
+                None
+            }
+        }
+    }
+
+    fn scene_arc_gizmo_handles(
+        &self,
+        instance: &Arc<()>,
+        pane: gpui::Bounds<gpui::Pixels>,
+        window: &Window,
+        cx: &App,
+    ) -> Option<(gpui::CursorStyle, Arc<CanvasOverlay>)> {
+        let (archive, document) = self.scene_vector_document(cx)?;
+        let canvas = self
+            .scene_canvas
+            .as_ref()
+            .filter(|canvas| Arc::ptr_eq(&canvas.instance, instance))?;
+        let artwork = canvas.artwork_hit.as_ref()?;
+        let tool = canvas.path_tool.as_ref()?;
+        if !matches!(tool.drawing_tool, Some(GddCanvasDrawingTool::Shape(_))) {
+            return None;
+        }
+        let target = canvas.target?;
+        let visibility = canvas
+            .overlay_visibility(self.model.read(cx))
+            .filter(OverlaysVisibilitySettings::all)?;
+        let preview = || -> anyhow::Result<Option<_>> {
+            let mut context =
+                source_overlay_context(target.logical_size(), target.scale, visibility)?;
+            let (cursor, radius_guides) = if let Some(drag) = &tool.drag {
+                let CanvasPathTarget::ArcGizmo(gesture) = &drag.target else {
+                    return Ok(None);
+                };
+                gesture.overlays(&mut context)
+            } else {
+                let position = window.mouse_position();
+                let pointer = CanvasPathMotion {
+                    offset: DVec2::ZERO,
+                    modifiers: window.modifiers(),
+                }
+                .pointer_at(logical_vector(position - pane.origin));
+                let Some(hover) =
+                    archive.canvas_arc_gizmo_hover(document, artwork, pointer, &mut context)?
+                else {
+                    return Ok(None);
+                };
+                hover
+            };
+            let scene = context.take_scene();
+            let mut overlay =
+                CanvasOverlay::decode(scene.encoding(), target.scale, &SOURCE_HANDLE_BUDGET)?;
+            if let Some(guides) = radius_guides {
+                overlay.append(CanvasOverlay::for_shape_radius(guides, target.scale)?);
+            }
+            let cursor = match cursor {
+                MouseCursorIcon::EWResize => gpui::CursorStyle::ResizeLeftRight,
+                MouseCursorIcon::Default => gpui::CursorStyle::Arrow,
+                _ => gpui::CursorStyle::Crosshair,
+            };
+            Ok((!overlay.is_empty()).then(|| (cursor, Arc::new(overlay))))
+        };
+        match preview() {
+            Ok(overlay) => overlay,
+            Err(error) => {
+                log::debug!("Unable to draw Graphite Arc handles: {error:#}");
                 None
             }
         }
@@ -5604,7 +5681,7 @@ impl GraphiteDocumentItem {
                 selection,
             )?;
             let scene = context.take_scene();
-            CanvasOverlay::decode(scene.encoding(), target.scale, &GRADIENT_HANDLE_BUDGET)
+            CanvasOverlay::decode(scene.encoding(), target.scale, &SOURCE_HANDLE_BUDGET)
         };
         match preview() {
             Ok(overlay) => (!overlay.is_empty()).then(|| Arc::new(overlay)),
@@ -5715,7 +5792,7 @@ impl GraphiteDocumentItem {
                     let overlay = CanvasOverlay::decode(
                         scene.encoding(),
                         target.scale,
-                        &GRADIENT_HANDLE_BUDGET,
+                        &SOURCE_HANDLE_BUDGET,
                     )?;
                     Ok((!overlay.is_empty()).then(|| Arc::new(overlay)))
                 })
@@ -6681,24 +6758,28 @@ impl GraphiteDocumentItem {
                 .unwrap_or_default(),
             _ => GddCanvasShapePaint::default(),
         };
-        let circle_radius = if drawing_tool == GddCanvasDrawingTool::Shape(GddCanvasShape::Circle)
-            && !event.modifiers.platform
-        {
-            self.scene_canvas.as_ref().and_then(|canvas| {
-                canvas
-                    .overlay_visibility(self.model.read(cx))
-                    .filter(OverlaysVisibilitySettings::all)?;
-                archive
-                    .start_canvas_circle_radius(document, canvas.artwork_hit.as_ref()?, pointer)
-                    .transpose()
-                    .map(|gesture| {
-                        gesture.map(|gesture| CanvasPathTarget::CircleRadius(Box::new(gesture)))
-                    })
-            })
-        } else {
-            None
-        };
-        let gesture = circle_radius.unwrap_or_else(|| archive.start_canvas_drawing(
+        let shape_gizmo = self.scene_canvas.as_ref().and_then(|canvas| {
+            if event.modifiers.platform || !matches!(drawing_tool, GddCanvasDrawingTool::Shape(_)) {
+                return None;
+            }
+            canvas
+                .overlay_visibility(self.model.read(cx))
+                .filter(OverlaysVisibilitySettings::all)?;
+            let artwork = canvas.artwork_hit.as_ref()?;
+            archive
+                .start_canvas_arc_gizmo(document, artwork, pointer)
+                .transpose()
+                .map(|gesture| gesture.map(|gesture| CanvasPathTarget::ArcGizmo(Box::new(gesture))))
+                .or_else(|| {
+                    archive
+                        .start_canvas_circle_radius(document, artwork, pointer)
+                        .transpose()
+                        .map(|gesture| {
+                            gesture.map(|gesture| CanvasPathTarget::CircleRadius(Box::new(gesture)))
+                        })
+                })
+        });
+        let gesture = shape_gizmo.unwrap_or_else(|| archive.start_canvas_drawing(
             document,
             artwork.as_ref(),
             (viewport.logical_size(), viewport.scale),
@@ -7096,6 +7177,9 @@ impl GraphiteDocumentItem {
                     .finish(motion.pointer_at(drag.start))
                     .map(|edit| edit.map(|edit| CanvasPathEdit::Handle(Box::new(edit)))),
                 CanvasPathTarget::Transform(_) => Ok(None),
+                CanvasPathTarget::ArcGizmo(gesture) => gesture
+                    .finish(motion.pointer_at(drag.start))
+                    .map(|edit| edit.map(CanvasPathEdit::ArcGizmo)),
                 CanvasPathTarget::CircleRadius(gesture) => gesture
                     .finish(motion.pointer_at(drag.start))
                     .map(|edit| edit.map(CanvasPathEdit::CircleRadius)),
@@ -7176,6 +7260,9 @@ impl GraphiteDocumentItem {
                 gesture.move_pointer(motion.pointer_at(drag.start))
             }
             CanvasPathTarget::Transform(gesture) => {
+                gesture.move_pointer(motion.pointer_at(drag.start))
+            }
+            CanvasPathTarget::ArcGizmo(gesture) => {
                 gesture.move_pointer(motion.pointer_at(drag.start))
             }
             CanvasPathTarget::CircleRadius(gesture) => {
@@ -8473,6 +8560,7 @@ impl GraphiteDocumentItem {
             CanvasPathTarget::Transform(gesture) => gesture
                 .edit()
                 .map(|edit| edit.map(|edit| CanvasPathEdit::Path(Box::new(edit)))),
+            CanvasPathTarget::ArcGizmo(gesture) => Ok(gesture.edit().map(CanvasPathEdit::ArcGizmo)),
             CanvasPathTarget::CircleRadius(gesture) => {
                 Ok(gesture.edit().map(CanvasPathEdit::CircleRadius))
             }
@@ -10085,11 +10173,15 @@ impl GraphiteDocumentItem {
             MouseCursorIcon::Crosshair => Some(gpui::CursorStyle::Crosshair),
             _ => None,
         });
-        let circle_radius_handles = canvas.pane_bounds.get().and_then(|pane| {
-            self.scene_circle_radius_handles(&instance, pane, window, cx)
-                .map(|handles| (pane, handles))
+        let shape_gizmo = canvas.pane_bounds.get().and_then(|pane| {
+            self.scene_arc_gizmo_handles(&instance, pane, window, cx)
+                .or_else(|| {
+                    self.scene_circle_radius_handles(&instance, pane, window, cx)
+                        .map(|handles| (gpui::CursorStyle::ResizeLeftRight, handles))
+                })
+                .map(|(cursor, handles)| (pane, cursor, handles))
         });
-        let circle_radius_hovered = circle_radius_handles.is_some();
+        let shape_cursor = shape_gizmo.as_ref().map(|(_, cursor, _)| *cursor);
         let gradient_options = self.render_scene_gradient_options(canvas, window, cx);
         let path_handle_overlay = self.render_scene_path_handle_overlay(canvas, window, cx);
         let path_pivot = self.render_scene_path_pivot(canvas, window, cx);
@@ -10492,7 +10584,7 @@ canvas.resize_armed = !canvas.resize_armed;
                         }
                     })
                     .when_some(tool_cursor, |pane, cursor| pane.cursor(cursor))
-                    .when(circle_radius_hovered, |pane| pane.cursor(gpui::CursorStyle::ResizeLeftRight))
+                    .when_some(shape_cursor, |pane, cursor| pane.cursor(cursor))
                     .when(
                         canvas.pan.is_some() || canvas.artboard_drag.is_some(),
                         |pane| pane.cursor(gpui::CursorStyle::ClosedHand),
@@ -10605,9 +10697,9 @@ canvas.resize_armed = !canvas.resize_armed;
                                             item.scene_transform_cage(&instance, cx),
                                             item.scene_quick_measurement(&instance, bounds, window, cx),
                                             show_overlays.then(|| {
-                                                circle_radius_handles
-                                                    .filter(|(pane, _)| *pane == bounds)
-                                                    .map(|(_, handles)| handles)
+                                                shape_gizmo
+                                                    .filter(|(pane, _, _)| *pane == bounds)
+                                                    .map(|(_, _, handles)| handles)
                                                     .or_else(|| item.scene_gradient_handles(&instance, bounds, window, cx))
                                             }).flatten(),
                                         ))
@@ -11247,8 +11339,11 @@ canvas.resize_armed = !canvas.resize_armed;
                         );
                         if moved
                             || canvas.path_tool.as_ref().is_some_and(|tool| {
-                                tool.drawing_tool
-                                    == Some(GddCanvasDrawingTool::Shape(GddCanvasShape::Circle))
+                                canvas.artwork_hit.is_some()
+                                    && matches!(
+                                        tool.drawing_tool,
+                                        Some(GddCanvasDrawingTool::Shape(_))
+                                    )
                             })
                         {
                             cx.notify();
@@ -11292,8 +11387,11 @@ canvas.resize_armed = !canvas.resize_armed;
                         if moved
                             || cleared
                             || canvas.path_tool.as_ref().is_some_and(|tool| {
-                                tool.drawing_tool
-                                    == Some(GddCanvasDrawingTool::Shape(GddCanvasShape::Circle))
+                                canvas.artwork_hit.is_some()
+                                    && matches!(
+                                        tool.drawing_tool,
+                                        Some(GddCanvasDrawingTool::Shape(_))
+                                    )
                             })
                         {
                             cx.notify();
@@ -39180,6 +39278,7 @@ mod tests {
         spiral_turns: bool,
         logarithmic_spiral: bool,
         circle_radius_handle: bool,
+        arc_gizmo: bool,
         grid_drawing: Option<IsometricGridFixture>,
     }
 
@@ -39366,6 +39465,21 @@ mod tests {
 
     #[gpui::test]
     #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_r13_6_workspace_edits_saved_arc_with_its_gizmos(cx: &mut TestAppContext) {
+        check_workspace_draws_shape(
+            cx,
+            GddCanvasShape::Arc,
+            ShapeDrawingFixture {
+                arc_type: Some(ShapeArcType::Closed),
+                arc_gizmo: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
     async fn at_gra_shape_004_2_workspace_draws_and_reopens_an_editable_arc(
         cx: &mut TestAppContext,
     ) {
@@ -39465,6 +39579,7 @@ mod tests {
             spiral_turns,
             logarithmic_spiral,
             circle_radius_handle,
+            arc_gizmo,
             grid_drawing,
         }: ShapeDrawingFixture,
     ) {
@@ -40048,7 +40163,8 @@ mod tests {
         };
         let inspect = |archive: &InspectedGddV1,
                        document: &DocumentMessageHandler,
-                       circle_radius: Option<f64>| {
+                       circle_radius: Option<f64>,
+                       arc_edit: Option<[f64; 3]>| {
             let hit = archive
                 .hit_test_canvas_artwork(document, hit_point)
                 .expect("rendered new shape");
@@ -40124,14 +40240,17 @@ mod tests {
                         (spiral::AngularResolutionInput::INDEX, 90.),
                     ],
                 ),
-                GddCanvasShape::Arc => (
-                    get_arc_id(layer, interface),
-                    vec![
-                        (arc::RadiusInput::INDEX, 10.5),
-                        (arc::StartAngleInput::INDEX, 0.),
-                        (arc::SweepAngleInput::INDEX, 270.),
-                    ],
-                ),
+                GddCanvasShape::Arc => {
+                    let [radius, start, sweep] = arc_edit.unwrap_or([10.5, 0., 270.]);
+                    (
+                        get_arc_id(layer, interface),
+                        vec![
+                            (arc::RadiusInput::INDEX, radius),
+                            (arc::StartAngleInput::INDEX, start),
+                            (arc::SweepAngleInput::INDEX, sweep),
+                        ],
+                    )
+                }
                 GddCanvasShape::Circle => (
                     get_circle_id(layer, interface),
                     vec![(
@@ -40223,8 +40342,10 @@ mod tests {
                     ArcType::Closed => (7, 7),
                     ArcType::PieSlice => (8, 8),
                 };
-                assert_eq!(vector.point_domain.ids().len(), points);
-                assert_eq!(vector.segment_domain.ids().len(), segments);
+                if arc_edit.is_none() {
+                    assert_eq!(vector.point_domain.ids().len(), points);
+                    assert_eq!(vector.segment_domain.ids().len(), segments);
+                }
                 let matrix = document.metadata().transform_to_viewport(layer).matrix2;
                 let aspect = matrix.x_axis.length() / matrix.y_axis.length();
                 assert!(
@@ -40387,7 +40508,7 @@ mod tests {
                 dimensions,
             )
         };
-        let current = |window: &gpui::VisualTestContext, circle_radius| {
+        let current = |window: &gpui::VisualTestContext, circle_radius, arc_edit| {
             item.read_with(window, |item, cx| {
                 let model = item.model.read(cx);
                 let archive = model.gdd_contents().expect("archive");
@@ -40401,10 +40522,11 @@ mod tests {
                         .as_deref()
                         .expect("rendered Canvas"),
                     circle_radius,
+                    arc_edit,
                 )
             })
         };
-        let drawn = current(window, None);
+        let drawn = current(window, None, None);
         window.dispatch_action(editor::actions::Undo);
         window.run_until_parked();
         paint(window);
@@ -40427,7 +40549,7 @@ mod tests {
         window.dispatch_action(editor::actions::Redo);
         window.run_until_parked();
         paint(window);
-        assert_eq!(current(window, None), drawn);
+        assert_eq!(current(window, None, None), drawn);
         let edited_radius = if circle_radius_handle {
             click(window, "GRAPHITE-GDD-CANVAS-SELECT-TOOL");
             window.simulate_mouse_down(
@@ -40530,7 +40652,7 @@ mod tests {
             start_gesture(window);
             window.simulate_keystrokes("escape");
             release(window, cursor);
-            assert_eq!(current(window, None), drawn);
+            assert_eq!(current(window, None, None), drawn);
             assert_eq!(
                 item.read_with(window, |item, cx| item
                     .model
@@ -40543,7 +40665,7 @@ mod tests {
 
             start_gesture(window);
             release(window, cursor);
-            let result = current(window, edited);
+            let result = current(window, edited, None);
             assert_eq!((&result.0, result.1), (&drawn.0, drawn.1));
             assert_eq!(
                 item.read_with(window, |item, cx| item
@@ -40557,16 +40679,175 @@ mod tests {
             window.dispatch_action(editor::actions::Undo);
             window.run_until_parked();
             paint(window);
-            assert_eq!(current(window, None), drawn);
+            assert_eq!(current(window, None, None), drawn);
             window.dispatch_action(editor::actions::Redo);
             window.run_until_parked();
             paint(window);
-            assert_eq!(current(window, edited), result);
+            assert_eq!(current(window, edited, None), result);
             edited
         } else {
             None
         };
-        let expected = current(window, edited_radius);
+        let edited_arc = if arc_gizmo {
+            use graphite_editor::messages::tool::common_functionality::shapes::shape_utility::{
+                arc_end_points, extract_arc_parameters,
+            };
+
+            let select_arc = |window: &mut gpui::VisualTestContext| {
+                click(window, "GRAPHITE-GDD-CANVAS-SELECT-TOOL");
+                window.simulate_mouse_down(
+                    position(hit_point),
+                    gpui::MouseButton::Left,
+                    Default::default(),
+                );
+                release(window, hit_point);
+                window.simulate_keystrokes("y");
+                paint(window);
+                item.read_with(window, |item, _| {
+                    let canvas = item.scene_canvas.as_ref().expect("working Canvas");
+                    assert_eq!(
+                        canvas
+                            .artwork_hit
+                            .as_ref()
+                            .map(GddCanvasArtworkHit::layer_path),
+                        Some(drawn.0.as_slice()),
+                    );
+                });
+            };
+            let arc_state = |window: &gpui::VisualTestContext| {
+                item.read_with(window, |item, cx| {
+                    let canvas = item.scene_canvas.as_ref().expect("working Canvas");
+                    let document = canvas.snapping_document.as_deref().expect("rendered Arc");
+                    let storage = StorageMetadataView::new(&document.network_interface);
+                    let layer = document
+                        .metadata()
+                        .all_layers()
+                        .find(|layer| {
+                            storage.storage_node_id(&[], layer.to_node()).as_ref() == drawn.0.last()
+                        })
+                        .expect("saved Arc layer");
+                    let (radius, start, sweep, closure) =
+                        extract_arc_parameters(Some(layer), document)
+                            .expect("literal Arc parameters");
+                    assert_eq!(closure, ArcType::Closed);
+                    (
+                        [radius, start, sweep],
+                        document.metadata().transform_to_viewport(layer),
+                        arc_end_points(Some(layer), document).expect("Arc endpoints"),
+                        item.model
+                            .read(cx)
+                            .gdd_contents()
+                            .expect("archive")
+                            .history_len(),
+                    )
+                })
+            };
+            let start_drag = |window: &mut gpui::VisualTestContext,
+                              handle,
+                              destination,
+                              expected_cursor| {
+                assert!(pane.contains(&position(handle)) && pane.contains(&position(destination)));
+                window.simulate_mouse_move(position(handle), None, Default::default());
+                paint(window);
+                item.update_in(window, |item, window, cx| {
+                    let canvas = item.scene_canvas.as_ref().expect("working Canvas");
+                    let (cursor, _) = item
+                        .scene_arc_gizmo_handles(&canvas.instance, pane, window, cx)
+                        .expect("rendered Arc handles");
+                    assert_eq!(cursor, expected_cursor);
+                });
+                window.simulate_mouse_down(
+                    position(handle),
+                    gpui::MouseButton::Left,
+                    Default::default(),
+                );
+                window.simulate_mouse_move(
+                    position(destination),
+                    Some(gpui::MouseButton::Left),
+                    Default::default(),
+                );
+                window.run_until_parked();
+                paint(window);
+                item.read_with(window, |item, _| {
+                    let drag = item
+                        .scene_canvas
+                        .as_ref()
+                        .and_then(|canvas| canvas.path_tool.as_ref())
+                        .and_then(|tool| tool.drag.as_ref())
+                        .expect("native Arc drag");
+                    assert!(matches!(drag.target, CanvasPathTarget::ArcGizmo(_)));
+                    assert!(drag.preview.is_some(), "{:?}", drag.preview_error);
+                });
+            };
+
+            select_arc(window);
+            let (before, viewport, (start_handle, _), history) = arc_state(window);
+            assert!((before[0] - 10.5).abs() < 1e-3);
+            assert_eq!(&before[1..], &[0., 270.]);
+            let start_angle_target = viewport.transform_point2(DVec2::from_angle(-0.6) * before[0]);
+            start_drag(
+                window,
+                start_handle,
+                start_angle_target,
+                gpui::CursorStyle::Arrow,
+            );
+            assert_eq!(arc_state(window).0, before);
+            assert_eq!(arc_state(window).3, history);
+            window.simulate_keystrokes("escape");
+            release(window, start_angle_target);
+            assert_eq!(arc_state(window).0, before);
+            assert_eq!(arc_state(window).3, history);
+
+            start_drag(
+                window,
+                start_handle,
+                start_angle_target,
+                gpui::CursorStyle::Arrow,
+            );
+            release(window, start_angle_target);
+            let (angles, viewport, _, _) = arc_state(window);
+            assert_eq!(angles[0], before[0]);
+            assert_ne!(angles[1], before[1]);
+            assert_ne!(angles[2], before[2]);
+            assert!((angles[1] + angles[2] - 270.).abs() < 1e-3);
+            assert_eq!(arc_state(window).3, history + 2);
+            window.dispatch_action(editor::actions::Undo);
+            window.run_until_parked();
+            paint(window);
+            assert_eq!(arc_state(window).0, before);
+            window.dispatch_action(editor::actions::Redo);
+            window.run_until_parked();
+            paint(window);
+            assert_eq!(arc_state(window).0, angles);
+
+            select_arc(window);
+            let radius_handle = viewport.transform_point2(DVec2::new(-10.25, 0.));
+            let radius_target = viewport.transform_point2(DVec2::new(-15.25, 0.));
+            start_drag(
+                window,
+                radius_handle,
+                radius_target,
+                gpui::CursorStyle::ResizeLeftRight,
+            );
+            assert_eq!(arc_state(window).0, angles);
+            release(window, radius_target);
+            let (edited, _, _, after) = arc_state(window);
+            assert!((edited[0] - 15.5).abs() < 1e-3);
+            assert_eq!(&edited[1..], &angles[1..]);
+            assert_eq!(after, history + 3);
+            window.dispatch_action(editor::actions::Undo);
+            window.run_until_parked();
+            paint(window);
+            assert_eq!(arc_state(window).0, angles);
+            window.dispatch_action(editor::actions::Redo);
+            window.run_until_parked();
+            paint(window);
+            assert_eq!(arc_state(window).0, edited);
+            Some(edited)
+        } else {
+            None
+        };
+        let expected = current(window, edited_radius, edited_arc);
         click(window, "GRAPHITE-GDD-CANVAS-BACK");
         click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
         let destination = PathBuf::from("/project/f-shapes-drawing.gdd");
@@ -40584,6 +40865,7 @@ mod tests {
                 &reopened,
                 output.snapping_document.as_deref().expect("rendered shape"),
                 edited_radius,
+                edited_arc,
             ),
             expected,
         );

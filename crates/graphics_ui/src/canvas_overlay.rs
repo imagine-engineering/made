@@ -2,7 +2,7 @@ use std::{collections::VecDeque, sync::Arc};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use gpui::{FillRule, Pixels, Point, RenderImage, Rgba, Window, swap_rgba_pa_to_bgra};
-use graphics_core::formats::gdd::GddCanvasCircleRadiusGuides;
+use graphics_core::formats::gdd::GddCanvasShapeRadiusGuides;
 use graphite_editor::consts::COLOR_OVERLAY_BLUE;
 use graphite_editor::messages::{
     portfolio::document::{
@@ -112,13 +112,17 @@ struct OverlayPath {
 pub(crate) struct CanvasOverlay(Vec<OverlayPath>);
 
 impl CanvasOverlay {
-    pub fn for_circle_radius(guides: GddCanvasCircleRadiusGuides, scale: f64) -> Result<Self> {
+    pub fn append(&mut self, overlay: Self) {
+        self.0.extend(overlay.0);
+    }
+
+    pub fn for_shape_radius(guides: GddCanvasShapeRadiusGuides, scale: f64) -> Result<Self> {
         const MAX_CIRCLE_GUIDE_SEGMENTS: usize = 16_384;
-        let GddCanvasCircleRadiusGuides { center, radii } = guides;
+        let GddCanvasShapeRadiusGuides { center, radii } = guides;
         let radii = radii.into_iter().flatten();
         ensure!(
             center.is_finite() && scale.is_finite() && scale > 0.,
-            "Invalid Graphite Circle guide"
+            "Invalid Graphite shape radius guide"
         );
         ensure!(
             radii
@@ -126,13 +130,16 @@ impl CanvasOverlay {
                 .all(|axes| axes.is_finite() && axes.min_element() >= 0.)
                 && radii.clone().map(DVec2::max_element).sum::<f64>() * std::f64::consts::TAU
                     <= MAX_CIRCLE_GUIDE_SEGMENTS as f64,
-            "Graphite Circle guide exceeds the overlay budget",
+            "Graphite shape radius guide exceeds the overlay budget",
         );
         // The pinned native OverlayContext leaves dashed ellipses empty.
         let aligned = (center * scale).round() / scale;
-        ensure!(aligned.is_finite(), "Invalid Graphite Circle guide origin");
-        let color =
-            Rgba::try_from(COLOR_OVERLAY_BLUE).context("Invalid Graphite Circle guide color")?;
+        ensure!(
+            aligned.is_finite(),
+            "Invalid Graphite shape radius guide origin"
+        );
+        let color = Rgba::try_from(COLOR_OVERLAY_BLUE)
+            .context("Invalid Graphite shape radius guide color")?;
         let style = Stroke::new(1.)
             .with_caps(Cap::Butt)
             .with_dashes(0.5, [4., 4.]);
@@ -144,7 +151,7 @@ impl CanvasOverlay {
             segments += path.elements().len();
             ensure!(
                 segments <= MAX_CIRCLE_GUIDE_SEGMENTS,
-                "Graphite Circle guide exceeds the overlay budget"
+                "Graphite shape radius guide exceeds the overlay budget"
             );
             paths.push(OverlayPath {
                 path,
