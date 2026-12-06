@@ -117,6 +117,8 @@ actions!(
         CloseCanvasPath,
         /// Copies the selected Path geometry to the clipboard.
         CopyCanvasPathPoints,
+        /// Cuts the selected Path geometry to the clipboard.
+        CutCanvasPathPoints,
         /// Deletes selected Path points or handles and repairs the contour.
         DeleteCanvasPathPoints,
         /// Deletes selected Path points and opens the contour there.
@@ -145,6 +147,15 @@ pub(crate) fn init(cx: &mut App) {
         ["ctrl-backspace", "ctrl-delete"]
     };
     cx.bind_keys([
+        gpui::KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-x"
+            } else {
+                "ctrl-x"
+            },
+            CutCanvasPathPoints,
+            Some("GraphiteCanvasPathTool"),
+        ),
         gpui::KeyBinding::new(
             if cfg!(target_os = "macos") {
                 "cmd-c"
@@ -386,6 +397,7 @@ struct PreparedWorkingSnapshot {
 enum CutClipboard {
     Nodes(String),
     Layers(String),
+    CanvasPath(String),
 }
 
 impl GddWorkingCopy {
@@ -1128,6 +1140,7 @@ struct SavedSceneGraphOverlay {
 struct SavedScenePathSelection {
     instance: Arc<()>,
     layer_path: Vec<StorageNodeId>,
+    previous: Vec<graphite_std::vector::misc::ManipulatorPointId>,
     points: Vec<graphite_std::vector::misc::ManipulatorPointId>,
 }
 
@@ -5089,31 +5102,77 @@ impl GraphiteDocumentItem {
         );
     }
 
-    fn copy_scene_path_points(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+    fn copy_scene_path_points(
+        &mut self,
+        cut: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if !self.focus_handle.is_focused(window) {
             return false;
         }
-        let Some(tool) = self
-            .scene_canvas
-            .as_ref()
-            .and_then(|canvas| canvas.path_tool.as_ref())
-            .filter(|tool| {
-                tool.drag.is_none() && tool.selection_press.is_none() && !tool.selected.is_empty()
-            })
-        else {
+        let Some(canvas) = self.scene_canvas.as_ref() else {
+            return false;
+        };
+        let Some(tool) = canvas.path_tool.as_ref().filter(|tool| {
+            tool.drag.is_none() && tool.selection_press.is_none() && !tool.selected.is_empty()
+        }) else {
             return false;
         };
         let Some((archive, document, artwork)) = self.scene_path_context(cx) else {
             return false;
         };
-        match archive.copy_canvas_path_points(document, &artwork, &tool.selected, ARCHIVE_BUDGET) {
-            Ok(clipboard) => {
-                cx.write_to_clipboard(ClipboardItem::new_string(clipboard));
-                self.copy_feedback = None;
+        let clipboard = match archive.copy_canvas_path_points(
+            document,
+            &artwork,
+            &tool.selected,
+            ARCHIVE_BUDGET,
+        ) {
+            Ok(clipboard) => clipboard,
+            Err(error) => {
+                self.copy_feedback = Some((error.to_string().into(), Color::Error));
+                cx.notify();
+                return true;
             }
-            Err(error) => self.copy_feedback = Some((error.to_string().into(), Color::Error)),
+        };
+        if !cut {
+            cx.write_to_clipboard(ClipboardItem::new_string(clipboard));
+            self.copy_feedback = None;
+            cx.notify();
+            return true;
         }
-        cx.notify();
+        let edit = archive.prepare_canvas_path_delete(
+            document,
+            &artwork,
+            &tool.selected,
+            GddCanvasPathDeleteMode::Break,
+        );
+        let model = self.model.read(cx);
+        let Some(archive) = model.gdd_contents().cloned() else {
+            return false;
+        };
+        let revision = model.revision.clone();
+        let path_selection = SavedScenePathSelection {
+            instance: canvas.instance.clone(),
+            layer_path: tool.layer_path.clone(),
+            previous: tool.selected.clone(),
+            points: Vec::new(),
+        };
+        let staged = cx.background_spawn(async move {
+            let contents = archive
+                .edit_canvas_path_in_copy(&edit?, ARCHIVE_BUDGET)
+                .await?;
+            let inspection = contents.graph_inspection().await?;
+            anyhow::Ok(PreparedWorkingSnapshot {
+                contents: Arc::new(contents),
+                inspection,
+                cut_clipboard: Some(CutClipboard::CanvasPath(clipboard)),
+                layer_selection: None,
+                canvas_placement: None,
+                path_selection: Some(path_selection),
+            })
+        });
+        self.install_working_snapshot(revision, staged, window, cx);
         true
     }
 
@@ -10344,6 +10403,7 @@ canvas.resize_armed = !canvas.resize_armed;
         let path_selection = SavedScenePathSelection {
             instance: canvas.instance.clone(),
             layer_path: tool.layer_path.clone(),
+            previous: tool.selected.clone(),
             points: paste.points,
         };
         let staged = cx.background_spawn(async move {
@@ -11227,23 +11287,40 @@ canvas.resize_armed = !canvas.resize_armed;
                         ensure!(
                             item.scene_canvas.as_ref().is_some_and(|canvas|
                                 Arc::ptr_eq(&canvas.instance, &selection.instance)
+                                    && Arc::ptr_eq(&canvas.revision, &expected)
                                     && canvas.path_tool.as_ref().is_some_and(|tool|
-                                        tool.layer_path == selection.layer_path && tool.drag.is_none()
+                                        tool.layer_path == selection.layer_path && tool.selected == selection.previous && tool.drag.is_none()
                                             && tool.selection_press.is_none())),
-                            "The active Graphite Path changed before pasting. Try again.",
+                            "The active Graphite Path changed before applying the edit. Try again.",
                         );
                     }
-                    if let Some(CutClipboard::Layers(text)) = &staged.cut_clipboard {
-                        let model = item.model.read(cx);
-                        ensure!(
-                            Arc::ptr_eq(&model.revision, &expected) && model.working.is_some()
-                                && matches!(&item.node_copy, NodeCopyPanel::Ready(form) if form.active_network.is_none()),
-                            "The Graphite Layers selection changed. Review the current layers and try again."
-                        );
+                    let clipboard_to_verify = match &staged.cut_clipboard {
+                        Some(CutClipboard::Layers(text)) => {
+                            let model = item.model.read(cx);
+                            ensure!(
+                                Arc::ptr_eq(&model.revision, &expected) && model.working.is_some()
+                                    && matches!(&item.node_copy, NodeCopyPanel::Ready(form) if form.active_network.is_none()),
+                                "The Graphite Layers selection changed. Review the current layers and try again."
+                            );
+                            Some((text, "Could not verify the Graphite layers on the clipboard."))
+                        }
+                        Some(CutClipboard::CanvasPath(text)) => {
+                            let model = item.model.read(cx);
+                            ensure!(
+                                Arc::ptr_eq(&model.revision, &expected)
+                                    && model.working.is_some()
+                                    && staged.path_selection.is_some(),
+                                "The Graphite Path selection changed. Review the current Path and try again.",
+                            );
+                            Some((text, "Could not verify the Graphite Path geometry on the clipboard."))
+                        }
+                        _ => None,
+                    };
+                    if let Some((text, error)) = clipboard_to_verify {
                         cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
                         ensure!(
                             cx.read_from_clipboard().and_then(|item| item.text()).as_deref() == Some(text.as_str()),
-                            "Could not verify the Graphite layers on the clipboard."
+                            "{error}"
                         );
                     }
                     item.model.update(cx, |model, cx| {
@@ -11280,6 +11357,9 @@ canvas.resize_armed = !canvas.resize_armed;
                             }
                             Some(CutClipboard::Layers(_)) => {
                                 item.copy_feedback = Some(("Cut Graphite layers.".into(), Color::Success));
+                            }
+                            Some(CutClipboard::CanvasPath(_)) => {
+                                item.copy_feedback = Some(("Cut Graphite Path geometry.".into(), Color::Success));
                             }
                             None => {}
                         }
@@ -15573,7 +15653,14 @@ impl Render for GraphiteDocumentItem {
                 }
             }))
             .on_action(cx.listener(|item, _: &CopyCanvasPathPoints, window, cx| {
-                if item.copy_scene_path_points(window, cx) {
+                if item.copy_scene_path_points(false, window, cx) {
+                    cx.stop_propagation();
+                } else {
+                    cx.propagate();
+                }
+            }))
+            .on_action(cx.listener(|item, _: &CutCanvasPathPoints, window, cx| {
+                if item.copy_scene_path_points(true, window, cx) {
                     cx.stop_propagation();
                 } else {
                     cx.propagate();
@@ -34031,8 +34118,15 @@ mod tests {
         check_native_path_topology_edit(cx, NativePathTopologyTest::Paste).await;
     }
 
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_path_021_2_workspace_cuts_selected_path_geometry(cx: &mut TestAppContext) {
+        check_native_path_topology_edit(cx, NativePathTopologyTest::Cut).await;
+    }
+
     enum NativePathTopologyTest {
         Copy,
+        Cut,
         Paste,
         Slide,
         Transform(ReferencePoint),
@@ -34155,9 +34249,16 @@ mod tests {
                 model.gdd_contents().expect("source archive").history_len(),
             )
         });
+        let cut_key = if cfg!(target_os = "macos") {
+            "cmd-x"
+        } else {
+            "ctrl-x"
+        };
         if matches!(
             edit,
-            NativePathTopologyTest::Copy | NativePathTopologyTest::Paste
+            NativePathTopologyTest::Copy
+                | NativePathTopologyTest::Paste
+                | NativePathTopologyTest::Cut
         ) {
             use graphite_editor::messages::clipboard::utility_types::ClipboardItem as SourceClipboardItem;
 
@@ -34170,6 +34271,9 @@ mod tests {
                 cx.write_to_clipboard(ClipboardItem::new_string("existing clipboard".into()))
             });
             window.simulate_keystrokes(key);
+            if matches!(edit, NativePathTopologyTest::Cut) {
+                window.simulate_keystrokes(cut_key);
+            }
             item.read_with(window, |_, cx| {
                 assert_eq!(
                     cx.read_from_clipboard()
@@ -34255,7 +34359,44 @@ mod tests {
             NativePathTopologyTest::Nudge => 2,
             _ => 1,
         };
-        let edited = if matches!(edit, NativePathTopologyTest::Paste) {
+        let edited = if matches!(edit, NativePathTopologyTest::Cut) {
+            let clipboard = item.read_with(window, |_, cx| {
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .expect("copied Path geometry")
+            });
+            window.update(|_, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string("old clipboard".into()))
+            });
+            window.simulate_keystrokes(cut_key);
+            window.run_until_parked();
+            paint(window);
+            let cut = saved_vector(window);
+            assert!(!cut.point_domain.ids().contains(endpoint));
+            assert!(!cut.point_domain.ids().contains(joining));
+            for (id, segment, start, end) in before.segment_iter() {
+                if [start, end].contains(endpoint) || [start, end].contains(joining) {
+                    assert!(!cut.segment_domain.ids().contains(&id));
+                } else {
+                    assert_eq!(cut.segment_points_from_id(id), Some((start, end, segment)));
+                }
+            }
+            item.read_with(window, |item, cx| {
+                let tool = item
+                    .scene_canvas
+                    .as_ref()
+                    .and_then(|canvas| canvas.path_tool.as_ref())
+                    .expect("Path tool");
+                assert!(tool.selected.is_empty());
+                assert_eq!(
+                    cx.read_from_clipboard()
+                        .and_then(|item| item.text())
+                        .as_deref(),
+                    Some(clipboard.as_str())
+                );
+            });
+            cut
+        } else if matches!(edit, NativePathTopologyTest::Paste) {
             use graphite_editor::messages::clipboard::utility_types::ClipboardItem as SourceClipboardItem;
 
             let key = if cfg!(target_os = "macos") {
