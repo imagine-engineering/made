@@ -1276,6 +1276,20 @@ impl DrawingOption {
     }
 }
 
+struct SavedShapeTypeMenu<Choice: 'static> {
+    choices: &'static [(Choice, &'static str)],
+    label: &'static str,
+    copy_label: &'static str,
+    selector: &'static str,
+    id: &'static str,
+    change: fn(Choice) -> NodeCopyChange,
+}
+
+const SPIRAL_TYPE_CHOICES: [(ShapeSpiralType, &str); 2] = [
+    (ShapeSpiralType::Archimedean, "Archimedean"),
+    (ShapeSpiralType::Logarithmic, "Logarithmic"),
+];
+
 const ARC_TYPE_CHOICES: [(ShapeArcType, &str); 3] = [
     (ShapeArcType::Open, "Open"),
     (ShapeArcType::Closed, "Closed"),
@@ -2747,6 +2761,7 @@ enum NodeCopyChange {
     ArtworkFill(Option<graphite_core_types::Color>),
     ShapeParameter(GddShapeParameter, f64),
     ArcType(ShapeArcType),
+    SpiralType(ShapeSpiralType),
     ShapeEndpoint(DVec2),
     RectangleCorners(GddRectangleCornerChange),
     EllipseRadiusSource(GddEllipseAxis, Option<Box<GddGraphNode>>),
@@ -2853,6 +2868,9 @@ impl NodeCopyChange {
             }
             Self::ArcType(arc_type) => {
                 Box::pin(archive.set_arc_type_in_copy(node, arc_type, ARCHIVE_BUDGET))
+            }
+            Self::SpiralType(spiral_type) => {
+                Box::pin(archive.set_spiral_type_in_copy(node, spiral_type, ARCHIVE_BUDGET))
             }
             Self::EllipseRadiusSource(axis, source) => Box::pin(async move {
                 archive
@@ -6040,10 +6058,7 @@ impl GraphiteDocumentItem {
     ) -> gpui::Div {
         let item = cx.weak_entity();
         let menu = ContextMenu::build(window, cx, |mut menu, _, _| {
-            for (spiral_type, label) in [
-                (ShapeSpiralType::Archimedean, "Archimedean"),
-                (ShapeSpiralType::Logarithmic, "Logarithmic"),
-            ] {
+            for (spiral_type, label) in SPIRAL_TYPE_CHOICES {
                 let item = item.clone();
                 let instance = canvas.instance.clone();
                 let revision = canvas.revision.clone();
@@ -15657,32 +15672,34 @@ canvas.resize_armed = !canvas.resize_armed;
         )
     }
 
-    fn render_saved_arc_type(
+    fn render_saved_shape_type<Choice: Copy + PartialEq + 'static>(
         &self,
         node: &GddGraphNode,
-        current: ShapeArcType,
+        current: Choice,
+        options: SavedShapeTypeMenu<Choice>,
         working: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let item = cx.weak_entity();
         let revision = self.model.read(cx).revision.clone();
-        let current_label = ARC_TYPE_CHOICES
+        let current_label = options
+            .choices
             .iter()
             .find_map(|(choice, label)| (*choice == current).then_some(*label))
-            .unwrap_or("Arc Type");
+            .unwrap_or(options.label);
         let menu = ContextMenu::build(window, cx, |mut menu, _, _| {
-            for (arc_type, label) in ARC_TYPE_CHOICES {
+            for &(choice, label) in options.choices {
                 let item = item.clone();
                 let revision = revision.clone();
                 let address = node.storage_id();
                 menu = menu.toggleable_entry(
                     label,
-                    current == arc_type,
+                    current == choice,
                     IconPosition::Start,
                     None,
                     move |window, cx| {
-                        if current == arc_type {
+                        if current == choice {
                             return;
                         }
                         if let Err(error) = item.update(cx, |item, cx| {
@@ -15701,14 +15718,15 @@ canvas.resize_armed = !canvas.resize_armed;
                             item.apply_graph_edit(
                                 GraphiteCopy::EditNode {
                                     node: Box::new(node.clone()),
-                                    change: NodeCopyChange::ArcType(arc_type),
+                                    change: (options.change)(choice),
                                 },
                                 window,
                                 cx,
                             );
                         }) {
                             log::debug!(
-                                "Graphite Inspector closed before editing Arc Type: {error:#}"
+                                "Graphite Inspector closed before editing {}: {error:#}",
+                                options.label
                             );
                         }
                     },
@@ -15716,21 +15734,19 @@ canvas.resize_armed = !canvas.resize_armed;
             }
             menu
         });
-        div()
-            .debug_selector(|| "GRAPHITE-GDD-SAVED-ARC-TYPE".into())
-            .child(
-                DropdownMenu::new(
-                    "graphite-gdd-saved-arc-type",
-                    if working {
-                        current_label
-                    } else {
-                        "Save Arc Type in a Copy"
-                    },
-                    menu,
-                )
-                .disabled(self.copy_task.is_some())
-                .aria_label("Arc Type"),
+        div().debug_selector(move || options.selector.into()).child(
+            DropdownMenu::new(
+                options.id,
+                if working {
+                    current_label
+                } else {
+                    options.copy_label
+                },
+                menu,
             )
+            .disabled(self.copy_task.is_some())
+            .aria_label(options.label),
+        )
     }
 
     fn render_shape_parameters(
@@ -18608,7 +18624,32 @@ canvas.resize_armed = !canvas.resize_armed;
                                         }))))
                             })
                             .when_some(selected.arc_type(), |panel, arc_type| {
-                                panel.child(self.render_saved_arc_type(selected, arc_type, working, window, cx))
+                                panel.child(self.render_saved_shape_type(
+                                    selected, arc_type,
+                                    SavedShapeTypeMenu {
+                                        choices: &ARC_TYPE_CHOICES,
+                                        label: "Arc Type",
+                                        copy_label: "Save Arc Type in a Copy",
+                                        selector: "GRAPHITE-GDD-SAVED-ARC-TYPE",
+                                        id: "graphite-gdd-saved-arc-type",
+                                        change: NodeCopyChange::ArcType,
+                                    },
+                                    working, window, cx,
+                                ))
+                            })
+                            .when_some(selected.spiral_type(), |panel, spiral_type| {
+                                panel.child(self.render_saved_shape_type(
+                                    selected, spiral_type,
+                                    SavedShapeTypeMenu {
+                                        choices: &SPIRAL_TYPE_CHOICES,
+                                        label: "Spiral Type",
+                                        copy_label: "Save Spiral Type in a Copy",
+                                        selector: "GRAPHITE-GDD-SAVED-SPIRAL-TYPE",
+                                        id: "graphite-gdd-saved-spiral-type",
+                                        change: NodeCopyChange::SpiralType,
+                                    },
+                                    working, window, cx,
+                                ))
                             })
                             .when_some(selected.rectangle_corners().filter(|_| working), |panel, corners| {
                                 panel.child(self.render_rectangle_corners(form, corners, cx))
@@ -19174,6 +19215,7 @@ canvas.resize_armed = !canvas.resize_armed;
                             | NodeCopyChange::ArtboardBackground(_)
                             | NodeCopyChange::ShapeParameter(_, _)
                             | NodeCopyChange::ArcType(_)
+                            | NodeCopyChange::SpiralType(_)
                             | NodeCopyChange::ShapeEndpoint(_)
                             | NodeCopyChange::RectangleCorners(_)
                             | NodeCopyChange::EllipseRadiusSource(_, _),
@@ -48376,6 +48418,57 @@ mod tests {
         assert_eq!(state(window), outer_edit);
         assert_eq!(outer_radius(window), (Some(-48.25), outer_exposed));
 
+        let spiral_type = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, _| {
+                let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                    panic!("ready Spiral Inspector");
+                };
+                let node = form.selected_node().expect("selected Spiral");
+                let port = node
+                    .input_ports()
+                    .iter()
+                    .find(|port| port.index == spiral::SpiralTypeInput::INDEX)
+                    .expect("pinned Spiral Type connector");
+                assert!(port.source.is_none());
+                (node.spiral_type(), port.exposed)
+            })
+        };
+        let set_logarithmic = |window: &mut gpui::VisualTestContext| {
+            click(window, "GRAPHITE-GDD-SAVED-SPIRAL-TYPE");
+            click(window, "MENU_ITEM-Logarithmic");
+        };
+        let (initial_type, type_exposed) = spiral_type(window);
+        assert_eq!(initial_type, Some(ShapeSpiralType::Archimedean));
+        set_logarithmic(window);
+        assert_eq!(state(window), outer_edit);
+        assert_eq!(spiral_type(window), (initial_type, type_exposed));
+        item.read_with(window, |item, _| assert!(item.copy_feedback.is_some()));
+
+        set_outer(window, "46.5");
+        history += 1;
+        assert_eq!(outer_radius(window), (Some(46.5), outer_exposed));
+        set_logarithmic(window);
+        history += 1;
+        let type_edit = (previous, identity, exposed, history, false);
+        assert_eq!(state(window), type_edit);
+        assert_eq!(
+            spiral_type(window),
+            (Some(ShapeSpiralType::Logarithmic), type_exposed)
+        );
+        assert_eq!(outer_radius(window), (Some(46.5), outer_exposed));
+        assert_eq!(inner_radius(window), (Some(4.25), inner_exposed));
+        assert_eq!(start_angle(window), (Some(-400.5), start_exposed));
+        assert_eq!(angular_resolution(window), edited_resolution);
+        click(window, "GRAPHITE-GDD-UNDO");
+        assert_eq!(state(window), (previous, identity, exposed, history, true));
+        assert_eq!(spiral_type(window), (initial_type, type_exposed));
+        click(window, "GRAPHITE-GDD-REDO");
+        assert_eq!(state(window), type_edit);
+        assert_eq!(
+            spiral_type(window),
+            (Some(ShapeSpiralType::Logarithmic), type_exposed)
+        );
+
         let destination = PathBuf::from("/project/saved-spiral-turns.gdd");
         click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
         window.simulate_new_path_selection(|_| Some(destination.clone()));
@@ -48396,7 +48489,8 @@ mod tests {
         assert_eq!(node.spiral_angular_resolution(), Some(45.5));
         assert_eq!(node.spiral_start_angle(), Some(-400.5));
         assert_eq!(node.spiral_inner_radius(), Some(4.25));
-        assert_eq!(node.spiral_outer_radius(), Some(-48.25));
+        assert_eq!(node.spiral_outer_radius(), Some(46.5));
+        assert_eq!(node.spiral_type(), Some(ShapeSpiralType::Logarithmic));
         assert_eq!(
             read_graphite_folder(filesystem.as_ref(), &source)
                 .await

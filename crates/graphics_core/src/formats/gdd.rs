@@ -589,6 +589,10 @@ pub enum GddArchiveError {
     InvalidSpiralStartAngle,
     #[error("The Spiral Start Angle did not change")]
     UnchangedSpiralStartAngle,
+    #[error("This Spiral does not have an editable literal type")]
+    UnsupportedSpiralType,
+    #[error("The saved Spiral radii and angles do not produce finite geometry for this type")]
+    InvalidSpiralType,
     #[error("This Arrow does not have editable literal dimensions")]
     UnsupportedArrowDimension,
     #[error("Enter a nonnegative Arrow dimension that can be rendered")]
@@ -3806,6 +3810,7 @@ enum SavedGraphicProfile {
         angular_resolution: f64,
         start_angle: f64,
         inner_radius: f64,
+        spiral_type: SpiralType,
     },
     Grid,
     Arrow {
@@ -5404,6 +5409,13 @@ impl GddGraphNode {
     pub fn arrow_dimensions(&self) -> Option<[f64; 3]> {
         match self.graphic_profile? {
             SavedGraphicProfile::Arrow { dimensions, .. } => Some(dimensions),
+            _ => None,
+        }
+    }
+
+    pub fn spiral_type(&self) -> Option<SpiralType> {
+        match self.graphic_profile? {
+            SavedGraphicProfile::Spiral { spiral_type, .. } => Some(spiral_type),
             _ => None,
         }
     }
@@ -16250,6 +16262,62 @@ impl InspectedGddV1 {
         Ok(copy)
     }
 
+    pub async fn set_spiral_type_in_copy(
+        &self,
+        node: &GddGraphNode,
+        spiral_type: SpiralType,
+        budget: GddArchiveBudget,
+    ) -> Result<Self, GddArchiveError> {
+        self.check_node_edit_target(node)?;
+        let previous = node
+            .spiral_type()
+            .ok_or(GddArchiveError::UnsupportedSpiralType)?;
+        if previous == spiral_type {
+            return Err(GddArchiveError::UnchangedGraphInput);
+        }
+        let path = node.network_path.as_slice();
+        let mut interface = self.runtime_graph().await?.into_interface()?;
+        let (
+            mut expected,
+            SavedGraphicProfile::Spiral {
+                spiral_type: stored,
+                ..
+            },
+        ) = interface
+            .document_node(&node.local_id, path)
+            .and_then(checked_saved_graphic_node)
+            .ok_or(GddArchiveError::UnsupportedSpiralType)?
+        else {
+            return Err(GddArchiveError::UnsupportedSpiralType);
+        };
+        if stored != previous {
+            return Err(GddArchiveError::UnsupportedSpiralType);
+        }
+        let index = spiral::SpiralTypeInput::INDEX;
+        let input = expected
+            .inputs
+            .get_mut(index)
+            .ok_or(GddArchiveError::UnsupportedSpiralType)?;
+        let updated = NodeInput::value(TaggedValue::SpiralType(spiral_type), input.is_exposed());
+        *input = updated.clone();
+        if checked_saved_graphic_node(&expected).is_none() {
+            return Err(GddArchiveError::InvalidSpiralType);
+        }
+        let connector = InputConnector::node_at_index(node.local_id, index);
+        interface.set_input(&connector, updated, path);
+        if interface.document_node(&node.local_id, path) != Some(&expected) {
+            return Err(GddArchiveError::IncompleteGraphNodeEdit);
+        }
+        let copy = self
+            .finish_graph_input(node, interface, index, None, budget)
+            .await?;
+        let restored = copy.runtime_graph().await?.into_interface()?;
+        if restored.document_node(&node.local_id, path) != Some(&expected) {
+            return Err(GddArchiveError::IncompleteGraphNodeEdit);
+        }
+        Ok(copy)
+    }
+
     pub async fn set_arc_type_in_copy(
         &self,
         node: &GddGraphNode,
@@ -21676,6 +21744,7 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
                     angular_resolution: *angle_step,
                     start_angle: *start,
                     inner_radius: *inner,
+                    spiral_type: *spiral_mode,
                 },
             )
         }
