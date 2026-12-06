@@ -73,11 +73,11 @@ use graphite_editor::{
         },
         tool::{
             common_functionality::{
-                pivot::PivotGizmo, shape_editor::ShapeState,
+                pivot::PivotGizmo, shape_editor::ShapeState, stroke_options::StrokeOptionsUpdate,
                 utility_functions::closest_open_path_endpoint,
             },
             tool_messages::{
-                freehand_tool::{FreehandTool, FreehandToolMessage},
+                freehand_tool::{FreehandOptionsUpdate, FreehandTool, FreehandToolMessage},
                 path_tool::{PathOptionsUpdate, PathOverlayMode, PathTool},
                 pen_tool::PenTool,
             },
@@ -359,6 +359,8 @@ pub enum GddArchiveError {
     UnsupportedCanvasPathInsertion,
     #[error("Draw inside an editable Artboard or at an open endpoint on the selected Path.")]
     UnsupportedCanvasDrawingGesture,
+    #[error("Enter a valid nonnegative Freehand stroke weight.")]
+    InvalidFreehandStrokeWeight,
     #[error("The source Graphite Path tool could not initialize its native environment.")]
     SourcePathToolUnavailable,
     #[error("This Graphite Path point movement would produce invalid geometry.")]
@@ -991,6 +993,8 @@ pub enum GddCanvasPathDrawingTool {
     Pen,
     Freehand,
 }
+
+pub const MAX_FREEHAND_STROKE_WEIGHT: f64 = (1_u64 << f64::MANTISSA_DIGITS) as f64;
 
 enum SourcePathDrawingTool {
     Pen(Box<PenTool>),
@@ -8100,6 +8104,7 @@ impl InspectedGddV1 {
         selection: Option<&GddCanvasArtworkHit>,
         (viewport_size, viewport_scale): (DVec2, f64),
         tool: GddCanvasPathDrawingTool,
+        freehand_weight: Option<f64>,
         pointer: GddCanvasPathPointer,
     ) -> Result<GddCanvasPathDrawingGesture, GddArchiveError> {
         if !pointer.position.is_finite()
@@ -8154,9 +8159,7 @@ impl InspectedGddV1 {
             .network_interface
             .selected_nodes_mut(&[])
             .ok_or(GddArchiveError::UnsupportedCanvasDrawingGesture)?
-            .set_selected_nodes(selected.iter().map(|layer| layer.to_node()).collect());
-        let mut shape = ShapeState::default();
-        shape.set_selected_layers(selected);
+            .set_selected_nodes(Vec::new());
         let mut viewport = ViewportMessageHandler::default();
         viewport.process_message(
             ViewportMessage::Update {
@@ -8193,8 +8196,31 @@ impl InspectedGddV1 {
             input: InputPreprocessorMessageHandler::default(),
             viewport,
             tool,
-            shape,
+            shape: ShapeState::default(),
         };
+        if !gesture.is_pen()
+            && let Some(weight) = freehand_weight
+        {
+            if !(0. ..=MAX_FREEHAND_STROKE_WEIGHT).contains(&weight) {
+                return Err(GddArchiveError::InvalidFreehandStrokeWeight);
+            }
+            // Apply the drawing default before exposing the selected layer to the tool.
+            gesture.dispatch(
+                ToolMessage::Freehand(FreehandToolMessage::UpdateOptions {
+                    options: FreehandOptionsUpdate::StrokeOption(StrokeOptionsUpdate::LineWeight(
+                        weight,
+                    )),
+                }),
+                pointer,
+            )?;
+        }
+        gesture
+            .document
+            .network_interface
+            .selected_nodes_mut(&[])
+            .ok_or(GddArchiveError::UnsupportedCanvasDrawingGesture)?
+            .set_selected_nodes(selected.iter().map(|layer| layer.to_node()).collect());
+        gesture.shape.set_selected_layers(selected);
         gesture.dispatch(working_color, pointer)?;
         gesture.press(pointer)?;
         Ok(gesture)
