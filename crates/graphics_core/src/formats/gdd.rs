@@ -112,6 +112,7 @@ use graphite_editor::{
             ClipboardItem, ClipboardLayer, ClipboardResource, ClipboardVectorEntry, ResourceData,
         },
         portfolio::document::overlays::utility_types::OverlayContext,
+        portfolio::fonts::utility_types::{FontCatalog, FontCatalogFamily, FontCatalogStyle},
         prelude::NavigationMessageHandler,
         tool::common_functionality::graph_modification_utils::{
             get_blend_mode, get_clip_mode, get_fill, get_fill_id, get_opacity,
@@ -452,6 +453,8 @@ pub enum GddArchiveError {
     InvalidGradientStopCount(usize),
     #[error("Enter a finite artwork font size of at least 1 px.")]
     InvalidArtworkFontSize,
+    #[error("The Graphite font catalog is invalid or exceeds its size limit.")]
+    InvalidArtworkFontCatalog,
     #[error("Enter finite artwork bounds of at least 1 px, or leave them empty.")]
     InvalidArtworkTextBounds,
     #[error("The selected Graphite Text frame cannot be resized.")]
@@ -4787,6 +4790,12 @@ impl GddArtboardCanvasPick {
 }
 
 #[derive(Clone, Copy)]
+enum ArtworkTextPreviewFont<'a> {
+    Saved(Option<ResourceId>),
+    Acquired(ResourceId, &'a Resource),
+}
+
+#[derive(Clone, Copy)]
 enum DocumentCanvasDraft<'a> {
     Move(&'a GddGraphNode, DVec2),
     Resize(
@@ -4794,7 +4803,11 @@ enum DocumentCanvasDraft<'a> {
         &'a GddArtboardCanvasPick,
         GddArtboardGeometry,
     ),
-    ArtworkText(&'a GddGraphNode, Option<ResourceId>, Option<&'a str>),
+    ArtworkText(
+        &'a GddGraphNode,
+        ArtworkTextPreviewFont<'a>,
+        Option<&'a str>,
+    ),
     BrushStroke(&'a GddGraphNode, &'a Stroke),
     PathAnchor(&'a GddGraphNode, &'a GddCanvasPathAnchor, DVec2),
     PathHandle(&'a GddGraphNode, &'a GddCanvasPathHandleEdit),
@@ -5682,6 +5695,117 @@ pub enum GddArtworkFont {
         authored: Option<Font>,
         embedded: bool,
     },
+}
+
+pub const GRAPHITE_FONT_CATALOG_URL: &str = "https://api.graphite.art/font-list";
+const GRAPHITE_FONT_DOWNLOAD_ROOT: &str = "https://fonts.gstatic.com/s/";
+pub const GRAPHITE_FONT_CATALOG_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(serde::Deserialize)]
+struct GraphiteFontCatalogResponse {
+    items: Vec<GraphiteFontCatalogItem>,
+}
+
+#[derive(serde::Deserialize)]
+struct GraphiteFontCatalogItem {
+    family: String,
+    variants: Vec<String>,
+    files: BTreeMap<String, String>,
+}
+
+pub fn read_graphite_font_catalog(bytes: &[u8]) -> Result<FontCatalog, GddArchiveError> {
+    if bytes.len() > GRAPHITE_FONT_CATALOG_BYTES {
+        return Err(GddArchiveError::InvalidArtworkFontCatalog);
+    }
+    let response: GraphiteFontCatalogResponse =
+        serde_json::from_slice(bytes).map_err(|_| GddArchiveError::InvalidArtworkFontCatalog)?;
+    let mut names = BTreeSet::new();
+    let mut families = Vec::new();
+    for entry in response.items {
+        if entry.family.trim().is_empty() || !names.insert(entry.family.clone()) {
+            continue;
+        }
+        let mut styles = Vec::new();
+        for variant in entry.variants {
+            let Some(url) = entry.files.get(&variant) else {
+                continue;
+            };
+            let weight = variant
+                .chars()
+                .take_while(|character| character.is_ascii_digit())
+                .collect::<String>()
+                .parse::<u32>()
+                .unwrap_or(400);
+            let italic = variant.ends_with("italic");
+            let url = url.replacen("http://", "https://", 1);
+            if (1..=1000).contains(&weight) && trusted_graphite_font_url(&url) {
+                styles.push(FontCatalogStyle {
+                    weight,
+                    italic,
+                    url,
+                });
+            }
+        }
+        if !styles.is_empty() {
+            families.push(FontCatalogFamily {
+                name: entry.family,
+                styles,
+            });
+        }
+    }
+    if families.is_empty() {
+        return Err(GddArchiveError::InvalidArtworkFontCatalog);
+    }
+    Ok(FontCatalog::from(families))
+}
+
+fn trusted_graphite_font_url(url: &str) -> bool {
+    url.strip_prefix(GRAPHITE_FONT_DOWNLOAD_ROOT)
+        .is_some_and(|path| {
+            !path.is_empty()
+                && path.split('/').all(|part| {
+                    !part.is_empty()
+                        && part.bytes().all(|character| {
+                            character.is_ascii_alphanumeric()
+                                || matches!(character, b'.' | b'_' | b'-')
+                        })
+                        && !matches!(part, "." | "..")
+                })
+        })
+}
+
+#[derive(Clone)]
+pub struct GddCatalogArtworkFont {
+    font: Font,
+    resource: Resource,
+}
+
+impl GddCatalogArtworkFont {
+    pub fn new(
+        font: Font,
+        bytes: Arc<[u8]>,
+        budget: GddArchiveBudget,
+    ) -> Result<Self, GddArchiveError> {
+        if bytes.len() as u64 > budget.max_entry_bytes {
+            return Err(GddArchiveError::GraphLayerPreviewBudget);
+        }
+        let resource = Resource::new(bytes);
+        validate_artwork_text_layout(
+            "Aa",
+            GddArtworkTextLayout {
+                size: 24.,
+                max_width: None,
+                max_height: None,
+                alignment: TextAlign::AlignLeft,
+            },
+            &resource,
+        )?;
+        Ok(Self { font, resource })
+    }
+
+    pub fn font(&self) -> &Font {
+        &self.font
+    }
 }
 
 enum SavedColorInput {
@@ -9979,6 +10103,46 @@ impl InspectedGddV1 {
         resolution: UVec2,
         budget: CpuSvgEvaluationBudget,
     ) -> Result<RenderOutput, GddArchiveError> {
+        self.render_artwork_text_draft_svg(
+            node,
+            ArtworkTextPreviewFont::Saved(font),
+            draft_text,
+            resolution,
+            budget,
+        )
+        .await
+    }
+
+    pub async fn render_artwork_catalog_font_preview_svg(
+        &self,
+        node: &GddGraphNode,
+        font: &GddCatalogArtworkFont,
+        draft_text: Option<&str>,
+        resolution: UVec2,
+        budget: CpuSvgEvaluationBudget,
+    ) -> Result<RenderOutput, GddArchiveError> {
+        let id = ResourceId::new();
+        if self.document.registry().resources.contains_key(&id) {
+            return Err(GddArchiveError::IncompleteGraphNodeEdit);
+        }
+        self.render_artwork_text_draft_svg(
+            node,
+            ArtworkTextPreviewFont::Acquired(id, &font.resource),
+            draft_text,
+            resolution,
+            budget,
+        )
+        .await
+    }
+
+    async fn render_artwork_text_draft_svg(
+        &self,
+        node: &GddGraphNode,
+        font: ArtworkTextPreviewFont<'_>,
+        draft_text: Option<&str>,
+        resolution: UVec2,
+        budget: CpuSvgEvaluationBudget,
+    ) -> Result<RenderOutput, GddArchiveError> {
         self.check_node_edit_target(node)?;
         if !matches!(node.graphic_profile, Some(SavedGraphicProfile::Text)) {
             return Err(GddArchiveError::UnsupportedGraphArtworkText);
@@ -10319,7 +10483,11 @@ impl InspectedGddV1 {
                 .inputs
                 .get_mut(artwork_text::FontInput::INDEX)
                 .ok_or(GddArchiveError::UnsupportedArtworkFontPreview)?;
-            *font_input = saved_artwork_font_input(font)?;
+            let id = match font {
+                ArtworkTextPreviewFont::Saved(id) => id,
+                ArtworkTextPreviewFont::Acquired(id, _) => Some(id),
+            };
+            *font_input = saved_artwork_font_input(id)?;
             if let Some(draft_text) = draft_text {
                 let text_input = text
                     .inputs
@@ -10340,7 +10508,19 @@ impl InspectedGddV1 {
                 .get_mut(brush_strokes::StrokesInput::INDEX)
                 .ok_or(GddArchiveError::UnsupportedBrushStrokeInput)? = input;
         }
-        let resources = self.saved_graph_resources(&detached, target.budget.max_viewport_pixels)?;
+        let preview_font = match draft {
+            Some(DocumentCanvasDraft::ArtworkText(
+                _,
+                ArtworkTextPreviewFont::Acquired(id, resource),
+                _,
+            )) => Some((id, resource)),
+            _ => None,
+        };
+        let resources = self.saved_graph_resources_with_font(
+            &detached,
+            target.budget.max_viewport_pixels,
+            preview_font,
+        )?;
         let saved = detached
             .nodes
             .get(&root)
@@ -14076,8 +14256,20 @@ impl InspectedGddV1 {
         detached: &NodeNetwork,
         max_image_pixels: u32,
     ) -> Result<SavedGraphResources, GddArchiveError> {
+        self.saved_graph_resources_with_font(detached, max_image_pixels, None)
+    }
+
+    fn saved_graph_resources_with_font(
+        &self,
+        detached: &NodeNetwork,
+        max_image_pixels: u32,
+        preview_font: Option<(ResourceId, &Resource)>,
+    ) -> Result<SavedGraphResources, GddArchiveError> {
         collect_saved_graph_resources(detached, max_image_pixels, |id, kind| match kind {
-            SavedGraphResourceKind::Font => self.load_saved_artwork_font(id),
+            SavedGraphResourceKind::Font => match preview_font {
+                Some((preview, resource)) if preview == id => Ok(resource.clone()),
+                _ => self.load_saved_artwork_font(id),
+            },
             SavedGraphResourceKind::Image => {
                 let hash = self
                     .document
@@ -15853,6 +16045,64 @@ impl InspectedGddV1 {
         font_resource: Option<ResourceId>,
         budget: GddArchiveBudget,
     ) -> Result<Self, GddArchiveError> {
+        self.set_graph_artwork_text_with_font_in_copy(
+            node,
+            text,
+            layout,
+            font_resource,
+            None,
+            budget,
+        )
+        .await
+    }
+
+    pub async fn set_graph_artwork_text_layout_and_catalog_font_in_copy(
+        &self,
+        node: &GddGraphNode,
+        text: String,
+        layout: GddArtworkTextLayout,
+        font: GddCatalogArtworkFont,
+        budget: GddArchiveBudget,
+    ) -> Result<Self, GddArchiveError> {
+        let existing = self
+            .embedded_artwork_fonts()
+            .into_iter()
+            .find_map(|(id, authored)| (authored == font.font).then_some(id));
+        if let Some(existing) = existing {
+            return self
+                .set_graph_artwork_text_layout_and_font_in_copy(
+                    node,
+                    text,
+                    layout,
+                    Some(existing),
+                    budget,
+                )
+                .await;
+        }
+        let id = ResourceId::new();
+        if self.document.registry().resources.contains_key(&id) {
+            return Err(GddArchiveError::IncompleteGraphNodeEdit);
+        }
+        self.set_graph_artwork_text_with_font_in_copy(
+            node,
+            text,
+            layout,
+            Some(id),
+            Some(font),
+            budget,
+        )
+        .await
+    }
+
+    async fn set_graph_artwork_text_with_font_in_copy(
+        &self,
+        node: &GddGraphNode,
+        text: String,
+        layout: GddArtworkTextLayout,
+        font_resource: Option<ResourceId>,
+        acquired_font: Option<GddCatalogArtworkFont>,
+        budget: GddArchiveBudget,
+    ) -> Result<Self, GddArchiveError> {
         self.check_node_edit_target(node)?;
         if !matches!(node.graphic_profile, Some(SavedGraphicProfile::Text)) {
             return Err(GddArchiveError::UnsupportedGraphArtworkText);
@@ -15870,9 +16120,11 @@ impl InspectedGddV1 {
         {
             return Err(GddArchiveError::InvalidArtworkTextBounds);
         }
-        let font = match font_resource {
-            Some(id) => self.load_saved_artwork_font(id)?,
-            None => graphite_std::text::FALLBACK_FONT_RESOURCE.clone(),
+        let font = match (&acquired_font, font_resource) {
+            (Some(font), Some(_)) => font.resource.clone(),
+            (None, Some(id)) => self.load_saved_artwork_font(id)?,
+            (None, None) => graphite_std::text::FALLBACK_FONT_RESOURCE.clone(),
+            (Some(_), None) => return Err(GddArchiveError::IncompleteGraphNodeEdit),
         };
         validate_artwork_text_layout(&text, layout, &font)?;
         let mut interface = self.runtime_graph().await?.into_interface()?;
@@ -15930,15 +16182,55 @@ impl InspectedGddV1 {
         if edits.is_empty() {
             return Err(GddArchiveError::UnchangedGraphInput);
         }
-        let (owner, staged) = self.fork_working_copy(&budget).await?;
-        let batch = prepare_graph_node_edit(&owner, &interface, &edits)?;
-        if batch.ops.len() != edits.len()
-            || batch.ops.iter().any(|edit| {
-                !matches!(edit, RegistryDelta::ChangeNodeInput { id, index, .. }
-                    if *id == node.storage_id && usize::try_from(*index).ok()
-                        .is_some_and(|index| changed_indices.remove(&index)))
-            })
-        {
+        let (owner, mut staged) = self.fork_working_copy(&budget).await?;
+        let added = font_resource.zip(acquired_font.as_ref());
+        let batch = if let Some((id, font)) = added {
+            let mut resources = owner
+                .registry()
+                .to_resource_registry()
+                .map_err(GddArchiveError::RuntimeRegistry)?;
+            let bytes = collect_layer_clipboard_resources(
+                &mut resources,
+                vec![ClipboardResource {
+                    id,
+                    hash: Some(font.resource.hash()),
+                    sources: vec![
+                        DataSource::Embedded,
+                        DataSource::Font {
+                            family: font.font.font_family.clone(),
+                            style: Some(font.font.font_style.clone()),
+                        },
+                    ],
+                    data: Some(ResourceData(font.resource.as_ref().to_vec())),
+                }],
+            )?;
+            staged.store_declarations(&bytes, &budget)?;
+            construct_batch(
+                &edits,
+                owner.registry(),
+                &resources,
+                &StorageMetadataView::new(&interface),
+                owner.session().peer(),
+            )
+            .map_err(GddArchiveError::GraphNodePreparation)?
+        } else {
+            prepare_graph_node_edit(&owner, &interface, &edits)?
+        };
+        let mut expected_resource = added.map(|(id, _)| id);
+        for edit in &batch.ops {
+            match edit {
+                RegistryDelta::ChangeNodeInput { id, index, .. }
+                    if *id == node.storage_id
+                        && usize::try_from(*index)
+                            .ok()
+                            .is_some_and(|index| changed_indices.remove(&index)) => {}
+                RegistryDelta::AddResource { id, .. } if Some(*id) == expected_resource => {
+                    expected_resource = None;
+                }
+                _ => return Err(GddArchiveError::IncompleteGraphNodeEdit),
+            }
+        }
+        if !changed_indices.is_empty() || expected_resource.is_some() {
             return Err(GddArchiveError::IncompleteGraphNodeEdit);
         }
         let copy = finish_graph_node_edit(owner, staged, batch, &budget).await?;
@@ -15946,6 +16238,15 @@ impl InspectedGddV1 {
         if inputs.iter().any(|(_, connector, input)| {
             actual.input_from_connector(connector, path) != Some(input)
         }) {
+            return Err(GddArchiveError::IncompleteGraphNodeEdit);
+        }
+        if let Some((id, font)) = added
+            && (copy.load_saved_artwork_font(id)?.as_ref() != font.resource.as_ref()
+                || !copy
+                    .embedded_artwork_fonts()
+                    .iter()
+                    .any(|(stored, authored)| *stored == id && *authored == font.font))
+        {
             return Err(GddArchiveError::IncompleteGraphNodeEdit);
         }
         Ok(copy)

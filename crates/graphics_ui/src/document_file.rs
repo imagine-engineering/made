@@ -20,6 +20,10 @@ use graphics_core::evaluate::{
     BasicBrushStyle, CanvasGpuError, CanvasGpuRenderer, CpuSvgEvaluationBudget,
     UnaryNumericOperation,
 };
+use graphics_core::formats::gdd::{
+    GRAPHITE_FONT_CATALOG_BYTES, GRAPHITE_FONT_CATALOG_URL, GddCatalogArtworkFont,
+    read_graphite_font_catalog,
+};
 use graphics_core::formats::{
     gdd::{
         ArchiveFormat, DEFAULT_DRAWING_SHAPE_SIDES, DEFAULT_DRAWING_SPIRAL_TURNS,
@@ -60,7 +64,7 @@ use graphite_editor::messages::portfolio::document::{
     },
 };
 use graphite_editor::messages::portfolio::fonts::utility_types::{
-    FontCatalogFamily, FontCatalogStyle,
+    FontCatalog, FontCatalogFamily, FontCatalogStyle,
 };
 use graphite_editor::messages::tool::tool_messages::{
     eyedropper_tool::PrimarySecondary, gradient_tool::GradientOptionsUpdate,
@@ -74,6 +78,8 @@ use graphite_resource::ResourceId;
 use graphite_std::vector::misc::{
     ArcType as ShapeArcType, GridType as ShapeGridType, SpiralType as ShapeSpiralType,
 };
+
+use graphite_std::text::Font;
 use graphite_std::{
     application_io::{ExportFormat as RenderFormat, RenderConfig},
     extract_xy::XY,
@@ -439,10 +445,40 @@ async fn preview_merge_thumbnail(
     .map_err(|error| error.to_string())
 }
 
+fn fetch_graphite_font_asset(
+    url: String,
+    max_bytes: u64,
+    cx: &App,
+) -> impl Future<Output = anyhow::Result<Vec<u8>>> + Send + 'static {
+    use futures::AsyncReadExt as _;
+
+    let client = cx.http_client();
+    async move {
+        let mut response = client.get(&url, ().into(), false).await?;
+        ensure!(
+            response.status().is_success(),
+            "The Graphite font service returned {}.",
+            response.status(),
+        );
+        let mut bytes = Vec::new();
+        response
+            .body_mut()
+            .take(max_bytes + 1)
+            .read_to_end(&mut bytes)
+            .await?;
+        ensure!(
+            bytes.len() as u64 <= max_bytes,
+            "The Graphite font response exceeds its size limit."
+        );
+        Ok(bytes)
+    }
+}
+
 async fn preview_artwork_font_image(
     contents: &InspectedGddV1,
     node: &GddGraphNode,
     font: Option<ResourceId>,
+    catalog_font: Option<&GddCatalogArtworkFont>,
     draft_text: Option<&str>,
     renderer: &SvgRenderer,
 ) -> Result<Arc<RenderImage>, String> {
@@ -451,10 +487,16 @@ async fn preview_artwork_font_image(
         max_viewport_pixels: resolution.x * resolution.y,
         max_output_bytes: 64 * 1024,
     };
-    let output = contents
-        .render_artwork_text_preview_svg(node, font, draft_text, resolution, budget)
-        .await
-        .map_err(|error| error.to_string())?;
+    let output = if let Some(font) = catalog_font {
+        contents
+            .render_artwork_catalog_font_preview_svg(node, font, draft_text, resolution, budget)
+            .await
+    } else {
+        contents
+            .render_artwork_text_preview_svg(node, font, draft_text, resolution, budget)
+            .await
+    }
+    .map_err(|error| error.to_string())?;
     SavedSceneTarget {
         resolution,
         scale: 1.,
@@ -2177,6 +2219,23 @@ enum SavedGraphColor {
     EmptyImage,
 }
 
+enum ArtworkFontCatalogBrowser {
+    Closed,
+    Loading {
+        _task: Task<()>,
+    },
+    Ready {
+        catalog: Arc<FontCatalog>,
+        query: Entity<Editor>,
+    },
+    Failed(SharedString),
+}
+
+enum ArtworkCatalogSelection {
+    Loading { font: Font, request: Arc<()> },
+    Ready(GddCatalogArtworkFont),
+}
+
 struct NodeCopyForm {
     snapshot: Arc<InspectedGddV1>,
     revision: Arc<()>,
@@ -2191,6 +2250,8 @@ struct NodeCopyForm {
     artwork_bounds: [Entity<Editor>; 2],
     artwork_alignment: TextAlign,
     artwork_font: Option<ResourceId>,
+    artwork_font_browser: ArtworkFontCatalogBrowser,
+    artwork_catalog_selection: Option<ArtworkCatalogSelection>,
     artwork_font_preview: NodeOutputPreview,
     retained_artwork_fill: Option<(StorageNodeId, graphite_core_types::Color)>,
     color: Entity<Editor>,
@@ -2252,6 +2313,8 @@ impl NodeCopyForm {
             }),
             artwork_alignment: TextAlign::default(),
             artwork_font: None,
+            artwork_font_browser: ArtworkFontCatalogBrowser::Closed,
+            artwork_catalog_selection: None,
             artwork_font_preview: NodeOutputPreview::Hidden,
             retained_artwork_fill: None,
             color: cx.new(|cx| Editor::single_line(window, cx)),
@@ -2316,6 +2379,8 @@ impl NodeCopyForm {
     }
 
     fn reset_artwork_text(&mut self, window: &mut Window, cx: &mut Context<GraphiteDocumentItem>) {
+        self.artwork_font_browser = ArtworkFontCatalogBrowser::Closed;
+        self.artwork_catalog_selection = None;
         self.artwork_font_preview = NodeOutputPreview::Hidden;
         let Some(node) = self.selected_node() else {
             return;
@@ -2842,6 +2907,7 @@ enum NodeCopyChange {
         text: String,
         layout: GddArtworkTextLayout,
         font: Option<ResourceId>,
+        catalog_font: Option<GddCatalogArtworkFont>,
     },
     DuplicateNumeric,
     DeleteIsolated,
@@ -2905,14 +2971,31 @@ impl NodeCopyChange {
             Self::CombineVec2Input(axis, input) => {
                 Box::pin(archive.set_combine_vec2_input_in_copy(node, axis, input, ARCHIVE_BUDGET))
             }
-            Self::ArtworkText { text, layout, font } => {
-                Box::pin(archive.set_graph_artwork_text_layout_and_font_in_copy(
-                    node,
-                    text,
-                    layout,
-                    font,
-                    ARCHIVE_BUDGET,
-                ))
+            Self::ArtworkText {
+                text,
+                layout,
+                font,
+                catalog_font,
+            } => {
+                if let Some(catalog_font) = catalog_font {
+                    Box::pin(
+                        archive.set_graph_artwork_text_layout_and_catalog_font_in_copy(
+                            node,
+                            text,
+                            layout,
+                            catalog_font,
+                            ARCHIVE_BUDGET,
+                        ),
+                    )
+                } else {
+                    Box::pin(archive.set_graph_artwork_text_layout_and_font_in_copy(
+                        node,
+                        text,
+                        layout,
+                        font,
+                        ARCHIVE_BUDGET,
+                    ))
+                }
             }
             Self::DuplicateNumeric => {
                 Box::pin(archive.duplicate_graph_numeric_node_in_copy(node, ARCHIVE_BUDGET))
@@ -18268,6 +18351,11 @@ canvas.resize_armed = !canvas.resize_armed;
                 .then(|| value.parse::<f64>())
                 .transpose()
         });
+        let catalog_font = match &form.artwork_catalog_selection {
+            Some(ArtworkCatalogSelection::Loading { .. }) => return,
+            Some(ArtworkCatalogSelection::Ready(font)) => Some(font.clone()),
+            None => None,
+        };
         let [Ok(max_width), Ok(max_height)] = bounds else {
             self.copy_feedback = Some((
                 GddArchiveError::InvalidArtworkTextBounds.to_string().into(),
@@ -18289,6 +18377,7 @@ canvas.resize_armed = !canvas.resize_armed;
                         alignment: form.artwork_alignment,
                     },
                     font: form.artwork_font,
+                    catalog_font,
                 },
             },
             window,
@@ -18364,7 +18453,12 @@ canvas.resize_armed = !canvas.resize_armed;
             return;
         };
         let font = form.artwork_font;
-        if !refresh_text && font == node.artwork_font_resource() {
+        let catalog_font = match &form.artwork_catalog_selection {
+            Some(ArtworkCatalogSelection::Loading { .. }) => return,
+            Some(ArtworkCatalogSelection::Ready(font)) => Some(font.clone()),
+            None => None,
+        };
+        if !refresh_text && catalog_font.is_none() && font == node.artwork_font_resource() {
             form.artwork_font_preview = NodeOutputPreview::Hidden;
             cx.notify();
             return;
@@ -18380,6 +18474,7 @@ canvas.resize_armed = !canvas.resize_armed;
                 &snapshot,
                 &node,
                 font,
+                catalog_font.as_ref(),
                 draft_text.as_deref(),
                 &renderer,
             ))
@@ -18425,7 +18520,7 @@ canvas.resize_armed = !canvas.resize_armed;
         node: &GddGraphNode,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement> {
+    ) -> Option<gpui::Div> {
         let fonts = form.snapshot.embedded_artwork_fonts();
         if fonts.is_empty() {
             return None;
@@ -18493,6 +18588,7 @@ canvas.resize_armed = !canvas.resize_armed;
                                             .is_some_and(|node| node.storage_id() == node_id)
                                     {
                                         form.artwork_font = font_id;
+                                        form.artwork_catalog_selection = None;
                                         item.update_artwork_font_preview(false, cx);
                                     }
                                 });
@@ -18576,6 +18672,316 @@ canvas.resize_armed = !canvas.resize_armed;
         )
     }
 
+    fn open_artwork_font_catalog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let NodeCopyPanel::Ready(form) = &mut self.node_copy else {
+            return;
+        };
+        if self.copy_task.is_some() || self.model.read(cx).working.is_none() {
+            return;
+        }
+        let Some(node) = form
+            .selected_node()
+            .filter(|node| node.artwork_text().is_some())
+        else {
+            return;
+        };
+        if matches!(
+            form.artwork_font_browser,
+            ArtworkFontCatalogBrowser::Loading { .. } | ArtworkFontCatalogBrowser::Ready { .. }
+        ) {
+            form.artwork_font_browser = ArtworkFontCatalogBrowser::Closed;
+            cx.notify();
+            return;
+        }
+        let node = node.storage_id();
+        let revision = form.revision.clone();
+        let fetch = fetch_graphite_font_asset(
+            GRAPHITE_FONT_CATALOG_URL.to_owned(),
+            GRAPHITE_FONT_CATALOG_BYTES as u64,
+            cx,
+        );
+        let load = cx.background_spawn(async move {
+            let bytes = fetch.await?;
+            anyhow::Ok(Arc::new(read_graphite_font_catalog(&bytes)?))
+        });
+        let task = cx.spawn_in(window, async move |item, cx| {
+            let result = load.await;
+            if let Err(error) = item.update_in(cx, |item, window, cx| {
+                let NodeCopyPanel::Ready(form) = &mut item.node_copy else {
+                    return;
+                };
+                if !Arc::ptr_eq(&form.revision, &revision)
+                    || !form
+                        .selected_node()
+                        .is_some_and(|candidate| candidate.storage_id() == node)
+                {
+                    return;
+                }
+                form.artwork_font_browser = match result {
+                    Ok(catalog) => {
+                        let query = cx.new(|cx| {
+                            let mut editor = Editor::single_line(window, cx);
+                            editor.set_placeholder_text("Search font families", window, cx);
+                            editor
+                        });
+                        cx.observe(&query, |_, _, cx| cx.notify()).detach();
+                        query.focus_handle(cx).focus(window, cx);
+                        ArtworkFontCatalogBrowser::Ready { catalog, query }
+                    }
+                    Err(error) => ArtworkFontCatalogBrowser::Failed(error.to_string().into()),
+                };
+                cx.notify();
+            }) {
+                log::debug!("Graphite font catalog closed: {error:#}");
+            }
+        });
+        if let NodeCopyPanel::Ready(form) = &mut self.node_copy {
+            form.artwork_font_browser = ArtworkFontCatalogBrowser::Loading { _task: task };
+            cx.notify();
+        }
+    }
+
+    fn select_artwork_catalog_font(
+        &mut self,
+        font: Font,
+        style: FontCatalogStyle,
+        cx: &mut Context<Self>,
+    ) {
+        let NodeCopyPanel::Ready(form) = &mut self.node_copy else {
+            return;
+        };
+        if self.copy_task.is_some() || self.model.read(cx).working.is_none() {
+            return;
+        }
+        let Some(node) = form
+            .selected_node()
+            .filter(|node| node.artwork_text().is_some())
+        else {
+            return;
+        };
+        let node = node.storage_id();
+        let revision = form.revision.clone();
+        if let Some((id, _)) = form
+            .snapshot
+            .embedded_artwork_fonts()
+            .into_iter()
+            .find(|(_, name)| *name == font)
+        {
+            form.artwork_font = Some(id);
+            form.artwork_catalog_selection = None;
+            self.update_artwork_font_preview(false, cx);
+            return;
+        }
+        let request = Arc::new(());
+        form.artwork_catalog_selection = Some(ArtworkCatalogSelection::Loading {
+            font: font.clone(),
+            request: request.clone(),
+        });
+        let get = fetch_graphite_font_asset(style.url, ARCHIVE_BUDGET.max_entry_bytes, cx);
+        let download = cx.background_spawn(async move {
+            let bytes = get.await?;
+            anyhow::Ok(GddCatalogArtworkFont::new(
+                font,
+                Arc::from(bytes),
+                ARCHIVE_BUDGET,
+            )?)
+        });
+        let task_request = request.clone();
+        let task = cx.spawn(async move |item, cx| {
+            let result = download.await;
+            if let Err(error) = item.update(cx, |item, cx| {
+                let NodeCopyPanel::Ready(form) = &mut item.node_copy else {
+                    return;
+                };
+                if !Arc::ptr_eq(&form.revision, &revision)
+                    || !form.selected_node().is_some_and(|candidate| candidate.storage_id() == node)
+                    || !matches!(&form.artwork_catalog_selection,
+                        Some(ArtworkCatalogSelection::Loading { request, .. }) if Arc::ptr_eq(request, &task_request))
+                {
+                    return;
+                }
+                match result {
+                    Ok(font) => {
+                        form.artwork_catalog_selection = Some(ArtworkCatalogSelection::Ready(font));
+                        item.update_artwork_font_preview(false, cx);
+                    }
+                    Err(error) => {
+                        form.artwork_catalog_selection = None;
+                        form.artwork_font_preview = NodeOutputPreview::Failed(error.to_string().into());
+                    }
+                }
+                cx.notify();
+            }) {
+                log::debug!("Graphite font download view closed: {error:#}");
+            }
+        });
+        if let NodeCopyPanel::Ready(form) = &mut self.node_copy {
+            form.artwork_font_preview = NodeOutputPreview::Pending {
+                request,
+                _task: task,
+            };
+            cx.notify();
+        }
+    }
+
+    fn render_artwork_font_catalog(
+        &self,
+        form: &NodeCopyForm,
+        node: &GddGraphNode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let label = if matches!(
+            form.artwork_font_browser,
+            ArtworkFontCatalogBrowser::Loading { .. } | ArtworkFontCatalogBrowser::Ready { .. }
+        ) {
+            "Close font browser"
+        } else {
+            "Browse fonts"
+        };
+        let browse = Button::new("graphite-browse-artwork-fonts", label)
+            .disabled(self.copy_task.is_some())
+            .on_click(
+                cx.listener(|item, _, window, cx| item.open_artwork_font_catalog(window, cx)),
+            );
+        let panel = v_flex().gap_1().child(
+            div()
+                .debug_selector(|| "GRAPHITE-GDD-BROWSE-ARTWORK-FONTS".into())
+                .child(browse),
+        );
+        match &form.artwork_font_browser {
+            ArtworkFontCatalogBrowser::Closed => panel,
+            ArtworkFontCatalogBrowser::Loading { .. } => {
+                panel.child(Label::new("Loading font families…").color(Color::Muted))
+            }
+            ArtworkFontCatalogBrowser::Failed(error) => {
+                panel.child(Label::new(error.clone()).color(Color::Error))
+            }
+            ArtworkFontCatalogBrowser::Ready { catalog, query } => {
+                let current = match &form.artwork_catalog_selection {
+                    Some(ArtworkCatalogSelection::Ready(font)) => Some(font.font().clone()),
+                    Some(ArtworkCatalogSelection::Loading { font, .. }) => Some(font.clone()),
+                    None => form
+                        .snapshot
+                        .embedded_artwork_fonts()
+                        .into_iter()
+                        .find_map(|(id, font)| (form.artwork_font == Some(id)).then_some(font))
+                        .or_else(|| match node.artwork_font() {
+                            Some(GddArtworkFont::Resource { authored, .. })
+                                if form.artwork_font == node.artwork_font_resource() =>
+                            {
+                                authored.clone()
+                            }
+                            _ => None,
+                        }),
+                };
+                let filter = query.read(cx).text(cx).trim().to_lowercase();
+                let matching_families = catalog
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, family)| {
+                        (filter.is_empty() || family.name.to_lowercase().contains(&filter))
+                            .then_some(index)
+                    })
+                    .collect::<Vec<_>>();
+                let item = cx.weak_entity();
+                let current_style = FontCatalogStyle::from_named_style(
+                    current.as_ref().map_or("", |font| &font.font_style),
+                    "",
+                );
+                let count = matching_families.len();
+                let visible_catalog = catalog.clone();
+                let families = gpui::uniform_list("graphite-font-catalog-families", count, move |range, _, _| {
+                    range.filter_map(|index| {
+                        let family = visible_catalog.iter().nth(*matching_families.get(index)?)?;
+                        let name: SharedString = family.name.clone().into();
+                        let style = family.closest_style(current_style.weight, current_style.italic).clone();
+                        let font = Font::new(family.name.clone(), style.to_named_style());
+                        let item = item.clone();
+                        let selector = format!("GRAPHITE-GDD-CATALOG-FAMILY-{}", family.name);
+                        Some(div().debug_selector(move || selector.clone()).child(
+                            Button::new(("graphite-font-catalog-family", index), name)
+                            .full_width()
+                            .on_click(move |_, _, cx| {
+                                if let Err(error) = item.update(cx, |item, cx| {
+                                    item.select_artwork_catalog_font(font.clone(), style.clone(), cx);
+                                }) {
+                                    log::debug!("Graphite font catalog closed before choosing a family: {error:#}");
+                                }
+                            })))
+                    }).collect()
+                })
+                .h(px(180.))
+                .w_full();
+                let panel = panel
+                    .child(
+                        div()
+                            .debug_selector(|| "GRAPHITE-GDD-CATALOG-FONT-SEARCH".into())
+                            .child(query.clone()),
+                    )
+                    .when(count == 0, |panel| {
+                        panel.child(Label::new("No matching fonts."))
+                    })
+                    .when(count > 0, |panel| panel.child(families));
+                let Some(current) = current else {
+                    return panel;
+                };
+                let Some(family) = catalog
+                    .iter()
+                    .find(|family| family.name == current.font_family)
+                else {
+                    return panel;
+                };
+                let item = cx.weak_entity();
+                let menu = ContextMenu::build(window, cx, |mut menu, _, _| {
+                    for style in family
+                        .styles
+                        .iter()
+                        .filter(|style| !style.italic)
+                        .chain(family.styles.iter().filter(|style| style.italic))
+                    {
+                        let style = style.clone();
+                        let style_name = style.to_named_style();
+                        let font = Font::new(family.name.clone(), style_name.clone());
+                        let item = item.clone();
+                        menu = menu.toggleable_entry(
+                            style_name.clone(),
+                            current.font_style == style_name,
+                            IconPosition::Start,
+                            None,
+                            move |_, cx| {
+                                if let Err(error) = item.update(cx, |item, cx| {
+                                    item.select_artwork_catalog_font(font.clone(), style.clone(), cx);
+                                }) {
+                                    log::debug!("Graphite font catalog closed before choosing a style: {error:#}");
+                                }
+                            },
+                        );
+                    }
+                    menu
+                });
+                panel.child(
+                    h_flex()
+                        .gap_2()
+                        .child(Label::new(current.font_family))
+                        .child(
+                            div()
+                                .debug_selector(|| "GRAPHITE-GDD-CATALOG-FONT-STYLE".into())
+                                .child(
+                                    DropdownMenu::new(
+                                        "graphite-catalog-font-style",
+                                        current.font_style,
+                                        menu,
+                                    )
+                                    .aria_label("Graphite catalog font style")
+                                    .disabled(self.copy_task.is_some()),
+                                ),
+                        ),
+                )
+            }
+        }
+    }
+
     fn render_saved_artwork_text(
         &self,
         form: &NodeCopyForm,
@@ -18599,6 +19005,11 @@ canvas.resize_armed = !canvas.resize_armed;
             }
         });
         let font_menus = self.render_artwork_font_menus(form, node, window, cx);
+        let catalog_picker = self.render_artwork_font_catalog(form, node, window, cx);
+        let downloading_font = matches!(
+            form.artwork_catalog_selection,
+            Some(ArtworkCatalogSelection::Loading { .. })
+        );
         let font_preview = match &form.artwork_font_preview {
             NodeOutputPreview::ReadyImage(image) => Some(
                 div()
@@ -18607,9 +19018,13 @@ canvas.resize_armed = !canvas.resize_armed;
                     .into_any_element(),
             ),
             NodeOutputPreview::Pending { .. } => Some(
-                Label::new("Rendering font preview…")
-                    .color(Color::Muted)
-                    .into_any_element(),
+                Label::new(if downloading_font {
+                    "Downloading font…"
+                } else {
+                    "Rendering font preview…"
+                })
+                .color(Color::Muted)
+                .into_any_element(),
             ),
             NodeOutputPreview::Failed(error) => Some(
                 Label::new(error.clone())
@@ -18625,6 +19040,7 @@ canvas.resize_armed = !canvas.resize_armed;
                 column.child(Label::new(font).color(Color::Muted))
             })
             .when_some(font_menus, |column, menus| column.child(menus))
+            .child(catalog_picker)
             .when_some(font_preview, |column, preview| column.child(preview))
             .child(
                 h_flex().gap_2().child(Label::new("Font size (px)")).child(
@@ -18671,7 +19087,7 @@ canvas.resize_armed = !canvas.resize_armed;
                             .debug_selector(|| "GRAPHITE-GDD-ARTWORK-TEXT-APPLY".into())
                             .child(
                                 Button::new("graphite-gdd-artwork-text-apply", "Apply")
-                                    .disabled(self.copy_task.is_some())
+                                    .disabled(self.copy_task.is_some() || downloading_font)
                                     .on_click(cx.listener(|item, _, window, cx| {
                                         item.apply_saved_artwork_text(window, cx)
                                     })),
@@ -26600,10 +27016,7 @@ pub(crate) mod tests {
         );
     }
 
-    #[gpui::test]
-    async fn at_gra_text_004_005_workspace_chooses_embedded_family_and_style(
-        cx: &mut TestAppContext,
-    ) {
+    async fn pinned_artwork_font_fixture(with_embedded_fonts: bool) -> Vec<u8> {
         use graphite_core_types::NodeParameter as _;
         use graphite_document_graph_storage::NodeMetadataSource;
         use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::{
@@ -26645,7 +27058,11 @@ pub(crate) mod tests {
         .expect("pinned working-copy fixture");
         let mut registry = ResourceRegistry::new();
         let storage = HashMapResourceStorage::new();
-        for (index, (family, style, bytes)) in fonts.into_iter().enumerate() {
+        for (index, (family, style, bytes)) in fonts
+            .into_iter()
+            .enumerate()
+            .filter(|_| with_embedded_fonts)
+        {
             let id = ResourceId::from(17 + index as u64);
             owner
                 .add_resource(id, bytes)
@@ -26707,7 +27124,7 @@ pub(crate) mod tests {
             exports: vec![NodeInput::node(NodeId(2), 0)],
             ..Default::default()
         };
-        for id in 17..=20 {
+        for id in (17..=20).filter(|_| with_embedded_fonts) {
             let mut reference = text.clone();
             reference.inputs[graphite_std::text::text::FontInput::INDEX] =
                 NodeInput::value(TaggedValue::Resource(ResourceId::from(id)), false);
@@ -26716,11 +27133,215 @@ pub(crate) mod tests {
         owner
             .commit_from_runtime(&network, &ArtworkLayer, &registry, &storage)
             .expect("save source and named embedded fonts");
-        let original = owner
+        owner
             .export_to_bytes(ExportFormat::Zip, ExportOptions::default(), &storage, None)
             .await
-            .expect("source artwork archive");
+            .expect("source artwork archive")
+    }
 
+    #[gpui::test]
+    async fn at_gra_text_004_005_workspace_acquires_catalog_family_and_style(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::http_client::{AsyncBody, FakeHttpClient, Response};
+
+        const PLEX: &[u8] =
+            include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
+        const PLEX_ITALIC: &[u8] =
+            include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Italic.ttf");
+        const LILEX: &[u8] = include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf");
+        const LILEX_ITALIC: &[u8] = include_bytes!("../../../assets/fonts/lilex/Lilex-Italic.ttf");
+        const PLEX_URL: &str = "https://fonts.gstatic.com/s/ibmplexsans/v1/regular.ttf";
+        const PLEX_ITALIC_URL: &str = "https://fonts.gstatic.com/s/ibmplexsans/v1/italic.ttf";
+        const LILEX_URL: &str = "https://fonts.gstatic.com/s/lilex/v1/regular.ttf";
+        const LILEX_ITALIC_URL: &str = "https://fonts.gstatic.com/s/lilex/v1/italic.ttf";
+        let catalog = serde_json::to_vec(&serde_json::json!({
+            "items": [
+                {"family": "IBM Plex Sans", "variants": ["regular", "italic"],
+                    "files": {"regular": PLEX_URL, "italic": PLEX_ITALIC_URL}},
+                {"family": "Lilex", "variants": ["regular", "italic"],
+                    "files": {"regular": LILEX_URL, "italic": LILEX_ITALIC_URL}},
+            ],
+        }))
+        .expect("provider-shaped catalog fixture");
+        let client = FakeHttpClient::create(move |request| {
+            let catalog = catalog.clone();
+            async move {
+                let body = match request.uri().to_string().as_str() {
+                    GRAPHITE_FONT_CATALOG_URL => catalog,
+                    PLEX_URL => PLEX.to_vec(),
+                    PLEX_ITALIC_URL => PLEX_ITALIC.to_vec(),
+                    LILEX_URL => LILEX.to_vec(),
+                    LILEX_ITALIC_URL => LILEX_ITALIC.to_vec(),
+                    _ => return Ok(Response::builder().status(404).body(AsyncBody::empty())?),
+                };
+                assert_eq!(request.method(), gpui::http_client::Method::GET);
+                Ok(Response::builder().status(200).body(body.into())?)
+            }
+        });
+
+        let original = pinned_artwork_font_fixture(false).await;
+        let (workspace, window) = native_workspace(cx).await;
+        window.simulate_resize(gpui::size(px(1380.), px(1060.)));
+        window.update(|_, cx| cx.set_http_client(client));
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let path = PathBuf::from("/project/artwork-catalog-fonts.gdd.zip");
+        filesystem
+            .write(&path, &original)
+            .await
+            .expect("source artwork");
+        let item = workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(path.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open source")
+            .downcast::<GraphiteDocumentItem>()
+            .expect("native Text inspector");
+        choose_copy_node(window, "GRAPHITE-GDD-NODE-COPY-ITEM-0");
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        item.update_in(window, |item, window, cx| {
+            let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                panic!("working-copy Text inspector");
+            };
+            let index = form
+                .nodes
+                .iter()
+                .position(|node| node.artwork_text().is_some())
+                .expect("saved Text");
+            assert!(form.snapshot.embedded_artwork_fonts().is_empty());
+            item.select_copy_node(index, window, cx);
+        });
+        paint(window);
+        let working = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, cx| {
+                item.model
+                    .read(cx)
+                    .gdd_contents()
+                    .expect("saved Text graph")
+                    .clone()
+            })
+        };
+        let before = working(window);
+        let browse = "GRAPHITE-GDD-BROWSE-ARTWORK-FONTS";
+        let search = "GRAPHITE-GDD-CATALOG-FONT-SEARCH";
+        let style = "GRAPHITE-GDD-CATALOG-FONT-STYLE";
+        let font_draft = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, _| {
+                let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                    panic!("working Text");
+                };
+                let Some(ArtworkCatalogSelection::Ready(font)) = &form.artwork_catalog_selection
+                else {
+                    panic!("downloaded catalog font");
+                };
+                assert!(matches!(
+                    &form.artwork_font_preview,
+                    NodeOutputPreview::ReadyImage(_)
+                ));
+                assert!(
+                    form.selected_node()
+                        .expect("selected Text")
+                        .artwork_font_resource()
+                        .is_none()
+                );
+                font.font().clone()
+            })
+        };
+        click(window, browse);
+        click(window, search);
+        window.simulate_input("IBM Plex");
+        paint(window);
+        assert!(
+            window
+                .debug_bounds("GRAPHITE-GDD-CATALOG-FAMILY-Lilex")
+                .is_none()
+        );
+        click(window, "GRAPHITE-GDD-CATALOG-FAMILY-IBM Plex Sans");
+        assert_eq!(
+            font_draft(window),
+            Font::new("IBM Plex Sans".into(), "Regular (400)".into())
+        );
+        click(window, style);
+        click(window, "MENU_ITEM-Regular Italic (400)");
+        assert_eq!(
+            font_draft(window),
+            Font::new("IBM Plex Sans".into(), "Regular Italic (400)".into())
+        );
+        click(window, search);
+        window.dispatch_action(editor::actions::SelectAll);
+        window.simulate_input("Lilex");
+        paint(window);
+        click(window, "GRAPHITE-GDD-CATALOG-FAMILY-Lilex");
+        let selected = Font::new("Lilex".into(), "Regular Italic (400)".into());
+        assert_eq!(font_draft(window), selected);
+        assert!(Arc::ptr_eq(&working(window), &before));
+        click(window, browse);
+        click(window, "GRAPHITE-GDD-ARTWORK-TEXT-CANCEL");
+        assert!(Arc::ptr_eq(&working(window), &before));
+        item.read_with(window, |item, _| {
+            let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                panic!("working-copy Text inspector");
+            };
+            assert!(form.artwork_catalog_selection.is_none());
+        });
+
+        click(window, browse);
+        click(window, search);
+        window.simulate_input("Lilex");
+        paint(window);
+        click(window, "GRAPHITE-GDD-CATALOG-FAMILY-Lilex");
+        click(window, style);
+        click(window, "MENU_ITEM-Regular Italic (400)");
+        assert_eq!(font_draft(window), selected);
+        click(window, browse);
+        click(window, "GRAPHITE-GDD-ARTWORK-TEXT-APPLY");
+        let embedded = working(window).embedded_artwork_fonts();
+        let [(font_id, font)] = embedded.as_slice() else {
+            panic!("exactly one embedded selected font");
+        };
+        assert_eq!(font, &selected);
+        let verify = |nodes: &[GddGraphNode]| {
+            let node = nodes
+                .iter()
+                .find(|node| node.artwork_text() == Some("Made"))
+                .expect("original Text");
+            assert_eq!(node.artwork_font_resource(), Some(*font_id));
+        };
+        verify(&working(window).graph_nodes().await.expect("committed Text"));
+        window.dispatch_action(editor::actions::Undo);
+        window.run_until_parked();
+        assert!(working(window).embedded_artwork_fonts().is_empty());
+        window.dispatch_action(editor::actions::Redo);
+        window.run_until_parked();
+        assert_eq!(working(window).embedded_artwork_fonts(), embedded);
+        paint(window);
+        let saved = PathBuf::from("/project/catalog-fonts.gdd");
+        click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+        window.simulate_new_path_selection(|_| Some(saved.clone()));
+        window.run_until_parked();
+        window.update(|_, cx| cx.set_http_client(FakeHttpClient::with_404_response()));
+        let reopened = read_graphite_folder(filesystem.as_ref(), &saved)
+            .await
+            .expect("offline editable font archive");
+        assert_eq!(reopened.embedded_artwork_fonts(), embedded);
+        verify(&reopened.graph_nodes().await.expect("reopened Text"));
+        assert_eq!(
+            filesystem
+                .load_bytes(&path)
+                .await
+                .expect("immutable source"),
+            original
+        );
+    }
+
+    #[gpui::test]
+    async fn at_gra_text_004_005_workspace_chooses_embedded_family_and_style(
+        cx: &mut TestAppContext,
+    ) {
+        let original = pinned_artwork_font_fixture(true).await;
         let (workspace, window) = native_workspace(cx).await;
         let filesystem = workspace.read_with(window, |workspace, cx| {
             workspace.project().read(cx).fs().clone()
