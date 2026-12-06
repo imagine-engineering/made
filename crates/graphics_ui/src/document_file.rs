@@ -4962,7 +4962,7 @@ impl GraphiteDocumentItem {
             revision,
             async move {
                 archive
-                    .edit_canvas_path_topology_in_copy(&edit?, ARCHIVE_BUDGET)
+                    .edit_canvas_path_in_copy(&edit?, ARCHIVE_BUDGET)
                     .await
             },
             window,
@@ -4993,7 +4993,7 @@ impl GraphiteDocumentItem {
             revision,
             async move {
                 archive
-                    .edit_canvas_path_topology_in_copy(&edit?, ARCHIVE_BUDGET)
+                    .edit_canvas_path_in_copy(&edit?, ARCHIVE_BUDGET)
                     .await
             },
             window,
@@ -5024,7 +5024,7 @@ impl GraphiteDocumentItem {
             revision,
             async move {
                 archive
-                    .edit_canvas_path_topology_in_copy(&edit?, ARCHIVE_BUDGET)
+                    .edit_canvas_path_in_copy(&edit?, ARCHIVE_BUDGET)
                     .await
             },
             window,
@@ -5061,7 +5061,70 @@ impl GraphiteDocumentItem {
             revision,
             async move {
                 archive
-                    .edit_canvas_path_topology_in_copy(&edit?, ARCHIVE_BUDGET)
+                    .edit_canvas_path_in_copy(&edit?, ARCHIVE_BUDGET)
+                    .await
+            },
+            window,
+            cx,
+        );
+        true
+    }
+
+    fn nudge_scene_path(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use graphite_editor::consts::{BIG_NUDGE_AMOUNT, NUDGE_AMOUNT};
+        if !self.focus_handle.is_focused(window) {
+            return false;
+        }
+        let modifiers = event.keystroke.modifiers;
+        if modifiers.alt || modifiers.control || modifiers.platform || modifiers.function {
+            return false;
+        }
+        let direction = match event.keystroke.key.as_str() {
+            "left" => -DVec2::X,
+            "right" => DVec2::X,
+            "up" => -DVec2::Y,
+            "down" => DVec2::Y,
+            _ => return false,
+        };
+        let Some(tool) = self
+            .scene_canvas
+            .as_ref()
+            .and_then(|canvas| canvas.path_tool.as_ref())
+            .filter(|tool| {
+                tool.drag.is_none() && tool.selection_press.is_none() && !tool.selected.is_empty()
+            })
+        else {
+            return false;
+        };
+        let Some((archive, document, artwork)) = self.scene_path_context(cx) else {
+            return false;
+        };
+        let amount = if modifiers.shift {
+            BIG_NUDGE_AMOUNT
+        } else {
+            NUDGE_AMOUNT
+        };
+        let edit = archive.prepare_canvas_path_nudge(
+            document,
+            &artwork,
+            &tool.selected,
+            direction * amount,
+        );
+        let model = self.model.read(cx);
+        let Some(archive) = model.gdd_contents().cloned() else {
+            return false;
+        };
+        let revision = model.revision.clone();
+        self.stage_working_snapshot(
+            revision,
+            async move {
+                archive
+                    .edit_canvas_path_in_copy(&edit?, ARCHIVE_BUDGET)
                     .await
             },
             window,
@@ -14775,6 +14838,11 @@ impl Render for GraphiteDocumentItem {
                 }
                 _ => "GraphiteGdd",
             })
+            .on_key_down(cx.listener(|item, event: &gpui::KeyDownEvent, window, cx| {
+                if item.nudge_scene_path(event, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .on_modifiers_changed(cx.listener(
                 |item, event: &gpui::ModifiersChangedEvent, window, cx| {
                     if let Some(drag) = item
@@ -33208,7 +33276,15 @@ mod tests {
         check_native_path_topology_edit(cx, NativePathTopologyTest::DeleteAndBreak).await;
     }
 
+    #[gpui::test]
+    async fn at_gra_path_015_2_workspace_nudges_selected_anchors_in_document_axes(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_path_topology_edit(cx, NativePathTopologyTest::Nudge).await;
+    }
+
     enum NativePathTopologyTest {
+        Nudge,
         Break,
         Close,
         Connect,
@@ -33312,7 +33388,73 @@ mod tests {
                 model.gdd_contents().expect("source archive").history_len(),
             )
         });
-        let edited = if matches!(edit, NativePathTopologyTest::Close) {
+        let edit_count = if matches!(edit, NativePathTopologyTest::Nudge) {
+            2
+        } else {
+            1
+        };
+        let edited = if matches!(edit, NativePathTopologyTest::Nudge) {
+            use graphite_editor::consts::{BIG_NUDGE_AMOUNT, NUDGE_AMOUNT};
+
+            choose_point(window, *endpoint);
+            let position = anchor_position(window, *joining);
+            click_graph_point(
+                window,
+                pane.origin + gpui::point(px(position.x as f32), px(position.y as f32)),
+                gpui::MouseButton::Left,
+                gpui::Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+            );
+            window.simulate_keystrokes("right");
+            window.run_until_parked();
+            paint(window);
+            item.read_with(window, |item, cx| {
+                assert_eq!(
+                    item.model
+                        .read(cx)
+                        .gdd_contents()
+                        .expect("nudged archive")
+                        .history_len(),
+                    baseline.1 + 1
+                );
+            });
+            window.simulate_keystrokes("shift-down");
+            window.run_until_parked();
+            paint(window);
+            let nudged = saved_vector(window);
+            let expected_delta = curve_to_artboard
+                .inverse()
+                .transform_vector2(DVec2::new(NUDGE_AMOUNT, BIG_NUDGE_AMOUNT));
+            assert_eq!(nudged.point_domain.ids(), before.point_domain.ids());
+            assert_eq!(nudged.segment_domain.ids(), before.segment_domain.ids());
+            assert_eq!(
+                nudged.segment_domain.start_point(),
+                before.segment_domain.start_point()
+            );
+            assert_eq!(
+                nudged.segment_domain.end_point(),
+                before.segment_domain.end_point()
+            );
+            for (&id, &original) in before
+                .point_domain
+                .ids()
+                .iter()
+                .zip(before.point_domain.positions())
+            {
+                let edited = nudged
+                    .point_domain
+                    .position_from_id(id)
+                    .expect("existing anchor");
+                if [*endpoint, *joining].contains(&id) {
+                    assert!(edited.abs_diff_eq(original + expected_delta, 1e-8));
+                } else {
+                    assert_eq!(edited, original);
+                }
+            }
+            nudged
+        } else if matches!(edit, NativePathTopologyTest::Close) {
             let mut open_contours =
                 before
                     .build_stroke_path_iter()
@@ -33592,7 +33734,7 @@ mod tests {
                     .gdd_contents()
                     .expect("edited archive")
                     .history_len(),
-                baseline.1 + 1
+                baseline.1 + edit_count
             );
             assert!(item.is_dirty(cx));
             let canvas = item.scene_canvas.as_ref().expect("edited Canvas");
@@ -33608,13 +33750,17 @@ mod tests {
                     .clone(),
             )
         });
-        window.dispatch_action(editor::actions::Undo);
-        window.run_until_parked();
-        paint(window);
+        for _ in 0..edit_count {
+            window.dispatch_action(editor::actions::Undo);
+            window.run_until_parked();
+            paint(window);
+        }
         assert_eq!(saved_vector(window), before);
-        window.dispatch_action(editor::actions::Redo);
-        window.run_until_parked();
-        paint(window);
+        for _ in 0..edit_count {
+            window.dispatch_action(editor::actions::Redo);
+            window.run_until_parked();
+            paint(window);
+        }
         assert_eq!(saved_vector(window), edited);
         click(window, "GRAPHITE-GDD-CANVAS-BACK");
         let destination = PathBuf::from("/project/edited-source-path-topology.gdd");

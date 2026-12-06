@@ -326,6 +326,8 @@ pub enum GddArchiveError {
     UnsupportedCanvasPathDelete,
     #[error("Select two unambiguous endpoints on the same saved Graphite Path.")]
     UnsupportedCanvasPathConnection,
+    #[error("Select editable Graphite Path points to nudge.")]
+    UnsupportedCanvasPathNudge,
     #[error("The source Graphite Path tool could not initialize its native environment.")]
     SourcePathToolUnavailable,
     #[error("This Graphite Path point movement would produce invalid geometry.")]
@@ -1061,11 +1063,11 @@ struct CanvasPathConnection {
     positions: [DVec2; 2],
 }
 
-pub struct GddCanvasPathTopologyEdit {
+pub struct GddCanvasPathEdit {
     snapshot: Arc<()>,
     storage_id: StorageNodeId,
     source_vector: Vector,
-    change: CanvasPathTopologyChange,
+    change: CanvasPathChange,
     modifications: Vec<VectorModificationType>,
 }
 
@@ -1075,7 +1077,11 @@ pub enum GddCanvasPathDeleteMode {
     Break,
 }
 
-enum CanvasPathTopologyChange {
+enum CanvasPathChange {
+    Nudge {
+        anchors: BTreeSet<PointId>,
+        delta: DVec2,
+    },
     Delete {
         points: Vec<ManipulatorPointId>,
         mode: GddCanvasPathDeleteMode,
@@ -1094,7 +1100,7 @@ enum CanvasPathTopologyChange {
     },
 }
 
-impl GddCanvasPathTopologyEdit {
+impl GddCanvasPathEdit {
     fn matches_node(&self, node: &GddGraphNode) -> bool {
         Arc::ptr_eq(&self.snapshot, &node.snapshot)
             && node.network_path.is_empty()
@@ -6732,7 +6738,7 @@ impl InspectedGddV1 {
         document: &DocumentMessageHandler,
         selection: &GddCanvasArtworkHit,
         point: ManipulatorPointId,
-    ) -> Result<GddCanvasPathTopologyEdit, GddArchiveError> {
+    ) -> Result<GddCanvasPathEdit, GddArchiveError> {
         let (layer, path) = self
             .canvas_path_layer(document, selection)
             .ok_or(GddArchiveError::UnsupportedCanvasPathBreak)?;
@@ -6816,11 +6822,11 @@ impl InspectedGddV1 {
         let duplicate = duplicate
             .filter(|_| moved_endpoint)
             .ok_or(GddArchiveError::UnsupportedCanvasPathBreak)?;
-        Ok(GddCanvasPathTopologyEdit {
+        Ok(GddCanvasPathEdit {
             snapshot: self.snapshot.clone(),
             storage_id,
             source_vector: source_vector.clone(),
-            change: CanvasPathTopologyChange::Break { anchor, duplicate },
+            change: CanvasPathChange::Break { anchor, duplicate },
             modifications,
         })
     }
@@ -6840,7 +6846,7 @@ impl InspectedGddV1 {
         document: &DocumentMessageHandler,
         selection: &GddCanvasArtworkHit,
         points: &[ManipulatorPointId],
-    ) -> Result<GddCanvasPathTopologyEdit, GddArchiveError> {
+    ) -> Result<GddCanvasPathEdit, GddArchiveError> {
         let CanvasPathConnection {
             layer,
             path,
@@ -6899,11 +6905,11 @@ impl InspectedGddV1 {
         {
             return Err(GddArchiveError::UnsupportedCanvasPathConnection);
         }
-        Ok(GddCanvasPathTopologyEdit {
+        Ok(GddCanvasPathEdit {
             snapshot: self.snapshot.clone(),
             storage_id,
             source_vector: source_vector.clone(),
-            change: CanvasPathTopologyChange::Connect {
+            change: CanvasPathChange::Connect {
                 segment: id,
                 endpoints: [start, end],
             },
@@ -6967,13 +6973,120 @@ impl InspectedGddV1 {
         })
     }
 
+    pub fn prepare_canvas_path_nudge(
+        &self,
+        document: &DocumentMessageHandler,
+        selection: &GddCanvasArtworkHit,
+        points: &[ManipulatorPointId],
+        delta: DVec2,
+    ) -> Result<GddCanvasPathEdit, GddArchiveError> {
+        if !delta.is_finite() {
+            return Err(GddArchiveError::InvalidPathAnchorGeometry);
+        }
+        if delta == DVec2::ZERO {
+            return Err(GddArchiveError::UnchangedGraphInput);
+        }
+        let (layer, path) = self
+            .canvas_path_layer(document, selection)
+            .ok_or(GddArchiveError::UnsupportedCanvasPathNudge)?;
+        let interface = &document.network_interface;
+        let current = interface
+            .compute_modified_vector(layer)
+            .ok_or(GddArchiveError::UnsupportedCanvasPathNudge)?;
+        if points.is_empty()
+            || points
+                .iter()
+                .any(|point| point.get_position(&current).is_none())
+        {
+            return Err(GddArchiveError::UnsupportedCanvasPathNudge);
+        }
+        let metadata = document.metadata();
+        let transform = DAffine2::from_angle(document.document_ptz.tilt())
+            * metadata.transform_to_document_if_feeds(layer, interface);
+        let local_delta = transform.inverse().transform_vector2(delta);
+        if !local_delta.is_finite() {
+            return Err(GddArchiveError::InvalidPathAnchorGeometry);
+        }
+        let anchors = points
+            .iter()
+            .filter_map(|point| point.as_anchor())
+            .collect::<BTreeSet<_>>();
+        let source_vector = metadata
+            .vector_modify
+            .get(&path)
+            .ok_or(GddArchiveError::UnsupportedCanvasPathNudge)?;
+        let storage_id = StorageMetadataView::new(interface)
+            .storage_node_id(&[], path)
+            .ok_or(GddArchiveError::StaleGraphNode)?;
+        let mut shape = ShapeState::default();
+        shape.set_selected_layers(vec![layer]);
+        for &point in points {
+            shape.select_point_by_layer_and_id(point, layer);
+        }
+        let mut responses = VecDeque::new();
+        shape.move_selected_points_and_segments(
+            None,
+            document,
+            delta,
+            true,
+            false,
+            false,
+            None,
+            false,
+            &mut responses,
+        );
+        let modifications = responses
+            .into_iter()
+            .map(|message| {
+                let Message::Portfolio(PortfolioMessage::Document(
+                    DocumentMessage::GraphOperation(GraphOperationMessage::Vector {
+                        layer: target,
+                        modification_type,
+                    }),
+                )) = message
+                else {
+                    return Err(GddArchiveError::UnsupportedCanvasPathNudge);
+                };
+                if target != layer {
+                    return Err(GddArchiveError::UnsupportedCanvasPathNudge);
+                }
+                match modification_type {
+                    VectorModificationType::ApplyPointDelta { point, delta }
+                        if anchors.contains(&point) && delta == local_delta => {}
+                    VectorModificationType::SetPrimaryHandle {
+                        relative_position, ..
+                    }
+                    | VectorModificationType::SetEndHandle {
+                        relative_position, ..
+                    } if relative_position.is_finite() => {}
+                    VectorModificationType::SetG1Continuous { enabled: false, .. } => {}
+                    _ => return Err(GddArchiveError::UnsupportedCanvasPathNudge),
+                }
+                Ok(modification_type)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if modifications.is_empty() {
+            return Err(GddArchiveError::UnchangedGraphInput);
+        }
+        Ok(GddCanvasPathEdit {
+            snapshot: self.snapshot.clone(),
+            storage_id,
+            source_vector: source_vector.clone(),
+            change: CanvasPathChange::Nudge {
+                anchors,
+                delta: local_delta,
+            },
+            modifications,
+        })
+    }
+
     pub fn prepare_canvas_path_delete(
         &self,
         document: &DocumentMessageHandler,
         selection: &GddCanvasArtworkHit,
         points: &[ManipulatorPointId],
         mode: GddCanvasPathDeleteMode,
-    ) -> Result<GddCanvasPathTopologyEdit, GddArchiveError> {
+    ) -> Result<GddCanvasPathEdit, GddArchiveError> {
         let (layer, path) = self
             .canvas_path_layer(document, selection)
             .ok_or(GddArchiveError::UnsupportedCanvasPathDelete)?;
@@ -7051,11 +7164,11 @@ impl InspectedGddV1 {
         if modifications.is_empty() {
             return Err(GddArchiveError::UnchangedGraphInput);
         }
-        Ok(GddCanvasPathTopologyEdit {
+        Ok(GddCanvasPathEdit {
             snapshot: self.snapshot.clone(),
             storage_id,
             source_vector: source_vector.clone(),
-            change: CanvasPathTopologyChange::Delete {
+            change: CanvasPathChange::Delete {
                 points: points.to_vec(),
                 mode,
             },
@@ -7068,7 +7181,7 @@ impl InspectedGddV1 {
         document: &DocumentMessageHandler,
         selection: &GddCanvasArtworkHit,
         points: &[ManipulatorPointId],
-    ) -> Result<GddCanvasPathTopologyEdit, GddArchiveError> {
+    ) -> Result<GddCanvasPathEdit, GddArchiveError> {
         let (layer, path) = self
             .canvas_path_layer(document, selection)
             .ok_or(GddArchiveError::UnsupportedCanvasPathClose)?;
@@ -7141,11 +7254,11 @@ impl InspectedGddV1 {
         {
             return Err(GddArchiveError::UnsupportedCanvasPathClose);
         }
-        Ok(GddCanvasPathTopologyEdit {
+        Ok(GddCanvasPathEdit {
             snapshot: self.snapshot.clone(),
             storage_id,
             source_vector: source_vector.clone(),
-            change: CanvasPathTopologyChange::Close {
+            change: CanvasPathChange::Close {
                 segment: id,
                 endpoints: [start, end],
             },
@@ -8641,9 +8754,9 @@ impl InspectedGddV1 {
         .await
     }
 
-    pub async fn edit_canvas_path_topology_in_copy(
+    pub async fn edit_canvas_path_in_copy(
         &self,
-        edit: &GddCanvasPathTopologyEdit,
+        edit: &GddCanvasPathEdit,
         budget: GddArchiveBudget,
     ) -> Result<Self, GddArchiveError> {
         if !Arc::ptr_eq(&self.snapshot, &edit.snapshot) {
@@ -8666,22 +8779,27 @@ impl InspectedGddV1 {
         let changed = changed.clone();
         let after = apply_bounded_path_modification(&changed, edit.source_vector.clone())?;
         match &edit.change {
-            CanvasPathTopologyChange::Break { anchor, duplicate }
+            CanvasPathChange::Nudge { anchors, delta }
+                if !path_nudge_preserves_vector(&before, &after, anchors, *delta) =>
+            {
+                return Err(GddArchiveError::UnsupportedCanvasPathNudge);
+            }
+            CanvasPathChange::Break { anchor, duplicate }
                 if !path_break_preserves_vector(&before, &after, *anchor, *duplicate) =>
             {
                 return Err(GddArchiveError::UnsupportedCanvasPathBreak);
             }
-            CanvasPathTopologyChange::Close { segment, endpoints }
+            CanvasPathChange::Close { segment, endpoints }
                 if !path_connection_preserves_vector(&before, &after, *segment, *endpoints) =>
             {
                 return Err(GddArchiveError::UnsupportedCanvasPathClose);
             }
-            CanvasPathTopologyChange::Connect { segment, endpoints }
+            CanvasPathChange::Connect { segment, endpoints }
                 if !path_connection_preserves_vector(&before, &after, *segment, *endpoints) =>
             {
                 return Err(GddArchiveError::UnsupportedCanvasPathConnection);
             }
-            CanvasPathTopologyChange::Delete { points, mode }
+            CanvasPathChange::Delete { points, mode }
                 if !path_deletion_preserves_vector(&before, &after, points, *mode) =>
             {
                 return Err(GddArchiveError::UnsupportedCanvasPathDelete);
@@ -15453,6 +15571,31 @@ fn apply_path_anchor_movement(
         return Err(GddArchiveError::InvalidPathAnchorGeometry);
     }
     Ok(edited)
+}
+
+fn path_nudge_preserves_vector(
+    before: &Vector,
+    after: &Vector,
+    anchors: &BTreeSet<PointId>,
+    delta: DVec2,
+) -> bool {
+    before.point_domain.ids() == after.point_domain.ids()
+        && before.segment_domain.ids() == after.segment_domain.ids()
+        && before.segment_domain.start_point() == after.segment_domain.start_point()
+        && before.segment_domain.end_point() == after.segment_domain.end_point()
+        && before
+            .point_domain
+            .ids()
+            .iter()
+            .zip(before.point_domain.positions())
+            .zip(after.point_domain.positions())
+            .all(|((&id, &original), &edited)| {
+                if anchors.contains(&id) {
+                    edited.abs_diff_eq(original + delta, 1e-8)
+                } else {
+                    edited == original
+                }
+            })
 }
 
 fn path_deletion_preserves_vector(
