@@ -10596,6 +10596,9 @@ canvas.resize_armed = !canvas.resize_armed;
             SavedGraphAction::GroupLayers(operation) => {
                 self.group_saved_layers(operation, window, cx)
             }
+            SavedGraphAction::ConvertToInfiniteCanvas => {
+                self.convert_saved_layers_to_infinite_canvas(window, cx)
+            }
             SavedGraphAction::ExpandLayerStrokes => self.expand_saved_layer_strokes(window, cx),
             SavedGraphAction::ApplyLayerOpacity(kind) => {
                 self.apply_saved_layer_opacity(kind, window, cx)
@@ -10859,6 +10862,39 @@ canvas.resize_armed = !canvas.resize_armed;
             async move {
                 futures::executor::block_on(
                     snapshot.duplicate_root_layers_in_copy(&nodes, ARCHIVE_BUDGET),
+                )
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn convert_saved_layers_to_infinite_canvas(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let NodeCopyPanel::Ready(form) = &self.node_copy else {
+            return;
+        };
+        let model = self.model.read(cx);
+        if model.working.is_none()
+            || self.copy_task.is_some()
+            || form.pending_canvas_source.is_some()
+            || !Arc::ptr_eq(&form.revision, &model.revision)
+            || !form
+                .saved_layer_rows()
+                .is_some_and(|rows| rows.iter().any(|(_, layer)| layer.is_artboard))
+        {
+            return;
+        }
+        let snapshot = form.snapshot.clone();
+        let revision = form.revision.clone();
+        self.stage_working_snapshot(
+            revision,
+            async move {
+                futures::executor::block_on(
+                    snapshot.remove_document_artboards_in_copy(ARCHIVE_BUDGET),
                 )
             },
             window,
@@ -44404,6 +44440,229 @@ mod tests {
             .ellipse_radius_port(GddEllipseAxis::Y)
             .expect("vertical input");
         assert!(vertical.source.is_none() && vertical.exposed);
+        assert_eq!(
+            filesystem.load_bytes(&source).await.expect("original ZIP"),
+            original
+        );
+    }
+
+    #[gpui::test]
+    async fn at_gra_tool_012_2_workspace_converts_f_layers_to_infinite_canvas(
+        cx: &mut TestAppContext,
+    ) {
+        use graphite_document_graph_storage::NodeMetadataSource;
+        use graphite_editor::messages::portfolio::document::utility_types::{
+            document_metadata::LayerNodeIdentifier,
+            network_interface::storage_metadata::StorageMetadataView,
+        };
+
+        let original = layer_order_archive_with_transforms(true).await;
+        let (workspace, window) = native_workspace(cx).await;
+        window.simulate_resize(gpui::size(px(1500.), px(1080.)));
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let source = PathBuf::from("/project/framed-artwork.gdd.zip");
+        filesystem
+            .write(&source, &original)
+            .await
+            .expect("source ZIP");
+        let item = workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(source.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open F-LAYERS")
+            .downcast::<GraphiteDocumentItem>()
+            .expect("Graphite document");
+        let convert = "MENU_ITEM-Convert to Infinite Canvas";
+        let artboard = "GRAPHITE-GDD-SAVED-LAYER-0";
+        paint(window);
+        choose_copy_node(window, "GRAPHITE-GDD-NODE-COPY-ITEM-0");
+        click(window, "GRAPHITE-GDD-TOGGLE-SAVED-GRAPH");
+        assert!(window.debug_bounds("GRAPHITE-GDD-SAVED-GRAPH").is_some());
+        click_saved_graph(
+            window,
+            artboard,
+            gpui::MouseButton::Right,
+            Default::default(),
+        );
+        assert!(window.debug_bounds(convert).is_none());
+        assert!(!item.read_with(window, |item, cx| item.is_dirty(cx)));
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+        let (target, navigation, mode, revision) = item.read_with(window, |item, cx| {
+            let canvas = item.scene_canvas.as_ref().expect("Canvas");
+            (
+                canvas.target.expect("viewport"),
+                canvas.navigation.expect("camera"),
+                item.canvas_render_mode.clone(),
+                item.model.read(cx).revision.clone(),
+            )
+        });
+
+        let inspect = |document: &DocumentMessageHandler| {
+            let interface = &document.network_interface;
+            let metadata = document.metadata();
+            let storage = StorageMetadataView::new(interface);
+            let mut boards = Vec::new();
+            let mut artwork = BTreeMap::new();
+            for layer in metadata.all_layers() {
+                let id = layer.to_node();
+                let name = interface.display_name(&id, &[]);
+                let key = storage
+                    .storage_node_id(&[], id)
+                    .expect("saved layer identity");
+                if layer.parent(metadata) == Some(LayerNodeIdentifier::ROOT_PARENT) {
+                    boards.push((
+                        name,
+                        key,
+                        interface.is_artboard(&id, &[]),
+                        interface.is_merge(&id, &[]),
+                    ));
+                } else {
+                    let parent = layer.parent(metadata).expect("artwork parent");
+                    artwork.insert(
+                        name,
+                        (
+                            key,
+                            interface.display_name(&parent.to_node(), &[]),
+                            metadata.bounding_box_document(layer),
+                        ),
+                    );
+                }
+            }
+            (boards, artwork)
+        };
+        let current = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, _| {
+                let canvas = item.scene_canvas.as_ref().expect("Canvas");
+                let document = canvas.snapping_document.as_deref().unwrap_or_else(|| {
+                    if let SavedSceneFrame::Failed(message) = &canvas.frame {
+                        panic!("Canvas render failed: {message}");
+                    }
+                    panic!(
+                        "Canvas document is unavailable, edit feedback: {:?}",
+                        item.copy_feedback
+                    );
+                });
+                inspect(document)
+            })
+        };
+        let before = current(window);
+        assert_eq!(
+            before
+                .0
+                .iter()
+                .map(|(label, _, _, _)| label.as_str())
+                .collect::<Vec<_>>(),
+            ["Main Artboard", "Second Artboard"]
+        );
+        assert!(
+            before
+                .0
+                .iter()
+                .all(|(_, _, artboard, merge)| *artboard && !merge)
+        );
+        assert!(before.1.contains_key("Locked Gold") && before.1.contains_key("Blue Repeat"));
+        click(window, "GRAPHITE-GDD-CANVAS-BACK");
+        if window.debug_bounds("GRAPHITE-GDD-SAVED-GRAPH").is_none() {
+            click(window, "GRAPHITE-GDD-TOGGLE-SAVED-GRAPH");
+        }
+        click_saved_graph(
+            window,
+            artboard,
+            gpui::MouseButton::Right,
+            Default::default(),
+        );
+        click(window, convert);
+        window.run_until_parked();
+        paint(window);
+        item.read_with(window, |item, cx| {
+            assert!(
+                !Arc::ptr_eq(&item.model.read(cx).revision, &revision),
+                "Convert to Infinite Canvas did not install a working snapshot: {:?}",
+                item.copy_feedback
+            );
+        });
+        click_saved_graph(
+            window,
+            artboard,
+            gpui::MouseButton::Right,
+            Default::default(),
+        );
+        assert!(window.debug_bounds(convert).is_none());
+        click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+        window.run_until_parked();
+        paint(window);
+        let after = current(window);
+        assert!(
+            after
+                .0
+                .iter()
+                .all(|(_, _, artboard, merge)| !artboard && *merge),
+            "replacement stack: {:?}",
+            after.0
+        );
+        assert_eq!(after.0.len(), before.0.len());
+        for ((former_name, former_key, _, _), (name, key, _, _)) in before.0.iter().zip(&after.0) {
+            assert_eq!(former_name, name);
+            assert_ne!(former_key, key);
+        }
+        type Artwork = BTreeMap<String, (StorageNodeId, String, Option<[DVec2; 2]>)>;
+        let assert_artwork = |original: &Artwork, saved: &Artwork| {
+            assert_eq!(original.len(), saved.len());
+            for (name, (former_key, former_parent, former_bounds)) in original {
+                let (key, parent, bounds) = saved.get(name).expect("retained artwork");
+                assert_eq!((key, parent), (former_key, former_parent));
+                match (former_bounds, bounds) {
+                    (Some(former), Some(current)) => {
+                        for (origin, saved_origin) in former.iter().zip(current) {
+                            assert!(origin.abs_diff_eq(*saved_origin, 1e-6), "{name}");
+                        }
+                    }
+                    (None, None) => {}
+                    _ => panic!("artwork geometry changed for {name}"),
+                }
+            }
+        };
+        assert_artwork(&before.1, &after.1);
+        item.read_with(window, |item, cx| {
+            assert!(item.is_dirty(cx));
+            assert!(!Arc::ptr_eq(&item.model.read(cx).revision, &revision));
+        });
+        window.dispatch_action(editor::actions::Undo);
+        window.run_until_parked();
+        paint(window);
+        let undone = current(window);
+        assert_eq!(undone.0, before.0);
+        assert_artwork(&before.1, &undone.1);
+        window.dispatch_action(editor::actions::Redo);
+        window.run_until_parked();
+        paint(window);
+        let redone = current(window);
+        assert_eq!(redone.0, after.0);
+        assert_artwork(&after.1, &redone.1);
+        click(window, "GRAPHITE-GDD-CANVAS-BACK");
+        click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+        let destination = PathBuf::from("/project/infinite-canvas.gdd");
+        window.simulate_new_path_selection(|_| Some(destination.clone()));
+        window.run_until_parked();
+        let reopened = read_graphite_folder(filesystem.as_ref(), &destination)
+            .await
+            .expect("reopen converted artwork");
+        let output = reopened
+            .render_document_canvas(mode.target(target), Some(navigation.camera))
+            .await
+            .expect("render reopened artwork");
+        let (boards, artwork) = inspect(
+            output
+                .snapping_document
+                .as_deref()
+                .expect("reopened Canvas document"),
+        );
+        assert_eq!(boards, after.0);
+        assert_artwork(&after.1, &artwork);
         assert_eq!(
             filesystem.load_bytes(&source).await.expect("original ZIP"),
             original

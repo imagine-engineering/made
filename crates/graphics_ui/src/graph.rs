@@ -168,6 +168,7 @@ pub(crate) enum SavedGraphAction {
     },
     ReorderLayers(GddLayerOrder),
     GroupLayers(GddLayerGrouping),
+    ConvertToInfiniteCanvas,
     ExpandLayerStrokes,
     ApplyLayerOpacity(GddLayerOpacityKind),
     ToggleLayerClipping(usize),
@@ -1201,6 +1202,25 @@ pub(crate) fn render_saved_graph(
                             collapsed_depth = Some(layer.depth);
                         }
                         let dispatch = dispatch.clone();
+                        let artboard_menu = (editing && layer.is_artboard).then(|| {
+                            let dispatch = dispatch.clone();
+                            move |window: &mut Window, cx: &mut App| {
+                                let dispatch = dispatch.clone();
+                                ContextMenu::build(window, cx, |menu, _, _| {
+                                    menu.entry(
+                                        "Convert to Infinite Canvas",
+                                        None,
+                                        move |window, cx| {
+                                            dispatch(
+                                                SavedGraphAction::ConvertToInfiniteCanvas,
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                    )
+                                })
+                            }
+                        });
                         Some(crate::layers::render_saved_layer(
                             SavedLayerRow {
                                 layer,
@@ -1214,6 +1234,7 @@ pub(crate) fn render_saved_graph(
                                 ),
                                 expanded,
                             },
+                            artboard_menu,
                             move |action, window, cx| {
                                 let action = match action {
                                     SavedLayerAction::Select { extend, range } => {

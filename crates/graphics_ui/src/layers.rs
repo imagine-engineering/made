@@ -310,6 +310,7 @@ pub(crate) struct SavedLayerRow<'a> {
 
 pub(crate) fn render_saved_layer(
     row: SavedLayerRow<'_>,
+    menu: Option<impl Fn(&mut Window, &mut App) -> Entity<ContextMenu> + 'static>,
     dispatch: impl Fn(SavedLayerAction, &mut Window, &mut App) + Clone + 'static,
 ) -> impl IntoElement {
     let SavedLayerRow {
@@ -331,6 +332,23 @@ pub(crate) fn render_saved_layer(
         .child(
             div()
                 .debug_selector(move || format!("GRAPHITE-GDD-SAVED-LAYER-{index}"))
+                .when_some(menu, |row, menu| {
+                    let handle = ui::RightClickMenuHandle::default();
+                    let open_menu = handle.clone();
+                    row.on_mouse_down(gpui::MouseButton::Right, move |event, window, cx| {
+                        if open_menu.show_at(event.position, window, cx) {
+                            cx.stop_propagation();
+                            window.prevent_default();
+                        }
+                    })
+                    .child(
+                        div().absolute().size(px(0.)).child(
+                            ui::right_click_menu(("graphite-saved-layer-menu", index))
+                                .with_handle(handle)
+                                .menu(menu),
+                        ),
+                    )
+                })
                 .child(
                     Button::new(("graphite-gdd-saved-layer", index), name.clone())
                         .toggle_state(selected)

@@ -10474,6 +10474,21 @@ impl InspectedGddV1 {
         .await
     }
 
+    pub async fn remove_document_artboards_in_copy(
+        &self,
+        budget: GddArchiveBudget,
+    ) -> Result<Self, GddArchiveError> {
+        if self.hot_log_len() != 0 {
+            return Err(GddArchiveError::PendingGraphEdits);
+        }
+        let mut document = self.render_layer_edit_geometry(&budget).await?;
+        let (snapshot, _) = self
+            .finish_root_layer_edit(&mut document, remove_source_artboards, budget)
+            .await?;
+        snapshot.render_layer_edit_geometry(&budget).await?;
+        Ok(snapshot)
+    }
+
     pub async fn set_document_artboard_in_copy(
         &self,
         node: &GddGraphNode,
@@ -15795,6 +15810,159 @@ fn with_layer_portfolio<T>(
     Ok(result)
 }
 
+fn remove_source_artboards(document: &mut DocumentMessageHandler) -> Result<(), GddArchiveError> {
+    use graphite_editor::messages::prelude::*;
+
+    let interface = &document.network_interface;
+    let artboards: BTreeSet<_> = interface
+        .all_artboards()
+        .into_iter()
+        .map(LayerNodeIdentifier::to_node)
+        .collect();
+    if artboards.is_empty() {
+        return Err(GddArchiveError::UnchangedLayerStructure);
+    }
+    if artboards.iter().any(|artboard| {
+        interface
+            .document_node(artboard, &[])
+            .and_then(|node| node.inputs.get(LAYER_CONTENT_INPUT))
+            .is_none()
+    }) {
+        return Err(GddArchiveError::UnsupportedRootLayerEdit);
+    }
+    let previous: BTreeSet<_> = interface.document_network().nodes.keys().copied().collect();
+    let mut commands = VecDeque::new();
+    plan_document_layer_command(document, DocumentMessage::RemoveArtboards, &mut commands);
+    if !matches!(
+        commands.pop_front(),
+        Some(Message::Portfolio(PortfolioMessage::Document(
+            DocumentMessage::GraphOperation(GraphOperationMessage::RemoveArtboards),
+        )))
+    ) || !commands.is_empty()
+    {
+        return Err(GddArchiveError::UnsupportedRootLayerEdit);
+    }
+    GraphOperationMessageHandler::default().process_message(
+        GraphOperationMessage::RemoveArtboards,
+        &mut commands,
+        GraphOperationMessageContext {
+            network_interface: &mut document.network_interface,
+            collapsed: &mut document.collapsed,
+            node_graph: &mut document.node_graph_handler,
+        },
+    );
+    let interface = &document.network_interface;
+    let replacements: BTreeSet<_> = interface
+        .document_network()
+        .nodes
+        .keys()
+        .filter(|id| !previous.contains(id))
+        .copied()
+        .collect();
+    if replacements.len() != artboards.len()
+        || replacements
+            .iter()
+            .any(|id| matches!(id, NodeId(0) | NodeId(u64::MAX)) || !interface.is_merge(id, &[]))
+    {
+        return Err(GddArchiveError::IncompleteGraphNodeEdit);
+    }
+    for command in commands {
+        let Message::Portfolio(PortfolioMessage::Document(command)) = command else {
+            return Err(GddArchiveError::UnsupportedRootLayerEdit);
+        };
+        let interface = &mut document.network_interface;
+        match command {
+            DocumentMessage::NodeGraph(NodeGraphMessage::DeleteNodes {
+                node_ids,
+                delete_children: false,
+            }) if node_ids.iter().copied().collect::<BTreeSet<_>>() == artboards => {
+                interface.delete_nodes(node_ids, false, &[]);
+            }
+            DocumentMessage::NodeGraph(NodeGraphMessage::SetDisplayName {
+                node_id,
+                network_path,
+                alias,
+                skip_adding_history_step: true,
+            }) if network_path.is_empty() && replacements.contains(&node_id) => {
+                interface.set_display_name(&node_id, alias, &[]);
+            }
+            DocumentMessage::NodeGraph(NodeGraphMessage::ShiftNodePosition { node_id, x, y })
+                if replacements.contains(&node_id) =>
+            {
+                interface.shift_absolute_node_position(&node_id, IVec2::new(x, y), &[]);
+            }
+            DocumentMessage::NodeGraph(NodeGraphMessage::SetInput {
+                input_connector,
+                input,
+            }) => {
+                let Some(upstream) = input.as_node() else {
+                    return Err(GddArchiveError::UnsupportedRootLayerEdit);
+                };
+                // The source represents an absent Artboard content connection with a default NodeId.
+                if upstream == NodeId(0)
+                    && interface.document_node(&upstream, &[]).is_none()
+                    && input_connector
+                        .node_id()
+                        .is_some_and(|id| replacements.contains(&id))
+                    && input_connector.input_index() == LAYER_CONTENT_INPUT
+                {
+                    continue;
+                }
+                if interface.document_node(&upstream, &[]).is_none() {
+                    return Err(GddArchiveError::IncompleteGraphNodeEdit);
+                }
+                interface.set_input(&input_connector, input.clone(), &[]);
+                if interface.input_from_connector(&input_connector, &[]) != Some(&input) {
+                    return Err(GddArchiveError::IncompleteGraphNodeEdit);
+                }
+            }
+            DocumentMessage::GraphOperation(GraphOperationMessage::TransformChange {
+                layer,
+                transform,
+                transform_in: TransformIn::Local,
+                skip_rerender: false,
+            }) if transform.is_finite() && replacements.contains(&layer.to_node()) => {
+                GraphOperationMessageHandler::default().process_message(
+                    GraphOperationMessage::TransformChange {
+                        layer,
+                        transform,
+                        transform_in: TransformIn::Local,
+                        skip_rerender: false,
+                    },
+                    &mut VecDeque::new(),
+                    GraphOperationMessageContext {
+                        network_interface: interface,
+                        collapsed: &mut document.collapsed,
+                        node_graph: &mut document.node_graph_handler,
+                    },
+                );
+            }
+            DocumentMessage::AddTransaction
+            | DocumentMessage::NodeGraph(
+                NodeGraphMessage::RunDocumentGraph
+                | NodeGraphMessage::SelectedNodesUpdated
+                | NodeGraphMessage::SendGraph,
+            ) => {}
+            _ => return Err(GddArchiveError::UnsupportedRootLayerEdit),
+        }
+    }
+    let interface = &mut document.network_interface;
+    load_root_layer_structure(interface)?;
+    if artboards
+        .iter()
+        .any(|id| interface.document_node(id, &[]).is_some())
+        || previous
+            .difference(&artboards)
+            .any(|id| interface.document_node(id, &[]).is_none())
+        || replacements
+            .iter()
+            .any(|id| !interface.connected_to_output(id, &[]))
+    {
+        return Err(GddArchiveError::IncompleteGraphNodeEdit);
+    }
+    Ok(())
+}
+
 fn plan_document_layer_command(
     document: &mut DocumentMessageHandler,
     message: graphite_editor::messages::prelude::DocumentMessage,
@@ -19625,7 +19793,14 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
             let [content, translation, rotation, scale, skew] = node.inputs.as_slice() else {
                 return None;
             };
-            if !output_wire(content)
+            let definition = resolve_proto_node_type(transform::IDENTIFIER)?;
+            let has_source_content = output_wire(content) || {
+                // Removing an empty Artboard leaves the pinned Transform's default input.
+                let mut template = definition.default_node_template();
+                template.normalize_stored_types();
+                template.into_parts().0.inputs.first() == Some(content)
+            };
+            if !has_source_content
                 || ![translation, scale, skew].iter().all(|input| {
                     matches!(input.as_value(), Some(TaggedValue::DVec2(value)) if value.is_finite())
                 })
@@ -19635,7 +19810,7 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
                 return None;
             }
             (
-                resolve_proto_node_type(transform::IDENTIFIER)?,
+                definition,
                 node.inputs.iter().enumerate().collect(),
                 SavedGraphicProfile::Transform,
             )
