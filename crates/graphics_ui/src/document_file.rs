@@ -20946,7 +20946,7 @@ impl Render for GraphiteDocumentItem {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::png_workflow::tests::{click, native_workspace, paint};
     use gpui::{TestAppContext, UpdateGlobal as _};
@@ -43877,12 +43877,17 @@ mod tests {
         );
     }
 
+    pub(crate) async fn verify_shared_native_path_topology(cx: &mut TestAppContext) {
+        check_native_path_topology_edit(cx, NativePathTopologyTest::CutAndPaste).await;
+    }
+
     enum NativePathTopologyTest {
         Pen,
         HandleOverlay,
         Duplicate,
         Copy,
         Cut,
+        CutAndPaste,
         Paste,
         Slide,
         Transform {
@@ -44115,6 +44120,58 @@ mod tests {
             assert_eq!(saved_vector(window), before);
             return;
         }
+        let cut_and_paste = matches!(edit, NativePathTopologyTest::CutAndPaste);
+        if cut_and_paste {
+            let position =
+                |point: DVec2| pane.origin + gpui::point(px(point.x as f32), px(point.y as f32));
+            choose_point(window, *endpoint);
+            let start = anchor_position(window, *endpoint);
+            let finish = start + DVec2::new(19., -13.);
+            window.simulate_mouse_down(
+                position(start),
+                gpui::MouseButton::Left,
+                Default::default(),
+            );
+            window.simulate_mouse_move(
+                position(finish),
+                gpui::MouseButton::Left,
+                Default::default(),
+            );
+            window.run_until_parked();
+            paint(window);
+            item.read_with(window, |item, cx| {
+                let drag = item
+                    .scene_canvas
+                    .as_ref()
+                    .and_then(|canvas| canvas.path_tool.as_ref())
+                    .and_then(|tool| tool.drag.as_ref())
+                    .expect("Path draft before switching tools");
+                assert!(drag.preview.is_some());
+                assert!(Arc::ptr_eq(&item.model.read(cx).revision, &baseline.0));
+            });
+            window.simulate_keystrokes("v");
+            window.simulate_mouse_up(
+                position(finish),
+                gpui::MouseButton::Left,
+                Default::default(),
+            );
+            window.run_until_parked();
+            paint(window);
+            item.read_with(window, |item, cx| {
+                assert!(
+                    item.scene_canvas
+                        .as_ref()
+                        .expect("Canvas")
+                        .select_tool_active()
+                );
+                assert!(item.copy_task.is_none());
+                assert!(Arc::ptr_eq(&item.model.read(cx).revision, &baseline.0));
+                assert!(!item.is_dirty(cx));
+            });
+            click(window, "GRAPHITE-GDD-CANVAS-PATH-POINTS");
+            assert_eq!(saved_vector(window), before);
+        }
+        let cutting = cut_and_paste || matches!(edit, NativePathTopologyTest::Cut);
         let cut_key = if cfg!(target_os = "macos") {
             "cmd-x"
         } else {
@@ -44125,6 +44182,7 @@ mod tests {
             NativePathTopologyTest::Copy
                 | NativePathTopologyTest::Paste
                 | NativePathTopologyTest::Cut
+                | NativePathTopologyTest::CutAndPaste
         ) {
             use graphite_editor::messages::clipboard::utility_types::ClipboardItem as SourceClipboardItem;
 
@@ -44137,7 +44195,7 @@ mod tests {
                 cx.write_to_clipboard(ClipboardItem::new_string("existing clipboard".into()))
             });
             window.simulate_keystrokes(key);
-            if matches!(edit, NativePathTopologyTest::Cut) {
+            if cutting {
                 window.simulate_keystrokes(cut_key);
             }
             item.read_with(window, |_, cx| {
@@ -44222,9 +44280,10 @@ mod tests {
         }
         let edit_count = match edit {
             NativePathTopologyTest::Transform { .. } => 3,
-            NativePathTopologyTest::Nudge => 2,
+            NativePathTopologyTest::Nudge | NativePathTopologyTest::CutAndPaste => 2,
             _ => 1,
         };
+        let mut after_cut = None;
         let edited = if matches!(edit, NativePathTopologyTest::Pen) {
             click(window, "GRAPHITE-GDD-CANVAS-PEN-TOOL");
             let start = anchor_position(window, *joining);
@@ -44395,7 +44454,7 @@ mod tests {
                 );
             });
             duplicated
-        } else if matches!(edit, NativePathTopologyTest::Cut) {
+        } else if cutting {
             let clipboard = item.read_with(window, |_, cx| {
                 cx.read_from_clipboard()
                     .and_then(|item| item.text())
@@ -44431,7 +44490,76 @@ mod tests {
                     Some(clipboard.as_str())
                 );
             });
-            cut
+            if cut_and_paste {
+                item.read_with(window, |item, cx| {
+                    assert_eq!(
+                        item.model
+                            .read(cx)
+                            .gdd_contents()
+                            .expect("cut archive")
+                            .history_len(),
+                        baseline.1 + 1
+                    );
+                });
+                let paste_key = if cfg!(target_os = "macos") {
+                    "cmd-v"
+                } else {
+                    "ctrl-v"
+                };
+                window.simulate_keystrokes(paste_key);
+                window.run_until_parked();
+                paint(window);
+                let pasted = saved_vector(window);
+                assert_eq!(
+                    pasted.point_domain.ids().len(),
+                    cut.point_domain.ids().len() + 2
+                );
+                let insertions = pasted
+                    .segment_iter()
+                    .filter(|(id, ..)| !cut.segment_domain.ids().contains(id))
+                    .collect::<Vec<_>>();
+                let [(_, geometry, first, last)] = insertions.as_slice() else {
+                    panic!("one pasted source segment");
+                };
+                assert_eq!(
+                    *geometry,
+                    before.segment_iter().next().expect("original cubic").1
+                );
+                assert!(
+                    [first, last]
+                        .into_iter()
+                        .all(|id| !before.point_domain.ids().contains(id))
+                );
+                for (id, geometry, first, last) in cut.segment_iter() {
+                    assert_eq!(
+                        pasted.segment_points_from_id(id),
+                        Some((first, last, geometry))
+                    );
+                }
+                item.read_with(window, |item, cx| {
+                    let tool = item
+                        .scene_canvas
+                        .as_ref()
+                        .and_then(|canvas| canvas.path_tool.as_ref())
+                        .expect("Path tool after paste");
+                    assert_eq!(tool.selected.len(), 2);
+                    assert!(
+                        tool.selected
+                            .iter()
+                            .all(|point| [Some(*first), Some(*last)].contains(&point.as_anchor()))
+                    );
+                    assert_eq!(
+                        cx.read_from_clipboard()
+                            .and_then(|item| item.text())
+                            .as_deref(),
+                        Some(clipboard.as_str())
+                    );
+                });
+                after_cut = Some(cut);
+                pasted
+            } else {
+                cut
+            }
         } else if matches!(edit, NativePathTopologyTest::Paste) {
             use graphite_editor::messages::clipboard::utility_types::ClipboardItem as SourceClipboardItem;
 
@@ -45361,16 +45489,26 @@ mod tests {
                     .clone(),
             )
         });
-        for _ in 0..edit_count {
+        for step in 0..edit_count {
             window.dispatch_action(editor::actions::Undo);
             window.run_until_parked();
             paint(window);
+            if step == 0
+                && let Some(cut) = &after_cut
+            {
+                assert_eq!(&saved_vector(window), cut);
+            }
         }
         assert_eq!(saved_vector(window), before);
-        for _ in 0..edit_count {
+        for step in 0..edit_count {
             window.dispatch_action(editor::actions::Redo);
             window.run_until_parked();
             paint(window);
+            if step == 0
+                && let Some(cut) = &after_cut
+            {
+                assert_eq!(&saved_vector(window), cut);
+            }
         }
         assert_eq!(saved_vector(window), edited);
         click(window, "GRAPHITE-GDD-CANVAS-BACK");
