@@ -1323,6 +1323,11 @@ struct SavedShapeTypeMenu<Choice: 'static> {
     change: fn(Choice) -> NodeCopyChange,
 }
 
+const GRID_TYPE_CHOICES: [(ShapeGridType, &str); 2] = [
+    (ShapeGridType::Rectangular, "Rectangular"),
+    (ShapeGridType::Isometric, "Isometric"),
+];
+
 const SPIRAL_TYPE_CHOICES: [(ShapeSpiralType, &str); 2] = [
     (ShapeSpiralType::Archimedean, "Archimedean"),
     (ShapeSpiralType::Logarithmic, "Logarithmic"),
@@ -2800,6 +2805,7 @@ enum NodeCopyChange {
     ShapeParameter(GddShapeParameter, f64),
     ArcType(ShapeArcType),
     SpiralType(ShapeSpiralType),
+    GridType(ShapeGridType),
     ShapeEndpoint(DVec2),
     RectangleCorners(GddRectangleCornerChange),
     EllipseRadiusSource(GddEllipseAxis, Option<Box<GddGraphNode>>),
@@ -2909,6 +2915,9 @@ impl NodeCopyChange {
             }
             Self::SpiralType(spiral_type) => {
                 Box::pin(archive.set_spiral_type_in_copy(node, spiral_type, ARCHIVE_BUDGET))
+            }
+            Self::GridType(grid_type) => {
+                Box::pin(archive.set_grid_type_in_copy(node, grid_type, ARCHIVE_BUDGET))
             }
             Self::EllipseRadiusSource(axis, source) => Box::pin(async move {
                 archive
@@ -18883,6 +18892,20 @@ canvas.resize_armed = !canvas.resize_armed;
                                     working, window, cx,
                                 ))
                             })
+                            .when_some(selected.grid_type(), |panel, grid_type| {
+                                panel.child(self.render_saved_shape_type(
+                                    selected, grid_type,
+                                    SavedShapeTypeMenu {
+                                        choices: &GRID_TYPE_CHOICES,
+                                        label: "Grid Type",
+                                        copy_label: "Save Grid Type in a Copy",
+                                        selector: "GRAPHITE-GDD-SAVED-GRID-TYPE",
+                                        id: "graphite-gdd-saved-grid-type",
+                                        change: NodeCopyChange::GridType,
+                                    },
+                                    working, window, cx,
+                                ))
+                            })
                             .when_some(selected.rectangle_corners().filter(|_| working), |panel, corners| {
                                 panel.child(self.render_rectangle_corners(form, corners, cx))
                             })
@@ -19448,6 +19471,7 @@ canvas.resize_armed = !canvas.resize_armed;
                             | NodeCopyChange::ShapeParameter(_, _)
                             | NodeCopyChange::ArcType(_)
                             | NodeCopyChange::SpiralType(_)
+                            | NodeCopyChange::GridType(_)
                             | NodeCopyChange::ShapeEndpoint(_)
                             | NodeCopyChange::RectangleCorners(_)
                             | NodeCopyChange::EllipseRadiusSource(_, _),
@@ -49798,6 +49822,109 @@ mod tests {
             Some(PaintedShapeEdit::GridCells),
         )
         .await;
+    }
+
+    #[gpui::test]
+    async fn at_r13_8_workspace_changes_and_reopens_saved_grid_type(cx: &mut TestAppContext) {
+        use graphite_core_types::NodeParameter;
+        use graphite_std::vector_nodes::generator_nodes::grid;
+
+        let (workspace, window) = native_workspace(cx).await;
+        window.simulate_resize(gpui::size(px(1160.), px(1400.)));
+        window.run_until_parked();
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let source = PathBuf::from("/project/saved-grid-type-source.gdd");
+        window.dispatch_action(NewGraphiteFolder);
+        window.run_until_parked();
+        window.simulate_new_path_selection(|_| Some(source.clone()));
+        window.run_until_parked();
+        let item = workspace
+            .read_with(window, |workspace, cx| {
+                workspace.active_item_as::<GraphiteDocumentItem>(cx)
+            })
+            .expect("native working Grid document");
+        let original = read_graphite_folder(filesystem.as_ref(), &source)
+            .await
+            .expect("original Grid document")
+            .folder_files()
+            .expect("original Grid folder entries");
+
+        paint(window);
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        click(window, "GRAPHITE-NODE-CATALOG");
+        click(window, "GRAPHITE-NODE-CATALOG-SEARCH");
+        window.simulate_input("Grid");
+        window.run_until_parked();
+        paint(window);
+        click(window, "GRAPHITE-NODE-CATALOG-ADD-Grid");
+        click(window, "GRAPHITE-NODE-CATALOG");
+        click(window, "GRAPHITE-GDD-NODE-COPY");
+        click(window, "GRAPHITE-GDD-NODE-COPY-CHOOSE");
+        click(window, "GRAPHITE-GDD-NODE-COPY-ITEM-0");
+
+        let state = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, cx| {
+                let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                    panic!("ready Grid Inspector");
+                };
+                let node = form.selected_node().expect("selected Grid");
+                let port = node
+                    .input_ports()
+                    .iter()
+                    .find(|port| port.index == grid::GridTypeInput::INDEX)
+                    .expect("original Grid Type connector");
+                assert!(port.source.is_none());
+                assert!(!port.exposed);
+                assert_eq!(node.grid_dimensions(), Some([10, 10]));
+                assert!(node.boolean_input().expect("Connect Cells").value);
+                let archive = item.model.read(cx).gdd_contents().expect("working graph");
+                (
+                    node.grid_type().expect("literal Grid Type"),
+                    node.storage_id(),
+                    archive.history_len(),
+                    archive.can_move_history(GddHistoryDirection::Redo),
+                )
+            })
+        };
+        let menu = "GRAPHITE-GDD-SAVED-GRID-TYPE";
+        let (initial, identity, history, _) = state(window);
+        assert_eq!(initial, ShapeGridType::Rectangular);
+        click(window, menu);
+        click(window, "MENU_ITEM-Rectangular");
+        assert_eq!(state(window), (initial, identity, history, false));
+        click(window, menu);
+        click(window, "MENU_ITEM-Isometric");
+        let updated = (ShapeGridType::Isometric, identity, history + 1, false);
+        assert_eq!(state(window), updated);
+        click(window, "GRAPHITE-GDD-UNDO");
+        assert_eq!(state(window), (initial, identity, history + 1, true));
+        click(window, "GRAPHITE-GDD-REDO");
+        assert_eq!(state(window), updated);
+
+        let published = PathBuf::from("/project/saved-grid-type-result.gdd");
+        click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+        window.simulate_new_path_selection(|_| Some(published.clone()));
+        window.run_until_parked();
+        let saved = read_graphite_folder(filesystem.as_ref(), &published)
+            .await
+            .expect("reopened Grid");
+        let graph = saved.graph_inspection().await.expect("editable saved Grid");
+        let node = graph
+            .nodes
+            .iter()
+            .find(|node| node.storage_id() == identity)
+            .expect("same Grid generator");
+        assert_eq!(node.grid_type(), Some(ShapeGridType::Isometric));
+        assert_eq!(node.grid_dimensions(), Some([10, 10]));
+        assert!(node.boolean_input().expect("saved Connect Cells").value);
+        let original_again = read_graphite_folder(filesystem.as_ref(), &source)
+            .await
+            .expect("retained original Grid")
+            .folder_files()
+            .expect("original folder entries");
+        assert_eq!(original_again, original);
     }
 
     #[gpui::test]

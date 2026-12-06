@@ -629,6 +629,10 @@ pub enum GddArchiveError {
     InvalidGridCount,
     #[error("The Grid already has this count")]
     UnchangedGridCount,
+    #[error("This Grid does not have an editable literal Grid Type")]
+    UnsupportedGridType,
+    #[error("The saved Grid spacing and angles do not produce finite geometry for this type")]
+    InvalidGridType,
     #[error("Enter an Ellipse radius in pixels with a finite diameter.")]
     InvalidEllipseRadius,
     #[error("Enter a different Ellipse radius.")]
@@ -4739,6 +4743,7 @@ enum SavedGraphicProfile {
     Grid {
         dimensions: [i64; 2],
         connected: bool,
+        grid_type: ShapeGridType,
     },
     Arrow {
         endpoint: DVec2,
@@ -6359,6 +6364,13 @@ impl GddGraphNode {
     pub fn arrow_dimensions(&self) -> Option<[f64; 3]> {
         match self.graphic_profile? {
             SavedGraphicProfile::Arrow { dimensions, .. } => Some(dimensions),
+            _ => None,
+        }
+    }
+
+    pub fn grid_type(&self) -> Option<ShapeGridType> {
+        match self.graphic_profile? {
+            SavedGraphicProfile::Grid { grid_type, .. } => Some(grid_type),
             _ => None,
         }
     }
@@ -17827,6 +17839,55 @@ impl InspectedGddV1 {
         Ok(copy)
     }
 
+    pub async fn set_grid_type_in_copy(
+        &self,
+        node: &GddGraphNode,
+        grid_type: ShapeGridType,
+        budget: GddArchiveBudget,
+    ) -> Result<Self, GddArchiveError> {
+        self.check_node_edit_target(node)?;
+        let previous = node
+            .grid_type()
+            .ok_or(GddArchiveError::UnsupportedGridType)?;
+        if grid_type == previous {
+            return Err(GddArchiveError::UnchangedGraphInput);
+        }
+        let path = node.network_path.as_slice();
+        let mut interface = self.runtime_graph().await?.into_interface()?;
+        let original = interface
+            .document_node(&node.local_id, path)
+            .ok_or(GddArchiveError::UnsupportedGridType)?;
+        if !matches!(checked_saved_graphic_node(original),
+            Some((_, SavedGraphicProfile::Grid { grid_type, .. })) if grid_type == previous)
+        {
+            return Err(GddArchiveError::UnsupportedGridType);
+        }
+        let index = grid::GridTypeInput::INDEX;
+        let mut expected = original.clone();
+        let input = expected
+            .inputs
+            .get_mut(index)
+            .ok_or(GddArchiveError::UnsupportedGridType)?;
+        let updated = NodeInput::value(TaggedValue::GridType(grid_type), input.is_exposed());
+        *input = updated.clone();
+        if checked_saved_graphic_node(&expected).is_none() {
+            return Err(GddArchiveError::InvalidGridType);
+        }
+        let connector = InputConnector::node_at_index(node.local_id, index);
+        interface.set_input(&connector, updated, path);
+        if interface.document_node(&node.local_id, path) != Some(&expected) {
+            return Err(GddArchiveError::IncompleteGraphNodeEdit);
+        }
+        let copy = self
+            .finish_graph_input(node, interface, index, None, budget)
+            .await?;
+        let restored = copy.runtime_graph().await?.into_interface()?;
+        if restored.document_node(&node.local_id, path) != Some(&expected) {
+            return Err(GddArchiveError::IncompleteGraphNodeEdit);
+        }
+        Ok(copy)
+    }
+
     pub async fn set_shape_parameter_in_copy(
         &self,
         node: &GddGraphNode,
@@ -23335,6 +23396,7 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
                 SavedGraphicProfile::Grid {
                     dimensions,
                     connected: *connected,
+                    grid_type: *mode,
                 },
             )
         }
