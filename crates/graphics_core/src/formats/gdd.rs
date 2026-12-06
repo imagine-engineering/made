@@ -17058,6 +17058,32 @@ fn raster_adjustment_inputs(document: &DocumentNode) -> Vec<GddRasterAdjustmentI
         .collect()
 }
 
+fn valid_saved_gradient_transform(transform: DAffine2) -> bool {
+    let [
+        x_axis_x,
+        x_axis_y,
+        y_axis_x,
+        y_axis_y,
+        translate_x,
+        translate_y,
+    ] = transform.to_cols_array();
+    let determinant = x_axis_x * y_axis_y - x_axis_y * y_axis_x;
+    let reciprocal = determinant.recip();
+    if !transform.is_finite() || !determinant.is_finite() || !reciprocal.is_finite() {
+        return false;
+    }
+    // The source renderer inverts this transform. Check the coefficients before glam's assertions.
+    let inverse = [
+        y_axis_y * reciprocal,
+        -x_axis_y * reciprocal,
+        -y_axis_x * reciprocal,
+        x_axis_x * reciprocal,
+    ];
+    inverse.into_iter().all(f64::is_finite)
+        && (inverse[0] * translate_x + inverse[2] * translate_y).is_finite()
+        && (inverse[1] * translate_x + inverse[3] * translate_y).is_finite()
+}
+
 fn valid_saved_gradient_ramp(ramp: &GradientRamp) -> bool {
     let stops = &ramp.stops;
     let count = stops.color.len();
@@ -18558,9 +18584,24 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
                     .to_gamma_srgb_channels()
                     .into_iter()
                     .all(f32::is_finite),
+                TaggedValue::GradientRamp(ramp) => valid_saved_gradient_ramp(ramp),
                 value => value.is_no_paint(),
             };
             let backup = hidden_graph_color(node, backup_index)?;
+            let backup_gradient = node.input(fill::BackupGradientInput)?;
+            let gradient_form = node.input(fill::GradientFormInput)?;
+            let has_transform = node.input(fill::HasTransformInput)?;
+            let transform = node.input(fill::TransformInput)?;
+            let active_transform =
+                matches!(has_transform.as_value(), Some(TaggedValue::Bool(true)));
+            if !matches!(backup_gradient.as_value(), Some(TaggedValue::GradientRamp(ramp)) if valid_saved_gradient_ramp(ramp))
+                || !matches!(gradient_form.as_value(), Some(TaggedValue::GradientForm(_)))
+                || !matches!(has_transform.as_value(), Some(TaggedValue::Bool(_)))
+                || !matches!(transform.as_value(), Some(TaggedValue::DAffine2(matrix))
+                    if matrix.is_finite() && (!active_transform || valid_saved_gradient_transform(*matrix)))
+            {
+                return None;
+            }
             if !valid_paint
                 || !backup
                     .to_gamma_srgb_channels()
@@ -18572,6 +18613,10 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
             let mut replacements = vec![
                 (paint_index, paint),
                 (backup_index, node.inputs.get(backup_index)?),
+                (fill::BackupGradientInput::INDEX, backup_gradient),
+                (fill::GradientFormInput::INDEX, gradient_form),
+                (fill::HasTransformInput::INDEX, has_transform),
+                (fill::TransformInput::INDEX, transform),
             ];
             if output_wire(content) {
                 replacements.push((content_index, content));
@@ -27486,7 +27531,10 @@ mod tests {
         }
     }
 
-    async fn saved_paint_value_artboard(value: DocumentNode) -> PreservedGddV1 {
+    async fn saved_paint_value_artboard(
+        value: DocumentNode,
+        upstream: impl IntoIterator<Item = (NodeId, DocumentNode)>,
+    ) -> PreservedGddV1 {
         use graphite_resource::ResourceRegistry;
 
         struct PaintLayers;
@@ -27532,6 +27580,7 @@ mod tests {
                 (NodeId(3), value),
             ]
             .into_iter()
+            .chain(upstream)
             .collect(),
             exports: vec![NodeInput::node(NodeId(1), 0)],
             ..Default::default()
@@ -27572,7 +27621,7 @@ mod tests {
                 ])
                 .into_parts()
                 .0;
-            let original = saved_paint_value_artboard(value).await;
+            let original = saved_paint_value_artboard(value, []).await;
             let files = original.folder_files().expect("saved source files");
             let runtime = original
                 .runtime_graph()
@@ -27651,7 +27700,7 @@ mod tests {
                 ])
                 .into_parts()
                 .0;
-            let original = saved_paint_value_artboard(value).await;
+            let original = saved_paint_value_artboard(value, []).await;
             let files = original.folder_files().expect("saved source files");
             let runtime = original
                 .runtime_graph()
@@ -30017,6 +30066,110 @@ mod tests {
                     }
                 }
             }
+        });
+    }
+
+    #[test]
+    fn at_gra_node_272_2_renders_the_saved_gradient_paint_on_vector_geometry() {
+        use graphite_core_types::color::SRGBA8;
+        use graphite_std::vector_types::{Gradient, GradientForm};
+
+        futures::executor::block_on(async {
+            let colors = [
+                SRGBA8::new(31, 93, 121, 255),
+                SRGBA8::new(210, 126, 30, 102),
+            ];
+            let ramp = GradientRamp::from(Gradient::from(colors.map(Color::from).to_vec()));
+            let backup = GradientRamp::from(Gradient::black_to_white());
+            let transform = DAffine2::from_scale_angle_translation(
+                DVec2::new(24., 11.),
+                0.25,
+                DVec2::new(7., 9.),
+            );
+            let bind = |value| Some(NodeInput::value(value, false));
+            let fill = resolve_proto_node_type(fill::IDENTIFIER)
+                .expect("pinned Fill")
+                .node_template_input_override([
+                    Some(NodeInput::node(NodeId(4), 0)),
+                    bind(TaggedValue::GradientRamp(ramp.clone())),
+                    bind(TaggedValue::Color(Color::GREEN)),
+                    bind(TaggedValue::GradientRamp(backup.clone())),
+                    bind(TaggedValue::GradientForm(GradientForm::Radial)),
+                    bind(TaggedValue::Bool(true)),
+                    bind(TaggedValue::DAffine2(transform)),
+                ])
+                .into_parts()
+                .0;
+            let rectangle = resolve_proto_node_type(rectangle::IDENTIFIER)
+                .expect("pinned Rectangle")
+                .default_node_template()
+                .into_parts()
+                .0;
+            let archive = saved_paint_value_artboard(fill, [(NodeId(4), rectangle)]).await;
+            let original = archive.folder_files().expect("original folder files");
+            let runtime = archive.runtime_graph().await.expect("typed reopened graph");
+            let paint = runtime.network.nodes.values().find(|node| {
+                matches!(&node.implementation, DocumentNodeImplementation::ProtoNode(id) if id == &fill::IDENTIFIER)
+            }).expect("same pinned Fill");
+            assert_eq!(
+                paint.input(fill::PaintInput).and_then(NodeInput::as_value),
+                Some(&TaggedValue::GradientRamp(ramp))
+            );
+            assert_eq!(
+                paint
+                    .input(fill::BackupGradientInput)
+                    .and_then(NodeInput::as_value),
+                Some(&TaggedValue::GradientRamp(backup))
+            );
+            assert_eq!(
+                paint
+                    .input(fill::BackupColorInput)
+                    .and_then(NodeInput::as_value),
+                Some(&TaggedValue::Color(Color::GREEN))
+            );
+            assert_eq!(
+                paint
+                    .input(fill::TransformInput)
+                    .and_then(NodeInput::as_value),
+                Some(&TaggedValue::DAffine2(transform))
+            );
+            let mut invalid = paint.clone();
+            for transform in [DAffine2::ZERO, DAffine2::from_scale(DVec2::splat(1e-160))] {
+                invalid.inputs[fill::TransformInput::INDEX] =
+                    NodeInput::value(TaggedValue::DAffine2(transform), false);
+                assert!(checked_saved_graphic_node(&invalid).is_none());
+            }
+            let output = archive
+                .render_document_canvas_svg(
+                    UVec2::splat(256),
+                    1.,
+                    None,
+                    path_monitor_viewport_budget(),
+                )
+                .await
+                .expect("render gradient Fill");
+            let RenderOutputType::Svg { svg, .. } = output.render.data else {
+                panic!("saved gradient-painted vector SVG");
+            };
+            assert!(
+                svg.contains("<radialGradient")
+                    && svg.contains("<path")
+                    && svg.contains("gradientTransform"),
+                "{svg}"
+            );
+            for color in colors {
+                assert!(
+                    svg.contains(&format!(r##"stop-color="#{}""##, color.to_rgb_hex())),
+                    "{svg}"
+                );
+            }
+            assert!(svg.contains(r#"stop-opacity="0.4""#), "{svg}");
+            assert_eq!(
+                archive
+                    .folder_files()
+                    .expect("folder files after rendering"),
+                original
+            );
         });
     }
 
