@@ -72,8 +72,12 @@ use graphite_editor::{
             PreferencesMessageHandler, ToolMessage, ViewportMessage, ViewportMessageHandler,
         },
         tool::{
-            common_functionality::{pivot::PivotGizmo, shape_editor::ShapeState},
+            common_functionality::{
+                pivot::PivotGizmo, shape_editor::ShapeState,
+                utility_functions::closest_open_path_endpoint,
+            },
             tool_messages::{
+                freehand_tool::{FreehandTool, FreehandToolMessage},
                 path_tool::{PathOptionsUpdate, PathOverlayMode, PathTool},
                 pen_tool::PenTool,
             },
@@ -353,8 +357,8 @@ pub enum GddArchiveError {
     UnsupportedCanvasPathDuplicate,
     #[error("The source Graphite Path insertion could not be saved.")]
     UnsupportedCanvasPathInsertion,
-    #[error("Use Pen inside an editable Artboard or at an open endpoint on the selected Path.")]
-    UnsupportedCanvasPenGesture,
+    #[error("Draw inside an editable Artboard or at an open endpoint on the selected Path.")]
+    UnsupportedCanvasDrawingGesture,
     #[error("The source Graphite Path tool could not initialize its native environment.")]
     SourcePathToolUnavailable,
     #[error("This Graphite Path point movement would produce invalid geometry.")]
@@ -972,41 +976,52 @@ impl GddCanvasPathHandleGesture {
     }
 }
 
-pub enum GddCanvasPenEdit {
+pub enum GddCanvasPathDrawingEdit {
     ExistingPath(Box<GddCanvasPathEdit>),
-    NewLayer(Box<GddCanvasPenLayerEdit>),
+    NewLayer(Box<GddCanvasDrawnPathLayer>),
 }
 
-pub struct GddCanvasPenLayerEdit {
+pub struct GddCanvasDrawnPathLayer {
     snapshot: Arc<()>,
     interface: Mutex<NodeNetworkInterface>,
 }
 
-struct PenSourcePath {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GddCanvasPathDrawingTool {
+    Pen,
+    Freehand,
+}
+
+enum SourcePathDrawingTool {
+    Pen(Box<PenTool>),
+    Freehand(Box<FreehandTool>),
+}
+
+struct DrawingSourcePath {
     storage_id: StorageNodeId,
-    endpoint: PointId,
+    endpoint: Option<PointId>,
     source_vector: Vector,
     original_points: BTreeSet<PointId>,
     original_segments: BTreeSet<SegmentId>,
 }
 
-pub struct GddCanvasPenGesture {
+pub struct GddCanvasPathDrawingGesture {
     snapshot: Arc<()>,
-    source: Option<PenSourcePath>,
+    source: Option<DrawingSourcePath>,
     layer: Option<(LayerNodeIdentifier, NodeId)>,
     inserted_points: BTreeSet<PointId>,
     inserted_segments: BTreeSet<SegmentId>,
     document: Box<DocumentMessageHandler>,
     input: InputPreprocessorMessageHandler,
     viewport: ViewportMessageHandler,
-    tool: PenTool,
+    tool: SourcePathDrawingTool,
     shape: ShapeState,
 }
 
-impl GddCanvasPenGesture {
+impl GddCanvasPathDrawingGesture {
     fn dispatch(
         &mut self,
-        message: PenToolMessage,
+        message: ToolMessage,
         pointer: GddCanvasPathPointer,
     ) -> Result<(), GddArchiveError> {
         if !pointer.position.is_finite() {
@@ -1023,24 +1038,37 @@ impl GddCanvasPenGesture {
                 self.input.keyboard.set(key as usize);
             }
         }
-        let mut pending = VecDeque::from([Message::Tool(ToolMessage::Pen(message))]);
+        let mut pending = VecDeque::from([Message::Tool(message)]);
         let mut processed = 0;
         while let Some(message) = pending.pop_front() {
             processed += 1;
             if processed > 128 {
-                return Err(GddArchiveError::UnsupportedCanvasPenGesture);
+                return Err(GddArchiveError::UnsupportedCanvasDrawingGesture);
             }
             match message {
-                Message::Tool(ToolMessage::Pen(message)) => {
-                    pending.extend(dispatch_source_canvas_tool(
-                        &mut self.tool,
-                        &mut self.document,
-                        &self.input,
-                        &mut self.shape,
-                        &self.viewport,
-                        ToolMessage::Pen(message),
-                    )?);
-                }
+                Message::Tool(message) => match (&mut self.tool, message) {
+                    (SourcePathDrawingTool::Pen(tool), message @ ToolMessage::Pen(_)) => {
+                        pending.extend(dispatch_source_canvas_tool(
+                            tool.as_mut(),
+                            &mut self.document,
+                            &self.input,
+                            &mut self.shape,
+                            &self.viewport,
+                            message,
+                        )?);
+                    }
+                    (SourcePathDrawingTool::Freehand(tool), message @ ToolMessage::Freehand(_)) => {
+                        pending.extend(dispatch_source_canvas_tool(
+                            tool.as_mut(),
+                            &mut self.document,
+                            &self.input,
+                            &mut self.shape,
+                            &self.viewport,
+                            message,
+                        )?);
+                    }
+                    _ => {}
+                },
                 Message::Portfolio(PortfolioMessage::Document(
                     DocumentMessage::GraphOperation(operation),
                 )) => {
@@ -1053,11 +1081,11 @@ impl GddCanvasPenGesture {
                         self.document
                             .network_interface
                             .selected_nodes_mut(&[])
-                            .ok_or(GddArchiveError::UnsupportedCanvasPenGesture)?
+                            .ok_or(GddArchiveError::UnsupportedCanvasDrawingGesture)?
                             .set_selected_nodes(nodes);
                         self.shape.set_selected_layers(vec![layer]);
                     }
-                    _ => return Err(GddArchiveError::UnsupportedCanvasPenGesture),
+                    _ => return Err(GddArchiveError::UnsupportedCanvasDrawingGesture),
                 },
                 Message::Defer(DeferMessage::AfterGraphRun { messages }) => {
                     pending.extend(messages)
@@ -1081,10 +1109,10 @@ impl GddCanvasPenGesture {
                 modification_type,
             } => {
                 let Some((active, path)) = self.layer else {
-                    return Err(GddArchiveError::UnsupportedCanvasPenGesture);
+                    return Err(GddArchiveError::UnsupportedCanvasDrawingGesture);
                 };
                 if active != layer {
-                    return Err(GddArchiveError::UnsupportedCanvasPenGesture);
+                    return Err(GddArchiveError::UnsupportedCanvasDrawingGesture);
                 }
                 self.apply_vector_operation(path, modification_type)
             }
@@ -1129,7 +1157,7 @@ impl GddCanvasPenGesture {
                 }
                 Ok(())
             }
-            _ => Err(GddArchiveError::UnsupportedCanvasPenGesture),
+            _ => Err(GddArchiveError::UnsupportedCanvasDrawingGesture),
         }
     }
 
@@ -1152,10 +1180,10 @@ impl GddCanvasPenGesture {
             || nodes.len() != 1
             || insert_index != 0
         {
-            return Err(GddArchiveError::UnsupportedCanvasPenGesture);
+            return Err(GddArchiveError::UnsupportedCanvasDrawingGesture);
         }
         let Some((NodeId(0), mut template)) = nodes.pop() else {
-            return Err(GddArchiveError::UnsupportedCanvasPenGesture);
+            return Err(GddArchiveError::UnsupportedCanvasDrawingGesture);
         };
         let parent_transform = metadata.transform_to_viewport(parent);
         if !parent_transform.is_finite() || parent_transform.matrix2.determinant() == 0. {
@@ -1236,7 +1264,7 @@ impl GddCanvasPenGesture {
             } if points.iter().all(|point| {
                 self.source
                     .as_ref()
-                    .is_some_and(|source| *point == source.endpoint)
+                    .is_some_and(|source| Some(*point) == source.endpoint)
                     || self.inserted_points.contains(point)
             }) && handles
                 .into_iter()
@@ -1265,7 +1293,7 @@ impl GddCanvasPenGesture {
                                 source.original_segments.contains(&handle.segment)
                             })
                     }) => {}
-            _ => return Err(GddArchiveError::UnsupportedCanvasPenGesture),
+            _ => return Err(GddArchiveError::UnsupportedCanvasDrawingGesture),
         }
         self.document
             .network_interface
@@ -1273,50 +1301,72 @@ impl GddCanvasPenGesture {
         Ok(())
     }
 
+    pub fn is_pen(&self) -> bool {
+        matches!(self.tool, SourcePathDrawingTool::Pen(_))
+    }
+
     pub fn press(&mut self, pointer: GddCanvasPathPointer) -> Result<(), GddArchiveError> {
-        self.dispatch(
-            PenToolMessage::DragStart {
+        let message = match &self.tool {
+            SourcePathDrawingTool::Pen(_) => ToolMessage::Pen(PenToolMessage::DragStart {
                 append_to_selected: Key::Shift,
-            },
-            pointer,
-        )
+            }),
+            SourcePathDrawingTool::Freehand(_) => {
+                ToolMessage::Freehand(FreehandToolMessage::DragStart {
+                    append_to_selected: Key::Shift,
+                })
+            }
+        };
+        self.dispatch(message, pointer)
     }
 
     pub fn move_pointer(&mut self, pointer: GddCanvasPathPointer) -> Result<(), GddArchiveError> {
-        self.dispatch(
-            PenToolMessage::PointerMove {
+        let message = match &self.tool {
+            SourcePathDrawingTool::Pen(_) => ToolMessage::Pen(PenToolMessage::PointerMove {
                 snap_angle: Key::Shift,
                 break_handle: Key::Alt,
                 lock_angle: Key::Control,
                 colinear: Key::KeyC,
                 move_anchor_with_handles: Key::Space,
-            },
-            pointer,
-        )
+            }),
+            SourcePathDrawingTool::Freehand(_) => {
+                ToolMessage::Freehand(FreehandToolMessage::PointerMove)
+            }
+        };
+        self.dispatch(message, pointer)
     }
 
     pub fn release(&mut self, pointer: GddCanvasPathPointer) -> Result<(), GddArchiveError> {
-        self.dispatch(PenToolMessage::DragStop, pointer)
+        let message = match &self.tool {
+            SourcePathDrawingTool::Pen(_) => ToolMessage::Pen(PenToolMessage::DragStop),
+            SourcePathDrawingTool::Freehand(_) => {
+                ToolMessage::Freehand(FreehandToolMessage::DragStop)
+            }
+        };
+        self.dispatch(message, pointer)
     }
 
     pub fn finish(
         mut self,
         pointer: GddCanvasPathPointer,
-    ) -> Result<Option<GddCanvasPenEdit>, GddArchiveError> {
-        self.dispatch(PenToolMessage::Confirm, pointer)?;
+    ) -> Result<Option<GddCanvasPathDrawingEdit>, GddArchiveError> {
+        if self.is_pen() {
+            self.dispatch(ToolMessage::Pen(PenToolMessage::Confirm), pointer)?;
+        } else {
+            self.release(pointer)?;
+        }
         self.edit()
     }
 
-    pub fn edit(&self) -> Result<Option<GddCanvasPenEdit>, GddArchiveError> {
+    pub fn edit(&self) -> Result<Option<GddCanvasPathDrawingEdit>, GddArchiveError> {
         if self.inserted_points.is_empty() || self.inserted_segments.is_empty() {
             return Ok(None);
         }
         if let Some(source) = &self.source {
             let (_, path) = self
                 .layer
-                .ok_or(GddArchiveError::UnsupportedCanvasPenGesture)?;
+                .ok_or(GddArchiveError::UnsupportedCanvasDrawingGesture)?;
             let input = path_handle_gesture_input(&self.document.network_interface, path)?;
-            return Ok(Some(GddCanvasPenEdit::ExistingPath(Box::new(
+            return Ok(Some(GddCanvasPathDrawingEdit::ExistingPath(Box::new(
                 GddCanvasPathEdit {
                     snapshot: self.snapshot.clone(),
                     storage_id: source.storage_id,
@@ -1329,8 +1379,8 @@ impl GddCanvasPenGesture {
                 },
             ))));
         }
-        Ok(Some(GddCanvasPenEdit::NewLayer(Box::new(
-            GddCanvasPenLayerEdit {
+        Ok(Some(GddCanvasPathDrawingEdit::NewLayer(Box::new(
+            GddCanvasDrawnPathLayer {
                 snapshot: self.snapshot.clone(),
                 interface: Mutex::new(self.document.network_interface.clone()),
             },
@@ -1948,7 +1998,7 @@ enum DocumentCanvasDraft<'a> {
     PathAnchor(&'a GddGraphNode, &'a GddCanvasPathAnchor, DVec2),
     PathHandle(&'a GddGraphNode, &'a GddCanvasPathHandleEdit),
     PathEdit(&'a GddGraphNode, &'a GddCanvasPathEdit),
-    PenLayer(&'a GddCanvasPenLayerEdit),
+    DrawnPath(&'a GddCanvasDrawnPathLayer),
 }
 
 pub struct GddNetworkView {
@@ -6735,9 +6785,9 @@ impl InspectedGddV1 {
         .await
     }
 
-    pub async fn render_document_pen_layer_draft(
+    pub async fn render_document_drawn_path_draft(
         &self,
-        edit: &GddCanvasPenLayerEdit,
+        edit: &GddCanvasDrawnPathLayer,
         target: GddCanvasRenderTarget<'_>,
         camera: PTZ,
     ) -> Result<GddDocumentCanvasOutput, GddArchiveError> {
@@ -6747,7 +6797,7 @@ impl InspectedGddV1 {
         self.render_canvas(
             target,
             Some(camera),
-            Some(DocumentCanvasDraft::PenLayer(edit)),
+            Some(DocumentCanvasDraft::DrawnPath(edit)),
         )
         .await
     }
@@ -6774,7 +6824,7 @@ impl InspectedGddV1 {
                 DocumentCanvasDraft::PathAnchor(..)
                     | DocumentCanvasDraft::PathHandle(..)
                     | DocumentCanvasDraft::PathEdit(..)
-                    | DocumentCanvasDraft::PenLayer(..)
+                    | DocumentCanvasDraft::DrawnPath(..)
             )
         );
         let graph = self.runtime_graph().await?;
@@ -6813,11 +6863,11 @@ impl InspectedGddV1 {
         if let Some(DocumentCanvasDraft::PathEdit(node, edit)) = draft {
             edit.apply(&mut interface, node)?;
         }
-        if let Some(DocumentCanvasDraft::PenLayer(edit)) = draft {
+        if let Some(DocumentCanvasDraft::DrawnPath(edit)) = draft {
             interface = edit
                 .interface
                 .lock()
-                .map_err(|_| GddArchiveError::UnsupportedCanvasPenGesture)?
+                .map_err(|_| GddArchiveError::UnsupportedCanvasDrawingGesture)?
                 .clone();
         }
         let (_, mut detached) = saved_canvas_network(interface.document_network())?;
@@ -8044,14 +8094,14 @@ impl InspectedGddV1 {
         })
     }
 
-    pub fn start_canvas_pen_gesture(
+    pub fn start_canvas_path_drawing(
         &self,
         document: &DocumentMessageHandler,
         selection: Option<&GddCanvasArtworkHit>,
-        viewport_size: DVec2,
-        viewport_scale: f64,
+        (viewport_size, viewport_scale): (DVec2, f64),
+        tool: GddCanvasPathDrawingTool,
         pointer: GddCanvasPathPointer,
-    ) -> Result<GddCanvasPenGesture, GddArchiveError> {
+    ) -> Result<GddCanvasPathDrawingGesture, GddArchiveError> {
         if !pointer.position.is_finite()
             || !viewport_size.is_finite()
             || viewport_size.min_element() <= 0.
@@ -8065,17 +8115,33 @@ impl InspectedGddV1 {
         let extension = selection
             .zip(selected_layer)
             .and_then(|(selection, (layer, path))| {
-                let anchor = self.pick_canvas_path_anchor(document, selection, pointer.position)?;
                 let vector = document.network_interface.compute_modified_vector(layer)?;
-                if vector.connected_count(anchor.point) != 1 {
+                let endpoint = match tool {
+                    GddCanvasPathDrawingTool::Pen => self
+                        .pick_canvas_path_anchor(document, selection, pointer.position)
+                        .map(|anchor| anchor.point)
+                        .filter(|point| vector.connected_count(*point) == 1),
+                    GddCanvasPathDrawingTool::Freehand => closest_open_path_endpoint(
+                        document,
+                        pointer.position,
+                        graphite_editor::consts::SNAP_POINT_TOLERANCE,
+                        std::iter::once(layer),
+                    )
+                    .map(|(_, point, _)| point),
+                };
+                if endpoint.is_none()
+                    && !(tool == GddCanvasPathDrawingTool::Freehand && pointer.shift)
+                {
                     return None;
                 }
+                let storage_id = StorageMetadataView::new(&document.network_interface)
+                    .storage_node_id(&[], path)?;
                 Some((
                     layer,
                     path,
-                    PenSourcePath {
-                        storage_id: anchor.storage_id,
-                        endpoint: anchor.point,
+                    DrawingSourcePath {
+                        storage_id,
+                        endpoint,
                         source_vector: document.metadata().vector_modify.get(&path)?.clone(),
                         original_points: vector.point_domain.ids().iter().copied().collect(),
                         original_segments: vector.segment_domain.ids().iter().copied().collect(),
@@ -8087,7 +8153,7 @@ impl InspectedGddV1 {
         document
             .network_interface
             .selected_nodes_mut(&[])
-            .ok_or(GddArchiveError::UnsupportedCanvasPenGesture)?
+            .ok_or(GddArchiveError::UnsupportedCanvasDrawingGesture)?
             .set_selected_nodes(selected.iter().map(|layer| layer.to_node()).collect());
         let mut shape = ShapeState::default();
         shape.set_selected_layers(selected);
@@ -8107,7 +8173,17 @@ impl InspectedGddV1 {
             Some((layer, path, source)) => (Some((layer, path)), Some(source)),
             None => (None, None),
         };
-        let mut gesture = GddCanvasPenGesture {
+        let (tool, working_color) = match tool {
+            GddCanvasPathDrawingTool::Pen => (
+                SourcePathDrawingTool::Pen(Box::default()),
+                ToolMessage::Pen(PenToolMessage::WorkingColorChanged),
+            ),
+            GddCanvasPathDrawingTool::Freehand => (
+                SourcePathDrawingTool::Freehand(Box::default()),
+                ToolMessage::Freehand(FreehandToolMessage::WorkingColorChanged),
+            ),
+        };
+        let mut gesture = GddCanvasPathDrawingGesture {
             snapshot: self.snapshot.clone(),
             source,
             layer,
@@ -8116,10 +8192,10 @@ impl InspectedGddV1 {
             document,
             input: InputPreprocessorMessageHandler::default(),
             viewport,
-            tool: PenTool::default(),
+            tool,
             shape,
         };
-        gesture.dispatch(PenToolMessage::WorkingColorChanged, pointer)?;
+        gesture.dispatch(working_color, pointer)?;
         gesture.press(pointer)?;
         Ok(gesture)
     }
@@ -10193,9 +10269,9 @@ impl InspectedGddV1 {
         .await
     }
 
-    pub async fn create_canvas_pen_layer_in_copy(
+    pub async fn create_canvas_drawn_path_in_copy(
         &self,
-        edit: GddCanvasPenLayerEdit,
+        edit: GddCanvasDrawnPathLayer,
         budget: GddArchiveBudget,
     ) -> Result<(Self, Vec<StorageNodeId>), GddArchiveError> {
         if !Arc::ptr_eq(&self.snapshot, &edit.snapshot) {
@@ -10210,7 +10286,7 @@ impl InspectedGddV1 {
                 document.network_interface = edit
                     .interface
                     .into_inner()
-                    .map_err(|_| GddArchiveError::UnsupportedCanvasPenGesture)?;
+                    .map_err(|_| GddArchiveError::UnsupportedCanvasDrawingGesture)?;
                 load_root_layer_structure(&mut document.network_interface)
             },
             budget,

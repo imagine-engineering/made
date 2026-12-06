@@ -4,9 +4,9 @@ use editor::Editor;
 use gpui::{App, AppContext as _, Entity, RenderImage, SharedString, Task, Window};
 use graphics_core::evaluate::BasicBrushStyle;
 use graphics_core::formats::gdd::{
-    GddCanvasPathAnchor, GddCanvasPathHandle, GddCanvasPathHandleGesture,
-    GddCanvasPathHandleMarker, GddCanvasPathPointer, GddCanvasPathTransformGesture,
-    GddCanvasPenGesture, StorageNodeId,
+    GddCanvasPathAnchor, GddCanvasPathDrawingGesture, GddCanvasPathDrawingTool,
+    GddCanvasPathHandle, GddCanvasPathHandleGesture, GddCanvasPathHandleMarker,
+    GddCanvasPathPointer, GddCanvasPathTransformGesture, StorageNodeId,
 };
 use graphite_core_types::Color;
 use graphite_editor::{
@@ -22,7 +22,7 @@ use graphite_std::{
 use settings::SettingsStore;
 
 pub(crate) struct CanvasPathTool {
-    pub pen: bool,
+    pub drawing_tool: Option<GddCanvasPathDrawingTool>,
     pub layer_path: Vec<StorageNodeId>,
     pub selected: Vec<ManipulatorPointId>,
     pub pivot: ReferencePoint,
@@ -92,7 +92,7 @@ pub(crate) enum CanvasPathTarget {
     Anchor(Arc<GddCanvasPathAnchor>),
     DirectHandle(Arc<GddCanvasPathHandle>),
     Transform(Box<GddCanvasPathTransformGesture>),
-    Pen(Box<GddCanvasPenGesture>),
+    Drawing(Box<GddCanvasPathDrawingGesture>),
     Handle {
         point: ManipulatorPointId,
         gesture: Box<GddCanvasPathHandleGesture>,
@@ -105,7 +105,7 @@ impl CanvasPathTarget {
             Self::Anchor(anchor) => Some(ManipulatorPointId::Anchor(anchor.point())),
             Self::DirectHandle(handle) => Some(handle.point()),
             Self::Handle { point, .. } => Some(*point),
-            Self::Transform(_) | Self::Pen(_) => None,
+            Self::Transform(_) | Self::Drawing(_) => None,
         }
     }
 
@@ -114,7 +114,8 @@ impl CanvasPathTarget {
     }
 
     pub fn is_modal(&self) -> bool {
-        matches!(self, Self::Transform(_) | Self::Pen(_))
+        matches!(self, Self::Transform(_))
+            || matches!(self, Self::Drawing(gesture) if gesture.is_pen())
     }
 
     pub fn motion(&self, offset: DVec2, modifiers: gpui::Modifiers) -> CanvasPathMotion {
@@ -122,14 +123,15 @@ impl CanvasPathTarget {
             offset,
             modifiers: match self {
                 Self::Anchor(_) => gpui::Modifiers::default(),
-                Self::DirectHandle(_) | Self::Handle { .. } | Self::Transform(_) | Self::Pen(_) => {
-                    gpui::Modifiers {
-                        alt: modifiers.alt,
-                        control: modifiers.control,
-                        shift: modifiers.shift,
-                        ..Default::default()
-                    }
-                }
+                Self::DirectHandle(_)
+                | Self::Handle { .. }
+                | Self::Transform(_)
+                | Self::Drawing(_) => gpui::Modifiers {
+                    alt: modifiers.alt,
+                    control: modifiers.control,
+                    shift: modifiers.shift,
+                    ..Default::default()
+                },
             },
         }
     }
