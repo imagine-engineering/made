@@ -4831,11 +4831,18 @@ impl GraphiteDocumentItem {
                 modifiers: event.modifiers,
             }
             .pointer_at(logical_vector(event.position - pane.origin));
+            let selection = match &self.node_copy {
+                NodeCopyPanel::Ready(form) if Arc::ptr_eq(&form.revision, &canvas.revision) => {
+                    form.selected_layer_nodes().unwrap_or_default()
+                }
+                _ => Vec::new(),
+            };
             let edit = archive.prepare_canvas_fill(
                 document,
                 (viewport.logical_size(), viewport.scale),
                 pointer,
                 canvas.fill_colors,
+                &selection,
             );
             let Some(canvas) = &mut self.scene_canvas else {
                 return false;
@@ -35674,6 +35681,290 @@ mod tests {
             Some(["#2080C0", "rgba(245, 114, 30, 0.75)"]),
         )
         .await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_tool_005_2_workspace_fills_a_selected_blank_layer(cx: &mut TestAppContext) {
+        use graphite_core_types::Color;
+        use graphite_document_graph_storage::NodeMetadataSource;
+        use graphite_editor::messages::{
+            portfolio::document::{
+                node_graph::document_node_definitions::resolve_network_node_type,
+                utility_types::network_interface::storage_metadata::StorageMetadataView,
+            },
+            tool::common_functionality::graph_modification_utils::get_upstream_color_value_node_id,
+        };
+        use graphite_graph_craft::document::{NodeId, NodeInput, NodeNetwork, value::TaggedValue};
+        use graphite_resource::ResourceRegistry;
+        use graphite_std::math_nodes::color_value;
+
+        struct Layers;
+        impl NodeMetadataSource for Layers {
+            fn is_layer(&self, path: &[NodeId], id: NodeId) -> bool {
+                path.is_empty() && matches!(id, NodeId(1 | 2))
+            }
+
+            fn reference(&self, path: &[NodeId]) -> Option<&str> {
+                match path {
+                    [NodeId(1)] => Some("Artboard"),
+                    [NodeId(2)] => Some("Merge"),
+                    _ => None,
+                }
+            }
+        }
+
+        let size = DVec2::new(240., 180.);
+        let board = resolve_network_node_type("Artboard")
+            .expect("pinned Artboard")
+            .node_template_input_override([
+                None,
+                Some(NodeInput::node(NodeId(2), 0)),
+                None,
+                Some(NodeInput::value(TaggedValue::DVec2(size), false)),
+                None,
+                Some(NodeInput::value(TaggedValue::Bool(true), false)),
+            ])
+            .into_parts()
+            .0;
+        let layer = resolve_network_node_type("Merge")
+            .expect("pinned Merge")
+            .default_node_template()
+            .into_parts()
+            .0;
+        let graph = NodeNetwork {
+            nodes: [(NodeId(1), board), (NodeId(2), layer)]
+                .into_iter()
+                .collect(),
+            exports: vec![NodeInput::node(NodeId(1), 0)],
+            ..Default::default()
+        };
+        let mut owner = GddV1::create_in(
+            AnyContainer::Memory(MemoryBackend::new()),
+            GddV1Layout,
+            Default::default(),
+            663,
+            "Pinned Graphite".into(),
+            "Pinned library".into(),
+        )
+        .expect("saved document");
+        let resources = HashMapResourceStorage::new();
+        owner
+            .commit_from_runtime(&graph, &Layers, &ResourceRegistry::new(), &resources)
+            .expect("document with a blank Merge layer");
+        let original = owner
+            .export_to_bytes(
+                ExportFormat::Zip,
+                ExportOptions::default(),
+                &resources,
+                None,
+            )
+            .await
+            .expect("export original Artboard");
+
+        let (workspace, window) = native_workspace(cx).await;
+        window.simulate_resize(gpui::size(px(1400.), px(1050.)));
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let source = PathBuf::from("/project/fill-blank-layer.gdd.zip");
+        filesystem
+            .write(&source, &original)
+            .await
+            .expect("source ZIP");
+        let item = workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(source.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open Artboard")
+            .downcast::<GraphiteDocumentItem>()
+            .expect("Graphite document");
+        paint(window);
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+        click(window, "GRAPHITE-GDD-CANVAS-SELECT-TOOL");
+        window.simulate_keystrokes("f");
+        paint(window);
+        let position = |window: &mut gpui::VisualTestContext| {
+            let pane = window
+                .debug_bounds("GRAPHITE-GDD-DOCUMENT-CANVAS")
+                .expect("Canvas bounds");
+            let position = item.read_with(window, |item, _| {
+                let canvas = item.scene_canvas.as_ref().expect("Canvas");
+                assert!(canvas.fill_armed);
+                canvas
+                    .navigation
+                    .expect("camera")
+                    .document_to_pane(canvas.target.expect("viewport").logical_size())
+                    .transform_point2(size / 2.)
+            });
+            pane.origin + gpui::point(px(position.x as f32), px(position.y as f32))
+        };
+        let point = position(window);
+        click_graph_point(window, point, gpui::MouseButton::Left, Default::default());
+        item.read_with(window, |item, cx| assert!(!item.is_dirty(cx)));
+        click(window, "GRAPHITE-GDD-CANVAS-BACK");
+        choose_copy_node(window, "GRAPHITE-GDD-NODE-COPY-ITEM-0");
+        click(window, "GRAPHITE-GDD-TOGGLE-SAVED-GRAPH");
+        window.run_until_parked();
+        paint(window);
+        let index = item.read_with(window, |item, _| {
+            let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                panic!("Layers panel");
+            };
+            form.saved_layer_rows()
+                .expect("saved layers")
+                .iter()
+                .find(|(_, layer)| !layer.is_artboard)
+                .expect("blank Merge layer")
+                .0
+        });
+        let selector = match index {
+            0 => "GRAPHITE-GDD-SAVED-LAYER-0",
+            1 => "GRAPHITE-GDD-SAVED-LAYER-1",
+            _ => panic!("expected one Artboard and one Merge layer"),
+        };
+        let layer_row = window
+            .debug_bounds(selector)
+            .expect("visible blank layer")
+            .center();
+        click_graph_point(
+            window,
+            layer_row,
+            gpui::MouseButton::Left,
+            Default::default(),
+        );
+        item.read_with(window, |item, cx| assert!(!item.is_dirty(cx)));
+        click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+        click(window, "GRAPHITE-GDD-CANVAS-SELECT-TOOL");
+        window.simulate_keystrokes("f");
+        paint(window);
+        let point = position(window);
+
+        let inspect = |document: &DocumentMessageHandler| {
+            let interface = &document.network_interface;
+            let storage = StorageMetadataView::new(interface);
+            let layer = document
+                .metadata()
+                .all_layers()
+                .find(|layer| interface.is_merge(&layer.to_node(), &[]))
+                .expect("saved Merge layer");
+            let paint = get_upstream_color_value_node_id(layer, interface).map(|node| {
+                let paint = interface.document_node(&node, &[]).expect("saved Color Value");
+                let Some(TaggedValue::Color(color)) = paint.inputs.get(1).and_then(NodeInput::as_value) else {
+                    panic!("typed Color Value");
+                };
+                assert!(matches!(&paint.implementation, graphite_graph_craft::document::DocumentNodeImplementation::ProtoNode(id)
+                    if id == &color_value::IDENTIFIER));
+                (storage.storage_node_id(&[], node).expect("Color Value identity"), *color)
+            });
+            (
+                storage
+                    .storage_node_id(&[], layer.to_node())
+                    .expect("layer identity"),
+                paint,
+            )
+        };
+        let current = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, _| {
+                inspect(
+                    item.scene_canvas
+                        .as_ref()
+                        .expect("Canvas")
+                        .snapping_document
+                        .as_deref()
+                        .expect("rendered document"),
+                )
+            })
+        };
+        let blank = current(window);
+        assert_eq!(blank.1, None);
+        window.simulate_mouse_down(point, gpui::MouseButton::Left, Default::default());
+        paint(window);
+        item.read_with(window, |item, _| {
+            assert!(
+                item.scene_canvas
+                    .as_ref()
+                    .expect("Canvas")
+                    .fill_press
+                    .is_some()
+            )
+        });
+        window.simulate_keystrokes("escape");
+        window.simulate_mouse_up(point, gpui::MouseButton::Left, Default::default());
+        window.run_until_parked();
+        paint(window);
+        assert_eq!(current(window), blank);
+        item.read_with(window, |item, cx| assert!(!item.is_dirty(cx)));
+
+        click_graph_point(window, point, gpui::MouseButton::Left, Default::default());
+        let primary = current(window);
+        assert_eq!(primary.0, blank.0);
+        let (color_id, color) = primary.1.expect("inserted source Color Value");
+        assert_eq!(color, Color::BLACK);
+        let revision = item.read_with(window, |item, cx| item.model.read(cx).revision.clone());
+        click_graph_point(window, point, gpui::MouseButton::Left, Default::default());
+        item.read_with(window, |item, cx| {
+            assert!(Arc::ptr_eq(&item.model.read(cx).revision, &revision))
+        });
+        click_graph_point(
+            window,
+            point,
+            gpui::MouseButton::Left,
+            gpui::Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+        );
+        let secondary = current(window);
+        assert_eq!(secondary, (blank.0, Some((color_id, Color::WHITE))));
+        for expected in [primary, blank] {
+            window.dispatch_action(editor::actions::Undo);
+            window.run_until_parked();
+            paint(window);
+            assert_eq!(current(window), expected);
+        }
+        for expected in [primary, secondary] {
+            window.dispatch_action(editor::actions::Redo);
+            window.run_until_parked();
+            paint(window);
+            assert_eq!(current(window), expected);
+        }
+
+        let (camera, target, mode) = item.read_with(window, |item, _| {
+            let canvas = item.scene_canvas.as_ref().expect("Canvas");
+            (
+                canvas.navigation.expect("camera").camera,
+                canvas.target.expect("viewport"),
+                item.canvas_render_mode.clone(),
+            )
+        });
+        click(window, "GRAPHITE-GDD-CANVAS-BACK");
+        click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+        let destination = PathBuf::from("/project/filled-layer.gdd");
+        window.simulate_new_path_selection(|_| Some(destination.clone()));
+        window.run_until_parked();
+        let reopened = read_graphite_folder(filesystem.as_ref(), &destination)
+            .await
+            .expect("reopen filled layer");
+        let output = reopened
+            .render_document_canvas(mode.target(target), Some(camera))
+            .await
+            .expect("render filled layer");
+        assert_eq!(
+            inspect(
+                output
+                    .snapping_document
+                    .as_deref()
+                    .expect("reopened Canvas document")
+            ),
+            secondary
+        );
+        assert_eq!(
+            filesystem.load_bytes(&source).await.expect("original ZIP"),
+            original
+        );
     }
 
     async fn check_workspace_fills_saved_vector_artwork(
