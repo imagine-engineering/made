@@ -400,6 +400,8 @@ pub enum GddArchiveError {
     InvalidDrawingStrokeWeight,
     #[error("Enter a whole side count between 3 and 1000")]
     InvalidDrawingShapeSides,
+    #[error("Enter a dimension between 0.1 and 1000 pixels")]
+    InvalidDrawingArrowDimension,
     #[error("The source Graphite Path tool could not initialize its native environment.")]
     SourcePathToolUnavailable,
     #[error("This Graphite Path point movement would produce invalid geometry.")]
@@ -1504,12 +1506,32 @@ pub struct GddCanvasShapePaint {
     pub colors_swapped: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GddCanvasArrowDimensions {
+    pub shaft_width: f64,
+    pub head_width: f64,
+    pub head_length: f64,
+}
+
+impl Default for GddCanvasArrowDimensions {
+    fn default() -> Self {
+        Self {
+            shaft_width: 14.,
+            head_width: 32.,
+            head_length: 28.,
+        }
+    }
+}
+
+pub const DRAWING_ARROW_DIMENSION_RANGE: std::ops::RangeInclusive<f64> = 0.1..=1000.;
+
 pub struct GddCanvasDrawingSettings {
     pub stroke_weight: Option<f64>,
     pub colors: [Color; 2],
     pub shape_paint: GddCanvasShapePaint,
     pub shape_sides: Option<u32>,
     pub arc_type: Option<ArcType>,
+    pub arrow_dimensions: Option<GddCanvasArrowDimensions>,
 }
 
 pub const DEFAULT_DRAWING_SHAPE_SIDES: u32 = 5;
@@ -9843,6 +9865,7 @@ impl InspectedGddV1 {
             shape_paint,
             shape_sides,
             arc_type,
+            arrow_dimensions,
         }: GddCanvasDrawingSettings,
         pointer: GddCanvasPathPointer,
     ) -> Result<GddCanvasDrawingGesture, GddArchiveError> {
@@ -9991,8 +10014,26 @@ impl InspectedGddV1 {
             }) {
                 return Err(GddArchiveError::InvalidDrawingShapeSides);
             }
+            if arrow_dimensions.is_some_and(|dimensions| {
+                *shape != GddCanvasShape::Arrow
+                    || ![
+                        dimensions.shaft_width,
+                        dimensions.head_width,
+                        dimensions.head_length,
+                    ]
+                    .into_iter()
+                    .all(|dimension| DRAWING_ARROW_DIMENSION_RANGE.contains(&dimension))
+            }) {
+                return Err(GddArchiveError::InvalidDrawingArrowDimension);
+            }
             let options = [
                 shape_sides.map(ShapeOptionsUpdate::Vertices),
+                arrow_dimensions
+                    .map(|dimensions| ShapeOptionsUpdate::ArrowShaftWidth(dimensions.shaft_width)),
+                arrow_dimensions
+                    .map(|dimensions| ShapeOptionsUpdate::ArrowHeadWidth(dimensions.head_width)),
+                arrow_dimensions
+                    .map(|dimensions| ShapeOptionsUpdate::ArrowHeadLength(dimensions.head_length)),
                 arc_type
                     .filter(|_| *shape == GddCanvasShape::Arc)
                     .map(ShapeOptionsUpdate::ArcType),

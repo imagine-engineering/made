@@ -22,24 +22,25 @@ use graphics_core::evaluate::{
 };
 use graphics_core::formats::{
     gdd::{
-        ArchiveFormat, DEFAULT_DRAWING_SHAPE_SIDES, DRAWING_SHAPE_SIDES, GddArchiveBudget,
-        GddArchiveError, GddArtboardCanvasLayer, GddArtboardCanvasPick, GddArtboardGeometry,
-        GddArtworkFill, GddArtworkFont, GddArtworkTextLayout, GddCanvasArtworkHit,
-        GddCanvasArtworkNudge, GddCanvasArtworkTransform, GddCanvasBrushTarget,
-        GddCanvasDrawingEdit, GddCanvasDrawingGesture, GddCanvasDrawingSettings,
-        GddCanvasDrawingTool, GddCanvasDrawnLayer, GddCanvasPathAnchor, GddCanvasPathDeleteMode,
-        GddCanvasPathEdit, GddCanvasPathHandle, GddCanvasPathHandleEdit,
-        GddCanvasPathHandleModifiers, GddCanvasPathPointer, GddCanvasPathTransformStart,
-        GddCanvasRenderTarget, GddCanvasShape, GddCanvasShapePaint, GddCanvasToolReadyStatus,
-        GddCanvasWorkingColorAction, GddCombineVec2Input, GddDocumentCanvasOutput, GddEllipseAxis,
-        GddExportContent, GddGraphGeometry, GddGraphInputPort, GddGraphInspection,
-        GddGraphLayerPreview, GddGraphNetwork, GddGraphNode, GddGraphPortSource,
-        GddHistoryDirection, GddLayerBlendingChange, GddLayerGrouping, GddLayerOpacityKind,
-        GddLayerOrder, GddNoisePatternChoice, GddNumericGraphEvaluator, GddNumericImportKind,
-        GddNumericValue, GddPinnedNodeMove, GddRasterAdjustmentInput, GddRasterAdjustmentValue,
-        GddRecoverySource, GddRectangleCornerChange, GddRectangleCorners, GddRootLayer,
-        GddRootLayerChange, GddSavedView, GddShapeParameter, GddSplitVec2Input, ImportOrExport,
-        InspectedGddV1, StorageNodeId, adjacent_drawing_shape_side_count, canvas_tool_ready_status,
+        ArchiveFormat, DEFAULT_DRAWING_SHAPE_SIDES, DRAWING_ARROW_DIMENSION_RANGE,
+        DRAWING_SHAPE_SIDES, GddArchiveBudget, GddArchiveError, GddArtboardCanvasLayer,
+        GddArtboardCanvasPick, GddArtboardGeometry, GddArtworkFill, GddArtworkFont,
+        GddArtworkTextLayout, GddCanvasArrowDimensions, GddCanvasArtworkHit, GddCanvasArtworkNudge,
+        GddCanvasArtworkTransform, GddCanvasBrushTarget, GddCanvasDrawingEdit,
+        GddCanvasDrawingGesture, GddCanvasDrawingSettings, GddCanvasDrawingTool,
+        GddCanvasDrawnLayer, GddCanvasPathAnchor, GddCanvasPathDeleteMode, GddCanvasPathEdit,
+        GddCanvasPathHandle, GddCanvasPathHandleEdit, GddCanvasPathHandleModifiers,
+        GddCanvasPathPointer, GddCanvasPathTransformStart, GddCanvasRenderTarget, GddCanvasShape,
+        GddCanvasShapePaint, GddCanvasToolReadyStatus, GddCanvasWorkingColorAction,
+        GddCombineVec2Input, GddDocumentCanvasOutput, GddEllipseAxis, GddExportContent,
+        GddGraphGeometry, GddGraphInputPort, GddGraphInspection, GddGraphLayerPreview,
+        GddGraphNetwork, GddGraphNode, GddGraphPortSource, GddHistoryDirection,
+        GddLayerBlendingChange, GddLayerGrouping, GddLayerOpacityKind, GddLayerOrder,
+        GddNoisePatternChoice, GddNumericGraphEvaluator, GddNumericImportKind, GddNumericValue,
+        GddPinnedNodeMove, GddRasterAdjustmentInput, GddRasterAdjustmentValue, GddRecoverySource,
+        GddRectangleCornerChange, GddRectangleCorners, GddRootLayer, GddRootLayerChange,
+        GddSavedView, GddShapeParameter, GddSplitVec2Input, ImportOrExport, InspectedGddV1,
+        StorageNodeId, adjacent_drawing_shape_side_count, canvas_tool_ready_status,
         change_canvas_working_colors, create_gdd_folder, create_gdd_folder_from_image,
         inspect_gdd_folder_files, open_gdd_archive,
     },
@@ -1057,6 +1058,7 @@ pub(crate) struct GraphiteDocumentItem {
     canvas_shape_mode: GddCanvasShape,
     canvas_shape_sides: Option<u32>,
     canvas_arc_type: ShapeArcType,
+    canvas_arrow_dimensions: GddCanvasArrowDimensions,
     canvas_shape_paint: HashMap<GddCanvasShape, GddCanvasShapePaint>,
     canvas_render_mode: SavedSceneRenderMode,
     canvas_graph_fade: f64,
@@ -1220,8 +1222,44 @@ struct SavedFillColorsForm {
     error: Option<SharedString>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArrowDrawingDimension {
+    ShaftWidth,
+    HeadWidth,
+    HeadLength,
+}
+
+impl ArrowDrawingDimension {
+    fn field(self, dimensions: &mut GddCanvasArrowDimensions) -> &mut f64 {
+        match self {
+            Self::ShaftWidth => &mut dimensions.shaft_width,
+            Self::HeadWidth => &mut dimensions.head_width,
+            Self::HeadLength => &mut dimensions.head_length,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DrawingOption {
+    StrokeWeight,
+    ShapeSides,
+    ArrowDimension(ArrowDrawingDimension),
+}
+
+impl DrawingOption {
+    fn applies_to(self, tool: GddCanvasDrawingTool) -> bool {
+        match (self, tool) {
+            (Self::StrokeWeight, GddCanvasDrawingTool::Freehand | GddCanvasDrawingTool::Spline)
+            | (Self::ArrowDimension(_), GddCanvasDrawingTool::Shape(GddCanvasShape::Arrow)) => true,
+            (Self::ShapeSides, GddCanvasDrawingTool::Shape(shape)) => shape.has_side_count(),
+            _ => false,
+        }
+    }
+}
+
 struct SavedDrawingOptionForm {
     tool: GddCanvasDrawingTool,
+    option: DrawingOption,
     input: Entity<Editor>,
     error: Option<SharedString>,
 }
@@ -1574,7 +1612,9 @@ impl SavedSceneCanvas {
             .and_then(|tool| tool.drawing_tool)
             .filter(|tool| match tool {
                 GddCanvasDrawingTool::Freehand | GddCanvasDrawingTool::Spline => true,
-                GddCanvasDrawingTool::Shape(shape) => shape.has_side_count(),
+                GddCanvasDrawingTool::Shape(shape) => {
+                    shape.has_side_count() || *shape == GddCanvasShape::Arrow
+                }
                 GddCanvasDrawingTool::Pen => false,
             })
     }
@@ -2936,6 +2976,7 @@ impl GraphiteDocumentItem {
             canvas_shape_mode: GddCanvasShape::Polygon,
             canvas_shape_sides: None,
             canvas_arc_type: ShapeArcType::Open,
+            canvas_arrow_dimensions: GddCanvasArrowDimensions::default(),
             canvas_shape_paint: HashMap::new(),
             canvas_render_mode: SavedSceneRenderMode::default(),
             canvas_graph_fade: 80.,
@@ -6198,7 +6239,12 @@ impl GraphiteDocumentItem {
         true
     }
 
-    fn toggle_scene_drawing_option(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_scene_drawing_option(
+        &mut self,
+        option: DrawingOption,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(canvas) = self
             .scene_canvas
             .as_mut()
@@ -6206,20 +6252,31 @@ impl GraphiteDocumentItem {
         else {
             return;
         };
-        let Some(tool) = canvas.drawing_option_tool() else {
+        let Some(tool) = canvas
+            .drawing_option_tool()
+            .filter(|tool| option.applies_to(*tool))
+        else {
             return;
         };
-        if canvas.drawing_option_form.take().is_some() {
+        if canvas
+            .drawing_option_form
+            .as_ref()
+            .is_some_and(|form| form.option == option)
+        {
+            canvas.drawing_option_form = None;
             self.focus_handle.focus(window, cx);
         } else {
-            let value = match tool {
-                GddCanvasDrawingTool::Shape(_) => self
+            let value = match option {
+                DrawingOption::ShapeSides => self
                     .canvas_shape_sides
                     .unwrap_or(DEFAULT_DRAWING_SHAPE_SIDES)
                     .to_string(),
-                _ => canvas
+                DrawingOption::StrokeWeight => canvas
                     .drawing_weight(tool)
                     .unwrap_or(graphite_editor::consts::DEFAULT_STROKE_WIDTH)
+                    .to_string(),
+                DrawingOption::ArrowDimension(dimension) => dimension
+                    .field(&mut self.canvas_arrow_dimensions)
                     .to_string(),
             };
             let input = cx.new(|cx| {
@@ -6230,6 +6287,7 @@ impl GraphiteDocumentItem {
             input.focus_handle(cx).focus(window, cx);
             canvas.drawing_option_form = Some(SavedDrawingOptionForm {
                 tool,
+                option,
                 input,
                 error: None,
             });
@@ -6259,15 +6317,15 @@ impl GraphiteDocumentItem {
             return;
         };
         let text = form.input.read(cx).text(cx);
-        let result = match form.tool {
-            GddCanvasDrawingTool::Shape(_) => text
+        let result = match form.option {
+            DrawingOption::ShapeSides => text
                 .trim()
                 .parse::<u32>()
                 .ok()
                 .filter(|sides| DRAWING_SHAPE_SIDES.contains(sides))
                 .map(|sides| self.canvas_shape_sides = Some(sides))
                 .ok_or(GddArchiveError::InvalidDrawingShapeSides),
-            GddCanvasDrawingTool::Freehand | GddCanvasDrawingTool::Spline => {
+            DrawingOption::StrokeWeight => {
                 let max = graphics_core::formats::gdd::MAX_DRAWING_STROKE_WEIGHT;
                 let destination = if form.tool == GddCanvasDrawingTool::Freehand {
                     &mut canvas.freehand_weight
@@ -6279,7 +6337,12 @@ impl GraphiteDocumentItem {
                     .map(|weight| *destination = Some(weight))
                     .ok_or(GddArchiveError::InvalidDrawingStrokeWeight)
             }
-            GddCanvasDrawingTool::Pen => return,
+            DrawingOption::ArrowDimension(dimension) => {
+                graphite_core_types::misc::parse_f64(text.trim())
+                    .filter(|value| DRAWING_ARROW_DIMENSION_RANGE.contains(value))
+                    .map(|value| *dimension.field(&mut self.canvas_arrow_dimensions) = value)
+                    .ok_or(GddArchiveError::InvalidDrawingArrowDimension)
+            }
         };
         match result {
             Ok(()) => {
@@ -6360,6 +6423,8 @@ impl GraphiteDocumentItem {
                 shape_paint,
                 shape_sides: self.canvas_shape_sides.filter(|_| matches!(drawing_tool, GddCanvasDrawingTool::Shape(shape) if shape.has_side_count())),
                 arc_type: matches!(drawing_tool, GddCanvasDrawingTool::Shape(GddCanvasShape::Arc)).then_some(self.canvas_arc_type),
+                arrow_dimensions: matches!(drawing_tool, GddCanvasDrawingTool::Shape(GddCanvasShape::Arrow))
+                    .then_some(self.canvas_arrow_dimensions),
             },
             pointer,
         );
@@ -9301,19 +9366,33 @@ impl GraphiteDocumentItem {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let input = form.input.entity_id();
-        let sides = matches!(form.tool, GddCanvasDrawingTool::Shape(_));
-        let (label, description, selector) = if sides {
-            (
+        let option = form.option;
+        let (label, description, selector) = match option {
+            DrawingOption::ShapeSides => (
                 "Sides",
                 "Shape side count",
                 "GRAPHITE-GDD-DRAWING-SIDES-INPUT",
-            )
-        } else {
-            (
+            ),
+            DrawingOption::StrokeWeight => (
                 "Stroke weight",
                 "Stroke weight in pixels",
                 "GRAPHITE-GDD-DRAWING-WEIGHT-INPUT",
-            )
+            ),
+            DrawingOption::ArrowDimension(ArrowDrawingDimension::ShaftWidth) => (
+                "Shaft",
+                "Arrow shaft width in pixels",
+                "GRAPHITE-GDD-DRAWING-ARROW-SHAFT-INPUT",
+            ),
+            DrawingOption::ArrowDimension(ArrowDrawingDimension::HeadWidth) => (
+                "Head W",
+                "Arrow head width in pixels",
+                "GRAPHITE-GDD-DRAWING-ARROW-HEAD-WIDTH-INPUT",
+            ),
+            DrawingOption::ArrowDimension(ArrowDrawingDimension::HeadLength) => (
+                "Head L",
+                "Arrow head length in pixels",
+                "GRAPHITE-GDD-DRAWING-ARROW-HEAD-LENGTH-INPUT",
+            ),
         };
         v_flex()
             .id("graphite-drawing-weight")
@@ -9356,7 +9435,7 @@ impl GraphiteDocumentItem {
                                             cx.stop_propagation();
                                         }
                                         "escape" => {
-                                            item.toggle_scene_drawing_option(window, cx);
+                                            item.toggle_scene_drawing_option(option, window, cx);
                                             cx.stop_propagation();
                                         }
                                         _ => {}
@@ -9365,7 +9444,7 @@ impl GraphiteDocumentItem {
                             ))
                             .child(form.input.clone()),
                     )
-                    .when(!sides, |row| {
+                    .when(option != DrawingOption::ShapeSides, |row| {
                         row.child(Label::new("px").size(LabelSize::Small))
                     }),
             )
@@ -10397,9 +10476,25 @@ canvas.resize_armed = !canvas.resize_armed;
                                 .child(Button::new("graphite-drawing-sides-control", "Sides")
                                     .toggle_state(canvas.drawing_option_form.is_some())
                                     .on_click(cx.listener(|item, _, window, cx| {
-                                        item.toggle_scene_drawing_option(window, cx);
+                                        item.toggle_scene_drawing_option(DrawingOption::ShapeSides, window, cx);
                                     }))),
                         ))
+                        .when(active_shape == Some(GddCanvasShape::Arrow), |controls| {
+                            controls.children([
+                                (ArrowDrawingDimension::ShaftWidth, "GRAPHITE-GDD-ARROW-SHAFT", "Shaft"),
+                                (ArrowDrawingDimension::HeadWidth, "GRAPHITE-GDD-ARROW-HEAD-WIDTH", "Head W"),
+                                (ArrowDrawingDimension::HeadLength, "GRAPHITE-GDD-ARROW-HEAD-LENGTH", "Head L"),
+                            ].map(|(dimension, selector, label)| {
+                                let option = DrawingOption::ArrowDimension(dimension);
+                                div().occlude().debug_selector(move || selector.into()).child(
+                                    Button::new(selector, label)
+                                        .toggle_state(canvas.drawing_option_form.as_ref().is_some_and(|form| form.option == option))
+                                        .on_click(cx.listener(move |item, _, window, cx| {
+                                            item.toggle_scene_drawing_option(option, window, cx);
+                                        })),
+                                )
+                            }))
+                        })
                         .when(can_draw_path || line_active || rectangle_active || ellipse_active, |controls| {
                             controls.children([
                                 (GddCanvasShape::Line, "graphite-gdd-canvas-line-tool", "GRAPHITE-GDD-CANVAS-LINE-TOOL", "Line", line_active),
@@ -10490,7 +10585,7 @@ canvas.resize_armed = !canvas.resize_armed;
                                 .child(Button::new("graphite-drawing-weight-control", "Stroke Weight")
                                     .toggle_state(canvas.drawing_option_form.is_some())
                                     .on_click(cx.listener(|item, _, window, cx| {
-                                        item.toggle_scene_drawing_option(window, cx);
+                                        item.toggle_scene_drawing_option(DrawingOption::StrokeWeight, window, cx);
                                     }))),
                         ))
                         .when(can_edit_path || path_active, |controls| controls.child(
@@ -38441,6 +38536,7 @@ mod tests {
         paint: Option<GddCanvasShapePaint>,
         sides: Option<ShapeSidesFixture>,
         arc_type: Option<ShapeArcType>,
+        arrow_dimensions: Option<GddCanvasArrowDimensions>,
     }
 
     enum ShapeSidesFixture {
@@ -38610,6 +38706,24 @@ mod tests {
         .await;
     }
 
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_r13_9_workspace_sets_retains_and_reopens_arrow_dimensions(cx: &mut TestAppContext) {
+        check_workspace_draws_shape(
+            cx,
+            GddCanvasShape::Arrow,
+            ShapeDrawingFixture {
+                arrow_dimensions: Some(GddCanvasArrowDimensions {
+                    shaft_width: 18.5,
+                    head_width: 38.25,
+                    head_length: 35.75,
+                }),
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+
     async fn check_workspace_draws_editable_shape(cx: &mut TestAppContext, shape: GddCanvasShape) {
         check_workspace_draws_shape(cx, shape, ShapeDrawingFixture::default()).await;
     }
@@ -38621,6 +38735,7 @@ mod tests {
             paint: shape_paint,
             sides: shape_sides,
             arc_type,
+            arrow_dimensions,
         }: ShapeDrawingFixture,
     ) {
         use graphite_core_types::{Color, NodeParameter};
@@ -38816,6 +38931,58 @@ mod tests {
             assert_eq!(
                 item.read_with(window, |item, _| item.canvas_arc_type),
                 arc_type
+            );
+            assert_unchanged(window);
+        }
+        if let Some(mut dimensions) = arrow_dimensions {
+            let apply = |window: &mut gpui::VisualTestContext, input, value: &str| {
+                click(window, input);
+                window.dispatch_action(editor::actions::SelectAll);
+                window.simulate_input(value);
+                window.simulate_keystrokes("enter");
+                paint(window);
+            };
+            for (dimension, control, input) in [
+                (
+                    ArrowDrawingDimension::ShaftWidth,
+                    "GRAPHITE-GDD-ARROW-SHAFT",
+                    "GRAPHITE-GDD-DRAWING-ARROW-SHAFT-INPUT",
+                ),
+                (
+                    ArrowDrawingDimension::HeadWidth,
+                    "GRAPHITE-GDD-ARROW-HEAD-WIDTH",
+                    "GRAPHITE-GDD-DRAWING-ARROW-HEAD-WIDTH-INPUT",
+                ),
+                (
+                    ArrowDrawingDimension::HeadLength,
+                    "GRAPHITE-GDD-ARROW-HEAD-LENGTH",
+                    "GRAPHITE-GDD-DRAWING-ARROW-HEAD-LENGTH-INPUT",
+                ),
+            ] {
+                click(window, control);
+                let before = item.read_with(window, |item, _| item.canvas_arrow_dimensions);
+                apply(window, input, "1001");
+                item.read_with(window, |item, _| {
+                    assert_eq!(item.canvas_arrow_dimensions, before);
+                    let form = item
+                        .scene_canvas
+                        .as_ref()
+                        .and_then(|canvas| canvas.drawing_option_form.as_ref())
+                        .expect("active Arrow input");
+                    assert!(form.error.is_some());
+                });
+                apply(window, input, &dimension.field(&mut dimensions).to_string());
+                assert_unchanged(window);
+            }
+            window.simulate_keystrokes("m");
+            paint(window);
+            assert!(window.debug_bounds("GRAPHITE-GDD-ARROW-SHAFT").is_none());
+            window.simulate_keystrokes("y");
+            paint(window);
+            assert!(window.debug_bounds("GRAPHITE-GDD-ARROW-SHAFT").is_some());
+            assert_eq!(
+                item.read_with(window, |item, _| item.canvas_arrow_dimensions),
+                dimensions
             );
             assert_unchanged(window);
         }
@@ -39032,14 +39199,17 @@ mod tests {
                         (star::Radius2Input::INDEX, 5.25),
                     ],
                 ),
-                GddCanvasShape::Arrow => (
-                    get_arrow_id(layer, interface),
-                    vec![
-                        (arrow::ShaftWidthInput::INDEX, 14.),
-                        (arrow::HeadWidthInput::INDEX, 32.),
-                        (arrow::HeadLengthInput::INDEX, 28.),
-                    ],
-                ),
+                GddCanvasShape::Arrow => {
+                    let dimensions = arrow_dimensions.unwrap_or_default();
+                    (
+                        get_arrow_id(layer, interface),
+                        vec![
+                            (arrow::ShaftWidthInput::INDEX, dimensions.shaft_width),
+                            (arrow::HeadWidthInput::INDEX, dimensions.head_width),
+                            (arrow::HeadLengthInput::INDEX, dimensions.head_length),
+                        ],
+                    )
+                }
                 GddCanvasShape::Line => (get_line_id(layer, interface), Vec::new()),
                 GddCanvasShape::Grid => (get_grid_id(layer, interface), Vec::new()),
                 GddCanvasShape::Spiral => (
@@ -39227,6 +39397,27 @@ mod tests {
                     .expect("evaluated linear shape");
                 assert_eq!(vector.point_domain.ids().len(), points);
                 assert_eq!(vector.segment_domain.ids().len(), segments);
+                if shape == GddCanvasShape::Arrow {
+                    let dimensions = arrow_dimensions.unwrap_or_default();
+                    let direction = endpoint.normalize();
+                    let normal = direction.perp();
+                    let shoulder = direction * (endpoint.length() - dimensions.head_length).max(0.);
+                    let expected = [
+                        normal * (dimensions.shaft_width / 2.),
+                        shoulder + normal * (dimensions.head_width / 2.),
+                        shoulder - normal * (dimensions.head_width / 2.),
+                    ];
+                    for point in expected {
+                        assert!(
+                            vector
+                                .point_domain
+                                .positions()
+                                .iter()
+                                .any(|position| position.abs_diff_eq(point, 1e-3)),
+                            "missing Arrow vertex {point:?}"
+                        );
+                    }
+                }
             }
             let placed_origin = document
                 .metadata()
