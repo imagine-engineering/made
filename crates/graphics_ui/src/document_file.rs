@@ -282,6 +282,10 @@ const GRAPHITE_NUMERIC_OPERATIONS: [UnaryNumericOperation; 5] = [
     UnaryNumericOperation::Sign,
 ];
 
+const GRADIENT_HANDLE_BUDGET: OverlayBudget = OverlayBudget {
+    paths: 512,
+    segments: 16_384,
+};
 const LAYER_PREVIEW_SIZE: u32 = 128;
 const LAYER_THUMBNAIL_SIZE: UVec2 = UVec2::new(96, 64);
 const SAVED_SCENE_PIXEL_BUDGET: u32 = 16 * 1024 * 1024;
@@ -1133,6 +1137,7 @@ struct SavedSceneCanvas {
     path_tool: Option<crate::tools::CanvasPathTool>,
     fill_armed: bool,
     gradient_armed: bool,
+    gradient_layer: Option<StorageNodeId>,
     gradient_drag: Option<SavedCanvasGradientDrag>,
     fill_press: Option<crate::tools::CanvasFillPress>,
     fill_colors: [graphite_core_types::Color; 2],
@@ -1631,6 +1636,7 @@ impl SavedSceneCanvas {
         self.drawing_weight_form = None;
         self.fill_armed = false;
         self.gradient_armed = false;
+        self.gradient_layer = None;
         self.gradient_drag = None;
         self.fill_press = None;
         self.fill_colors_form = None;
@@ -2897,6 +2903,7 @@ impl GraphiteDocumentItem {
             path_tool: None,
             fill_armed: false,
             gradient_armed: false,
+            gradient_layer: None,
             gradient_drag: None,
             fill_press: None,
             fill_colors: graphics_core::formats::gdd::DEFAULT_CANVAS_WORKING_COLORS,
@@ -4871,6 +4878,60 @@ impl GraphiteDocumentItem {
         true
     }
 
+    fn scene_gradient_selection(&self, canvas: &SavedSceneCanvas) -> Option<StorageNodeId> {
+        canvas.gradient_layer.or_else(|| {
+            self.scene_fill_selection(&canvas.revision)
+                .first()
+                .map(GddGraphNode::storage_id)
+        })
+    }
+
+    fn scene_gradient_handles(
+        &self,
+        instance: &Arc<()>,
+        pane: gpui::Bounds<gpui::Pixels>,
+        window: &Window,
+        cx: &App,
+    ) -> Option<Arc<CanvasOverlay>> {
+        let (archive, document) = self.scene_vector_document(cx)?;
+        let canvas = self
+            .scene_canvas
+            .as_ref()
+            .filter(|canvas| canvas.gradient_armed && Arc::ptr_eq(&canvas.instance, instance))?;
+        if let Some(drag) = &canvas.gradient_drag {
+            return drag.handles.clone();
+        }
+        let selection = self.scene_gradient_selection(canvas)?;
+        let target = canvas.target?;
+        let visibility = canvas
+            .overlay_visibility(self.model.read(cx))
+            .filter(OverlaysVisibilitySettings::all)?;
+        let pointer = CanvasPathMotion {
+            offset: DVec2::ZERO,
+            modifiers: window.modifiers(),
+        }
+        .pointer_at(logical_vector(window.mouse_position() - pane.origin));
+        let preview = || -> anyhow::Result<CanvasOverlay> {
+            let context = source_overlay_context(target.logical_size(), target.scale, visibility)?;
+            archive.preview_canvas_gradient_handles(
+                document,
+                context.clone(),
+                pointer,
+                canvas.fill_colors,
+                selection,
+            )?;
+            let scene = context.take_scene();
+            CanvasOverlay::decode(scene.encoding(), target.scale, &GRADIENT_HANDLE_BUDGET)
+        };
+        match preview() {
+            Ok(overlay) => (!overlay.is_empty()).then(|| Arc::new(overlay)),
+            Err(error) => {
+                log::debug!("Unable to draw the saved Graphite Gradient handles: {error:#}");
+                None
+            }
+        }
+    }
+
     fn start_scene_gradient(
         &mut self,
         instance: &Arc<()>,
@@ -4900,6 +4961,7 @@ impl GraphiteDocumentItem {
                 (target.logical_size(), target.scale),
                 pointer,
                 canvas.fill_colors,
+                self.scene_gradient_selection(canvas),
             );
             let Some(canvas) = &mut self.scene_canvas else {
                 return false;
@@ -4931,10 +4993,6 @@ impl GraphiteDocumentItem {
         event: &gpui::MouseMoveEvent,
         cx: &mut Context<Self>,
     ) -> bool {
-        const HANDLE_BUDGET: OverlayBudget = OverlayBudget {
-            paths: 512,
-            segments: 16_384,
-        };
         let overlay_visibility = self.scene_canvas.as_ref().and_then(|canvas| {
             canvas.target.zip(
                 canvas
@@ -4971,8 +5029,11 @@ impl GraphiteDocumentItem {
                         source_overlay_context(target.logical_size(), target.scale, visibility)?;
                     drag.gesture.render_handles(context.clone())?;
                     let scene = context.take_scene();
-                    let overlay =
-                        CanvasOverlay::decode(scene.encoding(), target.scale, &HANDLE_BUDGET)?;
+                    let overlay = CanvasOverlay::decode(
+                        scene.encoding(),
+                        target.scale,
+                        &GRADIENT_HANDLE_BUDGET,
+                    )?;
                     Ok((!overlay.is_empty()).then(|| Arc::new(overlay)))
                 })
                 .transpose();
@@ -5017,16 +5078,21 @@ impl GraphiteDocumentItem {
             let archive = archive.clone();
             let revision = self.model.read(cx).revision.clone();
             match drag.gesture.finish(pointer) {
-                Ok(Some(edit)) => self.stage_working_snapshot(
-                    revision,
-                    async move {
-                        archive
-                            .gradient_canvas_layer_in_copy(edit, ARCHIVE_BUDGET)
-                            .await
-                    },
-                    window,
-                    cx,
-                ),
+                Ok(Some(edit)) => {
+                    if let Some(canvas) = &mut self.scene_canvas {
+                        canvas.gradient_layer = Some(edit.layer());
+                    }
+                    self.stage_working_snapshot(
+                        revision,
+                        async move {
+                            archive
+                                .gradient_canvas_layer_in_copy(edit, ARCHIVE_BUDGET)
+                                .await
+                        },
+                        window,
+                        cx,
+                    );
+                }
                 Ok(None) => {}
                 Err(error) => self.copy_feedback = Some((error.to_string().into(), Color::Error)),
             }
@@ -7790,11 +7856,6 @@ impl GraphiteDocumentItem {
         let show_overlays = visibility
             .as_ref()
             .is_some_and(OverlaysVisibilitySettings::all);
-        let gradient_handles = canvas
-            .gradient_drag
-            .as_ref()
-            .filter(|_| show_overlays)
-            .and_then(|drag| drag.handles.clone());
         let fill_image = canvas
             .fill_hover
             .as_ref()
@@ -8416,13 +8477,14 @@ canvas.resize_armed = !canvas.resize_armed;
                                 if target == measured
                                     && gesture_pane.is_none_or(|pane| pane == bounds)
                                 {
-                                    let (cage, measurement) = if graph_overlay_open {
-                                        (None, None)
+                                    let (cage, measurement, gradient_handles) = if graph_overlay_open {
+                                        (None, None, None)
                                     } else {
                                         artboard_overlay_item
                                         .read_with(cx, |item, cx| (
                                             item.scene_transform_cage(&instance, cx),
                                             item.scene_quick_measurement(&instance, bounds, window, cx),
+                                            show_overlays.then(|| item.scene_gradient_handles(&instance, bounds, window, cx)).flatten(),
                                         ))
                                         .unwrap_or_default()
                                     };
@@ -8435,7 +8497,7 @@ canvas.resize_armed = !canvas.resize_armed;
                                             }
                                         });
                                     }
-                                    return (image, grid_image, fill_image, overlays, edit_outline, snap_guides, cage, measurement);
+                                    return (image, grid_image, fill_image, overlays, edit_outline, snap_guides, cage, measurement, gradient_handles);
                                 }
                                 window.defer(cx, move |window, cx| {
                                     if let Err(error) = item.update(cx, |item, cx| {
@@ -8461,10 +8523,10 @@ canvas.resize_armed = !canvas.resize_armed;
                                         );
                                     }
                                 });
-                                (None, None, None, Vec::new(), None, None, None, None)
+                                (None, None, None, Vec::new(), None, None, None, None, None)
                             },
                             move |bounds,
-                                  (image, grid_image, fill_image, overlays, edit_outline, snap_guides, cage, measurement),
+                                  (image, grid_image, fill_image, overlays, edit_outline, snap_guides, cage, measurement, gradient_handles),
                                   window,
                                   _| {
                                 if !graph_overlay_open {
@@ -36428,7 +36490,9 @@ mod tests {
         use graphite_document_graph_storage::NodeMetadataSource;
         use graphite_editor::messages::{
             portfolio::document::utility_types::network_interface::storage_metadata::StorageMetadataView,
-            tool::common_functionality::graph_modification_utils::get_fill_id,
+            tool::common_functionality::graph_modification_utils::{
+                get_fill_id, gradient_to_viewport_transform,
+            },
         };
         use graphite_graph_craft::document::{NodeInput, value::TaggedValue};
         use graphite_std::vector_nodes::fill;
@@ -36636,6 +36700,74 @@ mod tests {
         window.run_until_parked();
         paint(window);
         assert_eq!(current(window), painted);
+        item.update_in(window, |item, window, cx| {
+            let canvas = item.scene_canvas.as_ref().expect("Canvas");
+            assert!(canvas.gradient_drag.is_none());
+            assert!(
+                item.scene_gradient_handles(&canvas.instance, pane, window, cx)
+                    .is_some()
+            );
+        });
+        let saved_end = item.read_with(window, |item, cx| {
+            let canvas = item.scene_canvas.as_ref().expect("Canvas");
+            let document = canvas
+                .snapping_document
+                .as_deref()
+                .expect("rendered document");
+            let interface = &document.network_interface;
+            let storage = StorageMetadataView::new(interface);
+            let layer = document
+                .metadata()
+                .all_layers()
+                .find(|layer| {
+                    storage.storage_node_id(&[], layer.to_node()) == canvas.gradient_layer
+                })
+                .expect("selected gradient layer");
+            let end = (gradient_to_viewport_transform(layer, interface) * transform)
+                .transform_point2(DVec2::X);
+            let model = item.model.read(cx);
+            let hit = model
+                .gdd_contents()
+                .expect("archive")
+                .hit_test_canvas_artwork(document, end);
+            assert!(hit.and_then(|hit| hit.layer_path().last().copied()) != canvas.gradient_layer);
+            end
+        });
+        let moved_end = saved_end + DVec2::new(22., 16.);
+        assert!(pane.contains(&point(moved_end)));
+        window.simulate_mouse_down(
+            point(saved_end),
+            gpui::MouseButton::Left,
+            Default::default(),
+        );
+        paint(window);
+        window.simulate_mouse_move(
+            point(moved_end),
+            Some(gpui::MouseButton::Left),
+            Default::default(),
+        );
+        window.run_until_parked();
+        paint(window);
+        window.simulate_mouse_up(
+            point(moved_end),
+            gpui::MouseButton::Left,
+            Default::default(),
+        );
+        window.run_until_parked();
+        paint(window);
+        let edited = current(window);
+        assert_ne!(edited.2, painted.2);
+        assert_eq!(edited.0, painted.0);
+        assert_eq!(edited.1, painted.1);
+        assert_eq!(edited.3, painted.3);
+        window.dispatch_action(editor::actions::Undo);
+        window.run_until_parked();
+        paint(window);
+        assert_eq!(current(window), painted);
+        window.dispatch_action(editor::actions::Redo);
+        window.run_until_parked();
+        paint(window);
+        assert_eq!(current(window), edited);
 
         click(window, "GRAPHITE-GDD-CANVAS-BACK");
         click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
@@ -36657,7 +36789,7 @@ mod tests {
                     .as_deref()
                     .expect("reopened Canvas")
             ),
-            painted
+            edited
         );
         assert_eq!(
             filesystem.load_bytes(&source).await.expect("original ZIP"),
