@@ -63,10 +63,10 @@ use graphite_editor::{
     messages::{
         input_mapper::utility_types::keyboard::Key,
         prelude::{
-            DeferMessage, DocumentId, DocumentMessage, FontsMessageHandler, GraphOperationMessage,
-            InputPreprocessorMessageHandler, Message, MessageHandler, PathToolMessage,
-            PortfolioMessage, PreferencesMessageHandler, ToolMessage, ViewportMessage,
-            ViewportMessageHandler,
+            ClipboardMessage, DeferMessage, DocumentId, DocumentMessage, FontsMessageHandler,
+            GraphOperationMessage, InputPreprocessorMessageHandler, Message, MessageHandler,
+            PathToolMessage, PortfolioMessage, PreferencesMessageHandler, ToolMessage,
+            ViewportMessage, ViewportMessageHandler,
         },
         tool::{
             common_functionality::{pivot::PivotGizmo, shape_editor::ShapeState},
@@ -337,6 +337,8 @@ pub enum GddArchiveError {
     UnsupportedCanvasPathCoordinate,
     #[error("Select editable Graphite Path points or segments to transform.")]
     UnsupportedCanvasPathTransform,
+    #[error("Select editable Graphite Path anchors to copy.")]
+    UnsupportedCanvasPathClipboard,
     #[error("The source Graphite Path tool could not initialize its native environment.")]
     SourcePathToolUnavailable,
     #[error("This Graphite Path point movement would produce invalid geometry.")]
@@ -5227,23 +5229,7 @@ impl InspectedGddV1 {
                 data,
             }));
         }
-        let prefix = b"graphite: ";
-        let mut encoded = BoundedArchive {
-            bytes: Cursor::new(Vec::new()),
-            limit: budget.max_entry_bytes,
-        };
-        encoded
-            .write_all(prefix)
-            .map_err(|_| GddArchiveError::BudgetExceeded)?;
-        serde_json::to_writer(&mut encoded, &items).map_err(|error| {
-            if error.io_error_kind() == Some(io::ErrorKind::FileTooLarge) {
-                GddArchiveError::BudgetExceeded
-            } else {
-                GddArchiveError::GraphClipboardFormat(error)
-            }
-        })?;
-        String::from_utf8(encoded.bytes.into_inner())
-            .map_err(|_| GddArchiveError::UnsupportedGraphClipboard)
+        encode_graphite_clipboard(&items, budget)
     }
 
     pub async fn copy_graph_nodes_to_clipboard(
@@ -7319,6 +7305,67 @@ impl InspectedGddV1 {
             endpoints: [*first, *second],
             positions: [start, end],
         })
+    }
+
+    pub fn copy_canvas_path_points(
+        &self,
+        document: &DocumentMessageHandler,
+        selection: &GddCanvasArtworkHit,
+        points: &[ManipulatorPointId],
+        budget: GddArchiveBudget,
+    ) -> Result<String, GddArchiveError> {
+        let (layer, _) = self
+            .canvas_path_layer(document, selection)
+            .ok_or(GddArchiveError::UnsupportedCanvasPathClipboard)?;
+        let vector = document
+            .network_interface
+            .compute_modified_vector(layer)
+            .ok_or(GddArchiveError::UnsupportedCanvasPathClipboard)?;
+        if !points.iter().any(|point| point.as_anchor().is_some())
+            || points
+                .iter()
+                .any(|point| point.get_position(&vector).is_none())
+        {
+            return Err(GddArchiveError::UnsupportedCanvasPathClipboard);
+        }
+        let mut document = detached_canvas_path_document(document)?;
+        let mut shape = ShapeState::default();
+        shape.set_selected_layers(vec![layer]);
+        for &point in points {
+            shape.select_point_by_layer_and_id(point, layer);
+        }
+        let responses = dispatch_source_path_tool(
+            &mut PathTool::default(),
+            &mut document,
+            &InputPreprocessorMessageHandler::default(),
+            &mut shape,
+            &ViewportMessageHandler::default(),
+            PathToolMessage::Copy,
+        )?;
+        let items = responses
+            .into_iter()
+            .find_map(|response| match response {
+                Message::Clipboard(ClipboardMessage::WriteItems { items }) => Some(items),
+                _ => None,
+            })
+            .ok_or(GddArchiveError::UnsupportedCanvasPathClipboard)?;
+        let [ClipboardItem::Vector(entries)] = items.as_slice() else {
+            return Err(GddArchiveError::UnsupportedCanvasPathClipboard);
+        };
+        let [(source_layer, vector, transform)] = entries.as_slice() else {
+            return Err(GddArchiveError::UnsupportedCanvasPathClipboard);
+        };
+        if *source_layer != layer
+            || vector.point_domain.ids().is_empty()
+            || !transform.is_finite()
+            || vector.point_domain.ids().len() + vector.segment_domain.ids().len()
+                > MAX_PREVIEW_VALUES
+        {
+            return Err(GddArchiveError::UnsupportedCanvasPathClipboard);
+        }
+        crate::render::validate_vector_geometry(vector, *transform, DAffine2::IDENTITY)
+            .map_err(|error| GddArchiveError::GraphLayerPreviewEvaluation(error.to_string()))?;
+        encode_graphite_clipboard(&items, budget)
     }
 
     pub fn start_canvas_path_transform(
@@ -14252,6 +14299,29 @@ fn translate_artboard_child(
         return Err(GddArchiveError::IncompleteGraphNodeEdit);
     }
     Ok(Some(transform))
+}
+
+fn encode_graphite_clipboard(
+    items: &[ClipboardItem],
+    budget: GddArchiveBudget,
+) -> Result<String, GddArchiveError> {
+    let prefix = b"graphite: ";
+    let mut encoded = BoundedArchive {
+        bytes: Cursor::new(Vec::new()),
+        limit: budget.max_entry_bytes,
+    };
+    encoded
+        .write_all(prefix)
+        .map_err(|_| GddArchiveError::BudgetExceeded)?;
+    serde_json::to_writer(&mut encoded, items).map_err(|error| {
+        if error.io_error_kind() == Some(io::ErrorKind::FileTooLarge) {
+            GddArchiveError::BudgetExceeded
+        } else {
+            GddArchiveError::GraphClipboardFormat(error)
+        }
+    })?;
+    String::from_utf8(encoded.bytes.into_inner())
+        .map_err(|_| GddArchiveError::UnsupportedGraphClipboard)
 }
 
 fn graph_clipboard_node_position(node: &NodeTemplate) -> bool {

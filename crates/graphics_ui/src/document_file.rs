@@ -115,6 +115,8 @@ actions!(
         BreakCanvasPath,
         /// Closes the selected open Path contour.
         CloseCanvasPath,
+        /// Copies the selected Path geometry to the clipboard.
+        CopyCanvasPathPoints,
         /// Deletes selected Path points or handles and repairs the contour.
         DeleteCanvasPathPoints,
         /// Deletes selected Path points and opens the contour there.
@@ -143,6 +145,15 @@ pub(crate) fn init(cx: &mut App) {
         ["ctrl-backspace", "ctrl-delete"]
     };
     cx.bind_keys([
+        gpui::KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-c"
+            } else {
+                "ctrl-c"
+            },
+            CopyCanvasPathPoints,
+            Some("GraphiteCanvasPathTool"),
+        ),
         gpui::KeyBinding::new(
             "backspace",
             DeleteCanvasPathPoints,
@@ -5069,6 +5080,34 @@ impl GraphiteDocumentItem {
             window,
             cx,
         );
+    }
+
+    fn copy_scene_path_points(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        if !self.focus_handle.is_focused(window) {
+            return false;
+        }
+        let Some(tool) = self
+            .scene_canvas
+            .as_ref()
+            .and_then(|canvas| canvas.path_tool.as_ref())
+            .filter(|tool| {
+                tool.drag.is_none() && tool.selection_press.is_none() && !tool.selected.is_empty()
+            })
+        else {
+            return false;
+        };
+        let Some((archive, document, artwork)) = self.scene_path_context(cx) else {
+            return false;
+        };
+        match archive.copy_canvas_path_points(document, &artwork, &tool.selected, ARCHIVE_BUDGET) {
+            Ok(clipboard) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(clipboard));
+                self.copy_feedback = None;
+            }
+            Err(error) => self.copy_feedback = Some((error.to_string().into(), Color::Error)),
+        }
+        cx.notify();
+        true
     }
 
     fn delete_scene_path_points(
@@ -15438,6 +15477,13 @@ impl Render for GraphiteDocumentItem {
             }))
             .on_action(cx.listener(|item, _: &CloseCanvasPath, window, cx| {
                 if item.close_scene_path(window, cx) {
+                    cx.stop_propagation();
+                } else {
+                    cx.propagate();
+                }
+            }))
+            .on_action(cx.listener(|item, _: &CopyCanvasPathPoints, window, cx| {
+                if item.copy_scene_path_points(window, cx) {
                     cx.stop_propagation();
                 } else {
                     cx.propagate();
@@ -33881,7 +33927,14 @@ mod tests {
         check_native_path_topology_edit(cx, NativePathTopologyTest::Slide).await;
     }
 
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_path_021_2_workspace_copies_selected_path_geometry(cx: &mut TestAppContext) {
+        check_native_path_topology_edit(cx, NativePathTopologyTest::Copy).await;
+    }
+
     enum NativePathTopologyTest {
+        Copy,
         Slide,
         Transform(ReferencePoint),
         Coordinate(XY),
@@ -34003,6 +34056,96 @@ mod tests {
                 model.gdd_contents().expect("source archive").history_len(),
             )
         });
+        if matches!(edit, NativePathTopologyTest::Copy) {
+            use graphite_editor::messages::clipboard::utility_types::ClipboardItem as SourceClipboardItem;
+
+            let key = if cfg!(target_os = "macos") {
+                "cmd-c"
+            } else {
+                "ctrl-c"
+            };
+            window.update(|_, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string("existing clipboard".into()))
+            });
+            window.simulate_keystrokes(key);
+            item.read_with(window, |_, cx| {
+                assert_eq!(
+                    cx.read_from_clipboard()
+                        .and_then(|item| item.text())
+                        .as_deref(),
+                    Some("existing clipboard")
+                );
+            });
+            choose_point(window, *endpoint);
+            let second = anchor_position(window, *joining);
+            click_graph_point(
+                window,
+                pane.origin + gpui::point(px(second.x as f32), px(second.y as f32)),
+                gpui::MouseButton::Left,
+                gpui::Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+            );
+            window.simulate_keystrokes(key);
+            paint(window);
+            item.read_with(window, |item, cx| {
+                let text = cx
+                    .read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .expect("Graphite clipboard");
+                let [SourceClipboardItem::Vector(entries)] =
+                    serde_json::from_str::<[SourceClipboardItem; 1]>(
+                        text.strip_prefix("graphite: ")
+                            .expect("pinned Graphite clipboard prefix"),
+                    )
+                    .expect("pinned clipboard payload")
+                else {
+                    panic!("Path selection on the clipboard");
+                };
+                let [(_, fragment, transform)] = entries.as_slice() else {
+                    panic!("exactly one Path fragment");
+                };
+                assert_eq!(fragment.point_domain.ids(), &[*endpoint, *joining]);
+                let [segment] = fragment.segment_domain.ids() else {
+                    panic!("only the segment between the selected points");
+                };
+                assert_eq!(
+                    fragment.segment_points_from_id(*segment),
+                    before.segment_points_from_id(*segment)
+                );
+                for (&id, &position) in fragment
+                    .point_domain
+                    .ids()
+                    .iter()
+                    .zip(fragment.point_domain.positions())
+                {
+                    assert_eq!(before.point_domain.position_from_id(id), Some(position));
+                    let expected = origin + curve_to_artboard.transform_point2(position);
+                    assert!(
+                        transform
+                            .transform_point2(position)
+                            .abs_diff_eq(expected, 1e-8)
+                    );
+                }
+                let model = item.model.read(cx);
+                assert!(Arc::ptr_eq(&model.revision, &baseline.0));
+                assert_eq!(
+                    model
+                        .gdd_contents()
+                        .expect("original archive")
+                        .history_len(),
+                    baseline.1
+                );
+                assert!(!item.is_dirty(cx));
+            });
+            assert_eq!(saved_vector(window), before);
+            assert_eq!(
+                filesystem.load_bytes(&source).await.expect("original ZIP"),
+                original.as_ref()
+            );
+            return;
+        }
         let edit_count = match edit {
             NativePathTopologyTest::Transform(_) => 3,
             NativePathTopologyTest::Nudge => 2,
