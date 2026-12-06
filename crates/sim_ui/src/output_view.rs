@@ -422,6 +422,7 @@ struct NativeImageOutputKey {
     output_id: Uuid,
     reference: String,
     byte_length: u64,
+    sha256: Option<String>,
     snapshot_revision: u64,
     binding: NativeImageImportBinding,
 }
@@ -477,7 +478,7 @@ impl NativeImageSource {
                     return Err("Image output service binding or byte limit changed".into());
                 }
                 let bytes = reader
-                    .read(&key.reference, cancellation)
+                    .read(&key.reference, key.sha256.as_deref(), cancellation)
                     .map_err(|failure| {
                         SharedString::from(format!("{}: {}", failure.code, failure.message))
                     })?;
@@ -527,6 +528,13 @@ fn render_selected_native_image(
     if *byte_length > sim_types::MAX_ENCODED_PREVIEW_BYTES as u64 {
         return native_preview_status("Image output exceeds the viewer's encoded byte limit");
     }
+    let sha256 = match output.metadata.get("sha256") {
+        Some(value) => match value.as_str() {
+            Some(digest) => Some(digest.to_owned()),
+            None => return native_preview_status("Image output has an invalid saved digest"),
+        },
+        None => None,
+    };
     let Some(reader) =
         native_asset_services(cx).and_then(|services| services.image_output_reader())
     else {
@@ -541,6 +549,7 @@ fn render_selected_native_image(
             output_id: output.output_id,
             reference: reference.clone(),
             byte_length: *byte_length,
+            sha256,
             snapshot_revision,
             binding,
         },

@@ -7889,6 +7889,7 @@ async fn task18_native_saved_image_retry_recovers_verified_read_and_rejects_obso
         .identity
         .to_reference()
         .expect("saved retry reference");
+    let sha256 = uploaded.record.sha256;
     let mut output = native_image_output(
         profile_id,
         prompt_id,
@@ -7901,6 +7902,9 @@ async fn task18_native_saved_image_retry_recovers_verified_read_and_rejects_obso
         reference: reference.clone(),
         byte_length: bytes.len() as u64,
     };
+    output
+        .metadata
+        .insert("sha256".to_owned(), Value::String(sha256.clone()));
     let record = record_with_events(
         profile_id,
         prompt_id,
@@ -8032,7 +8036,7 @@ async fn task18_native_saved_image_retry_recovers_verified_read_and_rejects_obso
     fs::rename(&parked, &saved).expect("restore original bytes after service revocation");
     assert!(
         old_reader
-            .read(&reference, &CancellationToken::default())
+            .read(&reference, Some(&sha256), &CancellationToken::default())
             .is_err()
     );
     assert!(window.debug_bounds("SIM-NATIVE-IMAGE-RETRY").is_none());
