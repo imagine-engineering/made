@@ -2736,6 +2736,7 @@ enum NodeCopyChange {
     ArtworkFill(Option<graphite_core_types::Color>),
     ShapeParameter(GddShapeParameter, f64),
     ArcType(ShapeArcType),
+    ArrowEndpoint(DVec2),
     RectangleCorners(GddRectangleCornerChange),
     EllipseRadiusSource(GddEllipseAxis, Option<Box<GddGraphNode>>),
     SetDocumentArtboard,
@@ -2836,6 +2837,9 @@ impl NodeCopyChange {
             Self::ShapeParameter(dimension, value) => Box::pin(
                 archive.set_shape_parameter_in_copy(node, dimension, value, ARCHIVE_BUDGET),
             ),
+            Self::ArrowEndpoint(endpoint) => {
+                Box::pin(archive.set_arrow_endpoint_in_copy(node, endpoint, ARCHIVE_BUDGET))
+            }
             Self::ArcType(arc_type) => {
                 Box::pin(archive.set_arc_type_in_copy(node, arc_type, ARCHIVE_BUDGET))
             }
@@ -11805,6 +11809,10 @@ canvas.resize_armed = !canvas.resize_armed;
                 node.split_vec2_input()
                     .map(|input| GddNumericValue::Vector(input.components).to_string())
             });
+            let literal = literal.or_else(|| {
+                node.arrow_endpoint()
+                    .map(|endpoint| GddNumericValue::Vector(endpoint.to_array()).to_string())
+            });
             if let Some(literal) = literal {
                 form.value
                     .update(cx, |editor, cx| editor.set_text(literal, window, cx));
@@ -14406,6 +14414,41 @@ canvas.resize_armed = !canvas.resize_armed;
                 window,
                 cx,
             );
+        }
+    }
+
+    fn change_arrow_endpoint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.copy_task.is_some() {
+            return;
+        }
+        let NodeCopyPanel::Ready(form) = &self.node_copy else {
+            return;
+        };
+        let Some(node) = form.selected_node() else {
+            return;
+        };
+        let Some(endpoint) = node.arrow_endpoint() else {
+            return;
+        };
+        let input =
+            GddNumericValue::Vector(endpoint.to_array()).parse_like(&form.value.read(cx).text(cx));
+        let input = input.and_then(|value| match value {
+            GddNumericValue::Vector(components) => Ok(components),
+            _ => Err(GddArchiveError::InvalidGraphVector),
+        });
+        match input {
+            Ok(components) => self.apply_graph_edit(
+                GraphiteCopy::EditNode {
+                    node: Box::new(node.clone()),
+                    change: NodeCopyChange::ArrowEndpoint(DVec2::from_array(components)),
+                },
+                window,
+                cx,
+            ),
+            Err(error) => {
+                self.copy_feedback = Some((error.to_string().into(), Color::Error));
+                cx.notify();
+            }
         }
     }
 
@@ -18385,6 +18428,25 @@ canvas.resize_armed = !canvas.resize_armed;
                                 || selected.polygon_radius().is_some() || selected.star_radii().is_some() || selected.arc_parameters().is_some() || selected.arrow_dimensions().is_some() || selected.spiral_turns().is_some(), |panel| {
                                 panel.child(self.render_shape_parameters(form, selected, working, cx))
                             })
+                            .when(selected.arrow_endpoint().is_some(), |panel| {
+                                panel
+                                    .child(Label::new("Arrow To (x, y)"))
+                                    .child(div()
+                                        .debug_selector(|| "GRAPHITE-GDD-ARROW-ENDPOINT".into())
+                                        .id("graphite-gdd-arrow-endpoint")
+                                        .aria_label("Arrow To")
+                                        .child(form.value.clone()))
+                                    .child(div()
+                                        .debug_selector(|| "GRAPHITE-GDD-APPLY-ARROW-ENDPOINT".into())
+                                        .child(Button::new(
+                                            "graphite-gdd-apply-arrow-endpoint",
+                                            if working { "Apply Arrow To" } else { "Save Arrow To in a Copy" },
+                                        )
+                                        .disabled(self.copy_task.is_some())
+                                        .on_click(cx.listener(|item, _, window, cx| {
+                                            item.change_arrow_endpoint(window, cx);
+                                        }))))
+                            })
                             .when_some(selected.arc_type(), |panel, arc_type| {
                                 panel.child(self.render_saved_arc_type(selected, arc_type, working, window, cx))
                             })
@@ -18952,6 +19014,7 @@ canvas.resize_armed = !canvas.resize_armed;
                             | NodeCopyChange::ArtboardBackground(_)
                             | NodeCopyChange::ShapeParameter(_, _)
                             | NodeCopyChange::ArcType(_)
+                            | NodeCopyChange::ArrowEndpoint(_)
                             | NodeCopyChange::RectangleCorners(_)
                             | NodeCopyChange::EllipseRadiusSource(_, _),
                         ..
@@ -47844,6 +47907,18 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn at_r13_9_workspace_edits_and_reopens_saved_arrow_endpoint(cx: &mut TestAppContext) {
+        verify_painted_artboard(
+            cx,
+            "Arrow",
+            "GRAPHITE-NODE-CATALOG-ADD-Arrow",
+            [255; 4],
+            Some(PaintedShapeEdit::ArrowEndpoint),
+        )
+        .await;
+    }
+
+    #[gpui::test]
     async fn at_r13_6_workspace_edits_and_reopens_saved_arc_type(cx: &mut TestAppContext) {
         verify_painted_artboard(
             cx,
@@ -49704,6 +49779,7 @@ mod tests {
         Parameters(SavedShapeParameterFixture),
         ArcType,
         GridCells,
+        ArrowEndpoint,
         RectangleCorners,
     }
 
@@ -49874,6 +49950,7 @@ mod tests {
                 }
                 PaintedShapeEdit::ArcType => verify_saved_arc_type(&item, window),
                 PaintedShapeEdit::GridCells => verify_saved_grid_cells(&item, window),
+                PaintedShapeEdit::ArrowEndpoint => verify_saved_arrow_endpoint(&item, window),
                 PaintedShapeEdit::Parameters(fixture) => {
                     verify_saved_shape_parameters(&item, window, fixture)
                 }
@@ -49920,7 +49997,7 @@ mod tests {
             else {
                 panic!("fitted document Canvas");
             };
-            if matches!(edit, Some(PaintedShapeEdit::ArcType | PaintedShapeEdit::GridCells)) {
+            if matches!(edit, Some(PaintedShapeEdit::ArcType | PaintedShapeEdit::GridCells | PaintedShapeEdit::ArrowEndpoint)) {
                 use graphite_document_graph_storage::NodeMetadataSource;
                 use graphite_editor::messages::portfolio::document::utility_types::network_interface::storage_metadata::StorageMetadataView;
 
@@ -49955,6 +50032,9 @@ mod tests {
                 } else {
                     assert_eq!(vector.point_domain.ids().len(), 8);
                     assert_eq!(vector.segment_domain.ids().len(), 8);
+                    if matches!(edit, Some(PaintedShapeEdit::ArrowEndpoint)) {
+                        assert!(vector.point_domain.positions().contains(&DVec2::splat(127.25)));
+                    }
                 }
             }
             let size = image.size(0);
@@ -50089,6 +50169,11 @@ mod tests {
                     assert_eq!(node.polygon_radius(), Some(50.));
                 }
             }
+            Some(PaintedShapeEdit::ArrowEndpoint) => {
+                let arrow = find(shape);
+                assert_eq!(arrow.arrow_endpoint(), Some(DVec2::splat(127.25)));
+                assert_eq!(arrow.arrow_dimensions(), Some([10., 30., 20.]));
+            }
             Some(PaintedShapeEdit::GridCells) => {
                 let property = find(shape).boolean_input().expect("saved Connect Cells");
                 assert_eq!((property.name, property.value), ("Connect Cells", false));
@@ -50222,6 +50307,81 @@ mod tests {
         );
         click(window, "GRAPHITE-GDD-REDO");
         assert_eq!(state(window), expected);
+    }
+
+    fn verify_saved_arrow_endpoint(
+        item: &Entity<GraphiteDocumentItem>,
+        window: &mut gpui::VisualTestContext,
+    ) {
+        use graphite_core_types::NodeParameter;
+        use graphite_std::vector_nodes::generator_nodes::arrow;
+
+        let state = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, cx| {
+                let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                    panic!("ready Arrow Inspector");
+                };
+                let node = form.selected_node().expect("selected Arrow");
+                let port = node
+                    .input_ports()
+                    .iter()
+                    .find(|port| port.index == arrow::ArrowToInput::INDEX)
+                    .expect("Arrow To connector");
+                assert!(port.source.is_none());
+                let archive = item.model.read(cx).gdd_contents().expect("working graph");
+                (
+                    node.arrow_endpoint(),
+                    node.arrow_dimensions(),
+                    node.storage_id(),
+                    port.exposed,
+                    archive.history_len(),
+                    archive.can_move_history(GddHistoryDirection::Redo),
+                )
+            })
+        };
+        let set_endpoint = |window: &mut gpui::VisualTestContext, value: &str| {
+            click(window, "GRAPHITE-GDD-ARROW-ENDPOINT");
+            window.dispatch_action(editor::actions::SelectAll);
+            window.simulate_input(value);
+            click(window, "GRAPHITE-GDD-APPLY-ARROW-ENDPOINT");
+        };
+
+        let (mut previous, dimensions, identity, exposed, mut history, _) = state(window);
+        assert_eq!(previous, Some(DVec2::new(100., 0.)));
+        assert_eq!(dimensions, Some([10., 30., 20.]));
+        for invalid in ["1.0e308, 0", "0, NaN"] {
+            set_endpoint(window, invalid);
+            assert_eq!(
+                state(window),
+                (previous, dimensions, identity, exposed, history, false)
+            );
+            item.read_with(window, |item, _| assert!(item.copy_feedback.is_some()));
+        }
+        for (text, position) in [
+            ("0, 0", DVec2::ZERO),
+            ("-127.25, 19.5", DVec2::new(-127.25, 19.5)),
+            ("127.25, 127.25", DVec2::splat(127.25)),
+        ] {
+            set_endpoint(window, text);
+            history += 1;
+            let edited = (
+                Some(position),
+                dimensions,
+                identity,
+                exposed,
+                history,
+                false,
+            );
+            assert_eq!(state(window), edited);
+            click(window, "GRAPHITE-GDD-UNDO");
+            assert_eq!(
+                state(window),
+                (previous, dimensions, identity, exposed, history, true)
+            );
+            click(window, "GRAPHITE-GDD-REDO");
+            assert_eq!(state(window), edited);
+            previous = Some(position);
+        }
     }
 
     fn verify_saved_grid_cells(
