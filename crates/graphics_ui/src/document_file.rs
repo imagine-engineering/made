@@ -29,10 +29,10 @@ use graphics_core::formats::{
         GddCanvasArtworkHit, GddCanvasArtworkNudge, GddCanvasArtworkTransform,
         GddCanvasBrushTarget, GddCanvasCircleRadiusEdit, GddCanvasDrawingEdit,
         GddCanvasDrawingGesture, GddCanvasDrawingSettings, GddCanvasDrawingTool,
-        GddCanvasDrawnLayer, GddCanvasLineEndpointEdit, GddCanvasPathAnchor,
-        GddCanvasPathDeleteMode, GddCanvasPathEdit, GddCanvasPathHandle, GddCanvasPathHandleEdit,
-        GddCanvasPathHandleModifiers, GddCanvasPathPointer, GddCanvasPathTransformStart,
-        GddCanvasRenderTarget, GddCanvasShape, GddCanvasShapeGizmoEdit, GddCanvasShapePaint,
+        GddCanvasDrawnLayer, GddCanvasPathAnchor, GddCanvasPathDeleteMode, GddCanvasPathEdit,
+        GddCanvasPathHandle, GddCanvasPathHandleEdit, GddCanvasPathHandleModifiers,
+        GddCanvasPathPointer, GddCanvasPathTransformStart, GddCanvasRenderTarget, GddCanvasShape,
+        GddCanvasShapeEndpointEdit, GddCanvasShapeGizmoEdit, GddCanvasShapePaint,
         GddCanvasToolReadyStatus, GddCanvasWorkingColorAction, GddCombineVec2Input,
         GddDocumentCanvasOutput, GddEllipseAxis, GddExportContent, GddGraphGeometry,
         GddGraphInputPort, GddGraphInspection, GddGraphLayerPreview, GddGraphNetwork, GddGraphNode,
@@ -1091,7 +1091,7 @@ enum CanvasPathEdit {
     DrawnLayer(Box<GddCanvasDrawnLayer>),
     CircleRadius(GddCanvasCircleRadiusEdit),
     ShapeGizmo(GddCanvasShapeGizmoEdit),
-    LineEndpoint(GddCanvasLineEndpointEdit),
+    ShapeEndpoint(GddCanvasShapeEndpointEdit),
 }
 
 impl CanvasPathEdit {
@@ -1114,9 +1114,9 @@ impl CanvasPathEdit {
                     .edit_canvas_path_in_copy(&edit, ARCHIVE_BUDGET)
                     .await
             }
-            Self::LineEndpoint(edit) => {
+            Self::ShapeEndpoint(edit) => {
                 archive
-                    .set_canvas_line_endpoint_in_copy(&edit, ARCHIVE_BUDGET)
+                    .set_canvas_shape_endpoint_in_copy(&edit, ARCHIVE_BUDGET)
                     .await
             }
             Self::ShapeGizmo(edit) => {
@@ -1161,9 +1161,9 @@ impl CanvasPathEdit {
                     .render_document_path_draft(&node, edit, target, camera)
                     .await
             }
-            Self::LineEndpoint(edit) => {
+            Self::ShapeEndpoint(edit) => {
                 archive
-                    .render_document_line_endpoint_draft(edit, target, camera)
+                    .render_document_shape_endpoint_draft(edit, target, camera)
                     .await
             }
             Self::ShapeGizmo(edit) => {
@@ -1196,7 +1196,7 @@ impl CanvasPathEdit {
                 Self::DrawnLayer(_)
                 | Self::CircleRadius(_)
                 | Self::ShapeGizmo(_)
-                | Self::LineEndpoint(_) => false,
+                | Self::ShapeEndpoint(_) => false,
             })
             .ok_or(GddArchiveError::StaleGraphNode)
     }
@@ -5622,7 +5622,7 @@ impl GraphiteDocumentItem {
             let (cursor, radius_guides) = if let Some(drag) = &tool.drag {
                 match &drag.target {
                     CanvasPathTarget::ShapeGizmo(gesture) => gesture.overlays(&mut context),
-                    CanvasPathTarget::LineEndpoint(gesture) => {
+                    CanvasPathTarget::ShapeEndpoint(gesture) => {
                         let Some(cursor) = gesture.overlays(&mut context) else {
                             return Ok(None);
                         };
@@ -5642,7 +5642,7 @@ impl GraphiteDocumentItem {
                 {
                     hover
                 } else {
-                    let Some(cursor) = archive.canvas_line_endpoint_hover(
+                    let Some(cursor) = archive.canvas_shape_endpoint_hover(
                         document,
                         artwork,
                         pointer,
@@ -6821,7 +6821,7 @@ impl GraphiteDocumentItem {
                 .filter(OverlaysVisibilitySettings::all)?;
             let artwork = canvas.artwork_hit.as_ref()?;
             archive
-                .start_canvas_line_endpoint(
+                .start_canvas_shape_endpoint(
                     document,
                     artwork,
                     pointer,
@@ -6830,7 +6830,7 @@ impl GraphiteDocumentItem {
                 )
                 .transpose()
                 .map(|result| {
-                    result.map(|gesture| CanvasPathTarget::LineEndpoint(Box::new(gesture)))
+                    result.map(|gesture| CanvasPathTarget::ShapeEndpoint(Box::new(gesture)))
                 })
         });
         let gesture = shape_gizmo.unwrap_or_else(|| archive.start_canvas_drawing(
@@ -7231,9 +7231,9 @@ impl GraphiteDocumentItem {
                     .finish(motion.pointer_at(drag.start))
                     .map(|edit| edit.map(|edit| CanvasPathEdit::Handle(Box::new(edit)))),
                 CanvasPathTarget::Transform(_) => Ok(None),
-                CanvasPathTarget::LineEndpoint(gesture) => gesture
+                CanvasPathTarget::ShapeEndpoint(gesture) => gesture
                     .finish(motion.pointer_at(drag.start))
-                    .map(|edit| edit.map(CanvasPathEdit::LineEndpoint)),
+                    .map(|edit| edit.map(CanvasPathEdit::ShapeEndpoint)),
                 CanvasPathTarget::ShapeGizmo(gesture) => gesture
                     .finish(motion.pointer_at(drag.start))
                     .map(|edit| edit.map(CanvasPathEdit::ShapeGizmo)),
@@ -7319,7 +7319,7 @@ impl GraphiteDocumentItem {
             CanvasPathTarget::Transform(gesture) => {
                 gesture.move_pointer(motion.pointer_at(drag.start))
             }
-            CanvasPathTarget::LineEndpoint(gesture) => {
+            CanvasPathTarget::ShapeEndpoint(gesture) => {
                 gesture.move_pointer(motion.pointer_at(drag.start))
             }
             CanvasPathTarget::ShapeGizmo(gesture) => {
@@ -8620,8 +8620,8 @@ impl GraphiteDocumentItem {
             CanvasPathTarget::Transform(gesture) => gesture
                 .edit()
                 .map(|edit| edit.map(|edit| CanvasPathEdit::Path(Box::new(edit)))),
-            CanvasPathTarget::LineEndpoint(gesture) => {
-                Ok(gesture.edit().map(CanvasPathEdit::LineEndpoint))
+            CanvasPathTarget::ShapeEndpoint(gesture) => {
+                Ok(gesture.edit().map(CanvasPathEdit::ShapeEndpoint))
             }
             CanvasPathTarget::ShapeGizmo(gesture) => {
                 Ok(gesture.edit().map(CanvasPathEdit::ShapeGizmo))
@@ -39345,7 +39345,7 @@ mod tests {
         circle_radius_handle: bool,
         arc_gizmo: bool,
         spiral_gizmo: bool,
-        line_endpoint: bool,
+        shape_endpoint: bool,
         grid_drawing: Option<IsometricGridFixture>,
     }
 
@@ -39532,12 +39532,31 @@ mod tests {
 
     #[gpui::test]
     #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_r13_9_workspace_drags_saved_arrow_endpoints(cx: &mut TestAppContext) {
+        check_workspace_draws_shape(
+            cx,
+            GddCanvasShape::Arrow,
+            ShapeDrawingFixture {
+                shape_endpoint: true,
+                arrow_dimensions: Some(GddCanvasArrowDimensions {
+                    shaft_width: 18.5,
+                    head_width: 38.25,
+                    head_length: 25.75,
+                }),
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
     async fn at_r13_10_workspace_drags_saved_line_endpoints(cx: &mut TestAppContext) {
         check_workspace_draws_shape(
             cx,
             GddCanvasShape::Line,
             ShapeDrawingFixture {
-                line_endpoint: true,
+                shape_endpoint: true,
                 ..Default::default()
             },
         )
@@ -39677,7 +39696,7 @@ mod tests {
             circle_radius_handle,
             arc_gizmo,
             spiral_gizmo,
-            line_endpoint,
+            shape_endpoint,
             grid_drawing,
         }: ShapeDrawingFixture,
     ) {
@@ -40833,8 +40852,8 @@ mod tests {
                     .and_then(|tool| tool.drag.as_ref())
                     .expect("native Shape handle drag");
                 assert!(match drag.target {
-                    CanvasPathTarget::LineEndpoint(_) => line_endpoint,
-                    CanvasPathTarget::ShapeGizmo(_) => !line_endpoint,
+                    CanvasPathTarget::ShapeEndpoint(_) => shape_endpoint,
+                    CanvasPathTarget::ShapeGizmo(_) => !shape_endpoint,
                     _ => false,
                 });
                 assert!(drag.preview.is_some(), "{:?}", drag.preview_error);
@@ -41080,32 +41099,61 @@ mod tests {
             );
             return;
         }
-        if line_endpoint {
-            let read_line = |document: &DocumentMessageHandler| {
+        if shape_endpoint {
+            let read_endpoints = |document: &DocumentMessageHandler| {
                 let layer = gizmo_layer(document);
-                let generator =
-                    get_line_id(layer, &document.network_interface).expect("saved Line generator");
+                let interface = &document.network_interface;
+                let (generator, index) = match shape {
+                    GddCanvasShape::Line => {
+                        (get_line_id(layer, interface), line::LineToInput::INDEX)
+                    }
+                    GddCanvasShape::Arrow => {
+                        (get_arrow_id(layer, interface), arrow::ArrowToInput::INDEX)
+                    }
+                    _ => panic!("endpoint fixture requires Line or Arrow"),
+                };
+                let generator = generator.expect("saved shape generator");
                 let node = document
                     .network_interface
                     .document_node(&generator, &[])
-                    .expect("editable Line");
+                    .expect("editable saved shape");
                 let Some(TaggedValue::DVec2(endpoint)) =
-                    node.input(line::LineToInput).and_then(NodeInput::as_value)
+                    node.inputs.get(index).and_then(NodeInput::as_value)
                 else {
-                    panic!("saved Line endpoint");
+                    panic!("saved shape endpoint");
                 };
+                let dimensions = (shape == GddCanvasShape::Arrow).then(|| {
+                    [
+                        arrow::ShaftWidthInput::INDEX,
+                        arrow::HeadWidthInput::INDEX,
+                        arrow::HeadLengthInput::INDEX,
+                    ]
+                    .map(|index| {
+                        let Some(TaggedValue::Number(value)) =
+                            node.inputs.get(index).and_then(NodeInput::as_value)
+                        else {
+                            panic!("saved Arrow dimension");
+                        };
+                        *value
+                    })
+                });
                 let viewport = document.metadata().transform_to_viewport(layer);
                 (
                     *endpoint,
                     [DVec2::ZERO, *endpoint].map(|point| viewport.transform_point2(point)),
+                    dimensions,
+                    StorageMetadataView::new(interface).storage_node_id(&[], generator),
                 )
             };
             let state = |window: &gpui::VisualTestContext| {
                 item.read_with(window, |item, cx| {
                     let canvas = item.scene_canvas.as_ref().expect("working Canvas");
-                    let document = canvas.snapping_document.as_deref().expect("rendered Line");
+                    let document = canvas
+                        .snapping_document
+                        .as_deref()
+                        .expect("rendered saved shape");
                     (
-                        read_line(document),
+                        read_endpoints(document),
                         item.model
                             .read(cx)
                             .gdd_contents()
@@ -41118,6 +41166,15 @@ mod tests {
             select_gizmo_layer(window, hit_point);
             let (before, history) = state(window);
             let [original_start, original_end] = before.1;
+            assert_eq!(
+                before.2,
+                arrow_dimensions.map(|dimensions| [
+                    dimensions.shaft_width,
+                    dimensions.head_width,
+                    dimensions.head_length
+                ])
+            );
+            assert_eq!(before.3, drawn.1);
             let end_target = original_end + DVec2::new(15., -7.);
             start_gizmo_drag(window, original_end, end_target, gpui::CursorStyle::Arrow);
             assert_eq!(state(window), (before, history));
@@ -41126,11 +41183,18 @@ mod tests {
             assert_eq!(state(window), (before, history));
 
             start_gizmo_drag(window, original_end, end_target, gpui::CursorStyle::Arrow);
-            release(window, end_target);
+            if shape == GddCanvasShape::Arrow {
+                move_gizmo_drag(window, original_start);
+                assert_eq!(state(window), (before, history));
+                release(window, original_start);
+            } else {
+                release(window, end_target);
+            }
             let (after_end, journal) = state(window);
             assert!(after_end.1[0].abs_diff_eq(original_start, 1e-3));
             assert!(after_end.1[1].abs_diff_eq(end_target, 1e-3));
             assert_ne!(after_end.0, before.0);
+            assert_eq!((after_end.2, after_end.3), (before.2, before.3));
             assert!(journal > history);
             window.dispatch_action(editor::actions::Undo);
             window.run_until_parked();
@@ -41155,6 +41219,7 @@ mod tests {
             assert!(edited.1[0].abs_diff_eq(start_target, 1e-3));
             assert!(edited.1[1].abs_diff_eq(after_end.1[1], 1e-3));
             assert_ne!(edited.0, after_end.0);
+            assert_eq!((edited.2, edited.3), (before.2, before.3));
             assert!(after_journal > journal);
             window.dispatch_action(editor::actions::Undo);
             window.run_until_parked();
@@ -41167,18 +41232,23 @@ mod tests {
 
             click(window, "GRAPHITE-GDD-CANVAS-BACK");
             click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
-            let destination = PathBuf::from("/project/f-saved-line-endpoints.gdd");
+            let destination = PathBuf::from("/project/f-saved-shape-endpoints.gdd");
             window.simulate_new_path_selection(|_| Some(destination.clone()));
             window.run_until_parked();
             let reopened = read_graphite_folder(filesystem.as_ref(), &destination)
                 .await
-                .expect("reopen editable Line");
+                .expect("reopen editable saved shape");
             let output = reopened
                 .render_document_canvas(mode.target(target), Some(navigation.camera))
                 .await
-                .expect("render reopened Line");
+                .expect("render reopened shape");
             assert_eq!(
-                read_line(output.snapping_document.as_deref().expect("rendered Line")),
+                read_endpoints(
+                    output
+                        .snapping_document
+                        .as_deref()
+                        .expect("rendered saved shape")
+                ),
                 edited
             );
             assert_eq!(

@@ -2098,24 +2098,51 @@ impl GddCanvasShapeGizmoGesture {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-struct CanvasLineGeometry {
+enum CanvasEndpointShape {
+    Line,
+    Arrow,
+}
+
+impl CanvasEndpointShape {
+    fn input_index(self) -> usize {
+        match self {
+            Self::Line => line::LineToInput::INDEX,
+            Self::Arrow => arrow::ArrowToInput::INDEX,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct CanvasEndpointGeometry {
     endpoint: DVec2,
     placement: DAffine2,
 }
 
-fn saved_canvas_line(
+fn saved_canvas_endpoint(
     interface: &NodeNetworkInterface,
     layer: LayerNodeIdentifier,
-) -> Option<(NodeId, CanvasLineGeometry)> {
-    use graphite_editor::messages::tool::common_functionality::graph_modification_utils::get_line_id;
+) -> Option<(CanvasEndpointShape, NodeId, CanvasEndpointGeometry)> {
+    use graphite_editor::messages::tool::common_functionality::graph_modification_utils::{
+        get_arrow_id, get_line_id,
+    };
 
-    let generator = get_line_id(layer, interface)?;
+    let (shape, generator) = match (
+        get_line_id(layer, interface),
+        get_arrow_id(layer, interface),
+    ) {
+        (Some(line), None) => (CanvasEndpointShape::Line, line),
+        (None, Some(arrow)) => (CanvasEndpointShape::Arrow, arrow),
+        _ => return None,
+    };
     let node = interface.document_node(&generator, &[])?;
-    let (_, SavedGraphicProfile::Line(endpoint)) = checked_saved_graphic_node(node)? else {
-        return None;
+    let (_, profile) = checked_saved_graphic_node(node)?;
+    let endpoint = match (shape, profile) {
+        (CanvasEndpointShape::Line, SavedGraphicProfile::Line(endpoint)) => endpoint,
+        (CanvasEndpointShape::Arrow, SavedGraphicProfile::Arrow { endpoint, .. }) => endpoint,
+        _ => return None,
     };
     if !matches!(
-        node.input(line::LineToInput),
+        node.inputs.get(shape.input_index()),
         Some(NodeInput::Value { exposed: false, .. })
     ) {
         return None;
@@ -2127,15 +2154,17 @@ fn saved_canvas_line(
             get_current_transform(&node.inputs)
         });
     placement.inverse().is_finite().then_some((
+        shape,
         generator,
-        CanvasLineGeometry {
+        CanvasEndpointGeometry {
             endpoint,
             placement,
         },
     ))
 }
 
-fn draw_canvas_line_handles(
+fn draw_canvas_endpoint_handles(
+    shape: CanvasEndpointShape,
     context: &mut graphite_editor::messages::portfolio::document::overlays::utility_types::OverlayContext,
     endpoint: DVec2,
     transform: DAffine2,
@@ -2154,7 +2183,9 @@ fn draw_canvas_line_handles(
     if !points.iter().all(|point| point.is_finite()) {
         return None;
     }
-    context.line(points[0], points[1], None, None);
+    if shape == CanvasEndpointShape::Line {
+        context.line(points[0], points[1], None, None);
+    }
     let mut hovering = false;
     for (end, position) in [LineEnd::Start, LineEnd::End].into_iter().zip(points) {
         let is_dragged = active == Some(&end);
@@ -2174,25 +2205,26 @@ fn draw_canvas_line_handles(
 }
 
 #[derive(Clone)]
-pub struct GddCanvasLineEndpointEdit {
+pub struct GddCanvasShapeEndpointEdit {
+    shape: CanvasEndpointShape,
     snapshot: Arc<()>,
     layer: StorageNodeId,
     generator: StorageNodeId,
-    previous: CanvasLineGeometry,
-    next: CanvasLineGeometry,
+    previous: CanvasEndpointGeometry,
+    next: CanvasEndpointGeometry,
 }
 
-struct CanvasLineTarget {
+struct CanvasEndpointTarget {
     layer: LayerNodeIdentifier,
     generator: NodeId,
-    geometry: CanvasLineGeometry,
+    geometry: CanvasEndpointGeometry,
 }
 
-impl GddCanvasLineEndpointEdit {
+impl GddCanvasShapeEndpointEdit {
     fn target(
         &self,
         interface: &mut NodeNetworkInterface,
-    ) -> Result<CanvasLineTarget, GddArchiveError> {
+    ) -> Result<CanvasEndpointTarget, GddArchiveError> {
         load_root_layer_structure(interface)?;
         let storage = StorageMetadataView::new(interface);
         let layer = interface
@@ -2200,12 +2232,12 @@ impl GddCanvasLineEndpointEdit {
             .all_layers()
             .find(|layer| storage.storage_node_id(&[], layer.to_node()) == Some(self.layer))
             .ok_or(GddArchiveError::StaleGraphNode)?;
-        let (generator, geometry) =
-            saved_canvas_line(interface, layer).ok_or(GddArchiveError::UnsupportedShapeEndpoint)?;
-        if storage.storage_node_id(&[], generator) != Some(self.generator) {
+        let (shape, generator, geometry) = saved_canvas_endpoint(interface, layer)
+            .ok_or(GddArchiveError::UnsupportedShapeEndpoint)?;
+        if shape != self.shape || storage.storage_node_id(&[], generator) != Some(self.generator) {
             return Err(GddArchiveError::StaleGraphNode);
         }
-        Ok(CanvasLineTarget {
+        Ok(CanvasEndpointTarget {
             layer,
             generator,
             geometry,
@@ -2223,7 +2255,7 @@ impl GddCanvasLineEndpointEdit {
     }
 
     fn apply(&self, interface: &mut NodeNetworkInterface) -> Result<(), GddArchiveError> {
-        let CanvasLineTarget {
+        let CanvasEndpointTarget {
             layer,
             generator,
             geometry: before,
@@ -2231,7 +2263,7 @@ impl GddCanvasLineEndpointEdit {
         if before != self.previous {
             return Err(GddArchiveError::StaleGraphNode);
         }
-        let connector = InputConnector::node(generator, line::LineToInput);
+        let connector = InputConnector::node_at_index(generator, self.shape.input_index());
         if before.endpoint != self.next.endpoint {
             interface.set_input(
                 &connector,
@@ -2249,19 +2281,21 @@ impl GddCanvasLineEndpointEdit {
     }
 }
 
-pub struct GddCanvasLineEndpointGesture {
+pub struct GddCanvasShapeEndpointGesture {
     document: Box<DocumentMessageHandler>,
     viewport: ViewportMessageHandler,
     tool: ShapeToolData,
     layer: LayerNodeIdentifier,
     generator: NodeId,
     pointer: GddCanvasPathPointer,
-    edit: GddCanvasLineEndpointEdit,
+    edit: GddCanvasShapeEndpointEdit,
 }
 
-impl GddCanvasLineEndpointGesture {
+impl GddCanvasShapeEndpointGesture {
     pub fn move_pointer(&mut self, pointer: GddCanvasPathPointer) -> Result<(), GddArchiveError> {
-        use graphite_editor::messages::tool::common_functionality::shapes::line_shape::Line;
+        use graphite_editor::messages::tool::common_functionality::shapes::{
+            arrow_shape::Arrow, line_shape::Line,
+        };
 
         if !pointer.position.is_finite() {
             return Err(GddArchiveError::InvalidShapeEndpoint);
@@ -2281,7 +2315,11 @@ impl GddCanvasLineEndpointGesture {
             }
         }
         let mut responses = VecDeque::new();
-        Line::update_shape(
+        let update = match self.edit.shape {
+            CanvasEndpointShape::Line => Line::update_shape,
+            CanvasEndpointShape::Arrow => Arrow::update_shape,
+        };
+        update(
             &self.document,
             &input,
             &self.viewport,
@@ -2290,6 +2328,10 @@ impl GddCanvasLineEndpointGesture {
             [Key::Alt, Key::Shift, Key::Control],
             &mut responses,
         );
+        if self.edit.shape == CanvasEndpointShape::Arrow && responses.is_empty() {
+            self.pointer = pointer;
+            return Ok(());
+        }
         let input = responses.pop_front();
         let transform = responses.pop_front();
         let (
@@ -2311,10 +2353,23 @@ impl GddCanvasLineEndpointGesture {
         else {
             return Err(GddArchiveError::UnsupportedShapeEndpoint);
         };
-        if !responses.is_empty()
+        let refresh = responses.pop_front();
+        let refresh_matches = matches!(
+            (self.edit.shape, refresh),
+            (CanvasEndpointShape::Line, None)
+                | (
+                    CanvasEndpointShape::Arrow,
+                    Some(Message::Portfolio(PortfolioMessage::Document(
+                        DocumentMessage::NodeGraph(NodeGraphMessage::RunDocumentGraph),
+                    )))
+                )
+        );
+        if !refresh_matches
+            || !responses.is_empty()
             || layer != self.layer
             || transform.matrix2 != DAffine2::IDENTITY.matrix2
-            || input_connector != InputConnector::node(self.generator, line::LineToInput)
+            || input_connector
+                != InputConnector::node_at_index(self.generator, self.edit.shape.input_index())
             || input.is_exposed()
         {
             return Err(GddArchiveError::UnsupportedShapeEndpoint);
@@ -2327,7 +2382,7 @@ impl GddCanvasLineEndpointGesture {
             return Err(GddArchiveError::InvalidShapeEndpoint);
         }
         self.pointer = pointer;
-        self.edit.next = CanvasLineGeometry {
+        self.edit.next = CanvasEndpointGeometry {
             endpoint: *endpoint,
             placement,
         };
@@ -2343,7 +2398,8 @@ impl GddCanvasLineEndpointGesture {
             .metadata()
             .downstream_transform_to_viewport(self.layer)
             * self.edit.next.placement;
-        draw_canvas_line_handles(
+        draw_canvas_endpoint_handles(
+            self.edit.shape,
             context,
             self.edit.next.endpoint,
             transform,
@@ -2352,14 +2408,14 @@ impl GddCanvasLineEndpointGesture {
         )
     }
 
-    pub fn edit(&self) -> Option<GddCanvasLineEndpointEdit> {
+    pub fn edit(&self) -> Option<GddCanvasShapeEndpointEdit> {
         (self.edit.previous != self.edit.next).then(|| self.edit.clone())
     }
 
     pub fn finish(
         mut self,
         pointer: GddCanvasPathPointer,
-    ) -> Result<Option<GddCanvasLineEndpointEdit>, GddArchiveError> {
+    ) -> Result<Option<GddCanvasShapeEndpointEdit>, GddArchiveError> {
         self.move_pointer(pointer)?;
         Ok(self.edit())
     }
@@ -3922,7 +3978,7 @@ enum DocumentCanvasDraft<'a> {
     DrawnLayer(&'a GddCanvasDrawnLayer),
     CircleRadius(&'a GddCanvasCircleRadiusEdit),
     ShapeGizmo(&'a GddCanvasShapeGizmoEdit),
-    LineEndpoint(&'a GddCanvasLineEndpointEdit),
+    ShapeEndpoint(&'a GddCanvasShapeEndpointEdit),
 }
 
 pub struct GddNetworkView {
@@ -9234,7 +9290,7 @@ impl InspectedGddV1 {
                     | DocumentCanvasDraft::DrawnLayer(..)
                     | DocumentCanvasDraft::CircleRadius(..)
                     | DocumentCanvasDraft::ShapeGizmo(..)
-                    | DocumentCanvasDraft::LineEndpoint(..)
+                    | DocumentCanvasDraft::ShapeEndpoint(..)
             )
         );
         let graph = self.runtime_graph().await?;
@@ -9280,7 +9336,7 @@ impl InspectedGddV1 {
                 .map_err(|_| GddArchiveError::UnsupportedCanvasDrawingGesture)?
                 .clone();
         }
-        if let Some(DocumentCanvasDraft::LineEndpoint(edit)) = draft {
+        if let Some(DocumentCanvasDraft::ShapeEndpoint(edit)) = draft {
             edit.apply(&mut interface)?;
         }
         if let Some(DocumentCanvasDraft::ShapeGizmo(edit)) = draft {
@@ -12245,7 +12301,7 @@ impl InspectedGddV1 {
         Ok(copy)
     }
 
-    pub fn canvas_line_endpoint_hover(
+    pub fn canvas_shape_endpoint_hover(
         &self,
         document: &DocumentMessageHandler,
         selection: &GddCanvasArtworkHit,
@@ -12260,10 +12316,12 @@ impl InspectedGddV1 {
         else {
             return Ok(None);
         };
-        let Some((_, geometry)) = saved_canvas_line(&document.network_interface, layer) else {
+        let Some((shape, _, geometry)) = saved_canvas_endpoint(&document.network_interface, layer)
+        else {
             return Ok(None);
         };
-        Ok(draw_canvas_line_handles(
+        Ok(draw_canvas_endpoint_handles(
+            shape,
             context,
             geometry.endpoint,
             document.metadata().transform_to_viewport(layer),
@@ -12272,14 +12330,14 @@ impl InspectedGddV1 {
         ))
     }
 
-    pub fn start_canvas_line_endpoint(
+    pub fn start_canvas_shape_endpoint(
         &self,
         document: &DocumentMessageHandler,
         selection: &GddCanvasArtworkHit,
         pointer: GddCanvasPathPointer,
         size: DVec2,
         scale: f64,
-    ) -> Result<Option<GddCanvasLineEndpointGesture>, GddArchiveError> {
+    ) -> Result<Option<GddCanvasShapeEndpointGesture>, GddArchiveError> {
         use graphite_editor::consts::SNAP_POINT_TOLERANCE;
         use graphite_editor::messages::tool::common_functionality::{
             shapes::shape_utility::clicked_on_shape_endpoints, utility_functions::closest_point,
@@ -12290,7 +12348,8 @@ impl InspectedGddV1 {
         else {
             return Ok(None);
         };
-        let Some((generator, previous)) = saved_canvas_line(&document.network_interface, layer)
+        let Some((shape, generator, previous)) =
+            saved_canvas_endpoint(&document.network_interface, layer)
         else {
             return Ok(None);
         };
@@ -12330,14 +12389,15 @@ impl InspectedGddV1 {
             &mut VecDeque::new(),
             (),
         );
-        Ok(Some(GddCanvasLineEndpointGesture {
+        Ok(Some(GddCanvasShapeEndpointGesture {
             document: detached_canvas_document(document)?,
             viewport,
             tool,
             layer,
             generator,
             pointer,
-            edit: GddCanvasLineEndpointEdit {
+            edit: GddCanvasShapeEndpointEdit {
+                shape,
                 snapshot: self.snapshot.clone(),
                 layer: layer_id,
                 generator: generator_id,
@@ -12347,9 +12407,9 @@ impl InspectedGddV1 {
         }))
     }
 
-    pub async fn set_canvas_line_endpoint_in_copy(
+    pub async fn set_canvas_shape_endpoint_in_copy(
         &self,
-        edit: &GddCanvasLineEndpointEdit,
+        edit: &GddCanvasShapeEndpointEdit,
         budget: GddArchiveBudget,
     ) -> Result<Self, GddArchiveError> {
         if !Arc::ptr_eq(&self.snapshot, &edit.snapshot) {
@@ -12369,9 +12429,9 @@ impl InspectedGddV1 {
         Ok(copy)
     }
 
-    pub async fn render_document_line_endpoint_draft(
+    pub async fn render_document_shape_endpoint_draft(
         &self,
-        edit: &GddCanvasLineEndpointEdit,
+        edit: &GddCanvasShapeEndpointEdit,
         target: GddCanvasRenderTarget<'_>,
         camera: PTZ,
     ) -> Result<GddDocumentCanvasOutput, GddArchiveError> {
@@ -12381,7 +12441,7 @@ impl InspectedGddV1 {
         self.render_canvas(
             target,
             Some(camera),
-            Some(DocumentCanvasDraft::LineEndpoint(edit)),
+            Some(DocumentCanvasDraft::ShapeEndpoint(edit)),
         )
         .await
     }
