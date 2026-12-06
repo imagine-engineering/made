@@ -36617,6 +36617,13 @@ mod tests {
         );
     }
 
+    fn choose_canvas_gradient_option(window: &mut gpui::VisualTestContext, selector: &'static str) {
+        click(window, "GRAPHITE-GDD-CANVAS-GRADIENT-OPTIONS");
+        click(window, selector);
+        window.run_until_parked();
+        paint(window);
+    }
+
     #[gpui::test]
     #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
     async fn at_gra_tool_006_2_workspace_draws_a_gradient_on_a_selected_blank_layer(
@@ -36626,7 +36633,10 @@ mod tests {
         use graphite_document_graph_storage::NodeMetadataSource;
         use graphite_editor::messages::{
             portfolio::document::{
-                graph_operation::transform_utils::get_current_transform,
+                graph_operation::{
+                    transform_utils::get_current_transform, utility_types::ModifyInputsContext,
+                },
+                node_graph::document_node_definitions::DefinitionIdentifier,
                 utility_types::network_interface::storage_metadata::StorageMetadataView,
             },
             tool::common_functionality::graph_modification_utils::{
@@ -36636,7 +36646,10 @@ mod tests {
         use graphite_graph_craft::document::{
             DocumentNodeImplementation, NodeInput, value::TaggedValue,
         };
-        use graphite_std::{math_nodes::gradient_value, transform_nodes::transform};
+        use graphite_std::{
+            math_nodes::{gradient_form, gradient_value},
+            transform_nodes::transform,
+        };
 
         let size = DVec2::new(240., 180.);
         let original = blank_paint_layer_fixture(size).await;
@@ -36700,15 +36713,38 @@ mod tests {
                 let gradient = interface.document_node(&node, &[]).expect("Gradient Value node");
                 assert!(matches!(&gradient.implementation, DocumentNodeImplementation::ProtoNode(id) if id == &gradient_value::IDENTIFIER));
                 assert!(matches!(gradient.input(gradient_value::GradientInput).and_then(NodeInput::as_value), Some(TaggedValue::GradientRamp(_))));
-                let placement_id = layer_node.inputs.get(1).and_then(NodeInput::as_node).expect("Merge content wire");
+                let placement_id = ModifyInputsContext::locate_node_in_layer_chain(
+                    &DefinitionIdentifier::ProtoNode(transform::IDENTIFIER),
+                    layer,
+                    interface,
+                ).expect("saved gradient placement");
+                let form_node = ModifyInputsContext::locate_node_in_layer_chain(
+                    &DefinitionIdentifier::ProtoNode(gradient_form::IDENTIFIER),
+                    layer,
+                    interface,
+                );
+                let form = form_node.map_or(GradientForm::Linear, |node| {
+                    let Some(TaggedValue::GradientForm(form)) = interface
+                        .document_node(&node, &[])
+                        .and_then(|node| node.input(gradient_form::GradientFormInput))
+                        .and_then(NodeInput::as_value)
+                    else {
+                        panic!("typed saved form");
+                    };
+                    *form
+                });
                 let placement = interface.document_node(&placement_id, &[]).expect("Transform node");
                 assert!(matches!(&placement.implementation, DocumentNodeImplementation::ProtoNode(id) if id == &transform::IDENTIFIER));
-                assert_eq!(placement.inputs.first().and_then(NodeInput::as_node), Some(node));
+                if form_node.is_none() {
+                    assert_eq!(layer_node.inputs.get(1).and_then(NodeInput::as_node), Some(placement_id));
+                    assert_eq!(placement.inputs.first().and_then(NodeInput::as_node), Some(node));
+                }
                 (
                     storage.storage_node_id(&[], node).expect("Gradient Value identity"),
                     storage.storage_node_id(&[], placement_id).expect("Transform identity"),
                     get_gradient_stops(layer, interface).expect("pinned gradient stops"),
                     get_current_transform(&placement.inputs),
+                    form,
                 )
             });
             (
@@ -36763,7 +36799,8 @@ mod tests {
         paint(window);
         let painted = current(window);
         assert_eq!(painted.0, blank.0);
-        let (_, _, stops, placement) = painted.1.as_ref().expect("pinned whole-expanse gradient");
+        let (_, _, stops, placement, form) =
+            painted.1.as_ref().expect("pinned whole-expanse gradient");
         assert_eq!(stops.len(), 2);
         assert_eq!(stops.color(0), Some(Color::BLACK));
         assert_eq!(stops.color(1), Some(Color::WHITE));
@@ -36775,6 +36812,52 @@ mod tests {
             } else {
                 window.dispatch_action(editor::actions::Undo);
             }
+            window.run_until_parked();
+            paint(window);
+            assert_eq!(&current(window), expected);
+        }
+
+        assert_eq!(*form, GradientForm::Linear);
+        let revision = item.read_with(window, |item, cx| item.model.read(cx).revision.clone());
+        choose_canvas_gradient_option(window, "MENU_ITEM-Linear");
+        item.read_with(window, |item, cx| {
+            assert!(Arc::ptr_eq(&item.model.read(cx).revision, &revision));
+        });
+        choose_canvas_gradient_option(window, "MENU_ITEM-Radial");
+        let radial = current(window);
+        let mut expected_radial = painted.clone();
+        expected_radial.1.as_mut().expect("gradient").4 = GradientForm::Radial;
+        assert_eq!(radial, expected_radial);
+        choose_canvas_gradient_option(window, "MENU_ITEM-Reverse Stops");
+        let reversed_stops = current(window);
+        let mut expected_stops = radial.clone();
+        expected_stops.1.as_mut().expect("gradient").2 = stops.reversed(false);
+        assert_eq!(reversed_stops, expected_stops);
+        choose_canvas_gradient_option(window, "MENU_ITEM-Reverse Direction");
+        let reversed_direction = current(window);
+        let mut expected_direction = reversed_stops.clone();
+        let actual_placement = reversed_direction.1.as_ref().expect("gradient").3;
+        let expected_placement = expected_direction.1.as_mut().expect("gradient");
+        assert!(
+            actual_placement
+                .transform_point2(DVec2::ZERO)
+                .abs_diff_eq(expected_placement.3.transform_point2(DVec2::X), 1e-7)
+        );
+        assert!(
+            actual_placement
+                .transform_point2(DVec2::X)
+                .abs_diff_eq(expected_placement.3.transform_point2(DVec2::ZERO), 1e-7)
+        );
+        expected_placement.3 = actual_placement;
+        assert_eq!(reversed_direction, expected_direction);
+        for expected in [&reversed_stops, &radial, &painted] {
+            window.dispatch_action(editor::actions::Undo);
+            window.run_until_parked();
+            paint(window);
+            assert_eq!(&current(window), expected);
+        }
+        for expected in [&radial, &reversed_stops, &reversed_direction] {
+            window.dispatch_action(editor::actions::Redo);
             window.run_until_parked();
             paint(window);
             assert_eq!(&current(window), expected);
@@ -36799,7 +36882,7 @@ mod tests {
                     .as_deref()
                     .expect("reopened Canvas document")
             ),
-            painted
+            reversed_direction
         );
         assert_eq!(
             filesystem.load_bytes(&source).await.expect("original ZIP"),
@@ -37099,26 +37182,20 @@ mod tests {
         window.run_until_parked();
         paint(window);
         assert_eq!(current(window), edited);
-        let choose = |window: &mut gpui::VisualTestContext, option| {
-            click(window, "GRAPHITE-GDD-CANVAS-GRADIENT-OPTIONS");
-            click(window, option);
-            window.run_until_parked();
-            paint(window);
-        };
         let before = item.read_with(window, |item, cx| item.model.read(cx).revision.clone());
-        choose(window, "MENU_ITEM-Linear");
+        choose_canvas_gradient_option(window, "MENU_ITEM-Linear");
         item.read_with(window, |item, cx| {
             assert!(Arc::ptr_eq(&item.model.read(cx).revision, &before))
         });
         assert_eq!(current(window), edited);
-        choose(window, "MENU_ITEM-Radial");
+        choose_canvas_gradient_option(window, "MENU_ITEM-Radial");
         let radial = current(window);
         assert_eq!(radial.4, TaggedValue::GradientForm(GradientForm::Radial));
         assert_eq!(
             (&radial.0, &radial.1, &radial.2, &radial.3),
             (&edited.0, &edited.1, &edited.2, &edited.3)
         );
-        choose(window, "MENU_ITEM-Reverse Stops");
+        choose_canvas_gradient_option(window, "MENU_ITEM-Reverse Stops");
         let reversed_stops = current(window);
         let TaggedValue::GradientRamp(ramp) = &reversed_stops.1 else {
             panic!("typed reversed stops");
@@ -37133,7 +37210,7 @@ mod tests {
             ),
             (&radial.0, &radial.2, &radial.3, &radial.4)
         );
-        choose(window, "MENU_ITEM-Reverse Direction");
+        choose_canvas_gradient_option(window, "MENU_ITEM-Reverse Direction");
         let reversed_direction = current(window);
         assert_ne!(reversed_direction.2, reversed_stops.2);
         assert_eq!(

@@ -812,6 +812,10 @@ struct CanvasGradientPaint {
 
 impl GddCanvasGradientGesture {
     fn dispatch(&mut self, message: GradientToolMessage) -> Result<bool, GddArchiveError> {
+        let options = match &message {
+            GradientToolMessage::UpdateOptions { options } => Some(options.clone()),
+            _ => None,
+        };
         let mut input = InputPreprocessorMessageHandler::default();
         input.mouse.position = self.pointer.position;
         if self.pointer.shift {
@@ -873,6 +877,29 @@ impl GddCanvasGradientGesture {
                         .ok_or(GddArchiveError::UnsupportedCanvasGradient)?;
                     let target =
                         self.accept_target(layer, CanvasGradientTargetKind::WholeExpanse)?;
+                    // The source sends the whole paint chain for every option. Rewriting an unrelated
+                    // transform rounds its decomposed placement even when the option leaves it alone.
+                    let applies = matches!(
+                        (&options, &operation),
+                        (None, _)
+                            | (
+                                Some(GradientOptionsUpdate::Form(_)),
+                                GraphOperationMessage::GradientFormSet { .. }
+                            )
+                            | (
+                                Some(GradientOptionsUpdate::ReverseStops),
+                                GraphOperationMessage::GradientStopsSet { .. }
+                                    | GraphOperationMessage::GradientPositionsSet { .. }
+                                    | GraphOperationMessage::GradientMidpointsSet { .. }
+                            )
+                            | (
+                                Some(GradientOptionsUpdate::ReverseDirection),
+                                GraphOperationMessage::GradientTransformSet { .. }
+                            )
+                    );
+                    if !applies {
+                        continue;
+                    }
                     GraphOperationMessageHandler::default().process_message(
                         operation,
                         &mut VecDeque::new(),
@@ -964,7 +991,7 @@ impl GddCanvasGradientGesture {
                     .ok_or(GddArchiveError::UnsupportedCanvasGradient)?,
             ),
             CanvasGradientTargetKind::WholeExpanse => {
-                if saved_canvas_whole_expanse_gradient(
+                if saved_canvas_whole_expanse_gradient_form(
                     &self.document.network_interface,
                     target.source,
                 )
@@ -2094,7 +2121,7 @@ fn canvas_gradient_target(
         }
         CanvasGradientTargetKind::Geometry
     } else if saved_canvas_whole_expanse_color(interface, layer).is_ok()
-        || saved_canvas_whole_expanse_gradient(interface, layer).is_some()
+        || saved_canvas_whole_expanse_gradient_form(interface, layer).is_some()
     {
         CanvasGradientTargetKind::WholeExpanse
     } else {
@@ -2110,10 +2137,10 @@ fn canvas_gradient_target(
     }))
 }
 
-fn saved_canvas_whole_expanse_gradient(
+fn saved_canvas_whole_expanse_gradient_form(
     interface: &NodeNetworkInterface,
     layer: LayerNodeIdentifier,
-) -> Option<&GradientRamp> {
+) -> Option<GradientForm> {
     let network = interface.document_network();
     let layer_node = network.nodes.get(&layer.to_node())?;
     if !matches!(
@@ -2124,7 +2151,7 @@ fn saved_canvas_whole_expanse_gradient(
     }
     let mut input = layer_node.inputs.get(LAYER_CONTENT_INPUT)?;
     let mut transform = false;
-    let mut form = false;
+    let mut form = None;
     for _ in 0..3 {
         let NodeInput::Node {
             node_id,
@@ -2146,22 +2173,23 @@ fn saved_canvas_whole_expanse_gradient(
         }
         let node = network.nodes.get(node_id)?;
         match checked_saved_graphic_node(node)?.1 {
-            SavedGraphicProfile::GradientValue => {
-                let TaggedValue::GradientRamp(ramp) = node
-                    .input(graphite_math_nodes::gradient_value::GradientInput)?
-                    .as_value()?
-                else {
-                    return None;
-                };
-                return Some(ramp);
-            }
+            SavedGraphicProfile::GradientValue => return Some(form.unwrap_or_default()),
             SavedGraphicProfile::Transform
                 if !transform
                     && valid_saved_gradient_transform(get_current_transform(&node.inputs)) =>
             {
                 transform = true
             }
-            SavedGraphicProfile::GradientForm if !form => form = true,
+            SavedGraphicProfile::GradientForm if form.is_none() => {
+                let TaggedValue::GradientForm(value) = node
+                    .input(graphite_math_nodes::gradient_form::GradientFormInput)?
+                    .as_value()?
+                else {
+                    return None;
+                };
+                form = Some(*value);
+            }
+
             _ => return None,
         }
         input = node.inputs.first()?;
@@ -7989,6 +8017,9 @@ impl InspectedGddV1 {
             .ok()
             .flatten()?;
         let interface = &source.network_interface;
+        if target.kind == CanvasGradientTargetKind::WholeExpanse {
+            return saved_canvas_whole_expanse_gradient_form(interface, target.source);
+        }
         let fill = interface.document_node(&get_fill_id(target.source, interface)?, &[])?;
         if !matches!(
             fill.input(fill::PaintInput).and_then(NodeInput::as_value),
