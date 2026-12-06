@@ -5,7 +5,7 @@ use gpui::{App, AppContext as _, Entity, RenderImage, SharedString, Task, Window
 use graphics_core::evaluate::BasicBrushStyle;
 use graphics_core::formats::gdd::{
     GddCanvasPathAnchor, GddCanvasPathHandle, GddCanvasPathHandleGesture,
-    GddCanvasPathHandleMarker, GddCanvasPathPointer, StorageNodeId,
+    GddCanvasPathHandleMarker, GddCanvasPathPointer, GddCanvasPathTransformGesture, StorageNodeId,
 };
 use graphite_core_types::Color;
 use graphite_editor::consts::{BRUSH_FLOW_DEFAULT, BRUSH_HARDNESS_DEFAULT, BRUSH_SIZE_DEFAULT};
@@ -83,6 +83,7 @@ pub(crate) struct CanvasPathSelectionPress {
 pub(crate) enum CanvasPathTarget {
     Anchor(Arc<GddCanvasPathAnchor>),
     DirectHandle(Arc<GddCanvasPathHandle>),
+    Transform(Box<GddCanvasPathTransformGesture>),
     Handle {
         point: ManipulatorPointId,
         gesture: Box<GddCanvasPathHandleGesture>,
@@ -90,12 +91,17 @@ pub(crate) enum CanvasPathTarget {
 }
 
 impl CanvasPathTarget {
-    pub fn point(&self) -> ManipulatorPointId {
+    pub fn point(&self) -> Option<ManipulatorPointId> {
         match self {
-            Self::Anchor(anchor) => ManipulatorPointId::Anchor(anchor.point()),
-            Self::DirectHandle(handle) => handle.point(),
-            Self::Handle { point, .. } => *point,
+            Self::Anchor(anchor) => Some(ManipulatorPointId::Anchor(anchor.point())),
+            Self::DirectHandle(handle) => Some(handle.point()),
+            Self::Handle { point, .. } => Some(*point),
+            Self::Transform(_) => None,
         }
+    }
+
+    pub fn is_transform(&self) -> bool {
+        matches!(self, Self::Transform(_))
     }
 
     pub fn motion(&self, offset: DVec2, modifiers: gpui::Modifiers) -> CanvasPathMotion {
@@ -103,12 +109,14 @@ impl CanvasPathTarget {
             offset,
             modifiers: match self {
                 Self::Anchor(_) => gpui::Modifiers::default(),
-                Self::DirectHandle(_) | Self::Handle { .. } => gpui::Modifiers {
-                    alt: modifiers.alt,
-                    control: modifiers.control,
-                    shift: modifiers.shift,
-                    ..Default::default()
-                },
+                Self::DirectHandle(_) | Self::Handle { .. } | Self::Transform(_) => {
+                    gpui::Modifiers {
+                        alt: modifiers.alt,
+                        control: modifiers.control,
+                        shift: modifiers.shift,
+                        ..Default::default()
+                    }
+                }
             },
         }
     }
@@ -134,6 +142,7 @@ impl CanvasPathMotion {
 pub(crate) struct CanvasPathPreview {
     pub motion: CanvasPathMotion,
     pub image: Arc<RenderImage>,
+    pub anchors: Option<Arc<[(graphite_std::vector::PointId, DVec2)]>>,
     pub handles: Option<Arc<[GddCanvasPathHandleMarker]>>,
 }
 
