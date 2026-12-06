@@ -160,13 +160,15 @@ use graphite_std::{
     },
     vector_nodes::{
         auto_tangents, fill,
-        generator_nodes::{arc, circle, ellipse, rectangle, regular_polygon, spiral, star},
+        generator_nodes::{
+            arc, arrow, circle, ellipse, grid, line, rectangle, regular_polygon, spiral, star,
+        },
         morph, solidify_stroke, spline, stroke,
     },
     vector_types::{
         Gradient, GradientForm, GradientRamp, GradientSettings,
         vector::{
-            misc::{BoxCorners, SpiralType},
+            misc::{BoxCorners, GridType as ShapeGridType, SpiralType},
             style::RenderMode,
         },
     },
@@ -1468,6 +1470,9 @@ pub enum GddCanvasShape {
     Circle,
     Arc,
     Spiral,
+    Grid,
+    Arrow,
+    Line,
     Rectangle,
     Ellipse,
 }
@@ -1480,6 +1485,9 @@ impl GddCanvasShape {
             Self::Circle => ShapeType::Circle,
             Self::Arc => ShapeType::Arc,
             Self::Spiral => ShapeType::Spiral,
+            Self::Grid => ShapeType::Grid,
+            Self::Arrow => ShapeType::Arrow,
+            Self::Line => ShapeType::Line,
             Self::Rectangle => ShapeType::Rectangle,
             Self::Ellipse => ShapeType::Ellipse,
         }
@@ -1492,17 +1500,34 @@ impl GddCanvasShape {
             Self::Circle => &[circle::RadiusInput::INDEX],
             Self::Arc => &[arc::RadiusInput::INDEX],
             Self::Spiral => &[spiral::OuterRadiusInput::INDEX],
+            Self::Grid => &[grid::SpacingInput::INDEX],
+            Self::Arrow => &[arrow::ArrowToInput::INDEX],
+            Self::Line => &[line::LineToInput::INDEX],
             Self::Rectangle => &[rectangle::WidthInput::INDEX, rectangle::HeightInput::INDEX],
             Self::Ellipse => &[ellipse::RadiusXInput::INDEX, ellipse::RadiusYInput::INDEX],
         }
     }
 
-    fn valid_dimension(self, value: f64) -> bool {
-        match self {
-            Self::Polygon | Self::Star => valid_saved_ellipse_radius(value),
-            Self::Circle | Self::Arc => value >= 0. && valid_saved_ellipse_radius(value),
-            Self::Spiral => value == 0. || valid_saved_default_spiral_radius(value),
-            Self::Rectangle | Self::Ellipse => value.is_finite() && value >= 0.,
+    fn valid_input(self, value: &TaggedValue, allow_degenerate: bool) -> bool {
+        match (self, value) {
+            (Self::Grid, TaggedValue::DVec2(spacing)) => {
+                valid_saved_grid_spacing(*spacing)
+                    && (allow_degenerate || spacing.cmpgt(DVec2::ZERO).all())
+            }
+            (Self::Arrow | Self::Line, TaggedValue::DVec2(endpoint)) => {
+                let length_squared = endpoint.length_squared();
+                length_squared.is_finite() && (allow_degenerate || length_squared > 0.)
+            }
+            (shape, TaggedValue::Number(value)) if allow_degenerate || *value != 0. => {
+                match shape {
+                    Self::Polygon | Self::Star => valid_saved_ellipse_radius(*value),
+                    Self::Circle | Self::Arc => *value >= 0. && valid_saved_ellipse_radius(*value),
+                    Self::Spiral => *value == 0. || valid_saved_default_spiral_radius(*value),
+                    Self::Rectangle | Self::Ellipse => value.is_finite() && *value >= 0.,
+                    Self::Grid | Self::Arrow | Self::Line => false,
+                }
+            }
+            _ => false,
         }
     }
 
@@ -1513,6 +1538,9 @@ impl GddCanvasShape {
             Self::Circle => circle::IDENTIFIER,
             Self::Arc => arc::IDENTIFIER,
             Self::Spiral => spiral::IDENTIFIER,
+            Self::Grid => grid::IDENTIFIER,
+            Self::Arrow => arrow::IDENTIFIER,
+            Self::Line => line::IDENTIFIER,
             Self::Rectangle => rectangle::IDENTIFIER,
             Self::Ellipse => ellipse::IDENTIFIER,
         };
@@ -1692,7 +1720,9 @@ impl GddCanvasDrawingGesture {
         if node_id != generator
             || !shape.input_indices().contains(&input_index)
             || !matches!(&input, NodeInput::Value { exposed: false, .. })
-            || !matches!(input.as_value(), Some(TaggedValue::Number(value)) if shape.valid_dimension(*value))
+            || !input
+                .as_value()
+                .is_some_and(|value| shape.valid_input(value, true))
         {
             return Err(GddArchiveError::UnsupportedCanvasDrawingGesture);
         }
@@ -2084,8 +2114,11 @@ impl GddCanvasDrawingGesture {
                 .document_node(&generator, &[])
                 .ok_or(GddArchiveError::UnsupportedCanvasDrawingGesture)?;
             if !shape.input_indices().iter().copied().all(|index| {
-                matches!(geometry.inputs.get(index).and_then(NodeInput::as_value),
-                    Some(TaggedValue::Number(value)) if shape.valid_dimension(*value) && *value != 0.)
+                geometry
+                    .inputs
+                    .get(index)
+                    .and_then(NodeInput::as_value)
+                    .is_some_and(|value| shape.valid_input(value, false))
             }) {
                 return Ok(None);
             }
@@ -3361,6 +3394,9 @@ enum SavedGraphicProfile {
     Circle,
     Arc,
     Spiral,
+    Grid,
+    Arrow,
+    Line,
     Rectangle([f64; 2], GddRectangleCorners),
     ColorValue,
     GradientValue,
@@ -4249,6 +4285,9 @@ impl GddGraphNode {
                 | SavedGraphicProfile::Circle
                 | SavedGraphicProfile::Arc
                 | SavedGraphicProfile::Spiral
+                | SavedGraphicProfile::Grid
+                | SavedGraphicProfile::Arrow
+                | SavedGraphicProfile::Line
                 | SavedGraphicProfile::Rectangle(..)
                 | SavedGraphicProfile::Ellipse(_)
                 | SavedGraphicProfile::EllipseList
@@ -18206,6 +18245,10 @@ fn valid_saved_rectangle_corners(radii: &[f64]) -> bool {
     radii.len() <= MAX_PREVIEW_VALUES && radii.iter().all(|radius| (radius * 2.).is_finite())
 }
 
+fn valid_saved_grid_spacing(spacing: DVec2) -> bool {
+    spacing.cmpge(DVec2::ZERO).all() && (spacing * MAX_PREVIEW_VALUES as f64).is_finite()
+}
+
 fn valid_saved_default_spiral_radius(radius: f64) -> bool {
     // The Archimedean path uses squared radii in its arc-length integral. With a
     // zero inner radius, requiring normal growth also keeps its denominator nonzero.
@@ -20403,6 +20446,80 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
                 resolve_proto_node_type(spiral::IDENTIFIER)?,
                 replacements,
                 SavedGraphicProfile::Spiral,
+            )
+        }
+        DocumentNodeImplementation::ProtoNode(identifier) if identifier == &arrow::IDENTIFIER => {
+            let endpoint = node.input(arrow::ArrowToInput)?;
+            let shaft_width = node.input(arrow::ShaftWidthInput)?;
+            let head_width = node.input(arrow::HeadWidthInput)?;
+            let head_length = node.input(arrow::HeadLengthInput)?;
+            if !endpoint.as_value().is_some_and(|value| GddCanvasShape::Arrow.valid_input(value, true))
+                || ![shaft_width, head_width, head_length].into_iter().all(|input| {
+                    matches!(input.as_value(), Some(TaggedValue::Number(length)) if *length >= 0. && length.powi(2).is_finite())
+                })
+            {
+                return None;
+            }
+            (
+                resolve_proto_node_type(arrow::IDENTIFIER)?,
+                vec![
+                    (arrow::ArrowToInput::INDEX, endpoint),
+                    (arrow::ShaftWidthInput::INDEX, shaft_width),
+                    (arrow::HeadWidthInput::INDEX, head_width),
+                    (arrow::HeadLengthInput::INDEX, head_length),
+                ],
+                SavedGraphicProfile::Arrow,
+            )
+        }
+        DocumentNodeImplementation::ProtoNode(identifier) if identifier == &line::IDENTIFIER => {
+            let endpoint = node.input(line::LineToInput)?;
+            if !endpoint
+                .as_value()
+                .is_some_and(|value| GddCanvasShape::Line.valid_input(value, true))
+            {
+                return None;
+            }
+            (
+                resolve_proto_node_type(line::IDENTIFIER)?,
+                vec![(line::LineToInput::INDEX, endpoint)],
+                SavedGraphicProfile::Line,
+            )
+        }
+        DocumentNodeImplementation::ProtoNode(identifier) if identifier == &grid::IDENTIFIER => {
+            let grid_type = node.input(grid::GridTypeInput)?;
+            let spacing = node.input(grid::SpacingInput)?;
+            let columns = node.input(grid::ColumnsInput)?;
+            let rows = node.input(grid::RowsInput)?;
+            let angles = node.input(grid::AnglesInput)?;
+            let connect_cells = node.input(grid::ConnectCellsInput)?;
+            let (Some(TaggedValue::Integer(column_count)), Some(TaggedValue::Integer(row_count))) =
+                (columns.as_value(), rows.as_value())
+            else {
+                return None;
+            };
+            let column_count = usize::try_from(*column_count).ok()?;
+            let row_count = usize::try_from(*row_count).ok()?;
+            if !(1..=MAX_PREVIEW_VALUES).contains(&column_count)
+                || !(1..=MAX_PREVIEW_VALUES).contains(&row_count)
+                || 3 * row_count * column_count - row_count - column_count > MAX_PREVIEW_VALUES
+                || grid_type.as_value() != Some(&TaggedValue::GridType(ShapeGridType::Rectangular))
+                || connect_cells.as_value() != Some(&TaggedValue::Bool(true))
+                || !matches!(spacing.as_value(), Some(TaggedValue::DVec2(spacing)) if valid_saved_grid_spacing(*spacing))
+                || !matches!(angles.as_value(), Some(TaggedValue::DVec2(angles)) if angles.is_finite())
+            {
+                return None;
+            }
+            (
+                resolve_proto_node_type(grid::IDENTIFIER)?,
+                vec![
+                    (grid::GridTypeInput::INDEX, grid_type),
+                    (grid::SpacingInput::INDEX, spacing),
+                    (grid::ColumnsInput::INDEX, columns),
+                    (grid::RowsInput::INDEX, rows),
+                    (grid::AnglesInput::INDEX, angles),
+                    (grid::ConnectCellsInput::INDEX, connect_cells),
+                ],
+                SavedGraphicProfile::Grid,
             )
         }
         DocumentNodeImplementation::ProtoNode(identifier) if identifier == &arc::IDENTIFIER => {

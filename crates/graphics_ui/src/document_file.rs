@@ -117,6 +117,7 @@ actions!(
         /// Activates the Select tool in the Graphite Canvas.
         ActivateCanvasSelectTool,
         ActivateCanvasShapeTool,
+        ActivateCanvasLineTool,
         ActivateCanvasRectangleTool,
         ActivateCanvasEllipseTool,
         /// Activates the Pen tool in the Graphite Canvas.
@@ -193,6 +194,7 @@ pub(crate) fn init(cx: &mut App) {
     cx.bind_keys([
         gpui::KeyBinding::new("v", ActivateCanvasSelectTool, Some("GraphiteCanvas")),
         gpui::KeyBinding::new("y", ActivateCanvasShapeTool, Some("GraphiteCanvas")),
+        gpui::KeyBinding::new("l", ActivateCanvasLineTool, Some("GraphiteCanvas")),
         gpui::KeyBinding::new("m", ActivateCanvasRectangleTool, Some("GraphiteCanvas")),
         gpui::KeyBinding::new("e", ActivateCanvasEllipseTool, Some("GraphiteCanvas")),
         gpui::KeyBinding::new("p", ActivateCanvasPenTool, Some("GraphiteCanvas")),
@@ -5845,6 +5847,8 @@ impl GraphiteDocumentItem {
                 (GddCanvasShape::Circle, "Circle"),
                 (GddCanvasShape::Arc, "Arc"),
                 (GddCanvasShape::Spiral, "Spiral"),
+                (GddCanvasShape::Grid, "Grid"),
+                (GddCanvasShape::Arrow, "Arrow"),
             ] {
                 let item = item.clone();
                 let instance = canvas.instance.clone();
@@ -9438,8 +9442,11 @@ impl GraphiteDocumentItem {
                     | GddCanvasShape::Circle
                     | GddCanvasShape::Arc
                     | GddCanvasShape::Spiral
+                    | GddCanvasShape::Grid
+                    | GddCanvasShape::Arrow
             ))
         );
+        let line_active = drawing_tool == Some(GddCanvasDrawingTool::Shape(GddCanvasShape::Line));
         let rectangle_active =
             drawing_tool == Some(GddCanvasDrawingTool::Shape(GddCanvasShape::Rectangle));
         let ellipse_active =
@@ -9823,6 +9830,7 @@ canvas.resize_armed = !canvas.resize_armed;
                             || freehand_active
                             || spline_active
                             || generic_shape_active
+                            || line_active
                             || rectangle_active
                             || ellipse_active
                             || (can_draw && canvas.draw_armed))
@@ -10101,8 +10109,9 @@ canvas.resize_armed = !canvas.resize_armed;
                                         }))))
                                 .child(self.render_scene_shape_mode(canvas, window, cx))
                         })
-                        .when(can_draw_path || rectangle_active || ellipse_active, |controls| {
+                        .when(can_draw_path || line_active || rectangle_active || ellipse_active, |controls| {
                             controls.children([
+                                (GddCanvasShape::Line, "graphite-gdd-canvas-line-tool", "GRAPHITE-GDD-CANVAS-LINE-TOOL", "Line", line_active),
                                 (GddCanvasShape::Rectangle, "graphite-gdd-canvas-rectangle-tool", "GRAPHITE-GDD-CANVAS-RECTANGLE-TOOL", "Rectangle", rectangle_active),
                                 (GddCanvasShape::Ellipse, "graphite-gdd-canvas-ellipse-tool", "GRAPHITE-GDD-CANVAS-ELLIPSE-TOOL", "Ellipse", ellipse_active),
                             ].map(|(shape, id, selector, label, active)| {
@@ -18856,6 +18865,15 @@ impl Render for GraphiteDocumentItem {
                     }
                 }),
             )
+            .on_action(cx.listener(|item, _: &ActivateCanvasLineTool, window, cx| {
+                if item.focus_handle.is_focused(window)
+                    && item.activate_scene_shape_tool(GddCanvasShape::Line, window, cx)
+                {
+                    cx.stop_propagation();
+                } else {
+                    cx.propagate();
+                }
+            }))
             .on_action(
                 cx.listener(|item, _: &ActivateCanvasRectangleTool, window, cx| {
                     if item.focus_handle.is_focused(window)
@@ -38011,6 +38029,30 @@ mod tests {
 
     #[gpui::test]
     #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_shape_007_2_workspace_draws_and_reopens_an_editable_arrow(
+        cx: &mut TestAppContext,
+    ) {
+        check_workspace_draws_editable_shape(cx, GddCanvasShape::Arrow).await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_shape_008_2_workspace_draws_and_reopens_an_editable_line(
+        cx: &mut TestAppContext,
+    ) {
+        check_workspace_draws_editable_shape(cx, GddCanvasShape::Line).await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_shape_006_2_workspace_draws_and_reopens_an_editable_grid(
+        cx: &mut TestAppContext,
+    ) {
+        check_workspace_draws_editable_shape(cx, GddCanvasShape::Grid).await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
     async fn at_gra_shape_005_2_workspace_draws_and_reopens_an_editable_spiral(
         cx: &mut TestAppContext,
     ) {
@@ -38063,23 +38105,27 @@ mod tests {
         use graphite_editor::messages::{
             portfolio::document::utility_types::network_interface::storage_metadata::StorageMetadataView,
             tool::common_functionality::graph_modification_utils::{
-                get_arc_id, get_circle_id, get_ellipse_id, get_fill_color, get_polygon_id,
-                get_rectangle_id, get_spiral_id, get_star_id, get_stroke_color,
+                get_arc_id, get_arrow_id, get_circle_id, get_ellipse_id, get_fill_color,
+                get_grid_id, get_line_id, get_polygon_id, get_rectangle_id, get_spiral_id,
+                get_star_id, get_stroke_color,
             },
         };
         use graphite_graph_craft::document::{NodeInput, value::TaggedValue};
         use graphite_std::vector_nodes::generator_nodes::{
-            arc, circle, ellipse, rectangle, regular_polygon, spiral, star,
+            arc, arrow, circle, ellipse, grid, line, rectangle, regular_polygon, spiral, star,
         };
 
-        use graphite_vector_types::vector::misc::{ArcType, SpiralType};
+        use graphite_vector_types::vector::misc::{ArcType, GridType, SpiralType};
 
         let (key, selector) = match shape {
             GddCanvasShape::Polygon
             | GddCanvasShape::Star
             | GddCanvasShape::Circle
             | GddCanvasShape::Arc
-            | GddCanvasShape::Spiral => ("y", "GRAPHITE-GDD-CANVAS-SHAPE-TOOL"),
+            | GddCanvasShape::Spiral
+            | GddCanvasShape::Grid
+            | GddCanvasShape::Arrow => ("y", "GRAPHITE-GDD-CANVAS-SHAPE-TOOL"),
+            GddCanvasShape::Line => ("l", "GRAPHITE-GDD-CANVAS-LINE-TOOL"),
             GddCanvasShape::Rectangle => ("m", "GRAPHITE-GDD-CANVAS-RECTANGLE-TOOL"),
             GddCanvasShape::Ellipse => ("e", "GRAPHITE-GDD-CANVAS-ELLIPSE-TOOL"),
         };
@@ -38171,6 +38217,8 @@ mod tests {
             GddCanvasShape::Circle => Some("MENU_ITEM-Circle"),
             GddCanvasShape::Arc => Some("MENU_ITEM-Arc"),
             GddCanvasShape::Spiral => Some("MENU_ITEM-Spiral"),
+            GddCanvasShape::Grid => Some("MENU_ITEM-Grid"),
+            GddCanvasShape::Arrow => Some("MENU_ITEM-Arrow"),
             _ => None,
         };
         if let Some(menu_item) = menu_item {
@@ -38256,13 +38304,17 @@ mod tests {
         let delta = finish - start;
         let shape_origin = match shape {
             GddCanvasShape::Circle => start + delta.signum() * delta.abs().max_element() / 2.,
-            GddCanvasShape::Spiral => start,
+            GddCanvasShape::Spiral
+            | GddCanvasShape::Grid
+            | GddCanvasShape::Arrow
+            | GddCanvasShape::Line => start,
             _ => start.midpoint(finish),
         };
-        let hit_point = if shape == GddCanvasShape::Spiral {
-            start + DVec2::new(delta.length() / 5., 0.)
-        } else {
-            shape_origin
+        let hit_point = match shape {
+            GddCanvasShape::Spiral => start + DVec2::new(delta.length() / 5., 0.),
+            GddCanvasShape::Grid => start + delta * (4. / 9.),
+            GddCanvasShape::Line | GddCanvasShape::Arrow => start.midpoint(finish),
+            _ => shape_origin,
         };
         let inspect = |archive: &InspectedGddV1, document: &DocumentMessageHandler| {
             let hit = archive
@@ -38281,7 +38333,11 @@ mod tests {
                 .expect("saved shape layer");
             assert_eq!(
                 get_fill_color(layer, interface),
-                (shape != GddCanvasShape::Spiral).then_some(Color::WHITE),
+                (!matches!(
+                    shape,
+                    GddCanvasShape::Spiral | GddCanvasShape::Grid | GddCanvasShape::Line
+                ))
+                .then_some(Color::WHITE),
             );
             assert_eq!(get_stroke_color(layer, interface), Some(Some(Color::BLACK)));
             let (generator, sizing) = match shape {
@@ -38292,6 +38348,16 @@ mod tests {
                         (star::Radius2Input::INDEX, 5.25),
                     ],
                 ),
+                GddCanvasShape::Arrow => (
+                    get_arrow_id(layer, interface),
+                    vec![
+                        (arrow::ShaftWidthInput::INDEX, 14.),
+                        (arrow::HeadWidthInput::INDEX, 32.),
+                        (arrow::HeadLengthInput::INDEX, 28.),
+                    ],
+                ),
+                GddCanvasShape::Line => (get_line_id(layer, interface), Vec::new()),
+                GddCanvasShape::Grid => (get_grid_id(layer, interface), Vec::new()),
                 GddCanvasShape::Spiral => (
                     get_spiral_id(layer, interface),
                     vec![
@@ -38411,6 +38477,60 @@ mod tests {
                     .expect("evaluated spiral");
                 assert_eq!(vector.point_domain.ids().len(), 21);
                 assert_eq!(vector.segment_domain.ids().len(), 20);
+            }
+            if shape == GddCanvasShape::Grid {
+                assert_eq!(
+                    node.input(grid::GridTypeInput)
+                        .and_then(NodeInput::as_value),
+                    Some(&TaggedValue::GridType(GridType::Rectangular)),
+                );
+                for index in [grid::ColumnsInput::INDEX, grid::RowsInput::INDEX] {
+                    assert_eq!(
+                        node.inputs.get(index).and_then(NodeInput::as_value),
+                        Some(&TaggedValue::Integer(10))
+                    );
+                }
+                assert_eq!(
+                    node.input(grid::ConnectCellsInput)
+                        .and_then(NodeInput::as_value),
+                    Some(&TaggedValue::Bool(true)),
+                );
+                assert!(
+                    matches!(node.input(grid::SpacingInput).and_then(NodeInput::as_value),
+                    Some(TaggedValue::DVec2(spacing)) if spacing.abs_diff_eq(DVec2::new(37., 21.) / 9., 1e-3))
+                );
+                let vector = document
+                    .metadata()
+                    .layer_vector_data
+                    .get(&layer)
+                    .expect("evaluated grid");
+                assert_eq!(vector.point_domain.ids().len(), 100);
+                assert_eq!(vector.segment_domain.ids().len(), 180);
+            }
+            let linear_parameters = match shape {
+                GddCanvasShape::Arrow => Some((arrow::ArrowToInput::INDEX, 8, 8)),
+                GddCanvasShape::Line => Some((line::LineToInput::INDEX, 2, 1)),
+                _ => None,
+            };
+            if let Some((index, points, segments)) = linear_parameters {
+                let Some(TaggedValue::DVec2(endpoint)) =
+                    node.inputs.get(index).and_then(NodeInput::as_value)
+                else {
+                    panic!("editable shape endpoint");
+                };
+                assert!(endpoint.abs_diff_eq(DVec2::new(37., 21.), 1e-3));
+                let tip = document
+                    .metadata()
+                    .transform_to_viewport(layer)
+                    .transform_point2(*endpoint);
+                assert!(tip.abs_diff_eq(finish, 1e-3));
+                let vector = document
+                    .metadata()
+                    .layer_vector_data
+                    .get(&layer)
+                    .expect("evaluated linear shape");
+                assert_eq!(vector.point_domain.ids().len(), points);
+                assert_eq!(vector.segment_domain.ids().len(), segments);
             }
             let placed_origin = document
                 .metadata()
