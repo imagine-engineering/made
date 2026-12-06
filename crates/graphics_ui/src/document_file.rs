@@ -380,6 +380,7 @@ struct PreparedWorkingSnapshot {
     cut_clipboard: Option<CutClipboard>,
     layer_selection: Option<Vec<StorageNodeId>>,
     canvas_placement: Option<SavedScenePlacement>,
+    path_selection: Option<SavedScenePathSelection>,
 }
 
 enum CutClipboard {
@@ -1122,6 +1123,12 @@ struct SavedSceneGraphOverlay {
     identity: Arc<()>,
     fade_input: Entity<Editor>,
     fade_error: bool,
+}
+
+struct SavedScenePathSelection {
+    instance: Arc<()>,
+    layer_path: Vec<StorageNodeId>,
+    points: Vec<graphite_std::vector::misc::ManipulatorPointId>,
 }
 
 struct SavedScenePlacement {
@@ -9251,6 +9258,7 @@ canvas.resize_armed = !canvas.resize_armed;
                         cut_clipboard: Some(CutClipboard::Nodes(text)),
                         layer_selection: None,
                         canvas_placement: None,
+                        path_selection: None,
                     })
                 });
                 self.install_working_snapshot(revision, staged, window, cx);
@@ -10079,6 +10087,7 @@ canvas.resize_armed = !canvas.resize_armed;
                     cut_clipboard: Some(CutClipboard::Layers(text)),
                     layer_selection: Some(Vec::new()),
                     canvas_placement: None,
+                    path_selection: None,
                 })
             });
             self.install_working_snapshot(revision, staged, window, cx);
@@ -10231,6 +10240,7 @@ canvas.resize_armed = !canvas.resize_armed;
                 cut_clipboard: None,
                 layer_selection: Some(selection),
                 canvas_placement: Some(canvas),
+                path_selection: None,
             })
         });
         self.install_working_snapshot(revision, staged, window, cx);
@@ -10294,6 +10304,66 @@ canvas.resize_armed = !canvas.resize_armed;
         cx.notify();
     }
 
+    fn paste_scene_path_points(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.focus_handle.is_focused(window) {
+            return false;
+        }
+        let Some(canvas) = self.scene_canvas.as_ref() else {
+            return false;
+        };
+        let Some(tool) = canvas
+            .path_tool
+            .as_ref()
+            .filter(|tool| tool.drag.is_none() && tool.selection_press.is_none())
+        else {
+            return false;
+        };
+        let Some((archive, document, artwork)) = self.scene_path_context(cx) else {
+            return false;
+        };
+        let paste =
+            match archive.prepare_canvas_path_paste(document, &artwork, text, ARCHIVE_BUDGET) {
+                Ok(Some(paste)) => paste,
+                Ok(None) => return false,
+                Err(error) => {
+                    self.copy_feedback = Some((error.to_string().into(), Color::Error));
+                    cx.notify();
+                    return true;
+                }
+            };
+        let model = self.model.read(cx);
+        let Some(archive) = model.gdd_contents().cloned() else {
+            return false;
+        };
+        let revision = model.revision.clone();
+        let path_selection = SavedScenePathSelection {
+            instance: canvas.instance.clone(),
+            layer_path: tool.layer_path.clone(),
+            points: paste.points,
+        };
+        let staged = cx.background_spawn(async move {
+            let contents = archive
+                .edit_canvas_path_in_copy(&paste.edit, ARCHIVE_BUDGET)
+                .await?;
+            let inspection = contents.graph_inspection().await?;
+            anyhow::Ok(PreparedWorkingSnapshot {
+                contents: Arc::new(contents),
+                inspection,
+                cut_clipboard: None,
+                layer_selection: None,
+                canvas_placement: None,
+                path_selection: Some(path_selection),
+            })
+        });
+        self.install_working_snapshot(revision, staged, window, cx);
+        true
+    }
+
     fn paste_scene_artwork(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.scene_canvas.is_none() || self.scene_graph_overlay_is_open() {
             return false;
@@ -10305,7 +10375,8 @@ canvas.resize_armed = !canvas.resize_armed;
             .text()
             .filter(|text| text.starts_with("graphite: "))
         {
-            return self.paste_scene_layers(text, window, cx);
+            return self.paste_scene_path_points(&text, window, cx)
+                || self.paste_scene_layers(text, window, cx);
         }
         let Some(image) = clipboard.into_entries().find_map(|entry| match entry {
             gpui::ClipboardEntry::Image(image) => Some(image),
@@ -10375,6 +10446,7 @@ canvas.resize_armed = !canvas.resize_armed;
                 cut_clipboard: None,
                 layer_selection: Some(selection),
                 canvas_placement: Some(canvas_placement),
+                path_selection: None,
             })
         });
         self.install_working_snapshot(revision, staged, window, cx);
@@ -11102,6 +11174,7 @@ canvas.resize_armed = !canvas.resize_armed;
                 cut_clipboard: None,
                 layer_selection: None,
                 canvas_placement: None,
+                path_selection: None,
             })
         });
         self.install_working_snapshot(expected, staged, window, cx);
@@ -11125,6 +11198,7 @@ canvas.resize_armed = !canvas.resize_armed;
                 cut_clipboard: None,
                 layer_selection: Some(selection),
                 canvas_placement: None,
+                path_selection: None,
             })
         });
         self.install_working_snapshot(expected, staged, window, cx);
@@ -11147,6 +11221,16 @@ canvas.resize_armed = !canvas.resize_armed;
                         ensure!(
                             placement.matches(item.scene_canvas.as_ref()),
                             "The Canvas view changed before placing the artwork. Try again."
+                        );
+                    }
+                    if let Some(selection) = &staged.path_selection {
+                        ensure!(
+                            item.scene_canvas.as_ref().is_some_and(|canvas|
+                                Arc::ptr_eq(&canvas.instance, &selection.instance)
+                                    && canvas.path_tool.as_ref().is_some_and(|tool|
+                                        tool.layer_path == selection.layer_path && tool.drag.is_none()
+                                            && tool.selection_press.is_none())),
+                            "The active Graphite Path changed before pasting. Try again.",
                         );
                     }
                     if let Some(CutClipboard::Layers(text)) = &staged.cut_clipboard {
@@ -11174,6 +11258,12 @@ canvas.resize_armed = !canvas.resize_armed;
                         && let Some(canvas) = &mut item.scene_canvas
                     {
                         canvas.camera_override = Some(placement.camera);
+                    }
+                    if let Some(selection) = staged.path_selection
+                        && let Some(tool) = item.scene_canvas.as_mut().and_then(|canvas| canvas.path_tool.as_mut())
+                    {
+                        tool.selected = selection.points;
+                        tool.position_form = None;
                     }
                     Ok((staged.cut_clipboard, staged.layer_selection))
                 });
@@ -33933,8 +34023,17 @@ mod tests {
         check_native_path_topology_edit(cx, NativePathTopologyTest::Copy).await;
     }
 
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_path_021_2_workspace_pastes_copied_path_geometry_into_its_layer(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_path_topology_edit(cx, NativePathTopologyTest::Paste).await;
+    }
+
     enum NativePathTopologyTest {
         Copy,
+        Paste,
         Slide,
         Transform(ReferencePoint),
         Coordinate(XY),
@@ -34056,7 +34155,10 @@ mod tests {
                 model.gdd_contents().expect("source archive").history_len(),
             )
         });
-        if matches!(edit, NativePathTopologyTest::Copy) {
+        if matches!(
+            edit,
+            NativePathTopologyTest::Copy | NativePathTopologyTest::Paste
+        ) {
             use graphite_editor::messages::clipboard::utility_types::ClipboardItem as SourceClipboardItem;
 
             let key = if cfg!(target_os = "macos") {
@@ -34144,14 +34246,116 @@ mod tests {
                 filesystem.load_bytes(&source).await.expect("original ZIP"),
                 original.as_ref()
             );
-            return;
+            if matches!(edit, NativePathTopologyTest::Copy) {
+                return;
+            }
         }
         let edit_count = match edit {
             NativePathTopologyTest::Transform(_) => 3,
             NativePathTopologyTest::Nudge => 2,
             _ => 1,
         };
-        let edited = if matches!(edit, NativePathTopologyTest::Nudge) {
+        let edited = if matches!(edit, NativePathTopologyTest::Paste) {
+            use graphite_editor::messages::clipboard::utility_types::ClipboardItem as SourceClipboardItem;
+
+            let key = if cfg!(target_os = "macos") {
+                "cmd-v"
+            } else {
+                "ctrl-v"
+            };
+            let copied = item.read_with(window, |_, cx| {
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .expect("copied Path fragment")
+            });
+            let [SourceClipboardItem::Vector(entries)] =
+                serde_json::from_str::<[SourceClipboardItem; 1]>(
+                    copied.strip_prefix("graphite: ").expect("Path prefix"),
+                )
+                .expect("Path fragment")
+            else {
+                panic!("vector clipboard item");
+            };
+            let [entry] = entries.as_slice() else {
+                panic!("one source layer");
+            };
+            let unsupported = serde_json::to_string(&[SourceClipboardItem::Vector(vec![
+                entry.clone(),
+                entry.clone(),
+            ])])
+            .expect("serialize multi-layer clipboard fixture");
+            window.update(|_, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(format!(
+                    "graphite: {unsupported}"
+                )))
+            });
+            window.simulate_keystrokes(key);
+            window.run_until_parked();
+            paint(window);
+            assert_eq!(saved_vector(window), before);
+            item.read_with(window, |item, cx| {
+                assert!(Arc::ptr_eq(&item.model.read(cx).revision, &baseline.0));
+                assert!(!item.is_dirty(cx));
+            });
+
+            window.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string(copied.clone())));
+            window.simulate_keystrokes(key);
+            window.run_until_parked();
+            paint(window);
+            let pasted = saved_vector(window);
+            let inserted: Vec<_> = pasted
+                .point_domain
+                .ids()
+                .iter()
+                .copied()
+                .filter(|id| !before.point_domain.ids().contains(id))
+                .collect();
+            let inserted_segments: Vec<_> = pasted
+                .segment_domain
+                .ids()
+                .iter()
+                .copied()
+                .filter(|id| !before.segment_domain.ids().contains(id))
+                .collect();
+            assert_eq!(inserted.len(), 2);
+            let [segment] = inserted_segments.as_slice() else {
+                panic!("one new cubic");
+            };
+            let (start, end, geometry) = pasted
+                .segment_points_from_id(*segment)
+                .expect("pasted cubic");
+            assert!(inserted.contains(&start) && inserted.contains(&end));
+            assert_eq!(
+                geometry,
+                before.segment_iter().next().expect("original cubic").1
+            );
+            for (id, geometry, first, last) in before.segment_iter() {
+                assert_eq!(
+                    pasted.segment_points_from_id(id),
+                    Some((first, last, geometry))
+                );
+            }
+            item.read_with(window, |item, cx| {
+                let tool = item
+                    .scene_canvas
+                    .as_ref()
+                    .and_then(|canvas| canvas.path_tool.as_ref())
+                    .expect("Path tool");
+                assert_eq!(tool.selected.len(), inserted.len());
+                assert!(
+                    tool.selected
+                        .iter()
+                        .all(|point| point.as_anchor().is_some_and(|id| inserted.contains(&id)))
+                );
+                assert_eq!(
+                    cx.read_from_clipboard()
+                        .and_then(|item| item.text())
+                        .as_deref(),
+                    Some(copied.as_str())
+                );
+            });
+            pasted
+        } else if matches!(edit, NativePathTopologyTest::Nudge) {
             use graphite_editor::consts::{BIG_NUDGE_AMOUNT, NUDGE_AMOUNT};
 
             choose_point(window, *endpoint);
