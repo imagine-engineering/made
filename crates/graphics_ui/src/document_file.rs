@@ -29,19 +29,19 @@ use graphics_core::formats::{
         GddCanvasArtworkHit, GddCanvasArtworkNudge, GddCanvasArtworkTransform,
         GddCanvasBrushTarget, GddCanvasCircleRadiusEdit, GddCanvasDrawingEdit,
         GddCanvasDrawingGesture, GddCanvasDrawingSettings, GddCanvasDrawingTool,
-        GddCanvasDrawnLayer, GddCanvasPathAnchor, GddCanvasPathDeleteMode, GddCanvasPathEdit,
-        GddCanvasPathHandle, GddCanvasPathHandleEdit, GddCanvasPathHandleModifiers,
-        GddCanvasPathPointer, GddCanvasPathTransformStart, GddCanvasRenderTarget, GddCanvasShape,
-        GddCanvasShapeGizmoEdit, GddCanvasShapePaint, GddCanvasToolReadyStatus,
-        GddCanvasWorkingColorAction, GddCombineVec2Input, GddDocumentCanvasOutput, GddEllipseAxis,
-        GddExportContent, GddGraphGeometry, GddGraphInputPort, GddGraphInspection,
-        GddGraphLayerPreview, GddGraphNetwork, GddGraphNode, GddGraphPortSource,
-        GddHistoryDirection, GddLayerBlendingChange, GddLayerGrouping, GddLayerOpacityKind,
-        GddLayerOrder, GddNoisePatternChoice, GddNumericGraphEvaluator, GddNumericImportKind,
-        GddNumericValue, GddPinnedNodeMove, GddRasterAdjustmentInput, GddRasterAdjustmentValue,
-        GddRecoverySource, GddRectangleCornerChange, GddRectangleCorners, GddRootLayer,
-        GddRootLayerChange, GddSavedView, GddShapeParameter, GddSplitVec2Input, ImportOrExport,
-        InspectedGddV1, StorageNodeId, adjacent_drawing_shape_side_count,
+        GddCanvasDrawnLayer, GddCanvasLineEndpointEdit, GddCanvasPathAnchor,
+        GddCanvasPathDeleteMode, GddCanvasPathEdit, GddCanvasPathHandle, GddCanvasPathHandleEdit,
+        GddCanvasPathHandleModifiers, GddCanvasPathPointer, GddCanvasPathTransformStart,
+        GddCanvasRenderTarget, GddCanvasShape, GddCanvasShapeGizmoEdit, GddCanvasShapePaint,
+        GddCanvasToolReadyStatus, GddCanvasWorkingColorAction, GddCombineVec2Input,
+        GddDocumentCanvasOutput, GddEllipseAxis, GddExportContent, GddGraphGeometry,
+        GddGraphInputPort, GddGraphInspection, GddGraphLayerPreview, GddGraphNetwork, GddGraphNode,
+        GddGraphPortSource, GddHistoryDirection, GddLayerBlendingChange, GddLayerGrouping,
+        GddLayerOpacityKind, GddLayerOrder, GddNoisePatternChoice, GddNumericGraphEvaluator,
+        GddNumericImportKind, GddNumericValue, GddPinnedNodeMove, GddRasterAdjustmentInput,
+        GddRasterAdjustmentValue, GddRecoverySource, GddRectangleCornerChange, GddRectangleCorners,
+        GddRootLayer, GddRootLayerChange, GddSavedView, GddShapeParameter, GddSplitVec2Input,
+        ImportOrExport, InspectedGddV1, StorageNodeId, adjacent_drawing_shape_side_count,
         adjacent_drawing_spiral_turns, canvas_tool_ready_status, change_canvas_working_colors,
         create_gdd_folder, create_gdd_folder_from_image, inspect_gdd_folder_files,
         open_gdd_archive,
@@ -1091,6 +1091,7 @@ enum CanvasPathEdit {
     DrawnLayer(Box<GddCanvasDrawnLayer>),
     CircleRadius(GddCanvasCircleRadiusEdit),
     ShapeGizmo(GddCanvasShapeGizmoEdit),
+    LineEndpoint(GddCanvasLineEndpointEdit),
 }
 
 impl CanvasPathEdit {
@@ -1111,6 +1112,11 @@ impl CanvasPathEdit {
             Self::Path(edit) => {
                 archive
                     .edit_canvas_path_in_copy(&edit, ARCHIVE_BUDGET)
+                    .await
+            }
+            Self::LineEndpoint(edit) => {
+                archive
+                    .set_canvas_line_endpoint_in_copy(&edit, ARCHIVE_BUDGET)
                     .await
             }
             Self::ShapeGizmo(edit) => {
@@ -1155,6 +1161,11 @@ impl CanvasPathEdit {
                     .render_document_path_draft(&node, edit, target, camera)
                     .await
             }
+            Self::LineEndpoint(edit) => {
+                archive
+                    .render_document_line_endpoint_draft(edit, target, camera)
+                    .await
+            }
             Self::ShapeGizmo(edit) => {
                 archive
                     .render_document_shape_gizmo_draft(edit, target, camera)
@@ -1182,7 +1193,10 @@ impl CanvasPathEdit {
                 Self::Anchor(anchor, _) => anchor.matches_node(node),
                 Self::Handle(edit) => edit.matches_node(node),
                 Self::Path(edit) => edit.matches_node(node),
-                Self::DrawnLayer(_) | Self::CircleRadius(_) | Self::ShapeGizmo(_) => false,
+                Self::DrawnLayer(_)
+                | Self::CircleRadius(_)
+                | Self::ShapeGizmo(_)
+                | Self::LineEndpoint(_) => false,
             })
             .ok_or(GddArchiveError::StaleGraphNode)
     }
@@ -5606,10 +5620,16 @@ impl GraphiteDocumentItem {
             let mut context =
                 source_overlay_context(target.logical_size(), target.scale, visibility)?;
             let (cursor, radius_guides) = if let Some(drag) = &tool.drag {
-                let CanvasPathTarget::ShapeGizmo(gesture) = &drag.target else {
-                    return Ok(None);
-                };
-                gesture.overlays(&mut context)
+                match &drag.target {
+                    CanvasPathTarget::ShapeGizmo(gesture) => gesture.overlays(&mut context),
+                    CanvasPathTarget::LineEndpoint(gesture) => {
+                        let Some(cursor) = gesture.overlays(&mut context) else {
+                            return Ok(None);
+                        };
+                        (cursor, None)
+                    }
+                    _ => return Ok(None),
+                }
             } else {
                 let position = window.mouse_position();
                 let pointer = CanvasPathMotion {
@@ -5617,12 +5637,22 @@ impl GraphiteDocumentItem {
                     modifiers: window.modifiers(),
                 }
                 .pointer_at(logical_vector(position - pane.origin));
-                let Some(hover) =
+                if let Some(hover) =
                     archive.canvas_shape_gizmo_hover(document, artwork, pointer, &mut context)?
-                else {
-                    return Ok(None);
-                };
-                hover
+                {
+                    hover
+                } else {
+                    let Some(cursor) = archive.canvas_line_endpoint_hover(
+                        document,
+                        artwork,
+                        pointer,
+                        &mut context,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    (cursor, None)
+                }
             };
             let scene = context.take_scene();
             let mut overlay =
@@ -6781,6 +6811,28 @@ impl GraphiteDocumentItem {
                         })
                 })
         });
+        let shape_gizmo = shape_gizmo.or_else(|| {
+            let canvas = self.scene_canvas.as_ref()?;
+            if !matches!(drawing_tool, GddCanvasDrawingTool::Shape(_)) {
+                return None;
+            }
+            canvas
+                .overlay_visibility(self.model.read(cx))
+                .filter(OverlaysVisibilitySettings::all)?;
+            let artwork = canvas.artwork_hit.as_ref()?;
+            archive
+                .start_canvas_line_endpoint(
+                    document,
+                    artwork,
+                    pointer,
+                    viewport.logical_size(),
+                    viewport.scale,
+                )
+                .transpose()
+                .map(|result| {
+                    result.map(|gesture| CanvasPathTarget::LineEndpoint(Box::new(gesture)))
+                })
+        });
         let gesture = shape_gizmo.unwrap_or_else(|| archive.start_canvas_drawing(
             document,
             artwork.as_ref(),
@@ -7179,6 +7231,9 @@ impl GraphiteDocumentItem {
                     .finish(motion.pointer_at(drag.start))
                     .map(|edit| edit.map(|edit| CanvasPathEdit::Handle(Box::new(edit)))),
                 CanvasPathTarget::Transform(_) => Ok(None),
+                CanvasPathTarget::LineEndpoint(gesture) => gesture
+                    .finish(motion.pointer_at(drag.start))
+                    .map(|edit| edit.map(CanvasPathEdit::LineEndpoint)),
                 CanvasPathTarget::ShapeGizmo(gesture) => gesture
                     .finish(motion.pointer_at(drag.start))
                     .map(|edit| edit.map(CanvasPathEdit::ShapeGizmo)),
@@ -7262,6 +7317,9 @@ impl GraphiteDocumentItem {
                 gesture.move_pointer(motion.pointer_at(drag.start))
             }
             CanvasPathTarget::Transform(gesture) => {
+                gesture.move_pointer(motion.pointer_at(drag.start))
+            }
+            CanvasPathTarget::LineEndpoint(gesture) => {
                 gesture.move_pointer(motion.pointer_at(drag.start))
             }
             CanvasPathTarget::ShapeGizmo(gesture) => {
@@ -8562,6 +8620,9 @@ impl GraphiteDocumentItem {
             CanvasPathTarget::Transform(gesture) => gesture
                 .edit()
                 .map(|edit| edit.map(|edit| CanvasPathEdit::Path(Box::new(edit)))),
+            CanvasPathTarget::LineEndpoint(gesture) => {
+                Ok(gesture.edit().map(CanvasPathEdit::LineEndpoint))
+            }
             CanvasPathTarget::ShapeGizmo(gesture) => {
                 Ok(gesture.edit().map(CanvasPathEdit::ShapeGizmo))
             }
@@ -39284,6 +39345,7 @@ mod tests {
         circle_radius_handle: bool,
         arc_gizmo: bool,
         spiral_gizmo: bool,
+        line_endpoint: bool,
         grid_drawing: Option<IsometricGridFixture>,
     }
 
@@ -39470,6 +39532,20 @@ mod tests {
 
     #[gpui::test]
     #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_r13_10_workspace_drags_saved_line_endpoints(cx: &mut TestAppContext) {
+        check_workspace_draws_shape(
+            cx,
+            GddCanvasShape::Line,
+            ShapeDrawingFixture {
+                line_endpoint: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
     async fn at_r13_7_workspace_edits_saved_spiral_with_its_gizmos(cx: &mut TestAppContext) {
         check_workspace_draws_shape(
             cx,
@@ -39601,6 +39677,7 @@ mod tests {
             circle_radius_handle,
             arc_gizmo,
             spiral_gizmo,
+            line_endpoint,
             grid_drawing,
         }: ShapeDrawingFixture,
     ) {
@@ -40754,8 +40831,12 @@ mod tests {
                     .as_ref()
                     .and_then(|canvas| canvas.path_tool.as_ref())
                     .and_then(|tool| tool.drag.as_ref())
-                    .expect("native Shape drag");
-                assert!(matches!(drag.target, CanvasPathTarget::ShapeGizmo(_)));
+                    .expect("native Shape handle drag");
+                assert!(match drag.target {
+                    CanvasPathTarget::LineEndpoint(_) => line_endpoint,
+                    CanvasPathTarget::ShapeGizmo(_) => !line_endpoint,
+                    _ => false,
+                });
                 assert!(drag.preview.is_some(), "{:?}", drag.preview_error);
             });
         };
@@ -40991,6 +41072,113 @@ mod tests {
                         .expect("rendered Spiral")
                 )
                 .0,
+                edited
+            );
+            assert_eq!(
+                filesystem.load_bytes(&source).await.expect("original ZIP"),
+                original.as_ref()
+            );
+            return;
+        }
+        if line_endpoint {
+            let read_line = |document: &DocumentMessageHandler| {
+                let layer = gizmo_layer(document);
+                let generator =
+                    get_line_id(layer, &document.network_interface).expect("saved Line generator");
+                let node = document
+                    .network_interface
+                    .document_node(&generator, &[])
+                    .expect("editable Line");
+                let Some(TaggedValue::DVec2(endpoint)) =
+                    node.input(line::LineToInput).and_then(NodeInput::as_value)
+                else {
+                    panic!("saved Line endpoint");
+                };
+                let viewport = document.metadata().transform_to_viewport(layer);
+                (
+                    *endpoint,
+                    [DVec2::ZERO, *endpoint].map(|point| viewport.transform_point2(point)),
+                )
+            };
+            let state = |window: &gpui::VisualTestContext| {
+                item.read_with(window, |item, cx| {
+                    let canvas = item.scene_canvas.as_ref().expect("working Canvas");
+                    let document = canvas.snapping_document.as_deref().expect("rendered Line");
+                    (
+                        read_line(document),
+                        item.model
+                            .read(cx)
+                            .gdd_contents()
+                            .expect("archive")
+                            .history_len(),
+                    )
+                })
+            };
+
+            select_gizmo_layer(window, hit_point);
+            let (before, history) = state(window);
+            let [original_start, original_end] = before.1;
+            let end_target = original_end + DVec2::new(15., -7.);
+            start_gizmo_drag(window, original_end, end_target, gpui::CursorStyle::Arrow);
+            assert_eq!(state(window), (before, history));
+            window.simulate_keystrokes("escape");
+            release(window, end_target);
+            assert_eq!(state(window), (before, history));
+
+            start_gizmo_drag(window, original_end, end_target, gpui::CursorStyle::Arrow);
+            release(window, end_target);
+            let (after_end, journal) = state(window);
+            assert!(after_end.1[0].abs_diff_eq(original_start, 1e-3));
+            assert!(after_end.1[1].abs_diff_eq(end_target, 1e-3));
+            assert_ne!(after_end.0, before.0);
+            assert!(journal > history);
+            window.dispatch_action(editor::actions::Undo);
+            window.run_until_parked();
+            paint(window);
+            assert_eq!(state(window).0, before);
+            window.dispatch_action(editor::actions::Redo);
+            window.run_until_parked();
+            paint(window);
+            assert_eq!(state(window).0, after_end);
+
+            select_gizmo_layer(window, after_end.1[0].midpoint(after_end.1[1]));
+            let start_target = after_end.1[0] + DVec2::new(-12., 9.);
+            start_gizmo_drag(
+                window,
+                after_end.1[0],
+                start_target,
+                gpui::CursorStyle::Arrow,
+            );
+            assert_eq!(state(window), (after_end, journal));
+            release(window, start_target);
+            let (edited, after_journal) = state(window);
+            assert!(edited.1[0].abs_diff_eq(start_target, 1e-3));
+            assert!(edited.1[1].abs_diff_eq(after_end.1[1], 1e-3));
+            assert_ne!(edited.0, after_end.0);
+            assert!(after_journal > journal);
+            window.dispatch_action(editor::actions::Undo);
+            window.run_until_parked();
+            paint(window);
+            assert_eq!(state(window).0, after_end);
+            window.dispatch_action(editor::actions::Redo);
+            window.run_until_parked();
+            paint(window);
+            assert_eq!(state(window).0, edited);
+
+            click(window, "GRAPHITE-GDD-CANVAS-BACK");
+            click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+            let destination = PathBuf::from("/project/f-saved-line-endpoints.gdd");
+            window.simulate_new_path_selection(|_| Some(destination.clone()));
+            window.run_until_parked();
+            let reopened = read_graphite_folder(filesystem.as_ref(), &destination)
+                .await
+                .expect("reopen editable Line");
+            let output = reopened
+                .render_document_canvas(mode.target(target), Some(navigation.camera))
+                .await
+                .expect("render reopened Line");
+            assert_eq!(
+                read_line(output.snapping_document.as_deref().expect("rendered Line")),
                 edited
             );
             assert_eq!(
