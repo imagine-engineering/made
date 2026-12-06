@@ -26,6 +26,20 @@ pub(crate) struct CanvasFillPress {
     pub pane: gpui::Bounds<gpui::Pixels>,
 }
 
+#[derive(Clone)]
+pub(crate) struct CanvasArtworkMenuTarget {
+    pub instance: Arc<()>,
+    pub revision: Arc<()>,
+    pub selection: Arc<[StorageNodeId]>,
+}
+
+pub(crate) struct CanvasArtworkNudgeForm {
+    pub target: CanvasArtworkMenuTarget,
+    pub x: Entity<Editor>,
+    pub y: Entity<Editor>,
+    pub error: Option<SharedString>,
+}
+
 pub(crate) struct CanvasArtworkTransformForm {
     pub operation: GddCanvasArtworkTransform,
     pub revision: Arc<()>,

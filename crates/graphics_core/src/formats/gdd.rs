@@ -69,7 +69,8 @@ use graphite_editor::{
             ClipboardMessage, DeferMessage, DocumentId, DocumentMessage, FontsMessageHandler,
             FrontendMessage, GraphOperationMessage, InputPreprocessorMessageHandler, Message,
             MessageHandler, NodeGraphMessage, PathToolMessage, PenToolMessage, PortfolioMessage,
-            PreferencesMessageHandler, ToolMessage, ViewportMessage, ViewportMessageHandler,
+            PreferencesMessageHandler, SelectToolMessage, ToolMessage, ViewportMessage,
+            ViewportMessageHandler,
         },
         tool::{
             ToolMessageContext, ToolMessageHandler,
@@ -542,6 +543,8 @@ pub enum GddArchiveError {
     InvalidCanvasRotationAngle,
     #[error("Enter a finite scale factor other than zero or one.")]
     InvalidCanvasScaleFactor,
+    #[error("Enter finite X and Y offsets with at least one nonzero value.")]
+    InvalidCanvasArtworkNudge,
     #[error("The selected artwork could not use this Graphite transform.")]
     UnsupportedCanvasArtworkTransform,
     #[error("The Graphite layer already has this setting.")]
@@ -1906,6 +1909,12 @@ pub enum GddCanvasArtworkTransform {
     Scale,
 }
 
+#[derive(Clone, Copy)]
+pub enum GddCanvasArtworkNudge {
+    Translate,
+    Resize { opposite_edge: bool },
+}
+
 pub struct GddCanvasArtworkTransformEdit {
     snapshot: Arc<()>,
     nodes: Vec<GddGraphNode>,
@@ -1914,9 +1923,9 @@ pub struct GddCanvasArtworkTransformEdit {
 
 enum CanvasArtworkTransformEffect {
     Set(DAffine2),
-    Reflect {
+    Change {
         transform: DAffine2,
-        scope: DAffine2,
+        transform_in: TransformIn,
         parent: DAffine2,
     },
 }
@@ -12846,94 +12855,6 @@ impl InspectedGddV1 {
         .await
     }
 
-    pub async fn nudge_canvas_artwork_in_copy(
-        &self,
-        nodes: &[GddGraphNode],
-        delta: DVec2,
-        camera_tilt: f64,
-        budget: GddArchiveBudget,
-    ) -> Result<(Self, Vec<StorageNodeId>), GddArchiveError> {
-        use graphite_editor::messages::{input_mapper::utility_types::keyboard::Key, prelude::*};
-
-        if self.hot_log_len() != 0 {
-            return Err(GddArchiveError::PendingGraphEdits);
-        }
-        if !delta.is_finite() || delta == DVec2::ZERO || !camera_tilt.is_finite() {
-            return Err(GddArchiveError::UnsupportedRootLayerEdit);
-        }
-        let mut document = self.canvas_snapping_defaults();
-        document.network_interface = self.runtime_graph().await?.into_interface()?;
-        load_root_layer_structure(&mut document.network_interface)?;
-        let selection = self.validate_layer_order_selection(&document, nodes)?;
-        if selection
-            .iter()
-            .any(|id| document.network_interface.is_artboard(id, &[]))
-        {
-            return Err(GddArchiveError::UnsupportedRootLayerEdit);
-        }
-        document.document_ptz.set_tilt(camera_tilt);
-        document
-            .network_interface
-            .selected_nodes_mut(&[])
-            .ok_or(GddArchiveError::InvalidRootLayerGraph)?
-            .set_selected_nodes(selection);
-        self.finish_root_layer_edit(
-            &mut document,
-            |document| {
-                let mut commands = VecDeque::new();
-                plan_document_layer_command(
-                    document,
-                    DocumentMessage::NudgeSelectedLayers {
-                        delta_x: delta.x,
-                        delta_y: delta.y,
-                        resize: Key::Alt,
-                        resize_opposite: Key::Control,
-                    },
-                    &mut commands,
-                );
-                let mut moved = false;
-                for command in commands {
-                    match command {
-                        Message::Portfolio(PortfolioMessage::Document(
-                            DocumentMessage::GraphOperation(
-                                operation @ GraphOperationMessage::TransformChange {
-                                    transform,
-                                    transform_in: TransformIn::Local,
-                                    skip_rerender: false,
-                                    ..
-                                },
-                            ),
-                        )) if transform.is_finite() => {
-                            GraphOperationMessageHandler::default().process_message(
-                                operation,
-                                &mut VecDeque::new(),
-                                GraphOperationMessageContext {
-                                    network_interface: &mut document.network_interface,
-                                    collapsed: &mut document.collapsed,
-                                    node_graph: &mut document.node_graph_handler,
-                                },
-                            );
-                            moved = true;
-                        }
-                        Message::Portfolio(PortfolioMessage::Document(
-                            DocumentMessage::AddTransaction,
-                        ))
-                        | Message::Tool(ToolMessage::Select(
-                            SelectToolMessage::ShiftSelectedNodes { .. },
-                        )) => {}
-                        _ => return Err(GddArchiveError::UnsupportedRootLayerEdit),
-                    }
-                }
-                if !moved {
-                    return Err(GddArchiveError::UnchangedLayerStructure);
-                }
-                Ok(())
-            },
-            budget,
-        )
-        .await
-    }
-
     pub fn prepare_canvas_artwork_transform(
         &self,
         source: &DocumentMessageHandler,
@@ -13096,22 +13017,67 @@ impl InspectedGddV1 {
         Ok((document, layers))
     }
 
+    pub fn prepare_canvas_artwork_nudge(
+        &self,
+        source: &DocumentMessageHandler,
+        nodes: &[GddGraphNode],
+        delta: DVec2,
+        camera_tilt: f64,
+        mode: GddCanvasArtworkNudge,
+    ) -> Result<GddCanvasArtworkTransformEdit, GddArchiveError> {
+        if !delta.is_finite() || delta == DVec2::ZERO || !camera_tilt.is_finite() {
+            return Err(GddArchiveError::InvalidCanvasArtworkNudge);
+        }
+        let mut input = InputPreprocessorMessageHandler::default();
+        if let GddCanvasArtworkNudge::Resize { opposite_edge } = mode {
+            input.keyboard.set(Key::Alt as usize);
+            if opposite_edge {
+                input.keyboard.set(Key::Control as usize);
+            }
+        }
+        self.prepare_canvas_artwork_change(source, nodes, |document, commands| {
+            document.document_ptz.set_tilt(camera_tilt);
+            plan_document_layer_command_with_input(
+                document,
+                DocumentMessage::NudgeSelectedLayers {
+                    delta_x: delta.x,
+                    delta_y: delta.y,
+                    resize: Key::Alt,
+                    resize_opposite: Key::Control,
+                },
+                &input,
+                commands,
+            );
+        })
+    }
+
     pub fn prepare_canvas_artwork_flip(
         &self,
         source: &DocumentMessageHandler,
         nodes: &[GddGraphNode],
         flip_axis: FlipAxis,
     ) -> Result<GddCanvasArtworkTransformEdit, GddArchiveError> {
+        self.prepare_canvas_artwork_change(source, nodes, |document, commands| {
+            plan_document_layer_command(
+                document,
+                DocumentMessage::FlipSelectedLayers { flip_axis },
+                commands,
+            );
+        })
+    }
+
+    fn prepare_canvas_artwork_change(
+        &self,
+        source: &DocumentMessageHandler,
+        nodes: &[GddGraphNode],
+        plan: impl FnOnce(&mut DocumentMessageHandler, &mut VecDeque<Message>),
+    ) -> Result<GddCanvasArtworkTransformEdit, GddArchiveError> {
         if self.hot_log_len() != 0 {
             return Err(GddArchiveError::PendingGraphEdits);
         }
         let (mut document, layers) = self.prepare_canvas_artwork_selection(source, nodes)?;
         let mut commands = VecDeque::new();
-        plan_document_layer_command(
-            &mut document,
-            DocumentMessage::FlipSelectedLayers { flip_axis },
-            &mut commands,
-        );
+        plan(&mut document, &mut commands);
         let mut transforms = BTreeMap::new();
         for command in commands {
             match command {
@@ -13119,25 +13085,32 @@ impl InspectedGddV1 {
                     DocumentMessage::GraphOperation(GraphOperationMessage::TransformChange {
                         layer,
                         transform,
-                        transform_in: TransformIn::Scope { scope },
+                        transform_in,
                         skip_rerender: false,
                     }),
                 )) if layers.contains(&layer) && transform.is_finite() => {
                     let parent = document.metadata().downstream_transform_to_viewport(layer);
-                    if !(scope * parent).inverse().is_finite() {
+                    let projection = match &transform_in {
+                        TransformIn::Local => DAffine2::IDENTITY,
+                        TransformIn::Scope { scope } => *scope * parent,
+                        TransformIn::Viewport => parent,
+                    };
+                    if !projection.inverse().is_finite() {
                         return Err(GddArchiveError::UnsupportedCanvasArtworkTransform);
                     }
                     transforms.insert(
                         layer,
-                        CanvasArtworkTransformEffect::Reflect {
+                        CanvasArtworkTransformEffect::Change {
                             transform,
-                            scope,
+                            transform_in,
                             parent,
                         },
                     );
                 }
-                Message::Portfolio(PortfolioMessage::Document(DocumentMessage::AddTransaction)) => {
-                }
+                Message::Portfolio(PortfolioMessage::Document(DocumentMessage::AddTransaction))
+                | Message::Tool(ToolMessage::Select(SelectToolMessage::ShiftSelectedNodes {
+                    ..
+                })) => {}
                 _ => return Err(GddArchiveError::UnsupportedCanvasArtworkTransform),
             }
         }
@@ -13183,13 +13156,13 @@ impl InspectedGddV1 {
                         CanvasArtworkTransformEffect::Set(transform) => {
                             inputs.transform_set(transform, TransformIn::Local, false);
                         }
-                        CanvasArtworkTransformEffect::Reflect {
+                        CanvasArtworkTransformEffect::Change {
                             transform,
-                            scope,
+                            transform_in,
                             parent,
                         } => inputs.transform_change_with_parent(
                             transform,
-                            TransformIn::Scope { scope },
+                            transform_in,
                             parent,
                             false,
                         ),
@@ -16501,6 +16474,15 @@ fn plan_document_layer_command(
     message: graphite_editor::messages::prelude::DocumentMessage,
     commands: &mut VecDeque<graphite_editor::messages::prelude::Message>,
 ) {
+    plan_document_layer_command_with_input(document, message, &Default::default(), commands);
+}
+
+fn plan_document_layer_command_with_input(
+    document: &mut DocumentMessageHandler,
+    message: DocumentMessage,
+    input: &InputPreprocessorMessageHandler,
+    commands: &mut VecDeque<Message>,
+) {
     use graphite_editor::{
         messages::{prelude::*, tool::utility_types::ToolType},
         node_graph_executor::NodeGraphExecutor,
@@ -16511,7 +16493,7 @@ fn plan_document_layer_command(
         commands,
         DocumentMessageContext {
             document_id: DocumentId(0),
-            ipp: &Default::default(),
+            ipp: input,
             executor: &mut NodeGraphExecutor::default(),
             current_tool: &ToolType::Select,
             preferences: &Default::default(),

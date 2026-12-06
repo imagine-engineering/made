@@ -24,22 +24,22 @@ use graphics_core::formats::{
     gdd::{
         ArchiveFormat, GddArchiveBudget, GddArchiveError, GddArtboardCanvasLayer,
         GddArtboardCanvasPick, GddArtboardGeometry, GddArtworkFill, GddArtworkFont,
-        GddArtworkTextLayout, GddCanvasArtworkHit, GddCanvasArtworkTransform, GddCanvasBrushTarget,
-        GddCanvasDrawnPathLayer, GddCanvasPathAnchor, GddCanvasPathDeleteMode,
-        GddCanvasPathDrawingEdit, GddCanvasPathDrawingGesture, GddCanvasPathDrawingTool,
-        GddCanvasPathEdit, GddCanvasPathHandle, GddCanvasPathHandleEdit,
-        GddCanvasPathHandleModifiers, GddCanvasPathPointer, GddCanvasPathTransformStart,
-        GddCanvasRenderTarget, GddCanvasToolReadyStatus, GddCanvasWorkingColorAction,
-        GddCombineVec2Input, GddDocumentCanvasOutput, GddEllipseAxis, GddExportContent,
-        GddGraphGeometry, GddGraphInputPort, GddGraphInspection, GddGraphLayerPreview,
-        GddGraphNetwork, GddGraphNode, GddGraphPortSource, GddHistoryDirection,
-        GddLayerBlendingChange, GddLayerGrouping, GddLayerOpacityKind, GddLayerOrder,
-        GddNoisePatternChoice, GddNumericGraphEvaluator, GddNumericImportKind, GddNumericValue,
-        GddPinnedNodeMove, GddRasterAdjustmentInput, GddRasterAdjustmentValue, GddRecoverySource,
-        GddRootLayer, GddRootLayerChange, GddSavedView, GddSplitVec2Input, ImportOrExport,
-        InspectedGddV1, StorageNodeId, canvas_tool_ready_status, change_canvas_working_colors,
-        create_gdd_folder, create_gdd_folder_from_image, inspect_gdd_folder_files,
-        open_gdd_archive,
+        GddArtworkTextLayout, GddCanvasArtworkHit, GddCanvasArtworkNudge,
+        GddCanvasArtworkTransform, GddCanvasBrushTarget, GddCanvasDrawnPathLayer,
+        GddCanvasPathAnchor, GddCanvasPathDeleteMode, GddCanvasPathDrawingEdit,
+        GddCanvasPathDrawingGesture, GddCanvasPathDrawingTool, GddCanvasPathEdit,
+        GddCanvasPathHandle, GddCanvasPathHandleEdit, GddCanvasPathHandleModifiers,
+        GddCanvasPathPointer, GddCanvasPathTransformStart, GddCanvasRenderTarget,
+        GddCanvasToolReadyStatus, GddCanvasWorkingColorAction, GddCombineVec2Input,
+        GddDocumentCanvasOutput, GddEllipseAxis, GddExportContent, GddGraphGeometry,
+        GddGraphInputPort, GddGraphInspection, GddGraphLayerPreview, GddGraphNetwork, GddGraphNode,
+        GddGraphPortSource, GddHistoryDirection, GddLayerBlendingChange, GddLayerGrouping,
+        GddLayerOpacityKind, GddLayerOrder, GddNoisePatternChoice, GddNumericGraphEvaluator,
+        GddNumericImportKind, GddNumericValue, GddPinnedNodeMove, GddRasterAdjustmentInput,
+        GddRasterAdjustmentValue, GddRecoverySource, GddRootLayer, GddRootLayerChange,
+        GddSavedView, GddSplitVec2Input, ImportOrExport, InspectedGddV1, StorageNodeId,
+        canvas_tool_ready_status, change_canvas_working_colors, create_gdd_folder,
+        create_gdd_folder_from_image, inspect_gdd_folder_files, open_gdd_archive,
     },
     legacy::{LegacyDocumentSchema, PreservedLegacyDocument, inspect_legacy_document},
 };
@@ -104,7 +104,8 @@ use crate::graph::{
 };
 use crate::node_catalog::{CatalogNodeInsert, NodeCatalog};
 use crate::tools::{
-    CanvasArtworkTransformForm, CanvasPathMotion, CanvasPathPreview, CanvasPathTarget,
+    CanvasArtworkMenuTarget, CanvasArtworkNudgeForm, CanvasArtworkTransformForm, CanvasPathMotion,
+    CanvasPathPreview, CanvasPathTarget,
 };
 
 actions!(
@@ -1176,8 +1177,9 @@ struct SavedSceneCanvas {
     spline_weight: Option<f64>,
     drawing_weight_form: Option<SavedDrawingWeightForm>,
     artwork_transform: Option<CanvasArtworkTransformForm>,
+    artwork_nudge: Option<CanvasArtworkNudgeForm>,
     artwork_transform_pivot: ReferencePoint,
-    artwork_flip_menu: ui::RightClickMenuHandle<ContextMenu>,
+    artwork_menu: ui::RightClickMenuHandle<ContextMenu>,
     artboard_draw: Option<SavedSceneArtboardDraw>,
     artboard_drag: Option<SavedSceneArtboardDrag>,
     artboard_view: Option<SavedSceneArtboardView>,
@@ -1682,6 +1684,7 @@ impl SavedSceneCanvas {
         self.path_tool = None;
         self.drawing_weight_form = None;
         self.artwork_transform = None;
+        self.artwork_nudge = None;
         self.fill_armed = false;
         self.ready_tool_status = None;
         self.eyedropper_armed = false;
@@ -1797,14 +1800,12 @@ enum SavedArtboardStackEdit {
     Wrap { place_at_origin: bool },
 }
 
-fn canvas_nudge_delta(event: &gpui::KeyDownEvent) -> Option<DVec2> {
+fn canvas_nudge_delta(key: &str, modifiers: gpui::Modifiers) -> Option<DVec2> {
     use graphite_editor::consts::{BIG_NUDGE_AMOUNT, NUDGE_AMOUNT};
-
-    let modifiers = event.keystroke.modifiers;
     if modifiers.alt || modifiers.control || modifiers.platform || modifiers.function {
         return None;
     }
-    let direction = match event.keystroke.key.as_str() {
+    let direction = match key {
         "left" => -DVec2::X,
         "right" => DVec2::X,
         "up" => -DVec2::Y,
@@ -3012,8 +3013,9 @@ impl GraphiteDocumentItem {
             spline_weight: None,
             drawing_weight_form: None,
             artwork_transform: None,
+            artwork_nudge: None,
             artwork_transform_pivot: ReferencePoint::Center,
-            artwork_flip_menu: ui::RightClickMenuHandle::default(),
+            artwork_menu: ui::RightClickMenuHandle::default(),
             artboard_draw: None,
             artboard_drag: None,
             artboard_view: None,
@@ -7031,7 +7033,7 @@ impl GraphiteDocumentItem {
         selection
     }
 
-    fn scene_artwork_flip_menu(
+    fn scene_artwork_menu(
         item: &WeakEntity<Self>,
         window: &mut Window,
         cx: &mut App,
@@ -7039,89 +7041,228 @@ impl GraphiteDocumentItem {
         let entity = item.upgrade()?;
         let this = entity.read(cx);
         let (_, document) = this.scene_vector_document(cx)?;
-        let canvas = this
-            .scene_canvas
-            .as_ref()
-            .filter(|canvas| canvas.select_tool_active() && canvas.artwork_transform.is_none())?;
+        let canvas = this.scene_canvas.as_ref().filter(|canvas| {
+            canvas.select_tool_active()
+                && canvas.artwork_transform.is_none()
+                && canvas.artwork_nudge.is_none()
+        })?;
         let selection = this.scene_selected_artwork(canvas, document);
         if selection.is_empty() {
             return None;
         }
-        let instance = canvas.instance.clone();
-        let revision = canvas.revision.clone();
-        let selection: Arc<[_]> = selection.iter().map(GddGraphNode::storage_id).collect();
+        let target = CanvasArtworkMenuTarget {
+            instance: canvas.instance.clone(),
+            revision: canvas.revision.clone(),
+            selection: selection.iter().map(GddGraphNode::storage_id).collect(),
+        };
         Some(ContextMenu::build(window, cx, |mut menu, _, _| {
             for (label, axis) in [
                 ("Flip Horizontal", FlipAxis::X),
                 ("Flip Vertical", FlipAxis::Y),
             ] {
                 let item = item.clone();
-                let instance = instance.clone();
-                let revision = revision.clone();
-                let selection = selection.clone();
+                let target = target.clone();
                 menu = menu.entry(label, None, move |window, cx| {
                     if let Err(error) = item.update(cx, |item, cx| {
-                        item.flip_scene_artwork(&instance, &revision, &selection, axis, window, cx);
+                        item.flip_scene_artwork(&target, axis, window, cx);
                     }) {
                         log::debug!("Graphite Canvas closed before flipping artwork: {error:#}");
                     }
                 });
             }
-            menu
+            let item = item.clone();
+            menu.entry("Nudge Position", None, move |window, cx| {
+                if let Err(error) = item.update(cx, |item, cx| {
+                    item.begin_scene_artwork_nudge(target.clone(), window, cx);
+                }) {
+                    log::debug!("Graphite Canvas closed before opening the nudge form: {error:#}");
+                }
+            })
         }))
+    }
+
+    fn scene_artwork_menu_selection<'a>(
+        &'a self,
+        target: &CanvasArtworkMenuTarget,
+        cx: &'a App,
+    ) -> Option<(
+        &'a Arc<InspectedGddV1>,
+        &'a DocumentMessageHandler,
+        Vec<GddGraphNode>,
+    )> {
+        let (archive, document) = self.scene_vector_document(cx)?;
+        let canvas = self.scene_canvas.as_ref().filter(|canvas| {
+            canvas.select_tool_active()
+                && Arc::ptr_eq(&canvas.instance, &target.instance)
+                && Arc::ptr_eq(&canvas.revision, &target.revision)
+        })?;
+        let selection = self.scene_selected_artwork(canvas, document);
+        selection
+            .iter()
+            .map(GddGraphNode::storage_id)
+            .eq(target.selection.iter().copied())
+            .then_some((archive, document, selection))
+    }
+
+    fn report_changed_artwork_selection(&mut self, cx: &mut Context<Self>) {
+        self.copy_feedback = Some((
+            "The Canvas selection changed. Select the artwork and try again.".into(),
+            Color::Error,
+        ));
+        cx.notify();
     }
 
     fn flip_scene_artwork(
         &mut self,
-        instance: &Arc<()>,
-        revision: &Arc<()>,
-        selected_ids: &[StorageNodeId],
+        target: &CanvasArtworkMenuTarget,
         axis: FlipAxis,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let current = self
-            .scene_vector_document(cx)
-            .and_then(|(archive, document)| {
-                let canvas = self.scene_canvas.as_ref().filter(|canvas| {
-                    canvas.select_tool_active()
-                        && Arc::ptr_eq(&canvas.instance, instance)
-                        && Arc::ptr_eq(&canvas.revision, revision)
-                })?;
-                let selection = self.scene_selected_artwork(canvas, document);
-                selection
-                    .iter()
-                    .map(GddGraphNode::storage_id)
-                    .eq(selected_ids.iter().copied())
-                    .then(|| {
-                        (
-                            archive.clone(),
-                            archive.prepare_canvas_artwork_flip(document, &selection, axis),
-                        )
-                    })
-            });
-        let Some((archive, edit)) = current else {
-            self.copy_feedback = Some((
-                "The Canvas selection changed. Select the artwork and try again.".into(),
-                Color::Error,
-            ));
-            cx.notify();
+        let Some((archive, document, selection)) = self.scene_artwork_menu_selection(target, cx)
+        else {
+            self.report_changed_artwork_selection(cx);
             return;
         };
-        match edit {
-            Ok(edit) => self.stage_working_layer_snapshot(
-                revision.clone(),
-                async move {
-                    archive
-                        .transform_canvas_artwork_in_copy(edit, ARCHIVE_BUDGET)
-                        .await
-                },
-                window,
-                cx,
-            ),
+        match archive.prepare_canvas_artwork_flip(document, &selection, axis) {
+            Ok(edit) => {
+                let archive = archive.clone();
+                self.stage_working_layer_snapshot(
+                    target.revision.clone(),
+                    async move {
+                        archive
+                            .transform_canvas_artwork_in_copy(edit, ARCHIVE_BUDGET)
+                            .await
+                    },
+                    window,
+                    cx,
+                );
+            }
             Err(error) => {
                 self.copy_feedback = Some((error.to_string().into(), Color::Error));
                 cx.notify();
+            }
+        }
+    }
+
+    fn begin_scene_artwork_nudge(
+        &mut self,
+        target: CanvasArtworkMenuTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.scene_artwork_menu_selection(&target, cx).is_none() {
+            self.report_changed_artwork_selection(cx);
+            return;
+        }
+        let mut coordinate = || {
+            cx.new(|cx| {
+                let mut editor = Editor::single_line(window, cx);
+                editor.set_text("0", window, cx);
+                editor
+            })
+        };
+        let x = coordinate();
+        let y = coordinate();
+        x.focus_handle(cx).focus(window, cx);
+        if let Some(canvas) = &mut self.scene_canvas {
+            canvas.artwork_nudge = Some(CanvasArtworkNudgeForm {
+                target,
+                x,
+                y,
+                error: None,
+            });
+        }
+        self.copy_feedback = None;
+        cx.notify();
+    }
+
+    fn close_scene_artwork_nudge(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self
+            .scene_canvas
+            .as_mut()
+            .and_then(|canvas| canvas.artwork_nudge.take())
+            .is_none()
+        {
+            return false;
+        }
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+        true
+    }
+
+    fn apply_scene_artwork_nudge(
+        &mut self,
+        input: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(form) = self
+            .scene_canvas
+            .as_ref()
+            .and_then(|canvas| canvas.artwork_nudge.as_ref())
+            .filter(|form| form.x.entity_id() == input)
+        else {
+            return;
+        };
+        let Some((archive, document, selection)) =
+            self.scene_artwork_menu_selection(&form.target, cx)
+        else {
+            self.close_scene_artwork_nudge(window, cx);
+            self.report_changed_artwork_selection(cx);
+            return;
+        };
+        let Some(navigation) = self
+            .scene_canvas
+            .as_ref()
+            .and_then(|canvas| canvas.navigation)
+        else {
+            return;
+        };
+        let parse = |input: &Entity<Editor>| {
+            input
+                .read(cx)
+                .text(cx)
+                .trim()
+                .parse::<f64>()
+                .map_err(|_| GddArchiveError::InvalidCanvasArtworkNudge)
+        };
+        let prepared = parse(&form.x)
+            .and_then(|x| parse(&form.y).map(|y| DVec2::new(x, y)))
+            .and_then(|delta| {
+                archive.prepare_canvas_artwork_nudge(
+                    document,
+                    &selection,
+                    delta,
+                    navigation.camera.tilt(),
+                    GddCanvasArtworkNudge::Translate,
+                )
+            });
+        match prepared {
+            Ok(edit) => {
+                let archive = archive.clone();
+                let revision = form.target.revision.clone();
+                self.close_scene_artwork_nudge(window, cx);
+                self.stage_working_layer_snapshot(
+                    revision,
+                    async move {
+                        archive
+                            .transform_canvas_artwork_in_copy(edit, ARCHIVE_BUDGET)
+                            .await
+                    },
+                    window,
+                    cx,
+                );
+            }
+            Err(error) => {
+                if let Some(form) = self
+                    .scene_canvas
+                    .as_mut()
+                    .and_then(|canvas| canvas.artwork_nudge.as_mut())
+                {
+                    form.error = Some(error.to_string().into());
+                    cx.notify();
+                }
             }
         }
     }
@@ -7146,7 +7287,7 @@ impl GraphiteDocumentItem {
         let Some(canvas) = self
             .scene_canvas
             .as_ref()
-            .filter(|canvas| canvas.select_tool_active())
+            .filter(|canvas| canvas.select_tool_active() && canvas.artwork_nudge.is_none())
         else {
             return false;
         };
@@ -7288,17 +7429,26 @@ impl GraphiteDocumentItem {
         if !self.focus_handle.is_focused(window) || self.copy_task.is_some() {
             return false;
         }
-        let Some(delta) = canvas_nudge_delta(event) else {
+        let mut modifiers = event.keystroke.modifiers;
+        let mode = if modifiers.alt {
+            let opposite_edge = modifiers.control;
+            modifiers.alt = false;
+            modifiers.control = false;
+            GddCanvasArtworkNudge::Resize { opposite_edge }
+        } else {
+            GddCanvasArtworkNudge::Translate
+        };
+        let Some(delta) = canvas_nudge_delta(&event.keystroke.key, modifiers) else {
             return false;
         };
-        let Some((_, document)) = self.scene_vector_document(cx) else {
+        let Some((archive, document)) = self.scene_vector_document(cx) else {
             return false;
         };
-        let Some(canvas) = self
-            .scene_canvas
-            .as_ref()
-            .filter(|canvas| canvas.select_tool_active())
-        else {
+        let Some(canvas) = self.scene_canvas.as_ref().filter(|canvas| {
+            canvas.select_tool_active()
+                && canvas.artwork_nudge.is_none()
+                && canvas.artwork_transform.is_none()
+        }) else {
             return false;
         };
         let Some(navigation) = canvas.navigation else {
@@ -7308,25 +7458,31 @@ impl GraphiteDocumentItem {
         if selection.is_empty() {
             return false;
         }
-        let revision = canvas.revision.clone();
-        let Some(snapshot) = self.model.read(cx).gdd_contents().cloned() else {
-            return false;
-        };
-        self.stage_working_layer_snapshot(
-            revision,
-            async move {
-                snapshot
-                    .nudge_canvas_artwork_in_copy(
-                        &selection,
-                        delta,
-                        navigation.camera.tilt(),
-                        ARCHIVE_BUDGET,
-                    )
-                    .await
-            },
-            window,
-            cx,
-        );
+        match archive.prepare_canvas_artwork_nudge(
+            document,
+            &selection,
+            delta,
+            navigation.camera.tilt(),
+            mode,
+        ) {
+            Ok(edit) => {
+                let archive = archive.clone();
+                self.stage_working_layer_snapshot(
+                    canvas.revision.clone(),
+                    async move {
+                        archive
+                            .transform_canvas_artwork_in_copy(edit, ARCHIVE_BUDGET)
+                            .await
+                    },
+                    window,
+                    cx,
+                );
+            }
+            Err(error) => {
+                self.copy_feedback = Some((error.to_string().into(), Color::Error));
+                cx.notify();
+            }
+        }
         true
     }
 
@@ -7339,7 +7495,8 @@ impl GraphiteDocumentItem {
         if !self.focus_handle.is_focused(window) {
             return false;
         }
-        let Some(delta) = canvas_nudge_delta(event) else {
+        let Some(delta) = canvas_nudge_delta(&event.keystroke.key, event.keystroke.modifiers)
+        else {
             return false;
         };
         let Some(tool) = self
@@ -8548,6 +8705,84 @@ impl GraphiteDocumentItem {
             })
     }
 
+    fn render_scene_artwork_nudge(
+        &self,
+        form: &CanvasArtworkNudgeForm,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let input = form.x.entity_id();
+        let coordinate = |label: &'static str, selector: &'static str, editor: &Entity<Editor>| {
+            h_flex()
+                .gap_2()
+                .child(Label::new(label).size(LabelSize::Small))
+                .child(
+                    div()
+                        .id(label)
+                        .debug_selector(move || selector.into())
+                        .aria_label(label)
+                        .flex_1()
+                        .min_w_0()
+                        .px_1()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(cx.theme().colors().border)
+                        .bg(cx.theme().colors().editor_background)
+                        .child(editor.clone()),
+                )
+        };
+        let x = coordinate("X offset", "GRAPHITE-GDD-NUDGE-X", &form.x);
+        let y = coordinate("Y offset", "GRAPHITE-GDD-NUDGE-Y", &form.y);
+        v_flex()
+            .id("graphite-artwork-nudge")
+            .occlude()
+            .absolute()
+            .bottom_12()
+            .left_3()
+            .w(px(214.))
+            .max_w_full()
+            .p_2()
+            .gap_2()
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().colors().border)
+            .bg(cx.theme().colors().surface_background)
+            .capture_action(
+                cx.listener(|item, _: &editor::actions::Cancel, window, cx| {
+                    if item.close_scene_artwork_nudge(window, cx) {
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+            .on_key_down(
+                cx.listener(move |item, event: &gpui::KeyDownEvent, window, cx| {
+                    if event.keystroke.modifiers != gpui::Modifiers::default() {
+                        return;
+                    }
+                    match event.keystroke.key.as_str() {
+                        "enter" => {
+                            item.apply_scene_artwork_nudge(input, window, cx);
+                            cx.stop_propagation();
+                        }
+                        "escape" => {
+                            item.close_scene_artwork_nudge(window, cx);
+                            cx.stop_propagation();
+                        }
+                        _ => {}
+                    }
+                }),
+            )
+            .child(x)
+            .child(y)
+            .child(
+                Button::new("graphite-artwork-nudge-apply", "Nudge").on_click(cx.listener(
+                    move |item, _, window, cx| item.apply_scene_artwork_nudge(input, window, cx),
+                )),
+            )
+            .when_some(form.error.clone(), |view, error| {
+                view.child(Label::new(error).color(Color::Error))
+            })
+    }
+
     fn render_scene_artwork_transform(
         &self,
         form: &CanvasArtworkTransformForm,
@@ -8850,9 +9085,9 @@ impl GraphiteDocumentItem {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let item = cx.entity().downgrade();
-        let flip_menu = canvas.artwork_flip_menu.clone();
-        let open_flip_menu = flip_menu.clone();
-        let flip_menu_item = item.clone();
+        let artwork_menu = canvas.artwork_menu.clone();
+        let open_artwork_menu = artwork_menu.clone();
+        let artwork_menu_item = item.clone();
         let instance = canvas.instance.clone();
         let scroll_instance = instance.clone();
         let pan_instance = instance.clone();
@@ -9440,7 +9675,7 @@ canvas.resize_armed = !canvas.resize_armed;
                     .aria_label("Graphite Document Canvas")
                     .debug_selector(|| "GRAPHITE-GDD-DOCUMENT-CANVAS".into())
                     .on_mouse_down(gpui::MouseButton::Right, move |event, window, cx| {
-                        if open_flip_menu.show_at(event.position, window, cx) {
+                        if open_artwork_menu.show_at(event.position, window, cx) {
                             cx.stop_propagation();
                         }
                     })
@@ -9703,10 +9938,10 @@ canvas.resize_armed = !canvas.resize_armed;
                     )
 
                     .child(
-                        ui::right_click_menu("graphite-canvas-artwork-flip-menu")
+                        ui::right_click_menu("graphite-canvas-artwork-menu")
                             .open_on_right_click(false)
-                            .with_handle(flip_menu)
-                            .maybe_menu(move |window, cx| Self::scene_artwork_flip_menu(&flip_menu_item, window, cx))
+                            .with_handle(artwork_menu)
+                            .maybe_menu(move |window, cx| Self::scene_artwork_menu(&artwork_menu_item, window, cx))
                             .trigger(|_, _, _| div().absolute()),
                     )
                     .when_some(eyedropper_preview, |pane, preview| pane.child(preview))
@@ -9871,6 +10106,7 @@ canvas.resize_armed = !canvas.resize_armed;
                 )
             })
             .children(canvas.fill_colors_form.as_ref().map(|form| self.render_scene_fill_colors(form, cx)))
+            .children(canvas.artwork_nudge.as_ref().map(|form| self.render_scene_artwork_nudge(form, cx)))
             .children(position_form.map(|form| self.render_scene_path_position(form, cx)))
     }
 
@@ -46095,6 +46331,233 @@ mod tests {
             original_vector.segment_domain.handles(),
             vector.segment_domain.handles()
         );
+        assert_eq!(
+            filesystem.load_bytes(&source).await.expect("original ZIP"),
+            original.as_ref()
+        );
+    }
+
+    #[gpui::test]
+    async fn at_gra_xform_006_2_workspace_nudges_artwork_by_requested_offsets(
+        cx: &mut TestAppContext,
+    ) {
+        verify_native_artwork_nudge_modes(cx, false).await;
+    }
+
+    #[gpui::test]
+    async fn at_gra_xform_007_2_workspace_resizes_artwork_with_nudge_modifiers(
+        cx: &mut TestAppContext,
+    ) {
+        verify_native_artwork_nudge_modes(cx, true).await;
+    }
+
+    async fn verify_native_artwork_nudge_modes(cx: &mut TestAppContext, resize: bool) {
+        use graphite_document_graph_storage::NodeMetadataSource;
+        use graphite_editor::messages::portfolio::document::utility_types::network_interface::storage_metadata::StorageMetadataView;
+
+        let SavedVectorFixture {
+            original,
+            origin,
+            rectangle_to_artboard,
+            ..
+        } = saved_vector_fixture_with_full_path(None, None, false).await;
+        let (workspace, window) = native_workspace(cx).await;
+        window.simulate_resize(gpui::size(px(1400.), px(1050.)));
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let source = PathBuf::from("/project/nudge-modes.gdd.zip");
+        filesystem
+            .write(&source, &original)
+            .await
+            .expect("source ZIP");
+        let item = workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(source.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open F-VECTOR")
+            .downcast::<GraphiteDocumentItem>()
+            .expect("Graphite document");
+        paint(window);
+        click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+        click(window, "GRAPHITE-GDD-CANVAS-SELECT-TOOL");
+        window.simulate_keystrokes("alt-right");
+        window.run_until_parked();
+        item.read_with(window, |item, cx| assert!(!item.is_dirty(cx)));
+        click(window, "GRAPHITE-GDD-CANVAS-BACK");
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+        click(window, "GRAPHITE-GDD-CANVAS-SELECT-TOOL");
+
+        let pane = window
+            .debug_bounds("GRAPHITE-GDD-DOCUMENT-CANVAS")
+            .expect("Canvas");
+        let center = origin + rectangle_to_artboard.transform_point2(DVec2::ZERO);
+        let (position, layer, target, navigation, mode) = item.read_with(window, |item, cx| {
+            let canvas = item.scene_canvas.as_ref().expect("Canvas");
+            let target = canvas.target.expect("viewport");
+            let navigation = canvas.navigation.expect("camera");
+            let local = navigation
+                .document_to_pane(target.logical_size())
+                .transform_point2(center);
+            let archive = item.model.read(cx).gdd_contents().expect("working archive");
+            let hit = archive
+                .hit_test_canvas_artwork(
+                    canvas
+                        .snapping_document
+                        .as_deref()
+                        .expect("source document"),
+                    local,
+                )
+                .expect("selected artwork");
+            (
+                pane.origin + gpui::point(px(local.x as f32), px(local.y as f32)),
+                *hit.layer_path().last().expect("saved layer identity"),
+                target,
+                navigation,
+                item.canvas_render_mode.clone(),
+            )
+        });
+        let inspect = |document: &DocumentMessageHandler| {
+            let interface = &document.network_interface;
+            let storage = StorageMetadataView::new(interface);
+            let metadata = document.metadata();
+            let layer = metadata
+                .all_layers()
+                .find(|candidate| storage.storage_node_id(&[], candidate.to_node()) == Some(layer))
+                .expect("same document layer");
+            (
+                metadata
+                    .bounding_box_document(layer)
+                    .expect("editable artwork bounds"),
+                metadata.downstream_transform_to_document(layer),
+            )
+        };
+        let current = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, _| {
+                let canvas = item.scene_canvas.as_ref().expect("Canvas");
+                assert_eq!(canvas.navigation.expect("camera").camera, navigation.camera);
+                inspect(
+                    canvas
+                        .snapping_document
+                        .as_deref()
+                        .expect("source document"),
+                )
+            })
+        };
+        let compare = |actual: [DVec2; 2], expected: [DVec2; 2]| {
+            for (actual, expected) in actual.into_iter().zip(expected) {
+                assert!(
+                    actual.abs_diff_eq(expected, 1e-6),
+                    "expected {expected:?}, got {actual:?}"
+                );
+            }
+        };
+        let (before, downstream) = current(window);
+        click_graph_point(
+            window,
+            position,
+            gpui::MouseButton::Left,
+            Default::default(),
+        );
+        let (previous, expected) = if resize {
+            assert!(navigation.camera.tilt().abs() < 1e-6);
+            window.simulate_keystrokes("alt-right");
+            window.run_until_parked();
+            paint(window);
+            let first = [before[0], before[1] + DVec2::X];
+            compare(current(window).0, first);
+
+            window.simulate_keystrokes("ctrl-alt-left");
+            window.run_until_parked();
+            paint(window);
+            (first, [before[0] - DVec2::X, first[1]])
+        } else {
+            let open_nudge = |window: &mut gpui::VisualTestContext| {
+                click_graph_point(
+                    window,
+                    position,
+                    gpui::MouseButton::Right,
+                    Default::default(),
+                );
+                paint(window);
+                click(window, "MENU_ITEM-Nudge Position");
+            };
+            open_nudge(window);
+            window.simulate_keystrokes("enter");
+            window.run_until_parked();
+            item.read_with(window, |item, cx| {
+                assert!(!item.is_dirty(cx));
+                assert!(
+                    item.scene_canvas
+                        .as_ref()
+                        .and_then(|canvas| canvas.artwork_nudge.as_ref())
+                        .is_some_and(|form| form.error.is_some())
+                );
+            });
+            window.simulate_keystrokes("escape");
+            paint(window);
+            assert!(window.debug_bounds("GRAPHITE-GDD-NUDGE-X").is_none());
+            compare(current(window).0, before);
+
+            open_nudge(window);
+            for (selector, number) in [
+                ("GRAPHITE-GDD-NUDGE-X", "13.25"),
+                ("GRAPHITE-GDD-NUDGE-Y", "-7.5"),
+            ] {
+                click(window, selector);
+                window.dispatch_action(editor::actions::SelectAll);
+                window.simulate_input(number);
+            }
+            window.simulate_keystrokes("enter");
+            window.run_until_parked();
+            paint(window);
+            let delta = downstream.transform_vector2(
+                DVec2::from_angle(-navigation.camera.tilt()).rotate(DVec2::new(13.25, -7.5)),
+            );
+            (before, before.map(|point| point + delta))
+        };
+
+        compare(current(window).0, expected);
+        window.dispatch_action(editor::actions::Undo);
+        window.run_until_parked();
+        paint(window);
+        compare(current(window).0, previous);
+        if resize {
+            window.dispatch_action(editor::actions::Undo);
+            window.run_until_parked();
+            paint(window);
+            compare(current(window).0, before);
+            window.dispatch_action(editor::actions::Redo);
+            window.run_until_parked();
+            paint(window);
+            compare(current(window).0, previous);
+        }
+        window.dispatch_action(editor::actions::Redo);
+        window.run_until_parked();
+        paint(window);
+        compare(current(window).0, expected);
+
+        click(window, "GRAPHITE-GDD-CANVAS-BACK");
+        click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+        let destination = PathBuf::from("/project/nudge-working.gdd");
+        window.simulate_new_path_selection(|_| Some(destination.clone()));
+        window.run_until_parked();
+        let reopened = read_graphite_folder(filesystem.as_ref(), &destination)
+            .await
+            .expect("reopen nudged artwork");
+        let output = reopened
+            .render_document_canvas(mode.target(target), Some(navigation.camera))
+            .await
+            .expect("reopen Canvas");
+        let (actual, _) = inspect(
+            output
+                .snapping_document
+                .as_deref()
+                .expect("saved source document"),
+        );
+        compare(actual, expected);
         assert_eq!(
             filesystem.load_bytes(&source).await.expect("original ZIP"),
             original.as_ref()
