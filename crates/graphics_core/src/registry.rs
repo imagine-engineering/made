@@ -2122,6 +2122,56 @@ mod tests {
     }
 
     #[test]
+    fn at_gra_node_066_1_resolves_the_pinned_gradient_form_profiles() {
+        use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::resolve_proto_node_type;
+        use graphite_math_nodes::gradient_form;
+        use graphite_std::vector_types::{Gradient, GradientForm};
+
+        let identifier = gradient_form::IDENTIFIER;
+        let registered = registered_node(identifier.as_str()).expect("pinned Gradient Form");
+        assert_eq!(registered.metadata.display_name, "Gradient Form");
+        assert_eq!(registered.metadata.category, "Gradient");
+        assert!(registered.metadata.context_features.is_empty());
+        assert_eq!(registered.metadata.fields.len(), 2);
+        assert_eq!(
+            registered.metadata.fields[gradient_form::GradientFormInput::INDEX].name,
+            "Gradient Form"
+        );
+        assert_eq!(
+            registered.signatures.len(),
+            2,
+            "{:?}",
+            registered.signatures
+        );
+        for signature in [
+            ranked_signature(
+                [item!(Gradient), item!(GradientForm)],
+                concrete!(Item<Gradient>),
+            ),
+            ranked_signature(
+                [list!(Gradient), list!(GradientForm)],
+                concrete!(List<Gradient>),
+            ),
+        ] {
+            assert!(
+                registered.signatures.contains(&signature),
+                "{:?}",
+                registered.signatures
+            );
+        }
+        let definition =
+            resolve_proto_node_type(identifier.clone()).expect("pinned Gradient Form template");
+        assert_eq!(
+            definition.node_template.implementation,
+            NodeTemplateImplementation::ProtoNode(identifier)
+        );
+        assert_eq!(
+            definition.node_template.inputs[gradient_form::GradientFormInput::INDEX],
+            NodeInput::value(TaggedValue::GradientForm(GradientForm::Linear), false)
+        );
+    }
+
+    #[test]
     fn at_gra_node_212_1_resolves_the_pinned_gradient_value_profiles() {
         use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::resolve_proto_node_type;
         use graphite_math_nodes::gradient_value;

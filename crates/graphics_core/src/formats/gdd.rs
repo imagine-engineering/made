@@ -2774,6 +2774,7 @@ enum SavedGraphicProfile {
     Rectangle,
     ColorValue,
     GradientValue,
+    GradientForm,
     Image,
     EmptyImage,
     Mandelbrot,
@@ -18605,6 +18606,23 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
                 SavedGraphicProfile::GradientValue,
             )
         }
+        DocumentNodeImplementation::ProtoNode(identifier)
+            if identifier == &graphite_math_nodes::gradient_form::IDENTIFIER =>
+        {
+            let [gradient, form] = node.inputs.as_slice() else {
+                return None;
+            };
+            if !output_wire(gradient)
+                || !matches!(form.as_value(), Some(TaggedValue::GradientForm(_)))
+            {
+                return None;
+            }
+            (
+                resolve_proto_node_type(graphite_math_nodes::gradient_form::IDENTIFIER)?,
+                node.inputs.iter().enumerate().collect(),
+                SavedGraphicProfile::GradientForm,
+            )
+        }
         DocumentNodeImplementation::Network(_) => {
             let mut replacements = node
                 .inputs
@@ -28129,6 +28147,78 @@ mod tests {
                 original.folder_files().expect("source after rendering"),
                 files
             );
+        });
+    }
+
+    #[test]
+    fn at_gra_node_066_2_applies_the_saved_gradient_form_to_the_pinned_ramp() {
+        use graphite_core_types::color::SRGBA8;
+        use graphite_math_nodes::{gradient_form, gradient_value};
+
+        futures::executor::block_on(async {
+            let value = resolve_proto_node_type(gradient_value::IDENTIFIER)
+                .expect("pinned Gradient Value")
+                .default_node_template()
+                .into_parts()
+                .0;
+            for (form, tag) in [
+                (GradientForm::Linear, "<linearGradient"),
+                (GradientForm::Radial, "<radialGradient"),
+            ] {
+                let operator = resolve_proto_node_type(gradient_form::IDENTIFIER)
+                    .expect("pinned Gradient Form")
+                    .node_template_input_override([
+                        Some(NodeInput::node(NodeId(4), 0)),
+                        Some(NodeInput::value(TaggedValue::GradientForm(form), false)),
+                    ])
+                    .into_parts()
+                    .0;
+                let archive =
+                    saved_paint_value_artboard(operator, [(NodeId(4), value.clone())]).await;
+                let files = archive.folder_files().expect("source folder files");
+                let runtime = archive.runtime_graph().await.expect("typed saved graph");
+                let form_node = runtime.network.nodes.values().find(|node| {
+                    matches!(&node.implementation, DocumentNodeImplementation::ProtoNode(id) if id == &gradient_form::IDENTIFIER)
+                }).expect("pinned Gradient Form identity");
+                assert_eq!(
+                    form_node
+                        .input(gradient_form::GradientFormInput)
+                        .and_then(NodeInput::as_value),
+                    Some(&TaggedValue::GradientForm(form))
+                );
+                let source_node = form_node
+                    .inputs
+                    .first()
+                    .and_then(NodeInput::as_node)
+                    .and_then(|id| runtime.network.nodes.get(&id))
+                    .expect("original Gradient Value wire");
+                assert_eq!(source_node.inputs, value.inputs);
+                let mut invalid = form_node.clone();
+                invalid.inputs[gradient_form::GradientFormInput::INDEX] =
+                    NodeInput::value(TaggedValue::Bool(false), false);
+                assert!(checked_saved_graphic_node(&invalid).is_none());
+                let output = archive
+                    .render_document_canvas_svg(
+                        UVec2::splat(256),
+                        1.,
+                        None,
+                        path_monitor_viewport_budget(),
+                    )
+                    .await
+                    .expect("render gradient with saved form");
+                let RenderOutputType::Svg { svg, .. } = output.render.data else {
+                    panic!("native SVG gradient");
+                };
+                assert!(svg.contains(tag), "{svg}");
+                for color in [Color::BLACK, Color::WHITE] {
+                    let hex = SRGBA8::from(color).to_rgb_hex();
+                    assert!(svg.contains(&format!(r##"stop-color="#{hex}""##)), "{svg}");
+                }
+                assert_eq!(
+                    archive.folder_files().expect("source after rendering"),
+                    files
+                );
+            }
         });
     }
 
