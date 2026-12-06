@@ -335,7 +335,7 @@ fn val_native_e2e_001() -> Result<(), Box<dyn Error>> {
     smol::block_on(supervisor.execute(
         plan.prompt_id,
         cancellation_attempt,
-        serde_json::to_vec(&cancellation_plan)?,
+        cancellation_plan.encode_for_worker()?,
     ))?;
     let started = smol::block_on(supervisor.next_event(Duration::from_secs(5)))?;
     cases.insert(
@@ -412,7 +412,7 @@ fn execute_plan(
     smol::block_on(supervisor.execute(
         plan.prompt_id,
         attempt_id,
-        serde_json::to_vec(&worker_plan)?,
+        worker_plan.encode_for_worker()?,
     ))?;
     let (event, proposals) = smol::block_on(await_native_result_with_proposals(
         supervisor,

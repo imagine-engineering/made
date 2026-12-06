@@ -901,11 +901,8 @@ async fn run_initialized_worker_process(
                         }
                         match &envelope.message {
                             sim_types::WorkerMessage::Execute { plan } => {
-                                let worker_plan: NativeImageWorkerPlan =
-                                    serde_json::from_slice(plan).map_err(|error| {
-                                        anyhow::anyhow!("invalid native image worker plan: {error}")
-                                    })?;
-                                worker_plan.validate()?;
+                                let worker_plan =
+                                    NativeImageWorkerPlan::decode_from_worker_request(plan)?;
                                 validate_worker_plan_has_no_serialized_handles(&worker_plan)?;
                                 if let Some(provider_registry) = &worker_plan.provider_registry
                                     && !provider_registry_pin_is_available(

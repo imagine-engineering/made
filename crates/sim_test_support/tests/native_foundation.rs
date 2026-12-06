@@ -1372,7 +1372,7 @@ fn val_native_boundary_001() -> Result<(), Box<dyn Error>> {
     smol::block_on(native_supervisor.execute(
         native_prompt_id,
         AttemptId(Uuid::from_u128(1)),
-        serde_json::to_vec(&native_worker_plan)?,
+        native_worker_plan.encode_for_worker()?,
     ))?;
     let native_result = smol::block_on(async {
         let mut proposal_count = 0_usize;

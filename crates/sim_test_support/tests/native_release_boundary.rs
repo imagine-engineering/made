@@ -930,7 +930,7 @@ fn runtime_trace_cases() -> Result<BTreeMap<&'static str, bool>, Box<dyn Error>>
     smol::block_on(supervisor.execute(
         prompt_id,
         AttemptId(Uuid::from_u128(0x3304)),
-        serde_json::to_vec(&worker_plan)?,
+        worker_plan.encode_for_worker()?,
     ))?;
     let (terminal, proposals, lifecycle_messages, application_messages) = smol::block_on(async {
         let mut proposals = 0_usize;

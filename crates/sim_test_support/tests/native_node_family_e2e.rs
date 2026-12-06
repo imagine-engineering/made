@@ -3183,7 +3183,7 @@ fn generated_registry_frontend_compiler_and_worker_dispatch_share_one_path()
     smol::block_on(supervisor.execute(
         plan.prompt_id,
         AttemptId(Uuid::from_u128(0x3673)),
-        serde_json::to_vec(&worker_plan)?,
+        worker_plan.encode_for_worker()?,
     ))
     .map_err(|error| format!("generated registry worker dispatch: {error}"))?;
     let terminal = smol::block_on(await_terminal_worker_event(&supervisor))

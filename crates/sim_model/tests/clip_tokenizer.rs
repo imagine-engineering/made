@@ -46,7 +46,7 @@ const TOKENIZER_IMPLEMENTATION_CLOSURE: [(&str, &str); 7] = [
     ),
     (
         "crates/sim_runtime/src/native_execution_controller.rs",
-        "5351f9a3252bb89364ca9f529bbfd4c68e00c29be9c4107a4ac22253b5e8432a",
+        "45db4a07b875d169e8e2f9fb710b1cd25f8469d8e14d37ac1ba67fdf147ed260",
     ),
     (
         "crates/sim_test_support/src/native_diffusion_fixture.rs",

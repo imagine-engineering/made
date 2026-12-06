@@ -2276,6 +2276,15 @@ impl std::fmt::Debug for NativeExecutionRegistryBundle {
     }
 }
 
+const NATIVE_IMAGE_WORKER_PLAN_WIRE_VERSION: u8 = 1;
+
+#[derive(Serialize, Deserialize)]
+struct NativeImageWorkerPlanPayload {
+    version: u8,
+    plan_json: Vec<u8>,
+    input_assets: BTreeMap<String, Vec<u8>>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NativeImageWorkerPlan {
     pub plan: CompiledPlan,
@@ -2548,6 +2557,46 @@ fn literal_image_dimension(binding: &InputBinding) -> Option<u64> {
 }
 
 impl NativeImageWorkerPlan {
+    pub fn encode_for_worker(mut self) -> Result<Vec<u8>, NativeImageRuntimeError> {
+        self.validate()?;
+        let input_assets = std::mem::take(&mut self.input_assets);
+        // Compiled plans carry JSON values, while asset bytes must fit the binary frame budget.
+        let plan_json = serde_json::to_vec(&self)
+            .map_err(|error| NativeImageRuntimeError::Encoding(error.to_string()))?;
+        postcard::to_stdvec(&NativeImageWorkerPlanPayload {
+            version: NATIVE_IMAGE_WORKER_PLAN_WIRE_VERSION,
+            plan_json,
+            input_assets,
+        })
+        .map_err(|error| NativeImageRuntimeError::Encoding(error.to_string()))
+    }
+
+    pub fn decode_from_worker_request(frame: &[u8]) -> Result<Self, NativeImageRuntimeError> {
+        if frame.first() != Some(&NATIVE_IMAGE_WORKER_PLAN_WIRE_VERSION) {
+            return Err(NativeImageRuntimeError::Encoding(
+                "unsupported native image worker plan version".to_owned(),
+            ));
+        }
+        let (payload, trailing): (NativeImageWorkerPlanPayload, _) =
+            postcard::take_from_bytes(frame)
+                .map_err(|error| NativeImageRuntimeError::Encoding(error.to_string()))?;
+        if !trailing.is_empty() {
+            return Err(NativeImageRuntimeError::Encoding(
+                "native image worker plan has trailing bytes".to_owned(),
+            ));
+        }
+        let mut plan: Self = serde_json::from_slice(&payload.plan_json)
+            .map_err(|error| NativeImageRuntimeError::Encoding(error.to_string()))?;
+        if !plan.input_assets.is_empty() {
+            return Err(NativeImageRuntimeError::Encoding(
+                "native image worker plan contains assets outside its binary payload".to_owned(),
+            ));
+        }
+        plan.input_assets = payload.input_assets;
+        plan.validate()?;
+        Ok(plan)
+    }
+
     pub fn explicit_png_staging_bytes(&self) -> u64 {
         if !self.plan.output_nodes.iter().any(|node_id| {
             self.plan.nodes.get(node_id).is_some_and(|node| {
@@ -18049,8 +18098,7 @@ impl NativeControllerState {
                     .unwrap_or(0),
             )?
             .with_model_source_service(model_source_binding.clone())?;
-            let encoded = serde_json::to_vec(&worker_plan)
-                .map_err(|error| NativeImageRuntimeError::Encoding(error.to_string()))?;
+            let encoded = worker_plan.encode_for_worker()?;
             let lifecycle_epoch = Arc::new(());
             *self.provider_bridge_attempt.lock() = Some(NativeProviderWorkerBridgeActiveAttempt {
                 profile_id: lease.profile_id,
@@ -21408,6 +21456,56 @@ mod tests {
         assert_eq!(output.media_kind, OutputMediaKind::Video);
         assert_eq!(output.media_type, "video/webm");
         assert_eq!(output.name, "preview_00001_.webm");
+        Ok(())
+    }
+
+    #[test]
+    fn worker_input_asset_budget_fits_the_private_frame() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let registry = native_image_registry_projection()?;
+        let plan = PromptCompiler::new(&registry).compile(fixture_prompt())?;
+        let profile_id = ProfileId(Uuid::from_u128(0x1993));
+        let prompt_id = plan.prompt_id;
+        let input_assets = BTreeMap::from([(
+            "fixture.png".to_owned(),
+            vec![255; MAX_NATIVE_WORKER_INPUT_BYTES],
+        )]);
+        let worker_plan = NativeImageWorkerPlan::new(plan, input_assets, true, 0)?;
+        let message = sim_types::WorkerMessage::Execute {
+            plan: worker_plan.encode_for_worker()?,
+        };
+        let envelope = sim_types::WorkerEnvelope {
+            version: sim_types::WORKER_PROTOCOL_VERSION,
+            profile_id,
+            worker_id: WorkerId(Uuid::from_u128(0x1994)),
+            request_id: RequestId(Uuid::from_u128(0x1995)),
+            prompt_id: Some(prompt_id),
+            attempt_id: Some(AttemptId(Uuid::from_u128(0x1996))),
+            sequence: 1,
+            registry_version: NATIVE_IMAGE_REGISTRY_VERSION.to_owned(),
+            message,
+            extensions: BTreeMap::new(),
+        };
+
+        let frame = sim_types::encode_worker_frame(&envelope)?;
+        assert!(frame.len() <= sim_types::MAX_WORKER_FRAME_BYTES + 4);
+        let decoded = sim_types::decode_worker_frame(&frame)?;
+        let sim_types::WorkerMessage::Execute { plan } = decoded.message else {
+            return Err("worker input frame changed its message kind".into());
+        };
+        let round_trip = NativeImageWorkerPlan::decode_from_worker_request(&plan)?;
+        let bytes = round_trip
+            .input_assets
+            .get("fixture.png")
+            .ok_or("missing input asset")?;
+        assert_eq!(bytes.len(), MAX_NATIVE_WORKER_INPUT_BYTES);
+        assert!(bytes.iter().all(|byte| *byte == 255));
+        let mut trailing = plan;
+        trailing.push(0);
+        assert!(NativeImageWorkerPlan::decode_from_worker_request(&trailing).is_err());
+        *trailing.first_mut().ok_or("missing plan version")? =
+            NATIVE_IMAGE_WORKER_PLAN_WIRE_VERSION + 1;
+        assert!(NativeImageWorkerPlan::decode_from_worker_request(&trailing).is_err());
         Ok(())
     }
 
