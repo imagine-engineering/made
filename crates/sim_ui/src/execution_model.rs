@@ -1252,10 +1252,8 @@ impl ExecutionOutputOperationHandler for NativeOutputService {
                 let availability = ExecutionOutputAvailability::Removed {
                     reason: "removed from the native execution output record".to_owned(),
                 };
-                if !matches!(
-                    output.availability,
-                    ExecutionOutputAvailability::Ready { .. }
-                ) {
+                let ExecutionOutputAvailability::Ready { byte_length, .. } = &output.availability
+                else {
                     smol::block_on(presentation.apply_output_operation_durable(
                         profile_id,
                         attempt_id,
@@ -1265,12 +1263,31 @@ impl ExecutionOutputOperationHandler for NativeOutputService {
                     ))
                     .map_err(output_presentation_failure)?;
                     return Ok(availability);
-                }
+                };
+                let expected_sha256 = output
+                    .metadata
+                    .get("sha256")
+                    .map(|digest| {
+                        digest.as_str().ok_or_else(|| {
+                            ExecutionFailure::new(
+                                "native_output_remove_failed",
+                                "the recorded output digest is invalid",
+                            )
+                            .with_origin(ExecutionFailureOrigin::Filesystem)
+                        })
+                    })
+                    .transpose()?;
                 let prepared = self
                     .output_committer
                     .lock()
                     .map_err(output_committer_lock_failure)?
-                    .prepare_removal(&identity, &self.authorization, cancellation)
+                    .prepare_removal(
+                        &identity,
+                        *byte_length,
+                        expected_sha256,
+                        &self.authorization,
+                        cancellation,
+                    )
                     .map_err(output_filesystem_failure)?;
                 let operation_id = prepared.operation_id;
                 let commit_committer = self.output_committer.clone();

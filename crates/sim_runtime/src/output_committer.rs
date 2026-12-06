@@ -1225,6 +1225,8 @@ impl OutputCommitter {
     pub fn prepare_removal(
         &mut self,
         identity: &AssetIdentity,
+        expected_byte_size: u64,
+        expected_sha256: Option<&str>,
         capabilities: &AuthorizedCapabilities,
         cancellation: &CancellationToken,
     ) -> Result<PreparedOutputRemoval, OutputCommitError> {
@@ -1257,6 +1259,13 @@ impl OutputCommitter {
                 path: self.destination_path(identity)?,
             });
         };
+        if byte_size != expected_byte_size
+            || expected_sha256.is_some_and(|expected| expected != sha256)
+        {
+            return Err(OutputCommitError::IntegrityMismatch {
+                path: self.destination_path(identity)?,
+            });
+        }
         check_cancelled(cancellation)?;
         self.make_operation_capacity()?;
         let operation_id = Uuid::new_v4();
@@ -2323,8 +2332,13 @@ mod tests {
             &cancellation,
         )?;
         let destination = roots.test_resolve_existing(&prepared.identity)?;
-        let removal =
-            committer.prepare_removal(&prepared.identity, &capabilities, &cancellation)?;
+        let removal = committer.prepare_removal(
+            &prepared.identity,
+            prepared.byte_size,
+            Some(&prepared.sha256),
+            &capabilities,
+            &cancellation,
+        )?;
         assert!(!destination.exists());
         assert_eq!(committer.pending_removals().len(), 1);
         drop(committer);
@@ -2361,8 +2375,13 @@ mod tests {
             &capabilities,
             &cancellation,
         )?;
-        let removal =
-            committer.prepare_removal(&prepared.identity, &capabilities, &cancellation)?;
+        let removal = committer.prepare_removal(
+            &prepared.identity,
+            prepared.byte_size,
+            Some(&prepared.sha256),
+            &capabilities,
+            &cancellation,
+        )?;
         committer.commit_removal_and_register(
             removal.operation_id,
             &mut assets,
@@ -3056,8 +3075,13 @@ mod tests {
         let configured_output = configured.join(&prepared.identity.relative_path);
         assert_eq!(fs::read(&configured_output)?, b"anchored-output");
 
-        let removal =
-            committer.prepare_removal(&prepared.identity, &capabilities, &cancellation)?;
+        let removal = committer.prepare_removal(
+            &prepared.identity,
+            prepared.byte_size,
+            Some(&prepared.sha256),
+            &capabilities,
+            &cancellation,
+        )?;
         let removal_operation = committer
             .removal(removal.operation_id)
             .cloned()
@@ -3176,6 +3200,52 @@ mod tests {
         let exact_commit = fs::read(&final_path)? == b"fixture-output";
         let committed_identity = committed.identity == prepared.identity;
 
+        let journal_path = roots
+            .test_root_path(AssetNamespace::Temporary)?
+            .join(JOURNAL_FILENAME);
+        let journal_before_rejection = fs::read(&journal_path)?;
+        let replacement = b"changed-output";
+        assert_eq!(replacement.len(), b"fixture-output".len());
+        fs::write(&final_path, replacement)?;
+        let replacement_rejected = matches!(
+            committer.prepare_removal(
+                &prepared.identity,
+                prepared.byte_size,
+                Some(&prepared.sha256),
+                &capabilities,
+                &cancellation,
+            ),
+            Err(OutputCommitError::IntegrityMismatch { .. })
+        ) && fs::read(&final_path)? == replacement;
+        let shorter_replacement = b"changed";
+        fs::write(&final_path, shorter_replacement)?;
+        let legacy_length_mismatch_rejected = matches!(
+            committer.prepare_removal(
+                &prepared.identity,
+                prepared.byte_size,
+                None,
+                &capabilities,
+                &cancellation,
+            ),
+            Err(OutputCommitError::IntegrityMismatch { .. })
+        ) && fs::read(&final_path)? == shorter_replacement;
+        let rejected_removals_leave_journal_unchanged =
+            fs::read(&journal_path)? == journal_before_rejection;
+
+        fs::write(&final_path, b"fixture-output")?;
+        let removal = committer.prepare_removal(
+            &prepared.identity,
+            prepared.byte_size,
+            Some(&prepared.sha256),
+            &capabilities,
+            &cancellation,
+        )?;
+        let verified_removal_is_staged = !final_path.exists()
+            && committer
+                .removal(removal.operation_id)
+                .is_some_and(|operation| operation.sha256 == prepared.sha256);
+        committer.rollback_removal(removal.operation_id, &capabilities)?;
+
         let interrupted = committer.prepare(
             &request(AssetNamespace::Temporary)?,
             b"interrupted",
@@ -3197,6 +3267,10 @@ mod tests {
             "invisible_before_commit": invisible_before_commit,
             "exact_commit": exact_commit,
             "shared_asset_identity": committed_identity,
+            "same_length_replacement_rejected": replacement_rejected,
+            "legacy_length_mismatch_rejected": legacy_length_mismatch_rejected,
+            "rejected_removals_leave_journal_unchanged": rejected_removals_leave_journal_unchanged,
+            "verified_removal_is_staged": verified_removal_is_staged,
             "restart_interrupts_prepare": restart_interrupted,
             "no_interrupted_final": no_interrupted_final,
             "journal_is_bounded": fs::metadata(roots.test_root_path(AssetNamespace::Temporary)?.join(JOURNAL_FILENAME))?.len() <= DEFAULT_MAX_OUTPUT_JOURNAL_BYTES as u64,
@@ -3215,8 +3289,10 @@ mod tests {
             "fixture_digests": {
                 "committed_sha256": sha256(b"fixture-output"),
                 "interrupted_sha256": sha256(b"interrupted"),
+                "replacement_sha256": sha256(replacement),
+                "shorter_replacement_sha256": sha256(shorter_replacement),
             },
-            "summary": {"passed": 10, "failed": 0, "skipped": 0},
+            "summary": {"passed": cases.as_object().map_or(0, |cases| cases.len()), "failed": 0, "skipped": 0},
             "cases": cases,
             "skipped": [],
             "subprocesses": 0,
