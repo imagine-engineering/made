@@ -37,7 +37,7 @@ use graphics_core::formats::{
         GddCanvasPathEdit, GddCanvasPathHandle, GddCanvasPathHandleEdit,
         GddCanvasPathHandleModifiers, GddCanvasPathPointer, GddCanvasPathTransformStart,
         GddCanvasRenderTarget, GddCanvasShape, GddCanvasShapeEndpointEdit, GddCanvasShapeGizmoEdit,
-        GddCanvasShapePaint, GddCanvasTextBoundsGesture, GddCanvasTextDraft,
+        GddCanvasShapePaint, GddCanvasTextBoundsGesture, GddCanvasTextDraft, GddCanvasTextStyle,
         GddCanvasToolReadyStatus, GddCanvasWorkingColorAction, GddCombineVec2Input,
         GddDocumentCanvasOutput, GddEllipseAxis, GddExportContent, GddGraphGeometry,
         GddGraphInputPort, GddGraphInspection, GddGraphLayerPreview, GddGraphNetwork, GddGraphNode,
@@ -1125,6 +1125,7 @@ pub(crate) struct GraphiteDocumentItem {
     canvas_shape_sides: Option<u32>,
     canvas_arc_type: ShapeArcType,
     canvas_arrow_dimensions: GddCanvasArrowDimensions,
+    canvas_text_style: GddCanvasTextStyle,
     canvas_spiral_turns: f64,
     canvas_spiral_type: ShapeSpiralType,
     canvas_grid_type: ShapeGridType,
@@ -1305,6 +1306,7 @@ struct SavedSceneCanvas {
     text_armed: bool,
     text_bounds_layer: Option<StorageNodeId>,
     text_press: Option<SavedCanvasTextPress>,
+    text_style_form: Option<SavedCanvasTextStyleForm>,
     text_draft: Option<SavedCanvasTextDraft>,
     ready_tool_status: Option<(ToolType, GddCanvasToolReadyStatus)>,
     eyedropper_armed: bool,
@@ -1342,6 +1344,12 @@ struct SavedCanvasTextPress {
     start: GddCanvasPathPointer,
     resize: Option<Box<GddCanvasTextBoundsGesture>>,
     view: SavedScenePlacement,
+}
+
+struct SavedCanvasTextStyleForm {
+    size: Entity<Editor>,
+    alignment: TextAlign,
+    error: Option<SharedString>,
 }
 
 struct SavedCanvasTextDraft {
@@ -1927,6 +1935,7 @@ impl SavedSceneCanvas {
         self.text_armed = false;
         self.text_bounds_layer = None;
         self.text_press = None;
+        self.text_style_form = None;
         self.text_draft = None;
         self.fill_armed = false;
         self.ready_tool_status = None;
@@ -3214,6 +3223,7 @@ impl GraphiteDocumentItem {
             canvas_shape_sides: None,
             canvas_arc_type: ShapeArcType::Open,
             canvas_arrow_dimensions: GddCanvasArrowDimensions::default(),
+            canvas_text_style: GddCanvasTextStyle::default(),
             canvas_spiral_turns: DEFAULT_DRAWING_SPIRAL_TURNS,
             canvas_spiral_type: ShapeSpiralType::Archimedean,
             canvas_grid_type: ShapeGridType::Rectangular,
@@ -3266,6 +3276,7 @@ impl GraphiteDocumentItem {
             text_armed: false,
             text_bounds_layer: None,
             text_press: None,
+            text_style_form: None,
             text_draft: None,
             ready_tool_status: None,
             eyedropper_armed: false,
@@ -3668,6 +3679,7 @@ impl GraphiteDocumentItem {
         if retry || revision_changed || target_changed {
             canvas.fill_press = None;
             canvas.text_press = None;
+            canvas.text_style_form = None;
             canvas.text_draft = None;
             canvas.retire_brush(Some(window), cx);
             canvas.clear_artboard_edit(Some(window), cx);
@@ -5234,6 +5246,68 @@ impl GraphiteDocumentItem {
         true
     }
 
+    fn toggle_scene_text_style(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.scene_text_document(cx).is_none() {
+            return;
+        }
+        let Some(canvas) = self.scene_canvas.as_mut().filter(|canvas| {
+            canvas.text_armed && canvas.text_draft.is_none() && canvas.text_press.is_none()
+        }) else {
+            return;
+        };
+        if canvas.text_style_form.take().is_some() {
+            self.focus_handle.focus(window, cx);
+        } else {
+            let style = self.canvas_text_style;
+            let size = cx.new(|cx| {
+                let mut editor = Editor::single_line(window, cx);
+                editor.set_text(style.size.to_string(), window, cx);
+                editor
+            });
+            size.focus_handle(cx).focus(window, cx);
+            canvas.text_style_form = Some(SavedCanvasTextStyleForm {
+                size,
+                alignment: style.alignment,
+                error: None,
+            });
+        }
+        cx.notify();
+    }
+
+    fn apply_scene_text_style(
+        &mut self,
+        input: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.scene_text_document(cx).is_none() {
+            return;
+        }
+        let Some(canvas) = self
+            .scene_canvas
+            .as_mut()
+            .filter(|canvas| canvas.text_armed)
+        else {
+            return;
+        };
+        let Some(form) = canvas
+            .text_style_form
+            .as_mut()
+            .filter(|form| form.size.entity_id() == input)
+        else {
+            return;
+        };
+        match GddCanvasTextStyle::parse(&form.size.read(cx).text(cx), form.alignment) {
+            Ok(style) => {
+                self.canvas_text_style = style;
+                canvas.text_style_form = None;
+                self.focus_handle.focus(window, cx);
+            }
+            Err(error) => form.error = Some(error.to_string().into()),
+        }
+        cx.notify();
+    }
+
     fn start_scene_text_placement(
         &mut self,
         instance: &Arc<()>,
@@ -5244,6 +5318,7 @@ impl GraphiteDocumentItem {
         let Some(canvas) = self.scene_canvas.as_ref().filter(|canvas| {
             canvas.text_armed
                 && canvas.text_draft.is_none()
+                && canvas.text_style_form.is_none()
                 && Arc::ptr_eq(&canvas.instance, instance)
         }) else {
             return false;
@@ -5376,6 +5451,7 @@ impl GraphiteDocumentItem {
             document,
             (target.logical_size(), target.scale),
             self.canvas_working_colors,
+            self.canvas_text_style,
             start,
             pointer,
         );
@@ -5454,7 +5530,8 @@ impl GraphiteDocumentItem {
             return false;
         };
         let pressed = canvas.text_press.take().is_some();
-        let drafting = canvas.text_draft.take().is_some();
+        let drafting =
+            canvas.text_draft.take().is_some() || canvas.text_style_form.take().is_some();
         if pressed || drafting {
             self.copy_feedback = None;
             self.focus_handle.focus(window, cx);
@@ -10480,6 +10557,97 @@ impl GraphiteDocumentItem {
             })
     }
 
+    fn render_scene_text_style(
+        &self,
+        form: &SavedCanvasTextStyleForm,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let input = form.size.entity_id();
+        let item = cx.weak_entity();
+        let menu = ContextMenu::build(window, cx, |mut menu, _, _| {
+            for (alignment, option) in TextAlign::list().iter().copied().flatten() {
+                let alignment = *alignment;
+                let item = item.clone();
+                menu = menu.toggleable_entry(
+                    option.label,
+                    form.alignment == alignment,
+                    IconPosition::Start,
+                    None,
+                    move |_, cx| {
+                        if let Err(error) = item.update(cx, |item, cx| {
+                            let Some(form) = item
+                                .scene_canvas
+                                .as_mut()
+                                .and_then(|canvas| canvas.text_style_form.as_mut())
+                                .filter(|form| form.size.entity_id() == input)
+                            else {
+                                return;
+                            };
+                            form.alignment = alignment;
+                            cx.notify();
+                        }) {
+                            log::debug!("Graphite Text options closed: {error:#}");
+                        }
+                    },
+                );
+            }
+            menu
+        });
+        v_flex()
+            .id("graphite-canvas-new-text-options")
+            .occlude()
+            .absolute()
+            .bottom_12()
+            .right_3()
+            .w(px(250.))
+            .max_w_full()
+            .p_2()
+            .gap_2()
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().colors().border)
+            .bg(cx.theme().colors().surface_background)
+            .child(
+                h_flex().gap_2().child(Label::new("Size (px)")).child(
+                    div()
+                        .id("graphite-canvas-new-text-size")
+                        .w_20()
+                        .aria_label("New text size in pixels")
+                        .debug_selector(|| "GRAPHITE-GDD-CANVAS-NEW-TEXT-SIZE".into())
+                        .child(form.size.clone()),
+                ),
+            )
+            .child(
+                h_flex().gap_2().child(Label::new("Alignment")).child(
+                    div()
+                        .debug_selector(|| "GRAPHITE-GDD-CANVAS-NEW-TEXT-ALIGN".into())
+                        .child(
+                            DropdownMenu::new(
+                                "graphite-canvas-new-text-align",
+                                form.alignment.to_string(),
+                                menu,
+                            )
+                            .aria_label("New text alignment"),
+                        ),
+                ),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "GRAPHITE-GDD-CANVAS-TEXT-OPTIONS-APPLY".into())
+                    .child(
+                        Button::new("graphite-canvas-apply-text-options", "Apply").on_click(
+                            cx.listener(move |item, _, window, cx| {
+                                item.apply_scene_text_style(input, window, cx)
+                            }),
+                        ),
+                    ),
+            )
+            .when_some(form.error.clone(), |view, error| {
+                view.child(Label::new(error).color(Color::Error))
+            })
+    }
+
     fn render_scene_drawing_option(
         &self,
         form: &SavedDrawingOptionForm,
@@ -11617,6 +11785,13 @@ canvas.resize_armed = !canvas.resize_armed;
                                     })),
                             ),
                         ))
+                        .when(canvas.text_armed && can_place_text, |controls| controls.child(
+                            div().occlude().debug_selector(|| "GRAPHITE-GDD-CANVAS-NEW-TEXT-OPTIONS".into())
+                                .child(Button::new("graphite-gdd-canvas-new-text-options", "Text style")
+                                    .toggle_state(canvas.text_style_form.is_some())
+                                    .disabled(canvas.text_press.is_some() || canvas.text_draft.is_some())
+                                    .on_click(cx.listener(|item, _, window, cx| item.toggle_scene_text_style(window, cx))))
+                        ))
                         .when(can_draw_path || generic_shape_active, |controls| {
                             controls
                                 .child(div().occlude().debug_selector(|| "GRAPHITE-GDD-CANVAS-SHAPE-TOOL".into())
@@ -11820,6 +11995,7 @@ canvas.resize_armed = !canvas.resize_armed;
                     .map(|form| self.render_scene_grid_options(form, cx)),
             )
             .children(canvas.brush_options_form.as_ref().map(|form| self.render_scene_brush_options(form, cx)))
+            .children(canvas.text_style_form.as_ref().map(|form| self.render_scene_text_style(form, window, cx)))
             .children(canvas.drawing_option_form.as_ref().map(|form| self.render_scene_drawing_option(form, cx)))
             .children(canvas.artwork_transform.as_ref().map(|form| self.render_scene_artwork_transform(form, canvas.artwork_transform_pivot, window, cx)))
             .when_some(tool_status.filter(|status| !status.hints.is_empty()), |view, status| {
@@ -16161,6 +16337,11 @@ canvas.resize_armed = !canvas.resize_armed;
             .as_ref()
             .and_then(|canvas| canvas.text_draft.as_ref())
             .is_some_and(|draft| editor_focused(&draft.editor))
+            || self
+                .scene_canvas
+                .as_ref()
+                .and_then(|canvas| canvas.text_style_form.as_ref())
+                .is_some_and(|form| editor_focused(&form.size))
             || self
                 .scene_canvas
                 .as_ref()
@@ -41103,6 +41284,15 @@ pub(crate) mod tests {
         Create,
         EditExisting,
         ResizeFrame,
+        StyleOptions,
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_text_006_007_workspace_places_text_with_source_size_and_alignment(
+        cx: &mut TestAppContext,
+    ) {
+        verify_canvas_text_fixture(cx, CanvasTextFixtureOperation::StyleOptions).await;
     }
 
     pub(crate) async fn verify_create_canvas_text(cx: &mut TestAppContext, edit_existing: bool) {
@@ -41336,8 +41526,61 @@ pub(crate) mod tests {
                 .any(|(id, _)| id == first_font)
         );
 
+        let expected_frame_style = if matches!(operation, CanvasTextFixtureOperation::StyleOptions)
+        {
+            let current = snapshot(window);
+            let options = "GRAPHITE-GDD-CANVAS-NEW-TEXT-OPTIONS";
+            let input = "GRAPHITE-GDD-CANVAS-NEW-TEXT-SIZE";
+            let apply = "GRAPHITE-GDD-CANVAS-TEXT-OPTIONS-APPLY";
+            click(window, options);
+            item.read_with(window, |item, cx| {
+                let form = item
+                    .scene_canvas
+                    .as_ref()
+                    .and_then(|canvas| canvas.text_style_form.as_ref())
+                    .expect("native Text size and alignment options");
+                assert_eq!(form.size.read(cx).text(cx), "24");
+                assert_eq!(form.alignment, TextAlign::AlignLeft);
+            });
+            window.simulate_input("invalid");
+            click(window, apply);
+            assert!(item.read_with(window, |item, _| {
+                item.scene_canvas
+                    .as_ref()
+                    .and_then(|canvas| canvas.text_style_form.as_ref())
+                    .is_some_and(|form| form.error.is_some())
+            }));
+            assert!(Arc::ptr_eq(&snapshot(window), &current));
+            click(window, input);
+            window.dispatch_action(editor::actions::SelectAll);
+            window.simulate_input("41.8");
+            click(window, "GRAPHITE-GDD-CANVAS-NEW-TEXT-ALIGN");
+            for selector in [
+                "MENU_ITEM-Align Left",
+                "MENU_ITEM-Align Center",
+                "MENU_ITEM-Align Right",
+                "MENU_ITEM-Justify Left",
+                "MENU_ITEM-Justify Center",
+                "MENU_ITEM-Justify Right",
+                "MENU_ITEM-Justify All",
+            ] {
+                assert!(window.debug_bounds(selector).is_some(), "{selector}");
+            }
+            click(window, "MENU_ITEM-Justify Right");
+            click(window, apply);
+            assert!(Arc::ptr_eq(&snapshot(window), &current));
+            (42., TextAlign::JustifyRight)
+        } else {
+            (24., TextAlign::AlignLeft)
+        };
+
         let frame_origin = DVec2::new(92., 66.);
-        place(window, frame_origin, frame_origin + DVec2::new(60., 36.));
+        let frame_extent = if matches!(operation, CanvasTextFixtureOperation::StyleOptions) {
+            DVec2::new(120., 88.)
+        } else {
+            DVec2::new(60., 36.)
+        };
+        place(window, frame_origin, frame_origin + frame_extent);
         let body = "Line one\nLine two";
         window.simulate_input(body);
         paint(window);
@@ -41347,10 +41590,12 @@ pub(crate) mod tests {
         let second_graph = second.graph_nodes().await.expect("bounded Text graph");
         let frame_text = text_snapshot(&second_graph, body);
         assert_eq!(text_snapshot(&second_graph, title), point_text);
-        assert_eq!(frame_text.1.size, 24.);
-        assert_eq!(frame_text.1.alignment, TextAlign::AlignLeft);
-        assert!((frame_text.1.max_width.expect("bounded width") - 60.).abs() < 1e-3);
-        assert!((frame_text.1.max_height.expect("bounded height") - 36.).abs() < 1e-3);
+        assert_eq!(
+            (frame_text.1.size, frame_text.1.alignment),
+            expected_frame_style
+        );
+        assert!((frame_text.1.max_width.expect("bounded width") - frame_extent.x).abs() < 1e-3);
+        assert!((frame_text.1.max_height.expect("bounded height") - frame_extent.y).abs() < 1e-3);
         assert_ne!(frame_text.0, point_text.0);
 
         window.dispatch_action(editor::actions::Undo);

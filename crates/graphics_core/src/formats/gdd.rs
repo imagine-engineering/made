@@ -1496,6 +1496,34 @@ impl GddCanvasTextDraft {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct GddCanvasTextStyle {
+    pub size: f64,
+    pub alignment: TextAlign,
+}
+
+impl Default for GddCanvasTextStyle {
+    fn default() -> Self {
+        Self {
+            size: 24.,
+            alignment: TextAlign::default(),
+        }
+    }
+}
+
+impl GddCanvasTextStyle {
+    pub fn parse(size: &str, alignment: TextAlign) -> Result<Self, GddArchiveError> {
+        let size = graphite_core_types::misc::parse_f64(size.trim())
+            .filter(|size| size.is_finite())
+            .map(|size| {
+                size.round()
+                    .clamp(1., (1_u64 << f64::MANTISSA_DIGITS) as f64)
+            })
+            .ok_or(GddArchiveError::InvalidArtworkFontSize)?;
+        Ok(Self { size, alignment })
+    }
+}
+
 pub struct GddCanvasTextPlacement {
     snapshot: Arc<()>,
     id: NodeId,
@@ -12130,11 +12158,12 @@ impl InspectedGddV1 {
         rendered: &DocumentMessageHandler,
         (viewport_size, viewport_scale): (DVec2, f64),
         colors: [Color; 2],
+        style: GddCanvasTextStyle,
         start: GddCanvasPathPointer,
         end: GddCanvasPathPointer,
     ) -> Result<Option<GddCanvasTextDraft>, GddArchiveError> {
         use graphite_editor::messages::tool::tool_messages::text_tool::{
-            TextTool, TextToolMessage,
+            TextOptionsUpdate, TextTool, TextToolMessage,
         };
 
         if !start.position.is_finite()
@@ -12143,6 +12172,7 @@ impl InspectedGddV1 {
             || viewport_size.min_element() <= 0.
             || !viewport_scale.is_finite()
             || viewport_scale <= 0.
+            || !valid_artwork_text_dimension(style.size)
         {
             return Err(GddArchiveError::InvalidCanvasTextPlacement);
         }
@@ -12188,6 +12218,12 @@ impl InspectedGddV1 {
             {
                 send(start, update)?;
             }
+        }
+        for options in [
+            TextOptionsUpdate::FontSize(style.size),
+            TextOptionsUpdate::Align(style.alignment),
+        ] {
+            send(start, TextToolMessage::UpdateOptions { options })?;
         }
         send(start, TextToolMessage::DragStart)?;
         if start.position != end.position {
@@ -12271,6 +12307,8 @@ impl InspectedGddV1 {
         if fill_layer.to_node() != id
             || placement_layer.to_node() != id
             || !text.is_empty()
+            || typesetting.font_size != style.size
+            || typesetting.align != style.alignment
             || !transform.is_finite()
             || !transform.inverse().is_finite()
         {
