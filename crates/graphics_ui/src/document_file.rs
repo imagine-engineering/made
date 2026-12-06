@@ -11418,9 +11418,11 @@ canvas.resize_armed = !canvas.resize_armed;
             let dimensions = node
                 .rectangle_dimensions()
                 .or_else(|| node.ellipse_radii())
+                .or_else(|| node.star_radii())
                 .into_iter()
                 .flatten()
-                .chain(node.circle_radius());
+                .chain(node.circle_radius())
+                .chain(node.polygon_radius());
             for (field, dimension) in form.shape_dimensions.iter().zip(dimensions) {
                 field.update(cx, |editor, cx| {
                     editor.set_text(dimension.to_string(), window, cx)
@@ -14355,6 +14357,9 @@ canvas.resize_armed = !canvas.resize_armed;
                 let error = match dimension {
                     GddShapeDimension::EllipseRadius(_) => GddArchiveError::InvalidEllipseRadius,
                     GddShapeDimension::CircleRadius => GddArchiveError::InvalidCircleRadius,
+                    GddShapeDimension::PolygonRadius
+                    | GddShapeDimension::StarOuterRadius
+                    | GddShapeDimension::StarInnerRadius => GddArchiveError::InvalidShapeRadius,
                     GddShapeDimension::RectangleWidth | GddShapeDimension::RectangleHeight => {
                         GddArchiveError::InvalidRectangleDimension
                     }
@@ -15013,6 +15018,34 @@ canvas.resize_armed = !canvas.resize_armed;
                 "Apply Radius",
                 "Save Radius in a Copy",
             )]
+        } else if node.polygon_radius().is_some() {
+            &[(
+                GddShapeDimension::PolygonRadius,
+                "Radius (px)",
+                "GRAPHITE-GDD-POLYGON-RADIUS",
+                "GRAPHITE-GDD-APPLY-POLYGON-RADIUS",
+                "Apply Radius",
+                "Save Radius in a Copy",
+            )]
+        } else if node.star_radii().is_some() {
+            &[
+                (
+                    GddShapeDimension::StarOuterRadius,
+                    "Outer Radius (px)",
+                    "GRAPHITE-GDD-STAR-OUTER-RADIUS",
+                    "GRAPHITE-GDD-APPLY-STAR-OUTER-RADIUS",
+                    "Apply Outer Radius",
+                    "Save Outer Radius in a Copy",
+                ),
+                (
+                    GddShapeDimension::StarInnerRadius,
+                    "Inner Radius (px)",
+                    "GRAPHITE-GDD-STAR-INNER-RADIUS",
+                    "GRAPHITE-GDD-APPLY-STAR-INNER-RADIUS",
+                    "Apply Inner Radius",
+                    "Save Inner Radius in a Copy",
+                ),
+            ]
         } else {
             &[
                 (
@@ -17685,7 +17718,8 @@ canvas.resize_armed = !canvas.resize_armed;
                                     ),
                                 )
                             })
-                            .when(selected.rectangle_dimensions().is_some() || selected.ellipse_radii().is_some() || selected.circle_radius().is_some(), |panel| {
+                            .when(selected.rectangle_dimensions().is_some() || selected.ellipse_radii().is_some() || selected.circle_radius().is_some()
+                                || selected.polygon_radius().is_some() || selected.star_radii().is_some(), |panel| {
                                 panel.child(self.render_shape_dimensions(form, selected, working, cx))
                             })
                             .when_some(selected.rectangle_corners().filter(|_| working), |panel, corners| {
@@ -46287,13 +46321,37 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn at_r13_3_workspace_edits_and_reopens_polygon_radius(cx: &mut TestAppContext) {
+        verify_painted_artboard(
+            cx,
+            "Regular Polygon",
+            "GRAPHITE-NODE-CATALOG-ADD-Regular Polygon",
+            [0, 0, 0, 255],
+            Some(PaintedShapeEdit::Radius(SingleRadiusFixture::Polygon)),
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    async fn at_r13_4_workspace_edits_and_reopens_star_radii(cx: &mut TestAppContext) {
+        verify_painted_artboard(
+            cx,
+            "Star",
+            "GRAPHITE-NODE-CATALOG-ADD-Star",
+            [0, 0, 0, 255],
+            Some(PaintedShapeEdit::Dimensions(ShapeDimensionFixture::Star)),
+        )
+        .await;
+    }
+
+    #[gpui::test]
     async fn at_r13_5_workspace_edits_and_reopens_circle_radius(cx: &mut TestAppContext) {
         verify_painted_artboard(
             cx,
             "Circle",
             "GRAPHITE-NODE-CATALOG-ADD-Circle",
             [0, 0, 0, 255],
-            Some(PaintedShapeEdit::CircleRadius),
+            Some(PaintedShapeEdit::Radius(SingleRadiusFixture::Circle)),
         )
         .await;
     }
@@ -48116,7 +48174,7 @@ mod tests {
     #[derive(Clone, Copy)]
     enum PaintedShapeEdit {
         Dimensions(ShapeDimensionFixture),
-        CircleRadius,
+        Radius(SingleRadiusFixture),
         RectangleCorners,
     }
 
@@ -48124,6 +48182,13 @@ mod tests {
     enum ShapeDimensionFixture {
         Rectangle,
         Ellipse,
+        Star,
+    }
+
+    #[derive(Clone, Copy)]
+    enum SingleRadiusFixture {
+        Circle,
+        Polygon,
     }
 
     async fn verify_painted_artboard(
@@ -48262,7 +48327,9 @@ mod tests {
                 PaintedShapeEdit::Dimensions(kind) => {
                     verify_shape_dimension_edits(&item, window, kind)
                 }
-                PaintedShapeEdit::CircleRadius => verify_circle_radius_edit(&item, window),
+                PaintedShapeEdit::Radius(kind) => {
+                    verify_single_shape_radius_edit(&item, window, kind)
+                }
                 PaintedShapeEdit::RectangleCorners => verify_rectangle_corner_edits(&item, window),
             }
             select(window, "Artboard");
@@ -48337,7 +48404,7 @@ mod tests {
             );
             if matches!(
                 edit,
-                Some(PaintedShapeEdit::Dimensions(_) | PaintedShapeEdit::CircleRadius)
+                Some(PaintedShapeEdit::Dimensions(_) | PaintedShapeEdit::Radius(_))
             ) {
                 let right = (60. * canvas_scale).round() as usize;
                 assert_eq!(sample(left + right, top + inset), painting.as_slice());
@@ -48380,7 +48447,7 @@ mod tests {
         );
         if matches!(
             edit,
-            Some(PaintedShapeEdit::Dimensions(_) | PaintedShapeEdit::CircleRadius)
+            Some(PaintedShapeEdit::Dimensions(_) | PaintedShapeEdit::Radius(_))
         ) {
             let offset = (20 * 1920 + 60) * 4;
             assert_eq!(pixels.get(offset..offset + 4), Some(painting.as_slice()));
@@ -48420,8 +48487,14 @@ mod tests {
             Some(PaintedShapeEdit::Dimensions(ShapeDimensionFixture::Rectangle)) => {
                 assert_eq!(find(shape).rectangle_dimensions(), Some([147.5, 130.25]))
             }
-            Some(PaintedShapeEdit::CircleRadius) => {
+            Some(PaintedShapeEdit::Radius(SingleRadiusFixture::Circle)) => {
                 assert_eq!(find(shape).circle_radius(), Some(-72.5));
+            }
+            Some(PaintedShapeEdit::Radius(SingleRadiusFixture::Polygon)) => {
+                assert_eq!(find(shape).polygon_radius(), Some(-110.5));
+            }
+            Some(PaintedShapeEdit::Dimensions(ShapeDimensionFixture::Star)) => {
+                assert_eq!(find(shape).star_radii(), Some([132.5, 92.5]));
             }
             Some(PaintedShapeEdit::RectangleCorners) => {
                 let corners = find(shape)
@@ -48518,27 +48591,44 @@ mod tests {
         assert_eq!(state(window), (radii, true, false));
     }
 
-    fn verify_circle_radius_edit(
+    fn verify_single_shape_radius_edit(
         item: &Entity<GraphiteDocumentItem>,
         window: &mut gpui::VisualTestContext,
+        kind: SingleRadiusFixture,
     ) {
+        let (field, button, edited, error) = match kind {
+            SingleRadiusFixture::Circle => (
+                "GRAPHITE-GDD-CIRCLE-RADIUS",
+                "GRAPHITE-GDD-APPLY-CIRCLE-RADIUS",
+                -72.5,
+                GddArchiveError::InvalidCircleRadius,
+            ),
+            SingleRadiusFixture::Polygon => (
+                "GRAPHITE-GDD-POLYGON-RADIUS",
+                "GRAPHITE-GDD-APPLY-POLYGON-RADIUS",
+                -110.5,
+                GddArchiveError::InvalidShapeRadius,
+            ),
+        };
         let radius = |window: &gpui::VisualTestContext| {
             item.read_with(window, |item, _| {
                 let NodeCopyPanel::Ready(form) = &item.node_copy else {
-                    panic!("ready Circle Inspector");
+                    panic!("ready shape Inspector");
                 };
-                form.selected_node()
-                    .expect("selected Circle")
-                    .circle_radius()
+                let node = form.selected_node().expect("selected shape");
+                match kind {
+                    SingleRadiusFixture::Circle => node.circle_radius(),
+                    SingleRadiusFixture::Polygon => node.polygon_radius(),
+                }
             })
         };
         let apply = |window: &mut gpui::VisualTestContext, value: &str| {
-            click(window, "GRAPHITE-GDD-CIRCLE-RADIUS");
+            click(window, field);
             window.dispatch_action(editor::actions::SelectAll);
             window.simulate_input(value);
             window.run_until_parked();
             paint(window);
-            click(window, "GRAPHITE-GDD-APPLY-CIRCLE-RADIUS");
+            click(window, button);
         };
         assert_eq!(radius(window), Some(50.));
         assert!(
@@ -48547,7 +48637,7 @@ mod tests {
                 .is_none()
         );
         let revision = item.read_with(window, |item, cx| item.model.read(cx).revision.clone());
-        let error = GddArchiveError::InvalidCircleRadius.to_string();
+        let error = error.to_string();
         for input in ["invalid", "1.7976931348623157e308"] {
             apply(window, input);
             item.read_with(window, |item, cx| {
@@ -48556,12 +48646,12 @@ mod tests {
             });
             assert_eq!(radius(window), Some(50.));
         }
-        apply(window, "-72.5");
-        assert_eq!(radius(window), Some(-72.5));
+        apply(window, &edited.to_string());
+        assert_eq!(radius(window), Some(edited));
         click(window, "GRAPHITE-GDD-UNDO");
         assert_eq!(radius(window), Some(50.));
         click(window, "GRAPHITE-GDD-REDO");
-        assert_eq!(radius(window), Some(-72.5));
+        assert_eq!(radius(window), Some(edited));
     }
 
     fn verify_shape_dimension_edits(
@@ -48570,6 +48660,20 @@ mod tests {
         kind: ShapeDimensionFixture,
     ) {
         let (fields, apply, initial, inputs, invalid, error) = match kind {
+            ShapeDimensionFixture::Star => (
+                [
+                    "GRAPHITE-GDD-STAR-OUTER-RADIUS",
+                    "GRAPHITE-GDD-STAR-INNER-RADIUS",
+                ],
+                [
+                    "GRAPHITE-GDD-APPLY-STAR-OUTER-RADIUS",
+                    "GRAPHITE-GDD-APPLY-STAR-INNER-RADIUS",
+                ],
+                [50., 25.],
+                ["132.5", "92.5"],
+                ["invalid", "1.7976931348623157e308"],
+                GddArchiveError::InvalidShapeRadius,
+            ),
             ShapeDimensionFixture::Ellipse => (
                 [
                     "GRAPHITE-GDD-ELLIPSE-RADIUS-X",
@@ -48607,6 +48711,7 @@ mod tests {
                 let node = form.selected_node().expect("selected shape node");
                 match kind {
                     ShapeDimensionFixture::Ellipse => node.ellipse_radii(),
+                    ShapeDimensionFixture::Star => node.star_radii(),
                     ShapeDimensionFixture::Rectangle => node.rectangle_dimensions(),
                 }
             })

@@ -548,6 +548,12 @@ pub enum GddArchiveError {
     InvalidCircleRadius,
     #[error("The Circle radius already has this value")]
     UnchangedCircleRadius,
+    #[error("This shape does not have an editable literal radius")]
+    UnsupportedShapeRadius,
+    #[error("Enter a finite shape radius that can be rendered")]
+    InvalidShapeRadius,
+    #[error("The shape radius already has this value")]
+    UnchangedShapeRadius,
     #[error("Enter an Ellipse radius in pixels with a finite diameter.")]
     InvalidEllipseRadius,
     #[error("Enter a different Ellipse radius.")]
@@ -3406,8 +3412,8 @@ pub enum GddGraphLayerPreview {
 
 #[derive(Clone, Copy)]
 enum SavedGraphicProfile {
-    Polygon,
-    Star,
+    Polygon(f64),
+    Star([f64; 2]),
     Circle(f64),
     Arc,
     Spiral,
@@ -3493,13 +3499,22 @@ pub enum GddShapeDimension {
     RectangleHeight,
     EllipseRadius(GddEllipseAxis),
     CircleRadius,
+    PolygonRadius,
+    StarOuterRadius,
+    StarInnerRadius,
 }
 
 impl GddShapeDimension {
     fn field(self) -> usize {
         match self {
-            Self::RectangleWidth | Self::EllipseRadius(GddEllipseAxis::X) | Self::CircleRadius => 0,
-            Self::RectangleHeight | Self::EllipseRadius(GddEllipseAxis::Y) => 1,
+            Self::RectangleWidth
+            | Self::EllipseRadius(GddEllipseAxis::X)
+            | Self::CircleRadius
+            | Self::PolygonRadius
+            | Self::StarOuterRadius => 0,
+            Self::RectangleHeight
+            | Self::EllipseRadius(GddEllipseAxis::Y)
+            | Self::StarInnerRadius => 1,
         }
     }
 
@@ -3509,6 +3524,9 @@ impl GddShapeDimension {
             Self::RectangleHeight => rectangle::HeightInput::INDEX,
             Self::EllipseRadius(axis) => axis.input_index(),
             Self::CircleRadius => circle::RadiusInput::INDEX,
+            Self::PolygonRadius => regular_polygon::RadiusInput::INDEX,
+            Self::StarOuterRadius => star::Radius1Input::INDEX,
+            Self::StarInnerRadius => star::Radius2Input::INDEX,
         }
     }
 
@@ -3521,7 +3539,13 @@ impl GddShapeDimension {
             | (Self::EllipseRadius(_), SavedGraphicProfile::Ellipse(values)) => {
                 Some(values.map(Some))
             }
-            (Self::CircleRadius, SavedGraphicProfile::Circle(radius)) => Some([Some(radius), None]),
+            (Self::CircleRadius, SavedGraphicProfile::Circle(radius))
+            | (Self::PolygonRadius, SavedGraphicProfile::Polygon(radius)) => {
+                Some([Some(radius), None])
+            }
+            (Self::StarOuterRadius | Self::StarInnerRadius, SavedGraphicProfile::Star(radii)) => {
+                Some(radii.map(Some))
+            }
             _ => None,
         }
     }
@@ -3543,13 +3567,22 @@ impl GddShapeDimension {
                 GddArchiveError::InvalidCircleRadius,
                 GddArchiveError::UnchangedCircleRadius,
             ],
+            Self::PolygonRadius | Self::StarOuterRadius | Self::StarInnerRadius => [
+                GddArchiveError::UnsupportedShapeRadius,
+                GddArchiveError::InvalidShapeRadius,
+                GddArchiveError::UnchangedShapeRadius,
+            ],
         }
     }
 
     fn valid(self, value: f64) -> bool {
         match self {
             Self::RectangleWidth | Self::RectangleHeight => value.is_finite() && value >= 0.,
-            Self::EllipseRadius(_) | Self::CircleRadius => valid_saved_ellipse_radius(value),
+            Self::EllipseRadius(_)
+            | Self::CircleRadius
+            | Self::PolygonRadius
+            | Self::StarOuterRadius
+            | Self::StarInnerRadius => valid_saved_ellipse_radius(value),
         }
     }
 }
@@ -4307,8 +4340,8 @@ impl GddGraphNode {
             ) if self.local_id != source.local_id => 0,
             (
                 SavedGraphicProfile::Fill,
-                SavedGraphicProfile::Polygon
-                | SavedGraphicProfile::Star
+                SavedGraphicProfile::Polygon(_)
+                | SavedGraphicProfile::Star(_)
                 | SavedGraphicProfile::Circle(_)
                 | SavedGraphicProfile::Arc
                 | SavedGraphicProfile::Spiral
@@ -4778,6 +4811,20 @@ impl GddGraphNode {
     pub fn rectangle_corners(&self) -> Option<GddRectangleCorners> {
         match self.graphic_profile? {
             SavedGraphicProfile::Rectangle(_, corners) => Some(corners),
+            _ => None,
+        }
+    }
+
+    pub fn polygon_radius(&self) -> Option<f64> {
+        match self.graphic_profile? {
+            SavedGraphicProfile::Polygon(radius) => Some(radius),
+            _ => None,
+        }
+    }
+
+    pub fn star_radii(&self) -> Option<[f64; 2]> {
+        match self.graphic_profile? {
+            SavedGraphicProfile::Star(radii) => Some(radii),
             _ => None,
         }
     }
@@ -11339,6 +11386,8 @@ impl InspectedGddV1 {
                     rectangle::IDENTIFIER,
                     ellipse::IDENTIFIER,
                     circle::IDENTIFIER,
+                    regular_polygon::IDENTIFIER,
+                    star::IDENTIFIER,
                 ]
                 .contains(proto)
                 {
@@ -20611,11 +20660,14 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
             let sides = node.input(star::SidesInput)?;
             let outer_radius = node.input(star::Radius1Input)?;
             let inner_radius = node.input(star::Radius2Input)?;
+            let (TaggedValue::Number(outer), TaggedValue::Number(inner)) =
+                (outer_radius.as_value()?, inner_radius.as_value()?)
+            else {
+                return None;
+            };
             if !matches!(sides.as_value(), Some(TaggedValue::Integer(sides))
                 if (2..=(MAX_PREVIEW_VALUES / 2) as i64).contains(sides))
-                || ![outer_radius, inner_radius].into_iter().all(|input| {
-                    matches!(input.as_value(), Some(TaggedValue::Number(radius)) if valid_saved_ellipse_radius(*radius))
-                })
+                || ![*outer, *inner].into_iter().all(valid_saved_ellipse_radius)
             {
                 return None;
             }
@@ -20626,7 +20678,7 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
                     (star::Radius1Input::INDEX, outer_radius),
                     (star::Radius2Input::INDEX, inner_radius),
                 ],
-                SavedGraphicProfile::Star,
+                SavedGraphicProfile::Star([*outer, *inner]),
             )
         }
         DocumentNodeImplementation::ProtoNode(identifier)
@@ -20634,10 +20686,12 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
         {
             let sides = node.input(regular_polygon::SidesInput)?;
             let radius = node.input(regular_polygon::RadiusInput)?;
+            let TaggedValue::Number(value) = radius.as_value()? else {
+                return None;
+            };
             if !matches!(sides.as_value(), Some(TaggedValue::Integer(sides))
                 if (3..=MAX_PREVIEW_VALUES as i64).contains(sides))
-                || !matches!(radius.as_value(), Some(TaggedValue::Number(radius))
-                    if valid_saved_ellipse_radius(*radius))
+                || !valid_saved_ellipse_radius(*value)
             {
                 return None;
             }
@@ -20647,7 +20701,7 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
                     (regular_polygon::SidesInput::INDEX, sides),
                     (regular_polygon::RadiusInput::INDEX, radius),
                 ],
-                SavedGraphicProfile::Polygon,
+                SavedGraphicProfile::Polygon(*value),
             )
         }
         DocumentNodeImplementation::ProtoNode(identifier)
