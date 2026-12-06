@@ -12266,7 +12266,12 @@ canvas.resize_armed = !canvas.resize_armed;
                 .chain(node.spiral_outer_radius())
                 .chain(node.arrow_dimensions().into_iter().flatten())
                 .map(|value| value.to_string())
-                .chain(node.shape_sides().map(|value| value.to_string()));
+                .chain(
+                    node.shape_sides()
+                        .into_iter()
+                        .chain(node.grid_dimensions().into_iter().flatten())
+                        .map(|value| value.to_string()),
+                );
             for (field, value) in form.shape_parameters.iter().zip(parameters) {
                 field.update(cx, |editor, cx| editor.set_text(value, window, cx));
             }
@@ -15237,6 +15242,9 @@ canvas.resize_armed = !canvas.resize_armed;
                     GddShapeParameter::PolygonSides | GddShapeParameter::StarSides => {
                         GddArchiveError::InvalidShapeSides
                     }
+                    GddShapeParameter::GridColumns | GddShapeParameter::GridRows => {
+                        GddArchiveError::InvalidGridCount
+                    }
                     GddShapeParameter::SpiralTurns => GddArchiveError::InvalidSpiralTurns,
                     GddShapeParameter::SpiralResolution => GddArchiveError::InvalidSpiralResolution,
                     GddShapeParameter::SpiralStartAngle => GddArchiveError::InvalidSpiralStartAngle,
@@ -15988,6 +15996,25 @@ canvas.resize_armed = !canvas.resize_armed;
                 "Apply Radius",
                 "Save Radius in a Copy",
             )]
+        } else if node.grid_dimensions().is_some() {
+            &[
+                (
+                    GddShapeParameter::GridColumns,
+                    "Columns",
+                    "GRAPHITE-GDD-GRID-COLUMNS",
+                    "GRAPHITE-GDD-APPLY-GRID-COLUMNS",
+                    "Apply Columns",
+                    "Save Columns in a Copy",
+                ),
+                (
+                    GddShapeParameter::GridRows,
+                    "Rows",
+                    "GRAPHITE-GDD-GRID-ROWS",
+                    "GRAPHITE-GDD-APPLY-GRID-ROWS",
+                    "Apply Rows",
+                    "Save Rows in a Copy",
+                ),
+            ]
         } else if node.arrow_dimensions().is_some() {
             &[
                 (
@@ -18804,7 +18831,8 @@ canvas.resize_armed = !canvas.resize_armed;
                                 )
                             })
                             .when(selected.rectangle_dimensions().is_some() || selected.ellipse_radii().is_some() || selected.circle_radius().is_some()
-                                || selected.polygon_radius().is_some() || selected.star_radii().is_some() || selected.arc_parameters().is_some() || selected.arrow_dimensions().is_some() || selected.spiral_turns().is_some(), |panel| {
+                                || selected.polygon_radius().is_some() || selected.star_radii().is_some() || selected.arc_parameters().is_some() || selected.arrow_dimensions().is_some() || selected.spiral_turns().is_some()
+                                || selected.grid_dimensions().is_some(), |panel| {
                                 panel.child(self.render_shape_parameters(form, selected, working, cx))
                             })
                             .when_some(selected.shape_endpoint(), |panel, (shape, _)| {
@@ -49759,7 +49787,9 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn at_r13_8_workspace_edits_and_reopens_disconnected_grid_cells(cx: &mut TestAppContext) {
+    async fn at_r13_8_workspace_edits_and_reopens_grid_counts_and_connectivity(
+        cx: &mut TestAppContext,
+    ) {
         verify_painted_artboard(
             cx,
             "Grid",
@@ -52008,8 +52038,24 @@ mod tests {
                         grid.input(grid::SpacingInput).and_then(NodeInput::as_value),
                         Some(&TaggedValue::Number(10.)),
                     );
-                    assert_eq!(vector.point_domain.ids().len(), 324);
-                    assert_eq!(vector.segment_domain.ids().len(), 324);
+                    assert_eq!(
+                        grid.input(grid::ColumnsInput).and_then(NodeInput::as_value),
+                        Some(&TaggedValue::Integer(11)),
+                    );
+                    assert_eq!(
+                        grid.input(grid::RowsInput).and_then(NodeInput::as_value),
+                        Some(&TaggedValue::Integer(12)),
+                    );
+                    assert_eq!(
+                        grid.input(grid::GridTypeInput).and_then(NodeInput::as_value),
+                        Some(&TaggedValue::GridType(ShapeGridType::Rectangular)),
+                    );
+                    assert_eq!(
+                        grid.input(grid::AnglesInput).and_then(NodeInput::as_value),
+                        Some(&TaggedValue::DVec2(DVec2::splat(30.))),
+                    );
+                    assert_eq!(vector.point_domain.ids().len(), 440);
+                    assert_eq!(vector.segment_domain.ids().len(), 440);
                     assert_eq!(
                         vector.point_domain.positions().iter()
                             .filter(|&&point| point == DVec2::splat(10.)).count(),
@@ -52164,8 +52210,10 @@ mod tests {
                 assert_eq!(arrow.arrow_dimensions(), Some([10., 30., 20.]));
             }
             Some(PaintedShapeEdit::GridCells) => {
-                let property = find(shape).boolean_input().expect("saved Connect Cells");
+                let grid = find(shape);
+                let property = grid.boolean_input().expect("saved Connect Cells");
                 assert_eq!((property.name, property.value), ("Connect Cells", false));
+                assert_eq!(grid.grid_dimensions(), Some([11, 12]));
             }
             Some(PaintedShapeEdit::ArcType) => {
                 let arc = find(shape);
@@ -52388,31 +52436,92 @@ mod tests {
                 let node = form.selected_node().expect("selected Grid");
                 let property = node.boolean_input().expect("Connect Cells property");
                 assert_eq!(property.name, "Connect Cells");
-                let port = node
-                    .input_ports()
-                    .iter()
-                    .find(|port| port.index == grid::ConnectCellsInput::INDEX)
-                    .expect("pinned Connect Cells connector");
-                assert!(port.source.is_none());
-                assert!(!port.exposed);
+                for index in [
+                    grid::ColumnsInput::INDEX,
+                    grid::RowsInput::INDEX,
+                    grid::ConnectCellsInput::INDEX,
+                ] {
+                    let port = node
+                        .input_ports()
+                        .iter()
+                        .find(|port| port.index == index)
+                        .expect("pinned Grid connector");
+                    assert!(port.source.is_none());
+                    assert!(!port.exposed);
+                }
                 let archive = item.model.read(cx).gdd_contents().expect("working graph");
                 (
                     property.value,
+                    node.grid_dimensions().expect("literal Grid counts"),
                     node.storage_id(),
                     archive.history_len(),
                     archive.can_move_history(GddHistoryDirection::Redo),
                 )
             })
         };
-        let (connected, identity, history, _) = state(window);
+        let (connected, mut dimensions, identity, mut history, _) = state(window);
         assert!(connected);
+        assert_eq!(dimensions, [10, 10]);
         click(window, "GRAPHITE-GDD-BOOLEAN-INPUT");
-        let disconnected = (false, identity, history + 1, false);
+        history += 1;
+        let disconnected = (false, dimensions, identity, history, false);
         assert_eq!(state(window), disconnected);
         click(window, "GRAPHITE-GDD-UNDO");
-        assert_eq!(state(window), (true, identity, history + 1, true));
+        assert_eq!(state(window), (true, dimensions, identity, history, true));
         click(window, "GRAPHITE-GDD-REDO");
         assert_eq!(state(window), disconnected);
+
+        for (index, (field, apply, minimum, fractional, count)) in [
+            (
+                "GRAPHITE-GDD-GRID-COLUMNS",
+                "GRAPHITE-GDD-APPLY-GRID-COLUMNS",
+                "0",
+                "10.5",
+                11,
+            ),
+            (
+                "GRAPHITE-GDD-GRID-ROWS",
+                "GRAPHITE-GDD-APPLY-GRID-ROWS",
+                "-4",
+                "11.5",
+                12,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let edit = |window: &mut gpui::VisualTestContext, value: &str| {
+                click(window, field);
+                window.dispatch_action(editor::actions::SelectAll);
+                window.simulate_input(value);
+                click(window, apply);
+            };
+            for (value, feedback) in [
+                ("NaN", GddArchiveError::InvalidGridCount),
+                ("invalid", GddArchiveError::InvalidGridCount),
+                ("1000", GddArchiveError::GraphLayerPreviewBudget),
+            ] {
+                edit(window, value);
+                let feedback = feedback.to_string();
+                item.read_with(window, |item, _| {
+                    assert!(matches!(&item.copy_feedback, Some((message, Color::Error))
+                        if message.as_ref() == feedback.as_str()));
+                });
+                assert_eq!(state(window), (false, dimensions, identity, history, false));
+            }
+            for (value, stored_count) in [(minimum, 1), (fractional, count)] {
+                let previous = dimensions;
+                edit(window, value);
+                dimensions[index] = stored_count;
+                history += 1;
+                let applied = (false, dimensions, identity, history, false);
+                assert_eq!(state(window), applied);
+                click(window, "GRAPHITE-GDD-UNDO");
+                assert_eq!(state(window), (false, previous, identity, history, true));
+                click(window, "GRAPHITE-GDD-REDO");
+                assert_eq!(state(window), applied);
+            }
+        }
     }
 
     fn verify_saved_arc_type(

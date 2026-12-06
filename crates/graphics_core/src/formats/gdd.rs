@@ -623,6 +623,12 @@ pub enum GddArchiveError {
     InvalidShapeSides,
     #[error("The shape already has this side count")]
     UnchangedShapeSides,
+    #[error("This Grid does not have an editable literal row and column count")]
+    UnsupportedGridCount,
+    #[error("Enter a finite Grid count within the geometry budget")]
+    InvalidGridCount,
+    #[error("The Grid already has this count")]
+    UnchangedGridCount,
     #[error("Enter an Ellipse radius in pixels with a finite diameter.")]
     InvalidEllipseRadius,
     #[error("Enter a different Ellipse radius.")]
@@ -2161,23 +2167,22 @@ fn saved_canvas_grid_geometry(
 
     let generator = get_grid_id(layer, interface)?;
     let node = interface.document_node(&generator, &[])?;
-    let (_, SavedGraphicProfile::Grid) = checked_saved_graphic_node(node)? else {
+    let (_, SavedGraphicProfile::Grid { dimensions, .. }) = checked_saved_graphic_node(node)?
+    else {
         return None;
     };
-    let [Some(columns), Some(rows)] = GRID_RESIZE_INPUTS.map(|index| {
-        let input = node.inputs.get(index).filter(|input| !input.is_exposed())?;
-        match input.as_value()? {
-            TaggedValue::Integer(count) => Some(*count),
-            _ => None,
-        }
-    }) else {
+    if !GRID_RESIZE_INPUTS.into_iter().all(|index| {
+        node.inputs
+            .get(index)
+            .is_some_and(|input| !input.is_exposed())
+    }) {
         return None;
-    };
+    }
     let placement = canvas_shape_placement(interface, layer);
     placement.inverse().is_finite().then_some((
         generator,
         CanvasGridGeometry {
-            dimensions: [columns, rows],
+            dimensions,
             placement,
         },
     ))
@@ -4731,7 +4736,10 @@ enum SavedGraphicProfile {
         inner_radius: f64,
         spiral_type: SpiralType,
     },
-    Grid,
+    Grid {
+        dimensions: [i64; 2],
+        connected: bool,
+    },
     Arrow {
         endpoint: DVec2,
         dimensions: [f64; 3],
@@ -4842,6 +4850,8 @@ pub enum GddShapeParameter {
     StarInnerRadius,
     PolygonSides,
     StarSides,
+    GridColumns,
+    GridRows,
 }
 
 impl GddShapeParameter {
@@ -4856,7 +4866,8 @@ impl GddShapeParameter {
             | Self::SpiralInnerRadius
             | Self::ArrowShaftWidth
             | Self::PolygonRadius
-            | Self::StarOuterRadius => 0,
+            | Self::StarOuterRadius
+            | Self::GridColumns => 0,
             Self::RectangleHeight
             | Self::EllipseRadius(GddEllipseAxis::Y)
             | Self::ArcStartAngle
@@ -4864,7 +4875,8 @@ impl GddShapeParameter {
             | Self::SpiralOuterRadius
             | Self::ArrowHeadWidth
             | Self::StarInnerRadius
-            | Self::PolygonSides => 1,
+            | Self::PolygonSides
+            | Self::GridRows => 1,
             Self::ArcSweepAngle | Self::ArrowHeadLength | Self::StarSides => 2,
         }
     }
@@ -4891,6 +4903,8 @@ impl GddShapeParameter {
             Self::StarInnerRadius => star::Radius2Input::INDEX,
             Self::PolygonSides => regular_polygon::SidesInput::INDEX,
             Self::StarSides => star::SidesInput::INDEX,
+            Self::GridColumns => grid::ColumnsInput::INDEX,
+            Self::GridRows => grid::RowsInput::INDEX,
         }
     }
 
@@ -4955,6 +4969,13 @@ impl GddShapeParameter {
                     sides,
                 },
             ) => Some([Some(outer), Some(inner), Some(sides as f64)]),
+            (
+                Self::GridColumns | Self::GridRows,
+                SavedGraphicProfile::Grid {
+                    dimensions: [columns, rows],
+                    ..
+                },
+            ) => Some([Some(columns as f64), Some(rows as f64), None]),
             _ => None,
         }
     }
@@ -5016,6 +5037,11 @@ impl GddShapeParameter {
                 GddArchiveError::InvalidShapeSides,
                 GddArchiveError::UnchangedShapeSides,
             ],
+            Self::GridColumns | Self::GridRows => [
+                GddArchiveError::UnsupportedGridCount,
+                GddArchiveError::InvalidGridCount,
+                GddArchiveError::UnchangedGridCount,
+            ],
         }
     }
 
@@ -5059,6 +5085,11 @@ impl GddShapeParameter {
                 let count = value as i64;
                 (value.fract() == 0. && range.contains(&count))
                     .then_some(TaggedValue::Integer(count))
+            }
+            Self::GridColumns | Self::GridRows => {
+                let count = value.max(1.).round();
+                (value.is_finite() && count <= MAX_PREVIEW_VALUES as f64)
+                    .then_some(TaggedValue::Integer(count as i64))
             }
         }
     }
@@ -5822,7 +5853,7 @@ impl GddGraphNode {
                 | SavedGraphicProfile::Circle(_)
                 | SavedGraphicProfile::Arc { .. }
                 | SavedGraphicProfile::Spiral { .. }
-                | SavedGraphicProfile::Grid
+                | SavedGraphicProfile::Grid { .. }
                 | SavedGraphicProfile::Arrow { .. }
                 | SavedGraphicProfile::Line(_)
                 | SavedGraphicProfile::Rectangle(..)
@@ -6328,6 +6359,13 @@ impl GddGraphNode {
     pub fn arrow_dimensions(&self) -> Option<[f64; 3]> {
         match self.graphic_profile? {
             SavedGraphicProfile::Arrow { dimensions, .. } => Some(dimensions),
+            _ => None,
+        }
+    }
+
+    pub fn grid_dimensions(&self) -> Option<[i64; 2]> {
+        match self.graphic_profile? {
+            SavedGraphicProfile::Grid { dimensions, .. } => Some(dimensions),
             _ => None,
         }
     }
@@ -7040,7 +7078,7 @@ impl InspectedGddV1 {
                     node.artboard_background =
                         hidden_graph_color(document, ARTBOARD_BACKGROUND_INPUT);
                 }
-                if matches!(profile, SavedGraphicProfile::Grid) {
+                if matches!(profile, SavedGraphicProfile::Grid { .. }) {
                     node.boolean_input = hidden_graph_boolean(
                         &document.inputs,
                         grid::ConnectCellsInput::INDEX,
@@ -17805,6 +17843,10 @@ impl InspectedGddV1 {
             return Err(unsupported);
         };
         let literal = parameter.literal(value).ok_or(invalid)?;
+        let value = match &literal {
+            TaggedValue::Integer(count) => *count as f64,
+            _ => value,
+        };
         let mut values = previous;
         let field = values
             .get_mut(parameter.field())
@@ -17817,6 +17859,12 @@ impl InspectedGddV1 {
             parameter,
             GddShapeParameter::SpiralTurns | GddShapeParameter::SpiralResolution
         ) && !matches!(values, [Some(turns), Some(resolution), _] if bounded_saved_spiral(turns, resolution))
+        {
+            return Err(GddArchiveError::GraphLayerPreviewBudget);
+        }
+        if let (Some(SavedGraphicProfile::Grid { connected, .. }), [Some(columns), Some(rows), _]) =
+            (node.graphic_profile, values)
+            && !bounded_saved_grid_geometry(columns as usize, rows as usize, connected)
         {
             return Err(GddArchiveError::GraphLayerPreviewBudget);
         }
@@ -17842,6 +17890,9 @@ impl InspectedGddV1 {
         interface.set_input(&connector, NodeInput::value(literal, exposed), path);
         if exact_parameters(&interface) != Some(expected) {
             return Err(match parameter {
+                GddShapeParameter::GridColumns | GddShapeParameter::GridRows => {
+                    GddArchiveError::InvalidGridCount
+                }
                 GddShapeParameter::SpiralStartAngle => GddArchiveError::InvalidSpiralStartAngle,
                 GddShapeParameter::SpiralInnerRadius | GddShapeParameter::SpiralOuterRadius => {
                     GddArchiveError::InvalidShapeRadius
@@ -20798,6 +20849,19 @@ fn valid_saved_rectangle_corners(radii: &[f64]) -> bool {
     radii.len() <= MAX_PREVIEW_VALUES && radii.iter().all(|radius| (radius * 2.).is_finite())
 }
 
+fn bounded_saved_grid_geometry(columns: usize, rows: usize, connected: bool) -> bool {
+    if !(1..=MAX_PREVIEW_VALUES).contains(&columns) || !(1..=MAX_PREVIEW_VALUES).contains(&rows) {
+        return false;
+    }
+    let geometry_count = if connected {
+        3 * rows * columns - rows - columns
+    } else {
+        // The source emits four unshared vertices and edges per closed cell.
+        4 * (rows - 1) * (columns - 1)
+    };
+    geometry_count <= MAX_PREVIEW_VALUES
+}
+
 fn valid_saved_grid_spacing(spacing: DVec2) -> bool {
     spacing.cmpge(DVec2::ZERO).all() && (spacing * MAX_PREVIEW_VALUES as f64).is_finite()
 }
@@ -23228,6 +23292,7 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
             else {
                 return None;
             };
+            let dimensions = [*column_count, *row_count];
             let column_count = usize::try_from(*column_count).ok()?;
             let row_count = usize::try_from(*row_count).ok()?;
             let TaggedValue::GridType(mode) = grid_type.as_value()? else {
@@ -23244,8 +23309,7 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
             let TaggedValue::Bool(connected) = connect_cells.as_value()? else {
                 return None;
             };
-            if !(1..=MAX_PREVIEW_VALUES).contains(&column_count)
-                || !(1..=MAX_PREVIEW_VALUES).contains(&row_count)
+            if !bounded_saved_grid_geometry(column_count, row_count, *connected)
                 || !valid_saved_grid_spacing(spacing_value)
                 || !angle_values.is_finite()
                 || (*mode == ShapeGridType::Isometric
@@ -23258,15 +23322,6 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
             {
                 return None;
             }
-            let geometry_count = if *connected {
-                3 * row_count * column_count - row_count - column_count
-            } else {
-                // The source emits four unshared vertices and edges per closed cell.
-                4 * (row_count - 1) * (column_count - 1)
-            };
-            if geometry_count > MAX_PREVIEW_VALUES {
-                return None;
-            }
             (
                 resolve_proto_node_type(grid::IDENTIFIER)?,
                 vec![
@@ -23277,7 +23332,10 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
                     (grid::AnglesInput::INDEX, angles),
                     (grid::ConnectCellsInput::INDEX, connect_cells),
                 ],
-                SavedGraphicProfile::Grid,
+                SavedGraphicProfile::Grid {
+                    dimensions,
+                    connected: *connected,
+                },
             )
         }
         DocumentNodeImplementation::ProtoNode(identifier) if identifier == &arc::IDENTIFIER => {
