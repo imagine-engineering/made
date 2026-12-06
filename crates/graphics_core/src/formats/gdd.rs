@@ -43,7 +43,7 @@ use graphite_editor::messages::portfolio::document::{
     },
     utility_types::{
         document_metadata::LayerNodeIdentifier,
-        misc::{FlipAxis, GridSnapping, GridType, PTZ},
+        misc::{AlignAggregate, AlignAxis, FlipAxis, GridSnapping, GridType, PTZ},
         network_interface::{
             FlowType, InputConnector, LayerPosition, NavigationMetadata, NodeNetworkInterface,
             NodePosition, NodeTemplate, NodeTemplateImplementation, NodeTypePersistentMetadata,
@@ -545,6 +545,8 @@ pub enum GddArchiveError {
     InvalidCanvasScaleFactor,
     #[error("Enter finite X and Y offsets with at least one nonzero value.")]
     InvalidCanvasArtworkNudge,
+    #[error("Select at least two artwork layers to align them.")]
+    InvalidCanvasArtworkAlignment,
     #[error("The selected artwork could not use this Graphite transform.")]
     UnsupportedCanvasArtworkTransform,
     #[error("The Graphite layer already has this setting.")]
@@ -12896,7 +12898,7 @@ impl InspectedGddV1 {
             .collect::<Result<Vec<_>, _>>()?;
         let normalized_pivot = Option::<DVec2>::from(reference)
             .ok_or(GddArchiveError::UnsupportedCanvasArtworkTransform)?;
-        let (document, layers) = self.prepare_canvas_artwork_selection(source, nodes)?;
+        let (document, layers) = self.prepare_canvas_artwork_selection(source, nodes, false)?;
         let mut pivot_gizmo = PivotGizmo::default();
         pivot_gizmo.state.enabled = true;
         pivot_gizmo.pivot.old_pivot_position = reference;
@@ -12990,6 +12992,7 @@ impl InspectedGddV1 {
         &self,
         source: &DocumentMessageHandler,
         nodes: &[GddGraphNode],
+        include_locked_references: bool,
     ) -> Result<(Box<DocumentMessageHandler>, Vec<LayerNodeIdentifier>), GddArchiveError> {
         let layers = self.resolve_root_layer_selection(source, nodes)?;
         let interface = &source.network_interface;
@@ -12997,7 +13000,8 @@ impl InspectedGddV1 {
             let node = layer.to_node();
             interface.is_artboard(&node, &[])
                 || !interface.selected_nodes().layer_visible(*layer, interface)
-                || interface.selected_nodes().layer_locked(*layer, interface)
+                || (!include_locked_references
+                    && interface.selected_nodes().layer_locked(*layer, interface))
         }) {
             return Err(GddArchiveError::UnsupportedRootLayerEdit);
         }
@@ -13035,7 +13039,7 @@ impl InspectedGddV1 {
                 input.keyboard.set(Key::Control as usize);
             }
         }
-        self.prepare_canvas_artwork_change(source, nodes, |document, commands| {
+        self.prepare_canvas_artwork_change(source, nodes, false, |document, commands| {
             document.document_ptz.set_tilt(camera_tilt);
             plan_document_layer_command_with_input(
                 document,
@@ -13057,10 +13061,29 @@ impl InspectedGddV1 {
         nodes: &[GddGraphNode],
         flip_axis: FlipAxis,
     ) -> Result<GddCanvasArtworkTransformEdit, GddArchiveError> {
-        self.prepare_canvas_artwork_change(source, nodes, |document, commands| {
+        self.prepare_canvas_artwork_change(source, nodes, false, |document, commands| {
             plan_document_layer_command(
                 document,
                 DocumentMessage::FlipSelectedLayers { flip_axis },
+                commands,
+            );
+        })
+    }
+
+    pub fn prepare_canvas_artwork_alignment(
+        &self,
+        source: &DocumentMessageHandler,
+        nodes: &[GddGraphNode],
+        axis: AlignAxis,
+        aggregate: AlignAggregate,
+    ) -> Result<GddCanvasArtworkTransformEdit, GddArchiveError> {
+        if nodes.len() < 2 {
+            return Err(GddArchiveError::InvalidCanvasArtworkAlignment);
+        }
+        self.prepare_canvas_artwork_change(source, nodes, true, |document, commands| {
+            plan_document_layer_command(
+                document,
+                DocumentMessage::AlignSelectedLayers { axis, aggregate },
                 commands,
             );
         })
@@ -13070,12 +13093,14 @@ impl InspectedGddV1 {
         &self,
         source: &DocumentMessageHandler,
         nodes: &[GddGraphNode],
+        include_locked_references: bool,
         plan: impl FnOnce(&mut DocumentMessageHandler, &mut VecDeque<Message>),
     ) -> Result<GddCanvasArtworkTransformEdit, GddArchiveError> {
         if self.hot_log_len() != 0 {
             return Err(GddArchiveError::PendingGraphEdits);
         }
-        let (mut document, layers) = self.prepare_canvas_artwork_selection(source, nodes)?;
+        let (mut document, layers) =
+            self.prepare_canvas_artwork_selection(source, nodes, include_locked_references)?;
         let mut commands = VecDeque::new();
         plan(&mut document, &mut commands);
         let mut transforms = BTreeMap::new();
@@ -13135,12 +13160,23 @@ impl InspectedGddV1 {
         let mut document = self.canvas_snapping_defaults();
         document.network_interface = self.runtime_graph().await?.into_interface()?;
         load_root_layer_structure(&mut document.network_interface)?;
-        let selected = self.validate_layer_order_selection(&document, &edit.nodes)?;
+        let selected = self.resolve_root_layer_selection(&document, &edit.nodes)?;
+        let interface = &document.network_interface;
+        if edit.transforms.keys().any(|layer| {
+            !selected.contains(layer) || interface.selected_nodes().layer_locked(*layer, interface)
+        }) {
+            return Err(GddArchiveError::UnsupportedCanvasArtworkTransform);
+        }
         document
             .network_interface
             .selected_nodes_mut(&[])
             .ok_or(GddArchiveError::InvalidRootLayerGraph)?
-            .set_selected_nodes(selected);
+            .set_selected_nodes(
+                selected
+                    .into_iter()
+                    .map(LayerNodeIdentifier::to_node)
+                    .collect(),
+            );
         self.finish_root_layer_edit(
             &mut document,
             |document| {

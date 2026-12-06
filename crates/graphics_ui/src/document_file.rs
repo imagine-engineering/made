@@ -49,7 +49,7 @@ use graphite_editor::messages::portfolio::document::{
     DocumentMessageHandler,
     overlays::utility_types::OverlaysVisibilitySettings,
     utility_types::{
-        misc::{FlipAxis, PTZ, SnappingState},
+        misc::{AlignAggregate, AlignAxis, FlipAxis, PTZ, SnappingState},
         transformation::TransformType,
     },
 };
@@ -104,8 +104,8 @@ use crate::graph::{
 };
 use crate::node_catalog::{CatalogNodeInsert, NodeCatalog};
 use crate::tools::{
-    CanvasArtworkMenuTarget, CanvasArtworkNudgeForm, CanvasArtworkTransformForm, CanvasPathMotion,
-    CanvasPathPreview, CanvasPathTarget,
+    CanvasArtworkMenuTarget, CanvasArtworkMenuTransform, CanvasArtworkNudgeForm,
+    CanvasArtworkTransformForm, CanvasPathMotion, CanvasPathPreview, CanvasPathTarget,
 };
 
 actions!(
@@ -7064,19 +7064,65 @@ impl GraphiteDocumentItem {
                 let target = target.clone();
                 menu = menu.entry(label, None, move |window, cx| {
                     if let Err(error) = item.update(cx, |item, cx| {
-                        item.flip_scene_artwork(&target, axis, window, cx);
+                        item.transform_scene_artwork_from_menu(
+                            &target,
+                            CanvasArtworkMenuTransform::Flip(axis),
+                            window,
+                            cx,
+                        );
                     }) {
                         log::debug!("Graphite Canvas closed before flipping artwork: {error:#}");
                     }
                 });
             }
             let item = item.clone();
-            menu.entry("Nudge Position", None, move |window, cx| {
-                if let Err(error) = item.update(cx, |item, cx| {
-                    item.begin_scene_artwork_nudge(target.clone(), window, cx);
+            let nudge_item = item.clone();
+            let nudge_target = target.clone();
+            let menu = menu.entry("Nudge Position", None, move |window, cx| {
+                if let Err(error) = nudge_item.update(cx, |item, cx| {
+                    item.begin_scene_artwork_nudge(nudge_target.clone(), window, cx);
                 }) {
                     log::debug!("Graphite Canvas closed before opening the nudge form: {error:#}");
                 }
+            });
+            if target.selection.len() < 2 {
+                return menu;
+            }
+            menu.submenu("Align", move |mut menu, _, _| {
+                for (label, axis, aggregate) in [
+                    ("Align Left", AlignAxis::X, AlignAggregate::Min),
+                    (
+                        "Align Horizontal Center",
+                        AlignAxis::X,
+                        AlignAggregate::Center,
+                    ),
+                    ("Align Right", AlignAxis::X, AlignAggregate::Max),
+                    ("Align Top", AlignAxis::Y, AlignAggregate::Min),
+                    (
+                        "Align Vertical Center",
+                        AlignAxis::Y,
+                        AlignAggregate::Center,
+                    ),
+                    ("Align Bottom", AlignAxis::Y, AlignAggregate::Max),
+                ] {
+                    let item = item.clone();
+                    let target = target.clone();
+                    menu = menu.entry(label, None, move |window, cx| {
+                        if let Err(error) = item.update(cx, |item, cx| {
+                            item.transform_scene_artwork_from_menu(
+                                &target,
+                                CanvasArtworkMenuTransform::Align { axis, aggregate },
+                                window,
+                                cx,
+                            );
+                        }) {
+                            log::debug!(
+                                "Graphite Canvas closed before aligning artwork: {error:#}"
+                            );
+                        }
+                    });
+                }
+                menu
             })
         }))
     }
@@ -7112,10 +7158,10 @@ impl GraphiteDocumentItem {
         cx.notify();
     }
 
-    fn flip_scene_artwork(
+    fn transform_scene_artwork_from_menu(
         &mut self,
         target: &CanvasArtworkMenuTarget,
-        axis: FlipAxis,
+        operation: CanvasArtworkMenuTransform,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -7124,7 +7170,15 @@ impl GraphiteDocumentItem {
             self.report_changed_artwork_selection(cx);
             return;
         };
-        match archive.prepare_canvas_artwork_flip(document, &selection, axis) {
+        let edit = match operation {
+            CanvasArtworkMenuTransform::Flip(axis) => {
+                archive.prepare_canvas_artwork_flip(document, &selection, axis)
+            }
+            CanvasArtworkMenuTransform::Align { axis, aggregate } => {
+                archive.prepare_canvas_artwork_alignment(document, &selection, axis, aggregate)
+            }
+        };
+        match edit {
             Ok(edit) => {
                 let archive = archive.clone();
                 self.stage_working_layer_snapshot(
@@ -46558,6 +46612,268 @@ mod tests {
                 .expect("saved source document"),
         );
         compare(actual, expected);
+        assert_eq!(
+            filesystem.load_bytes(&source).await.expect("original ZIP"),
+            original.as_ref()
+        );
+    }
+
+    #[gpui::test]
+    async fn at_gra_xform_008_2_workspace_aligns_selected_artwork_on_both_axes(
+        cx: &mut TestAppContext,
+    ) {
+        use graphite_document_graph_storage::NodeMetadataSource;
+        use graphite_editor::messages::portfolio::document::utility_types::network_interface::storage_metadata::StorageMetadataView;
+
+        let SavedVectorFixture {
+            original,
+            origin,
+            curve_to_artboard,
+            rectangle_to_artboard,
+        } = saved_vector_fixture_with_full_path(None, None, true).await;
+        let (workspace, window) = native_workspace(cx).await;
+        window.simulate_resize(gpui::size(px(1400.), px(1050.)));
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let source = PathBuf::from("/project/align-artwork.gdd.zip");
+        filesystem
+            .write(&source, &original)
+            .await
+            .expect("source ZIP");
+        let item = workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(source.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open F-VECTOR")
+            .downcast::<GraphiteDocumentItem>()
+            .expect("Graphite document");
+        paint(window);
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+        let pane = window
+            .debug_bounds("GRAPHITE-GDD-DOCUMENT-CANVAS")
+            .expect("Canvas");
+        let sources = [
+            origin + curve_to_artboard.transform_point2(DVec2::new(35., 30.)),
+            origin + rectangle_to_artboard.transform_point2(DVec2::ZERO),
+        ];
+        let (selected, curve_position, target, navigation, mode) =
+            item.read_with(window, |item, cx| {
+                let canvas = item.scene_canvas.as_ref().expect("Canvas");
+                let target = canvas.target.expect("viewport");
+                let navigation = canvas.navigation.expect("camera");
+                let document_to_pane = navigation.document_to_pane(target.logical_size());
+                let archive = item.model.read(cx).gdd_contents().expect("working archive");
+                let source = canvas
+                    .snapping_document
+                    .as_deref()
+                    .expect("source geometry");
+                let selected = sources.map(|position| {
+                    let hit = archive
+                        .hit_test_canvas_artwork(
+                            source,
+                            document_to_pane.transform_point2(position),
+                        )
+                        .expect("separate editable artwork");
+                    *hit.layer_path().last().expect("saved layer")
+                });
+                assert_ne!(selected[0], selected[1]);
+                let point = document_to_pane.transform_point2(sources[0]);
+                (
+                    selected,
+                    pane.origin + gpui::point(px(point.x as f32), px(point.y as f32)),
+                    target,
+                    navigation,
+                    item.canvas_render_mode.clone(),
+                )
+            });
+        click_graph_point(
+            window,
+            curve_position,
+            gpui::MouseButton::Left,
+            Default::default(),
+        );
+        click_graph_point(
+            window,
+            curve_position,
+            gpui::MouseButton::Right,
+            Default::default(),
+        );
+        paint(window);
+        assert!(window.debug_bounds("MENU_ITEM-Flip Horizontal").is_some());
+        assert!(window.debug_bounds("MENU_SUBMENU-Align").is_none());
+        click_graph_point(
+            window,
+            pane.origin + gpui::point(px(12.), px(12.)),
+            gpui::MouseButton::Left,
+            Default::default(),
+        );
+        paint(window);
+        item.read_with(window, |item, cx| assert!(!item.is_dirty(cx)));
+        click(window, "GRAPHITE-GDD-CANVAS-BACK");
+        if window.debug_bounds("GRAPHITE-GDD-SAVED-GRAPH").is_none() {
+            click(window, "GRAPHITE-GDD-TOGGLE-SAVED-GRAPH");
+        }
+        let rows = item.read_with(window, |item, _| {
+            let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                panic!("native source Layers");
+            };
+            let layers = form.saved_layer_rows().expect("saved Layers");
+            selected.map(|id| {
+                let (index, _) = layers
+                    .iter()
+                    .find(|(_, layer)| layer.storage_id == id)
+                    .expect("visible artwork row");
+                format!("GRAPHITE-GDD-SAVED-LAYER-{index}")
+            })
+        });
+        for (selector, modifiers) in rows.into_iter().zip([
+            gpui::Modifiers::default(),
+            gpui::Modifiers {
+                platform: cfg!(target_os = "macos"),
+                control: !cfg!(target_os = "macos"),
+                ..Default::default()
+            },
+        ]) {
+            let point = window
+                .debug_bounds(Box::leak(selector.into_boxed_str()))
+                .expect("editable layer row")
+                .center();
+            click_graph_point(window, point, gpui::MouseButton::Left, modifiers);
+            paint(window);
+        }
+        click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+        click(window, "GRAPHITE-GDD-CANVAS-SELECT-TOOL");
+        item.read_with(window, |item, cx| {
+            let canvas = item.scene_canvas.as_ref().expect("Canvas");
+            let ids: BTreeSet<_> = item
+                .scene_layer_selection(&canvas.revision)
+                .iter()
+                .map(GddGraphNode::storage_id)
+                .collect();
+            assert_eq!(ids, BTreeSet::from(selected));
+            assert!(!item.is_dirty(cx));
+        });
+        let pane = window
+            .debug_bounds("GRAPHITE-GDD-DOCUMENT-CANVAS")
+            .expect("working Canvas");
+        let inspect = |document: &DocumentMessageHandler| {
+            let interface = &document.network_interface;
+            let metadata = document.metadata();
+            let storage = StorageMetadataView::new(interface);
+            selected.map(|id| {
+                let layer = metadata
+                    .all_layers()
+                    .find(|candidate| storage.storage_node_id(&[], candidate.to_node()) == Some(id))
+                    .expect("same artwork");
+                let parent = layer
+                    .ancestors(metadata)
+                    .nth(1)
+                    .and_then(|parent| storage.storage_node_id(&[], parent.to_node()));
+                (
+                    metadata.bounding_box_viewport(layer).expect("layer bounds"),
+                    parent,
+                )
+            })
+        };
+        let current = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, _| {
+                let canvas = item.scene_canvas.as_ref().expect("Canvas");
+                assert_eq!(canvas.navigation.expect("camera").camera, navigation.camera);
+                inspect(
+                    canvas
+                        .snapping_document
+                        .as_deref()
+                        .expect("source geometry"),
+                )
+            })
+        };
+        let check = |actual: [([DVec2; 2], _); 2], expected: [([DVec2; 2], _); 2]| {
+            for ((observed, actual_parent), (bounds, expected_parent)) in
+                actual.into_iter().zip(expected)
+            {
+                assert_eq!(actual_parent, expected_parent);
+                for (observed, expected) in observed.into_iter().zip(bounds) {
+                    assert!(
+                        observed.abs_diff_eq(expected, 1e-6),
+                        "expected {expected:?}, got {observed:?}"
+                    );
+                }
+            }
+        };
+        let before = current(window);
+        let [(first_bounds, _), (second_bounds, _)] = before;
+        let combined = [
+            first_bounds[0].min(second_bounds[0]),
+            first_bounds[1].max(second_bounds[1]),
+        ];
+        let mut last = before;
+        for (command, axis, aggregate) in [
+            ("MENU_ITEM-Align Left", DVec2::X, AlignAggregate::Min),
+            (
+                "MENU_ITEM-Align Horizontal Center",
+                DVec2::X,
+                AlignAggregate::Center,
+            ),
+            ("MENU_ITEM-Align Right", DVec2::X, AlignAggregate::Max),
+            ("MENU_ITEM-Align Top", DVec2::Y, AlignAggregate::Min),
+            (
+                "MENU_ITEM-Align Vertical Center",
+                DVec2::Y,
+                AlignAggregate::Center,
+            ),
+            ("MENU_ITEM-Align Bottom", DVec2::Y, AlignAggregate::Max),
+        ] {
+            let anchor = |bounds: [DVec2; 2]| match aggregate {
+                AlignAggregate::Min => bounds[0],
+                AlignAggregate::Max => bounds[1],
+                AlignAggregate::Center => bounds[0].midpoint(bounds[1]),
+            };
+            last = before.map(|(bounds, parent)| {
+                let delta = (anchor(combined) - anchor(bounds)) * axis;
+                (bounds.map(|point| point + delta), parent)
+            });
+            assert_ne!(last, before);
+            click_graph_point(
+                window,
+                pane.center(),
+                gpui::MouseButton::Right,
+                Default::default(),
+            );
+            paint(window);
+            click(window, "MENU_SUBMENU-Align");
+            click(window, command);
+            window.run_until_parked();
+            paint(window);
+            check(current(window), last);
+            window.dispatch_action(editor::actions::Undo);
+            window.run_until_parked();
+            paint(window);
+            check(current(window), before);
+        }
+        window.dispatch_action(editor::actions::Redo);
+        window.run_until_parked();
+        paint(window);
+        check(current(window), last);
+
+        click(window, "GRAPHITE-GDD-CANVAS-BACK");
+        click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+        let destination = PathBuf::from("/project/aligned-artwork.gdd");
+        window.simulate_new_path_selection(|_| Some(destination.clone()));
+        window.run_until_parked();
+        let reopened = read_graphite_folder(filesystem.as_ref(), &destination)
+            .await
+            .expect("reopen aligned artwork");
+        let output = reopened
+            .render_document_canvas(mode.target(target), Some(navigation.camera))
+            .await
+            .expect("reopen Canvas");
+        check(
+            inspect(output.snapping_document.as_deref().expect("saved geometry")),
+            last,
+        );
         assert_eq!(
             filesystem.load_bytes(&source).await.expect("original ZIP"),
             original.as_ref()

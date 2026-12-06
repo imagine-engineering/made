@@ -11,7 +11,10 @@ use graphics_core::formats::gdd::{
 use graphite_core_types::Color;
 use graphite_editor::{
     consts::{BRUSH_FLOW_DEFAULT, BRUSH_HARDNESS_DEFAULT, BRUSH_SIZE_DEFAULT},
-    messages::tool::tool_messages::path_tool::PathOverlayMode,
+    messages::{
+        portfolio::document::utility_types::misc::{AlignAggregate, AlignAxis, FlipAxis},
+        tool::tool_messages::path_tool::PathOverlayMode,
+    },
 };
 use graphite_graph_craft::document::value::DVec2;
 use graphite_std::{
@@ -24,6 +27,14 @@ use settings::SettingsStore;
 pub(crate) struct CanvasFillPress {
     pub edit: GddCanvasFillEdit,
     pub pane: gpui::Bounds<gpui::Pixels>,
+}
+
+pub(crate) enum CanvasArtworkMenuTransform {
+    Flip(FlipAxis),
+    Align {
+        axis: AlignAxis,
+        aggregate: AlignAggregate,
+    },
 }
 
 #[derive(Clone)]
