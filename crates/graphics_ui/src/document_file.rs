@@ -29,15 +29,16 @@ use graphics_core::formats::{
         GddCanvasPathDrawingGesture, GddCanvasPathDrawingTool, GddCanvasPathEdit,
         GddCanvasPathHandle, GddCanvasPathHandleEdit, GddCanvasPathHandleModifiers,
         GddCanvasPathPointer, GddCanvasPathTransformStart, GddCanvasRenderTarget,
-        GddCombineVec2Input, GddDocumentCanvasOutput, GddEllipseAxis, GddExportContent,
-        GddGraphGeometry, GddGraphInputPort, GddGraphInspection, GddGraphLayerPreview,
-        GddGraphNetwork, GddGraphNode, GddGraphPortSource, GddHistoryDirection,
-        GddLayerBlendingChange, GddLayerGrouping, GddLayerOpacityKind, GddLayerOrder,
-        GddNoisePatternChoice, GddNumericGraphEvaluator, GddNumericImportKind, GddNumericValue,
-        GddPinnedNodeMove, GddRasterAdjustmentInput, GddRasterAdjustmentValue, GddRecoverySource,
-        GddRootLayer, GddRootLayerChange, GddSavedView, GddSplitVec2Input, ImportOrExport,
-        InspectedGddV1, StorageNodeId, create_gdd_folder, create_gdd_folder_from_image,
-        inspect_gdd_folder_files, open_gdd_archive,
+        GddCanvasWorkingColorAction, GddCombineVec2Input, GddDocumentCanvasOutput, GddEllipseAxis,
+        GddExportContent, GddGraphGeometry, GddGraphInputPort, GddGraphInspection,
+        GddGraphLayerPreview, GddGraphNetwork, GddGraphNode, GddGraphPortSource,
+        GddHistoryDirection, GddLayerBlendingChange, GddLayerGrouping, GddLayerOpacityKind,
+        GddLayerOrder, GddNoisePatternChoice, GddNumericGraphEvaluator, GddNumericImportKind,
+        GddNumericValue, GddPinnedNodeMove, GddRasterAdjustmentInput, GddRasterAdjustmentValue,
+        GddRecoverySource, GddRootLayer, GddRootLayerChange, GddSavedView, GddSplitVec2Input,
+        ImportOrExport, InspectedGddV1, StorageNodeId, change_canvas_working_colors,
+        create_gdd_folder, create_gdd_folder_from_image, inspect_gdd_folder_files,
+        open_gdd_archive,
     },
     legacy::{LegacyDocumentSchema, PreservedLegacyDocument, inspect_legacy_document},
 };
@@ -111,6 +112,10 @@ actions!(
         ActivateCanvasPenTool,
         /// Activates the Freehand tool in the Graphite Canvas.
         ActivateCanvasFreehandTool,
+        /// Resets the Graphite Canvas working colors.
+        ResetCanvasWorkingColors,
+        /// Swaps the Graphite Canvas working colors.
+        SwapCanvasWorkingColors,
         /// Activates the Fill tool in the Graphite Canvas.
         ActivateCanvasFillTool,
         /// Cancels a pending Fill gesture.
@@ -178,6 +183,8 @@ pub(crate) fn init(cx: &mut App) {
         gpui::KeyBinding::new("v", ActivateCanvasSelectTool, Some("GraphiteCanvas")),
         gpui::KeyBinding::new("p", ActivateCanvasPenTool, Some("GraphiteCanvas")),
         gpui::KeyBinding::new("n", ActivateCanvasFreehandTool, Some("GraphiteCanvas")),
+        gpui::KeyBinding::new("d", ResetCanvasWorkingColors, Some("GraphiteCanvas")),
+        gpui::KeyBinding::new("shift-x", SwapCanvasWorkingColors, Some("GraphiteCanvas")),
         gpui::KeyBinding::new("f", ActivateCanvasFillTool, Some("GraphiteCanvas")),
         gpui::KeyBinding::new("escape", CancelCanvasFill, Some("GraphiteCanvasFill")),
         gpui::KeyBinding::new("i", ActivateCanvasEyedropperTool, Some("GraphiteCanvas")),
@@ -1024,6 +1031,7 @@ pub(crate) struct GraphiteDocumentItem {
     embed_legacy_document: bool,
     saved_view: SavedViewPanel,
     scene_canvas: Option<SavedSceneCanvas>,
+    canvas_working_colors: [graphite_core_types::Color; 2],
     canvas_render_mode: SavedSceneRenderMode,
     canvas_graph_fade: f64,
     node_catalog: NodeCatalogPanel,
@@ -1155,7 +1163,6 @@ struct SavedSceneCanvas {
     gradient_layer: Option<StorageNodeId>,
     gradient_drag: Option<SavedCanvasGradientDrag>,
     fill_press: Option<crate::tools::CanvasFillPress>,
-    fill_colors: [graphite_core_types::Color; 2],
     fill_colors_form: Option<SavedFillColorsForm>,
     fill_hover: Option<SavedSceneFillOverlay>,
     freehand_weight: Option<f64>,
@@ -2905,6 +2912,7 @@ impl GraphiteDocumentItem {
             embed_legacy_document: false,
             saved_view: SavedViewPanel::Closed,
             scene_canvas: None,
+            canvas_working_colors: graphics_core::formats::gdd::DEFAULT_CANVAS_WORKING_COLORS,
             canvas_render_mode: SavedSceneRenderMode::default(),
             canvas_graph_fade: 80.,
             node_catalog: NodeCatalogPanel::Closed,
@@ -2956,7 +2964,6 @@ impl GraphiteDocumentItem {
             gradient_layer: None,
             gradient_drag: None,
             fill_press: None,
-            fill_colors: graphics_core::formats::gdd::DEFAULT_CANVAS_WORKING_COLORS,
             fill_colors_form: None,
             fill_hover: None,
             freehand_weight: None,
@@ -4846,6 +4853,63 @@ impl GraphiteDocumentItem {
         true
     }
 
+    fn change_scene_working_colors(
+        &mut self,
+        action: GddCanvasWorkingColorAction,
+        form_input: Option<EntityId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.scene_vector_document(cx).is_none()
+            || form_input.is_some_and(|input| {
+                self.scene_canvas
+                    .as_ref()
+                    .and_then(|canvas| canvas.fill_colors_form.as_ref())
+                    .is_none_or(|form| form.primary.entity_id() != input)
+            })
+        {
+            return false;
+        }
+        match change_canvas_working_colors(self.canvas_working_colors, action) {
+            Ok(colors) => {
+                self.canvas_working_colors = colors;
+                self.copy_feedback = None;
+                if let Some(form) = self
+                    .scene_canvas
+                    .as_mut()
+                    .and_then(|canvas| canvas.fill_colors_form.as_mut())
+                {
+                    let [primary, secondary] = colors
+                        .map(|color| graphite_core_types::color::SRGBA8::from(color).to_css_hex());
+                    form.primary
+                        .update(cx, |field, cx| field.set_text(primary, window, cx));
+                    form.secondary
+                        .update(cx, |field, cx| field.set_text(secondary, window, cx));
+                    form.error = None;
+                }
+                if let Some(canvas) = self
+                    .scene_canvas
+                    .as_ref()
+                    .filter(|canvas| canvas.fill_hover.is_some())
+                    && let Some(pane) = canvas.pane_bounds.get()
+                {
+                    let instance = canvas.instance.clone();
+                    self.refresh_scene_fill_hover(
+                        &instance,
+                        pane,
+                        window.mouse_position(),
+                        window.modifiers(),
+                        window,
+                        cx,
+                    );
+                }
+            }
+            Err(error) => self.copy_feedback = Some((error.to_string().into(), Color::Error)),
+        }
+        cx.notify();
+        true
+    }
+
     fn toggle_scene_fill_colors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(canvas) = self
             .scene_canvas
@@ -4865,7 +4929,7 @@ impl GraphiteDocumentItem {
                     edit
                 })
             };
-            let [primary, secondary] = canvas.fill_colors.map(&mut field);
+            let [primary, secondary] = self.canvas_working_colors.map(&mut field);
             primary.focus_handle(cx).focus(window, cx);
             canvas.clear_fill_hover(Some(window), cx);
             canvas.fill_colors_form = Some(SavedFillColorsForm {
@@ -4902,7 +4966,7 @@ impl GraphiteDocumentItem {
         let secondary = parse_css_color(&form.secondary.read(cx).text(cx));
         match (primary, secondary) {
             (Some(primary), Some(secondary)) => {
-                canvas.fill_colors = [primary, secondary];
+                self.canvas_working_colors = [primary, secondary];
                 canvas.fill_colors_form = None;
                 self.focus_handle.focus(window, cx);
             }
@@ -5075,9 +5139,7 @@ impl GraphiteDocumentItem {
                     PrimarySecondary::Primary => 0,
                     PrimarySecondary::Secondary => 1,
                 };
-                if let Some(canvas) = &mut self.scene_canvas {
-                    canvas.fill_colors[index] = color;
-                }
+                self.canvas_working_colors[index] = color;
             }
             Ok(None) => {}
             Err(error) => self.copy_feedback = Some((error.into(), Color::Error)),
@@ -5143,7 +5205,7 @@ impl GraphiteDocumentItem {
                 document,
                 (target.logical_size(), target.scale),
                 pointer,
-                canvas.fill_colors,
+                self.canvas_working_colors,
                 [red, green, blue],
             )
             .map_err(|error| error.to_string())
@@ -5194,22 +5256,22 @@ impl GraphiteDocumentItem {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(canvas) = self.scene_canvas.as_ref().filter(|canvas| {
+        if !self.scene_canvas.as_ref().is_some_and(|canvas| {
             canvas.gradient_armed
                 && canvas.gradient_drag.is_none()
                 && Arc::ptr_eq(&canvas.instance, &controls.instance)
                 && Arc::ptr_eq(&canvas.revision, &controls.revision)
                 && self.scene_gradient_selection(canvas) == Some(controls.selection)
-        }) else {
+        }) {
             return;
-        };
+        }
         let Some((archive, document)) = self.scene_vector_document(cx) else {
             return;
         };
         let edit = archive.prepare_canvas_gradient_options(
             document,
             controls.selection,
-            canvas.fill_colors,
+            self.canvas_working_colors,
             options,
         );
         let archive = archive.clone();
@@ -5331,7 +5393,7 @@ impl GraphiteDocumentItem {
                 document,
                 context.clone(),
                 pointer,
-                canvas.fill_colors,
+                self.canvas_working_colors,
                 selection,
             )?;
             let scene = context.take_scene();
@@ -5374,7 +5436,7 @@ impl GraphiteDocumentItem {
                 document,
                 (target.logical_size(), target.scale),
                 pointer,
-                canvas.fill_colors,
+                self.canvas_working_colors,
                 self.scene_gradient_selection(canvas),
             );
             let Some(canvas) = &mut self.scene_canvas else {
@@ -5583,7 +5645,7 @@ impl GraphiteDocumentItem {
                 document,
                 context.clone(),
                 pointer,
-                canvas.fill_colors,
+                self.canvas_working_colors,
                 &self.scene_fill_selection(&canvas.revision),
             )?;
             Ok(CanvasFillOverlay::decode(context)?.map(|pattern| (pattern, target)))
@@ -5652,7 +5714,7 @@ impl GraphiteDocumentItem {
                 document,
                 (viewport.logical_size(), viewport.scale),
                 pointer,
-                canvas.fill_colors,
+                self.canvas_working_colors,
                 &selection,
             );
             let Some(canvas) = &mut self.scene_canvas else {
@@ -8069,9 +8131,41 @@ impl GraphiteDocumentItem {
                 &form.secondary,
             ))
             .child(
-                Button::new("graphite-fill-colors-apply", "Apply").on_click(cx.listener(
-                    move |item, _, window, cx| item.apply_scene_fill_colors(input, window, cx),
-                )),
+                h_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .debug_selector(|| "GRAPHITE-GDD-FILL-COLORS-SWAP".into())
+                            .child(Button::new("graphite-fill-colors-swap", "Swap").on_click(
+                                cx.listener(move |item, _, window, cx| {
+                                    item.change_scene_working_colors(
+                                        GddCanvasWorkingColorAction::Swap,
+                                        Some(input),
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "GRAPHITE-GDD-FILL-COLORS-RESET".into())
+                            .child(Button::new("graphite-fill-colors-reset", "Reset").on_click(
+                                cx.listener(move |item, _, window, cx| {
+                                    item.change_scene_working_colors(
+                                        GddCanvasWorkingColorAction::Reset,
+                                        Some(input),
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            )),
+                    )
+                    .child(Button::new("graphite-fill-colors-apply", "Apply").on_click(
+                        cx.listener(move |item, _, window, cx| {
+                            item.apply_scene_fill_colors(input, window, cx);
+                        }),
+                    )),
             )
             .when_some(form.error.clone(), |view, error| {
                 view.child(Label::new(error).color(Color::Error))
@@ -17608,6 +17702,38 @@ impl Render for GraphiteDocumentItem {
                     cx.propagate();
                 }
             }))
+            .on_action(
+                cx.listener(|item, _: &ResetCanvasWorkingColors, window, cx| {
+                    if item.focus_handle.is_focused(window)
+                        && item.change_scene_working_colors(
+                            GddCanvasWorkingColorAction::Reset,
+                            None,
+                            window,
+                            cx,
+                        )
+                    {
+                        cx.stop_propagation();
+                    } else {
+                        cx.propagate();
+                    }
+                }),
+            )
+            .on_action(
+                cx.listener(|item, _: &SwapCanvasWorkingColors, window, cx| {
+                    if item.focus_handle.is_focused(window)
+                        && item.change_scene_working_colors(
+                            GddCanvasWorkingColorAction::Swap,
+                            None,
+                            window,
+                            cx,
+                        )
+                    {
+                        cx.stop_propagation();
+                    } else {
+                        cx.propagate();
+                    }
+                }),
+            )
             .on_action(cx.listener(|item, _: &ActivateCanvasFillTool, window, cx| {
                 if item.focus_handle.is_focused(window) && item.toggle_scene_fill_tool(window, cx) {
                     cx.stop_propagation();
@@ -36631,6 +36757,147 @@ mod tests {
         .await;
     }
 
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_tool_010_2_workspace_swaps_and_resets_local_working_colors(
+        cx: &mut TestAppContext,
+    ) {
+        use graphite_core_types::{Color, misc::parse_css_color};
+
+        let SavedVectorFixture {
+            original,
+            origin,
+            rectangle_to_artboard,
+            ..
+        } = saved_vector_fixture_with_full_path(None, None, false).await;
+        let (workspace, window) = native_workspace(cx).await;
+        window.simulate_resize(gpui::size(px(1200.), px(900.)));
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let source = PathBuf::from("/project/working-colors.gdd.zip");
+        filesystem
+            .write(&source, &original)
+            .await
+            .expect("source ZIP");
+        let item = workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(source.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open saved vector scene")
+            .downcast::<GraphiteDocumentItem>()
+            .expect("Graphite document");
+        paint(window);
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+        click(window, "GRAPHITE-GDD-CANVAS-SELECT-TOOL");
+        window.simulate_keystrokes("f");
+        paint(window);
+        click(window, "GRAPHITE-GDD-CANVAS-FILL-COLORS");
+        let revision = item.read_with(window, |item, cx| item.model.read(cx).revision.clone());
+        let values = ["#2080C080", "#DF781E"];
+        let stored = values.map(|value| parse_css_color(value).expect("typed fixture color"));
+        item.update_in(window, |item, window, cx| {
+            let form = item
+                .scene_canvas
+                .as_ref()
+                .expect("Canvas")
+                .fill_colors_form
+                .as_ref()
+                .expect("working colors");
+            form.primary
+                .update(cx, |field, cx| field.set_text(values[0], window, cx));
+            form.secondary
+                .update(cx, |field, cx| field.set_text(values[1], window, cx));
+        });
+        window.simulate_keystrokes("enter");
+        paint(window);
+        let colors = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, cx| {
+                assert!(!item.is_dirty(cx));
+                assert!(Arc::ptr_eq(&item.model.read(cx).revision, &revision));
+                item.canvas_working_colors
+            })
+        };
+        assert_eq!(colors(window), stored);
+        click(window, "GRAPHITE-GDD-CANVAS-FILL-COLORS");
+        click(window, "GRAPHITE-GDD-FILL-COLORS-SWAP");
+        let swapped = [stored[1], stored[0]];
+        assert_eq!(colors(window), swapped);
+        item.read_with(window, |item, cx| {
+            let form = item
+                .scene_canvas
+                .as_ref()
+                .expect("Canvas")
+                .fill_colors_form
+                .as_ref()
+                .expect("working colors");
+            assert_eq!(
+                parse_css_color(&form.primary.read(cx).text(cx)),
+                Some(swapped[0])
+            );
+            assert_eq!(
+                parse_css_color(&form.secondary.read(cx).text(cx)),
+                Some(swapped[1])
+            );
+        });
+        click(window, "GRAPHITE-GDD-CANVAS-BACK");
+        click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+        click(window, "GRAPHITE-GDD-CANVAS-SELECT-TOOL");
+        window.simulate_keystrokes("h");
+        paint(window);
+        assert_eq!(colors(window), swapped);
+        window.simulate_keystrokes("shift-x");
+        paint(window);
+        assert_eq!(colors(window), stored);
+        window.simulate_keystrokes("f");
+        paint(window);
+        let pane = window
+            .debug_bounds("GRAPHITE-GDD-DOCUMENT-CANVAS")
+            .expect("Canvas");
+        let centre = origin + rectangle_to_artboard.transform_point2(DVec2::ZERO);
+        let position = item.read_with(window, |item, _| {
+            let canvas = item.scene_canvas.as_ref().expect("Canvas");
+            canvas
+                .navigation
+                .expect("camera")
+                .document_to_pane(canvas.target.expect("viewport").logical_size())
+                .transform_point2(centre)
+        });
+        window.simulate_mouse_move(
+            pane.origin + gpui::point(px(position.x as f32), px(position.y as f32)),
+            None,
+            Default::default(),
+        );
+        paint(window);
+        let hover = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, _| {
+                item.scene_canvas
+                    .as_ref()
+                    .expect("Canvas")
+                    .fill_hover
+                    .as_ref()
+                    .expect("Fill preview")
+                    .image
+                    .clone()
+            })
+        };
+        let custom = hover(window);
+        window.simulate_keystrokes("d");
+        paint(window);
+        assert_eq!(colors(window), [Color::BLACK, Color::WHITE]);
+        assert_ne!(custom.id, hover(window).id);
+        assert_eq!(
+            filesystem
+                .load_bytes(&source)
+                .await
+                .expect("original ZIP")
+                .as_slice(),
+            original.as_ref()
+        );
+    }
+
     async fn blank_paint_layer_fixture(size: DVec2) -> Vec<u8> {
         use graphite_document_graph_storage::NodeMetadataSource;
         use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::resolve_network_node_type;
@@ -37303,7 +37570,7 @@ mod tests {
             let y = ((index / width) as f64 + 0.5) / target.scale;
             (
                 pane.origin + gpui::point(px(x as f32), px(y as f32)),
-                canvas.fill_colors,
+                item.canvas_working_colors,
                 item.model.read(cx).revision.clone(),
             )
         });
@@ -37311,7 +37578,7 @@ mod tests {
             item.read_with(window, |item, cx| {
                 assert!(!item.is_dirty(cx));
                 assert!(Arc::ptr_eq(&item.model.read(cx).revision, &revision));
-                item.scene_canvas.as_ref().expect("Canvas").fill_colors
+                item.canvas_working_colors
             })
         };
         window.simulate_mouse_down(position, gpui::MouseButton::Left, Default::default());
@@ -37369,7 +37636,7 @@ mod tests {
         item.read_with(window, |item, _| {
             let canvas = item.scene_canvas.as_ref().expect("Canvas");
             assert!(canvas.fill_armed && !canvas.eyedropper_armed);
-            assert_eq!(canvas.fill_colors, [Color::RED, Color::RED]);
+            assert_eq!(item.canvas_working_colors, [Color::RED, Color::RED]);
         });
         assert_eq!(
             filesystem
@@ -37894,7 +38161,7 @@ mod tests {
                         .is_some()
                 );
                 assert_eq!(
-                    canvas.fill_colors,
+                    item.canvas_working_colors,
                     graphics_core::formats::gdd::DEFAULT_CANVAS_WORKING_COLORS
                 );
             });
@@ -37908,7 +38175,7 @@ mod tests {
             item.read_with(window, |item, _| {
                 let canvas = item.scene_canvas.as_ref().expect("Canvas");
                 assert!(canvas.fill_colors_form.is_none());
-                assert_eq!(canvas.fill_colors, colors);
+                assert_eq!(item.canvas_working_colors, colors);
             });
             assert_clean(window);
             colors

@@ -72,6 +72,7 @@ use graphite_editor::{
             PreferencesMessageHandler, ToolMessage, ViewportMessage, ViewportMessageHandler,
         },
         tool::{
+            ToolMessageContext, ToolMessageHandler,
             common_functionality::{
                 graph_modification_utils::get_fill_color, pivot::PivotGizmo,
                 shape_editor::ShapeState, stroke_options::StrokeOptionsUpdate,
@@ -749,6 +750,47 @@ impl GddCanvasArtworkHit {
 }
 
 pub const DEFAULT_CANVAS_WORKING_COLORS: [Color; 2] = [Color::BLACK, Color::WHITE];
+
+#[derive(Clone, Copy)]
+pub enum GddCanvasWorkingColorAction {
+    Reset,
+    Swap,
+}
+
+pub fn change_canvas_working_colors(
+    [primary_color, secondary_color]: [Color; 2],
+    action: GddCanvasWorkingColorAction,
+) -> Result<[Color; 2], GddArchiveError> {
+    let message = match action {
+        GddCanvasWorkingColorAction::Reset => ToolMessage::ResetColors,
+        GddCanvasWorkingColorAction::Swap => ToolMessage::SwapColors,
+    };
+    let executor = source_path_tool_executor()?.lock().map_err(|_| {
+        GddArchiveError::GraphLayerPreviewEvaluation(
+            "The source Graphite tool runtime is unavailable.".into(),
+        )
+    })?;
+    let mut tool = ToolMessageHandler::default();
+    tool.tool_state.document_tool_data = DocumentToolData {
+        primary_color,
+        secondary_color,
+    };
+    tool.process_message(
+        message,
+        &mut VecDeque::new(),
+        ToolMessageContext {
+            document_id: DocumentId(0),
+            document: &mut DocumentMessageHandler::default(),
+            input: &InputPreprocessorMessageHandler::default(),
+            fonts: &FontsMessageHandler::default(),
+            node_graph: &executor,
+            preferences: &PreferencesMessageHandler::default(),
+            viewport: &ViewportMessageHandler::default(),
+        },
+    );
+    let data = &tool.tool_state.document_tool_data;
+    Ok([data.primary_color, data.secondary_color])
+}
 
 pub struct GddCanvasFillEdit {
     snapshot: Arc<()>,
