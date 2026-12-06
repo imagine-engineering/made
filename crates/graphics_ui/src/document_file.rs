@@ -11925,6 +11925,7 @@ canvas.resize_armed = !canvas.resize_armed;
                 .chain(node.polygon_radius())
                 .chain(node.arc_parameters().into_iter().flatten())
                 .chain(node.spiral_turns())
+                .chain(node.spiral_angular_resolution())
                 .chain(node.arrow_dimensions().into_iter().flatten())
                 .map(|value| value.to_string())
                 .chain(node.shape_sides().map(|value| value.to_string()));
@@ -14899,6 +14900,7 @@ canvas.resize_armed = !canvas.resize_armed;
                         GddArchiveError::InvalidShapeSides
                     }
                     GddShapeParameter::SpiralTurns => GddArchiveError::InvalidSpiralTurns,
+                    GddShapeParameter::SpiralResolution => GddArchiveError::InvalidSpiralResolution,
                     GddShapeParameter::ArcStartAngle | GddShapeParameter::ArcSweepAngle => {
                         GddArchiveError::InvalidArcAngle
                     }
@@ -15698,14 +15700,24 @@ canvas.resize_armed = !canvas.resize_armed;
                 ),
             ]
         } else if node.spiral_turns().is_some() {
-            &[(
-                GddShapeParameter::SpiralTurns,
-                "Turns",
-                "GRAPHITE-GDD-SAVED-SPIRAL-TURNS",
-                "GRAPHITE-GDD-APPLY-SAVED-SPIRAL-TURNS",
-                "Apply Turns",
-                "Save Turns in a Copy",
-            )]
+            &[
+                (
+                    GddShapeParameter::SpiralTurns,
+                    "Turns",
+                    "GRAPHITE-GDD-SAVED-SPIRAL-TURNS",
+                    "GRAPHITE-GDD-APPLY-SAVED-SPIRAL-TURNS",
+                    "Apply Turns",
+                    "Save Turns in a Copy",
+                ),
+                (
+                    GddShapeParameter::SpiralResolution,
+                    "Angular Resolution (°)",
+                    "GRAPHITE-GDD-SAVED-SPIRAL-RESOLUTION",
+                    "GRAPHITE-GDD-APPLY-SAVED-SPIRAL-RESOLUTION",
+                    "Apply Angular Resolution",
+                    "Save Angular Resolution in a Copy",
+                ),
+            ]
         } else if node.polygon_radius().is_some() {
             &[
                 (
@@ -47779,7 +47791,9 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn at_r13_7_workspace_edits_and_reopens_saved_spiral_turns(cx: &mut TestAppContext) {
+    async fn at_r13_7_workspace_edits_and_reopens_saved_spiral_turns_and_resolution(
+        cx: &mut TestAppContext,
+    ) {
         use graphite_core_types::NodeParameter;
         use graphite_std::vector_nodes::generator_nodes::spiral;
 
@@ -47867,6 +47881,54 @@ mod tests {
             previous = Some(turns);
         }
 
+        let angular_resolution = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, _| {
+                let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                    panic!("ready Spiral Inspector");
+                };
+                let node = form.selected_node().expect("selected Spiral");
+                let port = node
+                    .input_ports()
+                    .iter()
+                    .find(|port| port.index == spiral::AngularResolutionInput::INDEX)
+                    .expect("pinned Angular Resolution connector");
+                assert!(port.source.is_none());
+                (node.spiral_angular_resolution(), port.exposed)
+            })
+        };
+        let set_resolution = |window: &mut gpui::VisualTestContext, text: &str| {
+            click(window, "GRAPHITE-GDD-SAVED-SPIRAL-RESOLUTION");
+            window.dispatch_action(editor::actions::SelectAll);
+            window.simulate_input(text);
+            click(window, "GRAPHITE-GDD-APPLY-SAVED-SPIRAL-RESOLUTION");
+        };
+        let (initial_resolution, resolution_exposed) = angular_resolution(window);
+        assert_eq!(initial_resolution, Some(90.));
+        for rejected in ["0.5", "181", "1"] {
+            set_resolution(window, rejected);
+            assert_eq!(state(window), (previous, identity, exposed, history, false));
+            assert_eq!(
+                angular_resolution(window),
+                (initial_resolution, resolution_exposed)
+            );
+            item.read_with(window, |item, _| assert!(item.copy_feedback.is_some()));
+        }
+        set_resolution(window, "45.5");
+        history += 1;
+        let edited = (previous, identity, exposed, history, false);
+        let edited_resolution = (Some(45.5), resolution_exposed);
+        assert_eq!(state(window), edited);
+        assert_eq!(angular_resolution(window), edited_resolution);
+        click(window, "GRAPHITE-GDD-UNDO");
+        assert_eq!(state(window), (previous, identity, exposed, history, true));
+        assert_eq!(
+            angular_resolution(window),
+            (initial_resolution, resolution_exposed)
+        );
+        click(window, "GRAPHITE-GDD-REDO");
+        assert_eq!(state(window), edited);
+        assert_eq!(angular_resolution(window), edited_resolution);
+
         let destination = PathBuf::from("/project/saved-spiral-turns.gdd");
         click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
         window.simulate_new_path_selection(|_| Some(destination.clone()));
@@ -47884,6 +47946,7 @@ mod tests {
             .find(|node| node.storage_id() == identity)
             .expect("same Spiral");
         assert_eq!(node.spiral_turns(), Some(7.25));
+        assert_eq!(node.spiral_angular_resolution(), Some(45.5));
         assert_eq!(
             read_graphite_folder(filesystem.as_ref(), &source)
                 .await

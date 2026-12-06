@@ -574,6 +574,12 @@ pub enum GddArchiveError {
     InvalidSpiralTurns,
     #[error("The Spiral Turns value did not change")]
     UnchangedSpiralTurns,
+    #[error("This Spiral does not have editable literal Angular Resolution")]
+    UnsupportedSpiralResolution,
+    #[error("Enter a Spiral Angular Resolution from 1° through 180°")]
+    InvalidSpiralResolution,
+    #[error("The Spiral Angular Resolution did not change")]
+    UnchangedSpiralResolution,
     #[error("This Arrow does not have editable literal dimensions")]
     UnsupportedArrowDimension,
     #[error("Enter a nonnegative Arrow dimension that can be rendered")]
@@ -3671,6 +3677,7 @@ enum SavedGraphicProfile {
     Spiral {
         turns: f64,
         outer_radius: f64,
+        angular_resolution: f64,
     },
     Grid,
     Arrow {
@@ -3761,6 +3768,7 @@ pub enum GddShapeParameter {
     ArcStartAngle,
     ArcSweepAngle,
     SpiralTurns,
+    SpiralResolution,
     ArrowShaftWidth,
     ArrowHeadWidth,
     ArrowHeadLength,
@@ -3785,6 +3793,7 @@ impl GddShapeParameter {
             Self::RectangleHeight
             | Self::EllipseRadius(GddEllipseAxis::Y)
             | Self::ArcStartAngle
+            | Self::SpiralResolution
             | Self::ArrowHeadWidth
             | Self::StarInnerRadius
             | Self::PolygonSides => 1,
@@ -3802,6 +3811,7 @@ impl GddShapeParameter {
             Self::ArcStartAngle => arc::StartAngleInput::INDEX,
             Self::ArcSweepAngle => arc::SweepAngleInput::INDEX,
             Self::SpiralTurns => spiral::TurnsInput::INDEX,
+            Self::SpiralResolution => spiral::AngularResolutionInput::INDEX,
             Self::ArrowShaftWidth => arrow::ShaftWidthInput::INDEX,
             Self::ArrowHeadWidth => arrow::HeadWidthInput::INDEX,
             Self::ArrowHeadLength => arrow::HeadLengthInput::INDEX,
@@ -3837,12 +3847,13 @@ impl GddShapeParameter {
                 },
             ) => Some(parameters.map(Some)),
             (
-                Self::SpiralTurns,
+                Self::SpiralTurns | Self::SpiralResolution,
                 SavedGraphicProfile::Spiral {
                     turns,
                     outer_radius,
+                    angular_resolution,
                 },
-            ) => Some([Some(turns), Some(outer_radius), None]),
+            ) => Some([Some(turns), Some(angular_resolution), Some(outer_radius)]),
             (
                 Self::PolygonRadius | Self::PolygonSides,
                 SavedGraphicProfile::Polygon { radius, sides },
@@ -3882,6 +3893,11 @@ impl GddShapeParameter {
                 GddArchiveError::UnsupportedShapeRadius,
                 GddArchiveError::InvalidShapeRadius,
                 GddArchiveError::UnchangedShapeRadius,
+            ],
+            Self::SpiralResolution => [
+                GddArchiveError::UnsupportedSpiralResolution,
+                GddArchiveError::InvalidSpiralResolution,
+                GddArchiveError::UnchangedSpiralResolution,
             ],
             Self::SpiralTurns => [
                 GddArchiveError::UnsupportedSpiralTurns,
@@ -3925,6 +3941,9 @@ impl GddShapeParameter {
             Self::SpiralTurns => {
                 valid_saved_spiral_turns(value).then_some(TaggedValue::Number(value))
             }
+            Self::SpiralResolution => SPIRAL_ANGULAR_RESOLUTION
+                .contains(&value)
+                .then_some(TaggedValue::Number(value)),
             Self::ArrowShaftWidth | Self::ArrowHeadWidth | Self::ArrowHeadLength => {
                 valid_saved_arrow_dimension(value).then_some(TaggedValue::Number(value))
             }
@@ -5209,6 +5228,15 @@ impl GddGraphNode {
     pub fn arrow_dimensions(&self) -> Option<[f64; 3]> {
         match self.graphic_profile? {
             SavedGraphicProfile::Arrow { dimensions, .. } => Some(dimensions),
+            _ => None,
+        }
+    }
+
+    pub fn spiral_angular_resolution(&self) -> Option<f64> {
+        match self.graphic_profile? {
+            SavedGraphicProfile::Spiral {
+                angular_resolution, ..
+            } => Some(angular_resolution),
             _ => None,
         }
     }
@@ -15949,6 +15977,13 @@ impl InspectedGddV1 {
             return Err(unchanged);
         }
         *field = Some(value);
+        if matches!(
+            parameter,
+            GddShapeParameter::SpiralTurns | GddShapeParameter::SpiralResolution
+        ) && !matches!(values, [Some(turns), Some(resolution), _] if bounded_saved_spiral(turns, resolution))
+        {
+            return Err(GddArchiveError::GraphLayerPreviewBudget);
+        }
         let as_bits = |values: [Option<f64>; 3]| values.map(|value| value.map(f64::to_bits));
         let expected = as_bits(values);
         let path = node.network_path.as_slice();
@@ -18969,8 +19004,18 @@ fn valid_logarithmic_spiral_radius(radius: f64, turns: f64) -> bool {
     (integral_scale * exponent.exp()).is_finite()
 }
 
+const SPIRAL_ANGULAR_RESOLUTION: std::ops::RangeInclusive<f64> = 1.0..=180.;
+
 fn valid_saved_spiral_turns(turns: f64) -> bool {
-    (0.1..=*DRAWING_SPIRAL_TURNS.end()).contains(&turns)
+    (0.1..=((MAX_PREVIEW_VALUES - 2) as f64 / 2.)).contains(&turns)
+}
+
+fn bounded_saved_spiral(turns: f64, angular_resolution: f64) -> bool {
+    valid_saved_spiral_turns(turns)
+        && SPIRAL_ANGULAR_RESOLUTION.contains(&angular_resolution)
+        // The source samples in radians and may take one extra step for a rounded endpoint.
+        && (turns * std::f64::consts::TAU / angular_resolution.to_radians()).ceil()
+            <= (MAX_PREVIEW_VALUES - 2) as f64
 }
 
 fn valid_saved_spiral_radius(radius: f64) -> bool {
@@ -21159,10 +21204,6 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
                 ),
                 (spiral::StartAngleInput::INDEX, TaggedValue::Number(0.)),
                 (spiral::InnerRadiusInput::INDEX, TaggedValue::Number(inner)),
-                (
-                    spiral::AngularResolutionInput::INDEX,
-                    TaggedValue::Number(90.),
-                ),
             ];
             let mut replacements = Vec::with_capacity(expected.len() + 2);
             for (index, value) in expected {
@@ -21176,10 +21217,15 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
             let TaggedValue::Number(turn_count) = turns.as_value()? else {
                 return None;
             };
-            if !valid_saved_spiral_turns(*turn_count) {
+            let resolution = node.input(spiral::AngularResolutionInput)?;
+            let TaggedValue::Number(angle_step) = resolution.as_value()? else {
+                return None;
+            };
+            if !bounded_saved_spiral(*turn_count, *angle_step) {
                 return None;
             }
             replacements.push((spiral::TurnsInput::INDEX, turns));
+            replacements.push((spiral::AngularResolutionInput::INDEX, resolution));
             let outer_radius = node.input(spiral::OuterRadiusInput)?;
             let TaggedValue::Number(radius) = outer_radius.as_value()? else {
                 return None;
@@ -21198,6 +21244,7 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
                 SavedGraphicProfile::Spiral {
                     turns: *turn_count,
                     outer_radius: *radius,
+                    angular_resolution: *angle_step,
                 },
             )
         }
