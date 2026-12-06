@@ -11916,6 +11916,7 @@ canvas.resize_armed = !canvas.resize_armed;
                 .chain(node.circle_radius())
                 .chain(node.polygon_radius())
                 .chain(node.arc_parameters().into_iter().flatten())
+                .chain(node.spiral_turns())
                 .chain(node.arrow_dimensions().into_iter().flatten())
                 .map(|value| value.to_string())
                 .chain(node.shape_sides().map(|value| value.to_string()));
@@ -14854,6 +14855,7 @@ canvas.resize_armed = !canvas.resize_armed;
                     GddShapeParameter::PolygonSides | GddShapeParameter::StarSides => {
                         GddArchiveError::InvalidShapeSides
                     }
+                    GddShapeParameter::SpiralTurns => GddArchiveError::InvalidSpiralTurns,
                     GddShapeParameter::ArcStartAngle | GddShapeParameter::ArcSweepAngle => {
                         GddArchiveError::InvalidArcAngle
                     }
@@ -15652,6 +15654,15 @@ canvas.resize_armed = !canvas.resize_armed;
                     "Save Sweep Angle in a Copy",
                 ),
             ]
+        } else if node.spiral_turns().is_some() {
+            &[(
+                GddShapeParameter::SpiralTurns,
+                "Turns",
+                "GRAPHITE-GDD-SAVED-SPIRAL-TURNS",
+                "GRAPHITE-GDD-APPLY-SAVED-SPIRAL-TURNS",
+                "Apply Turns",
+                "Save Turns in a Copy",
+            )]
         } else if node.polygon_radius().is_some() {
             &[
                 (
@@ -18371,7 +18382,7 @@ canvas.resize_armed = !canvas.resize_armed;
                                 )
                             })
                             .when(selected.rectangle_dimensions().is_some() || selected.ellipse_radii().is_some() || selected.circle_radius().is_some()
-                                || selected.polygon_radius().is_some() || selected.star_radii().is_some() || selected.arc_parameters().is_some() || selected.arrow_dimensions().is_some(), |panel| {
+                                || selected.polygon_radius().is_some() || selected.star_radii().is_some() || selected.arc_parameters().is_some() || selected.arrow_dimensions().is_some() || selected.spiral_turns().is_some(), |panel| {
                                 panel.child(self.render_shape_parameters(form, selected, working, cx))
                             })
                             .when_some(selected.arc_type(), |panel, arc_type| {
@@ -47702,6 +47713,122 @@ mod tests {
             )),
         )
         .await;
+    }
+
+    #[gpui::test]
+    async fn at_r13_7_workspace_edits_and_reopens_saved_spiral_turns(cx: &mut TestAppContext) {
+        use graphite_core_types::NodeParameter;
+        use graphite_std::vector_nodes::generator_nodes::spiral;
+
+        let (workspace, window) = native_workspace(cx).await;
+        window.simulate_resize(gpui::size(px(1160.), px(1400.)));
+        window.run_until_parked();
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let source = PathBuf::from("/project/saved-spiral-source.gdd");
+        window.dispatch_action(NewGraphiteFolder);
+        window.run_until_parked();
+        window.simulate_new_path_selection(|_| Some(source.clone()));
+        window.run_until_parked();
+        let item = workspace
+            .read_with(window, |workspace, cx| {
+                workspace.active_item_as::<GraphiteDocumentItem>(cx)
+            })
+            .expect("new native working document");
+        let original = read_graphite_folder(filesystem.as_ref(), &source)
+            .await
+            .expect("new folder")
+            .folder_files()
+            .expect("original folder entries");
+        paint(window);
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        click(window, "GRAPHITE-NODE-CATALOG");
+        click(window, "GRAPHITE-NODE-CATALOG-SEARCH");
+        window.simulate_input("Spiral");
+        window.run_until_parked();
+        paint(window);
+        click(window, "GRAPHITE-NODE-CATALOG-ADD-Spiral");
+        click(window, "GRAPHITE-NODE-CATALOG");
+        click(window, "GRAPHITE-GDD-NODE-COPY");
+        click(window, "GRAPHITE-GDD-NODE-COPY-CHOOSE");
+        click(window, "GRAPHITE-GDD-NODE-COPY-ITEM-0");
+
+        let state = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, cx| {
+                let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                    panic!("ready Spiral Inspector");
+                };
+                let node = form.selected_node().expect("selected Spiral");
+                let port = node
+                    .input_ports()
+                    .iter()
+                    .find(|port| port.index == spiral::TurnsInput::INDEX)
+                    .expect("pinned Turns connector");
+                assert!(port.source.is_none());
+                let archive = item.model.read(cx).gdd_contents().expect("working graph");
+                (
+                    node.spiral_turns(),
+                    node.storage_id(),
+                    port.exposed,
+                    archive.history_len(),
+                    archive.can_move_history(GddHistoryDirection::Redo),
+                )
+            })
+        };
+        let set_turns = |window: &mut gpui::VisualTestContext, text: &str| {
+            click(window, "GRAPHITE-GDD-SAVED-SPIRAL-TURNS");
+            window.dispatch_action(editor::actions::SelectAll);
+            window.simulate_input(text);
+            click(window, "GRAPHITE-GDD-APPLY-SAVED-SPIRAL-TURNS");
+        };
+
+        let (initial, identity, exposed, mut history, _) = state(window);
+        assert_eq!(initial, Some(5.));
+        for rejected in ["0", "1000000000", "NaN"] {
+            set_turns(window, rejected);
+            assert_eq!(state(window), (initial, identity, exposed, history, false));
+            item.read_with(window, |item, _| assert!(item.copy_feedback.is_some()));
+        }
+
+        let mut previous = initial;
+        for (text, turns) in [("0.1", 0.1), ("7.25", 7.25)] {
+            set_turns(window, text);
+            history += 1;
+            let edited = (Some(turns), identity, exposed, history, false);
+            assert_eq!(state(window), edited);
+            click(window, "GRAPHITE-GDD-UNDO");
+            assert_eq!(state(window), (previous, identity, exposed, history, true));
+            click(window, "GRAPHITE-GDD-REDO");
+            assert_eq!(state(window), edited);
+            previous = Some(turns);
+        }
+
+        let destination = PathBuf::from("/project/saved-spiral-turns.gdd");
+        click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+        window.simulate_new_path_selection(|_| Some(destination.clone()));
+        window.run_until_parked();
+        let reopened = read_graphite_folder(filesystem.as_ref(), &destination)
+            .await
+            .expect("reopened Spiral");
+        let inspection = reopened
+            .graph_inspection()
+            .await
+            .expect("reopened editable graph");
+        let node = inspection
+            .nodes
+            .iter()
+            .find(|node| node.storage_id() == identity)
+            .expect("same Spiral");
+        assert_eq!(node.spiral_turns(), Some(7.25));
+        assert_eq!(
+            read_graphite_folder(filesystem.as_ref(), &source)
+                .await
+                .expect("retained input folder")
+                .folder_files()
+                .expect("original entries"),
+            original,
+        );
     }
 
     #[gpui::test]

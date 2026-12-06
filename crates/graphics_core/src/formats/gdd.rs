@@ -568,6 +568,12 @@ pub enum GddArchiveError {
     UnchangedArcAngle,
     #[error("This Arc does not have an editable literal Arc Type")]
     UnsupportedArcType,
+    #[error("This Spiral does not have editable literal Turns")]
+    UnsupportedSpiralTurns,
+    #[error("Enter at least 0.1 turns without exceeding the Spiral geometry limit")]
+    InvalidSpiralTurns,
+    #[error("The Spiral Turns value did not change")]
+    UnchangedSpiralTurns,
     #[error("This Arrow does not have editable literal dimensions")]
     UnsupportedArrowDimension,
     #[error("Enter a nonnegative Arrow dimension that can be rendered")]
@@ -3658,7 +3664,10 @@ enum SavedGraphicProfile {
         parameters: [f64; 3],
         arc_type: ArcType,
     },
-    Spiral,
+    Spiral {
+        turns: f64,
+        outer_radius: f64,
+    },
     Grid,
     Arrow([f64; 3]),
     Line,
@@ -3744,6 +3753,7 @@ pub enum GddShapeParameter {
     ArcRadius,
     ArcStartAngle,
     ArcSweepAngle,
+    SpiralTurns,
     ArrowShaftWidth,
     ArrowHeadWidth,
     ArrowHeadLength,
@@ -3761,6 +3771,7 @@ impl GddShapeParameter {
             | Self::EllipseRadius(GddEllipseAxis::X)
             | Self::CircleRadius
             | Self::ArcRadius
+            | Self::SpiralTurns
             | Self::ArrowShaftWidth
             | Self::PolygonRadius
             | Self::StarOuterRadius => 0,
@@ -3783,6 +3794,7 @@ impl GddShapeParameter {
             Self::ArcRadius => arc::RadiusInput::INDEX,
             Self::ArcStartAngle => arc::StartAngleInput::INDEX,
             Self::ArcSweepAngle => arc::SweepAngleInput::INDEX,
+            Self::SpiralTurns => spiral::TurnsInput::INDEX,
             Self::ArrowShaftWidth => arrow::ShaftWidthInput::INDEX,
             Self::ArrowHeadWidth => arrow::HeadWidthInput::INDEX,
             Self::ArrowHeadLength => arrow::HeadLengthInput::INDEX,
@@ -3814,6 +3826,13 @@ impl GddShapeParameter {
                 Self::ArrowShaftWidth | Self::ArrowHeadWidth | Self::ArrowHeadLength,
                 SavedGraphicProfile::Arrow(parameters),
             ) => Some(parameters.map(Some)),
+            (
+                Self::SpiralTurns,
+                SavedGraphicProfile::Spiral {
+                    turns,
+                    outer_radius,
+                },
+            ) => Some([Some(turns), Some(outer_radius), None]),
             (
                 Self::PolygonRadius | Self::PolygonSides,
                 SavedGraphicProfile::Polygon { radius, sides },
@@ -3854,6 +3873,11 @@ impl GddShapeParameter {
                 GddArchiveError::InvalidShapeRadius,
                 GddArchiveError::UnchangedShapeRadius,
             ],
+            Self::SpiralTurns => [
+                GddArchiveError::UnsupportedSpiralTurns,
+                GddArchiveError::InvalidSpiralTurns,
+                GddArchiveError::UnchangedSpiralTurns,
+            ],
             Self::ArcStartAngle | Self::ArcSweepAngle => [
                 GddArchiveError::UnsupportedArcAngle,
                 GddArchiveError::InvalidArcAngle,
@@ -3887,6 +3911,9 @@ impl GddShapeParameter {
             }
             Self::ArcStartAngle | Self::ArcSweepAngle => {
                 value.is_finite().then_some(TaggedValue::Number(value))
+            }
+            Self::SpiralTurns => {
+                valid_saved_spiral_turns(value).then_some(TaggedValue::Number(value))
             }
             Self::ArrowShaftWidth | Self::ArrowHeadWidth | Self::ArrowHeadLength => {
                 valid_saved_arrow_dimension(value).then_some(TaggedValue::Number(value))
@@ -4662,7 +4689,7 @@ impl GddGraphNode {
                 | SavedGraphicProfile::Star { .. }
                 | SavedGraphicProfile::Circle(_)
                 | SavedGraphicProfile::Arc { .. }
-                | SavedGraphicProfile::Spiral
+                | SavedGraphicProfile::Spiral { .. }
                 | SavedGraphicProfile::Grid
                 | SavedGraphicProfile::Arrow(_)
                 | SavedGraphicProfile::Line
@@ -5165,6 +5192,13 @@ impl GddGraphNode {
     pub fn arrow_dimensions(&self) -> Option<[f64; 3]> {
         match self.graphic_profile? {
             SavedGraphicProfile::Arrow(dimensions) => Some(dimensions),
+            _ => None,
+        }
+    }
+
+    pub fn spiral_turns(&self) -> Option<f64> {
+        match self.graphic_profile? {
+            SavedGraphicProfile::Spiral { turns, .. } => Some(turns),
             _ => None,
         }
     }
@@ -18854,6 +18888,10 @@ fn valid_logarithmic_spiral_radius(radius: f64, turns: f64) -> bool {
     (integral_scale * exponent.exp()).is_finite()
 }
 
+fn valid_saved_spiral_turns(turns: f64) -> bool {
+    (0.1..=*DRAWING_SPIRAL_TURNS.end()).contains(&turns)
+}
+
 fn valid_saved_spiral_radius(radius: f64) -> bool {
     // The Archimedean path uses squared radii in its arc-length integral. With a
     // zero inner radius, requiring normal growth also keeps its denominator nonzero.
@@ -21057,7 +21095,7 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
             let TaggedValue::Number(turn_count) = turns.as_value()? else {
                 return None;
             };
-            if !DRAWING_SPIRAL_TURNS.contains(turn_count) {
+            if !valid_saved_spiral_turns(*turn_count) {
                 return None;
             }
             replacements.push((spiral::TurnsInput::INDEX, turns));
@@ -21076,7 +21114,10 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
             (
                 resolve_proto_node_type(spiral::IDENTIFIER)?,
                 replacements,
-                SavedGraphicProfile::Spiral,
+                SavedGraphicProfile::Spiral {
+                    turns: *turn_count,
+                    outer_radius: *radius,
+                },
             )
         }
         DocumentNodeImplementation::ProtoNode(identifier) if identifier == &arrow::IDENTIFIER => {
