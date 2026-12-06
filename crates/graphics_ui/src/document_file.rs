@@ -39,9 +39,9 @@ use graphics_core::formats::{
         GddNumericValue, GddPinnedNodeMove, GddRasterAdjustmentInput, GddRasterAdjustmentValue,
         GddRecoverySource, GddRectangleCornerChange, GddRectangleCorners, GddRootLayer,
         GddRootLayerChange, GddSavedView, GddShapeDimension, GddSplitVec2Input, ImportOrExport,
-        InspectedGddV1, StorageNodeId, canvas_tool_ready_status, change_canvas_working_colors,
-        create_gdd_folder, create_gdd_folder_from_image, inspect_gdd_folder_files,
-        open_gdd_archive,
+        InspectedGddV1, StorageNodeId, adjacent_drawing_shape_side_count, canvas_tool_ready_status,
+        change_canvas_working_colors, create_gdd_folder, create_gdd_folder_from_image,
+        inspect_gdd_folder_files, open_gdd_archive,
     },
     legacy::{LegacyDocumentSchema, PreservedLegacyDocument, inspect_legacy_document},
 };
@@ -118,6 +118,8 @@ actions!(
         /// Activates the Select tool in the Graphite Canvas.
         ActivateCanvasSelectTool,
         ActivateCanvasShapeTool,
+        DecreaseCanvasShapeSides,
+        IncreaseCanvasShapeSides,
         ActivateCanvasLineTool,
         ActivateCanvasRectangleTool,
         ActivateCanvasEllipseTool,
@@ -195,6 +197,8 @@ pub(crate) fn init(cx: &mut App) {
     cx.bind_keys([
         gpui::KeyBinding::new("v", ActivateCanvasSelectTool, Some("GraphiteCanvas")),
         gpui::KeyBinding::new("y", ActivateCanvasShapeTool, Some("GraphiteCanvas")),
+        gpui::KeyBinding::new("]", IncreaseCanvasShapeSides, Some("GraphiteCanvas")),
+        gpui::KeyBinding::new("[", DecreaseCanvasShapeSides, Some("GraphiteCanvas")),
         gpui::KeyBinding::new("l", ActivateCanvasLineTool, Some("GraphiteCanvas")),
         gpui::KeyBinding::new("m", ActivateCanvasRectangleTool, Some("GraphiteCanvas")),
         gpui::KeyBinding::new("e", ActivateCanvasEllipseTool, Some("GraphiteCanvas")),
@@ -6067,6 +6071,69 @@ impl GraphiteDocumentItem {
         });
         self.focus_handle.focus(window, cx);
         cx.notify();
+    }
+
+    fn adjust_scene_shape_sides(
+        &mut self,
+        increase: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.scene_vector_document(cx).is_none() {
+            return false;
+        }
+        let Some(tool) = self.scene_canvas.as_ref()
+            .and_then(|canvas| canvas.path_tool.as_ref())
+            .filter(|tool| matches!(tool.drawing_tool, Some(GddCanvasDrawingTool::Shape(shape)) if shape.has_side_count()))
+        else {
+            return false;
+        };
+        let draft = if let Some(drag) = &tool.drag {
+            let CanvasPathTarget::Drawing(gesture) = &drag.target else {
+                return false;
+            };
+            let Some(sides) = gesture.shape_side_count() else {
+                return false;
+            };
+            Some((drag.motion, sides))
+        } else {
+            None
+        };
+        let current = draft.map_or(
+            self.canvas_shape_sides
+                .unwrap_or(DEFAULT_DRAWING_SHAPE_SIDES),
+            |(_, sides)| sides,
+        );
+        let Some(next) = adjacent_drawing_shape_side_count(current, increase) else {
+            self.copy_feedback = Some((
+                GddArchiveError::InvalidDrawingShapeSides.to_string().into(),
+                Color::Error,
+            ));
+            cx.notify();
+            return true;
+        };
+        if next == current {
+            return true;
+        }
+        if let Some((motion, _)) = draft {
+            let mut applied = false;
+            let handled = self.step_scene_click_drawing(
+                motion,
+                |gesture, pointer| {
+                    gesture.change_shape_side_count(increase, pointer)?;
+                    applied = true;
+                    Ok(())
+                },
+                window,
+                cx,
+            );
+            if !handled || !applied {
+                return handled;
+            }
+        }
+        self.canvas_shape_sides = Some(next);
+        cx.notify();
+        true
     }
 
     fn toggle_scene_drawing_option(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -19056,6 +19123,28 @@ impl Render for GraphiteDocumentItem {
                 cx.listener(|item, _: &ActivateCanvasSelectTool, window, cx| {
                     if item.focus_handle.is_focused(window)
                         && item.activate_scene_select_tool(window, cx)
+                    {
+                        cx.stop_propagation();
+                    } else {
+                        cx.propagate();
+                    }
+                }),
+            )
+            .on_action(
+                cx.listener(|item, _: &IncreaseCanvasShapeSides, window, cx| {
+                    if item.focus_handle.is_focused(window)
+                        && item.adjust_scene_shape_sides(true, window, cx)
+                    {
+                        cx.stop_propagation();
+                    } else {
+                        cx.propagate();
+                    }
+                }),
+            )
+            .on_action(
+                cx.listener(|item, _: &DecreaseCanvasShapeSides, window, cx| {
+                    if item.focus_handle.is_focused(window)
+                        && item.adjust_scene_shape_sides(false, window, cx)
                     {
                         cx.stop_propagation();
                     } else {
@@ -38236,12 +38325,47 @@ mod tests {
         check_workspace_draws_editable_shape(cx, GddCanvasShape::Star).await;
     }
 
+    enum ShapeSidesFixture {
+        Control(u32),
+        Shortcuts,
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_r13_3_workspace_changes_shape_sides_with_native_brackets(cx: &mut TestAppContext) {
+        check_workspace_draws_shape(
+            cx,
+            GddCanvasShape::Polygon,
+            None,
+            Some(ShapeSidesFixture::Shortcuts),
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_r13_4_workspace_changes_star_sides_with_native_brackets(cx: &mut TestAppContext) {
+        check_workspace_draws_shape(
+            cx,
+            GddCanvasShape::Star,
+            None,
+            Some(ShapeSidesFixture::Shortcuts),
+        )
+        .await;
+    }
+
     #[gpui::test]
     #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
     async fn at_r13_4_workspace_sets_and_retains_the_source_shape_side_count(
         cx: &mut TestAppContext,
     ) {
-        check_workspace_draws_shape(cx, GddCanvasShape::Star, None, Some(1000)).await;
+        check_workspace_draws_shape(
+            cx,
+            GddCanvasShape::Star,
+            None,
+            Some(ShapeSidesFixture::Control(1000)),
+        )
+        .await;
     }
 
     #[gpui::test]
@@ -38340,7 +38464,7 @@ mod tests {
         cx: &mut TestAppContext,
         shape: GddCanvasShape,
         shape_paint: Option<GddCanvasShapePaint>,
-        shape_sides: Option<u32>,
+        shape_sides: Option<ShapeSidesFixture>,
     ) {
         use graphite_core_types::{Color, NodeParameter};
         use graphite_document_graph_storage::NodeMetadataSource;
@@ -38506,7 +38630,7 @@ mod tests {
         window.simulate_keystrokes(key);
         paint(window);
         assert!(window.debug_bounds(selector).is_some());
-        if let Some(sides) = shape_sides {
+        if let Some(ShapeSidesFixture::Control(sides)) = shape_sides {
             click(window, "GRAPHITE-GDD-CANVAS-DRAWING-SIDES");
             let enter_sides = |window: &mut gpui::VisualTestContext, value: &str| {
                 click(window, "GRAPHITE-GDD-DRAWING-SIDES-INPUT");
@@ -38542,6 +38666,27 @@ mod tests {
             paint(window);
             click(window, "GRAPHITE-GDD-CANVAS-SHAPE-MODE");
             click(window, "MENU_ITEM-Star");
+            window.simulate_keystrokes("]");
+            paint(window);
+            item.read_with(window, |item, _| {
+                assert_eq!(item.canvas_shape_sides, Some(sides));
+                assert!(matches!(item.copy_feedback, Some((_, ui::Color::Error))));
+            });
+            assert_unchanged(window);
+        }
+        if matches!(shape_sides, Some(ShapeSidesFixture::Shortcuts)) {
+            window.simulate_keystrokes("[ [ [");
+            paint(window);
+            assert_eq!(
+                item.read_with(window, |item, _| item.canvas_shape_sides),
+                Some(3)
+            );
+            window.simulate_keystrokes("] ] ]");
+            paint(window);
+            assert_eq!(
+                item.read_with(window, |item, _| item.canvas_shape_sides),
+                Some(6)
+            );
             assert_unchanged(window);
         }
         let begin = |window: &mut gpui::VisualTestContext| {
@@ -38601,6 +38746,37 @@ mod tests {
         window.run_until_parked();
         paint(window);
         draft(window);
+        if matches!(shape_sides, Some(ShapeSidesFixture::Shortcuts)) {
+            let original_preview = item.read_with(window, |item, _| {
+                item.scene_canvas
+                    .as_ref()
+                    .and_then(|canvas| canvas.path_tool.as_ref())
+                    .and_then(|tool| tool.drag.as_ref())
+                    .and_then(|drag| drag.preview.as_ref())
+                    .expect("preview before keyboard edit")
+                    .image
+                    .clone()
+            });
+            window.simulate_keystrokes("] ] [");
+            window.run_until_parked();
+            paint(window);
+            item.read_with(window, |item, _| {
+                let tool = item
+                    .scene_canvas
+                    .as_ref()
+                    .and_then(|canvas| canvas.path_tool.as_ref())
+                    .expect("live Shape tool");
+                let drag = tool.drag.as_ref().expect("live draft after keyboard edit");
+                let CanvasPathTarget::Drawing(gesture) = &drag.target else {
+                    panic!("live source drawing gesture");
+                };
+                assert_eq!(gesture.shape_side_count(), Some(7));
+                assert_eq!(item.canvas_shape_sides, Some(7));
+                let preview = drag.preview.as_ref().expect("refreshed preview");
+                assert!(!Arc::ptr_eq(&preview.image, &original_preview));
+            });
+            assert_unchanged(window);
+        }
         release(window, finish);
 
         let delta = finish - start;
@@ -38737,7 +38913,11 @@ mod tests {
                     *value
                 })
                 .collect();
-            let sides = shape_sides.unwrap_or(DEFAULT_DRAWING_SHAPE_SIDES);
+            let sides = match shape_sides {
+                Some(ShapeSidesFixture::Control(sides)) => sides,
+                Some(ShapeSidesFixture::Shortcuts) => 7,
+                None => DEFAULT_DRAWING_SHAPE_SIDES,
+            };
             let vertices = match shape {
                 GddCanvasShape::Polygon => {
                     Some((regular_polygon::SidesInput::INDEX, sides as usize))

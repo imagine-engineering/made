@@ -1508,9 +1508,26 @@ pub struct GddCanvasDrawingSettings {
 pub const DEFAULT_DRAWING_SHAPE_SIDES: u32 = 5;
 pub const DRAWING_SHAPE_SIDES: std::ops::RangeInclusive<u32> = 3..=1000;
 
+pub fn adjacent_drawing_shape_side_count(current: u32, increase: bool) -> Option<u32> {
+    let proposed = if increase {
+        current.checked_add(1)?
+    } else {
+        current.saturating_sub(1).max(*DRAWING_SHAPE_SIDES.start())
+    };
+    DRAWING_SHAPE_SIDES.contains(&proposed).then_some(proposed)
+}
+
 impl GddCanvasShape {
     pub fn has_side_count(self) -> bool {
-        matches!(self, Self::Polygon | Self::Star)
+        self.sides_input().is_some()
+    }
+
+    fn sides_input(self) -> Option<usize> {
+        match self {
+            Self::Polygon => Some(regular_polygon::SidesInput::INDEX),
+            Self::Star => Some(star::SidesInput::INDEX),
+            _ => None,
+        }
     }
 
     pub fn defaults_to_fill(self) -> bool {
@@ -1740,6 +1757,46 @@ impl GddCanvasDrawingGesture {
         Ok(())
     }
 
+    pub fn shape_side_count(&self) -> Option<u32> {
+        let SourceCanvasDrawingTool::Shape(shape, _) = &self.tool else {
+            return None;
+        };
+        let (_, generator) = self.layer?;
+        let node = self
+            .document
+            .network_interface
+            .document_node(&generator, &[])?;
+        let TaggedValue::Integer(sides) = node.inputs.get(shape.sides_input()?)?.as_value()? else {
+            return None;
+        };
+        u32::try_from(*sides).ok()
+    }
+
+    pub fn change_shape_side_count(
+        &mut self,
+        increase: bool,
+        pointer: GddCanvasPathPointer,
+    ) -> Result<(), GddArchiveError> {
+        let current = self
+            .shape_side_count()
+            .ok_or(GddArchiveError::UnsupportedCanvasDrawingGesture)?;
+        let expected = adjacent_drawing_shape_side_count(current, increase)
+            .ok_or(GddArchiveError::InvalidDrawingShapeSides)?;
+        if expected == current {
+            return Ok(());
+        }
+        let message = if increase {
+            ShapeToolMessage::IncreaseSides
+        } else {
+            ShapeToolMessage::DecreaseSides
+        };
+        self.dispatch(ToolMessage::Shape(message), pointer)?;
+        if self.shape_side_count() != Some(expected) {
+            return Err(GddArchiveError::IncompleteGraphNodeEdit);
+        }
+        Ok(())
+    }
+
     fn apply_shape_input(
         &mut self,
         connector: InputConnector,
@@ -1756,12 +1813,18 @@ impl GddCanvasDrawingGesture {
         else {
             return Err(GddArchiveError::UnsupportedCanvasDrawingGesture);
         };
+        let valid_input = if shape.sides_input() == Some(input_index) {
+            matches!(input.as_value(), Some(TaggedValue::Integer(sides))
+                if u32::try_from(*sides).is_ok_and(|sides| DRAWING_SHAPE_SIDES.contains(&sides)))
+        } else {
+            shape.input_indices().contains(&input_index)
+                && input
+                    .as_value()
+                    .is_some_and(|value| shape.valid_input(value, true))
+        };
         if node_id != generator
-            || !shape.input_indices().contains(&input_index)
             || !matches!(&input, NodeInput::Value { exposed: false, .. })
-            || !input
-                .as_value()
-                .is_some_and(|value| shape.valid_input(value, true))
+            || !valid_input
         {
             return Err(GddArchiveError::UnsupportedCanvasDrawingGesture);
         }
