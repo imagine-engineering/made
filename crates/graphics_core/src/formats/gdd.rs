@@ -542,6 +542,12 @@ pub enum GddArchiveError {
     InvalidArtboardBackground,
     #[error("Choose a root Ellipse with editable radii.")]
     UnsupportedEllipseRadius,
+    #[error("This Circle does not have an editable literal radius")]
+    UnsupportedCircleRadius,
+    #[error("Enter a finite Circle radius that can be rendered")]
+    InvalidCircleRadius,
+    #[error("The Circle radius already has this value")]
+    UnchangedCircleRadius,
     #[error("Enter an Ellipse radius in pixels with a finite diameter.")]
     InvalidEllipseRadius,
     #[error("Enter a different Ellipse radius.")]
@@ -3402,7 +3408,7 @@ pub enum GddGraphLayerPreview {
 enum SavedGraphicProfile {
     Polygon,
     Star,
-    Circle,
+    Circle(f64),
     Arc,
     Spiral,
     Grid,
@@ -3486,12 +3492,13 @@ pub enum GddShapeDimension {
     RectangleWidth,
     RectangleHeight,
     EllipseRadius(GddEllipseAxis),
+    CircleRadius,
 }
 
 impl GddShapeDimension {
     fn field(self) -> usize {
         match self {
-            Self::RectangleWidth | Self::EllipseRadius(GddEllipseAxis::X) => 0,
+            Self::RectangleWidth | Self::EllipseRadius(GddEllipseAxis::X) | Self::CircleRadius => 0,
             Self::RectangleHeight | Self::EllipseRadius(GddEllipseAxis::Y) => 1,
         }
     }
@@ -3501,16 +3508,20 @@ impl GddShapeDimension {
             Self::RectangleWidth => rectangle::WidthInput::INDEX,
             Self::RectangleHeight => rectangle::HeightInput::INDEX,
             Self::EllipseRadius(axis) => axis.input_index(),
+            Self::CircleRadius => circle::RadiusInput::INDEX,
         }
     }
 
-    fn values(self, profile: SavedGraphicProfile) -> Option<[f64; 2]> {
+    fn values(self, profile: SavedGraphicProfile) -> Option<[Option<f64>; 2]> {
         match (self, profile) {
             (
                 Self::RectangleWidth | Self::RectangleHeight,
                 SavedGraphicProfile::Rectangle(values, _),
             )
-            | (Self::EllipseRadius(_), SavedGraphicProfile::Ellipse(values)) => Some(values),
+            | (Self::EllipseRadius(_), SavedGraphicProfile::Ellipse(values)) => {
+                Some(values.map(Some))
+            }
+            (Self::CircleRadius, SavedGraphicProfile::Circle(radius)) => Some([Some(radius), None]),
             _ => None,
         }
     }
@@ -3527,13 +3538,18 @@ impl GddShapeDimension {
                 GddArchiveError::InvalidEllipseRadius,
                 GddArchiveError::UnchangedEllipseRadius,
             ],
+            Self::CircleRadius => [
+                GddArchiveError::UnsupportedCircleRadius,
+                GddArchiveError::InvalidCircleRadius,
+                GddArchiveError::UnchangedCircleRadius,
+            ],
         }
     }
 
     fn valid(self, value: f64) -> bool {
         match self {
             Self::RectangleWidth | Self::RectangleHeight => value.is_finite() && value >= 0.,
-            Self::EllipseRadius(_) => valid_saved_ellipse_radius(value),
+            Self::EllipseRadius(_) | Self::CircleRadius => valid_saved_ellipse_radius(value),
         }
     }
 }
@@ -4293,7 +4309,7 @@ impl GddGraphNode {
                 SavedGraphicProfile::Fill,
                 SavedGraphicProfile::Polygon
                 | SavedGraphicProfile::Star
-                | SavedGraphicProfile::Circle
+                | SavedGraphicProfile::Circle(_)
                 | SavedGraphicProfile::Arc
                 | SavedGraphicProfile::Spiral
                 | SavedGraphicProfile::Grid
@@ -4762,6 +4778,13 @@ impl GddGraphNode {
     pub fn rectangle_corners(&self) -> Option<GddRectangleCorners> {
         match self.graphic_profile? {
             SavedGraphicProfile::Rectangle(_, corners) => Some(corners),
+            _ => None,
+        }
+    }
+
+    pub fn circle_radius(&self) -> Option<f64> {
+        match self.graphic_profile? {
+            SavedGraphicProfile::Circle(radius) => Some(radius),
             _ => None,
         }
     }
@@ -11312,7 +11335,13 @@ impl InspectedGddV1 {
                 chain.insert(id);
                 if SAVED_TEXT_OUTLINE_PROTOTYPES.contains(proto) {
                     Some(id)
-                } else if *proto == rectangle::IDENTIFIER || *proto == ellipse::IDENTIFIER {
+                } else if [
+                    rectangle::IDENTIFIER,
+                    ellipse::IDENTIFIER,
+                    circle::IDENTIFIER,
+                ]
+                .contains(proto)
+                {
                     None
                 } else {
                     return Err(GddArchiveError::UnsupportedGraphContentConnection);
@@ -15296,20 +15325,21 @@ impl InspectedGddV1 {
         let field = values
             .get_mut(dimension.field())
             .ok_or(GddArchiveError::IncompleteGraphNodeEdit)?;
-        if *field == value {
+        if *field == Some(value) {
             return Err(unchanged);
         }
-        *field = value;
-        let expected = values.map(f64::to_bits);
+        *field = Some(value);
+        let as_bits = |values: [Option<f64>; 2]| values.map(|value| value.map(f64::to_bits));
+        let expected = as_bits(values);
         let path = node.network_path.as_slice();
         let mut interface = self.runtime_graph().await?.into_interface()?;
         let exact_dimensions = |interface: &NodeNetworkInterface| {
             let document = interface.document_node(&node.local_id, path)?;
             dimension
                 .values(checked_saved_graphic_node(document)?.1)
-                .map(|values| values.map(f64::to_bits))
+                .map(as_bits)
         };
-        if exact_dimensions(&interface) != Some(previous.map(f64::to_bits)) {
+        if exact_dimensions(&interface) != Some(as_bits(previous)) {
             return Err(unsupported);
         }
         let index = dimension.input();
@@ -20431,16 +20461,17 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
             )
         }
         DocumentNodeImplementation::ProtoNode(identifier) if identifier == &circle::IDENTIFIER => {
-            let radius = node.input(circle::RadiusInput)?;
-            if !matches!(radius.as_value(), Some(TaggedValue::Number(radius))
-                if valid_saved_ellipse_radius(*radius))
-            {
+            let input = node.input(circle::RadiusInput)?;
+            let TaggedValue::Number(radius) = input.as_value()? else {
+                return None;
+            };
+            if !valid_saved_ellipse_radius(*radius) {
                 return None;
             }
             (
                 resolve_proto_node_type(circle::IDENTIFIER)?,
-                vec![(circle::RadiusInput::INDEX, radius)],
-                SavedGraphicProfile::Circle,
+                vec![(circle::RadiusInput::INDEX, input)],
+                SavedGraphicProfile::Circle(*radius),
             )
         }
         DocumentNodeImplementation::ProtoNode(identifier) if identifier == &spiral::IDENTIFIER => {
