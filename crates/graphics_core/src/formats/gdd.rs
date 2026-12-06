@@ -1431,6 +1431,56 @@ pub struct GddCanvasPathPointer {
     pub shift: bool,
 }
 
+pub enum GddCanvasTextDraft {
+    Create(GddCanvasTextPlacement),
+    Edit(GddCanvasTextSelection),
+}
+
+pub struct GddCanvasTextSelection {
+    snapshot: Arc<()>,
+    layer: StorageNodeId,
+    generator: StorageNodeId,
+    initial_text: String,
+    origin: DVec2,
+}
+
+impl GddCanvasTextDraft {
+    pub fn viewport_origin(&self) -> DVec2 {
+        match self {
+            Self::Create(placement) => placement.viewport_origin(),
+            Self::Edit(selection) => selection.origin,
+        }
+    }
+
+    pub fn initial_text(&self) -> &str {
+        match self {
+            Self::Create(_) => "",
+            Self::Edit(selection) => &selection.initial_text,
+        }
+    }
+
+    pub fn is_unchanged(&self, text: &str) -> bool {
+        text == self.initial_text()
+    }
+
+    pub fn validate_text(
+        &self,
+        text: &str,
+        budget: GddArchiveBudget,
+    ) -> Result<(), GddArchiveError> {
+        match self {
+            Self::Create(placement) => placement.validate_text(text, budget),
+            Self::Edit(_)
+                if text.len() <= MAX_PREVIEW_VALUES
+                    && text.len() as u64 <= budget.max_entry_bytes =>
+            {
+                Ok(())
+            }
+            Self::Edit(_) => Err(GddArchiveError::GraphLayerPreviewBudget),
+        }
+    }
+}
+
 pub struct GddCanvasTextPlacement {
     snapshot: Arc<()>,
     id: NodeId,
@@ -4127,6 +4177,7 @@ fn detached_canvas_document(
     interface.update_first_element_source_id(metadata.first_element_source_ids.clone());
     interface.update_click_targets(metadata.click_targets.clone());
     interface.update_clip_targets(metadata.clip_targets.clone());
+    interface.update_text_frames(metadata.text_frames.clone());
     interface.update_outlines(metadata.outlines.clone());
     interface.update_vector_modify(metadata.vector_modify.clone());
     interface.update_vector_data(metadata.layer_vector_data.clone());
@@ -11527,7 +11578,7 @@ impl InspectedGddV1 {
         colors: [Color; 2],
         start: GddCanvasPathPointer,
         end: GddCanvasPathPointer,
-    ) -> Result<Option<GddCanvasTextPlacement>, GddArchiveError> {
+    ) -> Result<Option<GddCanvasTextDraft>, GddArchiveError> {
         use graphite_editor::messages::tool::tool_messages::text_tool::{
             TextTool, TextToolMessage,
         };
@@ -11597,7 +11648,18 @@ impl InspectedGddV1 {
         let mut new_layer = None;
         let mut fill = None;
         let mut placement = None;
-        for message in send(end, TextToolMessage::DragStop)? {
+        let replies = send(end, TextToolMessage::DragStop)?;
+        if !replies.iter().any(|message| {
+            matches!(
+                message,
+                Message::Portfolio(PortfolioMessage::Document(DocumentMessage::GraphOperation(
+                    GraphOperationMessage::NewTextLayer { .. }
+                )))
+            )
+        }) {
+            return self.canvas_existing_text_draft(&document, replies);
+        }
+        for message in replies {
             match message {
                 Message::Portfolio(PortfolioMessage::Document(
                     DocumentMessage::GraphOperation(
@@ -11660,7 +11722,7 @@ impl InspectedGddV1 {
         {
             return Err(GddArchiveError::InvalidCanvasTextPlacement);
         }
-        Ok(Some(GddCanvasTextPlacement {
+        Ok(Some(GddCanvasTextDraft::Create(GddCanvasTextPlacement {
             snapshot: self.snapshot.clone(),
             id,
             parent,
@@ -11669,7 +11731,72 @@ impl InspectedGddV1 {
             typesetting,
             color,
             transform,
-        }))
+        })))
+    }
+
+    fn canvas_existing_text_draft(
+        &self,
+        document: &DocumentMessageHandler,
+        replies: VecDeque<Message>,
+    ) -> Result<Option<GddCanvasTextDraft>, GddArchiveError> {
+        use graphite_editor::messages::tool::common_functionality::graph_modification_utils::get_text_id;
+
+        let mut selection = None;
+        let mut editor = None;
+        let mut write = None;
+        for message in replies {
+            match message {
+                Message::Frontend(FrontendMessage::DisplayEditableTextbox {
+                    text,
+                    transform,
+                    ..
+                }) => {
+                    editor = Some((text, DAffine2::from_cols_array(&transform)));
+                }
+                Message::Portfolio(PortfolioMessage::Document(DocumentMessage::NodeGraph(
+                    NodeGraphMessage::SelectedNodesSet { nodes },
+                ))) => selection = Some(nodes),
+                Message::Portfolio(PortfolioMessage::Document(DocumentMessage::NodeGraph(
+                    NodeGraphMessage::SetInput {
+                        input_connector,
+                        input,
+                    },
+                ))) => write = Some((input_connector, input)),
+                _ => {}
+            }
+        }
+        let Some((initial_text, transform)) = editor else {
+            return Ok(None);
+        };
+        let Some([layer]) = selection.as_deref() else {
+            return Err(GddArchiveError::UnsupportedGraphArtworkText);
+        };
+        let interface = &document.network_interface;
+        if !transform.is_finite() || interface.is_locked(layer, &[]) {
+            return Err(GddArchiveError::UnsupportedGraphArtworkText);
+        }
+        let generator = get_text_id(LayerNodeIdentifier::new_unchecked(*layer), interface)
+            .ok_or(GddArchiveError::UnsupportedGraphArtworkText)?;
+        let connector = InputConnector::node(generator, artwork_text::TextInput);
+        if !matches!(write, Some((target, input)) if target == connector
+            && matches!(input.as_value(), Some(TaggedValue::String(text)) if text.is_empty()))
+            || !matches!(interface.input_from_connector(&connector, &[]).and_then(NodeInput::as_value),
+                Some(TaggedValue::String(text)) if *text == initial_text)
+        {
+            return Err(GddArchiveError::IncompleteGraphNodeEdit);
+        }
+        let storage = StorageMetadataView::new(interface);
+        Ok(Some(GddCanvasTextDraft::Edit(GddCanvasTextSelection {
+            snapshot: self.snapshot.clone(),
+            layer: storage
+                .storage_node_id(&[], *layer)
+                .ok_or(GddArchiveError::UnsupportedGraphArtworkText)?,
+            generator: storage
+                .storage_node_id(&[], generator)
+                .ok_or(GddArchiveError::UnsupportedGraphArtworkText)?,
+            initial_text,
+            origin: transform.translation,
+        })))
     }
 
     pub fn start_canvas_drawing(
@@ -14737,6 +14864,118 @@ impl InspectedGddV1 {
             )
             .await?;
         Ok(copy)
+    }
+
+    pub async fn apply_canvas_text_in_copy(
+        &self,
+        draft: GddCanvasTextDraft,
+        text: String,
+        target: GddCanvasRenderTarget<'_>,
+        camera: PTZ,
+        budget: GddArchiveBudget,
+    ) -> Result<(Self, Vec<StorageNodeId>), GddArchiveError> {
+        match draft {
+            GddCanvasTextDraft::Create(placement) => {
+                self.create_canvas_text_in_copy(placement, text, target, camera, budget)
+                    .await
+            }
+            GddCanvasTextDraft::Edit(selection) => {
+                self.edit_canvas_text_selection_in_copy(selection, text, budget)
+                    .await
+            }
+        }
+    }
+
+    async fn edit_canvas_text_selection_in_copy(
+        &self,
+        selection: GddCanvasTextSelection,
+        text: String,
+        budget: GddArchiveBudget,
+    ) -> Result<(Self, Vec<StorageNodeId>), GddArchiveError> {
+        use graphite_editor::messages::tool::{
+            common_functionality::graph_modification_utils::get_text_id,
+            tool_messages::text_tool::{TextTool, TextToolMessage},
+        };
+
+        if !Arc::ptr_eq(&self.snapshot, &selection.snapshot) {
+            return Err(GddArchiveError::StaleGraphNode);
+        }
+        if text.len() > MAX_PREVIEW_VALUES || text.len() as u64 > budget.max_entry_bytes {
+            return Err(GddArchiveError::GraphLayerPreviewBudget);
+        }
+        let nodes = self.graph_nodes().await?;
+        let lookup = |id| {
+            nodes
+                .iter()
+                .find(|node| node.storage_id() == id && node.network_path.is_empty())
+        };
+        let layer = lookup(selection.layer)
+            .ok_or(GddArchiveError::UnsupportedGraphArtworkText)?
+            .local_id;
+        let node = lookup(selection.generator)
+            .filter(|node| node.artwork_text() == Some(selection.initial_text.as_str()))
+            .ok_or(GddArchiveError::UnsupportedGraphArtworkText)?;
+        let mut document = self.canvas_snapping_defaults();
+        document.network_interface = self.runtime_graph().await?.into_interface()?;
+        load_root_layer_structure(&mut document.network_interface)?;
+        let selected_layer = LayerNodeIdentifier::new_unchecked(layer);
+        if document.network_interface.is_locked(&layer, &[])
+            || get_text_id(selected_layer, &document.network_interface) != Some(node.local_id)
+        {
+            return Err(GddArchiveError::UnsupportedGraphArtworkText);
+        }
+        document
+            .network_interface
+            .selected_nodes_mut(&[])
+            .ok_or(GddArchiveError::UnsupportedGraphArtworkText)?
+            .set_selected_nodes(vec![layer]);
+        let input = InputPreprocessorMessageHandler::default();
+        let mut shape = ShapeState::default();
+        let viewport = ViewportMessageHandler::default();
+        let mut tool = TextTool::default();
+        let mut send = |message| {
+            dispatch_source_canvas_tool(
+                &mut tool,
+                &mut document,
+                &input,
+                &mut shape,
+                &viewport,
+                ToolMessage::Text(message),
+                DEFAULT_CANVAS_WORKING_COLORS,
+            )
+        };
+        let opened = send(TextToolMessage::EditSelected)?;
+        if !opened.iter().any(|message| {
+            matches!(message, Message::Frontend(FrontendMessage::DisplayEditableTextbox { text, .. }) if *text == selection.initial_text)
+        }) {
+            return Err(GddArchiveError::UnsupportedGraphArtworkText);
+        }
+        let changed = send(TextToolMessage::TextChange {
+            new_text: text.clone(),
+            is_left_or_right_click: false,
+        })?;
+        let mut changes = changed.into_iter().filter_map(|message| match message {
+            Message::Portfolio(PortfolioMessage::Document(DocumentMessage::NodeGraph(
+                NodeGraphMessage::SetInput {
+                    input_connector,
+                    input,
+                },
+            ))) => Some((input_connector, input)),
+            _ => None,
+        });
+        let Some((connector, input)) = changes.next() else {
+            return Err(GddArchiveError::IncompleteGraphNodeEdit);
+        };
+        if connector != InputConnector::node(node.local_id, artwork_text::TextInput)
+            || input.as_value() != Some(&TaggedValue::String(text.clone()))
+            || changes.next().is_some()
+        {
+            return Err(GddArchiveError::IncompleteGraphNodeEdit);
+        }
+        let copy = self
+            .set_graph_artwork_text_in_copy(node, text, budget)
+            .await?;
+        Ok((copy, vec![selection.layer]))
     }
 
     pub async fn create_canvas_text_in_copy(
@@ -20651,9 +20890,15 @@ fn set_canvas_layer_metadata(
         .iter()
         .filter_map(|(id, appearance)| Some((source_layer(id)?, appearance.clone())))
         .collect();
+    let text_frames = metadata
+        .text_frames
+        .iter()
+        .filter_map(|(id, frame)| Some((source_layer(id)?, *frame)))
+        .collect();
     interface.update_click_targets(click_targets);
     interface.update_outlines(outlines);
     interface.update_clip_targets(metadata.clip_targets.clone());
+    interface.update_text_frames(text_frames);
     interface.update_vector_data(vector_data);
     interface.update_appearance_attributes(appearance_attributes);
 }

@@ -33,7 +33,7 @@ use graphics_core::formats::{
         GddCanvasPathEdit, GddCanvasPathHandle, GddCanvasPathHandleEdit,
         GddCanvasPathHandleModifiers, GddCanvasPathPointer, GddCanvasPathTransformStart,
         GddCanvasRenderTarget, GddCanvasShape, GddCanvasShapeEndpointEdit, GddCanvasShapeGizmoEdit,
-        GddCanvasShapePaint, GddCanvasTextPlacement, GddCanvasToolReadyStatus,
+        GddCanvasShapePaint, GddCanvasTextDraft, GddCanvasToolReadyStatus,
         GddCanvasWorkingColorAction, GddCombineVec2Input, GddDocumentCanvasOutput, GddEllipseAxis,
         GddExportContent, GddGraphGeometry, GddGraphInputPort, GddGraphInspection,
         GddGraphLayerPreview, GddGraphNetwork, GddGraphNode, GddGraphPortSource,
@@ -1297,7 +1297,7 @@ struct SavedSceneCanvas {
 struct SavedCanvasTextDraft {
     view: SavedScenePlacement,
     revision: Arc<()>,
-    placement: GddCanvasTextPlacement,
+    edit: GddCanvasTextDraft,
     editor: Entity<Editor>,
 }
 
@@ -5129,14 +5129,18 @@ impl GraphiteDocumentItem {
             canvas_text_pointer(event.position - pane.origin, event.modifiers),
         );
         match planned {
-            Ok(Some(placement)) => {
-                let editor = cx.new(|cx| Editor::auto_height(2, 8, window, cx));
+            Ok(Some(edit)) => {
+                let editor = cx.new(|cx| {
+                    let mut editor = Editor::auto_height(2, 8, window, cx);
+                    editor.set_text(edit.initial_text(), window, cx);
+                    editor
+                });
                 editor.focus_handle(cx).focus(window, cx);
                 if let Some(canvas) = &mut self.scene_canvas {
                     canvas.text_draft = Some(SavedCanvasTextDraft {
                         view,
                         revision,
-                        placement,
+                        edit,
                         editor,
                     });
                 }
@@ -5182,10 +5186,10 @@ impl GraphiteDocumentItem {
             return true;
         }
         let text = draft.editor.read(cx).text(cx);
-        if text.is_empty() {
+        if draft.edit.is_unchanged(&text) {
             return self.discard_scene_text_draft(window, cx);
         }
-        if let Err(error) = draft.placement.validate_text(&text, ARCHIVE_BUDGET) {
+        if let Err(error) = draft.edit.validate_text(&text, ARCHIVE_BUDGET) {
             self.copy_feedback = Some((error.to_string().into(), Color::Error));
             cx.notify();
             return true;
@@ -5212,14 +5216,14 @@ impl GraphiteDocumentItem {
         let SavedCanvasTextDraft {
             view,
             revision,
-            placement,
+            edit,
             ..
         } = draft;
         self.focus_handle.focus(window, cx);
         let staged = cx.background_spawn(async move {
             let (contents, selection) =
-                futures::executor::block_on(contents.create_canvas_text_in_copy(
-                    placement,
+                futures::executor::block_on(contents.apply_canvas_text_in_copy(
+                    edit,
                     text,
                     mode.target(view.target),
                     view.camera,
@@ -9342,7 +9346,7 @@ impl GraphiteDocumentItem {
     ) -> impl IntoElement {
         let viewport = draft.view.target.logical_size();
         let width = viewport.x.min(300.);
-        let origin = draft.placement.viewport_origin().clamp(
+        let origin = draft.edit.viewport_origin().clamp(
             DVec2::ZERO,
             DVec2::new((viewport.x - width).max(0.), (viewport.y - 92.).max(0.)),
         );
@@ -40257,7 +40261,7 @@ pub(crate) mod tests {
         .await;
     }
 
-    pub(crate) async fn verify_create_canvas_text(cx: &mut TestAppContext) {
+    pub(crate) async fn verify_create_canvas_text(cx: &mut TestAppContext, edit_existing: bool) {
         let SavedVectorFixture {
             original, origin, ..
         } = saved_vector_fixture_with_full_path(None, None, false).await;
@@ -40496,6 +40500,90 @@ pub(crate) mod tests {
         paint(window);
         let redone = snapshot(window).graph_nodes().await.expect("one Redo");
         assert_eq!(text_snapshot(&redone, body), frame_text);
+
+        let mut title = title;
+        if edit_existing {
+            use graphite_document_graph_storage::NodeMetadataSource;
+            use graphite_editor::messages::{
+                portfolio::document::utility_types::network_interface::storage_metadata::StorageMetadataView,
+                tool::common_functionality::graph_modification_utils::get_text_id,
+            };
+            window.run_until_parked();
+            paint(window);
+            let current = snapshot(window);
+            let click_text = item.read_with(window, |item, _| {
+                let source = item
+                    .scene_canvas
+                    .as_ref()
+                    .and_then(|canvas| canvas.snapping_document.as_ref())
+                    .expect("rendered Text Canvas");
+                let storage = StorageMetadataView::new(&source.network_interface);
+                let (layer, frame) = source
+                    .metadata()
+                    .text_frames
+                    .iter()
+                    .find(|(layer, _)| {
+                        get_text_id(**layer, &source.network_interface)
+                            .and_then(|node| storage.storage_node_id(&[], node))
+                            == Some(point_text.0)
+                    })
+                    .expect("saved point Text frame");
+                let viewport = source.metadata().transform_to_viewport(*layer) * *frame;
+                transform
+                    .inverse()
+                    .transform_point2(viewport.transform_point2(DVec2::splat(0.5)))
+                    - origin
+            });
+            let write_draft = |window: &mut gpui::VisualTestContext, text: &str| {
+                place(window, click_text, click_text);
+                item.read_with(window, |item, cx| {
+                    let draft = item
+                        .scene_canvas
+                        .as_ref()
+                        .and_then(|canvas| canvas.text_draft.as_ref())
+                        .expect("saved Text editor");
+                    assert!(matches!(&draft.edit, GddCanvasTextDraft::Edit(_)));
+                    assert_eq!(draft.editor.read(cx).text(cx), title);
+                });
+                window.dispatch_action(editor::actions::SelectAll);
+                window.simulate_input(text);
+                paint(window);
+                assert!(Arc::ptr_eq(&snapshot(window), &current));
+            };
+            write_draft(window, "Discard this edit");
+            click(window, "GRAPHITE-GDD-CANVAS-TEXT-CANCEL");
+            assert!(Arc::ptr_eq(&snapshot(window), &current));
+
+            let edited_text = "Updated e\u{301}\nText";
+            write_draft(window, edited_text);
+            click(window, "GRAPHITE-GDD-CANVAS-TEXT-APPLY");
+            let edited = snapshot(window);
+            assert!(edited.history_len() > current.history_len());
+            let graph = edited.graph_nodes().await.expect("edited Text graph");
+            assert_eq!(graph.len(), redone.len());
+            assert!(graph.iter().all(|node| node.artwork_text() != Some(title)));
+            assert_eq!(text_snapshot(&graph, edited_text), point_text);
+            assert_eq!(text_snapshot(&graph, body), frame_text);
+            window.dispatch_action(editor::actions::Undo);
+            window.run_until_parked();
+            paint(window);
+            let graph = snapshot(window)
+                .graph_nodes()
+                .await
+                .expect("one Undo of the text edit");
+            assert_eq!(text_snapshot(&graph, title), point_text);
+            assert_eq!(text_snapshot(&graph, body), frame_text);
+            window.dispatch_action(editor::actions::Redo);
+            window.run_until_parked();
+            paint(window);
+            let graph = snapshot(window)
+                .graph_nodes()
+                .await
+                .expect("one Redo of the text edit");
+            assert_eq!(text_snapshot(&graph, edited_text), point_text);
+            assert_eq!(text_snapshot(&graph, body), frame_text);
+            title = edited_text;
+        }
 
         click(window, "GRAPHITE-GDD-CANVAS-BACK");
         let destination = PathBuf::from("/project/f-text-canvas.gdd");

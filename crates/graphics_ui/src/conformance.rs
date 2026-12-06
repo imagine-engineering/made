@@ -17679,5 +17679,11 @@ async fn at_r13_13_native_shape_aliases_keep_all_ten_generators_editable(cx: &mu
 #[gpui::test]
 #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
 async fn at_gra_text_001_2_create_editable_canvas_text(cx: &mut gpui::TestAppContext) {
-    crate::document_file::tests::verify_create_canvas_text(cx).await;
+    crate::document_file::tests::verify_create_canvas_text(cx, false).await;
+}
+
+#[gpui::test]
+#[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+async fn at_gra_text_002_2_edit_the_addressed_canvas_text(cx: &mut gpui::TestAppContext) {
+    crate::document_file::tests::verify_create_canvas_text(cx, true).await;
 }
