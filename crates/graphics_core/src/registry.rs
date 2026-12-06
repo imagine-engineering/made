@@ -2085,6 +2085,43 @@ mod tests {
     }
 
     #[test]
+    fn at_gra_node_210_1_resolves_the_pinned_color_value_profiles() {
+        use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::resolve_proto_node_type;
+        use graphite_math_nodes::color_value;
+
+        let identifier = color_value::IDENTIFIER;
+        let registered = registered_node(identifier.as_str()).expect("pinned Color Value");
+        assert_eq!(registered.metadata.display_name, "Color Value");
+        assert_eq!(registered.metadata.category, "Value");
+        assert!(registered.metadata.context_features.is_empty());
+        assert_eq!(registered.metadata.fields.len(), 2);
+        assert_eq!(
+            registered.metadata.fields[color_value::ColorInput::INDEX].name,
+            "Color"
+        );
+        assert_eq!(
+            registered.signatures,
+            [
+                ranked_signature([concrete!(()), item!(Color)], concrete!(Item<Color>)),
+                ranked_signature([concrete!(()), list!(Color)], concrete!(List<Color>)),
+            ],
+        );
+        let definition =
+            resolve_proto_node_type(identifier.clone()).expect("pinned Color Value template");
+        assert_eq!(
+            definition.node_template.implementation,
+            NodeTemplateImplementation::ProtoNode(identifier)
+        );
+        assert_eq!(
+            definition.node_template.inputs.as_slice(),
+            [
+                NodeInput::value(TaggedValue::None, false),
+                NodeInput::value(TaggedValue::Color(Color::BLACK), false)
+            ],
+        );
+    }
+
+    #[test]
     fn at_gra_node_257_1_resolves_the_pinned_spline_profiles() {
         use graphite_core_types::list::Item;
         use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::resolve_proto_node_type;

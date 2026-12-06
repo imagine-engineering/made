@@ -2488,6 +2488,7 @@ pub enum GddGraphLayerPreview {
 #[derive(Clone, Copy)]
 enum SavedGraphicProfile {
     Rectangle,
+    ColorValue,
     Image,
     EmptyImage,
     Mandelbrot,
@@ -17929,6 +17930,25 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
         )
     };
     let (definition, replacements, profile) = match &node.implementation {
+        DocumentNodeImplementation::ProtoNode(identifier)
+            if identifier == &graphite_math_nodes::color_value::IDENTIFIER =>
+        {
+            let [primary, color] = node.inputs.as_slice() else {
+                return None;
+            };
+            if primary != &NodeInput::value(TaggedValue::None, false)
+                || !matches!(color.as_value(), Some(TaggedValue::Color(value))
+                    if value.to_gamma_srgb_channels().into_iter().all(f32::is_finite)
+                        && (value.a() * 1000.).is_finite())
+            {
+                return None;
+            }
+            (
+                resolve_proto_node_type(graphite_math_nodes::color_value::IDENTIFIER)?,
+                vec![(graphite_math_nodes::color_value::ColorInput::INDEX, color)],
+                SavedGraphicProfile::ColorValue,
+            )
+        }
         DocumentNodeImplementation::Network(_) => {
             let mut replacements = node
                 .inputs
@@ -27297,6 +27317,135 @@ mod tests {
             max_viewport_pixels: 256 * 256,
             max_output_bytes: 64 * 1024,
         }
+    }
+
+    #[test]
+    fn at_gra_node_210_2_renders_and_reopens_the_pinned_color_value() {
+        use graphite_core_types::color::SRGBA8;
+        use graphite_math_nodes::color_value;
+        use graphite_resource::ResourceRegistry;
+
+        struct ColorLayers;
+        impl NodeMetadataSource for ColorLayers {
+            fn is_layer(&self, path: &[NodeId], id: NodeId) -> bool {
+                path.is_empty() && matches!(id, NodeId(1 | 2))
+            }
+
+            fn reference(&self, path: &[NodeId]) -> Option<&str> {
+                match path {
+                    [NodeId(1)] => Some("Artboard"),
+                    [NodeId(2)] => Some("Merge"),
+                    _ => None,
+                }
+            }
+        }
+
+        futures::executor::block_on(async {
+            let encoded = SRGBA8::new(24, 73, 131, 102);
+            let color = Color::from(encoded);
+            let connect = |id| Some(NodeInput::node(NodeId(id), 0));
+            let artboard = artboard_node_definition()
+                .expect("pinned Artboard")
+                .node_template_input_override([
+                    None,
+                    connect(2),
+                    None,
+                    Some(NodeInput::value(
+                        TaggedValue::DVec2(DVec2::new(120., 80.)),
+                        false,
+                    )),
+                    None,
+                    Some(NodeInput::value(TaggedValue::Bool(true), false)),
+                ])
+                .into_parts()
+                .0;
+            let layer = merge_node_definition()
+                .expect("pinned Merge")
+                .node_template_input_override([None, connect(3)])
+                .into_parts()
+                .0;
+            let value = resolve_proto_node_type(color_value::IDENTIFIER)
+                .expect("pinned Color Value")
+                .node_template_input_override([
+                    None,
+                    Some(NodeInput::value(TaggedValue::Color(color), false)),
+                ])
+                .into_parts()
+                .0;
+            let graph = NodeNetwork {
+                nodes: [
+                    (NodeId(1), artboard),
+                    (NodeId(2), layer),
+                    (NodeId(3), value),
+                ]
+                .into_iter()
+                .collect(),
+                exports: vec![NodeInput::node(NodeId(1), 0)],
+                ..Default::default()
+            };
+            let mut owner = document();
+            let resources = HashMapResourceStorage::new();
+            owner
+                .commit_from_runtime(&graph, &ColorLayers, &ResourceRegistry::new(), &resources)
+                .expect("Color Value graph");
+            let bytes: Arc<[u8]> = owner
+                .export_to_bytes(
+                    ExportFormat::Zip,
+                    ExportOptions::default(),
+                    &resources,
+                    None,
+                )
+                .await
+                .expect("saved Color Value")
+                .into();
+            let original = open_gdd_zip(&bytes, budget())
+                .await
+                .expect("reopen Color Value");
+            let files = original.folder_files().expect("saved source files");
+            let runtime = original
+                .runtime_graph()
+                .await
+                .expect("reopened typed graph");
+            let node = runtime.network.nodes.values().find(|node| {
+                matches!(&node.implementation, DocumentNodeImplementation::ProtoNode(id) if id == &color_value::IDENTIFIER)
+            }).expect("same source Color Value identity");
+            assert_eq!(
+                node.inputs
+                    .get(color_value::ColorInput::INDEX)
+                    .and_then(NodeInput::as_value),
+                Some(&TaggedValue::Color(color))
+            );
+            let mut invalid = node.clone();
+            invalid.inputs[color_value::ColorInput::INDEX] =
+                NodeInput::value(TaggedValue::Bool(false), false);
+            assert!(checked_saved_graphic_node(&invalid).is_none());
+
+            let output = original
+                .render_document_canvas_svg(
+                    UVec2::splat(256),
+                    1.,
+                    None,
+                    path_monitor_viewport_budget(),
+                )
+                .await
+                .expect("render Color Value");
+            let RenderOutputType::Svg { svg, .. } = output.render.data else {
+                panic!("saved Canvas color SVG");
+            };
+            assert!(
+                svg.contains(&format!(r##"fill="#{}""##, encoded.to_rgb_hex())),
+                "{svg}"
+            );
+            assert!(svg.contains("fill-opacity=\"0.4\""), "{svg}");
+            assert!(
+                svg.contains("<polyline") && svg.contains("<clipPath"),
+                "{svg}"
+            );
+            assert_eq!(
+                original.folder_files().expect("source after rendering"),
+                files
+            );
+        });
     }
 
     #[test]
