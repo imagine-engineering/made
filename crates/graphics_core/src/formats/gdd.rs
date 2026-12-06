@@ -5867,6 +5867,13 @@ impl InspectedGddV1 {
                     node.artboard_background =
                         hidden_graph_color(document, ARTBOARD_BACKGROUND_INPUT);
                 }
+                if matches!(profile, SavedGraphicProfile::Grid) {
+                    node.boolean_input = hidden_graph_boolean(
+                        &document.inputs,
+                        grid::ConnectCellsInput::INDEX,
+                        "Connect Cells",
+                    );
+                }
                 if matches!(profile, SavedGraphicProfile::Fill) {
                     node.fill_color = hidden_graph_color(document, fill::PaintInput::INDEX);
                 }
@@ -11821,6 +11828,7 @@ impl InspectedGddV1 {
                     circle::IDENTIFIER,
                     arc::IDENTIFIER,
                     arrow::IDENTIFIER,
+                    grid::IDENTIFIER,
                     regular_polygon::IDENTIFIER,
                     star::IDENTIFIER,
                 ]
@@ -21184,32 +21192,41 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
             };
             let column_count = usize::try_from(*column_count).ok()?;
             let row_count = usize::try_from(*row_count).ok()?;
-            let (
-                TaggedValue::GridType(mode),
-                TaggedValue::DVec2(spacing_value),
-                TaggedValue::DVec2(angle_values),
-            ) = (
-                grid_type.as_value()?,
-                spacing.as_value()?,
-                angles.as_value()?,
-            )
-            else {
+            let TaggedValue::GridType(mode) = grid_type.as_value()? else {
+                return None;
+            };
+            let spacing_value = match spacing.as_value()? {
+                TaggedValue::Number(spacing) => DVec2::splat(*spacing),
+                TaggedValue::DVec2(spacing) => *spacing,
+                _ => return None,
+            };
+            let TaggedValue::DVec2(angle_values) = angles.as_value()? else {
+                return None;
+            };
+            let TaggedValue::Bool(connected) = connect_cells.as_value()? else {
                 return None;
             };
             if !(1..=MAX_PREVIEW_VALUES).contains(&column_count)
                 || !(1..=MAX_PREVIEW_VALUES).contains(&row_count)
-                || 3 * row_count * column_count - row_count - column_count > MAX_PREVIEW_VALUES
-                || connect_cells.as_value() != Some(&TaggedValue::Bool(true))
-                || !valid_saved_grid_spacing(*spacing_value)
+                || !valid_saved_grid_spacing(spacing_value)
                 || !angle_values.is_finite()
                 || (*mode == ShapeGridType::Isometric
                     && !valid_isometric_grid_coordinates(
-                        *spacing_value,
+                        spacing_value,
                         *angle_values,
                         column_count,
                         row_count,
                     ))
             {
+                return None;
+            }
+            let geometry_count = if *connected {
+                3 * row_count * column_count - row_count - column_count
+            } else {
+                // The source emits four unshared vertices and edges per closed cell.
+                4 * (row_count - 1) * (column_count - 1)
+            };
+            if geometry_count > MAX_PREVIEW_VALUES {
                 return None;
             }
             (
@@ -22164,6 +22181,14 @@ fn graph_boolean_literal(document: &DocumentNode) -> Option<GddGraphBooleanInput
         return hidden_graph_boolean(&document.inputs, 2, "Reverse");
     }
     match &document.implementation {
+        DocumentNodeImplementation::ProtoNode(identifier) if identifier == &grid::IDENTIFIER => {
+            checked_saved_graphic_node(document)?;
+            hidden_graph_boolean(
+                &document.inputs,
+                grid::ConnectCellsInput::INDEX,
+                "Connect Cells",
+            )
+        }
         DocumentNodeImplementation::ProtoNode(identifier) => {
             let (index, name) = numeric_boolean_port(identifier)?;
             hidden_graph_boolean(numeric_preview_inputs(document)?, index, name)

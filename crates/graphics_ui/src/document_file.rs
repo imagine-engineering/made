@@ -47832,6 +47832,18 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn at_r13_8_workspace_edits_and_reopens_disconnected_grid_cells(cx: &mut TestAppContext) {
+        verify_painted_artboard(
+            cx,
+            "Grid",
+            "GRAPHITE-NODE-CATALOG-ADD-Grid",
+            [0, 0, 0, 255],
+            Some(PaintedShapeEdit::GridCells),
+        )
+        .await;
+    }
+
+    #[gpui::test]
     async fn at_r13_6_workspace_edits_and_reopens_saved_arc_type(cx: &mut TestAppContext) {
         verify_painted_artboard(
             cx,
@@ -49691,6 +49703,7 @@ mod tests {
         Sides { before: i64, after: i64 },
         Parameters(SavedShapeParameterFixture),
         ArcType,
+        GridCells,
         RectangleCorners,
     }
 
@@ -49860,6 +49873,7 @@ mod tests {
                     verify_saved_shape_side_edits(&item, window, before, after)
                 }
                 PaintedShapeEdit::ArcType => verify_saved_arc_type(&item, window),
+                PaintedShapeEdit::GridCells => verify_saved_grid_cells(&item, window),
                 PaintedShapeEdit::Parameters(fixture) => {
                     verify_saved_shape_parameters(&item, window, fixture)
                 }
@@ -49906,20 +49920,42 @@ mod tests {
             else {
                 panic!("fitted document Canvas");
             };
-            if matches!(edit, Some(PaintedShapeEdit::ArcType)) {
+            if matches!(edit, Some(PaintedShapeEdit::ArcType | PaintedShapeEdit::GridCells)) {
                 use graphite_document_graph_storage::NodeMetadataSource;
                 use graphite_editor::messages::portfolio::document::utility_types::network_interface::storage_metadata::StorageMetadataView;
 
                 let document = item.scene_canvas.as_ref()
                     .and_then(|canvas| canvas.snapping_document.as_deref())
-                    .expect("rendered source Arc Canvas");
+                    .expect("rendered source Canvas");
                 let storage = StorageMetadataView::new(&document.network_interface);
                 let layer = document.metadata().all_layers().find(|layer| {
                     storage.storage_node_id(&[], layer.to_node()) == addresses.get("Merge").copied()
-                }).expect("painted Arc layer");
-                let vector = document.metadata().layer_vector_data.get(&layer).expect("painted Arc geometry");
-                assert_eq!(vector.point_domain.ids().len(), 8);
-                assert_eq!(vector.segment_domain.ids().len(), 8);
+                }).expect("painted shape layer");
+                let vector = document.metadata().layer_vector_data.get(&layer).expect("painted shape geometry");
+                if matches!(edit, Some(PaintedShapeEdit::GridCells)) {
+                    use graphite_editor::messages::tool::common_functionality::graph_modification_utils::get_grid_id;
+                    use graphite_std::vector_nodes::generator_nodes::grid;
+                    use graphite_graph_craft::document::{NodeInput, value::TaggedValue};
+
+                    let interface = &document.network_interface;
+                    let grid = get_grid_id(layer, interface)
+                        .and_then(|id| interface.document_node(&id, &[]))
+                        .expect("original Grid generator");
+                    assert_eq!(
+                        grid.input(grid::SpacingInput).and_then(NodeInput::as_value),
+                        Some(&TaggedValue::Number(10.)),
+                    );
+                    assert_eq!(vector.point_domain.ids().len(), 324);
+                    assert_eq!(vector.segment_domain.ids().len(), 324);
+                    assert_eq!(
+                        vector.point_domain.positions().iter()
+                            .filter(|&&point| point == DVec2::splat(10.)).count(),
+                        4,
+                    );
+                } else {
+                    assert_eq!(vector.point_domain.ids().len(), 8);
+                    assert_eq!(vector.segment_domain.ids().len(), 8);
+                }
             }
             let size = image.size(0);
             let width = size.width.0 as usize;
@@ -50053,6 +50089,10 @@ mod tests {
                     assert_eq!(node.polygon_radius(), Some(50.));
                 }
             }
+            Some(PaintedShapeEdit::GridCells) => {
+                let property = find(shape).boolean_input().expect("saved Connect Cells");
+                assert_eq!((property.name, property.value), ("Connect Cells", false));
+            }
             Some(PaintedShapeEdit::ArcType) => {
                 let arc = find(shape);
                 assert_eq!(arc.arc_type(), Some(ShapeArcType::PieSlice));
@@ -50182,6 +50222,48 @@ mod tests {
         );
         click(window, "GRAPHITE-GDD-REDO");
         assert_eq!(state(window), expected);
+    }
+
+    fn verify_saved_grid_cells(
+        item: &Entity<GraphiteDocumentItem>,
+        window: &mut gpui::VisualTestContext,
+    ) {
+        use graphite_core_types::NodeParameter;
+        use graphite_std::vector_nodes::generator_nodes::grid;
+
+        let state = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, cx| {
+                let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                    panic!("ready Grid Inspector");
+                };
+                let node = form.selected_node().expect("selected Grid");
+                let property = node.boolean_input().expect("Connect Cells property");
+                assert_eq!(property.name, "Connect Cells");
+                let port = node
+                    .input_ports()
+                    .iter()
+                    .find(|port| port.index == grid::ConnectCellsInput::INDEX)
+                    .expect("pinned Connect Cells connector");
+                assert!(port.source.is_none());
+                assert!(!port.exposed);
+                let archive = item.model.read(cx).gdd_contents().expect("working graph");
+                (
+                    property.value,
+                    node.storage_id(),
+                    archive.history_len(),
+                    archive.can_move_history(GddHistoryDirection::Redo),
+                )
+            })
+        };
+        let (connected, identity, history, _) = state(window);
+        assert!(connected);
+        click(window, "GRAPHITE-GDD-BOOLEAN-INPUT");
+        let disconnected = (false, identity, history + 1, false);
+        assert_eq!(state(window), disconnected);
+        click(window, "GRAPHITE-GDD-UNDO");
+        assert_eq!(state(window), (true, identity, history + 1, true));
+        click(window, "GRAPHITE-GDD-REDO");
+        assert_eq!(state(window), disconnected);
     }
 
     fn verify_saved_arc_type(
