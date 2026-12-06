@@ -25,16 +25,17 @@ use graphics_core::formats::{
         ArchiveFormat, GddArchiveBudget, GddArchiveError, GddArtboardCanvasLayer,
         GddArtboardCanvasPick, GddArtboardGeometry, GddArtworkFill, GddArtworkFont,
         GddArtworkTextLayout, GddCanvasArtworkHit, GddCanvasBrushTarget, GddCanvasPathAnchor,
-        GddCanvasPathHandle, GddCanvasPathHandleEdit, GddCanvasPathHandleModifiers,
-        GddCanvasPathPointer, GddCanvasRenderTarget, GddCombineVec2Input, GddDocumentCanvasOutput,
-        GddEllipseAxis, GddExportContent, GddGraphGeometry, GddGraphInputPort, GddGraphInspection,
-        GddGraphLayerPreview, GddGraphNetwork, GddGraphNode, GddGraphPortSource,
-        GddHistoryDirection, GddLayerBlendingChange, GddLayerGrouping, GddLayerOpacityKind,
-        GddLayerOrder, GddNoisePatternChoice, GddNumericGraphEvaluator, GddNumericImportKind,
-        GddNumericValue, GddPinnedNodeMove, GddRasterAdjustmentInput, GddRasterAdjustmentValue,
-        GddRecoverySource, GddRootLayer, GddRootLayerChange, GddSavedView, GddSplitVec2Input,
-        ImportOrExport, InspectedGddV1, StorageNodeId, create_gdd_folder,
-        create_gdd_folder_from_image, inspect_gdd_folder_files, open_gdd_archive,
+        GddCanvasPathDeleteMode, GddCanvasPathHandle, GddCanvasPathHandleEdit,
+        GddCanvasPathHandleModifiers, GddCanvasPathPointer, GddCanvasRenderTarget,
+        GddCombineVec2Input, GddDocumentCanvasOutput, GddEllipseAxis, GddExportContent,
+        GddGraphGeometry, GddGraphInputPort, GddGraphInspection, GddGraphLayerPreview,
+        GddGraphNetwork, GddGraphNode, GddGraphPortSource, GddHistoryDirection,
+        GddLayerBlendingChange, GddLayerGrouping, GddLayerOpacityKind, GddLayerOrder,
+        GddNoisePatternChoice, GddNumericGraphEvaluator, GddNumericImportKind, GddNumericValue,
+        GddPinnedNodeMove, GddRasterAdjustmentInput, GddRasterAdjustmentValue, GddRecoverySource,
+        GddRootLayer, GddRootLayerChange, GddSavedView, GddSplitVec2Input, ImportOrExport,
+        InspectedGddV1, StorageNodeId, create_gdd_folder, create_gdd_folder_from_image,
+        inspect_gdd_folder_files, open_gdd_archive,
     },
     legacy::{LegacyDocumentSchema, PreservedLegacyDocument, inspect_legacy_document},
 };
@@ -110,6 +111,10 @@ actions!(
         BreakCanvasPath,
         /// Closes the selected open Path contour.
         CloseCanvasPath,
+        /// Deletes selected Path points or handles and repairs the contour.
+        DeleteCanvasPathPoints,
+        /// Deletes selected Path points and opens the contour there.
+        DeleteCanvasPathPointsAndBreak,
         /// Toggles snapping for the active Graphite Canvas.
         ToggleCanvasSnapping,
         /// Toggles the document grid for the active Graphite Canvas.
@@ -128,7 +133,32 @@ pub(crate) fn init(cx: &mut App) {
     } else {
         "ctrl-j"
     };
+    let break_keys = if cfg!(target_os = "macos") {
+        ["cmd-backspace", "cmd-delete"]
+    } else {
+        ["ctrl-backspace", "ctrl-delete"]
+    };
     cx.bind_keys([
+        gpui::KeyBinding::new(
+            "backspace",
+            DeleteCanvasPathPoints,
+            Some("GraphiteCanvasPathTool"),
+        ),
+        gpui::KeyBinding::new(
+            "delete",
+            DeleteCanvasPathPoints,
+            Some("GraphiteCanvasPathTool"),
+        ),
+        gpui::KeyBinding::new(
+            break_keys[0],
+            DeleteCanvasPathPointsAndBreak,
+            Some("GraphiteCanvasPathTool"),
+        ),
+        gpui::KeyBinding::new(
+            break_keys[1],
+            DeleteCanvasPathPointsAndBreak,
+            Some("GraphiteCanvasPathTool"),
+        ),
         gpui::KeyBinding::new(
             close_path_key,
             CloseCanvasPath,
@@ -5000,6 +5030,44 @@ impl GraphiteDocumentItem {
             window,
             cx,
         );
+    }
+
+    fn delete_scene_path_points(
+        &mut self,
+        mode: GddCanvasPathDeleteMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(tool) = self
+            .scene_canvas
+            .as_ref()
+            .and_then(|canvas| canvas.path_tool.as_ref())
+            .filter(|tool| {
+                tool.drag.is_none() && tool.selection_press.is_none() && !tool.selected.is_empty()
+            })
+        else {
+            return false;
+        };
+        let Some((archive, document, artwork)) = self.scene_path_context(cx) else {
+            return false;
+        };
+        let edit = archive.prepare_canvas_path_delete(document, &artwork, &tool.selected, mode);
+        let model = self.model.read(cx);
+        let Some(archive) = model.gdd_contents().cloned() else {
+            return false;
+        };
+        let revision = model.revision.clone();
+        self.stage_working_snapshot(
+            revision,
+            async move {
+                archive
+                    .edit_canvas_path_topology_in_copy(&edit?, ARCHIVE_BUDGET)
+                    .await
+            },
+            window,
+            cx,
+        );
+        true
     }
 
     fn set_scene_path_handles_collinear(
@@ -14756,6 +14824,22 @@ impl Render for GraphiteDocumentItem {
                     cx.propagate();
                 }
             }))
+            .on_action(cx.listener(|item, _: &DeleteCanvasPathPoints, window, cx| {
+                if item.delete_scene_path_points(GddCanvasPathDeleteMode::Repair, window, cx) {
+                    cx.stop_propagation();
+                } else {
+                    cx.propagate();
+                }
+            }))
+            .on_action(
+                cx.listener(|item, _: &DeleteCanvasPathPointsAndBreak, window, cx| {
+                    if item.delete_scene_path_points(GddCanvasPathDeleteMode::Break, window, cx) {
+                        cx.stop_propagation();
+                    } else {
+                        cx.propagate();
+                    }
+                }),
+            )
             .on_action(cx.listener(|item, _: &ToggleCanvasSnapping, _, cx| {
                 if let Some(canvas) = &item.scene_canvas
                     && item.toggle_scene_snapping(
@@ -33110,10 +33194,26 @@ mod tests {
         check_native_path_topology_edit(cx, NativePathTopologyTest::Connect).await;
     }
 
+    #[gpui::test]
+    async fn at_gra_path_013_2_workspace_deletes_a_point_and_repairs_the_contour(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_path_topology_edit(cx, NativePathTopologyTest::Delete).await;
+    }
+
+    #[gpui::test]
+    async fn at_gra_path_014_2_workspace_deletes_a_point_and_breaks_the_contour(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_path_topology_edit(cx, NativePathTopologyTest::DeleteAndBreak).await;
+    }
+
     enum NativePathTopologyTest {
         Break,
         Close,
         Connect,
+        Delete,
+        DeleteAndBreak,
     }
 
     async fn check_native_path_topology_edit(
@@ -33357,6 +33457,81 @@ mod tests {
                 1
             );
             connected
+        } else if matches!(
+            edit,
+            NativePathTopologyTest::Delete | NativePathTopologyTest::DeleteAndBreak
+        ) {
+            let mut open_contours =
+                before
+                    .build_stroke_path_iter()
+                    .filter_map(|(anchors, closed)| {
+                        if closed {
+                            return None;
+                        }
+                        Some([anchors.first()?.id, anchors.last()?.id])
+                    });
+            let [first, last] = open_contours.next().expect("original open cubic");
+            let breaking = matches!(edit, NativePathTopologyTest::DeleteAndBreak);
+            let key = if breaking && cfg!(target_os = "macos") {
+                "cmd-backspace"
+            } else if breaking {
+                "ctrl-backspace"
+            } else {
+                "backspace"
+            };
+            choose_point(window, *joining);
+            window.simulate_keystrokes(key);
+            window.run_until_parked();
+            paint(window);
+            let deleted = saved_vector(window);
+            assert_eq!(
+                deleted.point_domain.ids().len() + 1,
+                before.point_domain.ids().len()
+            );
+            assert!(!deleted.point_domain.ids().contains(joining));
+            for (id, position) in before
+                .point_domain
+                .ids()
+                .iter()
+                .zip(before.point_domain.positions())
+            {
+                if id != joining {
+                    assert_eq!(deleted.point_domain.position_from_id(*id), Some(*position));
+                }
+            }
+            let connection = deleted.segment_iter().find(|(_, _, start, end)| {
+                [*start, *end] == [first, last] || [*start, *end] == [last, first]
+            });
+            if breaking {
+                assert!(connection.is_none());
+                assert_eq!(deleted.connected_count(first), 0);
+                assert_eq!(deleted.connected_count(last), 0);
+                assert_eq!(
+                    deleted.segment_domain.ids().len() + 2,
+                    before.segment_domain.ids().len()
+                );
+            } else {
+                let (id, geometry, _, _) =
+                    connection.expect("source repair connects the surviving endpoints");
+                assert!(before.segment_domain.ids().contains(&id));
+                assert!(matches!(
+                    geometry,
+                    graphite_std::vector_types::kurbo::PathSeg::Cubic(_)
+                ));
+                assert_eq!(
+                    deleted.segment_domain.ids().len() + 1,
+                    before.segment_domain.ids().len()
+                );
+            }
+            for (id, geometry, start, end) in before.segment_iter() {
+                if start != *joining && end != *joining {
+                    assert_eq!(
+                        deleted.segment_points_from_id(id),
+                        Some((start, end, geometry))
+                    );
+                }
+            }
+            deleted
         } else {
             choose_point(window, *endpoint);
             window.simulate_keystrokes("shift-backspace");
