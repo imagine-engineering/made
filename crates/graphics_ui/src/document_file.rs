@@ -36,8 +36,8 @@ use graphics_core::formats::{
         GddHistoryDirection, GddLayerBlendingChange, GddLayerGrouping, GddLayerOpacityKind,
         GddLayerOrder, GddNoisePatternChoice, GddNumericGraphEvaluator, GddNumericImportKind,
         GddNumericValue, GddPinnedNodeMove, GddRasterAdjustmentInput, GddRasterAdjustmentValue,
-        GddRecoverySource, GddRootLayer, GddRootLayerChange, GddSavedView, GddSplitVec2Input,
-        ImportOrExport, InspectedGddV1, StorageNodeId, canvas_tool_ready_status,
+        GddRecoverySource, GddRootLayer, GddRootLayerChange, GddSavedView, GddShapeDimension,
+        GddSplitVec2Input, ImportOrExport, InspectedGddV1, StorageNodeId, canvas_tool_ready_status,
         change_canvas_working_colors, create_gdd_folder, create_gdd_folder_from_image,
         inspect_gdd_folder_files, open_gdd_archive,
     },
@@ -2002,7 +2002,7 @@ struct NodeCopyForm {
     artwork_font_preview: NodeOutputPreview,
     retained_artwork_fill: Option<(StorageNodeId, graphite_core_types::Color)>,
     color: Entity<Editor>,
-    ellipse_radii: [Entity<Editor>; 2],
+    shape_dimensions: [Entity<Editor>; 2],
     combine_vec2_components: [Entity<Editor>; 2],
     empty_image_transform: [Entity<Editor>; 3],
     raster_adjustment_values: BTreeMap<usize, Entity<Editor>>,
@@ -2062,7 +2062,7 @@ impl NodeCopyForm {
             artwork_font_preview: NodeOutputPreview::Hidden,
             retained_artwork_fill: None,
             color: cx.new(|cx| Editor::single_line(window, cx)),
-            ellipse_radii: std::array::from_fn(|_| cx.new(|cx| Editor::single_line(window, cx))),
+            shape_dimensions: std::array::from_fn(|_| cx.new(|cx| Editor::single_line(window, cx))),
             combine_vec2_components: std::array::from_fn(|_| {
                 cx.new(|cx| Editor::single_line(window, cx))
             }),
@@ -2663,7 +2663,7 @@ enum NodeCopyChange {
     EmptyImageColor([f32; 4]),
     EmptyImageTransform(DAffine2),
     ArtworkFill(Option<graphite_core_types::Color>),
-    EllipseRadius(GddEllipseAxis, f64),
+    ShapeDimension(GddShapeDimension, f64),
     EllipseRadiusSource(GddEllipseAxis, Option<Box<GddGraphNode>>),
     SetDocumentArtboard,
     SetSplitVec2DocumentOutput(XY),
@@ -2684,124 +2684,83 @@ enum NodeCopyChange {
 }
 
 impl NodeCopyChange {
-    async fn stage(
+    fn stage<'a>(
         self,
-        archive: &InspectedGddV1,
-        node: &GddGraphNode,
-    ) -> Result<InspectedGddV1, GddArchiveError> {
+        archive: &'a InspectedGddV1,
+        node: &'a GddGraphNode,
+    ) -> futures::future::BoxFuture<'a, Result<InspectedGddV1, GddArchiveError>> {
+        // Choose one boxed edit before awaiting it so the native task has room to decode the archive.
         match self {
             Self::Rename(name) => {
-                archive
-                    .rename_graph_node_in_copy(node, name, ARCHIVE_BUDGET)
-                    .await
+                Box::pin(archive.rename_graph_node_in_copy(node, name, ARCHIVE_BUDGET))
             }
             Self::AxisInput(axis) => {
-                archive
-                    .set_graph_axis_input_in_copy(node, axis, ARCHIVE_BUDGET)
-                    .await
+                Box::pin(archive.set_graph_axis_input_in_copy(node, axis, ARCHIVE_BUDGET))
             }
             Self::ExtractChannel(channel) => {
-                archive
-                    .set_extract_channel_in_copy(node, channel, ARCHIVE_BUDGET)
-                    .await
+                Box::pin(archive.set_extract_channel_in_copy(node, channel, ARCHIVE_BUDGET))
             }
-            Self::RasterAdjustmentInput(index, value) => {
-                archive
-                    .set_raster_adjustment_input_in_copy(node, index, value, ARCHIVE_BUDGET)
-                    .await
-            }
+            Self::RasterAdjustmentInput(index, value) => Box::pin(
+                archive.set_raster_adjustment_input_in_copy(node, index, value, ARCHIVE_BUDGET),
+            ),
             Self::CombineVec2Input(axis, input) => {
-                archive
-                    .set_combine_vec2_input_in_copy(node, axis, input, ARCHIVE_BUDGET)
-                    .await
+                Box::pin(archive.set_combine_vec2_input_in_copy(node, axis, input, ARCHIVE_BUDGET))
             }
             Self::ArtworkText { text, layout, font } => {
-                archive
-                    .set_graph_artwork_text_layout_and_font_in_copy(
-                        node,
-                        text,
-                        layout,
-                        font,
-                        ARCHIVE_BUDGET,
-                    )
-                    .await
+                Box::pin(archive.set_graph_artwork_text_layout_and_font_in_copy(
+                    node,
+                    text,
+                    layout,
+                    font,
+                    ARCHIVE_BUDGET,
+                ))
             }
             Self::DuplicateNumeric => {
-                archive
-                    .duplicate_graph_numeric_node_in_copy(node, ARCHIVE_BUDGET)
-                    .await
+                Box::pin(archive.duplicate_graph_numeric_node_in_copy(node, ARCHIVE_BUDGET))
             }
             Self::DeleteIsolated => {
-                archive
-                    .delete_isolated_graph_node_in_copy(node, ARCHIVE_BUDGET)
-                    .await
+                Box::pin(archive.delete_isolated_graph_node_in_copy(node, ARCHIVE_BUDGET))
             }
             Self::GridPosition(position) => {
-                archive
-                    .move_graph_node_in_copy(node, position, ARCHIVE_BUDGET)
-                    .await
+                Box::pin(archive.move_graph_node_in_copy(node, position, ARCHIVE_BUDGET))
             }
             Self::Pin(pinned) => {
-                archive
-                    .set_graph_node_pinned_in_copy(node, pinned, ARCHIVE_BUDGET)
-                    .await
+                Box::pin(archive.set_graph_node_pinned_in_copy(node, pinned, ARCHIVE_BUDGET))
             }
             Self::MovePinned(movement) => {
-                archive
-                    .move_pinned_graph_node_in_copy(node, movement, ARCHIVE_BUDGET)
-                    .await
+                Box::pin(archive.move_pinned_graph_node_in_copy(node, movement, ARCHIVE_BUDGET))
             }
             Self::NumericInput(value) => {
-                archive
-                    .set_graph_numeric_input_in_copy(node, value, ARCHIVE_BUDGET)
-                    .await
+                Box::pin(archive.set_graph_numeric_input_in_copy(node, value, ARCHIVE_BUDGET))
             }
-            Self::NumericInputExposure(exposed) => {
-                archive
-                    .set_graph_numeric_input_exposed_in_copy(node, exposed, ARCHIVE_BUDGET)
-                    .await
-            }
+            Self::NumericInputExposure(exposed) => Box::pin(
+                archive.set_graph_numeric_input_exposed_in_copy(node, exposed, ARCHIVE_BUDGET),
+            ),
             Self::BooleanInput(value) => {
-                archive
-                    .set_graph_boolean_input_in_copy(node, value, ARCHIVE_BUDGET)
-                    .await
+                Box::pin(archive.set_graph_boolean_input_in_copy(node, value, ARCHIVE_BUDGET))
             }
             Self::ArtboardGeometry(geometry) => {
-                archive
-                    .set_artboard_geometry_in_copy(node, geometry, ARCHIVE_BUDGET)
-                    .await
+                Box::pin(archive.set_artboard_geometry_in_copy(node, geometry, ARCHIVE_BUDGET))
             }
             Self::ArtboardBackground(channels) => {
-                archive
-                    .set_artboard_background_in_copy(node, channels, ARCHIVE_BUDGET)
-                    .await
+                Box::pin(archive.set_artboard_background_in_copy(node, channels, ARCHIVE_BUDGET))
             }
             Self::FillColor(channels) => {
-                archive
-                    .set_graph_fill_color_in_copy(node, channels, ARCHIVE_BUDGET)
-                    .await
+                Box::pin(archive.set_graph_fill_color_in_copy(node, channels, ARCHIVE_BUDGET))
             }
             Self::EmptyImageColor(channels) => {
-                archive
-                    .set_empty_image_color_in_copy(node, channels, ARCHIVE_BUDGET)
-                    .await
+                Box::pin(archive.set_empty_image_color_in_copy(node, channels, ARCHIVE_BUDGET))
             }
             Self::EmptyImageTransform(transform) => {
-                archive
-                    .set_empty_image_transform_in_copy(node, transform, ARCHIVE_BUDGET)
-                    .await
+                Box::pin(archive.set_empty_image_transform_in_copy(node, transform, ARCHIVE_BUDGET))
             }
             Self::ArtworkFill(color) => {
-                archive
-                    .set_graph_artwork_fill_in_copy(node, color, ARCHIVE_BUDGET)
-                    .await
+                Box::pin(archive.set_graph_artwork_fill_in_copy(node, color, ARCHIVE_BUDGET))
             }
-            Self::EllipseRadius(axis, radius) => {
-                archive
-                    .set_ellipse_radius_in_copy(node, axis, radius, ARCHIVE_BUDGET)
-                    .await
-            }
-            Self::EllipseRadiusSource(axis, source) => {
+            Self::ShapeDimension(dimension, value) => Box::pin(
+                archive.set_shape_dimension_in_copy(node, dimension, value, ARCHIVE_BUDGET),
+            ),
+            Self::EllipseRadiusSource(axis, source) => Box::pin(async move {
                 archive
                     .set_ellipse_radius_source_in_copy(
                         node,
@@ -2810,67 +2769,57 @@ impl NodeCopyChange {
                         ARCHIVE_BUDGET,
                     )
                     .await
-            }
+            }),
             Self::SetDocumentArtboard => {
-                archive
-                    .set_document_artboard_in_copy(node, ARCHIVE_BUDGET)
-                    .await
+                Box::pin(archive.set_document_artboard_in_copy(node, ARCHIVE_BUDGET))
             }
             Self::SetSplitVec2DocumentOutput(axis) => {
-                archive
-                    .set_split_vec2_document_output_in_copy(node, axis, ARCHIVE_BUDGET)
-                    .await
+                Box::pin(archive.set_split_vec2_document_output_in_copy(node, axis, ARCHIVE_BUDGET))
             }
             Self::SplitVec2Input(input) => {
-                archive
-                    .set_split_vec2_input_in_copy(node, input, ARCHIVE_BUDGET)
-                    .await
+                Box::pin(archive.set_split_vec2_input_in_copy(node, input, ARCHIVE_BUDGET))
             }
-            Self::SplitVec2Source(source) => {
+            Self::SplitVec2Source(source) => Box::pin(async move {
                 archive
                     .set_split_vec2_source_in_copy(node, source.as_deref(), ARCHIVE_BUDGET)
                     .await
-            }
-            Self::ConnectGraphicContent(source, output) => {
+            }),
+            Self::ConnectGraphicContent(source, output) => Box::pin(async move {
                 archive
                     .connect_graphic_content_output_in_copy(node, &source, output, ARCHIVE_BUDGET)
                     .await
-            }
+            }),
             Self::ConnectCombineChannel {
                 input,
                 source,
                 output,
-            } => {
+            } => Box::pin(async move {
                 archive
                     .connect_combine_channel_in_copy(node, input, &source, output, ARCHIVE_BUDGET)
                     .await
-            }
+            }),
             Self::DisconnectNumericInput => {
-                archive
-                    .disconnect_graph_numeric_input_in_copy(node, ARCHIVE_BUDGET)
-                    .await
+                Box::pin(archive.disconnect_graph_numeric_input_in_copy(node, ARCHIVE_BUDGET))
             }
-            Self::InsertNumericOnWire(operation) => {
-                archive
-                    .insert_numeric_node_on_wire_in_copy(node, operation, ARCHIVE_BUDGET)
-                    .await
-            }
+            Self::InsertNumericOnWire(operation) => Box::pin(
+                archive.insert_numeric_node_on_wire_in_copy(node, operation, ARCHIVE_BUDGET),
+            ),
             Self::ConnectNumericInput {
                 source,
                 previous: Some(previous),
-            } => {
+            } => Box::pin(async move {
                 archive
                     .reconnect_graph_numeric_input_in_copy(node, &previous, &source, ARCHIVE_BUDGET)
                     .await
-            }
+            }),
             Self::ConnectNumericInput {
                 source,
                 previous: None,
-            } => {
+            } => Box::pin(async move {
                 archive
                     .connect_graph_numeric_input_in_copy(node, &source, ARCHIVE_BUDGET)
                     .await
-            }
+            }),
         }
     }
 }
@@ -11250,10 +11199,10 @@ canvas.resize_armed = !canvas.resize_armed;
                         editor.set_read_only(!input.enabled);
                     });
             }
-            if let Some(radii) = node.ellipse_radii() {
-                for (field, radius) in form.ellipse_radii.iter().zip(radii) {
+            if let Some(dimensions) = node.rectangle_dimensions().or_else(|| node.ellipse_radii()) {
+                for (field, dimension) in form.shape_dimensions.iter().zip(dimensions) {
                     field.update(cx, |editor, cx| {
-                        editor.set_text(radius.to_string(), window, cx)
+                        editor.set_text(dimension.to_string(), window, cx)
                     });
                 }
             }
@@ -14109,9 +14058,10 @@ canvas.resize_armed = !canvas.resize_armed;
         );
     }
 
-    fn change_ellipse_radius(
+    fn change_shape_dimension(
         &mut self,
-        axis: GddEllipseAxis,
+        dimension: GddShapeDimension,
+        index: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -14121,31 +14071,29 @@ canvas.resize_armed = !canvas.resize_armed;
         let NodeCopyPanel::Ready(form) = &self.node_copy else {
             return;
         };
-        let Some(node) = form
-            .selected_node()
-            .filter(|node| node.ellipse_radii().is_some())
-        else {
+        let Some(node) = form.selected_node() else {
             return;
         };
-        let [radius_x, radius_y] = &form.ellipse_radii;
-        let field = match axis {
-            GddEllipseAxis::X => radius_x,
-            GddEllipseAxis::Y => radius_y,
+        let Some(field) = form.shape_dimensions.get(index) else {
+            return;
         };
         match field.read(cx).text(cx).trim().parse::<f64>() {
-            Ok(radius) => self.apply_graph_edit(
+            Ok(value) => self.apply_graph_edit(
                 GraphiteCopy::EditNode {
                     node: Box::new(node.clone()),
-                    change: NodeCopyChange::EllipseRadius(axis, radius),
+                    change: NodeCopyChange::ShapeDimension(dimension, value),
                 },
                 window,
                 cx,
             ),
             Err(_) => {
-                self.copy_feedback = Some((
-                    GddArchiveError::InvalidEllipseRadius.to_string().into(),
-                    Color::Error,
-                ));
+                let error = match dimension {
+                    GddShapeDimension::EllipseRadius(_) => GddArchiveError::InvalidEllipseRadius,
+                    GddShapeDimension::RectangleWidth | GddShapeDimension::RectangleHeight => {
+                        GddArchiveError::InvalidRectangleDimension
+                    }
+                };
+                self.copy_feedback = Some((error.to_string().into(), Color::Error));
                 cx.notify();
             }
         }
@@ -14393,7 +14341,7 @@ canvas.resize_armed = !canvas.resize_armed;
             || matches!(&self.node_copy, NodeCopyPanel::Ready(form) if
                 [&form.name, &form.value, &form.position, &form.artwork_text, &form.color].into_iter().any(editor_focused)
                     || form.artwork_bounds.iter().any(editor_focused)
-                    || form.ellipse_radii.iter().any(editor_focused)
+                    || form.shape_dimensions.iter().any(editor_focused)
                     || form.port_rename.as_ref().is_some_and(|rename| editor_focused(&rename.name)));
         if field_focused || self.model.read(cx).working.is_none() {
             cx.propagate();
@@ -14763,16 +14711,36 @@ canvas.resize_armed = !canvas.resize_armed;
         )
     }
 
-    fn render_ellipse_radii(
+    fn render_shape_dimensions(
         &self,
         form: &NodeCopyForm,
+        rectangle: bool,
         working: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        v_flex().gap_2().children(
+        let fields = if rectangle {
             [
                 (
-                    GddEllipseAxis::X,
+                    GddShapeDimension::RectangleWidth,
+                    "Width (px)",
+                    "GRAPHITE-GDD-RECTANGLE-WIDTH",
+                    "GRAPHITE-GDD-APPLY-RECTANGLE-WIDTH",
+                    "Apply Width",
+                    "Save Width in a Copy",
+                ),
+                (
+                    GddShapeDimension::RectangleHeight,
+                    "Height (px)",
+                    "GRAPHITE-GDD-RECTANGLE-HEIGHT",
+                    "GRAPHITE-GDD-APPLY-RECTANGLE-HEIGHT",
+                    "Apply Height",
+                    "Save Height in a Copy",
+                ),
+            ]
+        } else {
+            [
+                (
+                    GddShapeDimension::EllipseRadius(GddEllipseAxis::X),
                     "Radius X (px)",
                     "GRAPHITE-GDD-ELLIPSE-RADIUS-X",
                     "GRAPHITE-GDD-APPLY-ELLIPSE-RADIUS-X",
@@ -14780,7 +14748,7 @@ canvas.resize_armed = !canvas.resize_armed;
                     "Save Radius X in a Copy",
                 ),
                 (
-                    GddEllipseAxis::Y,
+                    GddShapeDimension::EllipseRadius(GddEllipseAxis::Y),
                     "Radius Y (px)",
                     "GRAPHITE-GDD-ELLIPSE-RADIUS-Y",
                     "GRAPHITE-GDD-APPLY-ELLIPSE-RADIUS-Y",
@@ -14788,29 +14756,37 @@ canvas.resize_armed = !canvas.resize_armed;
                     "Save Radius Y in a Copy",
                 ),
             ]
-            .into_iter()
-            .zip(&form.ellipse_radii)
-            .map(|((axis, label, field_id, button_id, apply, save), field)| {
-                v_flex()
-                    .gap_1()
-                    .child(Label::new(label))
-                    .child(
-                        div()
-                            .id(field_id)
-                            .aria_label(label)
-                            .debug_selector(move || field_id.into())
-                            .child(field.clone()),
-                    )
-                    .child(
-                        div().debug_selector(move || button_id.into()).child(
-                            Button::new(button_id, if working { apply } else { save })
-                                .disabled(self.copy_task.is_some())
-                                .on_click(cx.listener(move |item, _, window, cx| {
-                                    item.change_ellipse_radius(axis, window, cx)
-                                })),
-                        ),
-                    )
-            }),
+        };
+        v_flex().gap_2().children(
+            fields
+                .into_iter()
+                .zip(&form.shape_dimensions)
+                .enumerate()
+                .map(
+                    |(index, ((dimension, label, field_id, button_id, apply, save), field))| {
+                        v_flex()
+                            .gap_1()
+                            .child(Label::new(label))
+                            .child(
+                                div()
+                                    .id(field_id)
+                                    .aria_label(label)
+                                    .debug_selector(move || field_id.into())
+                                    .child(field.clone()),
+                            )
+                            .child(
+                                div().debug_selector(move || button_id.into()).child(
+                                    Button::new(button_id, if working { apply } else { save })
+                                        .disabled(self.copy_task.is_some())
+                                        .on_click(cx.listener(move |item, _, window, cx| {
+                                            item.change_shape_dimension(
+                                                dimension, index, window, cx,
+                                            )
+                                        })),
+                                ),
+                            )
+                    },
+                ),
         )
     }
 
@@ -17343,8 +17319,8 @@ canvas.resize_armed = !canvas.resize_armed;
                                     ),
                                 )
                             })
-                            .when(selected.ellipse_radii().is_some(), |panel| {
-                                panel.child(self.render_ellipse_radii(form, working, cx))
+                            .when(selected.rectangle_dimensions().is_some() || selected.ellipse_radii().is_some(), |panel| {
+                                panel.child(self.render_shape_dimensions(form, selected.rectangle_dimensions().is_some(), working, cx))
                             })
                             .children([GddEllipseAxis::X, GddEllipseAxis::Y].into_iter().filter_map(|axis| {
                                 self.render_ellipse_radius_source(form, selected, axis, window, cx)
@@ -17905,7 +17881,7 @@ canvas.resize_armed = !canvas.resize_armed;
                             | NodeCopyChange::EmptyImageTransform(_)
                             | NodeCopyChange::ArtworkFill(_)
                             | NodeCopyChange::ArtboardBackground(_)
-                            | NodeCopyChange::EllipseRadius(_, _)
+                            | NodeCopyChange::ShapeDimension(_, _)
                             | NodeCopyChange::EllipseRadiusSource(_, _),
                         ..
                     } => "Edited",
@@ -45528,7 +45504,7 @@ mod tests {
             "Rectangle",
             "GRAPHITE-NODE-CATALOG-ADD-Rectangle",
             [0, 0, 0, 255],
-            false,
+            None,
         )
         .await;
     }
@@ -45540,7 +45516,7 @@ mod tests {
             "Ellipse",
             "GRAPHITE-NODE-CATALOG-ADD-Ellipse",
             [255; 4],
-            false,
+            None,
         )
         .await;
     }
@@ -45552,7 +45528,19 @@ mod tests {
             "Ellipse",
             "GRAPHITE-NODE-CATALOG-ADD-Ellipse",
             [0, 0, 0, 255],
-            true,
+            Some(GddCanvasShape::Ellipse),
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    async fn at_r13_2_workspace_edits_and_reopens_rectangle_dimensions(cx: &mut TestAppContext) {
+        verify_painted_artboard(
+            cx,
+            "Rectangle",
+            "GRAPHITE-NODE-CATALOG-ADD-Rectangle",
+            [0, 0, 0, 255],
+            Some(GddCanvasShape::Rectangle),
         )
         .await;
     }
@@ -47365,7 +47353,7 @@ mod tests {
         shape: &'static str,
         add_shape: &'static str,
         expected_lower_sample: [u8; 4],
-        edit_ellipse: bool,
+        edit_dimensions: Option<GddCanvasShape>,
     ) {
         use graphics_core::formats::gdd::GddGraphPortSource;
 
@@ -47490,9 +47478,9 @@ mod tests {
                 assert!(item.copy_feedback.is_none(), "{:?}", item.copy_feedback)
             });
         }
-        if edit_ellipse {
+        if let Some(kind) = edit_dimensions {
             select(window, shape);
-            verify_ellipse_radius_edits(&item, window);
+            verify_shape_dimension_edits(&item, window, kind);
             select(window, "Artboard");
         }
         let preview = "GRAPHITE-GDD-PREVIEW-ARTBOARD";
@@ -47563,7 +47551,7 @@ mod tests {
                 sample(left + inset, top + below),
                 expected_lower_sample.as_slice()
             );
-            if edit_ellipse {
+            if edit_dimensions.is_some() {
                 let right = (60. * canvas_scale).round() as usize;
                 assert_eq!(sample(left + right, top + inset), painting.as_slice());
             }
@@ -47603,7 +47591,7 @@ mod tests {
             pixels.get(offset..offset + 4),
             Some(expected_lower_sample.as_slice())
         );
-        if edit_ellipse {
+        if edit_dimensions.is_some() {
             let offset = (20 * 1920 + 60) * 4;
             assert_eq!(pixels.get(offset..offset + 4), Some(painting.as_slice()));
         }
@@ -47635,8 +47623,14 @@ mod tests {
             Some(GddGraphLayerPreview::Artboard { origin, size })
                 if origin == DVec2::ZERO && size == DVec2::new(1920.,1080.)
         ));
-        if edit_ellipse {
-            assert_eq!(find(shape).ellipse_radii(), Some([72.5, 52.5]));
+        match edit_dimensions {
+            Some(GddCanvasShape::Ellipse) => {
+                assert_eq!(find(shape).ellipse_radii(), Some([72.5, 52.5]))
+            }
+            Some(GddCanvasShape::Rectangle) => {
+                assert_eq!(find(shape).rectangle_dimensions(), Some([147.5, 130.25]))
+            }
+            None => {}
         }
         for (target, index, source) in [
             ("Artboard", 1, "Merge"),
@@ -47658,55 +47652,93 @@ mod tests {
         );
     }
 
-    fn verify_ellipse_radius_edits(
+    fn verify_shape_dimension_edits(
         item: &Entity<GraphiteDocumentItem>,
         window: &mut gpui::VisualTestContext,
+        kind: GddCanvasShape,
     ) {
-        let radii = |window: &gpui::VisualTestContext| {
+        let (fields, apply, initial, inputs, invalid, error) = match kind {
+            GddCanvasShape::Ellipse => (
+                [
+                    "GRAPHITE-GDD-ELLIPSE-RADIUS-X",
+                    "GRAPHITE-GDD-ELLIPSE-RADIUS-Y",
+                ],
+                [
+                    "GRAPHITE-GDD-APPLY-ELLIPSE-RADIUS-X",
+                    "GRAPHITE-GDD-APPLY-ELLIPSE-RADIUS-Y",
+                ],
+                [50., 25.],
+                ["72.5", "52.5"],
+                ["invalid", "1.7976931348623157e308"],
+                GddArchiveError::InvalidEllipseRadius,
+            ),
+            GddCanvasShape::Rectangle => (
+                [
+                    "GRAPHITE-GDD-RECTANGLE-WIDTH",
+                    "GRAPHITE-GDD-RECTANGLE-HEIGHT",
+                ],
+                [
+                    "GRAPHITE-GDD-APPLY-RECTANGLE-WIDTH",
+                    "GRAPHITE-GDD-APPLY-RECTANGLE-HEIGHT",
+                ],
+                [100., 100.],
+                ["147.5", "130.25"],
+                ["invalid", "-1"],
+                GddArchiveError::InvalidRectangleDimension,
+            ),
+        };
+        let dimensions = |window: &gpui::VisualTestContext| {
             item.read_with(window, |item, _| {
                 let NodeCopyPanel::Ready(form) = &item.node_copy else {
-                    panic!("ready Ellipse Inspector");
+                    panic!("ready shape Inspector");
                 };
-                form.selected_node().and_then(GddGraphNode::ellipse_radii)
+                let node = form.selected_node().expect("selected shape node");
+                match kind {
+                    GddCanvasShape::Ellipse => node.ellipse_radii(),
+                    GddCanvasShape::Rectangle => node.rectangle_dimensions(),
+                }
             })
         };
-        let apply_radius = |window: &mut gpui::VisualTestContext, field, apply, value: &str| {
+        let apply_dimension = |window: &mut gpui::VisualTestContext, field, button, value: &str| {
             click(window, field);
             window.dispatch_action(editor::actions::SelectAll);
             window.simulate_input(value);
             window.run_until_parked();
             paint(window);
-            click(window, apply);
+            click(window, button);
         };
-        let radius_x = "GRAPHITE-GDD-ELLIPSE-RADIUS-X";
-        let apply_x = "GRAPHITE-GDD-APPLY-ELLIPSE-RADIUS-X";
-        let radius_y = "GRAPHITE-GDD-ELLIPSE-RADIUS-Y";
-        let apply_y = "GRAPHITE-GDD-APPLY-ELLIPSE-RADIUS-Y";
-        assert_eq!(radii(window), Some([50., 25.]));
-        apply_radius(window, radius_x, apply_x, "72.5");
-        assert_eq!(radii(window), Some([72.5, 25.]));
+        let [first_field, second_field] = fields;
+        let [apply_first, apply_second] = apply;
+        let [first_input, second_input] = inputs;
+        let [first, second] = inputs.map(|value| value.parse::<f64>().expect("fixture dimension"));
+        let first_edit = [first, initial[1]];
+        let both_edits = [first, second];
+        assert_eq!(dimensions(window), Some(initial));
+        apply_dimension(window, first_field, apply_first, first_input);
+        assert_eq!(dimensions(window), Some(first_edit));
         let revision = item.read_with(window, |item, cx| item.model.read(cx).revision.clone());
-        for invalid in ["invalid", "1.7976931348623157e308"] {
-            apply_radius(window, radius_y, apply_y, invalid);
+        let error = error.to_string();
+        for invalid in invalid {
+            apply_dimension(window, second_field, apply_second, invalid);
             item.read_with(window, |item, cx| {
                 assert!(Arc::ptr_eq(&revision, &item.model.read(cx).revision));
                 assert!(
                     matches!(item.copy_feedback.as_ref(), Some((message, Color::Error))
-                    if message.as_ref() == GddArchiveError::InvalidEllipseRadius.to_string())
+                    if message.as_ref() == error)
                 );
             });
-            assert_eq!(radii(window), Some([72.5, 25.]));
+            assert_eq!(dimensions(window), Some(first_edit));
         }
-        apply_radius(window, radius_y, apply_y, "52.5");
-        assert_eq!(radii(window), Some([72.5, 52.5]));
+        apply_dimension(window, second_field, apply_second, second_input);
+        assert_eq!(dimensions(window), Some(both_edits));
         click(window, "GRAPHITE-GDD-UNDO");
-        assert_eq!(radii(window), Some([72.5, 25.]));
+        assert_eq!(dimensions(window), Some(first_edit));
         click(window, "GRAPHITE-GDD-UNDO");
-        assert_eq!(radii(window), Some([50., 25.]));
+        assert_eq!(dimensions(window), Some(initial));
         click(window, "GRAPHITE-GDD-REDO");
-        assert_eq!(radii(window), Some([72.5, 25.]));
+        assert_eq!(dimensions(window), Some(first_edit));
         click(window, "GRAPHITE-GDD-REDO");
-        assert_eq!(radii(window), Some([72.5, 52.5]));
+        assert_eq!(dimensions(window), Some(both_edits));
     }
 
     #[gpui::test]

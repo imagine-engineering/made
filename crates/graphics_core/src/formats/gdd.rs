@@ -370,6 +370,12 @@ pub enum GddArchiveError {
     UnsupportedCanvasPathInsertion,
     #[error("Draw inside an editable Artboard or at an open endpoint on the selected Path.")]
     UnsupportedCanvasDrawingGesture,
+    #[error("Select an editable Graphite Rectangle with literal dimensions.")]
+    UnsupportedRectangleDimension,
+    #[error("Rectangle dimensions must be finite and nonnegative.")]
+    InvalidRectangleDimension,
+    #[error("The Rectangle dimension is already set to this value.")]
+    UnchangedRectangleDimension,
     #[error("Fill requires editable vector artwork or a supported color layer.")]
     UnsupportedCanvasFill,
     #[error("The Gradient tool requires supported editable vector artwork.")]
@@ -3288,7 +3294,7 @@ pub enum GddGraphLayerPreview {
 
 #[derive(Clone, Copy)]
 enum SavedGraphicProfile {
-    Rectangle,
+    Rectangle([f64; 2]),
     ColorValue,
     GradientValue,
     GradientForm,
@@ -3330,6 +3336,63 @@ enum SavedGraphicProfile {
 pub enum GddEllipseAxis {
     X,
     Y,
+}
+
+#[derive(Clone, Copy)]
+pub enum GddShapeDimension {
+    RectangleWidth,
+    RectangleHeight,
+    EllipseRadius(GddEllipseAxis),
+}
+
+impl GddShapeDimension {
+    fn field(self) -> usize {
+        match self {
+            Self::RectangleWidth | Self::EllipseRadius(GddEllipseAxis::X) => 0,
+            Self::RectangleHeight | Self::EllipseRadius(GddEllipseAxis::Y) => 1,
+        }
+    }
+
+    fn input(self) -> usize {
+        match self {
+            Self::RectangleWidth => rectangle::WidthInput::INDEX,
+            Self::RectangleHeight => rectangle::HeightInput::INDEX,
+            Self::EllipseRadius(axis) => axis.input_index(),
+        }
+    }
+
+    fn values(self, profile: SavedGraphicProfile) -> Option<[f64; 2]> {
+        match (self, profile) {
+            (
+                Self::RectangleWidth | Self::RectangleHeight,
+                SavedGraphicProfile::Rectangle(values),
+            )
+            | (Self::EllipseRadius(_), SavedGraphicProfile::Ellipse(values)) => Some(values),
+            _ => None,
+        }
+    }
+
+    fn errors(self) -> [GddArchiveError; 3] {
+        match self {
+            Self::RectangleWidth | Self::RectangleHeight => [
+                GddArchiveError::UnsupportedRectangleDimension,
+                GddArchiveError::InvalidRectangleDimension,
+                GddArchiveError::UnchangedRectangleDimension,
+            ],
+            Self::EllipseRadius(_) => [
+                GddArchiveError::UnsupportedEllipseRadius,
+                GddArchiveError::InvalidEllipseRadius,
+                GddArchiveError::UnchangedEllipseRadius,
+            ],
+        }
+    }
+
+    fn valid(self, value: f64) -> bool {
+        match self {
+            Self::RectangleWidth | Self::RectangleHeight => value.is_finite() && value >= 0.,
+            Self::EllipseRadius(_) => valid_saved_ellipse_radius(value),
+        }
+    }
 }
 
 impl GddEllipseAxis {
@@ -4085,7 +4148,7 @@ impl GddGraphNode {
             ) if self.local_id != source.local_id => 0,
             (
                 SavedGraphicProfile::Fill,
-                SavedGraphicProfile::Rectangle
+                SavedGraphicProfile::Rectangle(_)
                 | SavedGraphicProfile::Ellipse(_)
                 | SavedGraphicProfile::EllipseList
                 | SavedGraphicProfile::EllipseWired,
@@ -4536,6 +4599,13 @@ impl GddGraphNode {
                     .is_none_or(|range| range.contains(&input.index))
             }))
             .chain(trailing_control)
+    }
+
+    pub fn rectangle_dimensions(&self) -> Option<[f64; 2]> {
+        match self.graphic_profile? {
+            SavedGraphicProfile::Rectangle(dimensions) => Some(dimensions),
+            _ => None,
+        }
     }
 
     pub fn ellipse_radii(&self) -> Option<[f64; 2]> {
@@ -15027,60 +15097,62 @@ impl InspectedGddV1 {
         Ok(copy)
     }
 
-    pub async fn set_ellipse_radius_in_copy(
+    pub async fn set_shape_dimension_in_copy(
         &self,
         node: &GddGraphNode,
-        axis: GddEllipseAxis,
+        dimension: GddShapeDimension,
         value: f64,
         budget: GddArchiveBudget,
     ) -> Result<Self, GddArchiveError> {
         self.check_node_edit_target(node)?;
-        let previous = node
-            .ellipse_radii()
-            .ok_or(GddArchiveError::UnsupportedEllipseRadius)?;
-        if !valid_saved_ellipse_radius(value) {
-            return Err(GddArchiveError::InvalidEllipseRadius);
-        }
-        let [mut radius_x, mut radius_y] = previous;
-        let radius = match axis {
-            GddEllipseAxis::X => &mut radius_x,
-            GddEllipseAxis::Y => &mut radius_y,
+        let [unsupported, invalid, unchanged] = dimension.errors();
+        let Some(previous) = node
+            .graphic_profile
+            .and_then(|profile| dimension.values(profile))
+        else {
+            return Err(unsupported);
         };
-        let index = axis.input_index();
-        if *radius == value {
-            return Err(GddArchiveError::UnchangedEllipseRadius);
+        if !dimension.valid(value) {
+            return Err(invalid);
         }
-        *radius = value;
-        let expected = [radius_x, radius_y].map(f64::to_bits);
+        let mut values = previous;
+        let field = values
+            .get_mut(dimension.field())
+            .ok_or(GddArchiveError::IncompleteGraphNodeEdit)?;
+        if *field == value {
+            return Err(unchanged);
+        }
+        *field = value;
+        let expected = values.map(f64::to_bits);
         let path = node.network_path.as_slice();
         let mut interface = self.runtime_graph().await?.into_interface()?;
-        let exact_radii = |interface: &NodeNetworkInterface| {
+        let exact_dimensions = |interface: &NodeNetworkInterface| {
             let document = interface.document_node(&node.local_id, path)?;
-            match checked_saved_graphic_node(document)?.1 {
-                SavedGraphicProfile::Ellipse(radii) => Some(radii.map(f64::to_bits)),
-                _ => None,
-            }
+            dimension
+                .values(checked_saved_graphic_node(document)?.1)
+                .map(|values| values.map(f64::to_bits))
         };
-        if exact_radii(&interface) != Some(previous.map(f64::to_bits)) {
-            return Err(GddArchiveError::UnsupportedEllipseRadius);
+        if exact_dimensions(&interface) != Some(previous.map(f64::to_bits)) {
+            return Err(unsupported);
         }
+        let index = dimension.input();
         let connector = InputConnector::node_at_index(node.local_id, index);
         let exposed = interface
             .input_from_connector(&connector, path)
-            .ok_or(GddArchiveError::UnsupportedEllipseRadius)?
+            .ok_or(unsupported)?
             .is_exposed();
         interface.set_input(
             &connector,
             NodeInput::value(TaggedValue::Number(value), exposed),
             path,
         );
-        if exact_radii(&interface) != Some(expected) {
+        if exact_dimensions(&interface) != Some(expected) {
             return Err(GddArchiveError::IncompleteGraphNodeEdit);
         }
         let copy = self
             .finish_graph_input(node, interface, index, None, budget)
             .await?;
-        if exact_radii(&copy.runtime_graph().await?.into_interface()?) != Some(expected) {
+        if exact_dimensions(&copy.runtime_graph().await?.into_interface()?) != Some(expected) {
             return Err(GddArchiveError::IncompleteGraphNodeEdit);
         }
         Ok(copy)
@@ -20069,20 +20141,24 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
         DocumentNodeImplementation::ProtoNode(identifier)
             if identifier == &rectangle::IDENTIFIER =>
         {
-            let dimensions = [rectangle::WidthInput::INDEX, rectangle::HeightInput::INDEX];
-            let mut replacements = Vec::with_capacity(dimensions.len());
-            for index in dimensions {
+            let indices = [rectangle::WidthInput::INDEX, rectangle::HeightInput::INDEX];
+            let mut dimensions = [0.; 2];
+            let mut replacements = Vec::with_capacity(indices.len());
+            for (index, dimension) in indices.into_iter().zip(&mut dimensions) {
                 let input = node.inputs.get(index)?;
-                if !matches!(input.as_value(), Some(TaggedValue::Number(value)) if value.is_finite() && *value >= 0.)
-                {
+                let TaggedValue::Number(value) = input.as_value()? else {
+                    return None;
+                };
+                if !value.is_finite() || *value < 0. {
                     return None;
                 }
+                *dimension = *value;
                 replacements.push((index, input));
             }
             (
                 resolve_proto_node_type(rectangle::IDENTIFIER)?,
                 replacements,
-                SavedGraphicProfile::Rectangle,
+                SavedGraphicProfile::Rectangle(dimensions),
             )
         }
         DocumentNodeImplementation::ProtoNode(identifier)
@@ -31430,26 +31506,46 @@ mod tests {
             assert_eq!(node.ellipse_radii(), Some([50., 25.]));
             assert!(matches!(
                 archive
-                    .set_ellipse_radius_in_copy(node, GddEllipseAxis::X, 50., budget())
+                    .set_shape_dimension_in_copy(
+                        node,
+                        GddShapeDimension::EllipseRadius(GddEllipseAxis::X),
+                        50.,
+                        budget()
+                    )
                     .await,
                 Err(GddArchiveError::UnchangedEllipseRadius)
             ));
             for value in [f64::NAN, f64::INFINITY, f64::MAX] {
                 assert!(matches!(
                     archive
-                        .set_ellipse_radius_in_copy(node, GddEllipseAxis::X, value, budget())
+                        .set_shape_dimension_in_copy(
+                            node,
+                            GddShapeDimension::EllipseRadius(GddEllipseAxis::X),
+                            value,
+                            budget()
+                        )
                         .await,
                     Err(GddArchiveError::InvalidEllipseRadius)
                 ));
             }
             let changed = archive
-                .set_ellipse_radius_in_copy(node, GddEllipseAxis::X, -36.125, budget())
+                .set_shape_dimension_in_copy(
+                    node,
+                    GddShapeDimension::EllipseRadius(GddEllipseAxis::X),
+                    -36.125,
+                    budget(),
+                )
                 .await
                 .expect("edit the signed fractional radius");
             assert_eq!(changed.history_len(), archive.history_len() + 1);
             assert!(matches!(
                 changed
-                    .set_ellipse_radius_in_copy(node, GddEllipseAxis::Y, 0., budget())
+                    .set_shape_dimension_in_copy(
+                        node,
+                        GddShapeDimension::EllipseRadius(GddEllipseAxis::Y),
+                        0.,
+                        budget()
+                    )
                     .await,
                 Err(GddArchiveError::StaleGraphNode)
             ));
@@ -31458,7 +31554,12 @@ mod tests {
             assert_eq!(current.storage_id(), node.storage_id());
             assert_eq!(current.ellipse_radii(), Some([-36.125, 25.]));
             let changed = changed
-                .set_ellipse_radius_in_copy(current, GddEllipseAxis::Y, 0., budget())
+                .set_shape_dimension_in_copy(
+                    current,
+                    GddShapeDimension::EllipseRadius(GddEllipseAxis::Y),
+                    0.,
+                    budget(),
+                )
                 .await
                 .expect("edit the degenerate radius");
             for (index, value) in [
@@ -32074,7 +32175,12 @@ mod tests {
                 .expect("pinned loose Fill");
             let rectangle = nodes
                 .iter()
-                .find(|node| matches!(node.graphic_profile, Some(SavedGraphicProfile::Rectangle)))
+                .find(|node| {
+                    matches!(
+                        node.graphic_profile,
+                        Some(SavedGraphicProfile::Rectangle(_))
+                    )
+                })
                 .expect("pinned Rectangle");
             assert!(matches!(
                 graph
@@ -33405,7 +33511,7 @@ mod tests {
                     .expect("pinned Merge");
                 let nodes = graph.graph_nodes().await.expect("saved addresses");
                 let profiles: [fn(Option<SavedGraphicProfile>) -> bool; 3] = [
-                    |profile| matches!(profile, Some(SavedGraphicProfile::Rectangle)),
+                    |profile| matches!(profile, Some(SavedGraphicProfile::Rectangle(_))),
                     |profile| matches!(profile, Some(SavedGraphicProfile::Fill)),
                     |profile| {
                         matches!(
