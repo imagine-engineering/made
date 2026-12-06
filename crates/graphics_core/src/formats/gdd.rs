@@ -1547,6 +1547,7 @@ pub struct GddCanvasDrawingSettings {
     pub arc_type: Option<ArcType>,
     pub arrow_dimensions: Option<GddCanvasArrowDimensions>,
     pub spiral_turns: Option<f64>,
+    pub grid_type: Option<ShapeGridType>,
 }
 
 pub const DEFAULT_DRAWING_SHAPE_SIDES: u32 = 5;
@@ -1919,21 +1920,45 @@ impl GddCanvasDrawingGesture {
         else {
             return Err(GddArchiveError::UnsupportedCanvasDrawingGesture);
         };
+        if node_id != generator || !matches!(&input, NodeInput::Value { exposed: false, .. }) {
+            return Err(GddArchiveError::UnsupportedCanvasDrawingGesture);
+        }
         let valid_input = if shape.sides_input() == Some(input_index) {
             matches!(input.as_value(), Some(TaggedValue::Integer(sides))
                 if u32::try_from(*sides).is_ok_and(|sides| DRAWING_SHAPE_SIDES.contains(&sides)))
         } else if *shape == GddCanvasShape::Spiral && input_index == spiral::TurnsInput::INDEX {
             matches!(input.as_value(), Some(TaggedValue::Number(turns)) if DRAWING_SPIRAL_TURNS.contains(turns))
+        } else if *shape == GddCanvasShape::Grid && input_index == grid::AnglesInput::INDEX {
+            let node = self
+                .document
+                .network_interface
+                .document_node(&generator, &[])
+                .ok_or(GddArchiveError::UnsupportedCanvasDrawingGesture)?;
+            if node
+                .input(grid::GridTypeInput)
+                .and_then(NodeInput::as_value)
+                != Some(&TaggedValue::GridType(ShapeGridType::Isometric))
+            {
+                return Err(GddArchiveError::UnsupportedCanvasDrawingGesture);
+            }
+            let Some(TaggedValue::DVec2(angles)) = input.as_value() else {
+                return Err(GddArchiveError::UnsupportedCanvasDrawingGesture);
+            };
+            if !angles.is_finite()
+                && node.input(grid::SpacingInput).and_then(NodeInput::as_value)
+                    == Some(&TaggedValue::DVec2(DVec2::ZERO))
+            {
+                // A stationary free drag divides zero by zero before there is a grid to render.
+                return Ok(());
+            }
+            angles.is_finite()
         } else {
             shape.input_indices().contains(&input_index)
                 && input
                     .as_value()
                     .is_some_and(|value| shape.valid_input(value, true))
         };
-        if node_id != generator
-            || !matches!(&input, NodeInput::Value { exposed: false, .. })
-            || !valid_input
-        {
+        if !valid_input {
             return Err(GddArchiveError::UnsupportedCanvasDrawingGesture);
         }
         self.document
@@ -2331,6 +2356,9 @@ impl GddCanvasDrawingGesture {
                     .is_some_and(|value| shape.valid_input(value, false))
             }) {
                 return Ok(None);
+            }
+            if shape == GddCanvasShape::Grid && checked_saved_graphic_node(geometry).is_none() {
+                return Err(GddArchiveError::InvalidCanvasShapeGeometry);
             }
         } else if self.inserted_points.is_empty() || self.inserted_segments.is_empty() {
             return Ok(None);
@@ -10002,6 +10030,7 @@ impl InspectedGddV1 {
             arc_type,
             arrow_dimensions,
             spiral_turns,
+            grid_type,
         }: GddCanvasDrawingSettings,
         pointer: GddCanvasPathPointer,
     ) -> Result<GddCanvasDrawingGesture, GddArchiveError> {
@@ -10173,6 +10202,9 @@ impl InspectedGddV1 {
                     .then_some(ShapeOptionsUpdate::ShapeType(ShapeType::Spiral)),
                 shape_sides.map(ShapeOptionsUpdate::Vertices),
                 spiral_turns.map(ShapeOptionsUpdate::Turns),
+                grid_type
+                    .filter(|_| *shape == GddCanvasShape::Grid)
+                    .map(ShapeOptionsUpdate::GridType),
                 arrow_dimensions
                     .map(|dimensions| ShapeOptionsUpdate::ArrowShaftWidth(dimensions.shaft_width)),
                 arrow_dimensions
@@ -18683,6 +18715,38 @@ fn valid_saved_grid_spacing(spacing: DVec2) -> bool {
     spacing.cmpge(DVec2::ZERO).all() && (spacing * MAX_PREVIEW_VALUES as f64).is_finite()
 }
 
+fn valid_isometric_grid_coordinates(
+    spacing: DVec2,
+    angles: DVec2,
+    columns: usize,
+    rows: usize,
+) -> bool {
+    let (Some(last_column), Some(last_row)) = (columns.checked_sub(1), rows.checked_sub(1)) else {
+        return false;
+    };
+    let angle_a = angles.x.to_radians().tan();
+    let angle_b = angles.y.to_radians().tan();
+    let slope = angle_a + angle_b;
+    if !slope.is_finite() || slope == 0. {
+        return false;
+    }
+    let horizontal_spacing = spacing.y / slope;
+    // Within each column parity, the source coordinates are affine in column and row.
+    [
+        0,
+        1.min(last_column),
+        last_column.saturating_sub(1),
+        last_column,
+    ]
+    .into_iter()
+    .all(|column| {
+        let x = horizontal_spacing * column as f64;
+        let skew = (column / 2) as f64 * angle_b - column.div_ceil(2) as f64 * angle_a;
+        let offset = skew * horizontal_spacing;
+        x.is_finite() && offset.is_finite() && (spacing.y * last_row as f64 + offset).is_finite()
+    })
+}
+
 fn valid_saved_spiral_radius(radius: f64) -> bool {
     // The Archimedean path uses squared radii in its arc-length integral. With a
     // zero inner radius, requiring normal growth also keeps its denominator nonzero.
@@ -20956,13 +21020,31 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
             };
             let column_count = usize::try_from(*column_count).ok()?;
             let row_count = usize::try_from(*row_count).ok()?;
+            let (
+                TaggedValue::GridType(mode),
+                TaggedValue::DVec2(spacing_value),
+                TaggedValue::DVec2(angle_values),
+            ) = (
+                grid_type.as_value()?,
+                spacing.as_value()?,
+                angles.as_value()?,
+            )
+            else {
+                return None;
+            };
             if !(1..=MAX_PREVIEW_VALUES).contains(&column_count)
                 || !(1..=MAX_PREVIEW_VALUES).contains(&row_count)
                 || 3 * row_count * column_count - row_count - column_count > MAX_PREVIEW_VALUES
-                || grid_type.as_value() != Some(&TaggedValue::GridType(ShapeGridType::Rectangular))
                 || connect_cells.as_value() != Some(&TaggedValue::Bool(true))
-                || !matches!(spacing.as_value(), Some(TaggedValue::DVec2(spacing)) if valid_saved_grid_spacing(*spacing))
-                || !matches!(angles.as_value(), Some(TaggedValue::DVec2(angles)) if angles.is_finite())
+                || !valid_saved_grid_spacing(*spacing_value)
+                || !angle_values.is_finite()
+                || (*mode == ShapeGridType::Isometric
+                    && !valid_isometric_grid_coordinates(
+                        *spacing_value,
+                        *angle_values,
+                        column_count,
+                        row_count,
+                    ))
             {
                 return None;
             }

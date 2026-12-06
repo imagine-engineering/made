@@ -69,7 +69,7 @@ use graphite_editor::messages::{
 };
 use graphite_graph_craft::document::value::{DAffine2, DVec2, RenderOutputType, UVec2};
 use graphite_resource::ResourceId;
-use graphite_std::vector::misc::ArcType as ShapeArcType;
+use graphite_std::vector::misc::{ArcType as ShapeArcType, GridType as ShapeGridType};
 use graphite_std::{
     application_io::{ExportFormat as RenderFormat, RenderConfig},
     extract_xy::XY,
@@ -1061,6 +1061,7 @@ pub(crate) struct GraphiteDocumentItem {
     canvas_arc_type: ShapeArcType,
     canvas_arrow_dimensions: GddCanvasArrowDimensions,
     canvas_spiral_turns: f64,
+    canvas_grid_type: ShapeGridType,
     canvas_shape_paint: HashMap<GddCanvasShape, GddCanvasShapePaint>,
     canvas_render_mode: SavedSceneRenderMode,
     canvas_graph_fade: f64,
@@ -2983,6 +2984,7 @@ impl GraphiteDocumentItem {
             canvas_arc_type: ShapeArcType::Open,
             canvas_arrow_dimensions: GddCanvasArrowDimensions::default(),
             canvas_spiral_turns: DEFAULT_DRAWING_SPIRAL_TURNS,
+            canvas_grid_type: ShapeGridType::Rectangular,
             canvas_shape_paint: HashMap::new(),
             canvas_render_mode: SavedSceneRenderMode::default(),
             canvas_graph_fade: 80.,
@@ -5946,6 +5948,57 @@ impl GraphiteDocumentItem {
             ))
     }
 
+    fn render_scene_grid_type(
+        &self,
+        canvas: &SavedSceneCanvas,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        h_flex().children(
+            [
+                (
+                    ShapeGridType::Rectangular,
+                    "Rectangular",
+                    "GRAPHITE-GDD-GRID-RECTANGULAR",
+                ),
+                (
+                    ShapeGridType::Isometric,
+                    "Isometric",
+                    "GRAPHITE-GDD-GRID-ISOMETRIC",
+                ),
+            ]
+            .map(|(mode, label, selector)| {
+                let instance = canvas.instance.clone();
+                let revision = canvas.revision.clone();
+                div()
+                    .occlude()
+                    .debug_selector(move || selector.into())
+                    .child(
+                        Button::new(selector, label)
+                            .toggle_state(self.canvas_grid_type == mode)
+                            .on_click(cx.listener(move |item, _, window, cx| {
+                                let active_grid =
+                                    item.scene_canvas.as_ref().is_some_and(|canvas| {
+                                        Arc::ptr_eq(&instance, &canvas.instance)
+                                            && Arc::ptr_eq(&revision, &canvas.revision)
+                                            && canvas.path_tool.as_ref().is_some_and(|tool| {
+                                                tool.drawing_tool
+                                                    == Some(GddCanvasDrawingTool::Shape(
+                                                        GddCanvasShape::Grid,
+                                                    ))
+                                                    && tool.drag.is_none()
+                                            })
+                                    });
+                                if active_grid && item.scene_vector_document(cx).is_some() {
+                                    item.canvas_grid_type = mode;
+                                    item.focus_handle.focus(window, cx);
+                                    cx.notify();
+                                }
+                            })),
+                    )
+            }),
+        )
+    }
+
     fn render_scene_arc_type(
         &self,
         canvas: &SavedSceneCanvas,
@@ -6494,6 +6547,8 @@ impl GraphiteDocumentItem {
                     .then_some(self.canvas_arrow_dimensions),
                 spiral_turns: matches!(drawing_tool, GddCanvasDrawingTool::Shape(GddCanvasShape::Spiral))
                     .then_some(self.canvas_spiral_turns),
+                grid_type: matches!(drawing_tool, GddCanvasDrawingTool::Shape(GddCanvasShape::Grid))
+                    .then_some(self.canvas_grid_type),
             },
             pointer,
         );
@@ -10557,6 +10612,9 @@ canvas.resize_armed = !canvas.resize_armed;
                                         item.toggle_scene_drawing_option(DrawingOption::ShapeSides, window, cx);
                                     }))),
                         ))
+                        .when(active_shape == Some(GddCanvasShape::Grid), |controls| {
+                            controls.child(self.render_scene_grid_type(canvas, cx))
+                        })
                         .when(active_shape == Some(GddCanvasShape::Spiral), |controls| {
                             controls.child(
                                 div().occlude().debug_selector(|| "GRAPHITE-GDD-SPIRAL-TURNS".into()).child(
@@ -19337,6 +19395,7 @@ impl Item for GraphiteDocumentItem {
             item.canvas_shape_mode = self.canvas_shape_mode;
             item.canvas_shape_sides = self.canvas_shape_sides;
             item.canvas_spiral_turns = self.canvas_spiral_turns;
+            item.canvas_grid_type = self.canvas_grid_type;
             item.canvas_shape_paint = self.canvas_shape_paint.clone();
             item
         })))
@@ -38691,6 +38750,13 @@ mod tests {
         arc_type: Option<ShapeArcType>,
         arrow_dimensions: Option<GddCanvasArrowDimensions>,
         spiral_turns: bool,
+        grid_drawing: Option<IsometricGridFixture>,
+    }
+
+    #[derive(Clone, Copy)]
+    enum IsometricGridFixture {
+        Free,
+        RatioLocked,
     }
 
     enum ShapeSidesFixture {
@@ -38774,6 +38840,36 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         check_workspace_draws_editable_shape(cx, GddCanvasShape::Line).await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_r13_8_workspace_draws_and_reopens_a_free_isometric_grid(cx: &mut TestAppContext) {
+        check_workspace_draws_shape(
+            cx,
+            GddCanvasShape::Grid,
+            ShapeDrawingFixture {
+                grid_drawing: Some(IsometricGridFixture::Free),
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_r13_8_workspace_draws_and_reopens_a_ratio_locked_isometric_grid(
+        cx: &mut TestAppContext,
+    ) {
+        check_workspace_draws_shape(
+            cx,
+            GddCanvasShape::Grid,
+            ShapeDrawingFixture {
+                grid_drawing: Some(IsometricGridFixture::RatioLocked),
+                ..Default::default()
+            },
+        )
+        .await;
     }
 
     #[gpui::test]
@@ -38907,6 +39003,7 @@ mod tests {
             arc_type,
             arrow_dimensions,
             spiral_turns,
+            grid_drawing,
         }: ShapeDrawingFixture,
     ) {
         use graphite_core_types::{Color, NodeParameter};
@@ -39200,6 +39297,24 @@ mod tests {
             assert_eq!(turns(window), 7.5);
             assert_unchanged(window);
         }
+        if grid_drawing.is_some() {
+            click(window, "GRAPHITE-GDD-GRID-ISOMETRIC");
+            assert_eq!(
+                item.read_with(window, |item, _| item.canvas_grid_type),
+                ShapeGridType::Isometric
+            );
+            window.simulate_keystrokes("m");
+            paint(window);
+            assert!(window.debug_bounds("GRAPHITE-GDD-GRID-ISOMETRIC").is_none());
+            window.simulate_keystrokes("y");
+            paint(window);
+            assert!(window.debug_bounds("GRAPHITE-GDD-GRID-ISOMETRIC").is_some());
+            assert_eq!(
+                item.read_with(window, |item, _| item.canvas_grid_type),
+                ShapeGridType::Isometric
+            );
+            assert_unchanged(window);
+        }
         if let Some(ShapeSidesFixture::Control(sides)) = shape_sides {
             click(window, "GRAPHITE-GDD-CANVAS-DRAWING-SIDES");
             let enter_sides = |window: &mut gpui::VisualTestContext, value: &str| {
@@ -39259,6 +39374,10 @@ mod tests {
             );
             assert_unchanged(window);
         }
+        let grid_modifiers = gpui::Modifiers {
+            shift: matches!(grid_drawing, Some(IsometricGridFixture::RatioLocked)),
+            ..Default::default()
+        };
         let begin = |window: &mut gpui::VisualTestContext| {
             window.simulate_mouse_down(
                 position(start),
@@ -39267,7 +39386,7 @@ mod tests {
             );
         };
         let release = |window: &mut gpui::VisualTestContext, point| {
-            window.simulate_mouse_up(position(point), gpui::MouseButton::Left, Default::default());
+            window.simulate_mouse_up(position(point), gpui::MouseButton::Left, grid_modifiers);
             window.run_until_parked();
             paint(window);
         };
@@ -39279,7 +39398,7 @@ mod tests {
             window.simulate_mouse_move(
                 position(finish),
                 Some(gpui::MouseButton::Left),
-                Default::default(),
+                grid_modifiers,
             );
             window.run_until_parked();
             paint(window);
@@ -39416,6 +39535,11 @@ mod tests {
             }
             GddCanvasShape::Spiral => {
                 start + DVec2::new(delta.length() / expected_spiral_turns, 0.)
+            }
+            GddCanvasShape::Grid
+                if matches!(grid_drawing, Some(IsometricGridFixture::RatioLocked)) =>
+            {
+                start + DVec2::new(delta.y / (2. * 30_f64.to_radians().tan()), delta.y) * (4. / 9.)
             }
             GddCanvasShape::Grid => start + delta * (4. / 9.),
             GddCanvasShape::Line | GddCanvasShape::Arrow => start.midpoint(finish),
@@ -39614,10 +39738,15 @@ mod tests {
                 assert_eq!(vector.segment_domain.ids().len(), segments);
             }
             if shape == GddCanvasShape::Grid {
+                let expected_type = if grid_drawing.is_some() {
+                    GridType::Isometric
+                } else {
+                    GridType::Rectangular
+                };
                 assert_eq!(
                     node.input(grid::GridTypeInput)
                         .and_then(NodeInput::as_value),
-                    Some(&TaggedValue::GridType(GridType::Rectangular)),
+                    Some(&TaggedValue::GridType(expected_type)),
                 );
                 for index in [grid::ColumnsInput::INDEX, grid::RowsInput::INDEX] {
                     assert_eq!(
@@ -39630,9 +39759,14 @@ mod tests {
                         .and_then(NodeInput::as_value),
                     Some(&TaggedValue::Bool(true)),
                 );
+                let spacing = if grid_drawing.is_some() {
+                    DVec2::splat(21.)
+                } else {
+                    DVec2::new(37., 21.)
+                } / 9.;
                 assert!(
                     matches!(node.input(grid::SpacingInput).and_then(NodeInput::as_value),
-                    Some(TaggedValue::DVec2(spacing)) if spacing.abs_diff_eq(DVec2::new(37., 21.) / 9., 1e-3))
+                    Some(TaggedValue::DVec2(actual)) if actual.abs_diff_eq(spacing, 1e-3))
                 );
                 let vector = document
                     .metadata()
@@ -39640,7 +39774,33 @@ mod tests {
                     .get(&layer)
                     .expect("evaluated grid");
                 assert_eq!(vector.point_domain.ids().len(), 100);
-                assert_eq!(vector.segment_domain.ids().len(), 180);
+                if let Some(mode) = grid_drawing {
+                    let expected_angle = match mode {
+                        IsometricGridFixture::Free => (21_f64 / (2. * 37.)).atan().to_degrees(),
+                        IsometricGridFixture::RatioLocked => 30.,
+                    };
+                    assert!(matches!(
+                        node.input(grid::AnglesInput).and_then(NodeInput::as_value),
+                        Some(TaggedValue::DVec2(angles)) if angles.abs_diff_eq(DVec2::splat(expected_angle), 1e-3)
+                    ));
+                    assert_eq!(vector.segment_domain.ids().len(), 261);
+                    let horizontal = spacing.y / (2. * expected_angle.to_radians().tan());
+                    let expected = [
+                        DVec2::new(horizontal, -spacing.y / 2.),
+                        DVec2::new(2. * horizontal, 0.),
+                    ];
+                    for (index, point) in (1..).zip(expected) {
+                        assert!(
+                            vector
+                                .point_domain
+                                .positions()
+                                .get(index)
+                                .is_some_and(|actual| actual.abs_diff_eq(point, 1e-3))
+                        );
+                    }
+                } else {
+                    assert_eq!(vector.segment_domain.ids().len(), 180);
+                }
             }
             let linear_parameters = match shape {
                 GddCanvasShape::Arrow => Some((arrow::ArrowToInput::INDEX, 8, 8)),
