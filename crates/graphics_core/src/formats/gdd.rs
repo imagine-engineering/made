@@ -769,25 +769,38 @@ pub struct GddCanvasGradientGesture {
     shape: ShapeState,
     colors: [Color; 2],
     pointer: GddCanvasPathPointer,
-    paint: Option<(CanvasGradientTarget, CanvasGradientPaint)>,
+    target: Option<CanvasGradientTarget>,
+    paint: Option<CanvasGradientPaint>,
 }
 
 #[derive(Clone, Copy)]
 struct CanvasGradientTarget {
     source: LayerNodeIdentifier,
     storage: StorageNodeId,
+    kind: CanvasGradientTargetKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CanvasGradientTargetKind {
+    Geometry,
+    WholeExpanse,
 }
 
 pub struct GddCanvasGradientEdit {
     snapshot: Arc<()>,
     layer: StorageNodeId,
-    paint: CanvasGradientPaint,
+    paint: CanvasGradientEditKind,
 }
 
 impl GddCanvasGradientEdit {
     pub fn layer(&self) -> StorageNodeId {
         self.layer
     }
+}
+
+enum CanvasGradientEditKind {
+    Geometry(CanvasGradientPaint),
+    WholeExpanse(Mutex<Box<NodeNetworkInterface>>),
 }
 
 struct CanvasGradientPaint {
@@ -828,18 +841,7 @@ impl GddCanvasGradientGesture {
                         transform,
                     }),
                 )) => {
-                    let target = self
-                        .eligible_layers
-                        .iter()
-                        .flatten()
-                        .copied()
-                        .find(|target| target.source == layer)
-                        .filter(|_| {
-                            self.paint
-                                .as_ref()
-                                .is_none_or(|(previous, _)| previous.source == layer)
-                        })
-                        .ok_or(GddArchiveError::UnsupportedCanvasGradient)?;
+                    let target = self.accept_target(layer, CanvasGradientTargetKind::Geometry)?;
                     if !valid_saved_gradient_transform(transform) {
                         return Err(GddArchiveError::UnsupportedCanvasGradient);
                     }
@@ -856,20 +858,31 @@ impl GddCanvasGradientGesture {
                         gradient_settings,
                         transform,
                     );
-                    self.paint = Some((
-                        target,
-                        CanvasGradientPaint {
-                            gradient,
-                            form: gradient_form,
-                            settings: gradient_settings,
-                            transform,
-                        },
-                    ));
+                    self.target = Some(target);
+                    self.paint = Some(CanvasGradientPaint {
+                        gradient,
+                        form: gradient_form,
+                        settings: gradient_settings,
+                        transform,
+                    });
                 }
                 Message::Portfolio(PortfolioMessage::Document(
-                    DocumentMessage::GraphOperation(_),
+                    DocumentMessage::GraphOperation(operation),
                 )) => {
-                    return Err(GddArchiveError::UnsupportedCanvasGradient);
+                    let layer = validated_canvas_gradient_chain_operation_layer(&operation)
+                        .ok_or(GddArchiveError::UnsupportedCanvasGradient)?;
+                    let target =
+                        self.accept_target(layer, CanvasGradientTargetKind::WholeExpanse)?;
+                    GraphOperationMessageHandler::default().process_message(
+                        operation,
+                        &mut VecDeque::new(),
+                        GraphOperationMessageContext {
+                            network_interface: &mut self.document.network_interface,
+                            collapsed: &mut self.document.collapsed,
+                            node_graph: &mut self.document.node_graph_handler,
+                        },
+                    );
+                    self.target = Some(target);
                 }
                 Message::Portfolio(PortfolioMessage::Document(DocumentMessage::EndTransaction)) => {
                     committed = true;
@@ -892,6 +905,20 @@ impl GddCanvasGradientGesture {
             }
         }
         Ok(committed)
+    }
+
+    fn accept_target(
+        &self,
+        layer: LayerNodeIdentifier,
+        kind: CanvasGradientTargetKind,
+    ) -> Result<CanvasGradientTarget, GddArchiveError> {
+        self.eligible_layers
+            .iter()
+            .flatten()
+            .copied()
+            .find(|target| target.source == layer && target.kind == kind)
+            .filter(|_| self.target.is_none_or(|previous| previous.source == layer))
+            .ok_or(GddArchiveError::UnsupportedCanvasGradient)
     }
 
     pub fn advance(&mut self, pointer: GddCanvasPathPointer) -> Result<(), GddArchiveError> {
@@ -924,15 +951,37 @@ impl GddCanvasGradientGesture {
         if !self.dispatch(GradientToolMessage::PointerUp)? {
             return Ok(None);
         }
-        Ok(self.into_edit())
+        self.into_edit()
     }
 
-    fn into_edit(self) -> Option<GddCanvasGradientEdit> {
-        self.paint.map(|(target, paint)| GddCanvasGradientEdit {
+    fn into_edit(self) -> Result<Option<GddCanvasGradientEdit>, GddArchiveError> {
+        let Some(target) = self.target else {
+            return Ok(None);
+        };
+        let paint = match target.kind {
+            CanvasGradientTargetKind::Geometry => CanvasGradientEditKind::Geometry(
+                self.paint
+                    .ok_or(GddArchiveError::UnsupportedCanvasGradient)?,
+            ),
+            CanvasGradientTargetKind::WholeExpanse => {
+                if saved_canvas_whole_expanse_gradient(
+                    &self.document.network_interface,
+                    target.source,
+                )
+                .is_none()
+                {
+                    return Err(GddArchiveError::IncompleteGraphNodeEdit);
+                }
+                CanvasGradientEditKind::WholeExpanse(Mutex::new(Box::new(
+                    self.document.network_interface,
+                )))
+            }
+        };
+        Ok(Some(GddCanvasGradientEdit {
             snapshot: self.snapshot,
             layer: target.storage,
             paint,
-        })
+        }))
     }
 }
 
@@ -2034,24 +2083,123 @@ fn canvas_gradient_target(
     if interface.selected_nodes().layer_locked(layer, interface) {
         return Err(GddArchiveError::LockedCanvasGradient);
     }
-    let Some(fill_node) =
+    let kind = if let Some(fill_node) =
         get_fill_id(layer, interface).and_then(|id| interface.document_node(&id, &[]))
-    else {
+    {
+        if !matches!(
+            checked_saved_graphic_node(fill_node),
+            Some((_, SavedGraphicProfile::Fill))
+        ) {
+            return Err(GddArchiveError::UnsupportedCanvasGradient);
+        }
+        CanvasGradientTargetKind::Geometry
+    } else if saved_canvas_whole_expanse_color(interface, layer).is_ok()
+        || saved_canvas_whole_expanse_gradient(interface, layer).is_some()
+    {
+        CanvasGradientTargetKind::WholeExpanse
+    } else {
         return Ok(None);
     };
-    if !matches!(
-        checked_saved_graphic_node(fill_node),
-        Some((_, SavedGraphicProfile::Fill))
-    ) {
-        return Err(GddArchiveError::UnsupportedCanvasGradient);
-    }
     let storage = StorageMetadataView::new(interface)
         .storage_node_id(&[], layer.to_node())
         .ok_or(GddArchiveError::StaleGraphNode)?;
     Ok(Some(CanvasGradientTarget {
         source: layer,
         storage,
+        kind,
     }))
+}
+
+fn saved_canvas_whole_expanse_gradient(
+    interface: &NodeNetworkInterface,
+    layer: LayerNodeIdentifier,
+) -> Option<&GradientRamp> {
+    let network = interface.document_network();
+    let layer_node = network.nodes.get(&layer.to_node())?;
+    if !matches!(
+        checked_saved_graphic_node(layer_node),
+        Some((_, SavedGraphicProfile::Layer(GddGraphLayerPreview::Merge)))
+    ) {
+        return None;
+    }
+    let mut input = layer_node.inputs.get(LAYER_CONTENT_INPUT)?;
+    let mut transform = false;
+    let mut form = false;
+    for _ in 0..3 {
+        let NodeInput::Node {
+            node_id,
+            output_index: 0,
+        } = input
+        else {
+            return None;
+        };
+        if network
+            .exports
+            .iter()
+            .chain(network.nodes.values().flat_map(|node| &node.inputs))
+            .filter(|input| input.as_node() == Some(*node_id))
+            .take(2)
+            .count()
+            != 1
+        {
+            return None;
+        }
+        let node = network.nodes.get(node_id)?;
+        match checked_saved_graphic_node(node)?.1 {
+            SavedGraphicProfile::GradientValue => {
+                let TaggedValue::GradientRamp(ramp) = node
+                    .input(graphite_math_nodes::gradient_value::GradientInput)?
+                    .as_value()?
+                else {
+                    return None;
+                };
+                return Some(ramp);
+            }
+            SavedGraphicProfile::Transform
+                if !transform
+                    && valid_saved_gradient_transform(get_current_transform(&node.inputs)) =>
+            {
+                transform = true
+            }
+            SavedGraphicProfile::GradientForm if !form => form = true,
+            _ => return None,
+        }
+        input = node.inputs.first()?;
+    }
+    None
+}
+
+fn validated_canvas_gradient_chain_operation_layer(
+    operation: &GraphOperationMessage,
+) -> Option<LayerNodeIdentifier> {
+    match operation {
+        GraphOperationMessage::GradientStopsSet { layer, stops }
+            if valid_saved_gradient_ramp(&GradientRamp::from(stops)) =>
+        {
+            Some(*layer)
+        }
+        GraphOperationMessage::GradientTransformSet { layer, transform }
+            if valid_saved_gradient_transform(*transform) =>
+        {
+            Some(*layer)
+        }
+        GraphOperationMessage::GradientPositionsSet { layer, positions }
+        | GraphOperationMessage::GradientMidpointsSet {
+            layer,
+            midpoints: positions,
+        } if positions.len() <= MAX_PREVIEW_VALUES
+            && positions.iter().copied().all(f64::is_finite) =>
+        {
+            Some(*layer)
+        }
+        GraphOperationMessage::GradientFormSet { layer, .. }
+        | GraphOperationMessage::GradientSpreadSet { layer, .. }
+        | GraphOperationMessage::GradientSpaceSet { layer, .. }
+        | GraphOperationMessage::GradientCyclicSet { layer, .. }
+        | GraphOperationMessage::GradientHueDirectionSet { layer, .. }
+        | GraphOperationMessage::GradientInterpolationSet { layer, .. } => Some(*layer),
+        _ => None,
+    }
 }
 
 fn saved_canvas_whole_expanse_color(
@@ -7881,7 +8029,7 @@ impl InspectedGddV1 {
         if !gesture.dispatch(GradientToolMessage::UpdateOptions { options })? {
             return Ok(None);
         }
-        Ok(gesture.into_edit())
+        gesture.into_edit()
     }
 
     pub fn preview_canvas_gradient_handles(
@@ -7954,6 +8102,7 @@ impl InspectedGddV1 {
             shape: ShapeState::default(),
             colors,
             pointer,
+            target: None,
             paint: None,
         }))
     }
@@ -11082,6 +11231,16 @@ impl InspectedGddV1 {
                     if interface.selected_nodes().layer_locked(layer, interface) {
                         return Err(GddArchiveError::LockedCanvasGradient);
                     }
+                    let paint = match edit.paint {
+                        CanvasGradientEditKind::Geometry(paint) => paint,
+                        CanvasGradientEditKind::WholeExpanse(interface) => {
+                            document.network_interface = *interface
+                                .into_inner()
+                                .map_err(|_| GddArchiveError::UnsupportedCanvasGradient)?;
+                            load_root_layer_structure(&mut document.network_interface)?;
+                            return Ok(());
+                        }
+                    };
                     let fill = get_fill_id(layer, interface)
                         .ok_or(GddArchiveError::UnsupportedCanvasGradient)?;
                     let CanvasGradientPaint {
@@ -11089,7 +11248,7 @@ impl InspectedGddV1 {
                         form,
                         settings,
                         transform,
-                    } = edit.paint;
+                    } = paint;
                     let expected = TaggedValue::GradientRamp(
                         GradientRamp::from(&gradient).with_settings(settings),
                     );
