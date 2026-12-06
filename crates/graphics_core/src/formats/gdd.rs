@@ -168,7 +168,7 @@ use graphite_std::{
     vector_types::{
         Gradient, GradientForm, GradientRamp, GradientSettings,
         vector::{
-            misc::{BoxCorners, GridType as ShapeGridType, SpiralType},
+            misc::{ArcType, BoxCorners, GridType as ShapeGridType, SpiralType},
             style::RenderMode,
         },
     },
@@ -1509,6 +1509,7 @@ pub struct GddCanvasDrawingSettings {
     pub colors: [Color; 2],
     pub shape_paint: GddCanvasShapePaint,
     pub shape_sides: Option<u32>,
+    pub arc_type: Option<ArcType>,
 }
 
 pub const DEFAULT_DRAWING_SHAPE_SIDES: u32 = 5;
@@ -9841,6 +9842,7 @@ impl InspectedGddV1 {
             colors,
             shape_paint,
             shape_sides,
+            arc_type,
         }: GddCanvasDrawingSettings,
         pointer: GddCanvasPathPointer,
     ) -> Result<GddCanvasDrawingGesture, GddArchiveError> {
@@ -9991,6 +9993,9 @@ impl InspectedGddV1 {
             }
             let options = [
                 shape_sides.map(ShapeOptionsUpdate::Vertices),
+                arc_type
+                    .filter(|_| *shape == GddCanvasShape::Arc)
+                    .map(ShapeOptionsUpdate::ArcType),
                 shape_paint
                     .fill_enabled
                     .map(ShapeOptionsUpdate::FillEnabled),

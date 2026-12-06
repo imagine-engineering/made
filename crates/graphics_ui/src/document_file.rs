@@ -67,6 +67,7 @@ use graphite_editor::messages::{
 };
 use graphite_graph_craft::document::value::{DAffine2, DVec2, RenderOutputType, UVec2};
 use graphite_resource::ResourceId;
+use graphite_std::vector::misc::ArcType as ShapeArcType;
 use graphite_std::{
     application_io::{ExportFormat as RenderFormat, RenderConfig},
     extract_xy::XY,
@@ -1055,6 +1056,7 @@ pub(crate) struct GraphiteDocumentItem {
     canvas_working_colors: [graphite_core_types::Color; 2],
     canvas_shape_mode: GddCanvasShape,
     canvas_shape_sides: Option<u32>,
+    canvas_arc_type: ShapeArcType,
     canvas_shape_paint: HashMap<GddCanvasShape, GddCanvasShapePaint>,
     canvas_render_mode: SavedSceneRenderMode,
     canvas_graph_fade: f64,
@@ -2933,6 +2935,7 @@ impl GraphiteDocumentItem {
             canvas_working_colors: graphics_core::formats::gdd::DEFAULT_CANVAS_WORKING_COLORS,
             canvas_shape_mode: GddCanvasShape::Polygon,
             canvas_shape_sides: None,
+            canvas_arc_type: ShapeArcType::Open,
             canvas_shape_paint: HashMap::new(),
             canvas_render_mode: SavedSceneRenderMode::default(),
             canvas_graph_fade: 80.,
@@ -5896,6 +5899,65 @@ impl GraphiteDocumentItem {
             ))
     }
 
+    fn render_scene_arc_type(
+        &self,
+        canvas: &SavedSceneCanvas,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let item = cx.weak_entity();
+        let menu = ContextMenu::build(window, cx, |mut menu, _, _| {
+            for (arc_type, label) in [
+                (ShapeArcType::Open, "Open"),
+                (ShapeArcType::Closed, "Closed"),
+                (ShapeArcType::PieSlice, "Pie Slice"),
+            ] {
+                let item = item.clone();
+                let instance = canvas.instance.clone();
+                let revision = canvas.revision.clone();
+                menu = menu.toggleable_entry(
+                    label,
+                    self.canvas_arc_type == arc_type,
+                    IconPosition::Start,
+                    None,
+                    move |window, cx| {
+                        if let Err(error) = item.update(cx, |item, cx| {
+                            let active_arc = item.scene_canvas.as_ref().is_some_and(|canvas| {
+                                Arc::ptr_eq(&instance, &canvas.instance)
+                                    && Arc::ptr_eq(&revision, &canvas.revision)
+                                    && canvas.path_tool.as_ref().is_some_and(|tool| {
+                                        tool.drawing_tool
+                                            == Some(GddCanvasDrawingTool::Shape(
+                                                GddCanvasShape::Arc,
+                                            ))
+                                            && tool.drag.is_none()
+                                    })
+                            });
+                            if active_arc && item.scene_vector_document(cx).is_some() {
+                                item.canvas_arc_type = arc_type;
+                                item.focus_handle.focus(window, cx);
+                                cx.notify();
+                            }
+                        }) {
+                            log::debug!(
+                                "Graphite Canvas closed before editing Arc Type: {error:#}"
+                            );
+                        }
+                    },
+                );
+            }
+            menu
+        });
+        div()
+            .occlude()
+            .debug_selector(|| "GRAPHITE-GDD-CANVAS-ARC-TYPE".into())
+            .child(DropdownMenu::new(
+                "graphite-gdd-canvas-arc-type",
+                "Arc Type",
+                menu,
+            ))
+    }
+
     fn render_scene_shape_paint(
         &self,
         canvas: &SavedSceneCanvas,
@@ -6297,6 +6359,7 @@ impl GraphiteDocumentItem {
                 },
                 shape_paint,
                 shape_sides: self.canvas_shape_sides.filter(|_| matches!(drawing_tool, GddCanvasDrawingTool::Shape(shape) if shape.has_side_count())),
+                arc_type: matches!(drawing_tool, GddCanvasDrawingTool::Shape(GddCanvasShape::Arc)).then_some(self.canvas_arc_type),
             },
             pointer,
         );
@@ -10326,6 +10389,9 @@ canvas.resize_armed = !canvas.resize_armed;
                                 .child(self.render_scene_shape_mode(canvas, window, cx))
                         })
                         .when_some(active_shape, |controls, shape| controls.child(self.render_scene_shape_paint(canvas, shape, window, cx)))
+                        .when(active_shape == Some(GddCanvasShape::Arc), |controls| {
+                            controls.child(self.render_scene_arc_type(canvas, window, cx))
+                        })
                         .when(active_shape.is_some_and(GddCanvasShape::has_side_count), |controls| controls.child(
                             div().occlude().debug_selector(|| "GRAPHITE-GDD-CANVAS-DRAWING-SIDES".into())
                                 .child(Button::new("graphite-drawing-sides-control", "Sides")
@@ -38370,6 +38436,13 @@ mod tests {
         check_workspace_draws_editable_shape(cx, GddCanvasShape::Star).await;
     }
 
+    #[derive(Default)]
+    struct ShapeDrawingFixture {
+        paint: Option<GddCanvasShapePaint>,
+        sides: Option<ShapeSidesFixture>,
+        arc_type: Option<ShapeArcType>,
+    }
+
     enum ShapeSidesFixture {
         Control(u32),
         Shortcuts,
@@ -38381,8 +38454,10 @@ mod tests {
         check_workspace_draws_shape(
             cx,
             GddCanvasShape::Polygon,
-            None,
-            Some(ShapeSidesFixture::Shortcuts),
+            ShapeDrawingFixture {
+                sides: Some(ShapeSidesFixture::Shortcuts),
+                ..Default::default()
+            },
         )
         .await;
     }
@@ -38393,8 +38468,10 @@ mod tests {
         check_workspace_draws_shape(
             cx,
             GddCanvasShape::Star,
-            None,
-            Some(ShapeSidesFixture::Shortcuts),
+            ShapeDrawingFixture {
+                sides: Some(ShapeSidesFixture::Shortcuts),
+                ..Default::default()
+            },
         )
         .await;
     }
@@ -38407,8 +38484,10 @@ mod tests {
         check_workspace_draws_shape(
             cx,
             GddCanvasShape::Star,
-            None,
-            Some(ShapeSidesFixture::Control(1000)),
+            ShapeDrawingFixture {
+                sides: Some(ShapeSidesFixture::Control(1000)),
+                ..Default::default()
+            },
         )
         .await;
     }
@@ -38419,12 +38498,14 @@ mod tests {
         check_workspace_draws_shape(
             cx,
             GddCanvasShape::Circle,
-            Some(GddCanvasShapePaint {
-                fill_enabled: None,
-                stroke_enabled: Some(false),
-                colors_swapped: true,
-            }),
-            None,
+            ShapeDrawingFixture {
+                paint: Some(GddCanvasShapePaint {
+                    fill_enabled: None,
+                    stroke_enabled: Some(false),
+                    colors_swapped: true,
+                }),
+                ..Default::default()
+            },
         )
         .await;
     }
@@ -38501,15 +38582,46 @@ mod tests {
         check_workspace_draws_editable_shape(cx, GddCanvasShape::Ellipse).await;
     }
 
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_r13_6_workspace_draws_and_reopens_a_closed_arc(cx: &mut TestAppContext) {
+        check_workspace_draws_shape(
+            cx,
+            GddCanvasShape::Arc,
+            ShapeDrawingFixture {
+                arc_type: Some(ShapeArcType::Closed),
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_r13_6_workspace_draws_and_reopens_a_pie_slice(cx: &mut TestAppContext) {
+        check_workspace_draws_shape(
+            cx,
+            GddCanvasShape::Arc,
+            ShapeDrawingFixture {
+                arc_type: Some(ShapeArcType::PieSlice),
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+
     async fn check_workspace_draws_editable_shape(cx: &mut TestAppContext, shape: GddCanvasShape) {
-        check_workspace_draws_shape(cx, shape, None, None).await;
+        check_workspace_draws_shape(cx, shape, ShapeDrawingFixture::default()).await;
     }
 
     async fn check_workspace_draws_shape(
         cx: &mut TestAppContext,
         shape: GddCanvasShape,
-        shape_paint: Option<GddCanvasShapePaint>,
-        shape_sides: Option<ShapeSidesFixture>,
+        ShapeDrawingFixture {
+            paint: shape_paint,
+            sides: shape_sides,
+            arc_type,
+        }: ShapeDrawingFixture,
     ) {
         use graphite_core_types::{Color, NodeParameter};
         use graphite_document_graph_storage::NodeMetadataSource;
@@ -38675,6 +38787,38 @@ mod tests {
         window.simulate_keystrokes(key);
         paint(window);
         assert!(window.debug_bounds(selector).is_some());
+        if let Some(arc_type) = arc_type {
+            assert_eq!(
+                item.read_with(window, |item, _| item.canvas_arc_type),
+                ArcType::Open
+            );
+            let entry = match arc_type {
+                ArcType::Open => "MENU_ITEM-Open",
+                ArcType::Closed => "MENU_ITEM-Closed",
+                ArcType::PieSlice => "MENU_ITEM-Pie Slice",
+            };
+            click(window, "GRAPHITE-GDD-CANVAS-ARC-TYPE");
+            click(window, entry);
+            window.simulate_keystrokes("m");
+            paint(window);
+            assert!(
+                window
+                    .debug_bounds("GRAPHITE-GDD-CANVAS-ARC-TYPE")
+                    .is_none()
+            );
+            window.simulate_keystrokes("y");
+            paint(window);
+            assert!(
+                window
+                    .debug_bounds("GRAPHITE-GDD-CANVAS-ARC-TYPE")
+                    .is_some()
+            );
+            assert_eq!(
+                item.read_with(window, |item, _| item.canvas_arc_type),
+                arc_type
+            );
+            assert_unchanged(window);
+        }
         if let Some(ShapeSidesFixture::Control(sides)) = shape_sides {
             click(window, "GRAPHITE-GDD-CANVAS-DRAWING-SIDES");
             let enter_sides = |window: &mut gpui::VisualTestContext, value: &str| {
@@ -38834,6 +38978,9 @@ mod tests {
             _ => start.midpoint(finish),
         };
         let hit_point = match shape {
+            GddCanvasShape::Arc if arc_type == Some(ArcType::PieSlice) => {
+                shape_origin - DVec2::new(delta.x.abs() / 4., 0.)
+            }
             GddCanvasShape::Spiral => start + DVec2::new(delta.length() / 5., 0.),
             GddCanvasShape::Grid => start + delta * (4. / 9.),
             GddCanvasShape::Line | GddCanvasShape::Arrow => start.midpoint(finish),
@@ -38992,15 +39139,20 @@ mod tests {
             if shape == GddCanvasShape::Arc {
                 assert_eq!(
                     node.input(arc::ArcTypeInput).and_then(NodeInput::as_value),
-                    Some(&TaggedValue::ArcType(ArcType::Open)),
+                    Some(&TaggedValue::ArcType(arc_type.unwrap_or_default())),
                 );
                 let vector = document
                     .metadata()
                     .layer_vector_data
                     .get(&layer)
                     .expect("evaluated arc");
-                assert_eq!(vector.point_domain.ids().len(), 7);
-                assert_eq!(vector.segment_domain.ids().len(), 6);
+                let (points, segments) = match arc_type.unwrap_or_default() {
+                    ArcType::Open => (7, 6),
+                    ArcType::Closed => (7, 7),
+                    ArcType::PieSlice => (8, 8),
+                };
+                assert_eq!(vector.point_domain.ids().len(), points);
+                assert_eq!(vector.segment_domain.ids().len(), segments);
                 let matrix = document.metadata().transform_to_viewport(layer).matrix2;
                 let aspect = matrix.x_axis.length() / matrix.y_axis.length();
                 assert!(
