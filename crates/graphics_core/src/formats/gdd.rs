@@ -7410,22 +7410,11 @@ impl InspectedGddV1 {
         self.canvas_artwork_hit_for_layer(document, layer)
     }
 
-    pub fn prepare_canvas_fill(
+    fn detached_canvas_fill_document(
         &self,
         source: &DocumentMessageHandler,
-        (viewport_size, viewport_scale): (DVec2, f64),
-        pointer: GddCanvasPathPointer,
-        colors: [Color; 2],
         selection: &[GddGraphNode],
-    ) -> Result<Option<GddCanvasFillEdit>, GddArchiveError> {
-        if !pointer.position.is_finite()
-            || !viewport_size.is_finite()
-            || viewport_size.min_element() <= 0.
-            || !viewport_scale.is_finite()
-            || viewport_scale <= 0.
-        {
-            return Err(GddArchiveError::GraphLayerPreviewBudget);
-        }
+    ) -> Result<Box<DocumentMessageHandler>, GddArchiveError> {
         let mut document = detached_canvas_path_document(source)?;
         if selection.iter().any(|node| {
             !Arc::ptr_eq(&self.snapshot, &node.snapshot) || !node.network_path.is_empty()
@@ -7452,6 +7441,56 @@ impl InspectedGddV1 {
             .selected_nodes_mut(&[])
             .ok_or(GddArchiveError::UnsupportedCanvasFill)?
             .set_selected_nodes(layer_ids);
+        Ok(document)
+    }
+
+    pub fn preview_canvas_fill(
+        &self,
+        source: &DocumentMessageHandler,
+        context: graphite_editor::messages::portfolio::document::overlays::utility_types::OverlayContext,
+        pointer: GddCanvasPathPointer,
+        colors: [Color; 2],
+        selection: &[GddGraphNode],
+    ) -> Result<(), GddArchiveError> {
+        if !pointer.position.is_finite() {
+            return Err(GddArchiveError::GraphLayerPreviewBudget);
+        }
+        let mut document = self.detached_canvas_fill_document(source, selection)?;
+        let mut input = InputPreprocessorMessageHandler::default();
+        input.mouse.position = pointer.position;
+        if pointer.shift {
+            input.keyboard.set(Key::Shift as usize);
+        }
+        let viewport = context.viewport;
+        dispatch_source_canvas_tool(
+            &mut FillTool::default(),
+            &mut document,
+            &input,
+            &mut ShapeState::default(),
+            &viewport,
+            ToolMessage::Fill(FillToolMessage::Overlays { context }),
+            colors,
+        )?;
+        Ok(())
+    }
+
+    pub fn prepare_canvas_fill(
+        &self,
+        source: &DocumentMessageHandler,
+        (viewport_size, viewport_scale): (DVec2, f64),
+        pointer: GddCanvasPathPointer,
+        colors: [Color; 2],
+        selection: &[GddGraphNode],
+    ) -> Result<Option<GddCanvasFillEdit>, GddArchiveError> {
+        if !pointer.position.is_finite()
+            || !viewport_size.is_finite()
+            || viewport_size.min_element() <= 0.
+            || !viewport_scale.is_finite()
+            || viewport_scale <= 0.
+        {
+            return Err(GddArchiveError::GraphLayerPreviewBudget);
+        }
+        let mut document = self.detached_canvas_fill_document(source, selection)?;
         let mut input = InputPreprocessorMessageHandler::default();
         input.mouse.position = pointer.position;
         let mut viewport = ViewportMessageHandler::default();

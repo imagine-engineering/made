@@ -1,7 +1,7 @@
-use std::collections::VecDeque;
+use std::{collections::VecDeque, sync::Arc};
 
 use anyhow::{Context as _, Result, bail, ensure};
-use gpui::{FillRule, Pixels, Point, Rgba, Window};
+use gpui::{FillRule, Pixels, Point, RenderImage, Rgba, Window, swap_rgba_pa_to_bgra};
 use graphite_editor::messages::{
     portfolio::document::{
         DocumentMessageHandler,
@@ -24,7 +24,9 @@ use graphite_editor::messages::{
 use graphite_graph_craft::document::value::DVec2;
 use graphite_std::renderer::Rect;
 use graphite_std::vector_types::kurbo::{Affine, BezPath, Cap, Join, Stroke, StrokeOpts, stroke};
-use vello_encoding::{DrawTag, Encoding, PathSegmentType, PathTag, Style, math::f16_to_f32};
+use vello_encoding::{DrawTag, Encoding, Patch, PathSegmentType, PathTag, Style, math::f16_to_f32};
+
+use image::{Frame, RgbaImage};
 
 use crate::canvas::filled_path_builder;
 
@@ -41,6 +43,11 @@ const SNAP_BUDGET: OverlayBudget = OverlayBudget {
 const MEASUREMENT_BUDGET: OverlayBudget = OverlayBudget {
     paths: 8192,
     segments: 262_144,
+};
+
+const FILL_BUDGET: OverlayBudget = OverlayBudget {
+    paths: 1,
+    segments: 65_536,
 };
 
 const ARTBOARD_CAGE_BUDGET: OverlayBudget = OverlayBudget {
@@ -220,99 +227,22 @@ impl CanvasOverlay {
 
     pub fn decode(encoding: &Encoding, scale: f64, budget: &OverlayBudget) -> Result<Self> {
         ensure!(
-            encoding.path_tags.len() <= budget.segments + 3 * budget.paths
-                && encoding.path_data.len() <= budget.segments * 8
-                && encoding.draw_tags.len() <= budget.paths,
-            "Graphite overlay geometry exceeds its viewport budget",
+            encoding.draw_tags.iter().all(|tag| *tag == DrawTag::COLOR)
+                && encoding.draw_data.len() == encoding.draw_tags.len(),
+            "Unsupported Graphite snap path paint",
         );
-        let mut coordinates = encoding.path_data.iter().copied();
-        let mut colors = encoding.draw_data.iter().zip(&encoding.draw_tags);
-        let mut transforms = encoding.transforms.iter();
-        let mut styles = encoding.styles.iter();
-        let mut transform = None;
-        let mut style = None;
-        let mut subpath_open = false;
-        let mut path = BezPath::new();
-        let mut guides = Vec::new();
-        for tag in encoding.path_tags.iter().copied() {
-            match tag {
-                PathTag::TRANSFORM => {
-                    ensure!(path.is_empty(), "Transform inside a Graphite snap path");
-                    transform = Some(transforms.next().context("Missing snap path transform")?);
-                }
-                PathTag::STYLE => {
-                    ensure!(path.is_empty(), "Style inside a Graphite snap path");
-                    style = Some(*styles.next().context("Missing snap path style")?);
-                }
-                PathTag::PATH => {
-                    ensure!(
-                        !subpath_open && !path.is_empty(),
-                        "Incomplete Graphite snap path"
-                    );
-                    let (&color, &draw) = colors.next().context("Missing snap path paint")?;
-                    ensure!(
-                        draw == DrawTag::COLOR,
-                        "Unsupported Graphite snap path paint"
-                    );
-                    let transform = transform.context("Missing snap path transform")?.to_kurbo();
-                    let style = style.context("Missing snap path style")?;
-                    let (outline, fill_rule) = paint_shape(std::mem::take(&mut path), style)?;
-                    let path = (Affine::scale(scale.recip()) * transform) * outline;
-                    ensure!(path.is_finite(), "Nonfinite Graphite snap path");
-                    guides.push(OverlayPath {
-                        path,
-                        color: solid_color(color),
-                        fill_rule,
-                    });
-                }
-                tag if tag.is_path_segment() && tag.is_f32() => {
-                    if !subpath_open {
-                        path.move_to(read_point(&mut coordinates)?);
-                        subpath_open = true;
-                    }
-                    let segment = tag.path_segment_type();
-                    let style = style.context("Missing snap segment style")?;
-                    let stroke_marker = is_stroke(style) && tag.is_subpath_end();
-                    let first = read_point(&mut coordinates)?;
-                    // Vello ends stroked subpaths with a synthetic tangent segment for its GPU stroker.
-                    match (segment, stroke_marker) {
-                        (PathSegmentType::LINE_TO, true) => path.close_path(),
-                        (PathSegmentType::QUAD_TO, true) => {
-                            read_point(&mut coordinates)?;
-                        }
-                        (PathSegmentType::LINE_TO, false) => path.line_to(first),
-                        (PathSegmentType::QUAD_TO, false) => {
-                            path.quad_to(first, read_point(&mut coordinates)?);
-                        }
-                        (PathSegmentType::CUBIC_TO, false) => {
-                            path.curve_to(
-                                first,
-                                read_point(&mut coordinates)?,
-                                read_point(&mut coordinates)?,
-                            );
-                        }
-                        _ => bail!("Unsupported Graphite snap path segment"),
-                    }
-                    if tag.is_subpath_end() {
-                        if !stroke_marker {
-                            path.close_path();
-                        }
-                        subpath_open = false;
-                    }
-                }
-                _ => bail!("Unsupported Graphite snap path tag"),
-            }
-        }
-        ensure!(
-            path.is_empty()
-                && coordinates.next().is_none()
-                && colors.next().is_none()
-                && encoding.draw_tags.len() == encoding.draw_data.len()
-                && transforms.next().is_none()
-                && styles.next().is_none(),
-            "Trailing Graphite snap geometry"
-        );
-        Ok(Self(guides))
+        let shapes = decode_overlay_shapes(encoding, scale, budget)?;
+        Ok(Self(
+            shapes
+                .into_iter()
+                .zip(&encoding.draw_data)
+                .map(|((path, fill_rule), color)| OverlayPath {
+                    path,
+                    fill_rule,
+                    color: solid_color(*color),
+                })
+                .collect(),
+        ))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -320,37 +250,9 @@ impl CanvasOverlay {
     }
 
     pub fn rasterize(&self, target: &mut tiny_skia::Pixmap) -> Result<()> {
-        use graphite_std::vector_types::kurbo::PathEl;
-
         let mut paint = tiny_skia::Paint::default();
         for guide in &self.0 {
-            let mut path = tiny_skia::PathBuilder::new();
-            for element in guide.path.elements() {
-                match *element {
-                    PathEl::MoveTo(point) => path.move_to(point.x as f32, point.y as f32),
-                    PathEl::LineTo(point) => path.line_to(point.x as f32, point.y as f32),
-                    PathEl::QuadTo(first, point) => {
-                        path.quad_to(
-                            first.x as f32,
-                            first.y as f32,
-                            point.x as f32,
-                            point.y as f32,
-                        );
-                    }
-                    PathEl::CurveTo(first, second, point) => {
-                        path.cubic_to(
-                            first.x as f32,
-                            first.y as f32,
-                            second.x as f32,
-                            second.y as f32,
-                            point.x as f32,
-                            point.y as f32,
-                        );
-                    }
-                    PathEl::ClosePath => path.close(),
-                }
-            }
-            let path = path.finish().context("Invalid Graphite overlay path")?;
+            let path = overlay_raster_path(&guide.path)?;
             let color = guide.color;
             paint.set_color(
                 tiny_skia::Color::from_rgba(color.r, color.g, color.b, color.a)
@@ -374,6 +276,223 @@ impl CanvasOverlay {
                 }
             }
         }
+    }
+}
+
+fn overlay_raster_path(outline: &BezPath) -> Result<tiny_skia::Path> {
+    use graphite_std::vector_types::kurbo::PathEl;
+
+    let mut path = tiny_skia::PathBuilder::new();
+    for element in outline.elements() {
+        match *element {
+            PathEl::MoveTo(point) => path.move_to(point.x as f32, point.y as f32),
+            PathEl::LineTo(point) => path.line_to(point.x as f32, point.y as f32),
+            PathEl::QuadTo(first, point) => {
+                path.quad_to(
+                    first.x as f32,
+                    first.y as f32,
+                    point.x as f32,
+                    point.y as f32,
+                );
+            }
+            PathEl::CurveTo(first, second, point) => {
+                path.cubic_to(
+                    first.x as f32,
+                    first.y as f32,
+                    second.x as f32,
+                    second.y as f32,
+                    point.x as f32,
+                    point.y as f32,
+                );
+            }
+            PathEl::ClosePath => path.close(),
+        }
+    }
+    path.finish().context("Invalid Graphite overlay path")
+}
+
+fn decode_overlay_shapes(
+    encoding: &Encoding,
+    scale: f64,
+    budget: &OverlayBudget,
+) -> Result<Vec<(BezPath, FillRule)>> {
+    ensure!(
+        encoding.path_tags.len() <= budget.segments + 3 * budget.paths
+            && encoding.path_data.len() <= budget.segments * 8
+            && encoding.draw_tags.len() <= budget.paths,
+        "Graphite overlay geometry exceeds its viewport budget",
+    );
+    let mut coordinates = encoding.path_data.iter().copied();
+    let mut transforms = encoding.transforms.iter();
+    let mut styles = encoding.styles.iter();
+    let mut transform = None;
+    let mut style = None;
+    let mut subpath_open = false;
+    let mut path = BezPath::new();
+    let mut shapes = Vec::new();
+    for tag in encoding.path_tags.iter().copied() {
+        match tag {
+            PathTag::TRANSFORM => {
+                ensure!(path.is_empty(), "Transform inside a Graphite snap path");
+                transform = Some(transforms.next().context("Missing snap path transform")?);
+            }
+            PathTag::STYLE => {
+                ensure!(path.is_empty(), "Style inside a Graphite snap path");
+                style = Some(*styles.next().context("Missing snap path style")?);
+            }
+            PathTag::PATH => {
+                ensure!(
+                    !subpath_open && !path.is_empty(),
+                    "Incomplete Graphite snap path"
+                );
+                let transform = transform.context("Missing snap path transform")?.to_kurbo();
+                let style = style.context("Missing snap path style")?;
+                let (outline, fill_rule) = paint_shape(std::mem::take(&mut path), style)?;
+                let path = (Affine::scale(scale.recip()) * transform) * outline;
+                ensure!(path.is_finite(), "Nonfinite Graphite snap path");
+                shapes.push((path, fill_rule));
+            }
+            tag if tag.is_path_segment() && tag.is_f32() => {
+                if !subpath_open {
+                    path.move_to(read_point(&mut coordinates)?);
+                    subpath_open = true;
+                }
+                let segment = tag.path_segment_type();
+                let style = style.context("Missing snap segment style")?;
+                let stroke_marker = is_stroke(style) && tag.is_subpath_end();
+                let first = read_point(&mut coordinates)?;
+                // Vello ends stroked subpaths with a synthetic tangent segment for its GPU stroker.
+                match (segment, stroke_marker) {
+                    (PathSegmentType::LINE_TO, true) => path.close_path(),
+                    (PathSegmentType::QUAD_TO, true) => {
+                        read_point(&mut coordinates)?;
+                    }
+                    (PathSegmentType::LINE_TO, false) => path.line_to(first),
+                    (PathSegmentType::QUAD_TO, false) => {
+                        path.quad_to(first, read_point(&mut coordinates)?);
+                    }
+                    (PathSegmentType::CUBIC_TO, false) => {
+                        path.curve_to(
+                            first,
+                            read_point(&mut coordinates)?,
+                            read_point(&mut coordinates)?,
+                        );
+                    }
+                    _ => bail!("Unsupported Graphite snap path segment"),
+                }
+                if tag.is_subpath_end() {
+                    if !stroke_marker {
+                        path.close_path();
+                    }
+                    subpath_open = false;
+                }
+            }
+            _ => bail!("Unsupported Graphite snap path tag"),
+        }
+    }
+    ensure!(
+        path.is_empty()
+            && coordinates.next().is_none()
+            && shapes.len() == encoding.draw_tags.len()
+            && transforms.next().is_none()
+            && styles.next().is_none(),
+        "Trailing Graphite snap geometry"
+    );
+    Ok(shapes)
+}
+
+#[derive(PartialEq)]
+pub(crate) struct CanvasFillOverlay {
+    path: BezPath,
+    fill_rule: FillRule,
+    pattern: [u8; 64],
+    scale: f64,
+}
+
+impl CanvasFillOverlay {
+    pub fn decode(context: OverlayContext) -> Result<Option<Self>> {
+        let scale = context.viewport.scale();
+        let scene = context.take_scene();
+        let encoding = scene.encoding();
+        if encoding.draw_tags.is_empty() {
+            return Ok(None);
+        }
+        let [
+            Patch::Image {
+                image,
+                draw_data_offset: 0,
+            },
+        ] = encoding.resources.patches.as_slice()
+        else {
+            bail!("Expected one Graphite Fill preview tile");
+        };
+        ensure!(
+            encoding.draw_tags == [DrawTag::IMAGE]
+                && encoding.draw_data.len() == 3
+                && image.width == 4
+                && image.height == 4,
+            "Unsupported Graphite Fill preview tile",
+        );
+        let pattern: [u8; 64] = image
+            .data
+            .as_ref()
+            .try_into()
+            .context("Invalid Graphite Fill preview data")?;
+        let (path, fill_rule) = decode_overlay_shapes(encoding, 1., &FILL_BUDGET)?
+            .into_iter()
+            .next()
+            .context("Missing Graphite Fill preview path")?;
+        Ok(Some(Self {
+            path,
+            fill_rule,
+            pattern,
+            scale,
+        }))
+    }
+
+    pub fn rasterize(
+        &self,
+        width: u32,
+        height: u32,
+        pixel_budget: u32,
+    ) -> Result<Arc<RenderImage>> {
+        ensure!(
+            u64::from(width) * u64::from(height) <= u64::from(pixel_budget),
+            "Graphite Fill preview exceeds its viewport pixel budget",
+        );
+        let mut tile = tiny_skia::Pixmap::new(4, 4).context("Missing Graphite Fill tile buffer")?;
+        for (target, &[red, green, blue, alpha]) in tile
+            .pixels_mut()
+            .iter_mut()
+            .zip(self.pattern.as_chunks::<4>().0)
+        {
+            *target = tiny_skia::ColorU8::from_rgba(red, green, blue, alpha).premultiply();
+        }
+        let path = overlay_raster_path(&self.path)?;
+        let mut target =
+            tiny_skia::Pixmap::new(width, height).context("Invalid Graphite Fill preview size")?;
+        let paint = tiny_skia::Paint {
+            shader: tiny_skia::Pattern::new(
+                tile.as_ref(),
+                tiny_skia::SpreadMode::Repeat,
+                tiny_skia::FilterQuality::Bilinear,
+                1.,
+                tiny_skia::Transform::from_scale(self.scale as f32, self.scale as f32),
+            ),
+            ..Default::default()
+        };
+        let rule = match self.fill_rule {
+            FillRule::NonZero => tiny_skia::FillRule::Winding,
+            FillRule::EvenOdd => tiny_skia::FillRule::EvenOdd,
+        };
+        target.fill_path(&path, &paint, rule, tiny_skia::Transform::identity(), None);
+        let mut bytes = target.take();
+        for pixel in bytes.as_chunks_mut::<4>().0 {
+            swap_rgba_pa_to_bgra(pixel);
+        }
+        let image = RgbaImage::from_raw(width, height, bytes)
+            .context("Invalid Graphite Fill preview layout")?;
+        Ok(Arc::new(RenderImage::new(vec![Frame::new(image)])))
     }
 }
 
@@ -459,6 +578,39 @@ fn solid_color(encoded: u32) -> Rgba {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn at_gra_tool_005_1_rasterizes_the_source_fill_preview_tile() {
+        use graphite_graph_craft::document::value::DAffine2;
+        use graphite_std::vector_types::kurbo::{Rect, Shape};
+
+        let context =
+            source_overlay_context(DVec2::splat(16.), 1., OverlaysVisibilitySettings::default())
+                .expect("source overlay context");
+        let mut source = context.clone();
+        source.fill_path_pattern(
+            &Rect::new(1., 1., 14., 14.).to_path(0.1),
+            DAffine2::IDENTITY,
+            "#9b350fff",
+        );
+        let preview = CanvasFillOverlay::decode(context)
+            .expect("admit the native source image brush")
+            .expect("source pattern");
+        assert!(preview.rasterize(16, 16, 255).is_err());
+        let image = preview
+            .rasterize(16, 16, 256)
+            .expect("bounded native pattern");
+        let bytes = image.as_bytes(0).expect("pattern image");
+        let pixel = |x: usize, y: usize| {
+            let start = (y * 16 + x) * 4;
+            bytes.get(start..start + 4).expect("pixel")
+        };
+        assert_eq!(pixel(15, 15), &[0; 4]);
+        assert_eq!(pixel(4, 4), &[0x0f, 0x35, 0x9b, 0xff]);
+        assert_eq!(pixel(4, 4), pixel(8, 8));
+        assert_eq!(pixel(5, 4), &[0; 4]);
+    }
+
     use graphite_editor::{
         consts::{COLOR_OVERLAY_BLUE, COLOR_OVERLAY_WHITE},
         messages::{

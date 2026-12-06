@@ -87,7 +87,7 @@ use crate::canvas::{
     canvas_snap_groups, logical_vector, paint_artboard_outline, set_artboard_snap_camera,
 };
 use crate::canvas_grid::{CanvasGrid, GridOptionsForm};
-use crate::canvas_overlay::CanvasOverlay;
+use crate::canvas_overlay::{CanvasFillOverlay, CanvasOverlay, source_overlay_context};
 use crate::graph::{
     PasteSavedLayers, SavedGraphAction, SavedGraphBoxSelection, SavedGraphConnectionSource,
     SavedGraphDragStart, SavedGraphMenuTarget, SavedGraphView,
@@ -1123,6 +1123,7 @@ struct SavedSceneCanvas {
     fill_press: Option<crate::tools::CanvasFillPress>,
     fill_colors: [graphite_core_types::Color; 2],
     fill_colors_form: Option<SavedFillColorsForm>,
+    fill_hover: Option<SavedSceneFillOverlay>,
     freehand_weight: Option<f64>,
     spline_weight: Option<f64>,
     drawing_weight_form: Option<SavedDrawingWeightForm>,
@@ -1186,6 +1187,11 @@ impl SavedSceneBrushTarget {
             }
         }
     }
+}
+
+struct SavedSceneFillOverlay {
+    pattern: CanvasFillOverlay,
+    image: Arc<RenderImage>,
 }
 
 struct SavedSceneGridFrame {
@@ -1597,13 +1603,22 @@ impl SavedSceneCanvas {
         Some(drag)
     }
 
-    fn clear_canvas_vector_tools(&mut self, window: Option<&mut Window>, cx: &mut App) {
-        drop(self.take_path_anchor_drag(window, cx));
+    fn clear_canvas_vector_tools(&mut self, mut window: Option<&mut Window>, cx: &mut App) {
+        drop(self.take_path_anchor_drag(window.as_deref_mut(), cx));
+        self.clear_fill_hover(window, cx);
         self.path_tool = None;
         self.drawing_weight_form = None;
         self.fill_armed = false;
         self.fill_press = None;
         self.fill_colors_form = None;
+    }
+
+    fn clear_fill_hover(&mut self, window: Option<&mut Window>, cx: &mut App) -> bool {
+        let Some(hover) = self.fill_hover.take() else {
+            return false;
+        };
+        cx.drop_image(hover.image, window);
+        true
     }
 
     fn retire_grid_frame(&mut self, window: Option<&mut Window>, cx: &mut App) {
@@ -2860,6 +2875,7 @@ impl GraphiteDocumentItem {
             fill_press: None,
             fill_colors: graphics_core::formats::gdd::DEFAULT_CANVAS_WORKING_COLORS,
             fill_colors_form: None,
+            fill_hover: None,
             freehand_weight: None,
             spline_weight: None,
             drawing_weight_form: None,
@@ -3269,6 +3285,7 @@ impl GraphiteDocumentItem {
             canvas.navigation = None;
         }
         canvas.revision = revision.clone();
+        canvas.clear_fill_hover(Some(window), cx);
         canvas.target = target;
         canvas.artboards.clear();
         canvas.brush_targets.clear();
@@ -4763,6 +4780,7 @@ impl GraphiteDocumentItem {
             };
             let [primary, secondary] = canvas.fill_colors.map(&mut field);
             primary.focus_handle(cx).focus(window, cx);
+            canvas.clear_fill_hover(Some(window), cx);
             canvas.fill_colors_form = Some(SavedFillColorsForm {
                 primary,
                 secondary,
@@ -4807,6 +4825,100 @@ impl GraphiteDocumentItem {
         cx.notify();
     }
 
+    fn scene_fill_selection(&self, revision: &Arc<()>) -> Vec<GddGraphNode> {
+        match &self.node_copy {
+            NodeCopyPanel::Ready(form) if Arc::ptr_eq(&form.revision, revision) => {
+                form.selected_layer_nodes().unwrap_or_default()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn refresh_scene_fill_hover(
+        &mut self,
+        instance: &Arc<()>,
+        pane: gpui::Bounds<gpui::Pixels>,
+        position: gpui::Point<gpui::Pixels>,
+        modifiers: gpui::Modifiers,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(canvas) = self
+            .scene_canvas
+            .as_ref()
+            .filter(|canvas| canvas.fill_armed && Arc::ptr_eq(&canvas.instance, instance))
+        else {
+            return;
+        };
+        let target = canvas.target.filter(|target| {
+            canvas.fill_colors_form.is_none()
+                && canvas.fill_press.is_none()
+                && pane.contains(&position)
+                && Some(*target) == SavedSceneTarget::measure(pane.size, window.scale_factor())
+        });
+        let preview = || -> anyhow::Result<Option<(CanvasFillOverlay, SavedSceneTarget)>> {
+            let Some((archive, document)) = self.scene_vector_document(cx) else {
+                return Ok(None);
+            };
+            let Some(target) = target else {
+                return Ok(None);
+            };
+            let Some(visibility) = canvas
+                .overlay_visibility(self.model.read(cx))
+                .filter(OverlaysVisibilitySettings::all)
+            else {
+                return Ok(None);
+            };
+            let pointer = CanvasPathMotion {
+                offset: DVec2::ZERO,
+                modifiers,
+            }
+            .pointer_at(logical_vector(position - pane.origin));
+            let context = source_overlay_context(target.logical_size(), target.scale, visibility)?;
+            archive.preview_canvas_fill(
+                document,
+                context.clone(),
+                pointer,
+                canvas.fill_colors,
+                &self.scene_fill_selection(&canvas.revision),
+            )?;
+            Ok(CanvasFillOverlay::decode(context)?.map(|pattern| (pattern, target)))
+        };
+        let next = match preview() {
+            Ok(next) => next,
+            Err(error) => {
+                log::debug!("Unable to render the Graphite Fill preview: {error:#}");
+                None
+            }
+        };
+        let Some(canvas) = &mut self.scene_canvas else {
+            return;
+        };
+        let Some((pattern, target)) = next else {
+            if canvas.clear_fill_hover(Some(window), cx) {
+                cx.notify();
+            }
+            return;
+        };
+        if canvas
+            .fill_hover
+            .as_ref()
+            .is_some_and(|hover| hover.pattern == pattern)
+        {
+            return;
+        }
+        canvas.clear_fill_hover(Some(window), cx);
+        match pattern.rasterize(
+            target.resolution.x,
+            target.resolution.y,
+            SAVED_SCENE_PIXEL_BUDGET,
+        ) {
+            Ok(image) => canvas.fill_hover = Some(SavedSceneFillOverlay { pattern, image }),
+            Err(error) => log::debug!("Unable to rasterize the Graphite Fill preview: {error:#}"),
+        }
+        cx.notify();
+    }
+
     fn start_scene_fill(
         &mut self,
         instance: &Arc<()>,
@@ -4831,12 +4943,7 @@ impl GraphiteDocumentItem {
                 modifiers: event.modifiers,
             }
             .pointer_at(logical_vector(event.position - pane.origin));
-            let selection = match &self.node_copy {
-                NodeCopyPanel::Ready(form) if Arc::ptr_eq(&form.revision, &canvas.revision) => {
-                    form.selected_layer_nodes().unwrap_or_default()
-                }
-                _ => Vec::new(),
-            };
+            let selection = self.scene_fill_selection(&canvas.revision);
             let edit = archive.prepare_canvas_fill(
                 document,
                 (viewport.logical_size(), viewport.scale),
@@ -4848,6 +4955,7 @@ impl GraphiteDocumentItem {
                 return false;
             };
             canvas.fill_press = None;
+            canvas.clear_fill_hover(Some(window), cx);
             match edit {
                 Ok(Some(edit)) => {
                     canvas.fill_press = Some(crate::tools::CanvasFillPress { edit, pane });
@@ -7458,6 +7566,11 @@ impl GraphiteDocumentItem {
         let show_overlays = visibility
             .as_ref()
             .is_some_and(OverlaysVisibilitySettings::all);
+        let fill_image = canvas
+            .fill_hover
+            .as_ref()
+            .filter(|_| show_overlays && canvas.fill_armed && canvas.fill_press.is_none())
+            .map(|hover| hover.image.clone());
         let show_name = visibility
             .as_ref()
             .is_some_and(OverlaysVisibilitySettings::artboard_name);
@@ -8092,7 +8205,7 @@ canvas.resize_armed = !canvas.resize_armed;
                                             }
                                         });
                                     }
-                                    return (image, grid_image, overlays, edit_outline, snap_guides, cage, measurement);
+                                    return (image, grid_image, fill_image, overlays, edit_outline, snap_guides, cage, measurement);
                                 }
                                 window.defer(cx, move |window, cx| {
                                     if let Err(error) = item.update(cx, |item, cx| {
@@ -8118,10 +8231,10 @@ canvas.resize_armed = !canvas.resize_armed;
                                         );
                                     }
                                 });
-                                (None, None, Vec::new(), None, None, None, None)
+                                (None, None, None, Vec::new(), None, None, None, None)
                             },
                             move |bounds,
-                                  (image, grid_image, overlays, edit_outline, snap_guides, cage, measurement),
+                                  (image, grid_image, fill_image, overlays, edit_outline, snap_guides, cage, measurement),
                                   window,
                                   _| {
                                 if !graph_overlay_open {
@@ -8158,6 +8271,18 @@ canvas.resize_armed = !canvas.resize_armed;
                                     )
                                 {
                                     log::warn!("Graphite Canvas grid was not painted: {error:#}");
+                                }
+                                if let Some(image) = fill_image
+                                    && let Err(error) = window.paint_image(
+                                        bounds,
+                                        bounds,
+                                        gpui::Corners::default(),
+                                        image,
+                                        0,
+                                        false,
+                                    )
+                                {
+                                    log::debug!("Graphite Fill preview was not painted: {error:#}");
                                 }
                                 if !overlays.is_empty() {
                                     window.paint_layer(bounds, |window| {
@@ -8577,6 +8702,14 @@ canvas.resize_armed = !canvas.resize_armed;
                     }
                     item.move_scene_pan(&move_instance, event, window, cx);
                     item.move_scene_artboard(&move_instance, pane, event, window, cx);
+                    item.refresh_scene_fill_hover(
+                        &move_instance,
+                        pane,
+                        event.position,
+                        event.modifiers,
+                        window,
+                        cx,
+                    );
                     if let Some(canvas) = &mut item.scene_canvas
                         && Arc::ptr_eq(&move_instance, &canvas.instance)
                         && canvas.update_measurement_pointer(
@@ -8613,14 +8746,16 @@ canvas.resize_armed = !canvas.resize_armed;
         });
         let exit_item = item.clone();
         let exit_instance = instance.clone();
-        window.on_mouse_event(move |_: &gpui::MouseExitEvent, phase, _, cx| {
+        window.on_mouse_event(move |_: &gpui::MouseExitEvent, phase, window, cx| {
             if phase == gpui::DispatchPhase::Capture
                 && let Err(error) = exit_item.update(cx, |item, cx| {
                     if let Some(canvas) = &mut item.scene_canvas
                         && Arc::ptr_eq(&exit_instance, &canvas.instance)
-                        && canvas.update_measurement_pointer(None)
                     {
-                        cx.notify();
+                        let cleared = canvas.clear_fill_hover(Some(window), cx);
+                        if canvas.update_measurement_pointer(None) || cleared {
+                            cx.notify();
+                        }
                     }
                 })
             {
@@ -16609,6 +16744,20 @@ impl Render for GraphiteDocumentItem {
                     {
                         let motion = drag.target.motion(drag.motion.offset, event.modifiers);
                         item.update_scene_path_motion(motion, window, cx);
+                    }
+                    if let Some(canvas) = item.scene_canvas.as_ref()
+                        && canvas.fill_armed
+                        && let Some(pane) = canvas.pane_bounds.get()
+                    {
+                        let instance = canvas.instance.clone();
+                        item.refresh_scene_fill_hover(
+                            &instance,
+                            pane,
+                            window.mouse_position(),
+                            event.modifiers,
+                            window,
+                            cx,
+                        );
                     }
                     if let Some(canvas) = &mut item.scene_canvas
                         && let Some((position, _)) = canvas.measurement_pointer
@@ -35880,6 +36029,29 @@ mod tests {
         };
         let blank = current(window);
         assert_eq!(blank.1, None);
+        window.simulate_mouse_move(point, None, Default::default());
+        window.run_until_parked();
+        paint(window);
+        item.read_with(window, |item, cx| {
+            let hover = item
+                .scene_canvas
+                .as_ref()
+                .expect("Canvas")
+                .fill_hover
+                .as_ref()
+                .expect("whole-expanse Fill preview");
+            assert!(
+                hover
+                    .image
+                    .as_bytes(0)
+                    .expect("preview pixels")
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|pixel| pixel[3] != 0)
+            );
+            assert!(!item.is_dirty(cx));
+        });
         window.simulate_mouse_down(point, gpui::MouseButton::Left, Default::default());
         paint(window);
         item.read_with(window, |item, _| {
@@ -36125,6 +36297,58 @@ mod tests {
         };
         let baseline = current(window);
         assert_eq!(baseline.0, Color::RED);
+        let hover = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, _| {
+                item.scene_canvas
+                    .as_ref()
+                    .expect("Canvas")
+                    .fill_hover
+                    .as_ref()
+                    .map(|hover| hover.image.clone())
+            })
+        };
+        window.simulate_mouse_move(position, None, Default::default());
+        window.run_until_parked();
+        paint(window);
+        let primary_hover = hover(window).expect("primary Fill preview");
+        let primary_bytes = primary_hover.as_bytes(0).expect("primary preview pixels");
+        assert!(
+            primary_bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| pixel[3] != 0)
+        );
+        assert!(
+            primary_bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| pixel[3] == 0)
+        );
+        window.simulate_modifiers_change(gpui::Modifiers {
+            shift: true,
+            ..Default::default()
+        });
+        window.run_until_parked();
+        paint(window);
+        let secondary_hover = hover(window).expect("Shift Fill preview");
+        assert_ne!(
+            secondary_hover
+                .as_bytes(0)
+                .expect("secondary preview pixels"),
+            primary_bytes
+        );
+        assert_clean(window);
+        window.simulate_mouse_move(
+            pane.origin - gpui::point(px(12.), px(12.)),
+            None,
+            Default::default(),
+        );
+        window.run_until_parked();
+        paint(window);
+        assert!(hover(window).is_none());
+        assert_clean(window);
         window.simulate_mouse_down(position, gpui::MouseButton::Left, Default::default());
         paint(window);
         item.read_with(window, |item, _| {
