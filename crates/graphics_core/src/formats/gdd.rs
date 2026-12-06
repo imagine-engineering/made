@@ -80,7 +80,7 @@ use graphite_editor::{
             tool_messages::{
                 fill_tool::{FillTool, FillToolMessage},
                 freehand_tool::{FreehandOptionsUpdate, FreehandTool, FreehandToolMessage},
-                gradient_tool::{GradientTool, GradientToolMessage},
+                gradient_tool::{GradientOptionsUpdate, GradientTool, GradientToolMessage},
                 path_tool::{PathOptionsUpdate, PathOverlayMode, PathTool},
                 pen_tool::PenTool,
                 spline_tool::{SplineOptionsUpdate, SplineTool, SplineToolMessage},
@@ -924,11 +924,15 @@ impl GddCanvasGradientGesture {
         if !self.dispatch(GradientToolMessage::PointerUp)? {
             return Ok(None);
         }
-        Ok(self.paint.map(|(target, paint)| GddCanvasGradientEdit {
+        Ok(self.into_edit())
+    }
+
+    fn into_edit(self) -> Option<GddCanvasGradientEdit> {
+        self.paint.map(|(target, paint)| GddCanvasGradientEdit {
             snapshot: self.snapshot,
             layer: target.storage,
             paint,
-        }))
+        })
     }
 }
 
@@ -2005,6 +2009,22 @@ fn source_path_tool_executor() -> Result<&'static Mutex<NodeGraphExecutor>, GddA
         })
         .as_ref()
         .ok_or(GddArchiveError::SourcePathToolUnavailable)
+}
+
+fn saved_canvas_gradient_target(
+    source: &DocumentMessageHandler,
+    selection: StorageNodeId,
+) -> Result<Option<CanvasGradientTarget>, GddArchiveError> {
+    let interface = &source.network_interface;
+    let storage = StorageMetadataView::new(interface);
+    let selected = source
+        .metadata()
+        .all_layers()
+        .find(|layer| storage.storage_node_id(&[], layer.to_node()) == Some(selection));
+    selected
+        .map(|layer| canvas_gradient_target(interface, layer))
+        .transpose()
+        .map(Option::flatten)
 }
 
 fn canvas_gradient_target(
@@ -7811,6 +7831,58 @@ impl InspectedGddV1 {
         Ok(Some(gesture))
     }
 
+    pub fn canvas_gradient_form(
+        &self,
+        source: &DocumentMessageHandler,
+        selection: StorageNodeId,
+    ) -> Option<GradientForm> {
+        let target = saved_canvas_gradient_target(source, selection)
+            .ok()
+            .flatten()?;
+        let interface = &source.network_interface;
+        let fill = interface.document_node(&get_fill_id(target.source, interface)?, &[])?;
+        if !matches!(
+            fill.input(fill::PaintInput).and_then(NodeInput::as_value),
+            Some(TaggedValue::GradientRamp(_))
+        ) {
+            return None;
+        }
+        match fill.input(fill::GradientFormInput)?.as_value()? {
+            TaggedValue::GradientForm(form) => Some(*form),
+            _ => None,
+        }
+    }
+
+    pub fn prepare_canvas_gradient_options(
+        &self,
+        source: &DocumentMessageHandler,
+        selection: StorageNodeId,
+        colors: [Color; 2],
+        options: GradientOptionsUpdate,
+    ) -> Result<Option<GddCanvasGradientEdit>, GddArchiveError> {
+        let pointer = GddCanvasPathPointer {
+            position: DVec2::ZERO,
+            alt: false,
+            control: false,
+            shift: false,
+        };
+        let Some(mut gesture) = self.prepare_canvas_gradient(
+            source,
+            ViewportMessageHandler::default(),
+            pointer,
+            colors,
+            Some(selection),
+            false,
+        )?
+        else {
+            return Ok(None);
+        };
+        if !gesture.dispatch(GradientToolMessage::UpdateOptions { options })? {
+            return Ok(None);
+        }
+        Ok(gesture.into_edit())
+    }
+
     pub fn preview_canvas_gradient_handles(
         &self,
         source: &DocumentMessageHandler,
@@ -7847,15 +7919,8 @@ impl InspectedGddV1 {
         }
         let point = transform.inverse().transform_point2(pointer.position);
         let interface = &source.network_interface;
-        let storage = StorageMetadataView::new(interface);
-        let selected = selection.and_then(|selected| {
-            source
-                .metadata()
-                .all_layers()
-                .find(|layer| storage.storage_node_id(&[], layer.to_node()) == Some(selected))
-        });
-        let selected = selected
-            .map(|layer| canvas_gradient_target(interface, layer))
+        let selected = selection
+            .map(|selection| saved_canvas_gradient_target(source, selection))
             .transpose()?
             .flatten();
         let clicked = if hit_test {

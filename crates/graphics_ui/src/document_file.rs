@@ -54,7 +54,9 @@ use graphite_editor::messages::portfolio::document::{
 use graphite_editor::messages::portfolio::fonts::utility_types::{
     FontCatalogFamily, FontCatalogStyle,
 };
-use graphite_editor::messages::tool::tool_messages::path_tool::PathOverlayMode;
+use graphite_editor::messages::tool::tool_messages::{
+    gradient_tool::GradientOptionsUpdate, path_tool::PathOverlayMode,
+};
 use graphite_graph_craft::document::value::{DAffine2, DVec2, RenderOutputType, UVec2};
 use graphite_resource::ResourceId;
 use graphite_std::{
@@ -67,7 +69,7 @@ use graphite_std::{
     text_nodes::TextAlign,
     transform::Footprint,
     transform::ReferencePoint,
-    vector_types::vector::style::RenderMode,
+    vector_types::{GradientForm, vector::style::RenderMode},
 };
 use project::{DirectoryLister, Project, ProjectEntryId, ProjectPath, Worktree};
 use ui::{
@@ -1206,6 +1208,13 @@ impl SavedSceneBrushTarget {
             }
         }
     }
+}
+
+#[derive(Clone)]
+struct SavedGradientControls {
+    instance: Arc<()>,
+    revision: Arc<()>,
+    selection: StorageNodeId,
 }
 
 struct SavedCanvasGradientDrag {
@@ -4886,6 +4895,119 @@ impl GraphiteDocumentItem {
         })
     }
 
+    fn apply_scene_gradient_options(
+        &mut self,
+        controls: &SavedGradientControls,
+        options: GradientOptionsUpdate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(canvas) = self.scene_canvas.as_ref().filter(|canvas| {
+            canvas.gradient_armed
+                && canvas.gradient_drag.is_none()
+                && Arc::ptr_eq(&canvas.instance, &controls.instance)
+                && Arc::ptr_eq(&canvas.revision, &controls.revision)
+                && self.scene_gradient_selection(canvas) == Some(controls.selection)
+        }) else {
+            return;
+        };
+        let Some((archive, document)) = self.scene_vector_document(cx) else {
+            return;
+        };
+        let edit = archive.prepare_canvas_gradient_options(
+            document,
+            controls.selection,
+            canvas.fill_colors,
+            options,
+        );
+        let archive = archive.clone();
+        self.focus_handle.focus(window, cx);
+        match edit {
+            Ok(Some(edit)) => {
+                self.stage_working_snapshot(
+                    controls.revision.clone(),
+                    async move {
+                        archive
+                            .gradient_canvas_layer_in_copy(edit, ARCHIVE_BUDGET)
+                            .await
+                    },
+                    window,
+                    cx,
+                );
+            }
+            Ok(None) => {}
+            Err(error) => {
+                self.copy_feedback = Some((error.to_string().into(), Color::Error));
+                cx.notify();
+            }
+        }
+    }
+
+    fn render_scene_gradient_options(
+        &self,
+        canvas: &SavedSceneCanvas,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        if !canvas.gradient_armed || canvas.gradient_drag.is_some() {
+            return None;
+        }
+        let selection = self.scene_gradient_selection(canvas)?;
+        let (archive, document) = self.scene_vector_document(cx)?;
+        let form = archive.canvas_gradient_form(document, selection)?;
+        let controls = SavedGradientControls {
+            instance: canvas.instance.clone(),
+            revision: canvas.revision.clone(),
+            selection,
+        };
+        let label = match form {
+            GradientForm::Linear => "Linear",
+            GradientForm::Radial => "Radial",
+        };
+        let item = cx.weak_entity();
+        let menu = ContextMenu::build(window, cx, |mut menu, _, _| {
+            for (title, options) in [
+                ("Linear", GradientOptionsUpdate::Form(GradientForm::Linear)),
+                ("Radial", GradientOptionsUpdate::Form(GradientForm::Radial)),
+                ("Reverse Stops", GradientOptionsUpdate::ReverseStops),
+                ("Reverse Direction", GradientOptionsUpdate::ReverseDirection),
+            ] {
+                let item = item.clone();
+                let expected = controls.clone();
+                let selected = match options {
+                    GradientOptionsUpdate::Form(value) => Some(value == form),
+                    _ => None,
+                };
+                let apply = move |window: &mut Window, cx: &mut App| {
+                    if let Err(error) = item.update(cx, |item, cx| {
+                        item.apply_scene_gradient_options(&expected, options.clone(), window, cx);
+                    }) {
+                        log::debug!(
+                            "Graphite Canvas closed before applying Gradient options: {error:#}"
+                        );
+                    }
+                };
+                menu = match selected {
+                    Some(selected) => {
+                        menu.toggleable_entry(title, selected, IconPosition::Start, None, apply)
+                    }
+                    None => menu.entry(title, None, apply),
+                };
+            }
+            menu
+        });
+        Some(
+            div()
+                .occlude()
+                .debug_selector(|| "GRAPHITE-GDD-CANVAS-GRADIENT-OPTIONS".into())
+                .child(DropdownMenu::new(
+                    "graphite-gdd-canvas-gradient-options",
+                    label,
+                    menu,
+                )),
+        )
+    }
+
     fn scene_gradient_handles(
         &self,
         instance: &Arc<()>,
@@ -8014,6 +8136,7 @@ impl GraphiteDocumentItem {
             .map(|visibility| self.render_scene_overlays_control(canvas, visibility, window, cx));
         let mode_control = (current && matches!(canvas.frame, SavedSceneFrame::Ready(_)))
             .then(|| self.render_scene_mode_control(canvas, window, cx));
+        let gradient_options = self.render_scene_gradient_options(canvas, window, cx);
         let path_handle_overlay = self.render_scene_path_handle_overlay(canvas, window, cx);
         let path_pivot = self.render_scene_path_pivot(canvas, window, cx);
         let drawing_tool = canvas.path_tool.as_ref().and_then(|tool| tool.drawing_tool);
@@ -8671,6 +8794,7 @@ canvas.resize_armed = !canvas.resize_armed;
                                         item.toggle_scene_gradient_tool(window, cx);
                                     }))),
                         ))
+                        .when_some(gradient_options, |controls, options| controls.child(options))
                         .when(canvas.fill_armed && canvas.fill_press.is_none(), |controls| controls.child(
                             div().occlude().debug_selector(|| "GRAPHITE-GDD-CANVAS-FILL-COLORS".into())
                                 .child(Button::new("graphite-gdd-canvas-fill-colors", "Fill Colors")
@@ -36590,6 +36714,11 @@ mod tests {
                     .get(&layer)
                     .expect("editable vector")
                     .clone(),
+                paint
+                    .input(fill::GradientFormInput)
+                    .and_then(NodeInput::as_value)
+                    .expect("gradient form")
+                    .clone(),
             )
         };
         let current = |window: &gpui::VisualTestContext| {
@@ -36768,6 +36897,69 @@ mod tests {
         window.run_until_parked();
         paint(window);
         assert_eq!(current(window), edited);
+        let choose = |window: &mut gpui::VisualTestContext, option| {
+            click(window, "GRAPHITE-GDD-CANVAS-GRADIENT-OPTIONS");
+            click(window, option);
+            window.run_until_parked();
+            paint(window);
+        };
+        let before = item.read_with(window, |item, cx| item.model.read(cx).revision.clone());
+        choose(window, "MENU_ITEM-Linear");
+        item.read_with(window, |item, cx| {
+            assert!(Arc::ptr_eq(&item.model.read(cx).revision, &before))
+        });
+        assert_eq!(current(window), edited);
+        choose(window, "MENU_ITEM-Radial");
+        let radial = current(window);
+        assert_eq!(radial.4, TaggedValue::GradientForm(GradientForm::Radial));
+        assert_eq!(
+            (&radial.0, &radial.1, &radial.2, &radial.3),
+            (&edited.0, &edited.1, &edited.2, &edited.3)
+        );
+        choose(window, "MENU_ITEM-Reverse Stops");
+        let reversed_stops = current(window);
+        let TaggedValue::GradientRamp(ramp) = &reversed_stops.1 else {
+            panic!("typed reversed stops");
+        };
+        assert_eq!(ramp.stops.color, [Color::WHITE, Color::BLACK]);
+        assert_eq!(
+            (
+                &reversed_stops.0,
+                &reversed_stops.2,
+                &reversed_stops.3,
+                &reversed_stops.4
+            ),
+            (&radial.0, &radial.2, &radial.3, &radial.4)
+        );
+        choose(window, "MENU_ITEM-Reverse Direction");
+        let reversed_direction = current(window);
+        assert_ne!(reversed_direction.2, reversed_stops.2);
+        assert_eq!(
+            (
+                &reversed_direction.0,
+                &reversed_direction.1,
+                &reversed_direction.3,
+                &reversed_direction.4
+            ),
+            (
+                &reversed_stops.0,
+                &reversed_stops.1,
+                &reversed_stops.3,
+                &reversed_stops.4
+            )
+        );
+        for expected in [&reversed_stops, &radial, &edited] {
+            window.dispatch_action(editor::actions::Undo);
+            window.run_until_parked();
+            paint(window);
+            assert_eq!(&current(window), expected);
+        }
+        for expected in [&radial, &reversed_stops, &reversed_direction] {
+            window.dispatch_action(editor::actions::Redo);
+            window.run_until_parked();
+            paint(window);
+            assert_eq!(&current(window), expected);
+        }
 
         click(window, "GRAPHITE-GDD-CANVAS-BACK");
         click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
@@ -36789,7 +36981,7 @@ mod tests {
                     .as_deref()
                     .expect("reopened Canvas")
             ),
-            edited
+            reversed_direction
         );
         assert_eq!(
             filesystem.load_bytes(&source).await.expect("original ZIP"),
