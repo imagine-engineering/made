@@ -12279,6 +12279,11 @@ canvas.resize_armed = !canvas.resize_armed;
                     (mode == ShapeGridType::Rectangular).then_some(spacing.x)
                 }))
                 .chain(grid_spacing.map(|(_, spacing)| spacing.y))
+                .chain(
+                    node.grid_angles()
+                        .into_iter()
+                        .flat_map(|angles| angles.to_array()),
+                )
                 .map(|value| value.to_string())
                 .chain(
                     node.shape_sides()
@@ -15260,6 +15265,7 @@ canvas.resize_armed = !canvas.resize_armed;
                         GddArchiveError::InvalidGridCount
                     }
                     GddShapeParameter::GridSpacing(_) => GddArchiveError::InvalidGridSpacing,
+                    GddShapeParameter::GridAngle(_) => GddArchiveError::InvalidGridAngles,
                     GddShapeParameter::SpiralTurns => GddArchiveError::InvalidSpiralTurns,
                     GddShapeParameter::SpiralResolution => GddArchiveError::InvalidSpiralResolution,
                     GddShapeParameter::SpiralStartAngle => GddArchiveError::InvalidSpiralStartAngle,
@@ -15983,7 +15989,7 @@ canvas.resize_armed = !canvas.resize_armed;
         working: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let grid_fields = [
+        let grid_property_fields = [
             (
                 GddShapeParameter::GridSpacing(XY::X),
                 "Spacing Width (px)",
@@ -15999,6 +16005,22 @@ canvas.resize_armed = !canvas.resize_armed;
                 "GRAPHITE-GDD-APPLY-GRID-SPACING-HEIGHT",
                 "Apply Spacing Height",
                 "Save Spacing Height in a Copy",
+            ),
+            (
+                GddShapeParameter::GridAngle(XY::X),
+                "Angle A (°)",
+                "GRAPHITE-GDD-GRID-ANGLE-A",
+                "GRAPHITE-GDD-APPLY-GRID-ANGLE-A",
+                "Apply Angle A",
+                "Save Angle A in a Copy",
+            ),
+            (
+                GddShapeParameter::GridAngle(XY::Y),
+                "Angle B (°)",
+                "GRAPHITE-GDD-GRID-ANGLE-B",
+                "GRAPHITE-GDD-APPLY-GRID-ANGLE-B",
+                "Apply Angle B",
+                "Save Angle B in a Copy",
             ),
             (
                 GddShapeParameter::GridColumns,
@@ -16017,6 +16039,19 @@ canvas.resize_armed = !canvas.resize_armed;
                 "Save Rows in a Copy",
             ),
         ];
+        let mut grid_fields = Vec::new();
+        if node.grid_dimensions().is_some() {
+            if let Some((mode, _)) = node.grid_spacing() {
+                if mode == ShapeGridType::Rectangular {
+                    grid_fields.push(grid_property_fields[0]);
+                }
+                grid_fields.push(grid_property_fields[1]);
+            }
+            if node.grid_angles().is_some() {
+                grid_fields.extend_from_slice(&grid_property_fields[2..4]);
+            }
+            grid_fields.extend_from_slice(&grid_property_fields[4..]);
+        }
         let fields: &[_] = if node.rectangle_dimensions().is_some() {
             &[
                 (
@@ -16045,12 +16080,8 @@ canvas.resize_armed = !canvas.resize_armed;
                 "Apply Radius",
                 "Save Radius in a Copy",
             )]
-        } else if node.grid_dimensions().is_some() {
-            match node.grid_spacing() {
-                Some((ShapeGridType::Rectangular, _)) => &grid_fields,
-                Some((ShapeGridType::Isometric, _)) => &grid_fields[1..],
-                None => &grid_fields[2..],
-            }
+        } else if !grid_fields.is_empty() {
+            &grid_fields
         } else if node.arrow_dimensions().is_some() {
             &[
                 (
@@ -49852,7 +49883,9 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn at_r13_8_workspace_edits_and_reopens_grid_type_and_spacing(cx: &mut TestAppContext) {
+    async fn at_r13_8_workspace_edits_and_reopens_grid_type_spacing_and_angles(
+        cx: &mut TestAppContext,
+    ) {
         use graphite_core_types::NodeParameter;
         use graphite_std::vector_nodes::generator_nodes::grid;
 
@@ -49915,6 +49948,16 @@ mod tests {
                 )
             })
         };
+        let angles = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, _| {
+                let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                    panic!("ready Grid Inspector");
+                };
+                form.selected_node().and_then(GddGraphNode::grid_angles)
+            })
+        };
+        assert_eq!(angles(window), None);
+        assert!(window.debug_bounds("GRAPHITE-GDD-GRID-ANGLE-A").is_none());
         let menu = "GRAPHITE-GDD-SAVED-GRID-TYPE";
         let (initial, identity, mut history, _) = state(window);
         let (rectangular, mut spacing) = initial;
@@ -49994,6 +50037,50 @@ mod tests {
         click(window, "GRAPHITE-GDD-REDO");
         assert_eq!(state(window), updated);
 
+        let edit_angle = |window: &mut gpui::VisualTestContext, axis, text: &str| {
+            let (field, apply) = match axis {
+                XY::X => (
+                    "GRAPHITE-GDD-GRID-ANGLE-A",
+                    "GRAPHITE-GDD-APPLY-GRID-ANGLE-A",
+                ),
+                XY::Y => (
+                    "GRAPHITE-GDD-GRID-ANGLE-B",
+                    "GRAPHITE-GDD-APPLY-GRID-ANGLE-B",
+                ),
+            };
+            click(window, field);
+            window.dispatch_action(editor::actions::SelectAll);
+            window.simulate_input(text);
+            click(window, apply);
+        };
+        let mut previous_angles = DVec2::splat(30.);
+        assert_eq!(angles(window), Some(previous_angles));
+        for invalid in ["-30", "NaN"] {
+            edit_angle(window, XY::X, invalid);
+            assert_eq!(angles(window), Some(previous_angles));
+            assert_eq!(state(window), updated);
+            item.read_with(window, |item, _| {
+                assert!(matches!(&item.copy_feedback, Some((message, Color::Error))
+                    if message.as_ref() == GddArchiveError::InvalidGridAngles.to_string()));
+            });
+        }
+        for (axis, text, expected) in [
+            (XY::X, "31.5", DVec2::new(31.5, 30.)),
+            (XY::Y, "-20.25", DVec2::new(31.5, -20.25)),
+        ] {
+            edit_angle(window, axis, text);
+            history += 1;
+            assert_eq!(angles(window), Some(expected));
+            assert_eq!(state(window), (updated.0, identity, history, false));
+            click(window, "GRAPHITE-GDD-UNDO");
+            assert_eq!(angles(window), Some(previous_angles));
+            assert_eq!(state(window), (updated.0, identity, history, true));
+            click(window, "GRAPHITE-GDD-REDO");
+            assert_eq!(angles(window), Some(expected));
+            assert_eq!(state(window), (updated.0, identity, history, false));
+            previous_angles = expected;
+        }
+
         let published = PathBuf::from("/project/saved-grid-type-result.gdd");
         click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
         window.simulate_new_path_selection(|_| Some(published.clone()));
@@ -50011,6 +50098,7 @@ mod tests {
             node.grid_spacing(),
             Some((ShapeGridType::Isometric, DVec2::splat(22.25))),
         );
+        assert_eq!(node.grid_angles(), Some(DVec2::new(31.5, -20.25)));
         assert_eq!(node.grid_dimensions(), Some([10, 10]));
         assert!(node.boolean_input().expect("saved Connect Cells").value);
         let original_again = read_graphite_folder(filesystem.as_ref(), &source)
