@@ -87,7 +87,9 @@ use crate::canvas::{
     canvas_snap_groups, logical_vector, paint_artboard_outline, set_artboard_snap_camera,
 };
 use crate::canvas_grid::{CanvasGrid, GridOptionsForm};
-use crate::canvas_overlay::{CanvasFillOverlay, CanvasOverlay, source_overlay_context};
+use crate::canvas_overlay::{
+    CanvasFillOverlay, CanvasOverlay, OverlayBudget, source_overlay_context,
+};
 use crate::graph::{
     PasteSavedLayers, SavedGraphAction, SavedGraphBoxSelection, SavedGraphConnectionSource,
     SavedGraphDragStart, SavedGraphMenuTarget, SavedGraphView,
@@ -110,6 +112,10 @@ actions!(
         ActivateCanvasFillTool,
         /// Cancels a pending Fill gesture.
         CancelCanvasFill,
+        /// Activates the Gradient tool in the Graphite Canvas.
+        ActivateCanvasGradientTool,
+        /// Cancels the active Graphite Gradient gesture.
+        CancelCanvasGradient,
         /// Creates a new local Graphite GDD folder.
         NewGraphiteFolder,
         /// Creates a Graphite document with an embedded image at the origin.
@@ -167,6 +173,12 @@ pub(crate) fn init(cx: &mut App) {
         gpui::KeyBinding::new("n", ActivateCanvasFreehandTool, Some("GraphiteCanvas")),
         gpui::KeyBinding::new("f", ActivateCanvasFillTool, Some("GraphiteCanvas")),
         gpui::KeyBinding::new("escape", CancelCanvasFill, Some("GraphiteCanvasFill")),
+        gpui::KeyBinding::new("h", ActivateCanvasGradientTool, Some("GraphiteCanvas")),
+        gpui::KeyBinding::new(
+            "escape",
+            CancelCanvasGradient,
+            Some("GraphiteCanvasGradient"),
+        ),
         gpui::KeyBinding::new(
             if cfg!(target_os = "macos") {
                 "cmd-d"
@@ -1120,6 +1132,8 @@ struct SavedSceneCanvas {
     artwork_hit: Option<GddCanvasArtworkHit>,
     path_tool: Option<crate::tools::CanvasPathTool>,
     fill_armed: bool,
+    gradient_armed: bool,
+    gradient_drag: Option<SavedCanvasGradientDrag>,
     fill_press: Option<crate::tools::CanvasFillPress>,
     fill_colors: [graphite_core_types::Color; 2],
     fill_colors_form: Option<SavedFillColorsForm>,
@@ -1187,6 +1201,12 @@ impl SavedSceneBrushTarget {
             }
         }
     }
+}
+
+struct SavedCanvasGradientDrag {
+    gesture: graphics_core::formats::gdd::GddCanvasGradientGesture,
+    pane: gpui::Bounds<gpui::Pixels>,
+    handles: Option<Arc<CanvasOverlay>>,
 }
 
 struct SavedSceneFillOverlay {
@@ -1487,6 +1507,7 @@ impl SavedSceneCanvas {
         self.graph_overlay.is_none()
             && self.path_tool.is_none()
             && !self.fill_armed
+            && !self.gradient_armed
             && !self.brush_armed
             && !self.pick_armed
             && !self.move_armed
@@ -1609,6 +1630,8 @@ impl SavedSceneCanvas {
         self.path_tool = None;
         self.drawing_weight_form = None;
         self.fill_armed = false;
+        self.gradient_armed = false;
+        self.gradient_drag = None;
         self.fill_press = None;
         self.fill_colors_form = None;
     }
@@ -2801,6 +2824,7 @@ impl GraphiteDocumentItem {
                 item.cancel_scene_artboard_edit(window, cx);
                 item.cancel_transfer_curve_drag(cx);
                 item.cancel_scene_path_anchor(window, cx);
+                item.cancel_scene_gradient(cx);
                 if let Some(canvas) = &mut item.scene_canvas
                     && canvas.update_measurement_pointer(None)
                 {
@@ -2872,6 +2896,8 @@ impl GraphiteDocumentItem {
             artwork_hit: None,
             path_tool: None,
             fill_armed: false,
+            gradient_armed: false,
+            gradient_drag: None,
             fill_press: None,
             fill_colors: graphics_core::formats::gdd::DEFAULT_CANVAS_WORKING_COLORS,
             fill_colors_form: None,
@@ -3287,6 +3313,7 @@ impl GraphiteDocumentItem {
         canvas.revision = revision.clone();
         canvas.clear_fill_hover(Some(window), cx);
         canvas.target = target;
+        canvas.gradient_drag = None;
         canvas.artboards.clear();
         canvas.brush_targets.clear();
         canvas.snapping_document = None;
@@ -3526,6 +3553,7 @@ impl GraphiteDocumentItem {
             return;
         }
         drop(canvas.take_path_anchor_drag(Some(window), cx));
+        canvas.gradient_drag = None;
         canvas.pan = Some(SavedScenePan {
             start: event.position,
             original_camera: navigation,
@@ -4823,6 +4851,202 @@ impl GraphiteDocumentItem {
             (_, None) => form.error = Some("Enter a valid CSS color for Secondary.".into()),
         }
         cx.notify();
+    }
+
+    fn toggle_scene_gradient_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.scene_vector_document(cx).is_none() {
+            return false;
+        }
+        let activate = self
+            .scene_canvas
+            .as_ref()
+            .is_some_and(|canvas| !canvas.gradient_armed);
+        if !self.activate_scene_select_tool(window, cx) {
+            return false;
+        }
+        if let Some(canvas) = &mut self.scene_canvas {
+            canvas.gradient_armed = activate;
+        }
+        cx.notify();
+        true
+    }
+
+    fn start_scene_gradient(
+        &mut self,
+        instance: &Arc<()>,
+        pane: gpui::Bounds<gpui::Pixels>,
+        event: &gpui::MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(canvas) = self.scene_canvas.as_ref().filter(|canvas| {
+            canvas.gradient_armed
+                && Arc::ptr_eq(instance, &canvas.instance)
+                && pane.contains(&event.position)
+                && canvas.target == SavedSceneTarget::measure(pane.size, window.scale_factor())
+        }) else {
+            return false;
+        };
+        if let Some(target) = canvas.target
+            && let Some((archive, document)) = self.scene_vector_document(cx)
+        {
+            let pointer = CanvasPathMotion {
+                offset: DVec2::ZERO,
+                modifiers: event.modifiers,
+            }
+            .pointer_at(logical_vector(event.position - pane.origin));
+            let gesture = archive.begin_canvas_gradient(
+                document,
+                (target.logical_size(), target.scale),
+                pointer,
+                canvas.fill_colors,
+            );
+            let Some(canvas) = &mut self.scene_canvas else {
+                return false;
+            };
+            canvas.gradient_drag = None;
+            self.copy_feedback = None;
+            match gesture {
+                Ok(Some(gesture)) => {
+                    canvas.gradient_drag = Some(SavedCanvasGradientDrag {
+                        gesture,
+                        pane,
+                        handles: None,
+                    })
+                }
+                Ok(None) => {}
+                Err(error) => self.copy_feedback = Some((error.to_string().into(), Color::Error)),
+            }
+        }
+        self.focus_handle.focus(window, cx);
+        cx.stop_propagation();
+        cx.notify();
+        true
+    }
+
+    fn move_scene_gradient(
+        &mut self,
+        instance: &Arc<()>,
+        pane: gpui::Bounds<gpui::Pixels>,
+        event: &gpui::MouseMoveEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        const HANDLE_BUDGET: OverlayBudget = OverlayBudget {
+            paths: 512,
+            segments: 16_384,
+        };
+        let overlay_visibility = self.scene_canvas.as_ref().and_then(|canvas| {
+            canvas.target.zip(
+                canvas
+                    .overlay_visibility(self.model.read(cx))
+                    .filter(OverlaysVisibilitySettings::all),
+            )
+        });
+        let Some(canvas) = self
+            .scene_canvas
+            .as_mut()
+            .filter(|canvas| Arc::ptr_eq(instance, &canvas.instance))
+        else {
+            return false;
+        };
+        let Some(drag) = canvas
+            .gradient_drag
+            .as_mut()
+            .filter(|drag| drag.pane == pane)
+        else {
+            return false;
+        };
+        let pointer = CanvasPathMotion {
+            offset: DVec2::ZERO,
+            modifiers: event.modifiers,
+        }
+        .pointer_at(logical_vector(event.position - pane.origin));
+        if let Err(error) = drag.gesture.advance(pointer) {
+            canvas.gradient_drag = None;
+            self.copy_feedback = Some((error.to_string().into(), Color::Error));
+        } else {
+            let handles = overlay_visibility
+                .map(|(target, visibility)| -> anyhow::Result<_> {
+                    let context =
+                        source_overlay_context(target.logical_size(), target.scale, visibility)?;
+                    drag.gesture.render_handles(context.clone())?;
+                    let scene = context.take_scene();
+                    let overlay =
+                        CanvasOverlay::decode(scene.encoding(), target.scale, &HANDLE_BUDGET)?;
+                    Ok((!overlay.is_empty()).then(|| Arc::new(overlay)))
+                })
+                .transpose();
+            match handles {
+                Ok(handles) => drag.handles = handles.flatten(),
+                Err(error) => {
+                    drag.handles = None;
+                    log::debug!("Unable to draw the Graphite Gradient handles: {error:#}");
+                }
+            }
+        }
+        cx.notify();
+        cx.stop_propagation();
+        true
+    }
+
+    fn finish_scene_gradient(
+        &mut self,
+        instance: &Arc<()>,
+        pane: gpui::Bounds<gpui::Pixels>,
+        event: &gpui::MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(drag) = self
+            .scene_canvas
+            .as_mut()
+            .filter(|canvas| canvas.gradient_armed && Arc::ptr_eq(instance, &canvas.instance))
+            .and_then(|canvas| canvas.gradient_drag.take())
+        else {
+            return false;
+        };
+        if drag.pane == pane
+            && pane.contains(&event.position)
+            && let Some((archive, _)) = self.scene_vector_document(cx)
+        {
+            let pointer = CanvasPathMotion {
+                offset: DVec2::ZERO,
+                modifiers: event.modifiers,
+            }
+            .pointer_at(logical_vector(event.position - pane.origin));
+            let archive = archive.clone();
+            let revision = self.model.read(cx).revision.clone();
+            match drag.gesture.finish(pointer) {
+                Ok(Some(edit)) => self.stage_working_snapshot(
+                    revision,
+                    async move {
+                        archive
+                            .gradient_canvas_layer_in_copy(edit, ARCHIVE_BUDGET)
+                            .await
+                    },
+                    window,
+                    cx,
+                ),
+                Ok(None) => {}
+                Err(error) => self.copy_feedback = Some((error.to_string().into(), Color::Error)),
+            }
+        }
+        cx.stop_propagation();
+        cx.notify();
+        true
+    }
+
+    fn cancel_scene_gradient(&mut self, cx: &mut Context<Self>) -> bool {
+        if self
+            .scene_canvas
+            .as_mut()
+            .and_then(|canvas| canvas.gradient_drag.take())
+            .is_some()
+        {
+            cx.notify();
+            return true;
+        }
+        false
     }
 
     fn scene_fill_selection(&self, revision: &Arc<()>) -> Vec<GddGraphNode> {
@@ -7566,6 +7790,11 @@ impl GraphiteDocumentItem {
         let show_overlays = visibility
             .as_ref()
             .is_some_and(OverlaysVisibilitySettings::all);
+        let gradient_handles = canvas
+            .gradient_drag
+            .as_ref()
+            .filter(|_| show_overlays)
+            .and_then(|drag| drag.handles.clone());
         let fill_image = canvas
             .fill_hover
             .as_ref()
@@ -8125,6 +8354,7 @@ canvas.resize_armed = !canvas.resize_armed;
                         cx.listener(move |item, event, window, cx| {
                             if let Some(pane) = move_bounds.get() {
                                 if item.start_scene_fill(&move_instance, pane, event, window, cx)
+                                    || item.start_scene_gradient(&move_instance, pane, event, window, cx)
                                     || item.start_scene_path_anchor(&move_instance, pane, event, window, cx)
                                     || item.start_scene_brush(&move_instance, pane, event, window, cx)
                                 {
@@ -8296,6 +8526,11 @@ canvas.resize_armed = !canvas.resize_armed;
                                         }
                                     });
                                 }
+                                if let Some(handles) = gradient_handles {
+                                    window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                                        handles.paint(bounds.origin, window);
+                                    });
+                                }
                                 if let Some((points, selected, offset)) = path_markers {
                                     window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
                                         crate::tools::paint_canvas_path_anchors(
@@ -8364,6 +8599,14 @@ canvas.resize_armed = !canvas.resize_armed;
                                     .toggle_state(canvas.fill_armed)
                                     .on_click(cx.listener(|item, _, window, cx| {
                                         item.toggle_scene_fill_tool(window, cx);
+                                    }))),
+                        ))
+                        .when(can_edit_vector || canvas.gradient_armed, |controls| controls.child(
+                            div().debug_selector(|| "GRAPHITE-GDD-CANVAS-GRADIENT-TOOL".into())
+                                .child(Button::new("graphite-gdd-canvas-gradient-tool", "Gradient")
+                                    .toggle_state(canvas.gradient_armed)
+                                    .on_click(cx.listener(|item, _, window, cx| {
+                                        item.toggle_scene_gradient_tool(window, cx);
                                     }))),
                         ))
                         .when(canvas.fill_armed && canvas.fill_press.is_none(), |controls| controls.child(
@@ -8694,7 +8937,9 @@ canvas.resize_armed = !canvas.resize_armed;
         window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, window, cx| {
             if phase == gpui::DispatchPhase::Capture
                 && let Err(error) = move_item.update(cx, |item, cx| {
-                    if item.move_scene_path_anchor(&move_instance, pane, event, window, cx) {
+                    if item.move_scene_gradient(&move_instance, pane, event, cx)
+                        || item.move_scene_path_anchor(&move_instance, pane, event, window, cx)
+                    {
                         return;
                     }
                     if event.pressed_button == Some(gpui::MouseButton::Left) {
@@ -8771,7 +9016,8 @@ canvas.resize_armed = !canvas.resize_armed;
                         item.finish_captured_scene_pan(&release_instance, false, window, cx)
                     }
                     gpui::MouseButton::Left => {
-                        if item.finish_scene_fill(&release_instance, pane, event, window, cx)
+                        if item.finish_scene_gradient(&release_instance, pane, event, window, cx)
+                            || item.finish_scene_fill(&release_instance, pane, event, window, cx)
                             || item.finish_scene_path_anchor(
                                 &release_instance,
                                 pane,
@@ -8801,7 +9047,8 @@ canvas.resize_armed = !canvas.resize_armed;
                         .scene_canvas
                         .as_ref()
                         .is_some_and(|canvas| Arc::ptr_eq(&canvas.instance, &instance))
-                        && (item.cancel_scene_fill(cx)
+                        && (item.cancel_scene_gradient(cx)
+                            || item.cancel_scene_fill(cx)
                             || item.confirm_scene_spline(window, cx)
                             || item.cancel_scene_path_anchor(window, cx)
                             || item.cancel_scene_brush(window, cx)
@@ -16718,6 +16965,9 @@ impl Render for GraphiteDocumentItem {
                 Some(canvas) if canvas.path_tool.is_some() && canvas.graph_overlay.is_none() => {
                     "GraphiteGdd GraphiteCanvas GraphiteCanvasPathTool"
                 }
+                Some(canvas) if canvas.gradient_armed => {
+                    "GraphiteGdd GraphiteCanvas GraphiteCanvasGradient"
+                }
                 Some(canvas) if canvas.fill_armed => {
                     "GraphiteGdd GraphiteCanvas GraphiteCanvasFill"
                 }
@@ -16744,6 +16994,18 @@ impl Render for GraphiteDocumentItem {
                     {
                         let motion = drag.target.motion(drag.motion.offset, event.modifiers);
                         item.update_scene_path_motion(motion, window, cx);
+                    }
+                    if let Some(canvas) = item.scene_canvas.as_ref()
+                        && let Some(drag) = &canvas.gradient_drag
+                    {
+                        let instance = canvas.instance.clone();
+                        let pane = drag.pane;
+                        let event = gpui::MouseMoveEvent {
+                            position: window.mouse_position(),
+                            modifiers: event.modifiers,
+                            pressed_button: Some(gpui::MouseButton::Left),
+                        };
+                        item.move_scene_gradient(&instance, pane, &event, cx);
                     }
                     if let Some(canvas) = item.scene_canvas.as_ref()
                         && canvas.fill_armed
@@ -16809,6 +17071,24 @@ impl Render for GraphiteDocumentItem {
                     }
                 }),
             )
+            .on_action(
+                cx.listener(|item, _: &ActivateCanvasGradientTool, window, cx| {
+                    if item.focus_handle.is_focused(window)
+                        && item.toggle_scene_gradient_tool(window, cx)
+                    {
+                        cx.stop_propagation();
+                    } else {
+                        cx.propagate();
+                    }
+                }),
+            )
+            .on_action(cx.listener(|item, _: &CancelCanvasGradient, _, cx| {
+                if item.cancel_scene_gradient(cx) {
+                    cx.stop_propagation();
+                } else {
+                    cx.propagate();
+                }
+            }))
             .on_action(cx.listener(|item, _: &ActivateCanvasFillTool, window, cx| {
                 if item.focus_handle.is_focused(window) && item.toggle_scene_fill_tool(window, cx) {
                     cx.stop_propagation();
@@ -36136,6 +36416,252 @@ mod tests {
         assert_eq!(
             filesystem.load_bytes(&source).await.expect("original ZIP"),
             original
+        );
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_tool_006_2_workspace_draws_a_gradient_on_saved_vector_artwork(
+        cx: &mut TestAppContext,
+    ) {
+        use graphite_core_types::Color;
+        use graphite_document_graph_storage::NodeMetadataSource;
+        use graphite_editor::messages::{
+            portfolio::document::utility_types::network_interface::storage_metadata::StorageMetadataView,
+            tool::common_functionality::graph_modification_utils::get_fill_id,
+        };
+        use graphite_graph_craft::document::{NodeInput, value::TaggedValue};
+        use graphite_std::vector_nodes::fill;
+
+        let SavedVectorFixture {
+            original,
+            origin,
+            rectangle_to_artboard,
+            ..
+        } = saved_vector_fixture_with_full_path(None, None, false).await;
+        let (workspace, window) = native_workspace(cx).await;
+        window.simulate_resize(gpui::size(px(1400.), px(1050.)));
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let source = PathBuf::from("/project/gradient-vector.gdd.zip");
+        filesystem
+            .write(&source, &original)
+            .await
+            .expect("source ZIP");
+        let item = workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(source.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open Artboard")
+            .downcast::<GraphiteDocumentItem>()
+            .expect("Graphite document");
+        paint(window);
+        click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+        assert!(
+            window
+                .debug_bounds("GRAPHITE-GDD-CANVAS-GRADIENT-TOOL")
+                .is_none()
+        );
+        click(window, "GRAPHITE-GDD-CANVAS-BACK");
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+        click(window, "GRAPHITE-GDD-CANVAS-SELECT-TOOL");
+        window.simulate_keystrokes("h");
+        paint(window);
+        let pane = window
+            .debug_bounds("GRAPHITE-GDD-DOCUMENT-CANVAS")
+            .expect("Canvas");
+        let (target, navigation, mode, revision) = item.read_with(window, |item, cx| {
+            let canvas = item.scene_canvas.as_ref().expect("Canvas");
+            assert!(canvas.gradient_armed);
+            (
+                canvas.target.expect("viewport"),
+                canvas.navigation.expect("camera"),
+                item.canvas_render_mode.clone(),
+                item.model.read(cx).revision.clone(),
+            )
+        });
+        let center = origin + rectangle_to_artboard.transform_point2(DVec2::ZERO);
+        let document_to_pane = navigation.document_to_pane(target.logical_size());
+        let from = document_to_pane.transform_point2(center);
+        let to = document_to_pane.transform_point2(center + DVec2::new(18., 9.));
+        let point = |position: DVec2| {
+            pane.origin + gpui::point(px(position.x as f32), px(position.y as f32))
+        };
+        let inspect = |archive: &InspectedGddV1, document: &DocumentMessageHandler| {
+            let hit = archive
+                .hit_test_canvas_artwork(document, from)
+                .expect("saved rectangle");
+            let interface = &document.network_interface;
+            let storage = StorageMetadataView::new(interface);
+            let layer = document
+                .metadata()
+                .all_layers()
+                .find(|layer| {
+                    storage.storage_node_id(&[], layer.to_node()).as_ref()
+                        == hit.layer_path().last()
+                })
+                .expect("rectangle layer");
+            let fill = get_fill_id(layer, interface).expect("saved Fill identity");
+            let paint = interface
+                .document_node(&fill, &[])
+                .expect("saved Fill node");
+            (
+                storage.storage_node_id(&[], fill).expect("Fill ID"),
+                paint
+                    .input(fill::PaintInput)
+                    .and_then(NodeInput::as_value)
+                    .expect("paint value")
+                    .clone(),
+                paint
+                    .input(fill::TransformInput)
+                    .and_then(NodeInput::as_value)
+                    .expect("placement")
+                    .clone(),
+                document
+                    .metadata()
+                    .layer_vector_data
+                    .get(&layer)
+                    .expect("editable vector")
+                    .clone(),
+            )
+        };
+        let current = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, cx| {
+                inspect(
+                    item.model.read(cx).gdd_contents().expect("working GDD"),
+                    item.scene_canvas
+                        .as_ref()
+                        .expect("Canvas")
+                        .snapping_document
+                        .as_deref()
+                        .expect("rendered document"),
+                )
+            })
+        };
+        let baseline = current(window);
+        assert_eq!(baseline.1, TaggedValue::Color(Color::RED));
+        let drag = |window: &mut gpui::VisualTestContext| {
+            window.simulate_mouse_down(point(from), gpui::MouseButton::Left, Default::default());
+            paint(window);
+            window.simulate_mouse_move(
+                point(to),
+                Some(gpui::MouseButton::Left),
+                Default::default(),
+            );
+            window.run_until_parked();
+            paint(window);
+        };
+        drag(window);
+        item.read_with(window, |item, cx| {
+            assert!(
+                item.scene_canvas
+                    .as_ref()
+                    .expect("Canvas")
+                    .gradient_drag
+                    .as_ref()
+                    .expect("gradient drag")
+                    .handles
+                    .is_some()
+            );
+            assert!(Arc::ptr_eq(&item.model.read(cx).revision, &revision));
+            assert!(!item.is_dirty(cx));
+        });
+        window.simulate_keystrokes("escape");
+        window.simulate_mouse_up(point(to), gpui::MouseButton::Left, Default::default());
+        window.run_until_parked();
+        paint(window);
+        assert_eq!(current(window), baseline);
+        drag(window);
+        window.simulate_mouse_down(point(to), gpui::MouseButton::Right, Default::default());
+        window.simulate_mouse_up(point(to), gpui::MouseButton::Right, Default::default());
+        window.simulate_mouse_up(point(to), gpui::MouseButton::Left, Default::default());
+        window.run_until_parked();
+        paint(window);
+        assert_eq!(current(window), baseline);
+        drag(window);
+        window.deactivate_window();
+        item.read_with(window, |item, _| {
+            assert!(
+                item.scene_canvas
+                    .as_ref()
+                    .expect("Canvas")
+                    .gradient_drag
+                    .is_none()
+            );
+        });
+        item.update_in(window, |_, window, _| window.activate_window());
+        window.simulate_mouse_up(point(to), gpui::MouseButton::Left, Default::default());
+        window.run_until_parked();
+        paint(window);
+        assert_eq!(current(window), baseline);
+        drag(window);
+        window.simulate_mouse_down(point(to), gpui::MouseButton::Middle, Default::default());
+        item.read_with(window, |item, _| {
+            let canvas = item.scene_canvas.as_ref().expect("Canvas");
+            assert!(canvas.pan.is_some());
+            assert!(canvas.gradient_drag.is_none());
+        });
+        window.simulate_mouse_up(point(to), gpui::MouseButton::Left, Default::default());
+        window.simulate_mouse_up(point(to), gpui::MouseButton::Middle, Default::default());
+        window.run_until_parked();
+        paint(window);
+        assert_eq!(current(window), baseline);
+        drag(window);
+        window.simulate_mouse_up(point(to), gpui::MouseButton::Left, Default::default());
+        window.run_until_parked();
+        paint(window);
+        let painted = current(window);
+        let TaggedValue::GradientRamp(ramp) = &painted.1 else {
+            panic!("typed Gradient Ramp");
+        };
+        assert_eq!(ramp.stops.color, [Color::BLACK, Color::WHITE]);
+        let TaggedValue::DAffine2(transform) = painted.2 else {
+            panic!("typed Gradient placement");
+        };
+        assert!(
+            transform.is_finite()
+                && transform.inverse().is_finite()
+                && transform != DAffine2::IDENTITY
+        );
+        assert_eq!(painted.0, baseline.0);
+        assert_eq!(painted.3, baseline.3);
+        window.dispatch_action(editor::actions::Undo);
+        window.run_until_parked();
+        paint(window);
+        assert_eq!(current(window), baseline);
+        window.dispatch_action(editor::actions::Redo);
+        window.run_until_parked();
+        paint(window);
+        assert_eq!(current(window), painted);
+
+        click(window, "GRAPHITE-GDD-CANVAS-BACK");
+        click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+        let destination = PathBuf::from("/project/gradient-filled.gdd");
+        window.simulate_new_path_selection(|_| Some(destination.clone()));
+        window.run_until_parked();
+        let reopened = read_graphite_folder(filesystem.as_ref(), &destination)
+            .await
+            .expect("reopen filled gradient");
+        let output = reopened
+            .render_document_canvas(mode.target(target), Some(navigation.camera))
+            .await
+            .expect("render reopened gradient");
+        assert_eq!(
+            inspect(
+                &reopened,
+                output
+                    .snapping_document
+                    .as_deref()
+                    .expect("reopened Canvas")
+            ),
+            painted
+        );
+        assert_eq!(
+            filesystem.load_bytes(&source).await.expect("original ZIP"),
+            original.as_ref()
         );
     }
 
