@@ -65,12 +65,15 @@ use graphite_editor::{
         prelude::{
             ClipboardMessage, DeferMessage, DocumentId, DocumentMessage, FontsMessageHandler,
             GraphOperationMessage, InputPreprocessorMessageHandler, Message, MessageHandler,
-            PathToolMessage, PortfolioMessage, PreferencesMessageHandler, ToolMessage,
-            ViewportMessage, ViewportMessageHandler,
+            PathToolMessage, PenToolMessage, PortfolioMessage, PreferencesMessageHandler,
+            ToolMessage, ViewportMessage, ViewportMessageHandler,
         },
         tool::{
             common_functionality::{pivot::PivotGizmo, shape_editor::ShapeState},
-            tool_messages::path_tool::{PathOptionsUpdate, PathOverlayMode, PathTool},
+            tool_messages::{
+                path_tool::{PathOptionsUpdate, PathOverlayMode, PathTool},
+                pen_tool::PenTool,
+            },
             transform_layer::{
                 TransformLayerMessage, TransformLayerMessageHandler,
                 transform_layer_message_handler::TransformLayerMessageContext,
@@ -347,6 +350,8 @@ pub enum GddArchiveError {
     UnsupportedCanvasPathDuplicate,
     #[error("The source Graphite Path insertion could not be saved.")]
     UnsupportedCanvasPathInsertion,
+    #[error("Use an open endpoint on the selected Graphite Path to continue it with Pen.")]
+    UnsupportedCanvasPenExtension,
     #[error("The source Graphite Path tool could not initialize its native environment.")]
     SourcePathToolUnavailable,
     #[error("This Graphite Path point movement would produce invalid geometry.")]
@@ -964,6 +969,193 @@ impl GddCanvasPathHandleGesture {
     }
 }
 
+pub struct GddCanvasPenExtension {
+    snapshot: Arc<()>,
+    storage_id: StorageNodeId,
+    layer: LayerNodeIdentifier,
+    path: NodeId,
+    endpoint: PointId,
+    source_vector: Vector,
+    original_points: BTreeSet<PointId>,
+    original_segments: BTreeSet<SegmentId>,
+    inserted_points: BTreeSet<PointId>,
+    inserted_segments: BTreeSet<SegmentId>,
+    document: Box<DocumentMessageHandler>,
+    input: InputPreprocessorMessageHandler,
+    viewport: ViewportMessageHandler,
+    tool: PenTool,
+    shape: ShapeState,
+}
+
+impl GddCanvasPenExtension {
+    fn dispatch(
+        &mut self,
+        message: PenToolMessage,
+        pointer: GddCanvasPathPointer,
+    ) -> Result<(), GddArchiveError> {
+        if !pointer.position.is_finite() {
+            return Err(GddArchiveError::InvalidPathAnchorGeometry);
+        }
+        self.input.mouse.position = pointer.position;
+        self.input.keyboard = Default::default();
+        for (key, pressed) in [
+            (Key::Alt, pointer.alt),
+            (Key::Control, pointer.control),
+            (Key::Shift, pointer.shift),
+        ] {
+            if pressed {
+                self.input.keyboard.set(key as usize);
+            }
+        }
+        let mut pending = VecDeque::from([Message::Tool(ToolMessage::Pen(message))]);
+        let mut processed = 0;
+        while let Some(message) = pending.pop_front() {
+            processed += 1;
+            if processed > 128 {
+                return Err(GddArchiveError::UnsupportedCanvasPenExtension);
+            }
+            match message {
+                Message::Tool(ToolMessage::Pen(message)) => {
+                    pending.extend(dispatch_source_canvas_tool(
+                        &mut self.tool,
+                        &mut self.document,
+                        &self.input,
+                        &mut self.shape,
+                        &self.viewport,
+                        ToolMessage::Pen(message),
+                    )?);
+                }
+                Message::Portfolio(PortfolioMessage::Document(
+                    DocumentMessage::GraphOperation(operation),
+                )) => {
+                    self.apply_operation(operation)?;
+                }
+                Message::Defer(DeferMessage::AfterGraphRun { messages }) => {
+                    pending.extend(messages)
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_operation(&mut self, operation: GraphOperationMessage) -> Result<(), GddArchiveError> {
+        let GraphOperationMessage::Vector {
+            layer,
+            modification_type,
+        } = operation
+        else {
+            return Err(GddArchiveError::UnsupportedCanvasPenExtension);
+        };
+        if layer != self.layer {
+            return Err(GddArchiveError::UnsupportedCanvasPenExtension);
+        }
+        if matches!(
+            modification_type,
+            VectorModificationType::InsertPoint { .. }
+                | VectorModificationType::InsertSegment { .. }
+        ) && self.original_points.len()
+            + self.original_segments.len()
+            + self.inserted_points.len()
+            + self.inserted_segments.len()
+            >= MAX_PREVIEW_VALUES
+        {
+            return Err(GddArchiveError::GraphLayerPreviewBudget);
+        }
+        match modification_type {
+            VectorModificationType::InsertPoint { id, position }
+                if position.is_finite()
+                    && !self.original_points.contains(&id)
+                    && self.inserted_points.insert(id) => {}
+            VectorModificationType::InsertSegment {
+                id,
+                points,
+                handles,
+            } if points
+                .iter()
+                .all(|point| *point == self.endpoint || self.inserted_points.contains(point))
+                && handles
+                    .into_iter()
+                    .flatten()
+                    .all(|handle| handle.is_finite())
+                && !self.original_segments.contains(&id)
+                && self.inserted_segments.insert(id) => {}
+            VectorModificationType::SetPrimaryHandle {
+                segment,
+                relative_position,
+            }
+            | VectorModificationType::SetEndHandle {
+                segment,
+                relative_position,
+            } if relative_position.is_finite() && self.inserted_segments.contains(&segment) => {}
+            VectorModificationType::SetG1Continuous { handles, .. }
+                if handles
+                    .iter()
+                    .any(|handle| self.inserted_segments.contains(&handle.segment))
+                    && handles.iter().all(|handle| {
+                        self.inserted_segments.contains(&handle.segment)
+                            || self.original_segments.contains(&handle.segment)
+                    }) => {}
+            _ => return Err(GddArchiveError::UnsupportedCanvasPenExtension),
+        }
+        self.document
+            .network_interface
+            .vector_modify(&self.path, modification_type);
+        Ok(())
+    }
+
+    pub fn press(&mut self, pointer: GddCanvasPathPointer) -> Result<(), GddArchiveError> {
+        self.dispatch(
+            PenToolMessage::DragStart {
+                append_to_selected: Key::Shift,
+            },
+            pointer,
+        )
+    }
+
+    pub fn move_pointer(&mut self, pointer: GddCanvasPathPointer) -> Result<(), GddArchiveError> {
+        self.dispatch(
+            PenToolMessage::PointerMove {
+                snap_angle: Key::Shift,
+                break_handle: Key::Alt,
+                lock_angle: Key::Control,
+                colinear: Key::KeyC,
+                move_anchor_with_handles: Key::Space,
+            },
+            pointer,
+        )
+    }
+
+    pub fn release(&mut self, pointer: GddCanvasPathPointer) -> Result<(), GddArchiveError> {
+        self.dispatch(PenToolMessage::DragStop, pointer)
+    }
+
+    pub fn finish(
+        mut self,
+        pointer: GddCanvasPathPointer,
+    ) -> Result<Option<GddCanvasPathEdit>, GddArchiveError> {
+        self.dispatch(PenToolMessage::Confirm, pointer)?;
+        self.edit()
+    }
+
+    pub fn edit(&self) -> Result<Option<GddCanvasPathEdit>, GddArchiveError> {
+        if self.inserted_points.is_empty() || self.inserted_segments.is_empty() {
+            return Ok(None);
+        }
+        let input = path_handle_gesture_input(&self.document.network_interface, self.path)?;
+        Ok(Some(GddCanvasPathEdit {
+            snapshot: self.snapshot.clone(),
+            storage_id: self.storage_id,
+            source_vector: self.source_vector.clone(),
+            change: CanvasPathChange::Insert {
+                points: self.inserted_points.clone(),
+                segments: self.inserted_segments.clone(),
+            },
+            changes: CanvasPathChanges::Input(Box::new(input.clone())),
+        }))
+    }
+}
+
 pub struct GddCanvasPathTransformStart {
     pub operation: TransformType,
     pub pivot: ReferencePoint,
@@ -1227,6 +1419,30 @@ fn dispatch_source_path_tool(
     viewport: &ViewportMessageHandler,
     message: PathToolMessage,
 ) -> Result<VecDeque<Message>, GddArchiveError> {
+    dispatch_source_canvas_tool(
+        tool,
+        document,
+        input,
+        shape,
+        viewport,
+        ToolMessage::Path(message),
+    )
+}
+
+fn dispatch_source_canvas_tool<Handler>(
+    tool: &mut Handler,
+    document: &mut DocumentMessageHandler,
+    input: &InputPreprocessorMessageHandler,
+    shape: &mut ShapeState,
+    viewport: &ViewportMessageHandler,
+    message: ToolMessage,
+) -> Result<VecDeque<Message>, GddArchiveError>
+where
+    Handler: for<'context, 'borrow> MessageHandler<
+            ToolMessage,
+            &'borrow mut ToolActionMessageContext<'context>,
+        >,
+{
     let mut responses = VecDeque::new();
     let executor = source_path_tool_executor()?.lock().map_err(|_| {
         GddArchiveError::GraphLayerPreviewEvaluation(
@@ -1234,7 +1450,7 @@ fn dispatch_source_path_tool(
         )
     })?;
     tool.process_message(
-        ToolMessage::Path(message),
+        message,
         &mut responses,
         &mut ToolActionMessageContext {
             document,
@@ -7618,6 +7834,82 @@ impl InspectedGddV1 {
             },
             points: selection,
         })
+    }
+
+    pub fn start_canvas_pen_extension(
+        &self,
+        document: &DocumentMessageHandler,
+        selection: &GddCanvasArtworkHit,
+        viewport_size: DVec2,
+        viewport_scale: f64,
+        pointer: GddCanvasPathPointer,
+    ) -> Result<GddCanvasPenExtension, GddArchiveError> {
+        if !pointer.position.is_finite()
+            || !viewport_size.is_finite()
+            || viewport_size.min_element() <= 0.
+            || !viewport_scale.is_finite()
+            || viewport_scale <= 0.
+        {
+            return Err(GddArchiveError::InvalidPathAnchorGeometry);
+        }
+        let (layer, path) = self
+            .canvas_path_layer(document, selection)
+            .ok_or(GddArchiveError::UnsupportedCanvasPenExtension)?;
+        let anchor = self
+            .pick_canvas_path_anchor(document, selection, pointer.position)
+            .ok_or(GddArchiveError::UnsupportedCanvasPenExtension)?;
+        let vector = document
+            .network_interface
+            .compute_modified_vector(layer)
+            .ok_or(GddArchiveError::UnsupportedCanvasPenExtension)?;
+        if vector.connected_count(anchor.point) != 1 {
+            return Err(GddArchiveError::UnsupportedCanvasPenExtension);
+        }
+        let source_vector = document
+            .metadata()
+            .vector_modify
+            .get(&path)
+            .ok_or(GddArchiveError::UnsupportedCanvasPenExtension)?
+            .clone();
+        let mut document = detached_canvas_path_document(document)?;
+        document
+            .network_interface
+            .selected_nodes_mut(&[])
+            .ok_or(GddArchiveError::UnsupportedCanvasPenExtension)?
+            .0 = vec![layer.to_node()];
+        let mut shape = ShapeState::default();
+        shape.set_selected_layers(vec![layer]);
+        let mut viewport = ViewportMessageHandler::default();
+        viewport.process_message(
+            ViewportMessage::Update {
+                x: 0.,
+                y: 0.,
+                width: viewport_size.x,
+                height: viewport_size.y,
+                scale: viewport_scale,
+            },
+            &mut VecDeque::new(),
+            (),
+        );
+        let mut gesture = GddCanvasPenExtension {
+            snapshot: self.snapshot.clone(),
+            storage_id: anchor.storage_id,
+            layer,
+            path,
+            endpoint: anchor.point,
+            source_vector,
+            original_points: vector.point_domain.ids().iter().copied().collect(),
+            original_segments: vector.segment_domain.ids().iter().copied().collect(),
+            inserted_points: BTreeSet::new(),
+            inserted_segments: BTreeSet::new(),
+            document,
+            input: InputPreprocessorMessageHandler::default(),
+            viewport,
+            tool: PenTool::default(),
+            shape,
+        };
+        gesture.press(pointer)?;
+        Ok(gesture)
     }
 
     pub fn start_canvas_path_transform(
