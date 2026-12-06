@@ -22,27 +22,28 @@ use graphics_core::evaluate::{
 };
 use graphics_core::formats::{
     gdd::{
-        ArchiveFormat, DEFAULT_DRAWING_SHAPE_SIDES, DRAWING_ARROW_DIMENSION_RANGE,
-        DRAWING_SHAPE_SIDES, GddArchiveBudget, GddArchiveError, GddArtboardCanvasLayer,
-        GddArtboardCanvasPick, GddArtboardGeometry, GddArtworkFill, GddArtworkFont,
-        GddArtworkTextLayout, GddCanvasArrowDimensions, GddCanvasArtworkHit, GddCanvasArtworkNudge,
-        GddCanvasArtworkTransform, GddCanvasBrushTarget, GddCanvasDrawingEdit,
-        GddCanvasDrawingGesture, GddCanvasDrawingSettings, GddCanvasDrawingTool,
-        GddCanvasDrawnLayer, GddCanvasPathAnchor, GddCanvasPathDeleteMode, GddCanvasPathEdit,
-        GddCanvasPathHandle, GddCanvasPathHandleEdit, GddCanvasPathHandleModifiers,
-        GddCanvasPathPointer, GddCanvasPathTransformStart, GddCanvasRenderTarget, GddCanvasShape,
-        GddCanvasShapePaint, GddCanvasToolReadyStatus, GddCanvasWorkingColorAction,
-        GddCombineVec2Input, GddDocumentCanvasOutput, GddEllipseAxis, GddExportContent,
-        GddGraphGeometry, GddGraphInputPort, GddGraphInspection, GddGraphLayerPreview,
-        GddGraphNetwork, GddGraphNode, GddGraphPortSource, GddHistoryDirection,
-        GddLayerBlendingChange, GddLayerGrouping, GddLayerOpacityKind, GddLayerOrder,
-        GddNoisePatternChoice, GddNumericGraphEvaluator, GddNumericImportKind, GddNumericValue,
-        GddPinnedNodeMove, GddRasterAdjustmentInput, GddRasterAdjustmentValue, GddRecoverySource,
-        GddRectangleCornerChange, GddRectangleCorners, GddRootLayer, GddRootLayerChange,
-        GddSavedView, GddShapeParameter, GddSplitVec2Input, ImportOrExport, InspectedGddV1,
-        StorageNodeId, adjacent_drawing_shape_side_count, canvas_tool_ready_status,
-        change_canvas_working_colors, create_gdd_folder, create_gdd_folder_from_image,
-        inspect_gdd_folder_files, open_gdd_archive,
+        ArchiveFormat, DEFAULT_DRAWING_SHAPE_SIDES, DEFAULT_DRAWING_SPIRAL_TURNS,
+        DRAWING_ARROW_DIMENSION_RANGE, DRAWING_SHAPE_SIDES, DRAWING_SPIRAL_TURNS, GddArchiveBudget,
+        GddArchiveError, GddArtboardCanvasLayer, GddArtboardCanvasPick, GddArtboardGeometry,
+        GddArtworkFill, GddArtworkFont, GddArtworkTextLayout, GddCanvasArrowDimensions,
+        GddCanvasArtworkHit, GddCanvasArtworkNudge, GddCanvasArtworkTransform,
+        GddCanvasBrushTarget, GddCanvasDrawingEdit, GddCanvasDrawingGesture,
+        GddCanvasDrawingSettings, GddCanvasDrawingTool, GddCanvasDrawnLayer, GddCanvasPathAnchor,
+        GddCanvasPathDeleteMode, GddCanvasPathEdit, GddCanvasPathHandle, GddCanvasPathHandleEdit,
+        GddCanvasPathHandleModifiers, GddCanvasPathPointer, GddCanvasPathTransformStart,
+        GddCanvasRenderTarget, GddCanvasShape, GddCanvasShapePaint, GddCanvasToolReadyStatus,
+        GddCanvasWorkingColorAction, GddCombineVec2Input, GddDocumentCanvasOutput, GddEllipseAxis,
+        GddExportContent, GddGraphGeometry, GddGraphInputPort, GddGraphInspection,
+        GddGraphLayerPreview, GddGraphNetwork, GddGraphNode, GddGraphPortSource,
+        GddHistoryDirection, GddLayerBlendingChange, GddLayerGrouping, GddLayerOpacityKind,
+        GddLayerOrder, GddNoisePatternChoice, GddNumericGraphEvaluator, GddNumericImportKind,
+        GddNumericValue, GddPinnedNodeMove, GddRasterAdjustmentInput, GddRasterAdjustmentValue,
+        GddRecoverySource, GddRectangleCornerChange, GddRectangleCorners, GddRootLayer,
+        GddRootLayerChange, GddSavedView, GddShapeParameter, GddSplitVec2Input, ImportOrExport,
+        InspectedGddV1, StorageNodeId, adjacent_drawing_shape_side_count,
+        adjacent_drawing_spiral_turns, canvas_tool_ready_status, change_canvas_working_colors,
+        create_gdd_folder, create_gdd_folder_from_image, inspect_gdd_folder_files,
+        open_gdd_archive,
     },
     legacy::{LegacyDocumentSchema, PreservedLegacyDocument, inspect_legacy_document},
 };
@@ -1059,6 +1060,7 @@ pub(crate) struct GraphiteDocumentItem {
     canvas_shape_sides: Option<u32>,
     canvas_arc_type: ShapeArcType,
     canvas_arrow_dimensions: GddCanvasArrowDimensions,
+    canvas_spiral_turns: f64,
     canvas_shape_paint: HashMap<GddCanvasShape, GddCanvasShapePaint>,
     canvas_render_mode: SavedSceneRenderMode,
     canvas_graph_fade: f64,
@@ -1244,13 +1246,15 @@ enum DrawingOption {
     StrokeWeight,
     ShapeSides,
     ArrowDimension(ArrowDrawingDimension),
+    SpiralTurns,
 }
 
 impl DrawingOption {
     fn applies_to(self, tool: GddCanvasDrawingTool) -> bool {
         match (self, tool) {
             (Self::StrokeWeight, GddCanvasDrawingTool::Freehand | GddCanvasDrawingTool::Spline)
-            | (Self::ArrowDimension(_), GddCanvasDrawingTool::Shape(GddCanvasShape::Arrow)) => true,
+            | (Self::ArrowDimension(_), GddCanvasDrawingTool::Shape(GddCanvasShape::Arrow))
+            | (Self::SpiralTurns, GddCanvasDrawingTool::Shape(GddCanvasShape::Spiral)) => true,
             (Self::ShapeSides, GddCanvasDrawingTool::Shape(shape)) => shape.has_side_count(),
             _ => false,
         }
@@ -1613,7 +1617,8 @@ impl SavedSceneCanvas {
             .filter(|tool| match tool {
                 GddCanvasDrawingTool::Freehand | GddCanvasDrawingTool::Spline => true,
                 GddCanvasDrawingTool::Shape(shape) => {
-                    shape.has_side_count() || *shape == GddCanvasShape::Arrow
+                    shape.has_side_count()
+                        || matches!(*shape, GddCanvasShape::Arrow | GddCanvasShape::Spiral)
                 }
                 GddCanvasDrawingTool::Pen => false,
             })
@@ -2977,6 +2982,7 @@ impl GraphiteDocumentItem {
             canvas_shape_sides: None,
             canvas_arc_type: ShapeArcType::Open,
             canvas_arrow_dimensions: GddCanvasArrowDimensions::default(),
+            canvas_spiral_turns: DEFAULT_DRAWING_SPIRAL_TURNS,
             canvas_shape_paint: HashMap::new(),
             canvas_render_mode: SavedSceneRenderMode::default(),
             canvas_graph_fade: 80.,
@@ -6187,10 +6193,24 @@ impl GraphiteDocumentItem {
         }
         let Some(tool) = self.scene_canvas.as_ref()
             .and_then(|canvas| canvas.path_tool.as_ref())
-            .filter(|tool| matches!(tool.drawing_tool, Some(GddCanvasDrawingTool::Shape(shape)) if shape.has_side_count()))
+            .filter(|tool| matches!(tool.drawing_tool, Some(GddCanvasDrawingTool::Shape(shape)) if shape.has_side_count() || shape == GddCanvasShape::Spiral))
         else {
             return false;
         };
+        if tool.drawing_tool == Some(GddCanvasDrawingTool::Shape(GddCanvasShape::Spiral)) {
+            let draft = if let Some(drag) = &tool.drag {
+                let CanvasPathTarget::Drawing(gesture) = &drag.target else {
+                    return false;
+                };
+                let Some(turns) = gesture.spiral_turns() else {
+                    return false;
+                };
+                Some((drag.motion, turns))
+            } else {
+                None
+            };
+            return self.adjust_scene_spiral_turns(draft, increase, window, cx);
+        }
         let draft = if let Some(drag) = &tool.drag {
             let CanvasPathTarget::Drawing(gesture) = &drag.target else {
                 return false;
@@ -6239,6 +6259,48 @@ impl GraphiteDocumentItem {
         true
     }
 
+    fn adjust_scene_spiral_turns(
+        &mut self,
+        draft: Option<(CanvasPathMotion, f64)>,
+        increase: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let current = draft.map_or(self.canvas_spiral_turns, |(_, turns)| turns);
+        let Some(next) = adjacent_drawing_spiral_turns(current, increase) else {
+            self.copy_feedback = Some((
+                GddArchiveError::InvalidDrawingSpiralTurns
+                    .to_string()
+                    .into(),
+                Color::Error,
+            ));
+            cx.notify();
+            return true;
+        };
+        if current == next {
+            return true;
+        }
+        if let Some((motion, _)) = draft {
+            let mut applied = false;
+            let handled = self.step_scene_click_drawing(
+                motion,
+                |gesture, pointer| {
+                    gesture.change_spiral_turns(increase, pointer)?;
+                    applied = true;
+                    Ok(())
+                },
+                window,
+                cx,
+            );
+            if !handled || !applied {
+                return handled;
+            }
+        }
+        self.canvas_spiral_turns = next;
+        cx.notify();
+        true
+    }
+
     fn toggle_scene_drawing_option(
         &mut self,
         option: DrawingOption,
@@ -6278,6 +6340,7 @@ impl GraphiteDocumentItem {
                 DrawingOption::ArrowDimension(dimension) => dimension
                     .field(&mut self.canvas_arrow_dimensions)
                     .to_string(),
+                DrawingOption::SpiralTurns => self.canvas_spiral_turns.to_string(),
             };
             let input = cx.new(|cx| {
                 let mut editor = Editor::single_line(window, cx);
@@ -6343,6 +6406,10 @@ impl GraphiteDocumentItem {
                     .map(|value| *dimension.field(&mut self.canvas_arrow_dimensions) = value)
                     .ok_or(GddArchiveError::InvalidDrawingArrowDimension)
             }
+            DrawingOption::SpiralTurns => graphite_core_types::misc::parse_f64(text.trim())
+                .filter(|value| DRAWING_SPIRAL_TURNS.contains(value))
+                .map(|turns| self.canvas_spiral_turns = turns)
+                .ok_or(GddArchiveError::InvalidDrawingSpiralTurns),
         };
         match result {
             Ok(()) => {
@@ -6425,6 +6492,8 @@ impl GraphiteDocumentItem {
                 arc_type: matches!(drawing_tool, GddCanvasDrawingTool::Shape(GddCanvasShape::Arc)).then_some(self.canvas_arc_type),
                 arrow_dimensions: matches!(drawing_tool, GddCanvasDrawingTool::Shape(GddCanvasShape::Arrow))
                     .then_some(self.canvas_arrow_dimensions),
+                spiral_turns: matches!(drawing_tool, GddCanvasDrawingTool::Shape(GddCanvasShape::Spiral))
+                    .then_some(self.canvas_spiral_turns),
             },
             pointer,
         );
@@ -9373,6 +9442,11 @@ impl GraphiteDocumentItem {
                 "Shape side count",
                 "GRAPHITE-GDD-DRAWING-SIDES-INPUT",
             ),
+            DrawingOption::SpiralTurns => (
+                "Turns",
+                "Spiral turns",
+                "GRAPHITE-GDD-DRAWING-SPIRAL-TURNS-INPUT",
+            ),
             DrawingOption::StrokeWeight => (
                 "Stroke weight",
                 "Stroke weight in pixels",
@@ -9444,9 +9518,13 @@ impl GraphiteDocumentItem {
                             ))
                             .child(form.input.clone()),
                     )
-                    .when(option != DrawingOption::ShapeSides, |row| {
-                        row.child(Label::new("px").size(LabelSize::Small))
-                    }),
+                    .when(
+                        matches!(
+                            option,
+                            DrawingOption::StrokeWeight | DrawingOption::ArrowDimension(_)
+                        ),
+                        |row| row.child(Label::new("px").size(LabelSize::Small)),
+                    ),
             )
             .child(
                 Button::new("graphite-drawing-weight-apply", "Apply").on_click(cx.listener(
@@ -10479,6 +10557,17 @@ canvas.resize_armed = !canvas.resize_armed;
                                         item.toggle_scene_drawing_option(DrawingOption::ShapeSides, window, cx);
                                     }))),
                         ))
+                        .when(active_shape == Some(GddCanvasShape::Spiral), |controls| {
+                            controls.child(
+                                div().occlude().debug_selector(|| "GRAPHITE-GDD-SPIRAL-TURNS".into()).child(
+                                    Button::new("graphite-drawing-spiral-turns", "Turns")
+                                        .toggle_state(canvas.drawing_option_form.as_ref().is_some_and(|form| form.option == DrawingOption::SpiralTurns))
+                                        .on_click(cx.listener(|item, _, window, cx| {
+                                            item.toggle_scene_drawing_option(DrawingOption::SpiralTurns, window, cx);
+                                        })),
+                                ),
+                            )
+                        })
                         .when(active_shape == Some(GddCanvasShape::Arrow), |controls| {
                             controls.children([
                                 (ArrowDrawingDimension::ShaftWidth, "GRAPHITE-GDD-ARROW-SHAFT", "Shaft"),
@@ -19216,6 +19305,7 @@ impl Item for GraphiteDocumentItem {
             item.canvas_graph_fade = self.canvas_graph_fade;
             item.canvas_shape_mode = self.canvas_shape_mode;
             item.canvas_shape_sides = self.canvas_shape_sides;
+            item.canvas_spiral_turns = self.canvas_spiral_turns;
             item.canvas_shape_paint = self.canvas_shape_paint.clone();
             item
         })))
@@ -38569,6 +38659,7 @@ mod tests {
         sides: Option<ShapeSidesFixture>,
         arc_type: Option<ShapeArcType>,
         arrow_dimensions: Option<GddCanvasArrowDimensions>,
+        spiral_turns: bool,
     }
 
     enum ShapeSidesFixture {
@@ -38660,6 +38751,22 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         check_workspace_draws_editable_shape(cx, GddCanvasShape::Grid).await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_r13_7_workspace_sets_spiral_turns_and_updates_the_live_draft(
+        cx: &mut TestAppContext,
+    ) {
+        check_workspace_draws_shape(
+            cx,
+            GddCanvasShape::Spiral,
+            ShapeDrawingFixture {
+                spiral_turns: true,
+                ..Default::default()
+            },
+        )
+        .await;
     }
 
     #[gpui::test]
@@ -38768,6 +38875,7 @@ mod tests {
             sides: shape_sides,
             arc_type,
             arrow_dimensions,
+            spiral_turns,
         }: ShapeDrawingFixture,
     ) {
         use graphite_core_types::{Color, NodeParameter};
@@ -39018,6 +39126,49 @@ mod tests {
             );
             assert_unchanged(window);
         }
+        if spiral_turns {
+            let apply = |window: &mut gpui::VisualTestContext, value: &str| {
+                click(window, "GRAPHITE-GDD-DRAWING-SPIRAL-TURNS-INPUT");
+                window.dispatch_action(editor::actions::SelectAll);
+                window.simulate_input(value);
+                window.simulate_keystrokes("enter");
+                paint(window);
+            };
+            let turns = |window: &gpui::VisualTestContext| {
+                item.read_with(window, |item, _| item.canvas_spiral_turns)
+            };
+            click(window, "GRAPHITE-GDD-SPIRAL-TURNS");
+            for invalid in ["0.25", "1000"] {
+                apply(window, invalid);
+                assert_eq!(turns(window), DEFAULT_DRAWING_SPIRAL_TURNS);
+                item.read_with(window, |item, _| {
+                    let form = item
+                        .scene_canvas
+                        .as_ref()
+                        .and_then(|canvas| canvas.drawing_option_form.as_ref())
+                        .expect("active Spiral input");
+                    assert!(form.error.is_some());
+                });
+            }
+            apply(window, "0.5");
+            assert_eq!(turns(window), 0.5);
+            window.simulate_keystrokes("[ [");
+            assert_eq!(turns(window), 1.);
+            window.simulate_keystrokes("] ]");
+            assert_eq!(turns(window), 3.);
+            click(window, "GRAPHITE-GDD-SPIRAL-TURNS");
+            apply(window, "6.5");
+            window.simulate_keystrokes("]");
+            assert_eq!(turns(window), 7.5);
+            window.simulate_keystrokes("m");
+            paint(window);
+            assert!(window.debug_bounds("GRAPHITE-GDD-SPIRAL-TURNS").is_none());
+            window.simulate_keystrokes("y");
+            paint(window);
+            assert!(window.debug_bounds("GRAPHITE-GDD-SPIRAL-TURNS").is_some());
+            assert_eq!(turns(window), 7.5);
+            assert_unchanged(window);
+        }
         if let Some(ShapeSidesFixture::Control(sides)) = shape_sides {
             click(window, "GRAPHITE-GDD-CANVAS-DRAWING-SIDES");
             let enter_sides = |window: &mut gpui::VisualTestContext, value: &str| {
@@ -39165,8 +39316,60 @@ mod tests {
             });
             assert_unchanged(window);
         }
+        if spiral_turns {
+            let original_preview = item.read_with(window, |item, _| {
+                let drag = item
+                    .scene_canvas
+                    .as_ref()
+                    .and_then(|canvas| canvas.path_tool.as_ref())
+                    .and_then(|tool| tool.drag.as_ref())
+                    .expect("live Spiral draft");
+                let CanvasPathTarget::Drawing(gesture) = &drag.target else {
+                    panic!("source Spiral gesture");
+                };
+                assert_eq!(gesture.spiral_turns(), Some(7.5));
+                drag.preview
+                    .as_ref()
+                    .expect("original Spiral preview")
+                    .image
+                    .clone()
+            });
+            for (key, expected) in [("]", 8.5), ("]", 9.5), ("[", 8.5)] {
+                window.simulate_keystrokes(key);
+                window.run_until_parked();
+                paint(window);
+                item.read_with(window, |item, _| {
+                    let drag = item
+                        .scene_canvas
+                        .as_ref()
+                        .and_then(|canvas| canvas.path_tool.as_ref())
+                        .and_then(|tool| tool.drag.as_ref())
+                        .expect("updated Spiral draft");
+                    let CanvasPathTarget::Drawing(gesture) = &drag.target else {
+                        panic!("source Spiral gesture");
+                    };
+                    assert!(
+                        !drag.gesture_failed,
+                        "Spiral {key}: {:?}",
+                        drag.preview_error
+                    );
+                    assert_eq!(gesture.spiral_turns(), Some(expected), "Spiral {key}");
+                    assert_eq!(item.canvas_spiral_turns, expected);
+                    assert!(!Arc::ptr_eq(
+                        &drag.preview.as_ref().expect("updated Spiral preview").image,
+                        &original_preview
+                    ));
+                });
+            }
+            assert_unchanged(window);
+        }
         release(window, finish);
 
+        let expected_spiral_turns = if spiral_turns {
+            8.5
+        } else {
+            DEFAULT_DRAWING_SPIRAL_TURNS
+        };
         let delta = finish - start;
         let shape_origin = match shape {
             GddCanvasShape::Circle => start + delta.signum() * delta.abs().max_element() / 2.,
@@ -39180,7 +39383,9 @@ mod tests {
             GddCanvasShape::Arc if arc_type == Some(ArcType::PieSlice) => {
                 shape_origin - DVec2::new(delta.x.abs() / 4., 0.)
             }
-            GddCanvasShape::Spiral => start + DVec2::new(delta.length() / 5., 0.),
+            GddCanvasShape::Spiral => {
+                start + DVec2::new(delta.length() / expected_spiral_turns, 0.)
+            }
             GddCanvasShape::Grid => start + delta * (4. / 9.),
             GddCanvasShape::Line | GddCanvasShape::Arrow => start.midpoint(finish),
             _ => shape_origin,
@@ -39247,7 +39452,7 @@ mod tests {
                 GddCanvasShape::Spiral => (
                     get_spiral_id(layer, interface),
                     vec![
-                        (spiral::TurnsInput::INDEX, 5.),
+                        (spiral::TurnsInput::INDEX, expected_spiral_turns),
                         (spiral::StartAngleInput::INDEX, 0.),
                         (spiral::InnerRadiusInput::INDEX, 0.),
                         (
@@ -39373,8 +39578,9 @@ mod tests {
                     .layer_vector_data
                     .get(&layer)
                     .expect("evaluated spiral");
-                assert_eq!(vector.point_domain.ids().len(), 21);
-                assert_eq!(vector.segment_domain.ids().len(), 20);
+                let segments = if spiral_turns { 34 } else { 20 };
+                assert_eq!(vector.point_domain.ids().len(), segments + 1);
+                assert_eq!(vector.segment_domain.ids().len(), segments);
             }
             if shape == GddCanvasShape::Grid {
                 assert_eq!(

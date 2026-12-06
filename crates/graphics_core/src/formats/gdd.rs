@@ -402,6 +402,8 @@ pub enum GddArchiveError {
     InvalidDrawingShapeSides,
     #[error("Enter a dimension between 0.1 and 1000 pixels")]
     InvalidDrawingArrowDimension,
+    #[error("Enter at least half a Spiral turn within the Canvas work limit")]
+    InvalidDrawingSpiralTurns,
     #[error("The source Graphite Path tool could not initialize its native environment.")]
     SourcePathToolUnavailable,
     #[error("This Graphite Path point movement would produce invalid geometry.")]
@@ -1538,9 +1540,27 @@ pub struct GddCanvasDrawingSettings {
     pub shape_sides: Option<u32>,
     pub arc_type: Option<ArcType>,
     pub arrow_dimensions: Option<GddCanvasArrowDimensions>,
+    pub spiral_turns: Option<f64>,
 }
 
 pub const DEFAULT_DRAWING_SHAPE_SIDES: u32 = 5;
+pub const DEFAULT_DRAWING_SPIRAL_TURNS: f64 = 5.;
+// The drawing profile uses 90° segments. Leave room for the last anchor and
+// one extra iteration when the source's floating-point stepping rounds down.
+pub const DRAWING_SPIRAL_TURNS: std::ops::RangeInclusive<f64> =
+    0.5..=((MAX_PREVIEW_VALUES - 2) as f64 / 4.);
+
+pub fn adjacent_drawing_spiral_turns(turns: f64, increase: bool) -> Option<f64> {
+    if !DRAWING_SPIRAL_TURNS.contains(&turns) {
+        return None;
+    }
+    let next = if increase {
+        turns + 1.
+    } else {
+        (turns - 1.).max(1.)
+    };
+    DRAWING_SPIRAL_TURNS.contains(&next).then_some(next)
+}
 pub const DRAWING_SHAPE_SIDES: std::ops::RangeInclusive<u32> = 3..=1000;
 const SAVED_POLYGON_SIDES: std::ops::RangeInclusive<i64> = 3..=MAX_PREVIEW_VALUES as i64;
 const SAVED_STAR_SIDES: std::ops::RangeInclusive<i64> = 2..=*DRAWING_SHAPE_SIDES.end() as i64;
@@ -1615,7 +1635,7 @@ impl GddCanvasShape {
                 match shape {
                     Self::Polygon | Self::Star => valid_saved_ellipse_radius(*value),
                     Self::Circle | Self::Arc => *value >= 0. && valid_saved_ellipse_radius(*value),
-                    Self::Spiral => *value == 0. || valid_saved_default_spiral_radius(*value),
+                    Self::Spiral => *value == 0. || valid_saved_spiral_radius(*value),
                     Self::Rectangle | Self::Ellipse => value.is_finite() && *value >= 0.,
                     Self::Grid | Self::Arrow | Self::Line => false,
                 }
@@ -1834,6 +1854,49 @@ impl GddCanvasDrawingGesture {
         Ok(())
     }
 
+    pub fn spiral_turns(&self) -> Option<f64> {
+        if !matches!(
+            &self.tool,
+            SourceCanvasDrawingTool::Shape(GddCanvasShape::Spiral, _)
+        ) {
+            return None;
+        }
+        let (_, generator) = self.layer?;
+        let node = self
+            .document
+            .network_interface
+            .document_node(&generator, &[])?;
+        let TaggedValue::Number(turns) = node.input(spiral::TurnsInput)?.as_value()? else {
+            return None;
+        };
+        Some(*turns)
+    }
+
+    pub fn change_spiral_turns(
+        &mut self,
+        increase: bool,
+        pointer: GddCanvasPathPointer,
+    ) -> Result<(), GddArchiveError> {
+        let current = self
+            .spiral_turns()
+            .ok_or(GddArchiveError::UnsupportedCanvasDrawingGesture)?;
+        let expected = adjacent_drawing_spiral_turns(current, increase)
+            .ok_or(GddArchiveError::InvalidDrawingSpiralTurns)?;
+        if expected == current {
+            return Ok(());
+        }
+        let message = if increase {
+            ShapeToolMessage::IncreaseSides
+        } else {
+            ShapeToolMessage::DecreaseSides
+        };
+        self.dispatch(ToolMessage::Shape(message), pointer)?;
+        if self.spiral_turns() != Some(expected) {
+            return Err(GddArchiveError::IncompleteGraphNodeEdit);
+        }
+        Ok(())
+    }
+
     fn apply_shape_input(
         &mut self,
         connector: InputConnector,
@@ -1853,6 +1916,8 @@ impl GddCanvasDrawingGesture {
         let valid_input = if shape.sides_input() == Some(input_index) {
             matches!(input.as_value(), Some(TaggedValue::Integer(sides))
                 if u32::try_from(*sides).is_ok_and(|sides| DRAWING_SHAPE_SIDES.contains(&sides)))
+        } else if *shape == GddCanvasShape::Spiral && input_index == spiral::TurnsInput::INDEX {
+            matches!(input.as_value(), Some(TaggedValue::Number(turns)) if DRAWING_SPIRAL_TURNS.contains(turns))
         } else {
             shape.input_indices().contains(&input_index)
                 && input
@@ -9903,6 +9968,7 @@ impl InspectedGddV1 {
             shape_sides,
             arc_type,
             arrow_dimensions,
+            spiral_turns,
         }: GddCanvasDrawingSettings,
         pointer: GddCanvasPathPointer,
     ) -> Result<GddCanvasDrawingGesture, GddArchiveError> {
@@ -10063,8 +10129,17 @@ impl InspectedGddV1 {
             }) {
                 return Err(GddArchiveError::InvalidDrawingArrowDimension);
             }
+            if spiral_turns.is_some_and(|turns| {
+                *shape != GddCanvasShape::Spiral || !DRAWING_SPIRAL_TURNS.contains(&turns)
+            }) {
+                return Err(GddArchiveError::InvalidDrawingSpiralTurns);
+            }
             let options = [
+                // SetShape selects the drawing mode, but its draft shortcuts read the toolbar mode.
+                (*shape == GddCanvasShape::Spiral)
+                    .then_some(ShapeOptionsUpdate::ShapeType(ShapeType::Spiral)),
                 shape_sides.map(ShapeOptionsUpdate::Vertices),
+                spiral_turns.map(ShapeOptionsUpdate::Turns),
                 arrow_dimensions
                     .map(|dimensions| ShapeOptionsUpdate::ArrowShaftWidth(dimensions.shaft_width)),
                 arrow_dimensions
@@ -18574,7 +18649,7 @@ fn valid_saved_grid_spacing(spacing: DVec2) -> bool {
     spacing.cmpge(DVec2::ZERO).all() && (spacing * MAX_PREVIEW_VALUES as f64).is_finite()
 }
 
-fn valid_saved_default_spiral_radius(radius: f64) -> bool {
+fn valid_saved_spiral_radius(radius: f64) -> bool {
     // The Archimedean path uses squared radii in its arc-length integral. With a
     // zero inner radius, requiring normal growth also keeps its denominator nonzero.
     radius > 0. && (radius * 2.).powi(2).is_normal()
@@ -20745,7 +20820,6 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
                     spiral::SpiralTypeInput::INDEX,
                     TaggedValue::SpiralType(SpiralType::Archimedean),
                 ),
-                (spiral::TurnsInput::INDEX, TaggedValue::Number(5.)),
                 (spiral::StartAngleInput::INDEX, TaggedValue::Number(0.)),
                 (spiral::InnerRadiusInput::INDEX, TaggedValue::Number(0.)),
                 (
@@ -20753,7 +20827,7 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
                     TaggedValue::Number(90.),
                 ),
             ];
-            let mut replacements = Vec::with_capacity(expected.len() + 1);
+            let mut replacements = Vec::with_capacity(expected.len() + 2);
             for (index, value) in expected {
                 let input = node.inputs.get(index)?;
                 if input.as_value() != Some(&value) {
@@ -20761,9 +20835,15 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
                 }
                 replacements.push((index, input));
             }
+            let turns = node.input(spiral::TurnsInput)?;
+            if !matches!(turns.as_value(), Some(TaggedValue::Number(value)) if DRAWING_SPIRAL_TURNS.contains(value))
+            {
+                return None;
+            }
+            replacements.push((spiral::TurnsInput::INDEX, turns));
             let outer_radius = node.input(spiral::OuterRadiusInput)?;
             if !matches!(outer_radius.as_value(), Some(TaggedValue::Number(radius))
-                if valid_saved_default_spiral_radius(*radius))
+                if valid_saved_spiral_radius(*radius))
             {
                 return None;
             }
