@@ -15183,6 +15183,57 @@ pub struct NativeExecutionControllerConfig {
 }
 
 impl NativeExecutionControllerConfig {
+    async fn reconcile_unavailable_committed_outputs(
+        &self,
+    ) -> Result<bool, NativeImageRuntimeError> {
+        let receipts = self
+            .output_committer
+            .lock()
+            .map_err(|error| NativeImageRuntimeError::Asset(error.to_string()))?
+            .unavailable_execution_receipts()
+            .map_err(|error| NativeImageRuntimeError::Asset(error.to_string()))?;
+        let mut observations = Vec::with_capacity(receipts.len());
+        for receipt in receipts {
+            let operation = receipt.operation();
+            let scope = operation.execution_scope.clone().ok_or_else(|| {
+                NativeImageRuntimeError::Execution(
+                    "unavailable output receipt has no execution scope".to_owned(),
+                )
+            })?;
+            let reference = Some(
+                operation
+                    .identity
+                    .to_reference()
+                    .map_err(|error| NativeImageRuntimeError::Asset(error.to_string()))?,
+            );
+            let availability = match operation.state {
+                crate::OutputOperationState::CommittedMissing => {
+                    ExecutionOutputAvailability::Missing {
+                        reference,
+                        reason: "the committed output file is missing".to_owned(),
+                    }
+                }
+                crate::OutputOperationState::CommittedCorrupt => {
+                    ExecutionOutputAvailability::Corrupt {
+                        reference,
+                        reason: "the committed output file does not match its original content"
+                            .to_owned(),
+                    }
+                }
+                _ => {
+                    return Err(NativeImageRuntimeError::Execution(
+                        "unavailable output receipt has an invalid transaction state".to_owned(),
+                    ));
+                }
+            };
+            observations.push((scope, receipt.proposal_id(), availability));
+        }
+        self.presentation
+            .reconcile_unavailable_committed_outputs(self.worker.profile_id, observations)
+            .await
+            .map_err(|error| NativeImageRuntimeError::Execution(error.to_string()))
+    }
+
     pub fn new(
         assets: SharedAssetService,
         presentation: SharedExecutionPresentationService,
@@ -15723,6 +15774,7 @@ impl NativeExecutionController {
         event_bus: ExecutionEventBus,
     ) -> Result<Arc<Self>, NativeImageRuntimeError> {
         config.validate()?;
+        smol::block_on(config.reconcile_unavailable_committed_outputs())?;
         let provider_registry = config.provider_registry.clone();
         let supervisor = smol::block_on(RuntimeSupervisor::start(config.worker.clone()))
             .map_err(|error| NativeImageRuntimeError::Execution(error.to_string()))?;
@@ -25362,6 +25414,101 @@ mod tests {
                 presentation.snapshot(profile_id)?.revision,
                 recovered_revision
             );
+
+            let receipt = state
+                .output_committer
+                .lock()
+                .map_err(|error| anyhow::anyhow!(error.to_string()))?
+                .committed_receipts_for_scope(&scope)?
+                .pop()
+                .ok_or("missing committed receipt")?;
+            let output_path = roots
+                .test_root_path(AssetNamespace::Output)?
+                .join(&receipt.operation().identity.relative_path);
+            let original_bytes = std::fs::read(&output_path)?;
+            let reference = receipt.operation().identity.to_reference()?;
+            let original_availability = ExecutionOutputAvailability::Ready {
+                reference: reference.clone(),
+                byte_length: receipt.operation().byte_size,
+            };
+            let output_id = receipt.proposal_id();
+
+            std::fs::remove_file(&output_path)?;
+            let mut reopened = state.config.clone();
+            reopened.output_committer =
+                Arc::new(std::sync::Mutex::new(OutputCommitter::open(roots.clone())?));
+            fail_next.store(true, Ordering::SeqCst);
+            assert!(
+                reopened
+                    .reconcile_unavailable_committed_outputs()
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                presentation.snapshot(profile_id)?.revision,
+                recovered_revision
+            );
+            assert!(reopened.reconcile_unavailable_committed_outputs().await?);
+            assert!(!reopened.reconcile_unavailable_committed_outputs().await?);
+            presentation.restore_profile(profile_id).await?;
+            let snapshot = presentation.snapshot(profile_id)?;
+            let attempt = snapshot
+                .attempts
+                .iter()
+                .find(|attempt| attempt.attempt_id == attempt_id)
+                .ok_or("attempt is missing after output reconciliation")?;
+            assert_eq!(attempt.state, AttemptState::Succeeded);
+            let output = attempt
+                .outputs
+                .first()
+                .ok_or("reconciled output is missing")?;
+            assert!(matches!(
+                &output.availability,
+                ExecutionOutputAvailability::Missing { reference: Some(actual), .. } if actual == &reference
+            ));
+            assert!(output.recovery_eligibility().is_allowed());
+
+            std::fs::write(&output_path, &original_bytes)?;
+            presentation
+                .apply_output_operation_durable(
+                    profile_id,
+                    attempt_id,
+                    output_id,
+                    crate::ExecutionOutputOperationAction::Recover,
+                    original_availability.clone(),
+                )
+                .await?;
+            presentation.restore_profile(profile_id).await?;
+            std::fs::write(&output_path, b"different output")?;
+            reopened.output_committer =
+                Arc::new(std::sync::Mutex::new(OutputCommitter::open(roots)?));
+            assert!(reopened.reconcile_unavailable_committed_outputs().await?);
+            presentation.restore_profile(profile_id).await?;
+            let snapshot = presentation.snapshot(profile_id)?;
+            let attempt = snapshot
+                .attempts
+                .iter()
+                .find(|attempt| attempt.attempt_id == attempt_id)
+                .ok_or("attempt is missing after corruption reconciliation")?;
+            let output = attempt.outputs.first().ok_or("corrupt output is missing")?;
+            assert!(matches!(
+                &output.availability,
+                ExecutionOutputAvailability::Corrupt { reference: Some(actual), .. } if actual == &reference
+            ));
+
+            presentation
+                .apply_output_operation_durable(
+                    profile_id,
+                    attempt_id,
+                    output_id,
+                    crate::ExecutionOutputOperationAction::Remove,
+                    ExecutionOutputAvailability::Removed {
+                        reason: "removed by test fixture".to_owned(),
+                    },
+                )
+                .await?;
+            assert!(!reopened.reconcile_unavailable_committed_outputs().await?);
+            presentation.restore_profile(profile_id).await?;
             Ok::<(), Box<dyn std::error::Error>>(())
         })
     }

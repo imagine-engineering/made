@@ -352,6 +352,30 @@ pub struct ExecutionOutput {
 }
 
 impl ExecutionOutput {
+    pub(crate) fn matches_unavailable_commit(
+        &self,
+        observation: &ExecutionOutputAvailability,
+    ) -> bool {
+        match (&self.availability, observation) {
+            (
+                ExecutionOutputAvailability::Ready { reference, .. },
+                ExecutionOutputAvailability::Missing {
+                    reference: Some(observed_reference),
+                    reason,
+                }
+                | ExecutionOutputAvailability::Corrupt {
+                    reference: Some(observed_reference),
+                    reason,
+                },
+            ) => {
+                reference == observed_reference
+                    && !reference.is_empty()
+                    && !reason.trim().is_empty()
+            }
+            _ => false,
+        }
+    }
+
     pub fn recovery_eligibility(&self) -> OperationEligibility {
         match &self.availability {
             ExecutionOutputAvailability::Missing { .. }
@@ -722,9 +746,50 @@ impl AttemptRecord {
         if !valid_result {
             return Err(AttemptTransitionError::InvalidOutputOperationResult { action });
         }
+        let initial_availability = &self.output(output_id)?.availability;
+        if &availability == initial_availability {
+            self.output_availability_overrides.remove(&output_id);
+        } else {
+            if action == ExecutionOutputOperationAction::Recover
+                && matches!(
+                    initial_availability,
+                    ExecutionOutputAvailability::Ready { .. }
+                )
+            {
+                return Err(AttemptTransitionError::InvalidOutputOperationResult { action });
+            }
+            self.output_availability_overrides
+                .insert(output_id, availability);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn observe_unavailable_committed_output(
+        &mut self,
+        output_id: Uuid,
+        availability: ExecutionOutputAvailability,
+    ) -> Result<bool, AttemptTransitionError> {
+        let output = self.output(output_id)?;
+        if !output.matches_unavailable_commit(&availability) {
+            return Err(AttemptTransitionError::InvalidCommittedOutputAvailability(
+                output_id,
+            ));
+        }
+        let current_availability = self
+            .output_availability_overrides
+            .get(&output_id)
+            .unwrap_or(&output.availability);
+        if current_availability == &availability
+            || (!matches!(
+                current_availability,
+                ExecutionOutputAvailability::Ready { .. }
+            ) && !output.matches_unavailable_commit(current_availability))
+        {
+            return Ok(false);
+        }
         self.output_availability_overrides
             .insert(output_id, availability);
-        Ok(())
+        Ok(true)
     }
 
     pub fn output_operation_eligibility(
@@ -732,17 +797,7 @@ impl AttemptRecord {
         output_id: Uuid,
         action: ExecutionOutputOperationAction,
     ) -> Result<OperationEligibility, AttemptTransitionError> {
-        let output = self
-            .events
-            .iter()
-            .rev()
-            .find_map(|event| match &event.kind {
-                AttemptEventKind::OutputAvailable { output } if output.output_id == output_id => {
-                    Some(output)
-                }
-                _ => None,
-            })
-            .ok_or(AttemptTransitionError::UnknownOutput(output_id))?;
+        let output = self.output(output_id)?;
         let current_availability = self
             .output_availability_overrides
             .get(&output_id)
@@ -753,6 +808,19 @@ impl AttemptRecord {
             ExecutionOutputOperationAction::Recover => current_output.recovery_eligibility(),
             ExecutionOutputOperationAction::Remove => current_output.removal_eligibility(),
         })
+    }
+
+    fn output(&self, output_id: Uuid) -> Result<&ExecutionOutput, AttemptTransitionError> {
+        self.events
+            .iter()
+            .rev()
+            .find_map(|event| match &event.kind {
+                AttemptEventKind::OutputAvailable { output } if output.output_id == output_id => {
+                    Some(output)
+                }
+                _ => None,
+            })
+            .ok_or(AttemptTransitionError::UnknownOutput(output_id))
     }
 
     pub fn canonical_event_count(&self) -> u64 {
@@ -992,6 +1060,8 @@ pub enum AttemptTransitionError {
         action: ExecutionOutputOperationAction,
         reason: String,
     },
+    #[error("invalid unavailability observation for committed output {0}")]
+    InvalidCommittedOutputAvailability(Uuid),
     #[error("attempt output {action:?} returned an invalid canonical availability")]
     InvalidOutputOperationResult {
         action: ExecutionOutputOperationAction,

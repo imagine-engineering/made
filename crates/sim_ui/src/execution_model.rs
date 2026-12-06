@@ -1206,6 +1206,18 @@ impl ExecutionOutputOperationHandler for NativeOutputService {
                     .with_origin(ExecutionFailureOrigin::Filesystem)
                     .retryable(true));
                 };
+                if output
+                    .metadata
+                    .get("sha256")
+                    .is_some_and(|expected| expected.as_str() != Some(recovered.sha256.as_str()))
+                {
+                    return Err(ExecutionFailure::new(
+                        "native_output_recovery_digest_mismatch",
+                        "the output file does not match the original committed content",
+                    )
+                    .with_origin(ExecutionFailureOrigin::Filesystem)
+                    .retryable(true));
+                }
                 let availability = ExecutionOutputAvailability::Ready {
                     reference: reference.to_owned(),
                     byte_length: recovered.byte_size,

@@ -11704,7 +11704,11 @@ fn run_ownership_validation(
                     .contains("for (class_type, runtime) in self.registry.descriptors()")
                 && worker_process.contains("RegistryDeploymentCommit")
                 && worker_process.contains("apply_compiled_registry_commit(")
-                && worker_process.contains("worker_plan.validate()?")
+                && worker_process.contains("NativeImageWorkerPlan::decode_from_worker_request(plan)?")
+                && runtime_controller_production
+                    .split_once("pub fn decode_from_worker_request(")
+                    .and_then(|(_, decoder)| decoder.split_once("pub fn explicit_png_staging_bytes("))
+                    .is_some_and(|(decoder, _)| decoder.contains("plan.validate()?;"))
                 && plugin_registry_adapter_production.contains("fn invocation_inputs(")
                 && plugin_registry_adapter_production.contains("BTreeMap<String, NativeValue>")
                 && plugin_registry_adapter_production.contains("fn invocation_outputs(")

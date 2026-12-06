@@ -838,18 +838,40 @@ impl OutputCommitter {
                 operation.state == OutputOperationState::Committed
                     && operation.execution_scope.as_ref() == Some(execution_scope)
             })
-            .map(|operation| {
-                let proposal_id = operation.proposal_id.ok_or_else(|| {
-                    OutputCommitError::UnsafeJournal(
-                        "scoped committed output has no proposal identity".to_owned(),
+            .map(Self::scoped_receipt)
+            .collect()
+    }
+
+    pub(crate) fn unavailable_execution_receipts(
+        &self,
+    ) -> Result<Vec<OutputCommitReceipt>, OutputCommitError> {
+        self.journal
+            .operations
+            .iter()
+            .filter(|operation| {
+                operation.execution_scope.is_some()
+                    && matches!(
+                        operation.state,
+                        OutputOperationState::CommittedMissing
+                            | OutputOperationState::CommittedCorrupt
                     )
-                })?;
-                Ok(OutputCommitReceipt {
-                    proposal_id,
-                    operation: operation.clone(),
-                })
             })
-            .collect::<Result<Vec<_>, OutputCommitError>>()
+            .map(Self::scoped_receipt)
+            .collect()
+    }
+
+    fn scoped_receipt(
+        operation: &OutputOperation,
+    ) -> Result<OutputCommitReceipt, OutputCommitError> {
+        let proposal_id = operation.proposal_id.ok_or_else(|| {
+            OutputCommitError::UnsafeJournal(
+                "scoped committed output has no proposal identity".to_owned(),
+            )
+        })?;
+        Ok(OutputCommitReceipt {
+            proposal_id,
+            operation: operation.clone(),
+        })
     }
 
     pub fn committed_execution_scopes(&self) -> Vec<OutputExecutionScope> {
