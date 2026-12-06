@@ -39891,6 +39891,400 @@ pub(crate) mod tests {
         .await;
     }
 
+    pub(crate) async fn verify_shared_native_shapes(cx: &mut TestAppContext) {
+        use graphite_core_types::Color;
+        use graphite_core_types::NodeParameter;
+        use graphite_document_graph_storage::NodeMetadataSource;
+        use graphite_editor::messages::{
+            portfolio::document::utility_types::network_interface::storage_metadata::StorageMetadataView,
+            tool::common_functionality::graph_modification_utils::{
+                get_arc_id, get_arrow_id, get_circle_id, get_ellipse_id, get_fill_color,
+                get_grid_id, get_line_id, get_polygon_id, get_rectangle_id, get_spiral_id,
+                get_star_id, get_stroke_color,
+            },
+        };
+        use graphite_graph_craft::document::{NodeInput, value::TaggedValue};
+        use graphite_std::vector_nodes::generator_nodes::circle;
+
+        let SavedVectorFixture {
+            original, origin, ..
+        } = saved_vector_fixture_with_full_path(None, None, false).await;
+        let (workspace, window) = native_workspace(cx).await;
+        window.simulate_resize(gpui::size(px(1380.), px(1000.)));
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let source = PathBuf::from("/project/f-shapes-shared-source.gdd.zip");
+        filesystem
+            .write(&source, &original)
+            .await
+            .expect("source ZIP");
+        let item = workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(source.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open shared F-SHAPES source")
+            .downcast::<GraphiteDocumentItem>()
+            .expect("native Graphite document");
+        paint(window);
+        click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+        assert!(
+            window
+                .debug_bounds("GRAPHITE-GDD-CANVAS-SHAPE-TOOL")
+                .is_none()
+        );
+        click(window, "GRAPHITE-GDD-CANVAS-BACK");
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+        let (target, navigation, mode, snapping) = item.read_with(window, |item, _| {
+            let canvas = item.scene_canvas.as_ref().expect("Canvas");
+            (
+                canvas.target.expect("Canvas viewport"),
+                canvas.navigation.expect("Canvas camera"),
+                item.canvas_render_mode.clone(),
+                canvas
+                    .snapping_document
+                    .as_ref()
+                    .expect("source document")
+                    .snapping_state
+                    .snapping_enabled,
+            )
+        });
+        if snapping {
+            click(window, "GRAPHITE-GDD-CANVAS-SNAPPING");
+        }
+        let pane = window
+            .debug_bounds("GRAPHITE-GDD-DOCUMENT-CANVAS")
+            .expect("Canvas pane");
+        let logical = |point| {
+            navigation
+                .document_to_pane(target.logical_size())
+                .transform_point2(origin + point)
+        };
+        let position =
+            |point: DVec2| pane.origin + gpui::point(px(point.x as f32), px(point.y as f32));
+        let state = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, cx| {
+                let model = item.model.read(cx);
+                (
+                    model.revision.clone(),
+                    model
+                        .gdd_contents()
+                        .expect("editable archive")
+                        .history_len(),
+                )
+            })
+        };
+        let layers = |window: &gpui::VisualTestContext, operation: &str| {
+            item.read_with(window, |item, _| {
+                let canvas = item.scene_canvas.as_ref().expect("visible Canvas");
+                let document =
+                    canvas
+                        .snapping_document
+                        .as_ref()
+                        .unwrap_or_else(|| match &canvas.frame {
+                            SavedSceneFrame::Failed(error) => panic!("{operation}: {error}"),
+                            _ => panic!("Canvas has no source document after {operation}"),
+                        });
+                let storage = StorageMetadataView::new(&document.network_interface);
+                document
+                    .metadata()
+                    .all_layers()
+                    .map(|layer| {
+                        storage
+                            .storage_node_id(&[], layer.to_node())
+                            .expect("persisted layer")
+                    })
+                    .collect::<BTreeSet<_>>()
+            })
+        };
+        let saved = |document: &DocumentMessageHandler, shape, layer_id| {
+            let interface = &document.network_interface;
+            let storage = StorageMetadataView::new(interface);
+            let layer = document
+                .metadata()
+                .all_layers()
+                .find(|layer| storage.storage_node_id(&[], layer.to_node()) == Some(layer_id))
+                .expect("same saved shape layer");
+            let generator = match shape {
+                GddCanvasShape::Polygon => get_polygon_id(layer, interface),
+                GddCanvasShape::Star => get_star_id(layer, interface),
+                GddCanvasShape::Circle => get_circle_id(layer, interface),
+                GddCanvasShape::Arc => get_arc_id(layer, interface),
+                GddCanvasShape::Spiral => get_spiral_id(layer, interface),
+                GddCanvasShape::Grid => get_grid_id(layer, interface),
+                GddCanvasShape::Arrow => get_arrow_id(layer, interface),
+                GddCanvasShape::Line => get_line_id(layer, interface),
+                GddCanvasShape::Rectangle => get_rectangle_id(layer, interface),
+                GddCanvasShape::Ellipse => get_ellipse_id(layer, interface),
+            }
+            .expect("editable pinned generator");
+            let node = interface
+                .document_node(&generator, &[])
+                .expect("editable source node");
+            (
+                storage
+                    .storage_node_id(&[], generator)
+                    .expect("persisted generator ID"),
+                node.inputs.clone(),
+                get_fill_color(layer, interface),
+                get_stroke_color(layer, interface).flatten(),
+            )
+        };
+        let current = |window: &gpui::VisualTestContext, shape, layer| {
+            item.read_with(window, |item, _| {
+                saved(
+                    item.scene_canvas
+                        .as_ref()
+                        .and_then(|canvas| canvas.snapping_document.as_deref())
+                        .expect("current Canvas"),
+                    shape,
+                    layer,
+                )
+            })
+        };
+        let options = [
+            (
+                GddCanvasShape::Polygon,
+                "y",
+                Some("MENU_ITEM-Polygon"),
+                DVec2::new(16., 22.),
+            ),
+            (
+                GddCanvasShape::Star,
+                "y",
+                Some("MENU_ITEM-Star"),
+                DVec2::new(59., 22.),
+            ),
+            (
+                GddCanvasShape::Arc,
+                "y",
+                Some("MENU_ITEM-Arc"),
+                DVec2::new(102., 22.),
+            ),
+            (
+                GddCanvasShape::Spiral,
+                "y",
+                Some("MENU_ITEM-Spiral"),
+                DVec2::new(150., 18.),
+            ),
+            (
+                GddCanvasShape::Grid,
+                "y",
+                Some("MENU_ITEM-Grid"),
+                DVec2::new(16., 66.),
+            ),
+            (
+                GddCanvasShape::Arrow,
+                "y",
+                Some("MENU_ITEM-Arrow"),
+                DVec2::new(59., 66.),
+            ),
+            (GddCanvasShape::Line, "l", None, DVec2::new(102., 66.)),
+            (GddCanvasShape::Rectangle, "m", None, DVec2::new(16., 113.)),
+            (GddCanvasShape::Ellipse, "e", None, DVec2::new(59., 113.)),
+            (
+                GddCanvasShape::Circle,
+                "y",
+                Some("MENU_ITEM-Circle"),
+                DVec2::new(164., 105.),
+            ),
+        ];
+        let settle_canvas = |window: &mut gpui::VisualTestContext| {
+            window.run_until_parked();
+            paint(window);
+            window.run_until_parked();
+            paint(window);
+        };
+        let mut prior_layers = layers(window, "opening the working copy");
+        let mut recorded = Vec::with_capacity(options.len());
+        for (shape, key, menu, start) in options {
+            let baseline = state(window);
+            if let Some(menu) = menu {
+                window.simulate_keystrokes("y");
+                paint(window);
+                click(window, "GRAPHITE-GDD-CANVAS-SHAPE-MODE");
+                click(window, menu);
+                window.simulate_keystrokes("m");
+                paint(window);
+                item.read_with(window, |item, _| {
+                    assert_eq!(item.canvas_shape_mode, shape);
+                });
+                window.simulate_keystrokes("y");
+            } else {
+                window.simulate_keystrokes(key);
+            }
+            paint(window);
+            assert!(Arc::ptr_eq(&state(window).0, &baseline.0));
+            item.read_with(window, |item, _| {
+                let canvas = item.scene_canvas.as_ref().expect("Canvas");
+                assert_eq!(
+                    canvas
+                        .path_tool
+                        .as_ref()
+                        .expect("shared shape tool")
+                        .drawing_tool,
+                    Some(GddCanvasDrawingTool::Shape(shape))
+                );
+            });
+            let start = position(logical(start));
+            let finish =
+                start + (position(logical(DVec2::new(33., 21.))) - position(logical(DVec2::ZERO)));
+            let press = |window: &mut gpui::VisualTestContext| {
+                window.simulate_mouse_down(start, gpui::MouseButton::Left, Default::default())
+            };
+            let release = |window: &mut gpui::VisualTestContext, point| {
+                window.simulate_mouse_up(point, gpui::MouseButton::Left, Default::default());
+                settle_canvas(window);
+            };
+            press(window);
+            release(window, start);
+            assert!(
+                Arc::ptr_eq(&state(window).0, &baseline.0),
+                "{shape:?} degenerate click"
+            );
+            press(window);
+            window.simulate_mouse_move(finish, gpui::MouseButton::Left, Default::default());
+            window.run_until_parked();
+            paint(window);
+            assert!(
+                Arc::ptr_eq(&state(window).0, &baseline.0),
+                "{shape:?} private preview"
+            );
+            release(window, finish);
+            let now = layers(window, &format!("drawing {shape:?}"));
+            let added = now.difference(&prior_layers).copied().collect::<Vec<_>>();
+            let [layer] = added.as_slice() else {
+                panic!("exactly one new saved {shape:?} layer");
+            };
+            assert!(prior_layers.is_subset(&now));
+            assert!(state(window).1 > baseline.1, "{shape:?} recorded edit");
+            let stored = current(window, shape, *layer);
+            assert_eq!(stored.2, shape.defaults_to_fill().then_some(Color::WHITE));
+            assert_eq!(stored.3, Some(Color::BLACK));
+
+            window.dispatch_action(editor::actions::Undo);
+            settle_canvas(window);
+            assert_eq!(
+                layers(window, &format!("undoing {shape:?}")),
+                prior_layers,
+                "{shape:?} one Undo"
+            );
+            window.dispatch_action(editor::actions::Redo);
+            settle_canvas(window);
+            assert_eq!(
+                layers(window, &format!("redoing {shape:?}")),
+                now,
+                "{shape:?} one Redo"
+            );
+            assert_eq!(current(window, shape, *layer), stored);
+
+            recorded.push((shape, *layer, stored));
+            prior_layers = now;
+        }
+
+        let (shape, last_layer, last_saved) = recorded.last_mut().expect("last parametric shape");
+        assert_eq!(*shape, GddCanvasShape::Circle);
+
+        let circle_radius = |inputs: &[NodeInput]| {
+            let Some(TaggedValue::Number(radius)) = inputs
+                .get(circle::RadiusInput::INDEX)
+                .and_then(NodeInput::as_value)
+            else {
+                panic!("literal Circle Radius");
+            };
+            *radius
+        };
+        let transform = item.read_with(window, |item, _| {
+            let document = item
+                .scene_canvas
+                .as_ref()
+                .and_then(|canvas| canvas.snapping_document.as_deref())
+                .expect("current Canvas");
+            let storage = StorageMetadataView::new(&document.network_interface);
+            let layer = document
+                .metadata()
+                .all_layers()
+                .find(|layer| storage.storage_node_id(&[], layer.to_node()) == Some(*last_layer))
+                .expect("Circle layer");
+            document.metadata().transform_to_viewport(layer)
+        });
+        let initial_radius = circle_radius(&last_saved.1);
+        assert!((initial_radius - 16.5).abs() < 1e-3);
+        click(window, "GRAPHITE-GDD-CANVAS-SELECT-TOOL");
+        click_graph_point(
+            window,
+            position(transform.transform_point2(DVec2::ZERO)),
+            gpui::MouseButton::Left,
+            Default::default(),
+        );
+        window.simulate_keystrokes("y");
+        paint(window);
+        item.read_with(window, |item, _| {
+            let canvas = item.scene_canvas.as_ref().expect("Canvas");
+            assert_eq!(
+                canvas
+                    .artwork_hit
+                    .as_ref()
+                    .and_then(|hit| hit.layer_path().last()),
+                Some(&*last_layer)
+            );
+        });
+        let handle = position(transform.transform_point2(DVec2::new(-initial_radius + 0.25, 0.)));
+        let endpoint = position(transform.transform_point2(DVec2::new(-initial_radius - 5., 0.)));
+        let before_resize = state(window);
+        window.simulate_mouse_move(handle, None, Default::default());
+        paint(window);
+        window.simulate_mouse_down(handle, gpui::MouseButton::Left, Default::default());
+        window.simulate_mouse_move(endpoint, gpui::MouseButton::Left, Default::default());
+        window.run_until_parked();
+        paint(window);
+        item.read_with(window, |item, _| {
+            let drag = item
+                .scene_canvas
+                .as_ref()
+                .and_then(|canvas| canvas.path_tool.as_ref())
+                .and_then(|tool| tool.drag.as_ref())
+                .expect("Circle radius gesture");
+            assert!(matches!(drag.target, CanvasPathTarget::CircleRadius(_)));
+            assert!(drag.preview.is_some());
+        });
+        assert!(Arc::ptr_eq(&state(window).0, &before_resize.0));
+        window.simulate_mouse_up(endpoint, gpui::MouseButton::Left, Default::default());
+        settle_canvas(window);
+        assert_eq!(state(window).1, before_resize.1 + 1);
+        let resized = current(window, *shape, *last_layer);
+        assert_eq!(resized.0, last_saved.0);
+        assert!((circle_radius(&resized.1) - initial_radius - 5.25).abs() < 1e-3);
+        *last_saved = resized;
+
+        click(window, "GRAPHITE-GDD-CANVAS-BACK");
+        let destination = PathBuf::from("/project/f-shapes-shared.gdd");
+        click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+        window.simulate_new_path_selection(|_| Some(destination.clone()));
+        window.run_until_parked();
+        let reopened = read_graphite_folder(filesystem.as_ref(), &destination)
+            .await
+            .expect("reopen all editable shapes");
+        let output = reopened
+            .render_document_canvas(mode.target(target), Some(navigation.camera))
+            .await
+            .expect("render reopened shapes");
+        let document = output.snapping_document.expect("reopened shape geometry");
+        for (shape, layer, expected) in recorded {
+            assert_eq!(
+                saved(&document, shape, layer),
+                expected,
+                "reopened {shape:?}"
+            );
+        }
+        assert_eq!(
+            filesystem.load_bytes(&source).await.expect("original ZIP"),
+            original.as_ref()
+        );
+    }
+
     async fn check_workspace_draws_editable_shape(cx: &mut TestAppContext, shape: GddCanvasShape) {
         check_workspace_draws_shape(cx, shape, ShapeDrawingFixture::default()).await;
     }

@@ -17241,7 +17241,7 @@ impl InspectedGddV1 {
                 .ok_or(GddArchiveError::UnsupportedDocumentArtboard)?,
             &mut detached,
             &mut BTreeSet::new(),
-            true,
+            SavedPreviewScope::Artboard,
         )?;
         let mut edits = Vec::new();
         let added: BTreeSet<_> = transforms
@@ -20863,7 +20863,13 @@ fn saved_canvas_network(source: &NodeNetwork) -> Result<(NodeId, NodeNetwork), G
         exports: vec![NodeInput::node(*root, 0)],
         ..Default::default()
     };
-    collect_saved_layer_preview_branch(source, *root, &mut detached, &mut BTreeSet::new(), true)?;
+    collect_saved_layer_preview_branch(
+        source,
+        *root,
+        &mut detached,
+        &mut BTreeSet::new(),
+        SavedPreviewScope::Canvas,
+    )?;
     Ok((*root, detached))
 }
 
@@ -20873,7 +20879,13 @@ fn collect_layer_preview_node(
     detached: &mut NodeNetwork,
     visiting: &mut BTreeSet<NodeId>,
 ) -> Result<(), GddArchiveError> {
-    collect_saved_layer_preview_branch(source, node_id, detached, visiting, false)
+    collect_saved_layer_preview_branch(
+        source,
+        node_id,
+        detached,
+        visiting,
+        SavedPreviewScope::Layer,
+    )
 }
 
 fn saved_artwork_fill_chain(network: &NodeNetwork, layer: NodeId) -> Option<SavedArtworkFillChain> {
@@ -20943,14 +20955,25 @@ fn saved_artwork_fill_chain(network: &NodeNetwork, layer: NodeId) -> Option<Save
     .then_some(SavedArtworkFillChain { outline, fill })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SavedPreviewScope {
+    Layer,
+    Artboard,
+    Canvas,
+}
+
 fn collect_saved_layer_preview_branch(
     source: &NodeNetwork,
     node_id: NodeId,
     detached: &mut NodeNetwork,
     visiting: &mut BTreeSet<NodeId>,
-    include_hidden_layers: bool,
+    scope: SavedPreviewScope,
 ) -> Result<(), GddArchiveError> {
-    const MAX_PREVIEW_NODES: usize = 32;
+    const MAX_PREVIEW_DEPTH: usize = 32;
+    let max_nodes = match scope {
+        SavedPreviewScope::Layer | SavedPreviewScope::Artboard => 32,
+        SavedPreviewScope::Canvas => 64,
+    };
     if let Some(existing) = detached.nodes.get(&node_id) {
         if numeric_preview_inputs(existing).is_some() {
             return Err(GddArchiveError::UnsupportedGraphLayerPreview);
@@ -20960,14 +20983,14 @@ fn collect_saved_layer_preview_branch(
     if !visiting.insert(node_id) {
         return Err(GddArchiveError::UnsupportedGraphLayerPreview);
     }
-    if detached.nodes.len() + visiting.len() > MAX_PREVIEW_NODES {
+    if visiting.len() > MAX_PREVIEW_DEPTH || detached.nodes.len() + visiting.len() > max_nodes {
         return Err(GddArchiveError::GraphLayerPreviewBudget);
     }
     let source_node = source
         .nodes
         .get(&node_id)
         .ok_or(GddArchiveError::UnsupportedGraphLayerPreview)?;
-    let (node, profile) = if include_hidden_layers && !source_node.visible {
+    let (node, profile) = if scope != SavedPreviewScope::Layer && !source_node.visible {
         // Keep the hidden flag so the pinned compiler passes the Base through.
         let mut visible = source_node.clone();
         visible.visible = true;
@@ -21012,18 +21035,12 @@ fn collect_saved_layer_preview_branch(
                     .keys()
                     .filter(|id| !detached.nodes.contains_key(id))
                     .count();
-                if detached.nodes.len() + visiting.len() + additional > MAX_PREVIEW_NODES {
+                if detached.nodes.len() + visiting.len() + additional > max_nodes {
                     return Err(GddArchiveError::GraphLayerPreviewBudget);
                 }
                 detached.nodes.extend(branch.nodes);
             } else {
-                collect_saved_layer_preview_branch(
-                    source,
-                    *node_id,
-                    detached,
-                    visiting,
-                    include_hidden_layers,
-                )?;
+                collect_saved_layer_preview_branch(source, *node_id, detached, visiting, scope)?;
             }
         }
     }
@@ -24870,7 +24887,7 @@ fn arrange_document_artboard(
             node_id,
             &mut NodeNetwork::default(),
             &mut BTreeSet::new(),
-            true,
+            SavedPreviewScope::Artboard,
         )?;
         const MAX_PUSH_ROWS: i32 = 4096;
         // The pinned stack placement pushes one grid row at a time and uses signed
@@ -24972,7 +24989,13 @@ fn arrange_document_artboard(
         return Err(GddArchiveError::IncompleteGraphNodeEdit);
     }
     let mut detached = NodeNetwork::default();
-    collect_saved_layer_preview_branch(root, artboard, &mut detached, &mut BTreeSet::new(), true)?;
+    collect_saved_layer_preview_branch(
+        root,
+        artboard,
+        &mut detached,
+        &mut BTreeSet::new(),
+        SavedPreviewScope::Artboard,
+    )?;
     for (id, inputs) in previous_inputs {
         let current = root
             .nodes
@@ -37544,6 +37567,48 @@ mod tests {
                     &mut NodeNetwork::default(),
                     &mut BTreeSet::new()
                 ),
+                Err(GddArchiveError::GraphLayerPreviewBudget)
+            ));
+            deep.exports = vec![NodeInput::node(NodeId(33), 0)];
+            assert!(matches!(
+                saved_canvas_network(&deep),
+                Err(GddArchiveError::GraphLayerPreviewBudget)
+            ));
+
+            let mut wide = NodeNetwork::default();
+            for index in 1..=64 {
+                let mut layer = template.clone().into_parts().0;
+                for (input, child) in [2 * index, 2 * index + 1].into_iter().enumerate() {
+                    if child <= 64 {
+                        *layer.inputs.get_mut(input).expect("Merge input") =
+                            NodeInput::node(NodeId(child), 0);
+                    }
+                }
+                wide.nodes.insert(NodeId(index), layer);
+            }
+            wide.exports = vec![NodeInput::node(NodeId(1), 0)];
+            assert_eq!(
+                saved_canvas_network(&wide)
+                    .expect("64-node Canvas graph")
+                    .1
+                    .nodes
+                    .len(),
+                64
+            );
+            assert!(matches!(
+                collect_layer_preview_node(
+                    &wide,
+                    NodeId(1),
+                    &mut NodeNetwork::default(),
+                    &mut BTreeSet::new()
+                ),
+                Err(GddArchiveError::GraphLayerPreviewBudget)
+            ));
+            wide.nodes.insert(NodeId(65), template.into_parts().0);
+            let parent = wide.nodes.get_mut(&NodeId(32)).expect("parent Merge");
+            *parent.inputs.get_mut(1).expect("Merge content") = NodeInput::node(NodeId(65), 0);
+            assert!(matches!(
+                saved_canvas_network(&wide),
                 Err(GddArchiveError::GraphLayerPreviewBudget)
             ));
             let mut altered = graph.network;

@@ -17669,3 +17669,9 @@ async fn at_r12_3_native_path_preserves_topology_through_cancel_cut_and_paste(
 ) {
     crate::document_file::tests::verify_shared_native_path_topology(cx).await;
 }
+
+#[gpui::test]
+#[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+async fn at_r13_13_native_shape_aliases_keep_all_ten_generators_editable(cx: &mut TestAppContext) {
+    crate::document_file::tests::verify_shared_native_shapes(cx).await;
+}
