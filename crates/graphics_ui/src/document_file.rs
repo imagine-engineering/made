@@ -49,7 +49,7 @@ use graphite_editor::messages::portfolio::document::{
     DocumentMessageHandler,
     overlays::utility_types::OverlaysVisibilitySettings,
     utility_types::{
-        misc::{PTZ, SnappingState},
+        misc::{FlipAxis, PTZ, SnappingState},
         transformation::TransformType,
     },
 };
@@ -1177,6 +1177,7 @@ struct SavedSceneCanvas {
     drawing_weight_form: Option<SavedDrawingWeightForm>,
     artwork_transform: Option<CanvasArtworkTransformForm>,
     artwork_transform_pivot: ReferencePoint,
+    artwork_flip_menu: ui::RightClickMenuHandle<ContextMenu>,
     artboard_draw: Option<SavedSceneArtboardDraw>,
     artboard_drag: Option<SavedSceneArtboardDrag>,
     artboard_view: Option<SavedSceneArtboardView>,
@@ -3012,6 +3013,7 @@ impl GraphiteDocumentItem {
             drawing_weight_form: None,
             artwork_transform: None,
             artwork_transform_pivot: ReferencePoint::Center,
+            artwork_flip_menu: ui::RightClickMenuHandle::default(),
             artboard_draw: None,
             artboard_drag: None,
             artboard_view: None,
@@ -7029,6 +7031,101 @@ impl GraphiteDocumentItem {
         selection
     }
 
+    fn scene_artwork_flip_menu(
+        item: &WeakEntity<Self>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Entity<ContextMenu>> {
+        let entity = item.upgrade()?;
+        let this = entity.read(cx);
+        let (_, document) = this.scene_vector_document(cx)?;
+        let canvas = this
+            .scene_canvas
+            .as_ref()
+            .filter(|canvas| canvas.select_tool_active() && canvas.artwork_transform.is_none())?;
+        let selection = this.scene_selected_artwork(canvas, document);
+        if selection.is_empty() {
+            return None;
+        }
+        let instance = canvas.instance.clone();
+        let revision = canvas.revision.clone();
+        let selection: Arc<[_]> = selection.iter().map(GddGraphNode::storage_id).collect();
+        Some(ContextMenu::build(window, cx, |mut menu, _, _| {
+            for (label, axis) in [
+                ("Flip Horizontal", FlipAxis::X),
+                ("Flip Vertical", FlipAxis::Y),
+            ] {
+                let item = item.clone();
+                let instance = instance.clone();
+                let revision = revision.clone();
+                let selection = selection.clone();
+                menu = menu.entry(label, None, move |window, cx| {
+                    if let Err(error) = item.update(cx, |item, cx| {
+                        item.flip_scene_artwork(&instance, &revision, &selection, axis, window, cx);
+                    }) {
+                        log::debug!("Graphite Canvas closed before flipping artwork: {error:#}");
+                    }
+                });
+            }
+            menu
+        }))
+    }
+
+    fn flip_scene_artwork(
+        &mut self,
+        instance: &Arc<()>,
+        revision: &Arc<()>,
+        selected_ids: &[StorageNodeId],
+        axis: FlipAxis,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self
+            .scene_vector_document(cx)
+            .and_then(|(archive, document)| {
+                let canvas = self.scene_canvas.as_ref().filter(|canvas| {
+                    canvas.select_tool_active()
+                        && Arc::ptr_eq(&canvas.instance, instance)
+                        && Arc::ptr_eq(&canvas.revision, revision)
+                })?;
+                let selection = self.scene_selected_artwork(canvas, document);
+                selection
+                    .iter()
+                    .map(GddGraphNode::storage_id)
+                    .eq(selected_ids.iter().copied())
+                    .then(|| {
+                        (
+                            archive.clone(),
+                            archive.prepare_canvas_artwork_flip(document, &selection, axis),
+                        )
+                    })
+            });
+        let Some((archive, edit)) = current else {
+            self.copy_feedback = Some((
+                "The Canvas selection changed. Select the artwork and try again.".into(),
+                Color::Error,
+            ));
+            cx.notify();
+            return;
+        };
+        match edit {
+            Ok(edit) => self.stage_working_layer_snapshot(
+                revision.clone(),
+                async move {
+                    archive
+                        .transform_canvas_artwork_in_copy(edit, ARCHIVE_BUDGET)
+                        .await
+                },
+                window,
+                cx,
+            ),
+            Err(error) => {
+                self.copy_feedback = Some((error.to_string().into(), Color::Error));
+                cx.notify();
+            }
+        }
+    }
+
     fn start_scene_artwork_transform(
         &mut self,
         event: &gpui::KeyDownEvent,
@@ -8753,6 +8850,9 @@ impl GraphiteDocumentItem {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let item = cx.entity().downgrade();
+        let flip_menu = canvas.artwork_flip_menu.clone();
+        let open_flip_menu = flip_menu.clone();
+        let flip_menu_item = item.clone();
         let instance = canvas.instance.clone();
         let scroll_instance = instance.clone();
         let pan_instance = instance.clone();
@@ -9339,6 +9439,11 @@ canvas.resize_armed = !canvas.resize_armed;
                     .bg(cx.theme().colors().editor_background)
                     .aria_label("Graphite Document Canvas")
                     .debug_selector(|| "GRAPHITE-GDD-DOCUMENT-CANVAS".into())
+                    .on_mouse_down(gpui::MouseButton::Right, move |event, window, cx| {
+                        if open_flip_menu.show_at(event.position, window, cx) {
+                            cx.stop_propagation();
+                        }
+                    })
                     .when_some(tool_cursor, |pane, cursor| pane.cursor(cursor))
                     .when(
                         canvas.pan.is_some() || canvas.artboard_drag.is_some(),
@@ -9595,6 +9700,14 @@ canvas.resize_armed = !canvas.resize_armed;
                         )
                         .absolute()
                         .size_full(),
+                    )
+
+                    .child(
+                        ui::right_click_menu("graphite-canvas-artwork-flip-menu")
+                            .open_on_right_click(false)
+                            .with_handle(flip_menu)
+                            .maybe_menu(move |window, cx| Self::scene_artwork_flip_menu(&flip_menu_item, window, cx))
+                            .trigger(|_, _, _| div().absolute()),
                     )
                     .when_some(eyedropper_preview, |pane, preview| pane.child(preview))
                     .when_some(canvas.graph_overlay.as_ref(), |pane, overlay| {
@@ -45764,6 +45877,224 @@ mod tests {
                 reopened.segment_domain.handles()
             );
         }
+        assert_eq!(
+            filesystem.load_bytes(&source).await.expect("original ZIP"),
+            original.as_ref()
+        );
+    }
+
+    #[gpui::test]
+    async fn at_gra_xform_004_2_workspace_flips_selected_artwork_horizontally(
+        cx: &mut TestAppContext,
+    ) {
+        verify_native_artwork_flip(cx, "MENU_ITEM-Flip Horizontal", DVec2::new(-1., 1.)).await;
+    }
+
+    #[gpui::test]
+    async fn at_gra_xform_005_2_workspace_flips_selected_artwork_vertically(
+        cx: &mut TestAppContext,
+    ) {
+        verify_native_artwork_flip(cx, "MENU_ITEM-Flip Vertical", DVec2::new(1., -1.)).await;
+    }
+
+    async fn verify_native_artwork_flip(
+        cx: &mut TestAppContext,
+        command: &'static str,
+        viewport_scale: DVec2,
+    ) {
+        use graphite_document_graph_storage::NodeMetadataSource;
+        use graphite_editor::messages::portfolio::document::utility_types::network_interface::storage_metadata::StorageMetadataView;
+
+        let SavedVectorFixture {
+            original,
+            origin,
+            curve_to_artboard,
+            ..
+        } = saved_vector_fixture_with_full_path(None, None, true).await;
+        let (workspace, window) = native_workspace(cx).await;
+        window.simulate_resize(gpui::size(px(1400.), px(1050.)));
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let source = PathBuf::from("/project/flip-artwork.gdd.zip");
+        filesystem
+            .write(&source, &original)
+            .await
+            .expect("source ZIP");
+        let item = workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(source.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open F-VECTOR")
+            .downcast::<GraphiteDocumentItem>()
+            .expect("Graphite document");
+
+        paint(window);
+        click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+        let pane = window
+            .debug_bounds("GRAPHITE-GDD-DOCUMENT-CANVAS")
+            .expect("source Canvas");
+        click_graph_point(
+            window,
+            pane.center(),
+            gpui::MouseButton::Right,
+            Default::default(),
+        );
+        paint(window);
+        assert!(window.debug_bounds(command).is_none());
+        item.read_with(window, |item, cx| assert!(!item.is_dirty(cx)));
+        click(window, "GRAPHITE-GDD-CANVAS-BACK");
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+        click(window, "GRAPHITE-GDD-CANVAS-SELECT-TOOL");
+        let pane = window
+            .debug_bounds("GRAPHITE-GDD-DOCUMENT-CANVAS")
+            .expect("working Canvas");
+        let path_point = origin + curve_to_artboard.transform_point2(DVec2::new(35., 30.));
+        let (position, layer, target, navigation, mode) = item.read_with(window, |item, cx| {
+            let canvas = item.scene_canvas.as_ref().expect("Canvas");
+            let target = canvas.target.expect("viewport");
+            let navigation = canvas.navigation.expect("camera");
+            let local = navigation
+                .document_to_pane(target.logical_size())
+                .transform_point2(path_point);
+            let archive = item.model.read(cx).gdd_contents().expect("working archive");
+            let hit = archive
+                .hit_test_canvas_artwork(
+                    canvas
+                        .snapping_document
+                        .as_deref()
+                        .expect("source document"),
+                    local,
+                )
+                .expect("editable artwork");
+            (
+                pane.origin + gpui::point(px(local.x as f32), px(local.y as f32)),
+                *hit.layer_path().last().expect("Path layer"),
+                target,
+                navigation,
+                item.canvas_render_mode.clone(),
+            )
+        });
+        let inspect = |document: &DocumentMessageHandler| {
+            let interface = &document.network_interface;
+            let metadata = document.metadata();
+            let storage = StorageMetadataView::new(interface);
+            let layer = metadata
+                .all_layers()
+                .find(|candidate| storage.storage_node_id(&[], candidate.to_node()) == Some(layer))
+                .expect("same Path layer");
+            let transform = metadata.transform_to_viewport(layer);
+            let [min, max] = metadata
+                .bounding_box_with_transform(layer, transform)
+                .expect("Path viewport bounds");
+            (
+                transform,
+                min.midpoint(max),
+                interface
+                    .compute_modified_vector(layer)
+                    .expect("editable source vector"),
+            )
+        };
+        let current = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, _| {
+                let canvas = item.scene_canvas.as_ref().expect("Canvas");
+                assert_eq!(canvas.navigation.expect("camera").camera, navigation.camera);
+                inspect(
+                    canvas
+                        .snapping_document
+                        .as_deref()
+                        .expect("source geometry"),
+                )
+            })
+        };
+        let (before, pivot, original_vector) = current(window);
+        let expected = DAffine2::from_translation(pivot)
+            * DAffine2::from_scale(viewport_scale)
+            * DAffine2::from_translation(-pivot)
+            * before;
+
+        click_graph_point(
+            window,
+            position,
+            gpui::MouseButton::Left,
+            Default::default(),
+        );
+        click_graph_point(
+            window,
+            position,
+            gpui::MouseButton::Right,
+            Default::default(),
+        );
+        paint(window);
+        assert!(window.debug_bounds(command).is_some());
+        click_graph_point(
+            window,
+            pane.origin + gpui::point(px(12.), px(12.)),
+            gpui::MouseButton::Left,
+            Default::default(),
+        );
+        paint(window);
+        assert!(window.debug_bounds(command).is_none());
+        assert!(current(window).0.abs_diff_eq(before, 1e-6));
+        item.read_with(window, |item, cx| assert!(!item.is_dirty(cx)));
+
+        click_graph_point(
+            window,
+            position,
+            gpui::MouseButton::Right,
+            Default::default(),
+        );
+        paint(window);
+        click(window, command);
+        window.run_until_parked();
+        paint(window);
+        let (after, retained_pivot, changed_vector) = current(window);
+        assert!(
+            after.abs_diff_eq(expected, 1e-6),
+            "expected {expected:?}, got {after:?}"
+        );
+        assert!(retained_pivot.abs_diff_eq(pivot, 1e-6));
+        assert_f_path_topology(&original_vector, &changed_vector);
+        assert_eq!(
+            original_vector.segment_domain.handles(),
+            changed_vector.segment_domain.handles()
+        );
+
+        window.dispatch_action(editor::actions::Undo);
+        window.run_until_parked();
+        paint(window);
+        assert!(current(window).0.abs_diff_eq(before, 1e-6));
+        window.dispatch_action(editor::actions::Redo);
+        window.run_until_parked();
+        paint(window);
+        assert!(current(window).0.abs_diff_eq(expected, 1e-6));
+
+        click(window, "GRAPHITE-GDD-CANVAS-BACK");
+        click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+        let destination = PathBuf::from("/project/flipped-artwork.gdd");
+        window.simulate_new_path_selection(|_| Some(destination.clone()));
+        window.run_until_parked();
+        let reopened = read_graphite_folder(filesystem.as_ref(), &destination)
+            .await
+            .expect("reopen reflected artwork");
+        let output = reopened
+            .render_document_canvas(mode.target(target), Some(navigation.camera))
+            .await
+            .expect("reopen Canvas");
+        let (actual, _, vector) = inspect(
+            output
+                .snapping_document
+                .as_deref()
+                .expect("saved source document"),
+        );
+        assert!(actual.abs_diff_eq(expected, 1e-6));
+        assert_f_path_topology(&original_vector, &vector);
+        assert_eq!(
+            original_vector.segment_domain.handles(),
+            vector.segment_domain.handles()
+        );
         assert_eq!(
             filesystem.load_bytes(&source).await.expect("original ZIP"),
             original.as_ref()

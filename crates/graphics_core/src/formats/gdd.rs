@@ -43,7 +43,7 @@ use graphite_editor::messages::portfolio::document::{
     },
     utility_types::{
         document_metadata::LayerNodeIdentifier,
-        misc::{GridSnapping, GridType, PTZ},
+        misc::{FlipAxis, GridSnapping, GridType, PTZ},
         network_interface::{
             FlowType, InputConnector, LayerPosition, NavigationMetadata, NodeNetworkInterface,
             NodePosition, NodeTemplate, NodeTemplateImplementation, NodeTypePersistentMetadata,
@@ -1909,7 +1909,16 @@ pub enum GddCanvasArtworkTransform {
 pub struct GddCanvasArtworkTransformEdit {
     snapshot: Arc<()>,
     nodes: Vec<GddGraphNode>,
-    transforms: BTreeMap<LayerNodeIdentifier, DAffine2>,
+    transforms: BTreeMap<LayerNodeIdentifier, CanvasArtworkTransformEffect>,
+}
+
+enum CanvasArtworkTransformEffect {
+    Set(DAffine2),
+    Reflect {
+        transform: DAffine2,
+        scope: DAffine2,
+        parent: DAffine2,
+    },
 }
 
 pub struct GddCanvasPathTransformStart {
@@ -12966,29 +12975,7 @@ impl InspectedGddV1 {
             .collect::<Result<Vec<_>, _>>()?;
         let normalized_pivot = Option::<DVec2>::from(reference)
             .ok_or(GddArchiveError::UnsupportedCanvasArtworkTransform)?;
-        let layers = self.resolve_root_layer_selection(source, nodes)?;
-        let interface = &source.network_interface;
-        if layers.iter().any(|layer| {
-            let node = layer.to_node();
-            interface.is_artboard(&node, &[])
-                || !interface.selected_nodes().layer_visible(*layer, interface)
-                || interface.selected_nodes().layer_locked(*layer, interface)
-        }) {
-            return Err(GddArchiveError::UnsupportedRootLayerEdit);
-        }
-
-        let mut document = detached_canvas_path_document(source)?;
-        document
-            .network_interface
-            .selected_nodes_mut(&[])
-            .ok_or(GddArchiveError::InvalidRootLayerGraph)?
-            .set_selected_nodes(
-                layers
-                    .iter()
-                    .copied()
-                    .map(LayerNodeIdentifier::to_node)
-                    .collect(),
-            );
+        let (document, layers) = self.prepare_canvas_artwork_selection(source, nodes)?;
         let mut pivot_gizmo = PivotGizmo::default();
         pivot_gizmo.state.enabled = true;
         pivot_gizmo.pivot.old_pivot_position = reference;
@@ -13071,6 +13058,95 @@ impl InspectedGddV1 {
         Ok(GddCanvasArtworkTransformEdit {
             snapshot: self.snapshot.clone(),
             nodes: nodes.to_vec(),
+            transforms: transforms
+                .into_iter()
+                .map(|(layer, transform)| (layer, CanvasArtworkTransformEffect::Set(transform)))
+                .collect(),
+        })
+    }
+
+    fn prepare_canvas_artwork_selection(
+        &self,
+        source: &DocumentMessageHandler,
+        nodes: &[GddGraphNode],
+    ) -> Result<(Box<DocumentMessageHandler>, Vec<LayerNodeIdentifier>), GddArchiveError> {
+        let layers = self.resolve_root_layer_selection(source, nodes)?;
+        let interface = &source.network_interface;
+        if layers.iter().any(|layer| {
+            let node = layer.to_node();
+            interface.is_artboard(&node, &[])
+                || !interface.selected_nodes().layer_visible(*layer, interface)
+                || interface.selected_nodes().layer_locked(*layer, interface)
+        }) {
+            return Err(GddArchiveError::UnsupportedRootLayerEdit);
+        }
+
+        let mut document = detached_canvas_path_document(source)?;
+        document
+            .network_interface
+            .selected_nodes_mut(&[])
+            .ok_or(GddArchiveError::InvalidRootLayerGraph)?
+            .set_selected_nodes(
+                layers
+                    .iter()
+                    .copied()
+                    .map(LayerNodeIdentifier::to_node)
+                    .collect(),
+            );
+        Ok((document, layers))
+    }
+
+    pub fn prepare_canvas_artwork_flip(
+        &self,
+        source: &DocumentMessageHandler,
+        nodes: &[GddGraphNode],
+        flip_axis: FlipAxis,
+    ) -> Result<GddCanvasArtworkTransformEdit, GddArchiveError> {
+        if self.hot_log_len() != 0 {
+            return Err(GddArchiveError::PendingGraphEdits);
+        }
+        let (mut document, layers) = self.prepare_canvas_artwork_selection(source, nodes)?;
+        let mut commands = VecDeque::new();
+        plan_document_layer_command(
+            &mut document,
+            DocumentMessage::FlipSelectedLayers { flip_axis },
+            &mut commands,
+        );
+        let mut transforms = BTreeMap::new();
+        for command in commands {
+            match command {
+                Message::Portfolio(PortfolioMessage::Document(
+                    DocumentMessage::GraphOperation(GraphOperationMessage::TransformChange {
+                        layer,
+                        transform,
+                        transform_in: TransformIn::Scope { scope },
+                        skip_rerender: false,
+                    }),
+                )) if layers.contains(&layer) && transform.is_finite() => {
+                    let parent = document.metadata().downstream_transform_to_viewport(layer);
+                    if !(scope * parent).inverse().is_finite() {
+                        return Err(GddArchiveError::UnsupportedCanvasArtworkTransform);
+                    }
+                    transforms.insert(
+                        layer,
+                        CanvasArtworkTransformEffect::Reflect {
+                            transform,
+                            scope,
+                            parent,
+                        },
+                    );
+                }
+                Message::Portfolio(PortfolioMessage::Document(DocumentMessage::AddTransaction)) => {
+                }
+                _ => return Err(GddArchiveError::UnsupportedCanvasArtworkTransform),
+            }
+        }
+        if transforms.is_empty() {
+            return Err(GddArchiveError::UnsupportedCanvasArtworkTransform);
+        }
+        Ok(GddCanvasArtworkTransformEdit {
+            snapshot: self.snapshot.clone(),
+            nodes: nodes.to_vec(),
             transforms,
         })
     }
@@ -13095,21 +13171,29 @@ impl InspectedGddV1 {
         self.finish_root_layer_edit(
             &mut document,
             |document| {
-                for (layer, transform) in edit.transforms {
-                    GraphOperationMessageHandler::default().process_message(
-                        GraphOperationMessage::TransformSet {
-                            layer,
+                for (layer, effect) in edit.transforms {
+                    let mut responses = VecDeque::new();
+                    let mut inputs = ModifyInputsContext::new_with_layer(
+                        layer,
+                        &mut document.network_interface,
+                        &mut responses,
+                    )
+                    .ok_or(GddArchiveError::IncompleteGraphNodeEdit)?;
+                    match effect {
+                        CanvasArtworkTransformEffect::Set(transform) => {
+                            inputs.transform_set(transform, TransformIn::Local, false);
+                        }
+                        CanvasArtworkTransformEffect::Reflect {
                             transform,
-                            transform_in: TransformIn::Local,
-                            skip_rerender: false,
-                        },
-                        &mut VecDeque::new(),
-                        GraphOperationMessageContext {
-                            network_interface: &mut document.network_interface,
-                            collapsed: &mut document.collapsed,
-                            node_graph: &mut document.node_graph_handler,
-                        },
-                    );
+                            scope,
+                            parent,
+                        } => inputs.transform_change_with_parent(
+                            transform,
+                            TransformIn::Scope { scope },
+                            parent,
+                            false,
+                        ),
+                    }
                 }
                 Ok(())
             },
