@@ -80,7 +80,7 @@ use graphite_editor::{
                 freehand_tool::{FreehandOptionsUpdate, FreehandTool, FreehandToolMessage},
                 path_tool::{PathOptionsUpdate, PathOverlayMode, PathTool},
                 pen_tool::PenTool,
-                spline_tool::{SplineTool, SplineToolMessage},
+                spline_tool::{SplineOptionsUpdate, SplineTool, SplineToolMessage},
             },
             transform_layer::{
                 TransformLayerMessage, TransformLayerMessageHandler,
@@ -360,8 +360,8 @@ pub enum GddArchiveError {
     UnsupportedCanvasPathInsertion,
     #[error("Draw inside an editable Artboard or at an open endpoint on the selected Path.")]
     UnsupportedCanvasDrawingGesture,
-    #[error("Enter a valid nonnegative Freehand stroke weight.")]
-    InvalidFreehandStrokeWeight,
+    #[error("Enter a valid nonnegative stroke weight.")]
+    InvalidDrawingStrokeWeight,
     #[error("The source Graphite Path tool could not initialize its native environment.")]
     SourcePathToolUnavailable,
     #[error("This Graphite Path point movement would produce invalid geometry.")]
@@ -996,7 +996,7 @@ pub enum GddCanvasPathDrawingTool {
     Spline,
 }
 
-pub const MAX_FREEHAND_STROKE_WEIGHT: f64 = (1_u64 << f64::MANTISSA_DIGITS) as f64;
+pub const MAX_DRAWING_STROKE_WEIGHT: f64 = (1_u64 << f64::MANTISSA_DIGITS) as f64;
 
 enum SourcePathDrawingTool {
     Pen(Box<PenTool>),
@@ -8168,7 +8168,7 @@ impl InspectedGddV1 {
         selection: Option<&GddCanvasArtworkHit>,
         (viewport_size, viewport_scale): (DVec2, f64),
         tool: GddCanvasPathDrawingTool,
-        freehand_weight: Option<f64>,
+        stroke_weight: Option<f64>,
         pointer: GddCanvasPathPointer,
     ) -> Result<GddCanvasPathDrawingGesture, GddArchiveError> {
         if !pointer.position.is_finite()
@@ -8243,9 +8243,6 @@ impl InspectedGddV1 {
             Some((layer, path, source)) => (Some((layer, path)), Some(source)),
             None => (None, None),
         };
-        let weight = (tool == GddCanvasPathDrawingTool::Freehand)
-            .then_some(freehand_weight)
-            .flatten();
         let (tool, working_color) = match tool {
             GddCanvasPathDrawingTool::Pen => (
                 SourcePathDrawingTool::Pen(Box::default()),
@@ -8274,19 +8271,28 @@ impl InspectedGddV1 {
             tool,
             shape: ShapeState::default(),
         };
-        if let Some(weight) = weight {
-            if !(0. ..=MAX_FREEHAND_STROKE_WEIGHT).contains(&weight) {
-                return Err(GddArchiveError::InvalidFreehandStrokeWeight);
+        if let Some(weight) = stroke_weight {
+            if !(0. ..=MAX_DRAWING_STROKE_WEIGHT).contains(&weight) {
+                return Err(GddArchiveError::InvalidDrawingStrokeWeight);
             }
+            let option = StrokeOptionsUpdate::LineWeight(weight);
+            let message = match gesture.tool {
+                SourcePathDrawingTool::Freehand(_) => {
+                    ToolMessage::Freehand(FreehandToolMessage::UpdateOptions {
+                        options: FreehandOptionsUpdate::StrokeOption(option),
+                    })
+                }
+                SourcePathDrawingTool::Spline(_) => {
+                    ToolMessage::Spline(SplineToolMessage::UpdateOptions {
+                        options: SplineOptionsUpdate::StrokeOption(option),
+                    })
+                }
+                SourcePathDrawingTool::Pen(_) => {
+                    return Err(GddArchiveError::UnsupportedCanvasDrawingGesture);
+                }
+            };
             // Apply the drawing default before exposing the selected layer to the tool.
-            gesture.dispatch(
-                ToolMessage::Freehand(FreehandToolMessage::UpdateOptions {
-                    options: FreehandOptionsUpdate::StrokeOption(StrokeOptionsUpdate::LineWeight(
-                        weight,
-                    )),
-                }),
-                pointer,
-            )?;
+            gesture.dispatch(message, pointer)?;
         }
         gesture
             .document

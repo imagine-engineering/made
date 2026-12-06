@@ -1114,7 +1114,8 @@ struct SavedSceneCanvas {
     artwork_hit: Option<GddCanvasArtworkHit>,
     path_tool: Option<crate::tools::CanvasPathTool>,
     freehand_weight: Option<f64>,
-    freehand_weight_form: Option<SavedFreehandWeightForm>,
+    spline_weight: Option<f64>,
+    drawing_weight_form: Option<SavedDrawingWeightForm>,
     artboard_draw: Option<SavedSceneArtboardDraw>,
     artboard_drag: Option<SavedSceneArtboardDrag>,
     artboard_view: Option<SavedSceneArtboardView>,
@@ -1130,7 +1131,8 @@ struct SavedSceneCanvas {
     frame: SavedSceneFrame,
 }
 
-struct SavedFreehandWeightForm {
+struct SavedDrawingWeightForm {
+    tool: GddCanvasPathDrawingTool,
     input: Entity<Editor>,
     error: Option<SharedString>,
 }
@@ -1443,6 +1445,22 @@ impl From<GddArtboardCanvasLayer> for SavedSceneArtboard {
 }
 
 impl SavedSceneCanvas {
+    fn drawing_weight(&self, tool: GddCanvasPathDrawingTool) -> Option<f64> {
+        match tool {
+            GddCanvasPathDrawingTool::Pen => None,
+            GddCanvasPathDrawingTool::Freehand => self.freehand_weight,
+            GddCanvasPathDrawingTool::Spline => self.spline_weight,
+        }
+    }
+
+    fn drawing_weight_tool(&self) -> Option<GddCanvasPathDrawingTool> {
+        self.path_tool
+            .as_ref()
+            .filter(|tool| tool.drag.is_none())
+            .and_then(|tool| tool.drawing_tool)
+            .filter(|tool| *tool != GddCanvasPathDrawingTool::Pen)
+    }
+
     fn select_tool_active(&self) -> bool {
         self.graph_overlay.is_none()
             && self.path_tool.is_none()
@@ -1565,7 +1583,7 @@ impl SavedSceneCanvas {
     fn clear_path_tool(&mut self, window: Option<&mut Window>, cx: &mut App) {
         drop(self.take_path_anchor_drag(window, cx));
         self.path_tool = None;
-        self.freehand_weight_form = None;
+        self.drawing_weight_form = None;
     }
 
     fn retire_grid_frame(&mut self, window: Option<&mut Window>, cx: &mut App) {
@@ -2819,7 +2837,8 @@ impl GraphiteDocumentItem {
             artwork_hit: None,
             path_tool: None,
             freehand_weight: None,
-            freehand_weight_form: None,
+            spline_weight: None,
+            drawing_weight_form: None,
             artboard_draw: None,
             artboard_drag: None,
             artboard_view: None,
@@ -4741,21 +4760,22 @@ impl GraphiteDocumentItem {
         cx.notify();
     }
 
-    fn toggle_scene_freehand_weight(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(canvas) = self.scene_canvas.as_mut().filter(|canvas| {
-            Arc::ptr_eq(&canvas.revision, &self.model.read(cx).revision)
-                && canvas.path_tool.as_ref().is_some_and(|tool| {
-                    tool.drawing_tool == Some(GddCanvasPathDrawingTool::Freehand)
-                        && tool.drag.is_none()
-                })
-        }) else {
+    fn toggle_scene_drawing_weight(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(canvas) = self
+            .scene_canvas
+            .as_mut()
+            .filter(|canvas| Arc::ptr_eq(&canvas.revision, &self.model.read(cx).revision))
+        else {
             return;
         };
-        if canvas.freehand_weight_form.take().is_some() {
+        let Some(tool) = canvas.drawing_weight_tool() else {
+            return;
+        };
+        if canvas.drawing_weight_form.take().is_some() {
             self.focus_handle.focus(window, cx);
         } else {
             let weight = canvas
-                .freehand_weight
+                .drawing_weight(tool)
                 .unwrap_or(graphite_editor::consts::DEFAULT_STROKE_WIDTH);
             let input = cx.new(|cx| {
                 let mut editor = Editor::single_line(window, cx);
@@ -4763,44 +4783,51 @@ impl GraphiteDocumentItem {
                 editor
             });
             input.focus_handle(cx).focus(window, cx);
-            canvas.freehand_weight_form = Some(SavedFreehandWeightForm { input, error: None });
+            canvas.drawing_weight_form = Some(SavedDrawingWeightForm {
+                tool,
+                input,
+                error: None,
+            });
         }
         cx.notify();
     }
 
-    fn apply_scene_freehand_weight(
+    fn apply_scene_drawing_weight(
         &mut self,
         input: EntityId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(canvas) = self.scene_canvas.as_mut().filter(|canvas| {
-            Arc::ptr_eq(&canvas.revision, &self.model.read(cx).revision)
-                && canvas.path_tool.as_ref().is_some_and(|tool| {
-                    tool.drawing_tool == Some(GddCanvasPathDrawingTool::Freehand)
-                        && tool.drag.is_none()
-                })
-        }) else {
-            return;
-        };
-        let Some(form) = canvas
-            .freehand_weight_form
+        let Some(canvas) = self
+            .scene_canvas
             .as_mut()
-            .filter(|form| form.input.entity_id() == input)
+            .filter(|canvas| Arc::ptr_eq(&canvas.revision, &self.model.read(cx).revision))
         else {
             return;
         };
-        let max = graphics_core::formats::gdd::MAX_FREEHAND_STROKE_WEIGHT;
+        let tool = canvas.drawing_weight_tool();
+        let Some(form) = canvas
+            .drawing_weight_form
+            .as_mut()
+            .filter(|form| Some(form.tool) == tool && form.input.entity_id() == input)
+        else {
+            return;
+        };
+        let max = graphics_core::formats::gdd::MAX_DRAWING_STROKE_WEIGHT;
         let text = form.input.read(cx).text(cx);
         if let Some(weight) = graphite_core_types::misc::parse_f64(text.trim())
             .filter(|weight| (0. ..=max).contains(weight))
         {
-            canvas.freehand_weight = Some(weight);
-            canvas.freehand_weight_form = None;
+            match form.tool {
+                GddCanvasPathDrawingTool::Freehand => canvas.freehand_weight = Some(weight),
+                GddCanvasPathDrawingTool::Spline => canvas.spline_weight = Some(weight),
+                GddCanvasPathDrawingTool::Pen => return,
+            }
+            canvas.drawing_weight_form = None;
             self.focus_handle.focus(window, cx);
         } else {
             form.error = Some(
-                GddArchiveError::InvalidFreehandStrokeWeight
+                GddArchiveError::InvalidDrawingStrokeWeight
                     .to_string()
                     .into(),
             );
@@ -4850,7 +4877,7 @@ impl GraphiteDocumentItem {
         let weight = self
             .scene_canvas
             .as_ref()
-            .and_then(|canvas| canvas.freehand_weight);
+            .and_then(|canvas| canvas.drawing_weight(drawing_tool));
         let gesture = archive.start_canvas_path_drawing(
             document,
             artwork.as_ref(),
@@ -6953,14 +6980,14 @@ impl GraphiteDocumentItem {
         )
     }
 
-    fn render_scene_freehand_weight(
+    fn render_scene_drawing_weight(
         &self,
-        form: &SavedFreehandWeightForm,
+        form: &SavedDrawingWeightForm,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let input = form.input.entity_id();
         v_flex()
-            .id("graphite-freehand-weight")
+            .id("graphite-drawing-weight")
             .occlude()
             .absolute()
             .bottom_12()
@@ -6979,9 +7006,9 @@ impl GraphiteDocumentItem {
                     .child(Label::new("Stroke weight").size(LabelSize::Small))
                     .child(
                         div()
-                            .id("graphite-freehand-weight-input")
-                            .debug_selector(|| "GRAPHITE-GDD-FREEHAND-WEIGHT-INPUT".into())
-                            .aria_label("Freehand stroke weight in pixels")
+                            .id("graphite-drawing-weight-input")
+                            .debug_selector(|| "GRAPHITE-GDD-DRAWING-WEIGHT-INPUT".into())
+                            .aria_label("Stroke weight in pixels")
                             .flex_1()
                             .min_w_0()
                             .px_1()
@@ -6996,11 +7023,11 @@ impl GraphiteDocumentItem {
                                     }
                                     match event.keystroke.key.as_str() {
                                         "enter" => {
-                                            item.apply_scene_freehand_weight(input, window, cx);
+                                            item.apply_scene_drawing_weight(input, window, cx);
                                             cx.stop_propagation();
                                         }
                                         "escape" => {
-                                            item.toggle_scene_freehand_weight(window, cx);
+                                            item.toggle_scene_drawing_weight(window, cx);
                                             cx.stop_propagation();
                                         }
                                         _ => {}
@@ -7012,8 +7039,8 @@ impl GraphiteDocumentItem {
                     .child(Label::new("px").size(LabelSize::Small)),
             )
             .child(
-                Button::new("graphite-freehand-weight-apply", "Apply").on_click(cx.listener(
-                    move |item, _, window, cx| item.apply_scene_freehand_weight(input, window, cx),
+                Button::new("graphite-drawing-weight-apply", "Apply").on_click(cx.listener(
+                    move |item, _, window, cx| item.apply_scene_drawing_weight(input, window, cx),
                 )),
             )
             .when_some(form.error.clone(), |view, error| {
@@ -7948,12 +7975,12 @@ canvas.resize_armed = !canvas.resize_armed;
                                         item.toggle_scene_path_tool(Some(GddCanvasPathDrawingTool::Freehand), window, cx);
                                     }))),
                         ))
-                        .when(freehand_active && path_drag.is_none(), |controls| controls.child(
-                            div().occlude().debug_selector(|| "GRAPHITE-GDD-CANVAS-FREEHAND-WEIGHT".into())
-                                .child(Button::new("graphite-freehand-weight-control", "Stroke Weight")
-                                    .toggle_state(canvas.freehand_weight_form.is_some())
+                        .when(canvas.drawing_weight_tool().is_some(), |controls| controls.child(
+                            div().occlude().debug_selector(|| "GRAPHITE-GDD-CANVAS-DRAWING-WEIGHT".into())
+                                .child(Button::new("graphite-drawing-weight-control", "Stroke Weight")
+                                    .toggle_state(canvas.drawing_weight_form.is_some())
                                     .on_click(cx.listener(|item, _, window, cx| {
-                                        item.toggle_scene_freehand_weight(window, cx);
+                                        item.toggle_scene_drawing_weight(window, cx);
                                     }))),
                         ))
                         .when(can_edit_path || path_active, |controls| controls.child(
@@ -8013,7 +8040,7 @@ canvas.resize_armed = !canvas.resize_armed;
                     .map(|form| self.render_scene_grid_options(form, cx)),
             )
             .children(canvas.brush_options_form.as_ref().map(|form| self.render_scene_brush_options(form, cx)))
-            .children(canvas.freehand_weight_form.as_ref().map(|form| self.render_scene_freehand_weight(form, cx)))
+            .children(canvas.drawing_weight_form.as_ref().map(|form| self.render_scene_drawing_weight(form, cx)))
             .children(position_form.map(|form| self.render_scene_path_position(form, cx)))
     }
 
@@ -12073,7 +12100,7 @@ canvas.resize_armed = !canvas.resize_armed;
         let field_focused = self
             .scene_canvas
             .as_ref()
-            .and_then(|canvas| canvas.freehand_weight_form.as_ref())
+            .and_then(|canvas| canvas.drawing_weight_form.as_ref())
             .is_some_and(|form| editor_focused(&form.input))
             || self
                 .node_insert
@@ -34866,6 +34893,17 @@ mod tests {
             .await;
     }
 
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_tool_004_2_workspace_uses_the_selected_spline_weight(cx: &mut TestAppContext) {
+        check_workspace_draws_and_saves_a_new_path(
+            cx,
+            GddCanvasPathDrawingTool::Spline,
+            Some(7.25),
+        )
+        .await;
+    }
+
     async fn check_workspace_draws_and_saves_a_new_path(
         cx: &mut TestAppContext,
         drawing_tool: GddCanvasPathDrawingTool,
@@ -35036,15 +35074,15 @@ mod tests {
         };
         click(window, selector);
         if let Some(weight) = weight {
-            click(window, "GRAPHITE-GDD-CANVAS-FREEHAND-WEIGHT");
+            click(window, "GRAPHITE-GDD-CANVAS-DRAWING-WEIGHT");
             assert!(
                 window
-                    .debug_bounds("GRAPHITE-GDD-FREEHAND-WEIGHT-INPUT")
+                    .debug_bounds("GRAPHITE-GDD-DRAWING-WEIGHT-INPUT")
                     .is_some(),
-                "Freehand stroke weight editor did not open"
+                "Stroke weight editor did not open"
             );
             let enter_weight = |window: &mut gpui::VisualTestContext, value: &str| {
-                click(window, "GRAPHITE-GDD-FREEHAND-WEIGHT-INPUT");
+                click(window, "GRAPHITE-GDD-DRAWING-WEIGHT-INPUT");
                 window.dispatch_action(editor::actions::SelectAll);
                 window.simulate_input(value);
                 window.simulate_keystrokes("enter");
@@ -35054,18 +35092,18 @@ mod tests {
             item.read_with(window, |item, cx| {
                 let canvas = item.scene_canvas.as_ref().expect("Canvas");
                 let form = canvas
-                    .freehand_weight_form
+                    .drawing_weight_form
                     .as_ref()
-                    .expect("Freehand weight editor");
+                    .expect("Stroke weight editor");
                 assert!(form.error.is_some());
-                assert!(canvas.freehand_weight.is_none());
+                assert!(canvas.drawing_weight(drawing_tool).is_none());
                 assert!(Arc::ptr_eq(&item.model.read(cx).revision, &revision));
             });
             enter_weight(window, &weight.to_string());
             item.read_with(window, |item, cx| {
                 let canvas = item.scene_canvas.as_ref().expect("Canvas");
-                assert_eq!(canvas.freehand_weight, Some(weight));
-                assert!(canvas.freehand_weight_form.is_none());
+                assert_eq!(canvas.drawing_weight(drawing_tool), Some(weight));
+                assert!(canvas.drawing_weight_form.is_none());
                 assert!(Arc::ptr_eq(&item.model.read(cx).revision, &revision));
                 assert!(!item.is_dirty(cx));
             });
