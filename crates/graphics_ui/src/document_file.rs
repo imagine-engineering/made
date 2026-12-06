@@ -25,21 +25,21 @@ use graphics_core::formats::{
         ArchiveFormat, GddArchiveBudget, GddArchiveError, GddArtboardCanvasLayer,
         GddArtboardCanvasPick, GddArtboardGeometry, GddArtworkFill, GddArtworkFont,
         GddArtworkTextLayout, GddCanvasArtworkHit, GddCanvasArtworkNudge,
-        GddCanvasArtworkTransform, GddCanvasBrushTarget, GddCanvasDrawnPathLayer,
-        GddCanvasPathAnchor, GddCanvasPathDeleteMode, GddCanvasPathDrawingEdit,
-        GddCanvasPathDrawingGesture, GddCanvasPathDrawingTool, GddCanvasPathEdit,
-        GddCanvasPathHandle, GddCanvasPathHandleEdit, GddCanvasPathHandleModifiers,
-        GddCanvasPathPointer, GddCanvasPathTransformStart, GddCanvasRenderTarget,
-        GddCanvasToolReadyStatus, GddCanvasWorkingColorAction, GddCombineVec2Input,
-        GddDocumentCanvasOutput, GddEllipseAxis, GddExportContent, GddGraphGeometry,
-        GddGraphInputPort, GddGraphInspection, GddGraphLayerPreview, GddGraphNetwork, GddGraphNode,
-        GddGraphPortSource, GddHistoryDirection, GddLayerBlendingChange, GddLayerGrouping,
-        GddLayerOpacityKind, GddLayerOrder, GddNoisePatternChoice, GddNumericGraphEvaluator,
-        GddNumericImportKind, GddNumericValue, GddPinnedNodeMove, GddRasterAdjustmentInput,
-        GddRasterAdjustmentValue, GddRecoverySource, GddRootLayer, GddRootLayerChange,
-        GddSavedView, GddSplitVec2Input, ImportOrExport, InspectedGddV1, StorageNodeId,
-        canvas_tool_ready_status, change_canvas_working_colors, create_gdd_folder,
-        create_gdd_folder_from_image, inspect_gdd_folder_files, open_gdd_archive,
+        GddCanvasArtworkTransform, GddCanvasBrushTarget, GddCanvasDrawingEdit,
+        GddCanvasDrawingGesture, GddCanvasDrawingTool, GddCanvasDrawnLayer, GddCanvasPathAnchor,
+        GddCanvasPathDeleteMode, GddCanvasPathEdit, GddCanvasPathHandle, GddCanvasPathHandleEdit,
+        GddCanvasPathHandleModifiers, GddCanvasPathPointer, GddCanvasPathTransformStart,
+        GddCanvasRenderTarget, GddCanvasShape, GddCanvasToolReadyStatus,
+        GddCanvasWorkingColorAction, GddCombineVec2Input, GddDocumentCanvasOutput, GddEllipseAxis,
+        GddExportContent, GddGraphGeometry, GddGraphInputPort, GddGraphInspection,
+        GddGraphLayerPreview, GddGraphNetwork, GddGraphNode, GddGraphPortSource,
+        GddHistoryDirection, GddLayerBlendingChange, GddLayerGrouping, GddLayerOpacityKind,
+        GddLayerOrder, GddNoisePatternChoice, GddNumericGraphEvaluator, GddNumericImportKind,
+        GddNumericValue, GddPinnedNodeMove, GddRasterAdjustmentInput, GddRasterAdjustmentValue,
+        GddRecoverySource, GddRootLayer, GddRootLayerChange, GddSavedView, GddSplitVec2Input,
+        ImportOrExport, InspectedGddV1, StorageNodeId, canvas_tool_ready_status,
+        change_canvas_working_colors, create_gdd_folder, create_gdd_folder_from_image,
+        inspect_gdd_folder_files, open_gdd_archive,
     },
     legacy::{LegacyDocumentSchema, PreservedLegacyDocument, inspect_legacy_document},
 };
@@ -115,6 +115,8 @@ actions!(
         OpenGraphiteFolder,
         /// Activates the Select tool in the Graphite Canvas.
         ActivateCanvasSelectTool,
+        ActivateCanvasRectangleTool,
+        ActivateCanvasEllipseTool,
         /// Activates the Pen tool in the Graphite Canvas.
         ActivateCanvasPenTool,
         /// Activates the Freehand tool in the Graphite Canvas.
@@ -188,6 +190,8 @@ pub(crate) fn init(cx: &mut App) {
     };
     cx.bind_keys([
         gpui::KeyBinding::new("v", ActivateCanvasSelectTool, Some("GraphiteCanvas")),
+        gpui::KeyBinding::new("m", ActivateCanvasRectangleTool, Some("GraphiteCanvas")),
+        gpui::KeyBinding::new("e", ActivateCanvasEllipseTool, Some("GraphiteCanvas")),
         gpui::KeyBinding::new("p", ActivateCanvasPenTool, Some("GraphiteCanvas")),
         gpui::KeyBinding::new("n", ActivateCanvasFreehandTool, Some("GraphiteCanvas")),
         gpui::KeyBinding::new("d", ResetCanvasWorkingColors, Some("GraphiteCanvas")),
@@ -1060,7 +1064,7 @@ enum CanvasPathEdit {
     Anchor(Arc<GddCanvasPathAnchor>, DVec2),
     Handle(Box<GddCanvasPathHandleEdit>),
     Path(Box<GddCanvasPathEdit>),
-    DrawnPath(Box<GddCanvasDrawnPathLayer>),
+    DrawnLayer(Box<GddCanvasDrawnLayer>),
 }
 
 impl CanvasPathEdit {
@@ -1083,8 +1087,8 @@ impl CanvasPathEdit {
                     .edit_canvas_path_in_copy(&edit, ARCHIVE_BUDGET)
                     .await
             }
-            Self::DrawnPath(edit) => archive
-                .create_canvas_drawn_path_in_copy(*edit, ARCHIVE_BUDGET)
+            Self::DrawnLayer(edit) => archive
+                .create_canvas_drawn_layer_in_copy(*edit, ARCHIVE_BUDGET)
                 .await
                 .map(|(archive, _)| archive),
         }
@@ -1115,9 +1119,9 @@ impl CanvasPathEdit {
                     .render_document_path_draft(&node, edit, target, camera)
                     .await
             }
-            Self::DrawnPath(edit) => {
+            Self::DrawnLayer(edit) => {
                 archive
-                    .render_document_drawn_path_draft(edit, target, camera)
+                    .render_document_drawn_layer_draft(edit, target, camera)
                     .await
             }
         }
@@ -1132,7 +1136,7 @@ impl CanvasPathEdit {
                 Self::Anchor(anchor, _) => anchor.matches_node(node),
                 Self::Handle(edit) => edit.matches_node(node),
                 Self::Path(edit) => edit.matches_node(node),
-                Self::DrawnPath(_) => false,
+                Self::DrawnLayer(_) => false,
             })
             .ok_or(GddArchiveError::StaleGraphNode)
     }
@@ -1202,7 +1206,7 @@ struct SavedFillColorsForm {
 }
 
 struct SavedDrawingWeightForm {
-    tool: GddCanvasPathDrawingTool,
+    tool: GddCanvasDrawingTool,
     input: Entity<Editor>,
     error: Option<SharedString>,
 }
@@ -1540,20 +1544,25 @@ impl From<GddArtboardCanvasLayer> for SavedSceneArtboard {
 }
 
 impl SavedSceneCanvas {
-    fn drawing_weight(&self, tool: GddCanvasPathDrawingTool) -> Option<f64> {
+    fn drawing_weight(&self, tool: GddCanvasDrawingTool) -> Option<f64> {
         match tool {
-            GddCanvasPathDrawingTool::Pen => None,
-            GddCanvasPathDrawingTool::Freehand => self.freehand_weight,
-            GddCanvasPathDrawingTool::Spline => self.spline_weight,
+            GddCanvasDrawingTool::Pen | GddCanvasDrawingTool::Shape(_) => None,
+            GddCanvasDrawingTool::Freehand => self.freehand_weight,
+            GddCanvasDrawingTool::Spline => self.spline_weight,
         }
     }
 
-    fn drawing_weight_tool(&self) -> Option<GddCanvasPathDrawingTool> {
+    fn drawing_weight_tool(&self) -> Option<GddCanvasDrawingTool> {
         self.path_tool
             .as_ref()
             .filter(|tool| tool.drag.is_none())
             .and_then(|tool| tool.drawing_tool)
-            .filter(|tool| *tool != GddCanvasPathDrawingTool::Pen)
+            .filter(|tool| {
+                matches!(
+                    tool,
+                    GddCanvasDrawingTool::Freehand | GddCanvasDrawingTool::Spline
+                )
+            })
     }
 
     fn select_tool_active(&self) -> bool {
@@ -5862,9 +5871,35 @@ impl GraphiteDocumentItem {
         false
     }
 
+    fn activate_scene_shape_tool(
+        &mut self,
+        shape: GddCanvasShape,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mode = Some(GddCanvasDrawingTool::Shape(shape));
+        if self.scene_vector_document(cx).is_none()
+            || self
+                .scene_canvas
+                .as_ref()
+                .is_none_or(|canvas| canvas.artboards.is_empty())
+        {
+            return false;
+        }
+        if !self
+            .scene_canvas
+            .as_ref()
+            .and_then(|canvas| canvas.path_tool.as_ref())
+            .is_some_and(|tool| tool.drawing_tool == mode)
+        {
+            self.toggle_scene_path_tool(mode, window, cx);
+        }
+        true
+    }
+
     fn toggle_scene_path_tool(
         &mut self,
-        drawing_tool: Option<GddCanvasPathDrawingTool>,
+        drawing_tool: Option<GddCanvasDrawingTool>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -5983,9 +6018,9 @@ impl GraphiteDocumentItem {
             .filter(|weight| (0. ..=max).contains(weight))
         {
             match form.tool {
-                GddCanvasPathDrawingTool::Freehand => canvas.freehand_weight = Some(weight),
-                GddCanvasPathDrawingTool::Spline => canvas.spline_weight = Some(weight),
-                GddCanvasPathDrawingTool::Pen => return,
+                GddCanvasDrawingTool::Freehand => canvas.freehand_weight = Some(weight),
+                GddCanvasDrawingTool::Spline => canvas.spline_weight = Some(weight),
+                GddCanvasDrawingTool::Pen | GddCanvasDrawingTool::Shape(_) => return,
             }
             canvas.drawing_weight_form = None;
             self.focus_handle.focus(window, cx);
@@ -6001,7 +6036,7 @@ impl GraphiteDocumentItem {
 
     fn press_scene_path_drawing(
         &mut self,
-        drawing_tool: GddCanvasPathDrawingTool,
+        drawing_tool: GddCanvasDrawingTool,
         pane: gpui::Bounds<gpui::Pixels>,
         event: &gpui::MouseDownEvent,
         window: &mut Window,
@@ -6014,14 +6049,17 @@ impl GraphiteDocumentItem {
             .and_then(|canvas| canvas.path_tool.as_ref())
             .and_then(|tool| tool.drag.as_ref());
         if let Some(drag) = existing {
-            if drawing_tool == GddCanvasPathDrawingTool::Freehand {
+            if matches!(
+                drawing_tool,
+                GddCanvasDrawingTool::Freehand | GddCanvasDrawingTool::Shape(_)
+            ) {
                 cx.stop_propagation();
                 return true;
             }
             let motion = drag.target.motion(start - drag.start, event.modifiers);
             return self.step_scene_click_drawing(
                 motion,
-                GddCanvasPathDrawingGesture::press,
+                GddCanvasDrawingGesture::press,
                 window,
                 cx,
             );
@@ -6042,12 +6080,19 @@ impl GraphiteDocumentItem {
             .scene_canvas
             .as_ref()
             .and_then(|canvas| canvas.drawing_weight(drawing_tool));
-        let gesture = archive.start_canvas_path_drawing(
+        let gesture = archive.start_canvas_drawing(
             document,
             artwork.as_ref(),
             (viewport.logical_size(), viewport.scale),
             drawing_tool,
-            weight,
+            (
+                weight,
+                if matches!(drawing_tool, GddCanvasDrawingTool::Shape(_)) {
+                    self.canvas_working_colors
+                } else {
+                    graphics_core::formats::gdd::DEFAULT_CANVAS_WORKING_COLORS
+                },
+            ),
             pointer,
         );
         let Some(tool) = self
@@ -6086,7 +6131,7 @@ impl GraphiteDocumentItem {
         &mut self,
         motion: CanvasPathMotion,
         step: impl FnOnce(
-            &mut GddCanvasPathDrawingGesture,
+            &mut GddCanvasDrawingGesture,
             GddCanvasPathPointer,
         ) -> Result<(), GddArchiveError>,
         window: &mut Window,
@@ -6391,7 +6436,7 @@ impl GraphiteDocumentItem {
                 );
                 return self.step_scene_click_drawing(
                     motion,
-                    GddCanvasPathDrawingGesture::release,
+                    GddCanvasDrawingGesture::release,
                     window,
                     cx,
                 );
@@ -6966,7 +7011,7 @@ impl GraphiteDocumentItem {
             let revision = model.revision.clone();
             let edit = match drag.target {
                 CanvasPathTarget::Transform(gesture) => gesture.finish().map(|edit| {
-                    edit.map(|edit| GddCanvasPathDrawingEdit::ExistingPath(Box::new(edit)))
+                    edit.map(|edit| GddCanvasDrawingEdit::ExistingPath(Box::new(edit)))
                 }),
                 CanvasPathTarget::Drawing(gesture) => {
                     gesture.finish(drag.motion.pointer_at(drag.start))
@@ -6983,12 +7028,12 @@ impl GraphiteDocumentItem {
         &mut self,
         archive: Arc<InspectedGddV1>,
         revision: Arc<()>,
-        edit: Result<Option<GddCanvasPathDrawingEdit>, GddArchiveError>,
+        edit: Result<Option<GddCanvasDrawingEdit>, GddArchiveError>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match edit {
-            Ok(Some(GddCanvasPathDrawingEdit::ExistingPath(edit))) => self.stage_working_snapshot(
+            Ok(Some(GddCanvasDrawingEdit::ExistingPath(edit))) => self.stage_working_snapshot(
                 revision,
                 async move {
                     archive
@@ -6998,17 +7043,16 @@ impl GraphiteDocumentItem {
                 window,
                 cx,
             ),
-            Ok(Some(GddCanvasPathDrawingEdit::NewLayer(edit))) => self
-                .stage_working_layer_snapshot(
-                    revision,
-                    async move {
-                        archive
-                            .create_canvas_drawn_path_in_copy(*edit, ARCHIVE_BUDGET)
-                            .await
-                    },
-                    window,
-                    cx,
-                ),
+            Ok(Some(GddCanvasDrawingEdit::NewLayer(edit))) => self.stage_working_layer_snapshot(
+                revision,
+                async move {
+                    archive
+                        .create_canvas_drawn_layer_in_copy(*edit, ARCHIVE_BUDGET)
+                        .await
+                },
+                window,
+                cx,
+            ),
             Ok(None) => {}
             Err(error) => self.copy_feedback = Some((error.to_string().into(), Color::Error)),
         }
@@ -7797,8 +7841,8 @@ impl GraphiteDocumentItem {
                 .map(|edit| edit.map(|edit| CanvasPathEdit::Path(Box::new(edit)))),
             CanvasPathTarget::Drawing(gesture) => gesture.edit().map(|edit| {
                 edit.map(|edit| match edit {
-                    GddCanvasPathDrawingEdit::ExistingPath(edit) => CanvasPathEdit::Path(edit),
-                    GddCanvasPathDrawingEdit::NewLayer(edit) => CanvasPathEdit::DrawnPath(edit),
+                    GddCanvasDrawingEdit::ExistingPath(edit) => CanvasPathEdit::Path(edit),
+                    GddCanvasDrawingEdit::NewLayer(edit) => CanvasPathEdit::DrawnLayer(edit),
                 })
             }),
         };
@@ -9369,11 +9413,15 @@ impl GraphiteDocumentItem {
         let path_handle_overlay = self.render_scene_path_handle_overlay(canvas, window, cx);
         let path_pivot = self.render_scene_path_pivot(canvas, window, cx);
         let drawing_tool = canvas.path_tool.as_ref().and_then(|tool| tool.drawing_tool);
-        let pen_active = drawing_tool == Some(GddCanvasPathDrawingTool::Pen);
-        let freehand_active = drawing_tool == Some(GddCanvasPathDrawingTool::Freehand);
-        let spline_active = drawing_tool == Some(GddCanvasPathDrawingTool::Spline);
+        let pen_active = drawing_tool == Some(GddCanvasDrawingTool::Pen);
+        let freehand_active = drawing_tool == Some(GddCanvasDrawingTool::Freehand);
+        let spline_active = drawing_tool == Some(GddCanvasDrawingTool::Spline);
         let can_edit_vector = self.scene_vector_document(cx).is_some();
         let can_draw_path = !canvas.artboards.is_empty() && can_edit_vector;
+        let rectangle_active =
+            drawing_tool == Some(GddCanvasDrawingTool::Shape(GddCanvasShape::Rectangle));
+        let ellipse_active =
+            drawing_tool == Some(GddCanvasDrawingTool::Shape(GddCanvasShape::Ellipse));
         let path_active = canvas.path_tool.is_some() && drawing_tool.is_none();
         let path_context = self.scene_path_context(cx);
         let handle_constraint = path_context
@@ -9752,6 +9800,8 @@ canvas.resize_armed = !canvas.resize_armed;
                             || pen_active
                             || freehand_active
                             || spline_active
+                            || rectangle_active
+                            || ellipse_active
                             || (can_draw && canvas.draw_armed))
                             && canvas.pan.is_none()
                             && canvas.artboard_drag.is_none(),
@@ -10018,12 +10068,25 @@ canvas.resize_armed = !canvas.resize_armed;
                             .on_click(cx.listener(|item, _, window, cx| {
                                 item.activate_scene_select_tool(window, cx);
                             }))))
+                        .when(can_draw_path || rectangle_active || ellipse_active, |controls| {
+                            controls.children([
+                                (GddCanvasShape::Rectangle, "graphite-gdd-canvas-rectangle-tool", "GRAPHITE-GDD-CANVAS-RECTANGLE-TOOL", "Rectangle", rectangle_active),
+                                (GddCanvasShape::Ellipse, "graphite-gdd-canvas-ellipse-tool", "GRAPHITE-GDD-CANVAS-ELLIPSE-TOOL", "Ellipse", ellipse_active),
+                            ].map(|(shape, id, selector, label, active)| {
+                                div().occlude().debug_selector(move || selector.into())
+                                    .child(Button::new(id, label)
+                                        .toggle_state(active)
+                                        .on_click(cx.listener(move |item, _, window, cx| {
+                                            item.activate_scene_shape_tool(shape, window, cx);
+                                        })))
+                            }))
+                        })
                         .when(can_draw_path || spline_active, |controls| controls.child(
                             div().occlude().debug_selector(|| "GRAPHITE-GDD-CANVAS-SPLINE-TOOL".into())
                                 .child(Button::new("graphite-gdd-canvas-spline-tool", "Spline")
                                     .toggle_state(spline_active)
                                     .on_click(cx.listener(|item, _, window, cx| {
-                                        item.toggle_scene_path_tool(Some(GddCanvasPathDrawingTool::Spline), window, cx);
+                                        item.toggle_scene_path_tool(Some(GddCanvasDrawingTool::Spline), window, cx);
                                     }))),
                         ))
                         .when(can_edit_vector || canvas.fill_armed, |controls| controls.child(
@@ -10078,7 +10141,7 @@ canvas.resize_armed = !canvas.resize_armed;
                                 .child(Button::new("graphite-gdd-canvas-pen-tool", "Pen")
                                     .toggle_state(pen_active)
                                     .on_click(cx.listener(|item, _, window, cx| {
-                                        item.toggle_scene_path_tool(Some(GddCanvasPathDrawingTool::Pen), window, cx);
+                                        item.toggle_scene_path_tool(Some(GddCanvasDrawingTool::Pen), window, cx);
                                     }))),
                         ))
                         .when(can_draw_path || can_edit_path || freehand_active, |controls| controls.child(
@@ -10086,7 +10149,7 @@ canvas.resize_armed = !canvas.resize_armed;
                                 .child(Button::new("graphite-gdd-canvas-freehand-tool", "Freehand")
                                     .toggle_state(freehand_active)
                                     .on_click(cx.listener(|item, _, window, cx| {
-                                        item.toggle_scene_path_tool(Some(GddCanvasPathDrawingTool::Freehand), window, cx);
+                                        item.toggle_scene_path_tool(Some(GddCanvasDrawingTool::Freehand), window, cx);
                                     }))),
                         ))
                         .when(canvas.drawing_weight_tool().is_some(), |controls| controls.child(
@@ -18571,9 +18634,31 @@ impl Render for GraphiteDocumentItem {
                     }
                 }),
             )
+            .on_action(
+                cx.listener(|item, _: &ActivateCanvasRectangleTool, window, cx| {
+                    if item.focus_handle.is_focused(window)
+                        && item.activate_scene_shape_tool(GddCanvasShape::Rectangle, window, cx)
+                    {
+                        cx.stop_propagation();
+                    } else {
+                        cx.propagate();
+                    }
+                }),
+            )
+            .on_action(
+                cx.listener(|item, _: &ActivateCanvasEllipseTool, window, cx| {
+                    if item.focus_handle.is_focused(window)
+                        && item.activate_scene_shape_tool(GddCanvasShape::Ellipse, window, cx)
+                    {
+                        cx.stop_propagation();
+                    } else {
+                        cx.propagate();
+                    }
+                }),
+            )
             .on_action(cx.listener(|item, _: &ActivateCanvasPenTool, window, cx| {
                 if item.focus_handle.is_focused(window) {
-                    item.toggle_scene_path_tool(Some(GddCanvasPathDrawingTool::Pen), window, cx);
+                    item.toggle_scene_path_tool(Some(GddCanvasDrawingTool::Pen), window, cx);
                     cx.stop_propagation();
                 } else {
                     cx.propagate();
@@ -18583,7 +18668,7 @@ impl Render for GraphiteDocumentItem {
                 cx.listener(|item, _: &ActivateCanvasFreehandTool, window, cx| {
                     if item.focus_handle.is_focused(window) {
                         item.toggle_scene_path_tool(
-                            Some(GddCanvasPathDrawingTool::Freehand),
+                            Some(GddCanvasDrawingTool::Freehand),
                             window,
                             cx,
                         );
@@ -37245,14 +37330,13 @@ mod tests {
     #[gpui::test]
     #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
     async fn at_gra_tool_002_2_workspace_draws_and_saves_a_new_pen_path(cx: &mut TestAppContext) {
-        check_workspace_draws_and_saves_a_new_path(cx, GddCanvasPathDrawingTool::Pen, None).await;
+        check_workspace_draws_and_saves_a_new_path(cx, GddCanvasDrawingTool::Pen, None).await;
     }
 
     #[gpui::test]
     #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
     async fn at_gra_tool_003_2_workspace_draws_and_saves_a_freehand_path(cx: &mut TestAppContext) {
-        check_workspace_draws_and_saves_a_new_path(cx, GddCanvasPathDrawingTool::Freehand, None)
-            .await;
+        check_workspace_draws_and_saves_a_new_path(cx, GddCanvasDrawingTool::Freehand, None).await;
     }
 
     #[gpui::test]
@@ -37260,35 +37344,26 @@ mod tests {
     async fn at_gra_tool_003_2_workspace_uses_the_selected_freehand_weight(
         cx: &mut TestAppContext,
     ) {
-        check_workspace_draws_and_saves_a_new_path(
-            cx,
-            GddCanvasPathDrawingTool::Freehand,
-            Some(7.25),
-        )
-        .await;
-    }
-
-    #[gpui::test]
-    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
-    async fn at_gra_tool_004_2_workspace_draws_and_saves_a_new_spline(cx: &mut TestAppContext) {
-        check_workspace_draws_and_saves_a_new_path(cx, GddCanvasPathDrawingTool::Spline, None)
+        check_workspace_draws_and_saves_a_new_path(cx, GddCanvasDrawingTool::Freehand, Some(7.25))
             .await;
     }
 
     #[gpui::test]
     #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_tool_004_2_workspace_draws_and_saves_a_new_spline(cx: &mut TestAppContext) {
+        check_workspace_draws_and_saves_a_new_path(cx, GddCanvasDrawingTool::Spline, None).await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
     async fn at_gra_tool_004_2_workspace_uses_the_selected_spline_weight(cx: &mut TestAppContext) {
-        check_workspace_draws_and_saves_a_new_path(
-            cx,
-            GddCanvasPathDrawingTool::Spline,
-            Some(7.25),
-        )
-        .await;
+        check_workspace_draws_and_saves_a_new_path(cx, GddCanvasDrawingTool::Spline, Some(7.25))
+            .await;
     }
 
     async fn check_workspace_draws_and_saves_a_new_path(
         cx: &mut TestAppContext,
-        drawing_tool: GddCanvasPathDrawingTool,
+        drawing_tool: GddCanvasDrawingTool,
         weight: Option<f64>,
     ) {
         use graphite_document_graph_storage::NodeMetadataSource;
@@ -37298,13 +37373,14 @@ mod tests {
                 get_fill_color, get_stroke_color, get_stroke_width,
             },
         };
-        let pen = drawing_tool == GddCanvasPathDrawingTool::Pen;
-        let freehand = drawing_tool == GddCanvasPathDrawingTool::Freehand;
-        let spline = drawing_tool == GddCanvasPathDrawingTool::Spline;
+        let pen = drawing_tool == GddCanvasDrawingTool::Pen;
+        let freehand = drawing_tool == GddCanvasDrawingTool::Freehand;
+        let spline = drawing_tool == GddCanvasDrawingTool::Spline;
         let selector = match drawing_tool {
-            GddCanvasPathDrawingTool::Pen => "GRAPHITE-GDD-CANVAS-PEN-TOOL",
-            GddCanvasPathDrawingTool::Freehand => "GRAPHITE-GDD-CANVAS-FREEHAND-TOOL",
-            GddCanvasPathDrawingTool::Spline => "GRAPHITE-GDD-CANVAS-SPLINE-TOOL",
+            GddCanvasDrawingTool::Pen => "GRAPHITE-GDD-CANVAS-PEN-TOOL",
+            GddCanvasDrawingTool::Freehand => "GRAPHITE-GDD-CANVAS-FREEHAND-TOOL",
+            GddCanvasDrawingTool::Spline => "GRAPHITE-GDD-CANVAS-SPLINE-TOOL",
+            GddCanvasDrawingTool::Shape(_) => panic!("path drawing mode expected"),
         };
         let SavedVectorFixture {
             original, origin, ..
@@ -37446,7 +37522,7 @@ mod tests {
                 assert_eq!(gesture.awaits_confirmation(), !freehand);
                 assert!(matches!(
                     gesture.edit().expect("new Path draft"),
-                    Some(GddCanvasPathDrawingEdit::NewLayer(_))
+                    Some(GddCanvasDrawingEdit::NewLayer(_))
                 ));
                 assert!(drag.preview_error.is_none(), "{:?}", drag.preview_error);
                 assert!(drag.preview.is_some(), "new Path draft image");
@@ -37696,6 +37772,310 @@ mod tests {
                 output.snapping_document.as_deref().expect("rendered Path")
             ),
             drawn
+        );
+        assert_eq!(
+            filesystem.load_bytes(&source).await.expect("original ZIP"),
+            original.as_ref()
+        );
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_shape_009_2_workspace_draws_and_reopens_an_editable_rectangle(
+        cx: &mut TestAppContext,
+    ) {
+        check_workspace_draws_editable_shape(cx, GddCanvasShape::Rectangle).await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_shape_010_2_workspace_draws_and_reopens_an_editable_ellipse(
+        cx: &mut TestAppContext,
+    ) {
+        check_workspace_draws_editable_shape(cx, GddCanvasShape::Ellipse).await;
+    }
+
+    async fn check_workspace_draws_editable_shape(cx: &mut TestAppContext, shape: GddCanvasShape) {
+        use graphite_core_types::{Color, NodeParameter};
+        use graphite_document_graph_storage::NodeMetadataSource;
+        use graphite_editor::messages::{
+            portfolio::document::utility_types::network_interface::storage_metadata::StorageMetadataView,
+            tool::common_functionality::graph_modification_utils::{
+                get_ellipse_id, get_fill_color, get_rectangle_id, get_stroke_color,
+            },
+        };
+        use graphite_graph_craft::document::{NodeInput, value::TaggedValue};
+        use graphite_std::vector_nodes::generator_nodes::{ellipse, rectangle};
+
+        let (key, selector) = match shape {
+            GddCanvasShape::Rectangle => ("m", "GRAPHITE-GDD-CANVAS-RECTANGLE-TOOL"),
+            GddCanvasShape::Ellipse => ("e", "GRAPHITE-GDD-CANVAS-ELLIPSE-TOOL"),
+        };
+        let SavedVectorFixture {
+            original, origin, ..
+        } = saved_vector_fixture_with_full_path(None, None, false).await;
+        let (workspace, window) = native_workspace(cx).await;
+        window.simulate_resize(gpui::size(px(1380.), px(1000.)));
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let source = PathBuf::from("/project/f-shapes-source.gdd.zip");
+        filesystem
+            .write(&source, &original)
+            .await
+            .expect("source ZIP");
+        let item = workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(source.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open F-SHAPES base")
+            .downcast::<GraphiteDocumentItem>()
+            .expect("Graphite document");
+        paint(window);
+        click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+        click(window, "GRAPHITE-GDD-CANVAS-SELECT-TOOL");
+        window.simulate_keystrokes(key);
+        paint(window);
+        assert!(window.debug_bounds(selector).is_none());
+        item.read_with(window, |item, cx| {
+            assert!(
+                item.scene_canvas
+                    .as_ref()
+                    .expect("Canvas")
+                    .select_tool_active()
+            );
+            assert!(!item.is_dirty(cx));
+        });
+        click(window, "GRAPHITE-GDD-CANVAS-BACK");
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+        let (target, navigation, mode, revision, history, snapping_enabled) =
+            item.read_with(window, |item, cx| {
+                let canvas = item.scene_canvas.as_ref().expect("Canvas");
+                let model = item.model.read(cx);
+                (
+                    canvas.target.expect("viewport"),
+                    canvas.navigation.expect("camera"),
+                    item.canvas_render_mode.clone(),
+                    model.revision.clone(),
+                    model.gdd_contents().expect("source graph").history_len(),
+                    canvas
+                        .snapping_document
+                        .as_ref()
+                        .expect("source document")
+                        .snapping_state
+                        .snapping_enabled,
+                )
+            });
+        if snapping_enabled {
+            click(window, "GRAPHITE-GDD-CANVAS-SNAPPING");
+        }
+        let pane = window
+            .debug_bounds("GRAPHITE-GDD-DOCUMENT-CANVAS")
+            .expect("Canvas");
+        let [start, finish] = [DVec2::new(164., 105.), DVec2::new(201., 126.)].map(|point| {
+            navigation
+                .document_to_pane(target.logical_size())
+                .transform_point2(origin + point)
+        });
+        let position =
+            |point: DVec2| pane.origin + gpui::point(px(point.x as f32), px(point.y as f32));
+        let assert_unchanged = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, cx| {
+                let model = item.model.read(cx);
+                assert!(Arc::ptr_eq(&model.revision, &revision));
+                assert_eq!(
+                    model.gdd_contents().expect("archive").history_len(),
+                    history
+                );
+                assert!(item.copy_task.is_none(), "no write after cancellation");
+                assert!(!item.is_dirty(cx));
+            });
+        };
+        click(window, "GRAPHITE-GDD-CANVAS-SELECT-TOOL");
+        window.simulate_keystrokes(key);
+        paint(window);
+        assert!(window.debug_bounds(selector).is_some());
+        let begin = |window: &mut gpui::VisualTestContext| {
+            window.simulate_mouse_down(
+                position(start),
+                gpui::MouseButton::Left,
+                Default::default(),
+            );
+        };
+        let release = |window: &mut gpui::VisualTestContext, point| {
+            window.simulate_mouse_up(position(point), gpui::MouseButton::Left, Default::default());
+            window.run_until_parked();
+            paint(window);
+        };
+        begin(window);
+        release(window, start);
+        assert_unchanged(window);
+        let draft = |window: &mut gpui::VisualTestContext| {
+            begin(window);
+            window.simulate_mouse_move(
+                position(finish),
+                Some(gpui::MouseButton::Left),
+                Default::default(),
+            );
+            window.run_until_parked();
+            paint(window);
+            item.read_with(window, |item, _| {
+                let tool = item
+                    .scene_canvas
+                    .as_ref()
+                    .and_then(|canvas| canvas.path_tool.as_ref())
+                    .unwrap_or_else(|| panic!("shape tool unavailable: {:?}", item.copy_feedback));
+                assert_eq!(tool.drawing_tool, Some(GddCanvasDrawingTool::Shape(shape)));
+                let drag = tool.drag.as_ref().unwrap_or_else(|| {
+                    panic!("shape drag did not start: {:?}", item.copy_feedback)
+                });
+                assert!(
+                    drag.preview.is_some(),
+                    "unavailable preview: {:?}",
+                    drag.preview_error
+                );
+            });
+            assert_unchanged(window);
+        };
+        draft(window);
+        window.simulate_keystrokes("v");
+        release(window, finish);
+        assert_unchanged(window);
+        click(window, selector);
+        draft(window);
+        window.simulate_resize(gpui::size(px(1260.), px(920.)));
+        window.run_until_parked();
+        paint(window);
+        release(window, finish);
+        assert_unchanged(window);
+        window.simulate_resize(gpui::size(px(1380.), px(1000.)));
+        window.run_until_parked();
+        paint(window);
+        draft(window);
+        release(window, finish);
+
+        let midpoint = start.midpoint(finish);
+        let inspect = |archive: &InspectedGddV1, document: &DocumentMessageHandler| {
+            let hit = archive
+                .hit_test_canvas_artwork(document, midpoint)
+                .expect("filled new shape");
+            assert_eq!(hit.layer_path().len(), 2, "shape belongs to the Artboard");
+            let interface = &document.network_interface;
+            let storage = StorageMetadataView::new(interface);
+            let layer = document
+                .metadata()
+                .all_layers()
+                .find(|layer| {
+                    storage.storage_node_id(&[], layer.to_node()).as_ref()
+                        == hit.layer_path().last()
+                })
+                .expect("saved shape layer");
+            assert_eq!(get_fill_color(layer, interface), Some(Color::WHITE));
+            assert_eq!(get_stroke_color(layer, interface), Some(Some(Color::BLACK)));
+            let (generator, indices, expected) = match shape {
+                GddCanvasShape::Rectangle => (
+                    get_rectangle_id(layer, interface),
+                    [rectangle::WidthInput::INDEX, rectangle::HeightInput::INDEX],
+                    [37., 21.],
+                ),
+                GddCanvasShape::Ellipse => (
+                    get_ellipse_id(layer, interface),
+                    [ellipse::RadiusXInput::INDEX, ellipse::RadiusYInput::INDEX],
+                    [18.5, 10.5],
+                ),
+            };
+            let generator = generator.expect("editable parametric source");
+            let node = interface
+                .document_node(&generator, &[])
+                .expect("shape generator");
+            let dimensions = indices.map(|index| {
+                let Some(TaggedValue::Number(value)) =
+                    node.inputs.get(index).and_then(NodeInput::as_value)
+                else {
+                    panic!("literal shape dimension");
+                };
+                *value
+            });
+            for (actual, expected) in dimensions.into_iter().zip(expected) {
+                assert!(
+                    (actual - expected).abs() < 1e-3,
+                    "{actual} expected {expected}"
+                );
+            }
+            let placed_center = document
+                .metadata()
+                .transform_to_viewport(layer)
+                .transform_point2(DVec2::ZERO);
+            assert!(
+                placed_center.abs_diff_eq(midpoint, 1e-3),
+                "{placed_center:?} expected {midpoint:?}"
+            );
+            (
+                hit.layer_path().to_vec(),
+                storage.storage_node_id(&[], generator),
+                dimensions,
+            )
+        };
+        let current = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, cx| {
+                let model = item.model.read(cx);
+                let archive = model.gdd_contents().expect("archive");
+                let canvas = item.scene_canvas.as_ref().expect("Canvas");
+                assert_eq!(canvas.navigation.expect("camera").camera, navigation.camera);
+                assert!(archive.history_len() > history);
+                inspect(
+                    archive,
+                    canvas
+                        .snapping_document
+                        .as_deref()
+                        .expect("rendered Canvas"),
+                )
+            })
+        };
+        let drawn = current(window);
+        window.dispatch_action(editor::actions::Undo);
+        window.run_until_parked();
+        paint(window);
+        item.read_with(window, |item, cx| {
+            let archive = item.model.read(cx).gdd_contents().expect("archive");
+            let canvas = item.scene_canvas.as_ref().expect("Canvas");
+            assert!(archive.can_move_history(GddHistoryDirection::Redo));
+            assert!(
+                archive
+                    .hit_test_canvas_artwork(
+                        canvas
+                            .snapping_document
+                            .as_deref()
+                            .expect("rendered Canvas"),
+                        midpoint,
+                    )
+                    .is_none()
+            );
+        });
+        window.dispatch_action(editor::actions::Redo);
+        window.run_until_parked();
+        paint(window);
+        assert_eq!(current(window), drawn);
+        click(window, "GRAPHITE-GDD-CANVAS-BACK");
+        click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+        let destination = PathBuf::from("/project/f-shapes-drawing.gdd");
+        window.simulate_new_path_selection(|_| Some(destination.clone()));
+        window.run_until_parked();
+        let reopened = read_graphite_folder(filesystem.as_ref(), &destination)
+            .await
+            .expect("reopen editable shape");
+        let output = reopened
+            .render_document_canvas(mode.target(target), Some(navigation.camera))
+            .await
+            .expect("render reopened shape");
+        assert_eq!(
+            inspect(
+                &reopened,
+                output.snapping_document.as_deref().expect("rendered shape")
+            ),
+            drawn,
         );
         assert_eq!(
             filesystem.load_bytes(&source).await.expect("original ZIP"),
@@ -40021,7 +40401,7 @@ mod tests {
                     .as_ref()
                     .and_then(|canvas| canvas.path_tool.as_ref())
                     .expect("Pen tool");
-                assert_eq!(tool.drawing_tool, Some(GddCanvasPathDrawingTool::Pen));
+                assert_eq!(tool.drawing_tool, Some(GddCanvasDrawingTool::Pen));
                 assert!(tool.drag.is_none());
             });
             assert_eq!(saved_vector(window), before);

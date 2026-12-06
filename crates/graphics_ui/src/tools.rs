@@ -4,8 +4,8 @@ use editor::Editor;
 use gpui::{App, AppContext as _, Entity, RenderImage, SharedString, Task, Window};
 use graphics_core::evaluate::BasicBrushStyle;
 use graphics_core::formats::gdd::{
-    GddCanvasArtworkTransform, GddCanvasFillEdit, GddCanvasPathAnchor, GddCanvasPathDrawingGesture,
-    GddCanvasPathDrawingTool, GddCanvasPathHandle, GddCanvasPathHandleGesture,
+    GddCanvasArtworkTransform, GddCanvasDrawingGesture, GddCanvasDrawingTool, GddCanvasFillEdit,
+    GddCanvasPathAnchor, GddCanvasPathHandle, GddCanvasPathHandleGesture,
     GddCanvasPathHandleMarker, GddCanvasPathPointer, GddCanvasPathTransformGesture, StorageNodeId,
 };
 use graphite_core_types::Color;
@@ -60,7 +60,7 @@ pub(crate) struct CanvasArtworkTransformForm {
 }
 
 pub(crate) struct CanvasPathTool {
-    pub drawing_tool: Option<GddCanvasPathDrawingTool>,
+    pub drawing_tool: Option<GddCanvasDrawingTool>,
     pub layer_path: Vec<StorageNodeId>,
     pub selected: Vec<ManipulatorPointId>,
     pub pivot: ReferencePoint,
@@ -130,7 +130,7 @@ pub(crate) enum CanvasPathTarget {
     Anchor(Arc<GddCanvasPathAnchor>),
     DirectHandle(Arc<GddCanvasPathHandle>),
     Transform(Box<GddCanvasPathTransformGesture>),
-    Drawing(Box<GddCanvasPathDrawingGesture>),
+    Drawing(Box<GddCanvasDrawingGesture>),
     Handle {
         point: ManipulatorPointId,
         gesture: Box<GddCanvasPathHandleGesture>,

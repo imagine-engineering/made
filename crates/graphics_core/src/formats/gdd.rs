@@ -76,8 +76,8 @@ use graphite_editor::{
             ToolMessageContext, ToolMessageHandler,
             common_functionality::{
                 graph_modification_utils::get_fill_color, pivot::PivotGizmo,
-                shape_editor::ShapeState, stroke_options::StrokeOptionsUpdate,
-                utility_functions::closest_open_path_endpoint,
+                shape_editor::ShapeState, shapes::shape_utility::ShapeType,
+                stroke_options::StrokeOptionsUpdate, utility_functions::closest_open_path_endpoint,
             },
             tool_messages::{
                 eyedropper_tool::{EyedropperTool, EyedropperToolMessage, PrimarySecondary},
@@ -86,6 +86,7 @@ use graphite_editor::{
                 gradient_tool::{GradientOptionsUpdate, GradientTool, GradientToolMessage},
                 path_tool::{PathOptionsUpdate, PathOverlayMode, PathTool},
                 pen_tool::PenTool,
+                shape_tool::{ShapeTool, ShapeToolMessage},
                 spline_tool::{SplineOptionsUpdate, SplineTool, SplineToolMessage},
             },
             transform_layer::{
@@ -1426,29 +1427,61 @@ impl GddCanvasPathHandleGesture {
     }
 }
 
-pub enum GddCanvasPathDrawingEdit {
+pub enum GddCanvasDrawingEdit {
     ExistingPath(Box<GddCanvasPathEdit>),
-    NewLayer(Box<GddCanvasDrawnPathLayer>),
+    NewLayer(Box<GddCanvasDrawnLayer>),
 }
 
-pub struct GddCanvasDrawnPathLayer {
+pub struct GddCanvasDrawnLayer {
     snapshot: Arc<()>,
     interface: Mutex<NodeNetworkInterface>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GddCanvasPathDrawingTool {
+pub enum GddCanvasDrawingTool {
     Pen,
     Freehand,
     Spline,
+    Shape(GddCanvasShape),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GddCanvasShape {
+    Rectangle,
+    Ellipse,
+}
+
+impl GddCanvasShape {
+    fn source_type(self) -> ShapeType {
+        match self {
+            Self::Rectangle => ShapeType::Rectangle,
+            Self::Ellipse => ShapeType::Ellipse,
+        }
+    }
+
+    fn input_indices(self) -> [usize; 2] {
+        match self {
+            Self::Rectangle => [rectangle::WidthInput::INDEX, rectangle::HeightInput::INDEX],
+            Self::Ellipse => [ellipse::RadiusXInput::INDEX, ellipse::RadiusYInput::INDEX],
+        }
+    }
+
+    fn matches_template(self, template: &NodeTemplate) -> bool {
+        let identifier = match self {
+            Self::Rectangle => rectangle::IDENTIFIER,
+            Self::Ellipse => ellipse::IDENTIFIER,
+        };
+        template.implementation == NodeTemplateImplementation::ProtoNode(identifier)
+    }
 }
 
 pub const MAX_DRAWING_STROKE_WEIGHT: f64 = (1_u64 << f64::MANTISSA_DIGITS) as f64;
 
-enum SourcePathDrawingTool {
+enum SourceCanvasDrawingTool {
     Pen(Box<PenTool>),
     Freehand(Box<FreehandTool>),
     Spline(Box<SplineTool>),
+    Shape(GddCanvasShape, Box<ShapeTool>),
 }
 
 struct DrawingSourcePath {
@@ -1459,7 +1492,7 @@ struct DrawingSourcePath {
     original_segments: BTreeSet<SegmentId>,
 }
 
-pub struct GddCanvasPathDrawingGesture {
+pub struct GddCanvasDrawingGesture {
     snapshot: Arc<()>,
     source: Option<DrawingSourcePath>,
     layer: Option<(LayerNodeIdentifier, NodeId)>,
@@ -1467,14 +1500,15 @@ pub struct GddCanvasPathDrawingGesture {
     inserted_segments: BTreeSet<SegmentId>,
     aborted: bool,
     last_removed_spline_point: Option<PointId>,
+    colors: [Color; 2],
     document: Box<DocumentMessageHandler>,
     input: InputPreprocessorMessageHandler,
     viewport: ViewportMessageHandler,
-    tool: SourcePathDrawingTool,
+    tool: SourceCanvasDrawingTool,
     shape: ShapeState,
 }
 
-impl GddCanvasPathDrawingGesture {
+impl GddCanvasDrawingGesture {
     fn dispatch(
         &mut self,
         message: ToolMessage,
@@ -1503,7 +1537,7 @@ impl GddCanvasPathDrawingGesture {
             }
             match message {
                 Message::Tool(message) => match (&mut self.tool, message) {
-                    (SourcePathDrawingTool::Pen(tool), message @ ToolMessage::Pen(_)) => {
+                    (SourceCanvasDrawingTool::Pen(tool), message @ ToolMessage::Pen(_)) => {
                         pending.extend(dispatch_source_canvas_tool(
                             tool.as_mut(),
                             &mut self.document,
@@ -1511,10 +1545,13 @@ impl GddCanvasPathDrawingGesture {
                             &mut self.shape,
                             &self.viewport,
                             message,
-                            DEFAULT_CANVAS_WORKING_COLORS,
+                            self.colors,
                         )?);
                     }
-                    (SourcePathDrawingTool::Freehand(tool), message @ ToolMessage::Freehand(_)) => {
+                    (
+                        SourceCanvasDrawingTool::Freehand(tool),
+                        message @ ToolMessage::Freehand(_),
+                    ) => {
                         pending.extend(dispatch_source_canvas_tool(
                             tool.as_mut(),
                             &mut self.document,
@@ -1522,10 +1559,10 @@ impl GddCanvasPathDrawingGesture {
                             &mut self.shape,
                             &self.viewport,
                             message,
-                            DEFAULT_CANVAS_WORKING_COLORS,
+                            self.colors,
                         )?);
                     }
-                    (SourcePathDrawingTool::Spline(tool), message @ ToolMessage::Spline(_)) => {
+                    (SourceCanvasDrawingTool::Spline(tool), message @ ToolMessage::Spline(_)) => {
                         pending.extend(dispatch_source_canvas_tool(
                             tool.as_mut(),
                             &mut self.document,
@@ -1533,7 +1570,18 @@ impl GddCanvasPathDrawingGesture {
                             &mut self.shape,
                             &self.viewport,
                             message,
-                            DEFAULT_CANVAS_WORKING_COLORS,
+                            self.colors,
+                        )?);
+                    }
+                    (SourceCanvasDrawingTool::Shape(_, tool), message @ ToolMessage::Shape(_)) => {
+                        pending.extend(dispatch_source_canvas_tool(
+                            tool.as_mut(),
+                            &mut self.document,
+                            &self.input,
+                            &mut self.shape,
+                            &self.viewport,
+                            message,
+                            self.colors,
                         )?);
                     }
                     _ => {}
@@ -1541,7 +1589,9 @@ impl GddCanvasPathDrawingGesture {
                 Message::Portfolio(PortfolioMessage::Document(
                     DocumentMessage::AbortTransaction,
                 )) => {
-                    self.aborted = true;
+                    // SetShape aborts any old transaction, before DragStart creates the layer.
+                    self.aborted = !matches!(self.tool, SourceCanvasDrawingTool::Shape(..))
+                        || self.layer.is_some();
                 }
                 Message::Portfolio(PortfolioMessage::Document(
                     DocumentMessage::GraphOperation(operation),
@@ -1561,11 +1611,57 @@ impl GddCanvasPathDrawingGesture {
                     }
                     _ => return Err(GddArchiveError::UnsupportedCanvasDrawingGesture),
                 },
+                Message::Portfolio(PortfolioMessage::Document(DocumentMessage::NodeGraph(
+                    NodeGraphMessage::SetInput {
+                        input_connector,
+                        input,
+                    },
+                ))) if matches!(self.tool, SourceCanvasDrawingTool::Shape(..)) => {
+                    self.apply_shape_input(input_connector, input)?;
+                }
                 Message::Defer(DeferMessage::AfterGraphRun { messages }) => {
                     pending.extend(messages)
                 }
                 _ => {}
             }
+        }
+        Ok(())
+    }
+
+    fn apply_shape_input(
+        &mut self,
+        connector: InputConnector,
+        input: NodeInput,
+    ) -> Result<(), GddArchiveError> {
+        let (
+            SourceCanvasDrawingTool::Shape(shape, _),
+            Some((_, generator)),
+            InputConnector::Node {
+                node_id,
+                input_index,
+            },
+        ) = (&self.tool, self.layer, connector)
+        else {
+            return Err(GddArchiveError::UnsupportedCanvasDrawingGesture);
+        };
+        if node_id != generator
+            || !shape.input_indices().contains(&input_index)
+            || !matches!(&input, NodeInput::Value { exposed: false, .. })
+            || !matches!(input.as_value(), Some(TaggedValue::Number(value)) if value.is_finite() && *value >= 0.)
+        {
+            return Err(GddArchiveError::UnsupportedCanvasDrawingGesture);
+        }
+        self.document
+            .network_interface
+            .set_input(&connector, input.clone(), &[]);
+        if self
+            .document
+            .network_interface
+            .document_node(&generator, &[])
+            .and_then(|node| node.inputs.get(input_index))
+            != Some(&input)
+        {
+            return Err(GddArchiveError::IncompleteGraphNodeEdit);
         }
         Ok(())
     }
@@ -1582,6 +1678,9 @@ impl GddCanvasPathDrawingGesture {
                 layer,
                 modification_type,
             } => {
+                if matches!(self.tool, SourceCanvasDrawingTool::Shape(..)) {
+                    return Err(GddArchiveError::UnsupportedCanvasDrawingGesture);
+                }
                 let Some((active, path)) = self.layer else {
                     return Err(GddArchiveError::UnsupportedCanvasDrawingGesture);
                 };
@@ -1643,6 +1742,10 @@ impl GddCanvasPathDrawingGesture {
         insert_index: usize,
     ) -> Result<(), GddArchiveError> {
         let spline = self.is_spline();
+        let shape = match self.tool {
+            SourceCanvasDrawingTool::Shape(shape, _) => Some(shape),
+            _ => None,
+        };
         let interface = &mut self.document.network_interface;
         let metadata = interface.document_metadata();
         if parent == LayerNodeIdentifier::ROOT_PARENT
@@ -1653,17 +1756,21 @@ impl GddCanvasPathDrawingGesture {
             || matches!(id, NodeId(0) | NodeId(u64::MAX))
             || interface.document_node(&id, &[]).is_some()
             || insert_index != 0
+            || (shape.is_some() && interface.selected_nodes().layer_locked(parent, interface))
         {
             return Err(GddArchiveError::UnsupportedCanvasDrawingGesture);
         }
-        let path_template = if spline { NodeId(1) } else { NodeId(0) };
+        let geometry_template = if spline { NodeId(1) } else { NodeId(0) };
         if nodes.len() != 1 + usize::from(spline) || !nodes.iter().all(|(local_id, template)| {
             if spline && *local_id == NodeId(0) {
                 return template.implementation == NodeTemplateImplementation::ProtoNode(spline::IDENTIFIER)
-                    && template.inputs.as_slice() == [NodeInput::node(path_template, 0)];
+                    && template.inputs.as_slice() == [NodeInput::node(geometry_template, 0)];
             }
-            *local_id == path_template && matches!(&template.implementation,
-                NodeTemplateImplementation::Network(network) if network.reference.as_deref() == Some("Path"))
+            *local_id == geometry_template && match shape {
+                Some(shape) => shape.matches_template(template),
+                None => matches!(&template.implementation,
+                    NodeTemplateImplementation::Network(network) if network.reference.as_deref() == Some("Path")),
+            }
         }) {
             return Err(GddArchiveError::UnsupportedCanvasDrawingGesture);
         }
@@ -1684,7 +1791,8 @@ impl GddCanvasPathDrawingGesture {
             }
             template.normalize_stored_types();
         }
-        let (Some(&content), Some(&path)) = (ids.get(&NodeId(0)), ids.get(&path_template)) else {
+        let (Some(&content), Some(&geometry)) = (ids.get(&NodeId(0)), ids.get(&geometry_template))
+        else {
             return Err(GddArchiveError::UnsupportedCanvasDrawingGesture);
         };
         let mut responses = VecDeque::new();
@@ -1697,7 +1805,7 @@ impl GddCanvasPathDrawingGesture {
         );
         move_source_layer(interface, layer, parent, insert_index)?;
 
-        // The source drawing tools read the evaluated transform and Path input before another render can run.
+        // The source drawing tools read the evaluated layer transform before the next render.
         let metadata = interface.document_metadata();
         let mut footprints = metadata.upstream_footprints.clone();
         footprints.insert(
@@ -1708,10 +1816,12 @@ impl GddCanvasPathDrawingGesture {
             },
         );
         let mut sources = metadata.vector_modify.clone();
-        sources.insert(path, Vector::default());
+        if shape.is_none() {
+            sources.insert(geometry, Vector::default());
+        }
         interface.update_transforms(footprints, metadata.local_transforms.clone());
         interface.update_vector_modify(sources);
-        self.layer = Some((layer, path));
+        self.layer = Some((layer, geometry));
         Ok(())
     }
 
@@ -1806,54 +1916,68 @@ impl GddCanvasPathDrawingGesture {
     }
 
     pub fn awaits_confirmation(&self) -> bool {
-        !matches!(self.tool, SourcePathDrawingTool::Freehand(_))
+        matches!(
+            self.tool,
+            SourceCanvasDrawingTool::Pen(_) | SourceCanvasDrawingTool::Spline(_)
+        )
     }
 
     pub fn is_spline(&self) -> bool {
-        matches!(self.tool, SourcePathDrawingTool::Spline(_))
+        matches!(self.tool, SourceCanvasDrawingTool::Spline(_))
     }
 
     pub fn press(&mut self, pointer: GddCanvasPathPointer) -> Result<(), GddArchiveError> {
         let message = match &self.tool {
-            SourcePathDrawingTool::Pen(_) => ToolMessage::Pen(PenToolMessage::DragStart {
+            SourceCanvasDrawingTool::Pen(_) => ToolMessage::Pen(PenToolMessage::DragStart {
                 append_to_selected: Key::Shift,
             }),
-            SourcePathDrawingTool::Freehand(_) => {
+            SourceCanvasDrawingTool::Freehand(_) => {
                 ToolMessage::Freehand(FreehandToolMessage::DragStart {
                     append_to_selected: Key::Shift,
                 })
             }
-            SourcePathDrawingTool::Spline(_) => ToolMessage::Spline(SplineToolMessage::DragStart {
-                append_to_selected: Key::Shift,
-            }),
+            SourceCanvasDrawingTool::Spline(_) => {
+                ToolMessage::Spline(SplineToolMessage::DragStart {
+                    append_to_selected: Key::Shift,
+                })
+            }
+            SourceCanvasDrawingTool::Shape(..) => ToolMessage::Shape(ShapeToolMessage::DragStart),
         };
         self.dispatch(message, pointer)
     }
 
     pub fn move_pointer(&mut self, pointer: GddCanvasPathPointer) -> Result<(), GddArchiveError> {
         let message = match &self.tool {
-            SourcePathDrawingTool::Pen(_) => ToolMessage::Pen(PenToolMessage::PointerMove {
+            SourceCanvasDrawingTool::Pen(_) => ToolMessage::Pen(PenToolMessage::PointerMove {
                 snap_angle: Key::Shift,
                 break_handle: Key::Alt,
                 lock_angle: Key::Control,
                 colinear: Key::KeyC,
                 move_anchor_with_handles: Key::Space,
             }),
-            SourcePathDrawingTool::Freehand(_) => {
+            SourceCanvasDrawingTool::Freehand(_) => {
                 ToolMessage::Freehand(FreehandToolMessage::PointerMove)
             }
-            SourcePathDrawingTool::Spline(_) => ToolMessage::Spline(SplineToolMessage::PointerMove),
+            SourceCanvasDrawingTool::Spline(_) => {
+                ToolMessage::Spline(SplineToolMessage::PointerMove)
+            }
+            SourceCanvasDrawingTool::Shape(..) => {
+                ToolMessage::Shape(ShapeToolMessage::PointerMove {
+                    modifier: [Key::Alt, Key::Shift, Key::Control],
+                })
+            }
         };
         self.dispatch(message, pointer)
     }
 
     pub fn release(&mut self, pointer: GddCanvasPathPointer) -> Result<(), GddArchiveError> {
         let message = match &self.tool {
-            SourcePathDrawingTool::Pen(_) => ToolMessage::Pen(PenToolMessage::DragStop),
-            SourcePathDrawingTool::Freehand(_) => {
+            SourceCanvasDrawingTool::Pen(_) => ToolMessage::Pen(PenToolMessage::DragStop),
+            SourceCanvasDrawingTool::Freehand(_) => {
                 ToolMessage::Freehand(FreehandToolMessage::DragStop)
             }
-            SourcePathDrawingTool::Spline(_) => ToolMessage::Spline(SplineToolMessage::DragStop),
+            SourceCanvasDrawingTool::Spline(_) => ToolMessage::Spline(SplineToolMessage::DragStop),
+            SourceCanvasDrawingTool::Shape(..) => ToolMessage::Shape(ShapeToolMessage::DragStop),
         };
         self.dispatch(message, pointer)
     }
@@ -1861,21 +1985,43 @@ impl GddCanvasPathDrawingGesture {
     pub fn finish(
         mut self,
         pointer: GddCanvasPathPointer,
-    ) -> Result<Option<GddCanvasPathDrawingEdit>, GddArchiveError> {
+    ) -> Result<Option<GddCanvasDrawingEdit>, GddArchiveError> {
         match self.tool {
-            SourcePathDrawingTool::Pen(_) => {
+            SourceCanvasDrawingTool::Pen(_) => {
                 self.dispatch(ToolMessage::Pen(PenToolMessage::Confirm), pointer)?
             }
-            SourcePathDrawingTool::Spline(_) => {
+            SourceCanvasDrawingTool::Spline(_) => {
                 self.dispatch(ToolMessage::Spline(SplineToolMessage::Confirm), pointer)?
             }
-            SourcePathDrawingTool::Freehand(_) => self.release(pointer)?,
+            SourceCanvasDrawingTool::Shape(..) => {
+                self.move_pointer(pointer)?;
+                self.release(pointer)?;
+            }
+            SourceCanvasDrawingTool::Freehand(_) => self.release(pointer)?,
         }
         self.edit()
     }
 
-    pub fn edit(&self) -> Result<Option<GddCanvasPathDrawingEdit>, GddArchiveError> {
-        if self.aborted || self.inserted_points.is_empty() || self.inserted_segments.is_empty() {
+    pub fn edit(&self) -> Result<Option<GddCanvasDrawingEdit>, GddArchiveError> {
+        if self.aborted {
+            return Ok(None);
+        }
+        if let SourceCanvasDrawingTool::Shape(shape, _) = self.tool {
+            let Some((_, generator)) = self.layer else {
+                return Ok(None);
+            };
+            let geometry = self
+                .document
+                .network_interface
+                .document_node(&generator, &[])
+                .ok_or(GddArchiveError::UnsupportedCanvasDrawingGesture)?;
+            if !shape.input_indices().into_iter().all(|index| {
+                matches!(geometry.inputs.get(index).and_then(NodeInput::as_value),
+                    Some(TaggedValue::Number(value)) if value.is_finite() && *value > 0.)
+            }) {
+                return Ok(None);
+            }
+        } else if self.inserted_points.is_empty() || self.inserted_segments.is_empty() {
             return Ok(None);
         }
         if let Some(source) = &self.source {
@@ -1883,7 +2029,7 @@ impl GddCanvasPathDrawingGesture {
                 .layer
                 .ok_or(GddArchiveError::UnsupportedCanvasDrawingGesture)?;
             let input = path_handle_gesture_input(&self.document.network_interface, path)?;
-            return Ok(Some(GddCanvasPathDrawingEdit::ExistingPath(Box::new(
+            return Ok(Some(GddCanvasDrawingEdit::ExistingPath(Box::new(
                 GddCanvasPathEdit {
                     snapshot: self.snapshot.clone(),
                     storage_id: source.storage_id,
@@ -1896,8 +2042,8 @@ impl GddCanvasPathDrawingGesture {
                 },
             ))));
         }
-        Ok(Some(GddCanvasPathDrawingEdit::NewLayer(Box::new(
-            GddCanvasDrawnPathLayer {
+        Ok(Some(GddCanvasDrawingEdit::NewLayer(Box::new(
+            GddCanvasDrawnLayer {
                 snapshot: self.snapshot.clone(),
                 interface: Mutex::new(self.document.network_interface.clone()),
             },
@@ -2477,7 +2623,7 @@ fn saved_canvas_whole_expanse_color(
     }
 }
 
-fn detached_canvas_path_document(
+fn detached_canvas_document(
     document: &DocumentMessageHandler,
 ) -> Result<Box<DocumentMessageHandler>, GddArchiveError> {
     let metadata = document.metadata();
@@ -2739,7 +2885,7 @@ enum DocumentCanvasDraft<'a> {
     PathAnchor(&'a GddGraphNode, &'a GddCanvasPathAnchor, DVec2),
     PathHandle(&'a GddGraphNode, &'a GddCanvasPathHandleEdit),
     PathEdit(&'a GddGraphNode, &'a GddCanvasPathEdit),
-    DrawnPath(&'a GddCanvasDrawnPathLayer),
+    DrawnLayer(&'a GddCanvasDrawnLayer),
 }
 
 pub struct GddNetworkView {
@@ -7538,9 +7684,9 @@ impl InspectedGddV1 {
         .await
     }
 
-    pub async fn render_document_drawn_path_draft(
+    pub async fn render_document_drawn_layer_draft(
         &self,
-        edit: &GddCanvasDrawnPathLayer,
+        edit: &GddCanvasDrawnLayer,
         target: GddCanvasRenderTarget<'_>,
         camera: PTZ,
     ) -> Result<GddDocumentCanvasOutput, GddArchiveError> {
@@ -7550,7 +7696,7 @@ impl InspectedGddV1 {
         self.render_canvas(
             target,
             Some(camera),
-            Some(DocumentCanvasDraft::DrawnPath(edit)),
+            Some(DocumentCanvasDraft::DrawnLayer(edit)),
         )
         .await
     }
@@ -7577,7 +7723,7 @@ impl InspectedGddV1 {
                 DocumentCanvasDraft::PathAnchor(..)
                     | DocumentCanvasDraft::PathHandle(..)
                     | DocumentCanvasDraft::PathEdit(..)
-                    | DocumentCanvasDraft::DrawnPath(..)
+                    | DocumentCanvasDraft::DrawnLayer(..)
             )
         );
         let graph = self.runtime_graph().await?;
@@ -7616,7 +7762,7 @@ impl InspectedGddV1 {
         if let Some(DocumentCanvasDraft::PathEdit(node, edit)) = draft {
             edit.apply(&mut interface, node)?;
         }
-        if let Some(DocumentCanvasDraft::DrawnPath(edit)) = draft {
+        if let Some(DocumentCanvasDraft::DrawnLayer(edit)) = draft {
             interface = edit
                 .interface
                 .lock()
@@ -8023,7 +8169,7 @@ impl InspectedGddV1 {
         source: &DocumentMessageHandler,
         selection: &[GddGraphNode],
     ) -> Result<Box<DocumentMessageHandler>, GddArchiveError> {
-        let mut document = detached_canvas_path_document(source)?;
+        let mut document = detached_canvas_document(source)?;
         if selection.iter().any(|node| {
             !Arc::ptr_eq(&self.snapshot, &node.snapshot) || !node.network_path.is_empty()
         }) {
@@ -8206,7 +8352,7 @@ impl InspectedGddV1 {
             (),
         );
         let mut tool = EyedropperTool::default();
-        let mut document = detached_canvas_path_document(source)?;
+        let mut document = detached_canvas_document(source)?;
         let mut shape = ShapeState::default();
         let mut input = InputPreprocessorMessageHandler::default();
         input.mouse.position = pointer.position;
@@ -8408,7 +8554,7 @@ impl InspectedGddV1 {
         if eligible_layers.iter().all(Option::is_none) {
             return Ok(None);
         }
-        let mut document = detached_canvas_path_document(source)?;
+        let mut document = detached_canvas_document(source)?;
         if let Some(selected) = selected {
             document
                 .network_interface
@@ -8717,7 +8863,7 @@ impl InspectedGddV1 {
             .ok_or(GddArchiveError::UnsupportedCanvasPathHandle)?
             .clone();
         let original_input = path_handle_gesture_input(&document.network_interface, path)?.clone();
-        let mut detached = detached_canvas_path_document(document)?;
+        let mut detached = detached_canvas_document(document)?;
         let interface = &mut detached.network_interface;
         interface
             .selected_nodes_mut(&[])
@@ -8904,7 +9050,7 @@ impl InspectedGddV1 {
             .vector_modify
             .get(&path)
             .ok_or(GddArchiveError::UnsupportedCanvasPathConnection)?;
-        let mut detached = detached_canvas_path_document(document)?;
+        let mut detached = detached_canvas_document(document)?;
         let mut shape = ShapeState::default();
         shape.set_selected_layers(vec![layer]);
         let responses = dispatch_source_path_tool(
@@ -9034,7 +9180,7 @@ impl InspectedGddV1 {
         {
             return Err(GddArchiveError::UnsupportedCanvasPathClipboard);
         }
-        let mut document = detached_canvas_path_document(document)?;
+        let mut document = detached_canvas_document(document)?;
         let mut shape = ShapeState::default();
         shape.set_selected_layers(vec![layer]);
         for &point in points {
@@ -9179,7 +9325,7 @@ impl InspectedGddV1 {
             .storage_node_id(&[], path)
             .ok_or(GddArchiveError::StaleGraphNode)?;
 
-        let mut detached = detached_canvas_path_document(document)?;
+        let mut detached = detached_canvas_document(document)?;
         let responses = dispatch_source_path_tool(
             &mut PathTool::default(),
             &mut detached,
@@ -9259,15 +9405,15 @@ impl InspectedGddV1 {
         })
     }
 
-    pub fn start_canvas_path_drawing(
+    pub fn start_canvas_drawing(
         &self,
         document: &DocumentMessageHandler,
         selection: Option<&GddCanvasArtworkHit>,
         (viewport_size, viewport_scale): (DVec2, f64),
-        tool: GddCanvasPathDrawingTool,
-        stroke_weight: Option<f64>,
+        tool: GddCanvasDrawingTool,
+        (stroke_weight, colors): (Option<f64>, [Color; 2]),
         pointer: GddCanvasPathPointer,
-    ) -> Result<GddCanvasPathDrawingGesture, GddArchiveError> {
+    ) -> Result<GddCanvasDrawingGesture, GddArchiveError> {
         if !pointer.position.is_finite()
             || !viewport_size.is_finite()
             || viewport_size.min_element() <= 0.
@@ -9283,23 +9429,20 @@ impl InspectedGddV1 {
             .and_then(|(selection, (layer, path))| {
                 let vector = document.network_interface.compute_modified_vector(layer)?;
                 let endpoint = match tool {
-                    GddCanvasPathDrawingTool::Pen => self
+                    GddCanvasDrawingTool::Pen => self
                         .pick_canvas_path_anchor(document, selection, pointer.position)
                         .map(|anchor| anchor.point)
                         .filter(|point| vector.connected_count(*point) == 1),
-                    GddCanvasPathDrawingTool::Freehand => closest_open_path_endpoint(
+                    GddCanvasDrawingTool::Freehand => closest_open_path_endpoint(
                         document,
                         pointer.position,
                         graphite_editor::consts::SNAP_POINT_TOLERANCE,
                         std::iter::once(layer),
                     )
                     .map(|(_, point, _)| point),
-                    GddCanvasPathDrawingTool::Spline => {
-                        return None;
-                    }
+                    GddCanvasDrawingTool::Spline | GddCanvasDrawingTool::Shape(_) => return None,
                 };
-                if endpoint.is_none()
-                    && !(tool == GddCanvasPathDrawingTool::Freehand && pointer.shift)
+                if endpoint.is_none() && !(tool == GddCanvasDrawingTool::Freehand && pointer.shift)
                 {
                     return None;
                 }
@@ -9317,8 +9460,12 @@ impl InspectedGddV1 {
                     },
                 ))
             });
-        let mut document = detached_canvas_path_document(document)?;
-        let selected: Vec<_> = selected_layer.into_iter().map(|(layer, _)| layer).collect();
+        let mut document = detached_canvas_document(document)?;
+        let selected: Vec<_> = if matches!(tool, GddCanvasDrawingTool::Shape(_)) {
+            Vec::new()
+        } else {
+            selected_layer.into_iter().map(|(layer, _)| layer).collect()
+        };
         document
             .network_interface
             .selected_nodes_mut(&[])
@@ -9341,20 +9488,26 @@ impl InspectedGddV1 {
             None => (None, None),
         };
         let (tool, working_color) = match tool {
-            GddCanvasPathDrawingTool::Pen => (
-                SourcePathDrawingTool::Pen(Box::default()),
+            GddCanvasDrawingTool::Pen => (
+                SourceCanvasDrawingTool::Pen(Box::default()),
                 ToolMessage::Pen(PenToolMessage::WorkingColorChanged),
             ),
-            GddCanvasPathDrawingTool::Freehand => (
-                SourcePathDrawingTool::Freehand(Box::default()),
+            GddCanvasDrawingTool::Freehand => (
+                SourceCanvasDrawingTool::Freehand(Box::default()),
                 ToolMessage::Freehand(FreehandToolMessage::WorkingColorChanged),
             ),
-            GddCanvasPathDrawingTool::Spline => (
-                SourcePathDrawingTool::Spline(Box::default()),
+            GddCanvasDrawingTool::Spline => (
+                SourceCanvasDrawingTool::Spline(Box::default()),
                 ToolMessage::Spline(SplineToolMessage::WorkingColorChanged),
             ),
+            GddCanvasDrawingTool::Shape(shape) => (
+                SourceCanvasDrawingTool::Shape(shape, Box::default()),
+                ToolMessage::Shape(ShapeToolMessage::SetShape {
+                    shape: shape.source_type(),
+                }),
+            ),
         };
-        let mut gesture = GddCanvasPathDrawingGesture {
+        let mut gesture = GddCanvasDrawingGesture {
             snapshot: self.snapshot.clone(),
             source,
             layer,
@@ -9362,6 +9515,7 @@ impl InspectedGddV1 {
             inserted_segments: BTreeSet::new(),
             aborted: false,
             last_removed_spline_point: None,
+            colors,
             document,
             input: InputPreprocessorMessageHandler::default(),
             viewport,
@@ -9374,17 +9528,17 @@ impl InspectedGddV1 {
             }
             let option = StrokeOptionsUpdate::LineWeight(weight);
             let message = match gesture.tool {
-                SourcePathDrawingTool::Freehand(_) => {
+                SourceCanvasDrawingTool::Freehand(_) => {
                     ToolMessage::Freehand(FreehandToolMessage::UpdateOptions {
                         options: FreehandOptionsUpdate::StrokeOption(option),
                     })
                 }
-                SourcePathDrawingTool::Spline(_) => {
+                SourceCanvasDrawingTool::Spline(_) => {
                     ToolMessage::Spline(SplineToolMessage::UpdateOptions {
                         options: SplineOptionsUpdate::StrokeOption(option),
                     })
                 }
-                SourcePathDrawingTool::Pen(_) => {
+                SourceCanvasDrawingTool::Pen(_) | SourceCanvasDrawingTool::Shape(..) => {
                     return Err(GddArchiveError::UnsupportedCanvasDrawingGesture);
                 }
             };
@@ -9460,7 +9614,7 @@ impl InspectedGddV1 {
         let storage_id = StorageMetadataView::new(interface)
             .storage_node_id(&[], path)
             .ok_or(GddArchiveError::StaleGraphNode)?;
-        let mut document = detached_canvas_path_document(document)?;
+        let mut document = detached_canvas_document(document)?;
         document
             .network_interface
             .selected_nodes_mut(&[])
@@ -11647,9 +11801,9 @@ impl InspectedGddV1 {
         Ok(copy)
     }
 
-    pub async fn create_canvas_drawn_path_in_copy(
+    pub async fn create_canvas_drawn_layer_in_copy(
         &self,
-        edit: GddCanvasDrawnPathLayer,
+        edit: GddCanvasDrawnLayer,
         budget: GddArchiveBudget,
     ) -> Result<(Self, Vec<StorageNodeId>), GddArchiveError> {
         if !Arc::ptr_eq(&self.snapshot, &edit.snapshot) {
@@ -13006,7 +13160,7 @@ impl InspectedGddV1 {
             return Err(GddArchiveError::UnsupportedRootLayerEdit);
         }
 
-        let mut document = detached_canvas_path_document(source)?;
+        let mut document = detached_canvas_document(source)?;
         document
             .network_interface
             .selected_nodes_mut(&[])
