@@ -114,6 +114,13 @@ pub enum ExecutionUiEvent {
         queue_batch_count: Option<usize>,
         outcome: sim_runtime::ExecutionCommandOutcome,
     },
+    OutputOperationCompleted {
+        profile_id: ProfileId,
+        attempt_id: AttemptId,
+        output_id: Uuid,
+        action: ExecutionOutputOperationAction,
+        result: Result<(), ExecutionFailure>,
+    },
     Error(ExecutionDiagnostic),
 }
 
@@ -446,7 +453,7 @@ impl ExecutionUiModel {
             let result = background.await;
             if let Err(error) = this.update(cx, |this, cx| {
                 this.output_operation_tasks.remove(&key);
-                match result {
+                match &result {
                     Ok(_) => this.emit_changed([profile_id], cx),
                     Err(failure) => this.record_error(
                         ExecutionDiagnostic {
@@ -463,6 +470,13 @@ impl ExecutionUiModel {
                         cx,
                     ),
                 }
+                cx.emit(ExecutionUiEvent::OutputOperationCompleted {
+                    profile_id,
+                    attempt_id,
+                    output_id,
+                    action,
+                    result: result.map(|_| ()),
+                });
             }) {
                 log::debug!("execution output operation stopped after model teardown: {error}");
             }

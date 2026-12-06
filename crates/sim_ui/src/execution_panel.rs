@@ -6,9 +6,10 @@ use crate::execution_surfaces::{
     snapshot_allows_controls,
 };
 use crate::{
-    ClearExecutionHistory, ExecutionUiEvent, HistoryPanelAction, HistoryPanelActionHandler,
-    HistoryPanelContent, OutputView, OutputViewAction, OutputViewActionHandler, QueuePanelAction,
-    QueuePanelActionHandler, QueuePanelContent, ToggleExecutionPanel, execution_ui_model,
+    ClearExecutionHistory, ExecutionOutputOperationAction, ExecutionUiEvent, HistoryPanelAction,
+    HistoryPanelActionHandler, HistoryPanelContent, OutputView, OutputViewAction,
+    OutputViewActionHandler, QueuePanelAction, QueuePanelActionHandler, QueuePanelContent,
+    ToggleExecutionPanel, execution_ui_model,
 };
 use anyhow::anyhow;
 use db::kvp::KeyValueStore;
@@ -252,6 +253,14 @@ fn cap_attempt_id_set(attempt_ids: &mut HashSet<AttemptId>) -> bool {
     true
 }
 
+struct OutputOperationFeedback {
+    profile_id: ProfileId,
+    attempt_id: AttemptId,
+    output_id: Uuid,
+    action: ExecutionOutputOperationAction,
+    message: String,
+}
+
 pub struct ExecutionPanel {
     workspace: WeakEntity<Workspace>,
     model: Entity<crate::ExecutionUiModel>,
@@ -264,6 +273,7 @@ pub struct ExecutionPanel {
     state: PersistedExecutionPanelState,
     active: bool,
     status_message: Option<String>,
+    output_operation_feedback: Option<OutputOperationFeedback>,
     persistence_error: Option<String>,
     pending_serialization: Option<Task<()>>,
     confirmation_task: Option<Task<()>>,
@@ -410,6 +420,7 @@ impl ExecutionPanel {
             state,
             active: true,
             status_message: None,
+            output_operation_feedback: None,
             persistence_error: None,
             pending_serialization: None,
             confirmation_task: None,
@@ -630,6 +641,11 @@ impl ExecutionPanel {
     }
 
     #[cfg(all(test, feature = "test-support"))]
+    pub(crate) fn output_operation_message_for_test(&self, cx: &App) -> Option<&str> {
+        self.output_operation_message(cx)
+    }
+
+    #[cfg(all(test, feature = "test-support"))]
     pub(crate) fn observe_prompt_queueing_for_test(
         &mut self,
         request_id: sim_types::RequestId,
@@ -816,6 +832,7 @@ impl ExecutionPanel {
                         state,
                         active: false,
                         status_message: None,
+                        output_operation_feedback: None,
                         persistence_error,
                         pending_serialization: None,
                         confirmation_task: None,
@@ -992,6 +1009,7 @@ impl ExecutionPanel {
                     .to_owned(),
             );
         }
+        self.output_operation_feedback = None;
         self.state.selected_profile_id = active_profile_id;
         self.state.selected_attempt_id = None;
         self.state.selected_output_id = None;
@@ -1168,6 +1186,36 @@ impl ExecutionPanel {
                     .observe_prompt_queue_failed(*request_id, *batch_count, failure);
                 self.schedule_notification_task(cx);
                 cx.notify();
+            }
+            ExecutionUiEvent::OutputOperationCompleted {
+                profile_id,
+                attempt_id,
+                output_id,
+                action,
+                result,
+            } => {
+                if let Some(feedback) = self.output_operation_feedback.as_mut()
+                    && feedback.profile_id == *profile_id
+                    && feedback.attempt_id == *attempt_id
+                    && feedback.output_id == *output_id
+                    && feedback.action == *action
+                {
+                    feedback.message = match result {
+                        Ok(()) => match action {
+                            ExecutionOutputOperationAction::Recover => {
+                                "Output recovered".to_owned()
+                            }
+                            ExecutionOutputOperationAction::Remove => "Output removed".to_owned(),
+                        },
+                        Err(failure) => format!(
+                            "Output {} failed ({}). {}",
+                            action.label(),
+                            failure.code,
+                            failure.message
+                        ),
+                    };
+                    cx.notify();
+                }
             }
             ExecutionUiEvent::Changed { .. }
             | ExecutionUiEvent::CommandSubmitted { .. }
@@ -1922,19 +1970,12 @@ impl ExecutionPanel {
                     self.handle_result(Err(crate::ExecutionUiModelError::NoSelectedAttempt), cx);
                     return;
                 };
-                let result = self.with_profile(
-                    |profile_id, model, cx| {
-                        model.handle_output_operation(
-                            profile_id,
-                            attempt_id,
-                            output_id,
-                            crate::ExecutionOutputOperationAction::Recover,
-                            cx,
-                        )
-                    },
+                self.start_output_operation(
+                    attempt_id,
+                    output_id,
+                    ExecutionOutputOperationAction::Recover,
                     cx,
                 );
-                self.handle_result(result, cx);
             }
             OutputViewAction::RemoveOutput(output_id) => {
                 let Some(attempt_id) = self.selected_attempt_id(cx) else {
@@ -2186,16 +2227,12 @@ impl ExecutionPanel {
                         if !this.take_profile_confirmation(originating_profile_id, cx) {
                             return;
                         }
-                        let result = this.model.update(cx, |model, cx| {
-                            model.handle_output_operation(
-                                originating_profile_id,
-                                attempt_id,
-                                output_id,
-                                crate::ExecutionOutputOperationAction::Remove,
-                                cx,
-                            )
-                        });
-                        this.handle_result(result, cx);
+                        this.start_output_operation(
+                            attempt_id,
+                            output_id,
+                            ExecutionOutputOperationAction::Remove,
+                            cx,
+                        );
                     }) {
                         log::error!("execution panel disappeared while removing output: {error}");
                     }
@@ -2223,6 +2260,50 @@ impl ExecutionPanel {
                 }
             }
         }));
+    }
+
+    fn start_output_operation(
+        &mut self,
+        attempt_id: AttemptId,
+        output_id: Uuid,
+        action: ExecutionOutputOperationAction,
+        cx: &mut Context<Self>,
+    ) {
+        let result = self.with_profile(
+            |profile_id, model, cx| {
+                model.handle_output_operation(profile_id, attempt_id, output_id, action, cx)?;
+                Ok(profile_id)
+            },
+            cx,
+        );
+        match result {
+            Ok(profile_id) => {
+                self.status_message = None;
+                self.output_operation_feedback = Some(OutputOperationFeedback {
+                    profile_id,
+                    attempt_id,
+                    output_id,
+                    action,
+                    message: match action {
+                        ExecutionOutputOperationAction::Recover => "Recovering output",
+                        ExecutionOutputOperationAction::Remove => "Removing output",
+                    }
+                    .to_owned(),
+                });
+                cx.notify();
+            }
+            Err(error) => {
+                self.output_operation_feedback = None;
+                self.handle_result(Err(error), cx);
+            }
+        }
+    }
+
+    fn output_operation_message(&self, cx: &App) -> Option<&str> {
+        let feedback = self.output_operation_feedback.as_ref()?;
+        (self.model.read(cx).active_profile_id() == Some(feedback.profile_id)
+            && self.selected_attempt_id(cx) == Some(feedback.attempt_id))
+        .then_some(feedback.message.as_str())
     }
 
     fn take_profile_confirmation(
@@ -2473,6 +2554,11 @@ impl Render for ExecutionPanel {
         let error_overlay_keyboard_handler = self.surface_handler(cx);
         let error_overlay_view_focus_handle = self.error_overlay_view_focus_handle.clone();
         let error_overlay_dismiss_focus_handle = self.error_overlay_dismiss_focus_handle.clone();
+        let status_message = self.status_message.clone().or_else(|| {
+            (selected_tab == ExecutionPanelTab::Output)
+                .then(|| self.output_operation_message(cx).map(str::to_owned))
+                .flatten()
+        });
         let panel_content = match snapshot.as_ref() {
             Ok(snapshot) => match selected_tab {
                 ExecutionPanelTab::Queue => QueuePanelContent::new(
@@ -2749,7 +2835,7 @@ impl Render for ExecutionPanel {
                 self.state.show_progress.then_some(progress_toast).flatten(),
                 |this, toast| this.child(ProgressToastSurface { toast }),
             )
-            .when_some(self.status_message.clone(), |this, message| {
+            .when_some(status_message, |this, message| {
                 this.child(
                     div()
                         .id("sim-execution-status")
