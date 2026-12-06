@@ -39574,6 +39574,23 @@ mod tests {
 
     #[gpui::test]
     #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_r13_8_workspace_resizes_isometric_grid_and_flips_the_minimum_edge(
+        cx: &mut TestAppContext,
+    ) {
+        check_workspace_draws_shape(
+            cx,
+            GddCanvasShape::Grid,
+            ShapeDrawingFixture {
+                grid_drawing: Some(IsometricGridFixture::RatioLocked),
+                grid_resize: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
     async fn at_r13_8_workspace_resizes_saved_grid_rows_and_columns(cx: &mut TestAppContext) {
         check_workspace_draws_shape(
             cx,
@@ -41400,7 +41417,12 @@ mod tests {
 
             select_gizmo_layer(window, hit_point);
             let (before, history) = state(window);
-            assert_eq!(before.mode, GridType::Rectangular);
+            let expected_mode = if grid_drawing.is_some() {
+                GridType::Isometric
+            } else {
+                GridType::Rectangular
+            };
+            assert_eq!(before.mode, expected_mode);
             assert_eq!(before.generator, drawn.1);
             let top = RowColumnGizmoType::Top;
             let handle = handle_position(&top, &before);
@@ -41445,8 +41467,17 @@ mod tests {
             select_gizmo_layer(window, hit_point);
             let right = RowColumnGizmoType::Right;
             let handle = handle_position(&right, &after_rows);
-            let col_target =
-                handle + right.direction(after_rows.viewport) * after_rows.spacing.x * 2.5;
+            let column_spacing = match after_rows.mode {
+                GridType::Rectangular => after_rows.spacing.x,
+                GridType::Isometric => {
+                    let angles = after_rows
+                        .angles
+                        .to_array()
+                        .map(|angle| angle.to_radians().tan());
+                    after_rows.spacing.y / angles.into_iter().sum::<f64>()
+                }
+            };
+            let col_target = handle + right.direction(after_rows.viewport) * column_spacing * 2.5;
             start_gizmo_drag(
                 window,
                 handle,
@@ -41473,6 +41504,59 @@ mod tests {
             window.run_until_parked();
             paint(window);
             assert_eq!(state(window).0, edited);
+
+            let edited = if expected_mode == GridType::Isometric {
+                select_gizmo_layer(window, hit_point);
+                let handle = handle_position(&right, &edited);
+                let step = right.direction(edited.viewport) * column_spacing;
+                let minimum = handle - step * (f64::from(edited.columns) + 0.5);
+                let opposite = minimum - step * 2.5;
+                let (_, before_flip) = state(window);
+                start_gizmo_drag(window, handle, minimum, gpui::CursorStyle::ResizeLeftRight);
+                move_gizmo_drag(window, opposite);
+                let (previewed, unchanged) = state(window);
+                assert_eq!(previewed, edited);
+                assert_eq!(unchanged, before_flip);
+                release(window, opposite);
+                let (flipped, journal) = state(window);
+                assert_eq!(flipped.columns, 3);
+                assert_eq!(
+                    (
+                        flipped.mode,
+                        flipped.spacing,
+                        flipped.rows,
+                        flipped.angles,
+                        flipped.generator,
+                        flipped.connected
+                    ),
+                    (
+                        edited.mode,
+                        edited.spacing,
+                        edited.rows,
+                        edited.angles,
+                        edited.generator,
+                        edited.connected
+                    )
+                );
+                assert!(
+                    flipped
+                        .viewport
+                        .translation
+                        .abs_diff_eq(edited.viewport.translation - step * 2., 1e-3)
+                );
+                assert!(journal > before_flip);
+                window.dispatch_action(editor::actions::Undo);
+                window.run_until_parked();
+                paint(window);
+                assert_eq!(state(window).0, edited);
+                window.dispatch_action(editor::actions::Redo);
+                window.run_until_parked();
+                paint(window);
+                assert_eq!(state(window).0, flipped);
+                flipped
+            } else {
+                edited
+            };
 
             click(window, "GRAPHITE-GDD-CANVAS-BACK");
             click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
