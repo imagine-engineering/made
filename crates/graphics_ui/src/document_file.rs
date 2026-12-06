@@ -52628,27 +52628,55 @@ mod tests {
         let original = state(window);
         assert_eq!(original.sides, Some(before));
         assert!(original.literal && !original.can_redo);
-        for invalid in ["0", "7.5", "2000"] {
+        for invalid in ["NaN", "infinite", "2000", "1e100"] {
             enter(window, invalid);
             assert_eq!(state(window), original);
             item.read_with(window, |item, _| assert!(item.copy_feedback.is_some()));
         }
         enter(window, &before.to_string());
         assert_eq!(state(window), original);
-        enter(window, &after.to_string());
-        let expected = ShapeState {
-            sides: Some(after),
+
+        enter(window, "0");
+        let minimum = if original.polygon_radius.is_some() {
+            3
+        } else {
+            2
+        };
+        let clamped = ShapeState {
+            sides: Some(minimum),
             history_len: original.history_len + 1,
             ..original
         };
+        assert_eq!(state(window), clamped);
+
+        enter(window, &format!("{}.5", after - 1));
+        let expected = ShapeState {
+            sides: Some(after),
+            history_len: clamped.history_len + 1,
+            ..clamped
+        };
         assert_eq!(state(window), expected);
-        click(window, "GRAPHITE-GDD-UNDO");
+        enter(window, &format!("{after}.1"));
+        assert_eq!(state(window), expected);
+
+        for previous in [clamped, original] {
+            click(window, "GRAPHITE-GDD-UNDO");
+            assert_eq!(
+                state(window),
+                ShapeState {
+                    history_len: expected.history_len,
+                    can_redo: true,
+                    ..previous
+                },
+            );
+        }
+        click(window, "GRAPHITE-GDD-REDO");
         assert_eq!(
             state(window),
             ShapeState {
                 history_len: expected.history_len,
                 can_redo: true,
-                ..original
+                ..clamped
             },
         );
         click(window, "GRAPHITE-GDD-REDO");

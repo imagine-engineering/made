@@ -619,7 +619,7 @@ pub enum GddArchiveError {
     InvalidShapeEndpoint,
     #[error("This shape does not have an editable literal side count")]
     UnsupportedShapeSides,
-    #[error("Enter a whole side count within the supported range for this shape")]
+    #[error("Enter a finite side count within the geometry budget for this shape")]
     InvalidShapeSides,
     #[error("The shape already has this side count")]
     UnchangedShapeSides,
@@ -5143,9 +5143,8 @@ impl GddShapeParameter {
                 } else {
                     SAVED_STAR_SIDES
                 };
-                let count = value as i64;
-                (value.fract() == 0. && range.contains(&count))
-                    .then_some(TaggedValue::Integer(count))
+                let count = value.max(*range.start() as f64).round() as i64;
+                (value.is_finite() && range.contains(&count)).then_some(TaggedValue::Integer(count))
             }
             Self::GridSpacing(_) => value
                 .is_finite()
