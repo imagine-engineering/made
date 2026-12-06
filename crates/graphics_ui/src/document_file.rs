@@ -2082,7 +2082,7 @@ struct NodeCopyForm {
     artwork_font_preview: NodeOutputPreview,
     retained_artwork_fill: Option<(StorageNodeId, graphite_core_types::Color)>,
     color: Entity<Editor>,
-    shape_parameters: [Entity<Editor>; 4],
+    shape_parameters: [Entity<Editor>; 5],
     rectangle_corner_radii: Entity<Editor>,
     combine_vec2_components: [Entity<Editor>; 2],
     empty_image_transform: [Entity<Editor>; 3],
@@ -12044,6 +12044,7 @@ canvas.resize_armed = !canvas.resize_armed;
                 .chain(node.spiral_angular_resolution())
                 .chain(node.spiral_start_angle())
                 .chain(node.spiral_inner_radius())
+                .chain(node.spiral_outer_radius())
                 .chain(node.arrow_dimensions().into_iter().flatten())
                 .map(|value| value.to_string())
                 .chain(node.shape_sides().map(|value| value.to_string()));
@@ -15020,7 +15021,9 @@ canvas.resize_armed = !canvas.resize_armed;
                     GddShapeParameter::SpiralTurns => GddArchiveError::InvalidSpiralTurns,
                     GddShapeParameter::SpiralResolution => GddArchiveError::InvalidSpiralResolution,
                     GddShapeParameter::SpiralStartAngle => GddArchiveError::InvalidSpiralStartAngle,
-                    GddShapeParameter::SpiralInnerRadius => GddArchiveError::InvalidShapeRadius,
+                    GddShapeParameter::SpiralInnerRadius | GddShapeParameter::SpiralOuterRadius => {
+                        GddArchiveError::InvalidShapeRadius
+                    }
                     GddShapeParameter::ArcStartAngle | GddShapeParameter::ArcSweepAngle => {
                         GddArchiveError::InvalidArcAngle
                     }
@@ -15852,6 +15855,14 @@ canvas.resize_armed = !canvas.resize_armed;
                     "GRAPHITE-GDD-APPLY-SAVED-SPIRAL-INNER-RADIUS",
                     "Apply Inner Radius",
                     "Save Inner Radius in a Copy",
+                ),
+                (
+                    GddShapeParameter::SpiralOuterRadius,
+                    "Outer Radius (px)",
+                    "GRAPHITE-GDD-SAVED-SPIRAL-OUTER-RADIUS",
+                    "GRAPHITE-GDD-APPLY-SAVED-SPIRAL-OUTER-RADIUS",
+                    "Apply Outer Radius",
+                    "Save Outer Radius in a Copy",
                 ),
             ]
         } else if node.polygon_radius().is_some() {
@@ -48321,6 +48332,50 @@ mod tests {
         assert_eq!(state(window), radius_edit);
         assert_eq!(inner_radius(window), (Some(4.25), inner_exposed));
 
+        let outer_radius = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, _| {
+                let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                    panic!("ready Spiral Inspector");
+                };
+                let node = form.selected_node().expect("selected Spiral");
+                let port = node
+                    .input_ports()
+                    .iter()
+                    .find(|port| port.index == spiral::OuterRadiusInput::INDEX)
+                    .expect("pinned Outer Radius connector");
+                assert!(port.source.is_none());
+                (node.spiral_outer_radius(), port.exposed)
+            })
+        };
+        let set_outer = |window: &mut gpui::VisualTestContext, text: &str| {
+            click(window, "GRAPHITE-GDD-SAVED-SPIRAL-OUTER-RADIUS");
+            window.dispatch_action(editor::actions::SelectAll);
+            window.simulate_input(text);
+            click(window, "GRAPHITE-GDD-APPLY-SAVED-SPIRAL-OUTER-RADIUS");
+        };
+        let (initial_outer, outer_exposed) = outer_radius(window);
+        assert_eq!(initial_outer, Some(25.));
+        for rejected in ["4.25", "-1.0e308", "NaN"] {
+            set_outer(window, rejected);
+            assert_eq!(state(window), radius_edit);
+            assert_eq!(outer_radius(window), (initial_outer, outer_exposed));
+            item.read_with(window, |item, _| assert!(item.copy_feedback.is_some()));
+        }
+        set_outer(window, "-48.25");
+        history += 1;
+        let outer_edit = (previous, identity, exposed, history, false);
+        assert_eq!(state(window), outer_edit);
+        assert_eq!(angular_resolution(window), edited_resolution);
+        assert_eq!(start_angle(window), (Some(-400.5), start_exposed));
+        assert_eq!(inner_radius(window), (Some(4.25), inner_exposed));
+        assert_eq!(outer_radius(window), (Some(-48.25), outer_exposed));
+        click(window, "GRAPHITE-GDD-UNDO");
+        assert_eq!(state(window), (previous, identity, exposed, history, true));
+        assert_eq!(outer_radius(window), (initial_outer, outer_exposed));
+        click(window, "GRAPHITE-GDD-REDO");
+        assert_eq!(state(window), outer_edit);
+        assert_eq!(outer_radius(window), (Some(-48.25), outer_exposed));
+
         let destination = PathBuf::from("/project/saved-spiral-turns.gdd");
         click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
         window.simulate_new_path_selection(|_| Some(destination.clone()));
@@ -48341,6 +48396,7 @@ mod tests {
         assert_eq!(node.spiral_angular_resolution(), Some(45.5));
         assert_eq!(node.spiral_start_angle(), Some(-400.5));
         assert_eq!(node.spiral_inner_radius(), Some(4.25));
+        assert_eq!(node.spiral_outer_radius(), Some(-48.25));
         assert_eq!(
             read_graphite_folder(filesystem.as_ref(), &source)
                 .await

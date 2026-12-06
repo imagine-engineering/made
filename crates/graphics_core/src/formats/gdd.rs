@@ -3909,6 +3909,7 @@ pub enum GddShapeParameter {
     SpiralResolution,
     SpiralStartAngle,
     SpiralInnerRadius,
+    SpiralOuterRadius,
     ArrowShaftWidth,
     ArrowHeadWidth,
     ArrowHeadLength,
@@ -3936,6 +3937,7 @@ impl GddShapeParameter {
             | Self::EllipseRadius(GddEllipseAxis::Y)
             | Self::ArcStartAngle
             | Self::SpiralResolution
+            | Self::SpiralOuterRadius
             | Self::ArrowHeadWidth
             | Self::StarInnerRadius
             | Self::PolygonSides => 1,
@@ -3956,6 +3958,7 @@ impl GddShapeParameter {
             Self::SpiralResolution => spiral::AngularResolutionInput::INDEX,
             Self::SpiralStartAngle => spiral::StartAngleInput::INDEX,
             Self::SpiralInnerRadius => spiral::InnerRadiusInput::INDEX,
+            Self::SpiralOuterRadius => spiral::OuterRadiusInput::INDEX,
             Self::ArrowShaftWidth => arrow::ShaftWidthInput::INDEX,
             Self::ArrowHeadWidth => arrow::HeadWidthInput::INDEX,
             Self::ArrowHeadLength => arrow::HeadLengthInput::INDEX,
@@ -4009,7 +4012,7 @@ impl GddShapeParameter {
                 },
             ) => Some([Some(start_angle), Some(turns), Some(angular_resolution)]),
             (
-                Self::SpiralInnerRadius,
+                Self::SpiralInnerRadius | Self::SpiralOuterRadius,
                 SavedGraphicProfile::Spiral {
                     inner_radius,
                     outer_radius,
@@ -4051,6 +4054,7 @@ impl GddShapeParameter {
             ],
             Self::ArcRadius
             | Self::SpiralInnerRadius
+            | Self::SpiralOuterRadius
             | Self::PolygonRadius
             | Self::StarOuterRadius
             | Self::StarInnerRadius => [
@@ -4109,6 +4113,9 @@ impl GddShapeParameter {
             }
             Self::SpiralInnerRadius => {
                 valid_saved_spiral_inner_radius(value).then_some(TaggedValue::Number(value))
+            }
+            Self::SpiralOuterRadius => {
+                valid_saved_spiral_outer_radius(value).then_some(TaggedValue::Number(value))
             }
             Self::SpiralTurns => {
                 valid_saved_spiral_turns(value).then_some(TaggedValue::Number(value))
@@ -5397,6 +5404,13 @@ impl GddGraphNode {
     pub fn arrow_dimensions(&self) -> Option<[f64; 3]> {
         match self.graphic_profile? {
             SavedGraphicProfile::Arrow { dimensions, .. } => Some(dimensions),
+            _ => None,
+        }
+    }
+
+    pub fn spiral_outer_radius(&self) -> Option<f64> {
+        match self.graphic_profile? {
+            SavedGraphicProfile::Spiral { outer_radius, .. } => Some(outer_radius),
             _ => None,
         }
     }
@@ -16347,7 +16361,9 @@ impl InspectedGddV1 {
         if exact_parameters(&interface) != Some(expected) {
             return Err(match parameter {
                 GddShapeParameter::SpiralStartAngle => GddArchiveError::InvalidSpiralStartAngle,
-                GddShapeParameter::SpiralInnerRadius => GddArchiveError::InvalidShapeRadius,
+                GddShapeParameter::SpiralInnerRadius | GddShapeParameter::SpiralOuterRadius => {
+                    GddArchiveError::InvalidShapeRadius
+                }
                 _ => GddArchiveError::IncompleteGraphNodeEdit,
             });
         }
@@ -19366,6 +19382,10 @@ fn valid_saved_spiral_inner_radius(radius: f64) -> bool {
     radius >= 0. && (radius * 2.).powi(2).is_finite()
 }
 
+fn valid_saved_spiral_outer_radius(radius: f64) -> bool {
+    (radius * 2.).powi(2).is_finite()
+}
+
 fn valid_saved_spiral_geometry(
     mode: SpiralType,
     inner_radius: f64,
@@ -19376,14 +19396,22 @@ fn valid_saved_spiral_geometry(
 ) -> bool {
     use graphite_std::{vector::algorithms::shapes::spiral_bezpath, vector_types::kurbo::PathEl};
 
-    if !valid_saved_spiral_inner_radius(inner_radius) || !valid_saved_spiral_radius(outer_radius) {
+    if !valid_saved_spiral_inner_radius(inner_radius)
+        || !valid_saved_spiral_outer_radius(outer_radius)
+    {
         return false;
     }
     if inner_radius == outer_radius {
         return false;
     }
     match mode {
-        SpiralType::Archimedean if inner_radius == 0. && start_angle == 0. => return true,
+        SpiralType::Archimedean
+            if inner_radius == 0.
+                && start_angle == 0.
+                && valid_saved_spiral_radius(outer_radius) =>
+        {
+            return true;
+        }
         SpiralType::Logarithmic if outer_radius < 0.1 => return false,
         SpiralType::Logarithmic
             if inner_radius == LOGARITHMIC_SPIRAL_INNER_RADIUS && start_angle == 0. =>
