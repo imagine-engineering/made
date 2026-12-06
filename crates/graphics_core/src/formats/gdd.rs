@@ -84,7 +84,7 @@ use graphite_editor::{
     consts::VIEWPORT_ZOOM_TO_FIT_PADDING_SCALE_FACTOR,
     messages::{
         clipboard::utility_types::{
-            ClipboardItem, ClipboardLayer, ClipboardResource, ResourceData,
+            ClipboardItem, ClipboardLayer, ClipboardResource, ClipboardVectorEntry, ResourceData,
         },
         prelude::NavigationMessageHandler,
         tool::common_functionality::graph_modification_utils::{
@@ -343,6 +343,10 @@ pub enum GddArchiveError {
         "This Graphite Path clipboard fragment cannot be pasted into the selected source layer."
     )]
     UnsupportedCanvasPathPaste,
+    #[error("Select editable Graphite Path anchors to duplicate.")]
+    UnsupportedCanvasPathDuplicate,
+    #[error("The source Graphite Path insertion could not be saved.")]
+    UnsupportedCanvasPathInsertion,
     #[error("The source Graphite Path tool could not initialize its native environment.")]
     SourcePathToolUnavailable,
     #[error("This Graphite Path point movement would produce invalid geometry.")]
@@ -1327,7 +1331,12 @@ struct CanvasPathConnection {
     positions: [DVec2; 2],
 }
 
-pub struct GddCanvasPathPaste {
+enum CanvasPathInsertionSource<'a> {
+    Clipboard(Vec<ClipboardVectorEntry>),
+    Selection(&'a [ManipulatorPointId]),
+}
+
+pub struct GddCanvasPathInsertion {
     pub edit: GddCanvasPathEdit,
     pub points: Vec<ManipulatorPointId>,
 }
@@ -1347,7 +1356,7 @@ pub enum GddCanvasPathDeleteMode {
 }
 
 enum CanvasPathChange {
-    Paste {
+    Insert {
         points: BTreeSet<PointId>,
         segments: BTreeSet<SegmentId>,
     },
@@ -1402,10 +1411,10 @@ impl GddCanvasPathEdit {
         let changed = changed.clone();
         let after = apply_bounded_path_modification(&changed, self.source_vector.clone())?;
         match &self.change {
-            CanvasPathChange::Paste { points, segments }
-                if !path_paste_preserves_vector(&before, &after, points, segments) =>
+            CanvasPathChange::Insert { points, segments }
+                if !path_insertion_preserves_vector(&before, &after, points, segments) =>
             {
-                return Err(GddArchiveError::UnsupportedCanvasPathPaste);
+                return Err(GddArchiveError::UnsupportedCanvasPathInsertion);
             }
             CanvasPathChange::Transform { anchors }
                 if !path_has_same_topology(&before, &after)
@@ -7392,53 +7401,113 @@ impl InspectedGddV1 {
         selection: &GddCanvasArtworkHit,
         clipboard: &str,
         budget: GddArchiveBudget,
-    ) -> Result<Option<GddCanvasPathPaste>, GddArchiveError> {
+    ) -> Result<Option<GddCanvasPathInsertion>, GddArchiveError> {
         let Some(encoded) = clipboard.strip_prefix("graphite: ") else {
             return Ok(None);
         };
         if clipboard.len() as u64 > budget.max_entry_bytes {
             return Err(GddArchiveError::BudgetExceeded);
         }
-        let Ok(items) = serde_json::from_str::<Vec<ClipboardItem>>(encoded) else {
+        let Ok([ClipboardItem::Vector(paths)]) =
+            serde_json::from_str::<[ClipboardItem; 1]>(encoded)
+        else {
             return Ok(None);
         };
-        let [ClipboardItem::Vector(paths)] = items.as_slice() else {
-            return Ok(None);
+        self.prepare_canvas_path_insertion(
+            document,
+            selection,
+            CanvasPathInsertionSource::Clipboard(paths),
+        )
+        .map(Some)
+    }
+
+    pub fn prepare_canvas_path_duplicate(
+        &self,
+        document: &DocumentMessageHandler,
+        selection: &GddCanvasArtworkHit,
+        points: &[ManipulatorPointId],
+    ) -> Result<GddCanvasPathInsertion, GddArchiveError> {
+        self.prepare_canvas_path_insertion(
+            document,
+            selection,
+            CanvasPathInsertionSource::Selection(points),
+        )
+    }
+
+    fn prepare_canvas_path_insertion(
+        &self,
+        document: &DocumentMessageHandler,
+        selection: &GddCanvasArtworkHit,
+        source: CanvasPathInsertionSource<'_>,
+    ) -> Result<GddCanvasPathInsertion, GddArchiveError> {
+        let paste = matches!(&source, CanvasPathInsertionSource::Clipboard(_));
+        let invalid = || {
+            if paste {
+                GddArchiveError::UnsupportedCanvasPathPaste
+            } else {
+                GddArchiveError::UnsupportedCanvasPathDuplicate
+            }
         };
         let (layer, path) = self
             .canvas_path_layer(document, selection)
-            .ok_or(GddArchiveError::UnsupportedCanvasPathPaste)?;
-        let [(source_layer, fragment, transform)] = paths.as_slice() else {
-            return Err(GddArchiveError::UnsupportedCanvasPathPaste);
-        };
-        if *source_layer != layer || !valid_path_clipboard_fragment(fragment, *transform) {
-            return Err(GddArchiveError::UnsupportedCanvasPathPaste);
-        }
+            .ok_or_else(invalid)?;
         let interface = &document.network_interface;
         let current = interface
             .compute_modified_vector(layer)
-            .ok_or(GddArchiveError::UnsupportedCanvasPathPaste)?;
+            .ok_or_else(invalid)?;
+        let mut shape = ShapeState::default();
+        shape.set_selected_layers(vec![layer]);
+        let (message, expected_points, expected_segments) = match source {
+            CanvasPathInsertionSource::Clipboard(paths) => {
+                let [(source_layer, fragment, transform)] = paths.as_slice() else {
+                    return Err(invalid());
+                };
+                if *source_layer != layer || !valid_path_clipboard_fragment(fragment, *transform) {
+                    return Err(invalid());
+                }
+                let point_count = fragment.point_domain.ids().len();
+                let segment_count = fragment.segment_domain.ids().len();
+                (PathToolMessage::Paste { paths }, point_count, segment_count)
+            }
+            CanvasPathInsertionSource::Selection(selected) => {
+                let anchors = selected
+                    .iter()
+                    .filter_map(|point| point.as_anchor())
+                    .collect::<BTreeSet<_>>();
+                if anchors.is_empty()
+                    || selected
+                        .iter()
+                        .any(|point| point.get_position(&current).is_none())
+                {
+                    return Err(invalid());
+                }
+                for &point in selected {
+                    shape.select_point_by_layer_and_id(point, layer);
+                }
+                let segment_count = current
+                    .segment_iter()
+                    .filter(|(_, _, start, end)| anchors.contains(start) && anchors.contains(end))
+                    .count();
+                (PathToolMessage::Duplicate, anchors.len(), segment_count)
+            }
+        };
         let source_vector = document
             .metadata()
             .vector_modify
             .get(&path)
-            .ok_or(GddArchiveError::UnsupportedCanvasPathPaste)?;
+            .ok_or(invalid())?;
         let storage_id = StorageMetadataView::new(interface)
             .storage_node_id(&[], path)
             .ok_or(GddArchiveError::StaleGraphNode)?;
 
         let mut detached = detached_canvas_path_document(document)?;
-        let mut shape = ShapeState::default();
-        shape.set_selected_layers(vec![layer]);
         let responses = dispatch_source_path_tool(
             &mut PathTool::default(),
             &mut detached,
             &InputPreprocessorMessageHandler::default(),
             &mut shape,
             &ViewportMessageHandler::default(),
-            PathToolMessage::Paste {
-                paths: paths.clone(),
-            },
+            message,
         )?;
         let mut points = BTreeSet::new();
         let mut segments = BTreeSet::new();
@@ -7455,10 +7524,10 @@ impl InspectedGddV1 {
                 modification_type,
             } = operation
             else {
-                return Err(GddArchiveError::UnsupportedCanvasPathPaste);
+                return Err(invalid());
             };
             if target != layer {
-                return Err(GddArchiveError::UnsupportedCanvasPathPaste);
+                return Err(invalid());
             }
             match modification_type {
                 VectorModificationType::InsertPoint { id, position }
@@ -7482,14 +7551,12 @@ impl InspectedGddV1 {
                 } if handles
                     .iter()
                     .all(|handle| segments.contains(&handle.segment)) => {}
-                _ => return Err(GddArchiveError::UnsupportedCanvasPathPaste),
+                _ => return Err(invalid()),
             }
             changes.push(modification_type);
         }
-        if points.len() != fragment.point_domain.ids().len()
-            || segments.len() != fragment.segment_domain.ids().len()
-        {
-            return Err(GddArchiveError::UnsupportedCanvasPathPaste);
+        if points.len() != expected_points || segments.len() != expected_segments {
+            return Err(invalid());
         }
         let selection = shape.selected_points().copied().collect::<Vec<_>>();
         if selection.len() != points.len()
@@ -7499,18 +7566,18 @@ impl InspectedGddV1 {
                     .is_some_and(|anchor| points.contains(&anchor))
             })
         {
-            return Err(GddArchiveError::UnsupportedCanvasPathPaste);
+            return Err(invalid());
         }
-        Ok(Some(GddCanvasPathPaste {
+        Ok(GddCanvasPathInsertion {
             edit: GddCanvasPathEdit {
                 snapshot: self.snapshot.clone(),
                 storage_id,
                 source_vector: source_vector.clone(),
-                change: CanvasPathChange::Paste { points, segments },
+                change: CanvasPathChange::Insert { points, segments },
                 changes: CanvasPathChanges::Operations(changes),
             },
             points: selection,
-        }))
+        })
     }
 
     pub fn start_canvas_path_transform(
@@ -16378,7 +16445,7 @@ fn valid_path_clipboard_fragment(vector: &Vector, transform: DAffine2) -> bool {
         && crate::render::validate_vector_geometry(vector, transform, DAffine2::IDENTITY).is_ok()
 }
 
-fn path_paste_preserves_vector(
+fn path_insertion_preserves_vector(
     before: &Vector,
     after: &Vector,
     points: &BTreeSet<PointId>,

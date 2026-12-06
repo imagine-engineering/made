@@ -119,6 +119,8 @@ actions!(
         CopyCanvasPathPoints,
         /// Cuts the selected Path geometry to the clipboard.
         CutCanvasPathPoints,
+        /// Duplicates the selected geometry in its saved Path.
+        DuplicateCanvasPathPoints,
         /// Deletes selected Path points or handles and repairs the contour.
         DeleteCanvasPathPoints,
         /// Deletes selected Path points and opens the contour there.
@@ -147,6 +149,15 @@ pub(crate) fn init(cx: &mut App) {
         ["ctrl-backspace", "ctrl-delete"]
     };
     cx.bind_keys([
+        gpui::KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-d"
+            } else {
+                "ctrl-d"
+            },
+            DuplicateCanvasPathPoints,
+            Some("GraphiteCanvasPathTool"),
+        ),
         gpui::KeyBinding::new(
             if cfg!(target_os = "macos") {
                 "cmd-x"
@@ -5147,6 +5158,62 @@ impl GraphiteDocumentItem {
             &tool.selected,
             GddCanvasPathDeleteMode::Break,
         );
+        self.stage_scene_path_selection_edit(
+            edit,
+            Vec::new(),
+            Some(CutClipboard::CanvasPath(clipboard)),
+            window,
+            cx,
+        )
+    }
+
+    fn duplicate_scene_path_points(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.focus_handle.is_focused(window) {
+            return false;
+        }
+        let Some(tool) = self
+            .scene_canvas
+            .as_ref()
+            .and_then(|canvas| canvas.path_tool.as_ref())
+            .filter(|tool| {
+                tool.drag.is_none() && tool.selection_press.is_none() && !tool.selected.is_empty()
+            })
+        else {
+            return false;
+        };
+        let Some((archive, document, artwork)) = self.scene_path_context(cx) else {
+            return false;
+        };
+        match archive.prepare_canvas_path_duplicate(document, &artwork, &tool.selected) {
+            Ok(duplicate) => self.stage_scene_path_selection_edit(
+                Ok(duplicate.edit),
+                duplicate.points,
+                None,
+                window,
+                cx,
+            ),
+            Err(error) => {
+                self.copy_feedback = Some((error.to_string().into(), Color::Error));
+                cx.notify();
+                true
+            }
+        }
+    }
+
+    fn stage_scene_path_selection_edit(
+        &mut self,
+        edit: Result<GddCanvasPathEdit, GddArchiveError>,
+        points: Vec<graphite_std::vector::misc::ManipulatorPointId>,
+        cut_clipboard: Option<CutClipboard>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(canvas) = self.scene_canvas.as_ref() else {
+            return false;
+        };
+        let Some(tool) = canvas.path_tool.as_ref() else {
+            return false;
+        };
         let model = self.model.read(cx);
         let Some(archive) = model.gdd_contents().cloned() else {
             return false;
@@ -5156,7 +5223,7 @@ impl GraphiteDocumentItem {
             instance: canvas.instance.clone(),
             layer_path: tool.layer_path.clone(),
             previous: tool.selected.clone(),
-            points: Vec::new(),
+            points,
         };
         let staged = cx.background_spawn(async move {
             let contents = archive
@@ -5166,7 +5233,7 @@ impl GraphiteDocumentItem {
             anyhow::Ok(PreparedWorkingSnapshot {
                 contents: Arc::new(contents),
                 inspection,
-                cut_clipboard: Some(CutClipboard::CanvasPath(clipboard)),
+                cut_clipboard,
                 layer_selection: None,
                 canvas_placement: None,
                 path_selection: Some(path_selection),
@@ -10372,16 +10439,14 @@ canvas.resize_armed = !canvas.resize_armed;
         if !self.focus_handle.is_focused(window) {
             return false;
         }
-        let Some(canvas) = self.scene_canvas.as_ref() else {
-            return false;
-        };
-        let Some(tool) = canvas
-            .path_tool
+        if self
+            .scene_canvas
             .as_ref()
-            .filter(|tool| tool.drag.is_none() && tool.selection_press.is_none())
-        else {
+            .and_then(|canvas| canvas.path_tool.as_ref())
+            .is_none_or(|tool| tool.drag.is_some() || tool.selection_press.is_some())
+        {
             return false;
-        };
+        }
         let Some((archive, document, artwork)) = self.scene_path_context(cx) else {
             return false;
         };
@@ -10395,33 +10460,7 @@ canvas.resize_armed = !canvas.resize_armed;
                     return true;
                 }
             };
-        let model = self.model.read(cx);
-        let Some(archive) = model.gdd_contents().cloned() else {
-            return false;
-        };
-        let revision = model.revision.clone();
-        let path_selection = SavedScenePathSelection {
-            instance: canvas.instance.clone(),
-            layer_path: tool.layer_path.clone(),
-            previous: tool.selected.clone(),
-            points: paste.points,
-        };
-        let staged = cx.background_spawn(async move {
-            let contents = archive
-                .edit_canvas_path_in_copy(&paste.edit, ARCHIVE_BUDGET)
-                .await?;
-            let inspection = contents.graph_inspection().await?;
-            anyhow::Ok(PreparedWorkingSnapshot {
-                contents: Arc::new(contents),
-                inspection,
-                cut_clipboard: None,
-                layer_selection: None,
-                canvas_placement: None,
-                path_selection: Some(path_selection),
-            })
-        });
-        self.install_working_snapshot(revision, staged, window, cx);
-        true
+        self.stage_scene_path_selection_edit(Ok(paste.edit), paste.points, None, window, cx)
     }
 
     fn paste_scene_artwork(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -15666,6 +15705,15 @@ impl Render for GraphiteDocumentItem {
                     cx.propagate();
                 }
             }))
+            .on_action(
+                cx.listener(|item, _: &DuplicateCanvasPathPoints, window, cx| {
+                    if item.duplicate_scene_path_points(window, cx) {
+                        cx.stop_propagation();
+                    } else {
+                        cx.propagate();
+                    }
+                }),
+            )
             .on_action(cx.listener(|item, _: &DeleteCanvasPathPoints, window, cx| {
                 if item.delete_scene_path_points(GddCanvasPathDeleteMode::Repair, window, cx) {
                     cx.stop_propagation();
@@ -34124,7 +34172,16 @@ mod tests {
         check_native_path_topology_edit(cx, NativePathTopologyTest::Cut).await;
     }
 
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_path_022_2_workspace_duplicates_selected_path_geometry(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_path_topology_edit(cx, NativePathTopologyTest::Duplicate).await;
+    }
+
     enum NativePathTopologyTest {
+        Duplicate,
         Copy,
         Cut,
         Paste,
@@ -34359,7 +34416,87 @@ mod tests {
             NativePathTopologyTest::Nudge => 2,
             _ => 1,
         };
-        let edited = if matches!(edit, NativePathTopologyTest::Cut) {
+        let edited = if matches!(edit, NativePathTopologyTest::Duplicate) {
+            let key = if cfg!(target_os = "macos") {
+                "cmd-d"
+            } else {
+                "ctrl-d"
+            };
+            window.update(|_, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string("existing clipboard".into()))
+            });
+            window.simulate_keystrokes(key);
+            paint(window);
+            item.read_with(window, |item, cx| {
+                assert!(Arc::ptr_eq(&item.model.read(cx).revision, &baseline.0));
+                assert!(!item.is_dirty(cx));
+            });
+
+            choose_point(window, *endpoint);
+            let second = anchor_position(window, *joining);
+            click_graph_point(
+                window,
+                pane.origin + gpui::point(px(second.x as f32), px(second.y as f32)),
+                gpui::MouseButton::Left,
+                gpui::Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+            );
+            window.simulate_keystrokes(key);
+            window.run_until_parked();
+            paint(window);
+            let duplicated = saved_vector(window);
+            let inserted: Vec<_> = duplicated
+                .point_domain
+                .ids()
+                .iter()
+                .copied()
+                .filter(|id| !before.point_domain.ids().contains(id))
+                .collect();
+            let [first, last] = inserted.as_slice() else {
+                panic!("exactly two new points");
+            };
+            let (_, geometry, start, end) = {
+                let mut new_segments = duplicated
+                    .segment_iter()
+                    .filter(|(id, ..)| !before.segment_domain.ids().contains(id));
+                let duplicate = new_segments.next().expect("duplicated cubic");
+                assert!(new_segments.next().is_none());
+                duplicate
+            };
+            assert!([start, end] == [*first, *last] || [end, start] == [*first, *last]);
+            assert_eq!(
+                geometry,
+                before.segment_iter().next().expect("source cubic").1
+            );
+            for (id, geometry, start, end) in before.segment_iter() {
+                assert_eq!(
+                    duplicated.segment_points_from_id(id),
+                    Some((start, end, geometry))
+                );
+            }
+            item.read_with(window, |item, cx| {
+                let tool = item
+                    .scene_canvas
+                    .as_ref()
+                    .and_then(|canvas| canvas.path_tool.as_ref())
+                    .expect("Path tool");
+                assert_eq!(tool.selected.len(), 2);
+                assert!(
+                    tool.selected
+                        .iter()
+                        .all(|point| point.as_anchor().is_some_and(|id| inserted.contains(&id)))
+                );
+                assert_eq!(
+                    cx.read_from_clipboard()
+                        .and_then(|item| item.text())
+                        .as_deref(),
+                    Some("existing clipboard")
+                );
+            });
+            duplicated
+        } else if matches!(edit, NativePathTopologyTest::Cut) {
             let clipboard = item.read_with(window, |_, cx| {
                 cx.read_from_clipboard()
                     .and_then(|item| item.text())
