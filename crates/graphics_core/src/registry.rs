@@ -2122,6 +2122,47 @@ mod tests {
     }
 
     #[test]
+    fn at_gra_node_212_1_resolves_the_pinned_gradient_value_profiles() {
+        use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::resolve_proto_node_type;
+        use graphite_math_nodes::gradient_value;
+        use graphite_std::vector_types::{Gradient, GradientRamp};
+
+        let identifier = gradient_value::IDENTIFIER;
+        let registered = registered_node(identifier.as_str()).expect("pinned Gradient Value");
+        assert_eq!(registered.metadata.display_name, "Gradient Value");
+        assert_eq!(registered.metadata.category, "Value");
+        assert!(registered.metadata.context_features.is_empty());
+        assert_eq!(registered.metadata.fields.len(), 2);
+        assert_eq!(
+            registered.metadata.fields[gradient_value::GradientInput::INDEX].name,
+            "Gradient",
+        );
+        assert_eq!(
+            registered.signatures,
+            [
+                ranked_signature([concrete!(()), item!(Gradient)], concrete!(Item<Gradient>)),
+                ranked_signature([concrete!(()), list!(Gradient)], concrete!(List<Gradient>)),
+            ],
+        );
+        let definition =
+            resolve_proto_node_type(identifier.clone()).expect("pinned Gradient Value template");
+        assert_eq!(
+            definition.node_template.implementation,
+            NodeTemplateImplementation::ProtoNode(identifier)
+        );
+        assert_eq!(
+            definition.node_template.inputs.as_slice(),
+            [
+                NodeInput::value(TaggedValue::None, false),
+                NodeInput::value(
+                    TaggedValue::GradientRamp(GradientRamp::from(Gradient::black_to_white())),
+                    false
+                ),
+            ],
+        );
+    }
+
+    #[test]
     fn at_gra_node_257_1_resolves_the_pinned_spline_profiles() {
         use graphite_core_types::list::Item;
         use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::resolve_proto_node_type;

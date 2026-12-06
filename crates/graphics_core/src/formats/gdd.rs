@@ -2546,6 +2546,7 @@ pub enum GddGraphLayerPreview {
 enum SavedGraphicProfile {
     Rectangle,
     ColorValue,
+    GradientValue,
     Image,
     EmptyImage,
     Mandelbrot,
@@ -17057,6 +17058,24 @@ fn raster_adjustment_inputs(document: &DocumentNode) -> Vec<GddRasterAdjustmentI
         .collect()
 }
 
+fn valid_saved_gradient_ramp(ramp: &GradientRamp) -> bool {
+    let stops = &ramp.stops;
+    let count = stops.color.len();
+    count <= MAX_PREVIEW_VALUES
+        && stops.color.iter().all(|color| {
+            color
+                .to_gamma_srgb_channels()
+                .into_iter()
+                .all(f32::is_finite)
+        })
+        && stops.position.as_ref().is_none_or(|positions| {
+            positions.len() == count && positions.iter().copied().all(f64::is_finite)
+        })
+        && stops.midpoint.as_ref().is_none_or(|midpoints| {
+            midpoints.len() == count && midpoints.iter().all(|value| (0. ..=1.).contains(value))
+        })
+}
+
 fn valid_saved_raster_adjustment_parameters(
     identifier: &ProtoNodeIdentifier,
     parameters: &[NodeInput],
@@ -17080,22 +17099,7 @@ fn valid_saved_raster_adjustment_parameters(
             let Some(TaggedValue::GradientRamp(ramp)) = gradient.as_value() else {
                 return false;
             };
-            let stops = &ramp.stops;
-            let count = stops.color.len();
-            count <= MAX_PREVIEW_VALUES
-                && stops.color.iter().all(|color| {
-                    color
-                        .to_gamma_srgb_channels()
-                        .into_iter()
-                        .all(f32::is_finite)
-                })
-                && stops.position.as_ref().is_none_or(|positions| {
-                    positions.len() == count && positions.iter().copied().all(f64::is_finite)
-                })
-                && stops.midpoint.as_ref().is_none_or(|midpoints| {
-                    midpoints.len() == count
-                        && midpoints.iter().all(|value| (0. ..=1.).contains(value))
-                })
+            valid_saved_gradient_ramp(ramp)
                 && matches!(reverse.as_value(), Some(TaggedValue::Bool(_)))
         }
         [gamma, inverse] if identifier == &gamma_correction::IDENTIFIER => {
@@ -18090,6 +18094,26 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
                 resolve_proto_node_type(graphite_math_nodes::color_value::IDENTIFIER)?,
                 vec![(graphite_math_nodes::color_value::ColorInput::INDEX, color)],
                 SavedGraphicProfile::ColorValue,
+            )
+        }
+        DocumentNodeImplementation::ProtoNode(identifier)
+            if identifier == &graphite_math_nodes::gradient_value::IDENTIFIER =>
+        {
+            let [primary, gradient] = node.inputs.as_slice() else {
+                return None;
+            };
+            if primary != &NodeInput::value(TaggedValue::None, false)
+                || !matches!(gradient.as_value(), Some(TaggedValue::GradientRamp(ramp)) if valid_saved_gradient_ramp(ramp))
+            {
+                return None;
+            }
+            (
+                resolve_proto_node_type(graphite_math_nodes::gradient_value::IDENTIFIER)?,
+                vec![(
+                    graphite_math_nodes::gradient_value::GradientInput::INDEX,
+                    gradient,
+                )],
+                SavedGraphicProfile::GradientValue,
             )
         }
         DocumentNodeImplementation::Network(_) => {
@@ -27462,14 +27486,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn at_gra_node_210_2_renders_and_reopens_the_pinned_color_value() {
-        use graphite_core_types::color::SRGBA8;
-        use graphite_math_nodes::color_value;
+    async fn saved_paint_value_artboard(value: DocumentNode) -> PreservedGddV1 {
         use graphite_resource::ResourceRegistry;
 
-        struct ColorLayers;
-        impl NodeMetadataSource for ColorLayers {
+        struct PaintLayers;
+        impl NodeMetadataSource for PaintLayers {
             fn is_layer(&self, path: &[NodeId], id: NodeId) -> bool {
                 path.is_empty() && matches!(id, NodeId(1 | 2))
             }
@@ -27483,30 +27504,66 @@ mod tests {
             }
         }
 
+        let connect = |id| Some(NodeInput::node(NodeId(id), 0));
+        let artboard = artboard_node_definition()
+            .expect("pinned Artboard")
+            .node_template_input_override([
+                None,
+                connect(2),
+                None,
+                Some(NodeInput::value(
+                    TaggedValue::DVec2(DVec2::new(120., 80.)),
+                    false,
+                )),
+                None,
+                Some(NodeInput::value(TaggedValue::Bool(true), false)),
+            ])
+            .into_parts()
+            .0;
+        let layer = merge_node_definition()
+            .expect("pinned Merge")
+            .node_template_input_override([None, connect(3)])
+            .into_parts()
+            .0;
+        let graph = NodeNetwork {
+            nodes: [
+                (NodeId(1), artboard),
+                (NodeId(2), layer),
+                (NodeId(3), value),
+            ]
+            .into_iter()
+            .collect(),
+            exports: vec![NodeInput::node(NodeId(1), 0)],
+            ..Default::default()
+        };
+        let mut owner = document();
+        let resources = HashMapResourceStorage::new();
+        owner
+            .commit_from_runtime(&graph, &PaintLayers, &ResourceRegistry::new(), &resources)
+            .expect("paint value graph");
+        let bytes: Arc<[u8]> = owner
+            .export_to_bytes(
+                ExportFormat::Zip,
+                ExportOptions::default(),
+                &resources,
+                None,
+            )
+            .await
+            .expect("saved paint value")
+            .into();
+        open_gdd_zip(&bytes, budget())
+            .await
+            .expect("reopen paint value")
+    }
+
+    #[test]
+    fn at_gra_node_210_2_renders_and_reopens_the_pinned_color_value() {
+        use graphite_core_types::color::SRGBA8;
+        use graphite_math_nodes::color_value;
+
         futures::executor::block_on(async {
             let encoded = SRGBA8::new(24, 73, 131, 102);
             let color = Color::from(encoded);
-            let connect = |id| Some(NodeInput::node(NodeId(id), 0));
-            let artboard = artboard_node_definition()
-                .expect("pinned Artboard")
-                .node_template_input_override([
-                    None,
-                    connect(2),
-                    None,
-                    Some(NodeInput::value(
-                        TaggedValue::DVec2(DVec2::new(120., 80.)),
-                        false,
-                    )),
-                    None,
-                    Some(NodeInput::value(TaggedValue::Bool(true), false)),
-                ])
-                .into_parts()
-                .0;
-            let layer = merge_node_definition()
-                .expect("pinned Merge")
-                .node_template_input_override([None, connect(3)])
-                .into_parts()
-                .0;
             let value = resolve_proto_node_type(color_value::IDENTIFIER)
                 .expect("pinned Color Value")
                 .node_template_input_override([
@@ -27515,35 +27572,7 @@ mod tests {
                 ])
                 .into_parts()
                 .0;
-            let graph = NodeNetwork {
-                nodes: [
-                    (NodeId(1), artboard),
-                    (NodeId(2), layer),
-                    (NodeId(3), value),
-                ]
-                .into_iter()
-                .collect(),
-                exports: vec![NodeInput::node(NodeId(1), 0)],
-                ..Default::default()
-            };
-            let mut owner = document();
-            let resources = HashMapResourceStorage::new();
-            owner
-                .commit_from_runtime(&graph, &ColorLayers, &ResourceRegistry::new(), &resources)
-                .expect("Color Value graph");
-            let bytes: Arc<[u8]> = owner
-                .export_to_bytes(
-                    ExportFormat::Zip,
-                    ExportOptions::default(),
-                    &resources,
-                    None,
-                )
-                .await
-                .expect("saved Color Value")
-                .into();
-            let original = open_gdd_zip(&bytes, budget())
-                .await
-                .expect("reopen Color Value");
+            let original = saved_paint_value_artboard(value).await;
             let files = original.folder_files().expect("saved source files");
             let runtime = original
                 .runtime_graph()
@@ -27582,6 +27611,94 @@ mod tests {
             assert!(svg.contains("fill-opacity=\"0.4\""), "{svg}");
             assert!(
                 svg.contains("<polyline") && svg.contains("<clipPath"),
+                "{svg}"
+            );
+            assert_eq!(
+                original.folder_files().expect("source after rendering"),
+                files
+            );
+        });
+    }
+
+    #[test]
+    fn at_gra_node_212_2_renders_and_reopens_the_pinned_gradient_value() {
+        use graphite_core_types::color::SRGBA8;
+        use graphite_math_nodes::gradient_value;
+        use graphite_std::vector_types::{GradientSpread, gradient::GradientStops};
+
+        futures::executor::block_on(async {
+            let colors = [
+                SRGBA8::new(26, 52, 103, 255),
+                SRGBA8::new(213, 172, 41, 102),
+            ];
+            let ramp = GradientRamp {
+                stops: GradientStops {
+                    color: colors.map(Color::from).to_vec(),
+                    position: Some(vec![0., 1.]),
+                    midpoint: Some(vec![0.25, 0.5]),
+                },
+                gradient_spread: GradientSpread::Repeat,
+                ..Default::default()
+            };
+            let value = resolve_proto_node_type(gradient_value::IDENTIFIER)
+                .expect("pinned Gradient Value")
+                .node_template_input_override([
+                    None,
+                    Some(NodeInput::value(
+                        TaggedValue::GradientRamp(ramp.clone()),
+                        false,
+                    )),
+                ])
+                .into_parts()
+                .0;
+            let original = saved_paint_value_artboard(value).await;
+            let files = original.folder_files().expect("saved source files");
+            let runtime = original
+                .runtime_graph()
+                .await
+                .expect("typed gradient graph");
+            let value = runtime.network.nodes.values().find(|node| {
+                matches!(&node.implementation, DocumentNodeImplementation::ProtoNode(id) if id == &gradient_value::IDENTIFIER)
+            }).expect("pinned Gradient Value identity");
+            assert_eq!(
+                value
+                    .input(gradient_value::GradientInput)
+                    .and_then(NodeInput::as_value),
+                Some(&TaggedValue::GradientRamp(ramp.clone()))
+            );
+            let mut invalid = value.clone();
+            let mut invalid_ramp = ramp;
+            invalid_ramp.stops.position = Some(vec![0.]);
+            invalid.inputs[gradient_value::GradientInput::INDEX] =
+                NodeInput::value(TaggedValue::GradientRamp(invalid_ramp), false);
+            assert!(checked_saved_graphic_node(&invalid).is_none());
+
+            let output = original
+                .render_document_canvas_svg(
+                    UVec2::splat(256),
+                    1.,
+                    None,
+                    path_monitor_viewport_budget(),
+                )
+                .await
+                .expect("render Gradient Value");
+            let RenderOutputType::Svg { svg, .. } = output.render.data else {
+                panic!("saved Canvas gradient SVG");
+            };
+            assert!(
+                svg.contains("<linearGradient")
+                    && svg.contains("<polyline")
+                    && svg.contains("<clipPath"),
+                "{svg}"
+            );
+            for color in colors {
+                assert!(
+                    svg.contains(&format!(r##"stop-color="#{}""##, color.to_rgb_hex())),
+                    "{svg}"
+                );
+            }
+            assert!(
+                svg.contains(r#"spreadMethod="repeat""#) && svg.contains(r#"stop-opacity="0.4""#),
                 "{svg}"
             );
             assert_eq!(
