@@ -12259,6 +12259,7 @@ canvas.resize_armed = !canvas.resize_armed;
                     editor.set_text(text, window, cx);
                 });
             }
+            let grid_spacing = node.grid_spacing();
             let parameters = node
                 .rectangle_dimensions()
                 .or_else(|| node.ellipse_radii())
@@ -12274,6 +12275,10 @@ canvas.resize_armed = !canvas.resize_armed;
                 .chain(node.spiral_inner_radius())
                 .chain(node.spiral_outer_radius())
                 .chain(node.arrow_dimensions().into_iter().flatten())
+                .chain(grid_spacing.and_then(|(mode, spacing)| {
+                    (mode == ShapeGridType::Rectangular).then_some(spacing.x)
+                }))
+                .chain(grid_spacing.map(|(_, spacing)| spacing.y))
                 .map(|value| value.to_string())
                 .chain(
                     node.shape_sides()
@@ -15254,6 +15259,7 @@ canvas.resize_armed = !canvas.resize_armed;
                     GddShapeParameter::GridColumns | GddShapeParameter::GridRows => {
                         GddArchiveError::InvalidGridCount
                     }
+                    GddShapeParameter::GridSpacing(_) => GddArchiveError::InvalidGridSpacing,
                     GddShapeParameter::SpiralTurns => GddArchiveError::InvalidSpiralTurns,
                     GddShapeParameter::SpiralResolution => GddArchiveError::InvalidSpiralResolution,
                     GddShapeParameter::SpiralStartAngle => GddArchiveError::InvalidSpiralStartAngle,
@@ -15977,6 +15983,40 @@ canvas.resize_armed = !canvas.resize_armed;
         working: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let grid_fields = [
+            (
+                GddShapeParameter::GridSpacing(XY::X),
+                "Spacing Width (px)",
+                "GRAPHITE-GDD-GRID-SPACING-WIDTH",
+                "GRAPHITE-GDD-APPLY-GRID-SPACING-WIDTH",
+                "Apply Spacing Width",
+                "Save Spacing Width in a Copy",
+            ),
+            (
+                GddShapeParameter::GridSpacing(XY::Y),
+                "Spacing Height (px)",
+                "GRAPHITE-GDD-GRID-SPACING-HEIGHT",
+                "GRAPHITE-GDD-APPLY-GRID-SPACING-HEIGHT",
+                "Apply Spacing Height",
+                "Save Spacing Height in a Copy",
+            ),
+            (
+                GddShapeParameter::GridColumns,
+                "Columns",
+                "GRAPHITE-GDD-GRID-COLUMNS",
+                "GRAPHITE-GDD-APPLY-GRID-COLUMNS",
+                "Apply Columns",
+                "Save Columns in a Copy",
+            ),
+            (
+                GddShapeParameter::GridRows,
+                "Rows",
+                "GRAPHITE-GDD-GRID-ROWS",
+                "GRAPHITE-GDD-APPLY-GRID-ROWS",
+                "Apply Rows",
+                "Save Rows in a Copy",
+            ),
+        ];
         let fields: &[_] = if node.rectangle_dimensions().is_some() {
             &[
                 (
@@ -16006,24 +16046,11 @@ canvas.resize_armed = !canvas.resize_armed;
                 "Save Radius in a Copy",
             )]
         } else if node.grid_dimensions().is_some() {
-            &[
-                (
-                    GddShapeParameter::GridColumns,
-                    "Columns",
-                    "GRAPHITE-GDD-GRID-COLUMNS",
-                    "GRAPHITE-GDD-APPLY-GRID-COLUMNS",
-                    "Apply Columns",
-                    "Save Columns in a Copy",
-                ),
-                (
-                    GddShapeParameter::GridRows,
-                    "Rows",
-                    "GRAPHITE-GDD-GRID-ROWS",
-                    "GRAPHITE-GDD-APPLY-GRID-ROWS",
-                    "Apply Rows",
-                    "Save Rows in a Copy",
-                ),
-            ]
+            match node.grid_spacing() {
+                Some((ShapeGridType::Rectangular, _)) => &grid_fields,
+                Some((ShapeGridType::Isometric, _)) => &grid_fields[1..],
+                None => &grid_fields[2..],
+            }
         } else if node.arrow_dimensions().is_some() {
             &[
                 (
@@ -49825,7 +49852,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn at_r13_8_workspace_changes_and_reopens_saved_grid_type(cx: &mut TestAppContext) {
+    async fn at_r13_8_workspace_edits_and_reopens_grid_type_and_spacing(cx: &mut TestAppContext) {
         use graphite_core_types::NodeParameter;
         use graphite_std::vector_nodes::generator_nodes::grid;
 
@@ -49881,7 +49908,7 @@ mod tests {
                 assert!(node.boolean_input().expect("Connect Cells").value);
                 let archive = item.model.read(cx).gdd_contents().expect("working graph");
                 (
-                    node.grid_type().expect("literal Grid Type"),
+                    node.grid_spacing().expect("literal Grid Spacing"),
                     node.storage_id(),
                     archive.history_len(),
                     archive.can_move_history(GddHistoryDirection::Redo),
@@ -49889,17 +49916,81 @@ mod tests {
             })
         };
         let menu = "GRAPHITE-GDD-SAVED-GRID-TYPE";
-        let (initial, identity, history, _) = state(window);
-        assert_eq!(initial, ShapeGridType::Rectangular);
+        let (initial, identity, mut history, _) = state(window);
+        let (rectangular, mut spacing) = initial;
+        assert_eq!(initial, (ShapeGridType::Rectangular, DVec2::splat(10.)));
         click(window, menu);
         click(window, "MENU_ITEM-Rectangular");
         assert_eq!(state(window), (initial, identity, history, false));
+
+        let update_spacing = |window: &mut gpui::VisualTestContext, axis, text: &str| {
+            let (field, apply) = match axis {
+                XY::X => (
+                    "GRAPHITE-GDD-GRID-SPACING-WIDTH",
+                    "GRAPHITE-GDD-APPLY-GRID-SPACING-WIDTH",
+                ),
+                XY::Y => (
+                    "GRAPHITE-GDD-GRID-SPACING-HEIGHT",
+                    "GRAPHITE-GDD-APPLY-GRID-SPACING-HEIGHT",
+                ),
+            };
+            click(window, field);
+            window.dispatch_action(editor::actions::SelectAll);
+            window.simulate_input(text);
+            click(window, apply);
+        };
+        update_spacing(window, XY::X, "NaN");
+        assert_eq!(state(window), (initial, identity, history, false));
+        item.read_with(window, |item, _| {
+            assert!(matches!(&item.copy_feedback, Some((message, Color::Error))
+                if message.as_ref() == GddArchiveError::InvalidGridSpacing.to_string()));
+        });
+        for (axis, text, expected) in [
+            (XY::X, "14.25", DVec2::new(14.25, 10.)),
+            (XY::Y, "-4", DVec2::new(14.25, 0.)),
+            (XY::Y, "21.75", DVec2::new(14.25, 21.75)),
+        ] {
+            update_spacing(window, axis, text);
+            history += 1;
+            let edited = ((rectangular, expected), identity, history, false);
+            assert_eq!(state(window), edited);
+            click(window, "GRAPHITE-GDD-UNDO");
+            assert_eq!(
+                state(window),
+                ((rectangular, spacing), identity, history, true)
+            );
+            click(window, "GRAPHITE-GDD-REDO");
+            assert_eq!(state(window), edited);
+            spacing = expected;
+        }
+
         click(window, menu);
         click(window, "MENU_ITEM-Isometric");
-        let updated = (ShapeGridType::Isometric, identity, history + 1, false);
+        history += 1;
+        let isometric = ShapeGridType::Isometric;
+        let updated = ((isometric, spacing), identity, history, false);
         assert_eq!(state(window), updated);
         click(window, "GRAPHITE-GDD-UNDO");
-        assert_eq!(state(window), (initial, identity, history + 1, true));
+        assert_eq!(
+            state(window),
+            ((rectangular, spacing), identity, history, true)
+        );
+        click(window, "GRAPHITE-GDD-REDO");
+        assert_eq!(state(window), updated);
+        assert!(
+            window
+                .debug_bounds("GRAPHITE-GDD-GRID-SPACING-WIDTH")
+                .is_none()
+        );
+        update_spacing(window, XY::Y, "22.25");
+        history += 1;
+        let updated = ((isometric, DVec2::splat(22.25)), identity, history, false);
+        assert_eq!(state(window), updated);
+        click(window, "GRAPHITE-GDD-UNDO");
+        assert_eq!(
+            state(window),
+            ((isometric, spacing), identity, history, true)
+        );
         click(window, "GRAPHITE-GDD-REDO");
         assert_eq!(state(window), updated);
 
@@ -49916,7 +50007,10 @@ mod tests {
             .iter()
             .find(|node| node.storage_id() == identity)
             .expect("same Grid generator");
-        assert_eq!(node.grid_type(), Some(ShapeGridType::Isometric));
+        assert_eq!(
+            node.grid_spacing(),
+            Some((ShapeGridType::Isometric, DVec2::splat(22.25))),
+        );
         assert_eq!(node.grid_dimensions(), Some([10, 10]));
         assert!(node.boolean_input().expect("saved Connect Cells").value);
         let original_again = read_graphite_folder(filesystem.as_ref(), &source)

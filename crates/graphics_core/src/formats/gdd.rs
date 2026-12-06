@@ -633,6 +633,12 @@ pub enum GddArchiveError {
     UnsupportedGridType,
     #[error("The saved Grid spacing and angles do not produce finite geometry for this type")]
     InvalidGridType,
+    #[error("This Grid does not have editable literal Spacing")]
+    UnsupportedGridSpacing,
+    #[error("Enter a finite Grid Spacing within the geometry budget")]
+    InvalidGridSpacing,
+    #[error("The Grid already has this spacing")]
+    UnchangedGridSpacing,
     #[error("Enter an Ellipse radius in pixels with a finite diameter.")]
     InvalidEllipseRadius,
     #[error("Enter a different Ellipse radius.")]
@@ -4744,6 +4750,7 @@ enum SavedGraphicProfile {
         dimensions: [i64; 2],
         connected: bool,
         grid_type: ShapeGridType,
+        spacing: DVec2,
     },
     Arrow {
         endpoint: DVec2,
@@ -4857,6 +4864,7 @@ pub enum GddShapeParameter {
     StarSides,
     GridColumns,
     GridRows,
+    GridSpacing(XY),
 }
 
 impl GddShapeParameter {
@@ -4872,7 +4880,8 @@ impl GddShapeParameter {
             | Self::ArrowShaftWidth
             | Self::PolygonRadius
             | Self::StarOuterRadius
-            | Self::GridColumns => 0,
+            | Self::GridColumns
+            | Self::GridSpacing(XY::X) => 0,
             Self::RectangleHeight
             | Self::EllipseRadius(GddEllipseAxis::Y)
             | Self::ArcStartAngle
@@ -4881,7 +4890,8 @@ impl GddShapeParameter {
             | Self::ArrowHeadWidth
             | Self::StarInnerRadius
             | Self::PolygonSides
-            | Self::GridRows => 1,
+            | Self::GridRows
+            | Self::GridSpacing(XY::Y) => 1,
             Self::ArcSweepAngle | Self::ArrowHeadLength | Self::StarSides => 2,
         }
     }
@@ -4910,6 +4920,7 @@ impl GddShapeParameter {
             Self::StarSides => star::SidesInput::INDEX,
             Self::GridColumns => grid::ColumnsInput::INDEX,
             Self::GridRows => grid::RowsInput::INDEX,
+            Self::GridSpacing(_) => grid::SpacingInput::INDEX,
         }
     }
 
@@ -4981,6 +4992,22 @@ impl GddShapeParameter {
                     ..
                 },
             ) => Some([Some(columns as f64), Some(rows as f64), None]),
+            (
+                Self::GridSpacing(_),
+                SavedGraphicProfile::Grid {
+                    grid_type: ShapeGridType::Rectangular,
+                    spacing,
+                    ..
+                },
+            ) => Some([Some(spacing.x), Some(spacing.y), None]),
+            (
+                Self::GridSpacing(XY::Y),
+                SavedGraphicProfile::Grid {
+                    grid_type: ShapeGridType::Isometric,
+                    spacing,
+                    ..
+                },
+            ) => Some([None, Some(spacing.y), None]),
             _ => None,
         }
     }
@@ -5047,6 +5074,11 @@ impl GddShapeParameter {
                 GddArchiveError::InvalidGridCount,
                 GddArchiveError::UnchangedGridCount,
             ],
+            Self::GridSpacing(_) => [
+                GddArchiveError::UnsupportedGridSpacing,
+                GddArchiveError::InvalidGridSpacing,
+                GddArchiveError::UnchangedGridSpacing,
+            ],
         }
     }
 
@@ -5091,6 +5123,9 @@ impl GddShapeParameter {
                 (value.fract() == 0. && range.contains(&count))
                     .then_some(TaggedValue::Integer(count))
             }
+            Self::GridSpacing(_) => value
+                .is_finite()
+                .then_some(TaggedValue::Number(value.max(0.))),
             Self::GridColumns | Self::GridRows => {
                 let count = value.max(1.).round();
                 (value.is_finite() && count <= MAX_PREVIEW_VALUES as f64)
@@ -6371,6 +6406,20 @@ impl GddGraphNode {
     pub fn grid_type(&self) -> Option<ShapeGridType> {
         match self.graphic_profile? {
             SavedGraphicProfile::Grid { grid_type, .. } => Some(grid_type),
+            _ => None,
+        }
+    }
+
+    pub fn grid_spacing(&self) -> Option<(ShapeGridType, DVec2)> {
+        if self.input_ports.get(grid::GridTypeInput::INDEX)?.exposed
+            || self.input_ports.get(grid::SpacingInput::INDEX)?.exposed
+        {
+            return None;
+        }
+        match self.graphic_profile? {
+            SavedGraphicProfile::Grid {
+                grid_type, spacing, ..
+            } => Some((grid_type, spacing)),
             _ => None,
         }
     }
@@ -17897,15 +17946,33 @@ impl InspectedGddV1 {
     ) -> Result<Self, GddArchiveError> {
         self.check_node_edit_target(node)?;
         let [unsupported, invalid, unchanged] = parameter.errors();
-        let Some(previous) = node
-            .graphic_profile
-            .and_then(|profile| parameter.values(profile))
-        else {
+        let Some(profile) = node.graphic_profile else {
             return Err(unsupported);
+        };
+        let Some(previous) = parameter.values(profile) else {
+            return Err(unsupported);
+        };
+        let grid_spacing = matches!(parameter, GddShapeParameter::GridSpacing(_));
+        if grid_spacing && node.grid_spacing().is_none() {
+            return Err(unsupported);
+        }
+        let rectangular_grid_spacing = grid_spacing
+            && matches!(
+                profile,
+                SavedGraphicProfile::Grid {
+                    grid_type: ShapeGridType::Rectangular,
+                    ..
+                }
+            );
+        let value = if rectangular_grid_spacing && value.is_finite() {
+            value.min((1_u64 << f64::MANTISSA_DIGITS) as f64)
+        } else {
+            value
         };
         let literal = parameter.literal(value).ok_or(invalid)?;
         let value = match &literal {
             TaggedValue::Integer(count) => *count as f64,
+            TaggedValue::Number(spacing) if grid_spacing => *spacing,
             _ => value,
         };
         let mut values = previous;
@@ -17923,8 +17990,11 @@ impl InspectedGddV1 {
         {
             return Err(GddArchiveError::GraphLayerPreviewBudget);
         }
-        if let (Some(SavedGraphicProfile::Grid { connected, .. }), [Some(columns), Some(rows), _]) =
-            (node.graphic_profile, values)
+        if matches!(
+            parameter,
+            GddShapeParameter::GridColumns | GddShapeParameter::GridRows
+        ) && let (SavedGraphicProfile::Grid { connected, .. }, [Some(columns), Some(rows), _]) =
+            (profile, values)
             && !bounded_saved_grid_geometry(columns as usize, rows as usize, connected)
         {
             return Err(GddArchiveError::GraphLayerPreviewBudget);
@@ -17948,12 +18018,19 @@ impl InspectedGddV1 {
             .input_from_connector(&connector, path)
             .ok_or(unsupported)?
             .is_exposed();
-        interface.set_input(&connector, NodeInput::value(literal, exposed), path);
+        let literal = if rectangular_grid_spacing && let [Some(width), Some(height), _] = values {
+            TaggedValue::DVec2(DVec2::new(width, height))
+        } else {
+            literal
+        };
+        let input = NodeInput::value(literal, exposed);
+        interface.set_input(&connector, input.clone(), path);
         if exact_parameters(&interface) != Some(expected) {
             return Err(match parameter {
                 GddShapeParameter::GridColumns | GddShapeParameter::GridRows => {
                     GddArchiveError::InvalidGridCount
                 }
+                GddShapeParameter::GridSpacing(_) => GddArchiveError::InvalidGridSpacing,
                 GddShapeParameter::SpiralStartAngle => GddArchiveError::InvalidSpiralStartAngle,
                 GddShapeParameter::SpiralInnerRadius | GddShapeParameter::SpiralOuterRadius => {
                     GddArchiveError::InvalidShapeRadius
@@ -17964,7 +18041,10 @@ impl InspectedGddV1 {
         let copy = self
             .finish_graph_input(node, interface, index, None, budget)
             .await?;
-        if exact_parameters(&copy.runtime_graph().await?.into_interface()?) != Some(expected) {
+        let restored = copy.runtime_graph().await?.into_interface()?;
+        if exact_parameters(&restored) != Some(expected)
+            || (grid_spacing && restored.input_from_connector(&connector, path) != Some(&input))
+        {
             return Err(GddArchiveError::IncompleteGraphNodeEdit);
         }
         Ok(copy)
@@ -23397,6 +23477,7 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
                     dimensions,
                     connected: *connected,
                     grid_type: *mode,
+                    spacing: spacing_value,
                 },
             )
         }
