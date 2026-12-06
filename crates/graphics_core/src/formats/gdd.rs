@@ -538,6 +538,10 @@ pub enum GddArchiveError {
     InvalidRootLayerGraph,
     #[error("Choose a layer in the Graphite document network.")]
     UnsupportedRootLayerEdit,
+    #[error("Enter a rotation angle in degrees that changes the artwork.")]
+    InvalidCanvasRotationAngle,
+    #[error("The selected artwork could not use this Graphite rotation.")]
+    InvalidCanvasArtworkRotation,
     #[error("The Graphite layer already has this setting.")]
     UnchangedRootLayer,
     #[error("The selected Graphite layers are already in that order.")]
@@ -1892,6 +1896,12 @@ impl GddCanvasPathDrawingGesture {
             },
         ))))
     }
+}
+
+pub struct GddCanvasArtworkRotation {
+    snapshot: Arc<()>,
+    nodes: Vec<GddGraphNode>,
+    transforms: BTreeMap<LayerNodeIdentifier, DAffine2>,
 }
 
 pub struct GddCanvasPathTransformStart {
@@ -12899,6 +12909,182 @@ impl InspectedGddV1 {
                 }
                 if !moved {
                     return Err(GddArchiveError::UnchangedLayerStructure);
+                }
+                Ok(())
+            },
+            budget,
+        )
+        .await
+    }
+
+    pub fn prepare_canvas_artwork_rotation(
+        &self,
+        source: &DocumentMessageHandler,
+        nodes: &[GddGraphNode],
+        degrees: &str,
+        reference: ReferencePoint,
+    ) -> Result<GddCanvasArtworkRotation, GddArchiveError> {
+        if self.hot_log_len() != 0 {
+            return Err(GddArchiveError::PendingGraphEdits);
+        }
+        let degrees = degrees.trim();
+        let degrees = degrees.strip_prefix('+').unwrap_or(degrees);
+        if degrees.len() > 64
+            || !degrees
+                .parse::<f64>()
+                .is_ok_and(|angle| angle.is_finite() && angle.rem_euclid(360.) != 0.)
+        {
+            return Err(GddArchiveError::InvalidCanvasRotationAngle);
+        }
+        let typed = degrees
+            .bytes()
+            .map(|symbol| match symbol {
+                b'0'..=b'9' => Ok(TransformLayerMessage::TypeDigit {
+                    digit: symbol - b'0',
+                }),
+                b'-' => Ok(TransformLayerMessage::TypeNegate),
+                b'.' => Ok(TransformLayerMessage::TypeDecimalPoint),
+                _ => Err(GddArchiveError::InvalidCanvasRotationAngle),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let normalized_pivot = Option::<DVec2>::from(reference)
+            .ok_or(GddArchiveError::InvalidCanvasArtworkRotation)?;
+        let layers = self.resolve_root_layer_selection(source, nodes)?;
+        let interface = &source.network_interface;
+        if layers.iter().any(|layer| {
+            let node = layer.to_node();
+            interface.is_artboard(&node, &[])
+                || !interface.selected_nodes().layer_visible(*layer, interface)
+                || interface.selected_nodes().layer_locked(*layer, interface)
+        }) {
+            return Err(GddArchiveError::UnsupportedRootLayerEdit);
+        }
+
+        let mut document = detached_canvas_path_document(source)?;
+        document
+            .network_interface
+            .selected_nodes_mut(&[])
+            .ok_or(GddArchiveError::InvalidRootLayerGraph)?
+            .set_selected_nodes(
+                layers
+                    .iter()
+                    .copied()
+                    .map(LayerNodeIdentifier::to_node)
+                    .collect(),
+            );
+        let mut pivot_gizmo = PivotGizmo::default();
+        pivot_gizmo.state.enabled = true;
+        pivot_gizmo.pivot.old_pivot_position = reference;
+        pivot_gizmo.pivot.last_non_none_reference_point = reference;
+        pivot_gizmo.pivot.set_normalized_position(normalized_pivot);
+        let tool_data = ToolData {
+            active_tool_type: ToolType::Select,
+            active_shape_type: None,
+            tools: Default::default(),
+        };
+        let mut shape = ShapeState::default();
+        let input = InputPreprocessorMessageHandler::default();
+        let viewport = ViewportMessageHandler::default();
+        let mut handler = TransformLayerMessageHandler::default();
+        let mut transforms = BTreeMap::new();
+        source_path_tool_executor()?;
+        let program = [
+            TransformLayerMessage::SetPivotGizmo { pivot_gizmo },
+            TransformLayerMessage::BeginRotate,
+        ]
+        .into_iter()
+        .chain(typed)
+        .chain([TransformLayerMessage::ApplyTransformOperation {
+            final_transform: true,
+        }]);
+        for command in program {
+            let mut pending = VecDeque::from([command]);
+            while let Some(command) = pending.pop_front() {
+                let mut responses = VecDeque::new();
+                handler.process_message(
+                    command,
+                    &mut responses,
+                    TransformLayerMessageContext {
+                        document: &document,
+                        input: &input,
+                        tool_data: &tool_data,
+                        shape_editor: &mut shape,
+                        viewport: &viewport,
+                    },
+                );
+                for response in responses {
+                    match response {
+                        Message::Tool(ToolMessage::TransformLayer(
+                            command @ (TransformLayerMessage::BeginGRS { .. }
+                            | TransformLayerMessage::BeginTransformOperation { .. }
+                            | TransformLayerMessage::PointerMove { .. }),
+                        )) => pending.push_back(command),
+                        Message::Tool(ToolMessage::TransformLayer(_)) => {
+                            return Err(GddArchiveError::InvalidCanvasArtworkRotation);
+                        }
+                        Message::Portfolio(PortfolioMessage::Document(
+                            DocumentMessage::GraphOperation(GraphOperationMessage::TransformSet {
+                                layer,
+                                transform,
+                                transform_in: TransformIn::Local,
+                                skip_rerender: false,
+                            }),
+                        )) if layers.contains(&layer) && transform.is_finite() => {
+                            transforms.insert(layer, transform);
+                        }
+                        Message::Portfolio(PortfolioMessage::Document(
+                            DocumentMessage::GraphOperation(_),
+                        )) => return Err(GddArchiveError::InvalidCanvasArtworkRotation),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if transforms.is_empty() || handler.is_transforming() {
+            return Err(GddArchiveError::InvalidCanvasArtworkRotation);
+        }
+        Ok(GddCanvasArtworkRotation {
+            snapshot: self.snapshot.clone(),
+            nodes: nodes.to_vec(),
+            transforms,
+        })
+    }
+
+    pub async fn rotate_canvas_artwork_in_copy(
+        &self,
+        rotation: GddCanvasArtworkRotation,
+        budget: GddArchiveBudget,
+    ) -> Result<(Self, Vec<StorageNodeId>), GddArchiveError> {
+        if !Arc::ptr_eq(&rotation.snapshot, &self.snapshot) {
+            return Err(GddArchiveError::StaleGraphNode);
+        }
+        let mut document = self.canvas_snapping_defaults();
+        document.network_interface = self.runtime_graph().await?.into_interface()?;
+        load_root_layer_structure(&mut document.network_interface)?;
+        let selected = self.validate_layer_order_selection(&document, &rotation.nodes)?;
+        document
+            .network_interface
+            .selected_nodes_mut(&[])
+            .ok_or(GddArchiveError::InvalidRootLayerGraph)?
+            .set_selected_nodes(selected);
+        self.finish_root_layer_edit(
+            &mut document,
+            |document| {
+                for (layer, transform) in rotation.transforms {
+                    GraphOperationMessageHandler::default().process_message(
+                        GraphOperationMessage::TransformSet {
+                            layer,
+                            transform,
+                            transform_in: TransformIn::Local,
+                            skip_rerender: false,
+                        },
+                        &mut VecDeque::new(),
+                        GraphOperationMessageContext {
+                            network_interface: &mut document.network_interface,
+                            collapsed: &mut document.collapsed,
+                            node_graph: &mut document.node_graph_handler,
+                        },
+                    );
                 }
                 Ok(())
             },

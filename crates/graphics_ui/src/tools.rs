@@ -26,6 +26,13 @@ pub(crate) struct CanvasFillPress {
     pub pane: gpui::Bounds<gpui::Pixels>,
 }
 
+pub(crate) struct CanvasArtworkRotationForm {
+    pub revision: Arc<()>,
+    pub selection: Vec<StorageNodeId>,
+    pub input: Entity<Editor>,
+    pub error: Option<SharedString>,
+}
+
 pub(crate) struct CanvasPathTool {
     pub drawing_tool: Option<GddCanvasPathDrawingTool>,
     pub layer_path: Vec<StorageNodeId>,
