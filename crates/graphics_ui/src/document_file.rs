@@ -52,6 +52,7 @@ use graphite_editor::messages::portfolio::document::{
 use graphite_editor::messages::portfolio::fonts::utility_types::{
     FontCatalogFamily, FontCatalogStyle,
 };
+use graphite_editor::messages::tool::tool_messages::path_tool::PathOverlayMode;
 use graphite_graph_craft::document::value::{DAffine2, DVec2, RenderOutputType, UVec2};
 use graphite_resource::ResourceId;
 use graphite_std::{
@@ -4636,6 +4637,7 @@ impl GraphiteDocumentItem {
             layer_path,
             selected: Vec::new(),
             pivot: ReferencePoint::None,
+            handle_overlay: PathOverlayMode::AllHandles,
             selection_press: None,
             position_form: None,
             drag: None,
@@ -4685,7 +4687,15 @@ impl GraphiteDocumentItem {
             return false;
         };
         let start = logical_vector(event.position - pane.origin);
-        let handle = archive.pick_canvas_path_handle(document, &artwork, start);
+        let handle = canvas.path_tool.as_ref().and_then(|tool| {
+            archive.pick_canvas_path_handle_for_mode(
+                document,
+                &artwork,
+                start,
+                tool.handle_overlay,
+                &tool.selected,
+            )
+        });
         if event.modifiers.shift {
             let point = handle.as_ref().map(|handle| handle.point()).or_else(|| {
                 archive
@@ -5730,6 +5740,8 @@ impl GraphiteDocumentItem {
         let revision = canvas.revision.clone();
         let identity = drag.identity.clone();
         let layer_path = tool.layer_path.clone();
+        let handle_overlay = tool.handle_overlay;
+        let selected_points = tool.selected.clone();
         let mode = self.canvas_render_mode.clone();
         let renderer = cx.svg_renderer();
         let task = cx.background_spawn(async move {
@@ -5750,7 +5762,12 @@ impl GraphiteDocumentItem {
                         .canvas_path_anchor_positions(document, &artwork)
                         .map(Arc::from),
                     contents
-                        .canvas_path_handle_markers(document, &artwork)
+                        .canvas_path_handle_markers_for_mode(
+                            document,
+                            &artwork,
+                            handle_overlay,
+                            &selected_points,
+                        )
                         .map(Arc::from),
                 )
             });
@@ -6406,6 +6423,82 @@ impl GraphiteDocumentItem {
             )
     }
 
+    fn render_scene_path_handle_overlay(
+        &self,
+        canvas: &SavedSceneCanvas,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        const OPTIONS: &[(PathOverlayMode, &str)] = &[
+            (PathOverlayMode::AllHandles, "All Handles"),
+            (PathOverlayMode::SelectedPointHandles, "Connected Handles"),
+            (PathOverlayMode::FrontierHandles, "Frontier Handles"),
+        ];
+        self.scene_path_context(cx)?;
+        let tool = canvas
+            .path_tool
+            .as_ref()
+            .filter(|tool| tool.drag.is_none() && tool.selection_press.is_none())?;
+        let mode = tool.handle_overlay;
+        let label = OPTIONS
+            .iter()
+            .find_map(|(option, label)| (*option == mode).then_some(*label))?;
+        let instance = canvas.instance.clone();
+        let revision = canvas.revision.clone();
+        let item = cx.weak_entity();
+        let menu = ContextMenu::build(window, cx, |mut menu, _, _| {
+            for &(option, label) in OPTIONS {
+                let item = item.clone();
+                let instance = instance.clone();
+                let revision = revision.clone();
+                menu = menu.toggleable_entry(
+                    label,
+                    mode == option,
+                    IconPosition::Start,
+                    None,
+                    move |window, cx| {
+                        if let Err(error) = item.update(cx, |item, cx| {
+                            if item.scene_path_context(cx).is_none() {
+                                return;
+                            }
+                            let Some(tool) = item
+                                .scene_canvas
+                                .as_mut()
+                                .filter(|canvas| {
+                                    Arc::ptr_eq(&canvas.instance, &instance)
+                                        && Arc::ptr_eq(&canvas.revision, &revision)
+                                })
+                                .and_then(|canvas| canvas.path_tool.as_mut())
+                                .filter(|tool| {
+                                    tool.drag.is_none() && tool.selection_press.is_none()
+                                })
+                            else {
+                                return;
+                            };
+                            tool.handle_overlay = option;
+                            item.focus_handle.focus(window, cx);
+                            cx.notify();
+                        }) {
+                            log::debug!(
+                                "Graphite Canvas closed before changing Path overlays: {error:#}"
+                            );
+                        }
+                    },
+                );
+            }
+            menu
+        });
+        Some(
+            div()
+                .debug_selector(|| "GRAPHITE-GDD-PATH-HANDLE-OVERLAY".into())
+                .child(DropdownMenu::new(
+                    "graphite-path-handle-overlay",
+                    label,
+                    menu,
+                )),
+        )
+    }
+
     fn render_scene_path_pivot(
         &self,
         canvas: &SavedSceneCanvas,
@@ -6767,6 +6860,7 @@ impl GraphiteDocumentItem {
             .map(|visibility| self.render_scene_overlays_control(canvas, visibility, window, cx));
         let mode_control = (current && matches!(canvas.frame, SavedSceneFrame::Ready(_)))
             .then(|| self.render_scene_mode_control(canvas, window, cx));
+        let path_handle_overlay = self.render_scene_path_handle_overlay(canvas, window, cx);
         let path_pivot = self.render_scene_path_pivot(canvas, window, cx);
         let path_active = canvas.path_tool.is_some();
         let path_context = self.scene_path_context(cx);
@@ -6814,13 +6908,18 @@ impl GraphiteDocumentItem {
                         .canvas_path_anchor_positions(document, artwork)
                         .map(Arc::from)
                 });
-        let path_handles = canvas.path_tool.as_ref().and_then(|_| {
+        let path_handles = canvas.path_tool.as_ref().and_then(|tool| {
             path_preview
                 .and_then(|preview| preview.handles.clone())
                 .or_else(|| {
                     let (archive, document, artwork) = path_context.as_ref()?;
                     archive
-                        .canvas_path_handle_markers(document, artwork)
+                        .canvas_path_handle_markers_for_mode(
+                            document,
+                            artwork,
+                            tool.handle_overlay,
+                            &tool.selected,
+                        )
                         .map(Arc::from)
                 })
         });
@@ -7375,6 +7474,7 @@ canvas.resize_armed = !canvas.resize_armed;
                                     item.toggle_scene_path_tool(window, cx);
                                 })))
                         ))
+                        .children(path_handle_overlay)
                         .children(path_pivot)
                         .when(path_position.is_some(), |controls| controls.child(
                             div().debug_selector(|| "GRAPHITE-GDD-CANVAS-PATH-POSITION".into())
@@ -34180,7 +34280,16 @@ mod tests {
         check_native_path_topology_edit(cx, NativePathTopologyTest::Duplicate).await;
     }
 
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_path_023_2_workspace_selects_path_handle_overlay_modes(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_path_topology_edit(cx, NativePathTopologyTest::HandleOverlay).await;
+    }
+
     enum NativePathTopologyTest {
+        HandleOverlay,
         Duplicate,
         Copy,
         Cut,
@@ -34306,6 +34415,110 @@ mod tests {
                 model.gdd_contents().expect("source archive").history_len(),
             )
         });
+        if matches!(edit, NativePathTopologyTest::HandleOverlay) {
+            use graphite_std::vector::misc::ManipulatorPointId;
+
+            choose_point(window, *endpoint);
+            let second = anchor_position(window, *joining);
+            click_graph_point(
+                window,
+                pane.origin + gpui::point(px(second.x as f32), px(second.y as f32)),
+                gpui::MouseButton::Left,
+                gpui::Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+            );
+            let markers = |window: &gpui::VisualTestContext, expected| {
+                item.read_with(window, |item, cx| {
+                    let (archive, document, artwork) =
+                        item.scene_path_context(cx).expect("source Path");
+                    let tool = item
+                        .scene_canvas
+                        .as_ref()
+                        .and_then(|canvas| canvas.path_tool.as_ref())
+                        .expect("Path tool");
+                    assert_eq!(tool.handle_overlay, expected);
+                    archive
+                        .canvas_path_handle_markers_for_mode(
+                            document,
+                            &artwork,
+                            tool.handle_overlay,
+                            &tool.selected,
+                        )
+                        .expect("visible source handles")
+                })
+            };
+            let all = markers(window, PathOverlayMode::AllHandles);
+            assert_eq!(all.len(), 5);
+            let dropdown = "GRAPHITE-GDD-PATH-HANDLE-OVERLAY";
+            click(window, dropdown);
+            click(window, "MENU_ITEM-Connected Handles");
+            let connected = markers(window, PathOverlayMode::SelectedPointHandles);
+            assert_eq!(connected.len(), 4);
+            let [first, second, ..] = before.segment_domain.ids() else {
+                panic!("two joined source cubics");
+            };
+            assert!(connected.iter().all(|handle| {
+                handle
+                    .point
+                    .as_handle()
+                    .is_some_and(|point| [*first, *second].contains(&point.segment))
+            }));
+            click(window, dropdown);
+            click(window, "MENU_ITEM-Frontier Handles");
+            let frontier = markers(window, PathOverlayMode::FrontierHandles);
+            assert_eq!(frontier.len(), 2);
+            assert!(
+                frontier
+                    .iter()
+                    .any(|handle| handle.point == ManipulatorPointId::PrimaryHandle(*first))
+            );
+            assert!(
+                frontier
+                    .iter()
+                    .any(|handle| handle.point == ManipulatorPointId::EndHandle(*second))
+            );
+
+            let hidden = connected
+                .iter()
+                .find(|handle| handle.point == ManipulatorPointId::EndHandle(*first))
+                .expect("handle at the shared anchor");
+            item.read_with(window, |item, cx| {
+                let (archive, document, artwork) =
+                    item.scene_path_context(cx).expect("source Path");
+                let tool = item
+                    .scene_canvas
+                    .as_ref()
+                    .and_then(|canvas| canvas.path_tool.as_ref())
+                    .expect("Path tool");
+                assert!(
+                    archive
+                        .pick_canvas_path_handle_for_mode(
+                            document,
+                            &artwork,
+                            hidden.position,
+                            tool.handle_overlay,
+                            &tool.selected
+                        )
+                        .is_none()
+                );
+            });
+            let visible = frontier.first().expect("frontier curve handle");
+            pick(window, visible.position);
+            item.read_with(window, |item, cx| {
+                let tool = item
+                    .scene_canvas
+                    .as_ref()
+                    .and_then(|canvas| canvas.path_tool.as_ref())
+                    .expect("Path tool");
+                assert_eq!(tool.selected_point(), Some(visible.point));
+                assert!(Arc::ptr_eq(&item.model.read(cx).revision, &baseline.0));
+                assert!(!item.is_dirty(cx));
+            });
+            assert_eq!(saved_vector(window), before);
+            return;
+        }
         let cut_key = if cfg!(target_os = "macos") {
             "cmd-x"
         } else {

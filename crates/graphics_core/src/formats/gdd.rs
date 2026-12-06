@@ -6880,6 +6880,23 @@ impl InspectedGddV1 {
         selection: &GddCanvasArtworkHit,
         point: DVec2,
     ) -> Option<GddCanvasPathHandle> {
+        self.pick_canvas_path_handle_for_mode(
+            document,
+            selection,
+            point,
+            PathOverlayMode::AllHandles,
+            &[],
+        )
+    }
+
+    pub fn pick_canvas_path_handle_for_mode(
+        &self,
+        document: &DocumentMessageHandler,
+        selection: &GddCanvasArtworkHit,
+        point: DVec2,
+        mode: PathOverlayMode,
+        selected: &[ManipulatorPointId],
+    ) -> Option<GddCanvasPathHandle> {
         use graphite_editor::{
             consts::SELECTION_THRESHOLD,
             messages::tool::common_functionality::shape_editor::ShapeState,
@@ -6902,7 +6919,30 @@ impl InspectedGddV1 {
         let storage_id = StorageMetadataView::new(interface).storage_node_id(&[], path)?;
         let mut shape = ShapeState::default();
         shape.set_selected_layers(vec![layer]);
-        let (_, point) = shape.find_nearest_point_indices(interface, point, SELECTION_THRESHOLD)?;
+        for &selected in selected {
+            shape.select_point_by_layer_and_id(selected, layer);
+        }
+        let frontier = if mode == PathOverlayMode::FrontierHandles && selected.len() != 1 {
+            let vector = interface.compute_modified_vector(layer)?;
+            let focused = path_focused_segments(&vector, selected);
+            Some(HashMap::from([(
+                layer,
+                path_frontier_handle_anchors(&vector, &focused, selected),
+            )]))
+        } else {
+            None
+        };
+        let (_, point) = if mode == PathOverlayMode::AllHandles {
+            shape.find_nearest_point_indices(interface, point, SELECTION_THRESHOLD)?
+        } else {
+            shape.find_nearest_visible_point_indices(
+                interface,
+                point,
+                SELECTION_THRESHOLD,
+                mode,
+                frontier.as_ref(),
+            )?
+        };
         point.as_handle()?;
         Some(GddCanvasPathHandle {
             snapshot: self.snapshot.clone(),
@@ -8218,6 +8258,21 @@ impl InspectedGddV1 {
         document: &DocumentMessageHandler,
         selection: &GddCanvasArtworkHit,
     ) -> Option<Vec<GddCanvasPathHandleMarker>> {
+        self.canvas_path_handle_markers_for_mode(
+            document,
+            selection,
+            PathOverlayMode::AllHandles,
+            &[],
+        )
+    }
+
+    pub fn canvas_path_handle_markers_for_mode(
+        &self,
+        document: &DocumentMessageHandler,
+        selection: &GddCanvasArtworkHit,
+        mode: PathOverlayMode,
+        selected: &[ManipulatorPointId],
+    ) -> Option<Vec<GddCanvasPathHandleMarker>> {
         use graphite_editor::consts::HIDE_HANDLE_DISTANCE;
         use graphite_std::{
             vector::misc::{BezierHandles, point_to_dvec2, segment_to_handles},
@@ -8233,6 +8288,21 @@ impl InspectedGddV1 {
             return None;
         }
         let vector = interface.compute_modified_vector(layer)?;
+        let focused = if mode == PathOverlayMode::AllHandles {
+            Vec::new()
+        } else {
+            path_focused_segments(&vector, selected)
+        };
+        let frontier = (mode == PathOverlayMode::FrontierHandles && selected.len() != 1)
+            .then(|| path_frontier_handle_anchors(&vector, &focused, selected));
+        let opposite = if mode == PathOverlayMode::AllHandles || frontier.is_some() {
+            Vec::new()
+        } else {
+            selected
+                .iter()
+                .filter_map(|point| vector.adjacent_segment(point))
+                .collect::<Vec<_>>()
+        };
         let transform = Affine::new(transform.to_cols_array());
         let mut markers = Vec::new();
         let visible = |position: DVec2, anchor: DVec2| {
@@ -8240,7 +8310,20 @@ impl InspectedGddV1 {
                 && anchor.is_finite()
                 && position.distance_squared(anchor) > HIDE_HANDLE_DISTANCE.powi(2)
         };
-        for (id, segment, ..) in vector.segment_iter() {
+        for (id, segment, first, last) in vector.segment_iter() {
+            let endpoint = if let Some(frontier) = &frontier {
+                match frontier.get(&id).map(Vec::as_slice) {
+                    Some([point]) => Some(*point),
+                    Some([_, _, ..]) => None,
+                    _ => continue,
+                }
+            } else if mode == PathOverlayMode::AllHandles || focused.contains(&id) {
+                None
+            } else if let Some((point, _)) = opposite.iter().find(|(_, segment)| *segment == id) {
+                Some(*point)
+            } else {
+                continue;
+            };
             let segment = transform * segment;
             let start = point_to_dvec2(segment.start());
             let end = point_to_dvec2(segment.end());
@@ -8251,15 +8334,15 @@ impl InspectedGddV1 {
                     markers.push(GddCanvasPathHandleMarker {
                         point: ManipulatorPointId::PrimaryHandle(id),
                         position: handle,
-                        anchor: start,
-                        other_anchor: Some(end),
+                        anchor: if endpoint == Some(last) { end } else { start },
+                        other_anchor: endpoint.is_none().then_some(end),
                     });
                 }
                 BezierHandles::Cubic {
                     handle_start,
                     handle_end,
                 } => {
-                    if visible(handle_start, start) {
+                    if endpoint.is_none_or(|point| point == first) && visible(handle_start, start) {
                         markers.push(GddCanvasPathHandleMarker {
                             point: ManipulatorPointId::PrimaryHandle(id),
                             position: handle_start,
@@ -8267,7 +8350,7 @@ impl InspectedGddV1 {
                             other_anchor: None,
                         });
                     }
-                    if visible(handle_end, end) {
+                    if endpoint.is_none_or(|point| point == last) && visible(handle_end, end) {
                         markers.push(GddCanvasPathHandleMarker {
                             point: ManipulatorPointId::EndHandle(id),
                             position: handle_end,
@@ -16428,6 +16511,48 @@ fn path_coordinate_preserves_vector(
             .zip(before.point_domain.positions())
             .zip(after.point_domain.positions())
             .all(|((&id, original), edited)| point.as_anchor() == Some(id) || edited == original)
+}
+
+fn path_focused_segments(vector: &Vector, selected: &[ManipulatorPointId]) -> Vec<SegmentId> {
+    use graphite_editor::messages::{
+        portfolio::document::overlays::utility_functions::selected_segments_for_layer,
+        tool::common_functionality::shape_editor::SelectedLayerState,
+    };
+    let mut state = SelectedLayerState::default();
+    for &point in selected {
+        state.select_point(point);
+    }
+    selected_segments_for_layer(vector, &state)
+}
+
+fn path_frontier_handle_anchors(
+    vector: &Vector,
+    focused: &[SegmentId],
+    selected: &[ManipulatorPointId],
+) -> HashMap<SegmentId, Vec<PointId>> {
+    let selected_anchors = selected
+        .iter()
+        .filter_map(|point| point.as_anchor())
+        .collect::<BTreeSet<_>>();
+    let mut attached: HashMap<PointId, Vec<SegmentId>> = HashMap::new();
+    for (segment, _, start, end) in vector.segment_iter() {
+        if focused.contains(&segment) {
+            attached.entry(start).or_default().push(segment);
+            attached.entry(end).or_default().push(segment);
+        }
+    }
+    let mut frontier = HashMap::<SegmentId, Vec<PointId>>::new();
+    for (point, segments) in attached {
+        match segments.as_slice() {
+            [segment] => frontier.entry(*segment).or_default().push(point),
+            [first, second, ..] if !selected_anchors.contains(&point) => {
+                frontier.entry(*first).or_default().push(point);
+                frontier.entry(*second).or_default().push(point);
+            }
+            _ => {}
+        }
+    }
+    frontier
 }
 
 fn valid_path_clipboard_fragment(vector: &Vector, transform: DAffine2) -> bool {
