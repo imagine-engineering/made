@@ -20,15 +20,56 @@ pub(crate) struct CanvasPathTool {
     pub layer_path: Vec<StorageNodeId>,
     pub selected: Vec<ManipulatorPointId>,
     pub selection_press: Option<CanvasPathSelectionPress>,
+    pub position_form: Option<CanvasPathPositionForm>,
     pub drag: Option<CanvasPathAnchorDrag>,
 }
 
 impl CanvasPathTool {
+    pub fn idle_selected_point(&self) -> Option<ManipulatorPointId> {
+        if self.drag.is_some() || self.selection_press.is_some() {
+            return None;
+        }
+        self.selected_point()
+    }
+
     pub fn selected_point(&self) -> Option<ManipulatorPointId> {
         let [point] = self.selected.as_slice() else {
             return None;
         };
         Some(*point)
+    }
+}
+
+pub(crate) struct CanvasPathPositionForm {
+    pub point: ManipulatorPointId,
+    pub revision: Arc<()>,
+    pub x: Entity<Editor>,
+    pub y: Entity<Editor>,
+    pub error: Option<SharedString>,
+}
+
+impl CanvasPathPositionForm {
+    pub fn new(
+        point: ManipulatorPointId,
+        revision: Arc<()>,
+        position: DVec2,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
+        let mut input = |value: f64| {
+            cx.new(|cx| {
+                let mut editor = Editor::single_line(window, cx);
+                editor.set_text(value.to_string(), window, cx);
+                editor
+            })
+        };
+        Self {
+            point,
+            revision,
+            x: input(position.x),
+            y: input(position.y),
+            error: None,
+        }
     }
 }
 

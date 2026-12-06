@@ -328,6 +328,8 @@ pub enum GddArchiveError {
     UnsupportedCanvasPathConnection,
     #[error("Select editable Graphite Path points to nudge.")]
     UnsupportedCanvasPathNudge,
+    #[error("Select one editable Graphite Path point to set its position.")]
+    UnsupportedCanvasPathCoordinate,
     #[error("The source Graphite Path tool could not initialize its native environment.")]
     SourcePathToolUnavailable,
     #[error("This Graphite Path point movement would produce invalid geometry.")]
@@ -1078,6 +1080,10 @@ pub enum GddCanvasPathDeleteMode {
 }
 
 enum CanvasPathChange {
+    Coordinate {
+        point: ManipulatorPointId,
+        target: DVec2,
+    },
     Nudge {
         anchors: BTreeSet<PointId>,
         delta: DVec2,
@@ -6973,6 +6979,130 @@ impl InspectedGddV1 {
         })
     }
 
+    pub fn canvas_path_point_document_position(
+        &self,
+        document: &DocumentMessageHandler,
+        selection: &GddCanvasArtworkHit,
+        point: ManipulatorPointId,
+    ) -> Option<DVec2> {
+        let (layer, _) = self.canvas_path_layer(document, selection)?;
+        let interface = &document.network_interface;
+        let vector = interface.compute_modified_vector(layer)?;
+        let transform = document
+            .metadata()
+            .transform_to_document_if_feeds(layer, interface);
+        let position = transform.transform_point2(point.get_position(&vector)?);
+        (position.is_finite() && transform.inverse().is_finite()).then_some(position)
+    }
+
+    pub fn prepare_canvas_path_coordinate(
+        &self,
+        document: &DocumentMessageHandler,
+        selection: &GddCanvasArtworkHit,
+        point: ManipulatorPointId,
+        axis: XY,
+        coordinate: f64,
+    ) -> Result<GddCanvasPathEdit, GddArchiveError> {
+        let limit = (1_u64 << f64::MANTISSA_DIGITS) as f64;
+        if !(-limit..=limit).contains(&coordinate) {
+            return Err(GddArchiveError::InvalidPathAnchorGeometry);
+        }
+        let (layer, path) = self
+            .canvas_path_layer(document, selection)
+            .ok_or(GddArchiveError::UnsupportedCanvasPathCoordinate)?;
+        let interface = &document.network_interface;
+        let vector = interface
+            .compute_modified_vector(layer)
+            .ok_or(GddArchiveError::UnsupportedCanvasPathCoordinate)?;
+        let original = point
+            .get_position(&vector)
+            .ok_or(GddArchiveError::UnsupportedCanvasPathCoordinate)?;
+        let metadata = document.metadata();
+        let transform = metadata.transform_to_document_if_feeds(layer, interface);
+        let mut target = transform.transform_point2(original);
+        let component = match axis {
+            XY::X => &mut target.x,
+            XY::Y => &mut target.y,
+        };
+        if *component == coordinate {
+            return Err(GddArchiveError::UnchangedGraphInput);
+        }
+        *component = coordinate;
+        let local_target = transform.inverse().transform_point2(target);
+        let delta = local_target - original;
+        if !target.is_finite() || !delta.is_finite() {
+            return Err(GddArchiveError::InvalidPathAnchorGeometry);
+        }
+        let source_vector = metadata
+            .vector_modify
+            .get(&path)
+            .ok_or(GddArchiveError::UnsupportedCanvasPathCoordinate)?;
+        let storage_id = StorageMetadataView::new(interface)
+            .storage_node_id(&[], path)
+            .ok_or(GddArchiveError::StaleGraphNode)?;
+        let mut responses = VecDeque::new();
+        ShapeState::default()
+            .reposition_control_point(&point, interface, target, layer, &mut responses)
+            .ok_or(GddArchiveError::UnsupportedCanvasPathCoordinate)?;
+        let modifications = responses
+            .into_iter()
+            .map(|message| {
+                let Message::Portfolio(PortfolioMessage::Document(
+                    DocumentMessage::GraphOperation(GraphOperationMessage::Vector {
+                        layer: target,
+                        modification_type,
+                    }),
+                )) = message
+                else {
+                    return Err(GddArchiveError::UnsupportedCanvasPathCoordinate);
+                };
+                if target != layer {
+                    return Err(GddArchiveError::UnsupportedCanvasPathCoordinate);
+                }
+                match modification_type {
+                    VectorModificationType::ApplyPointDelta {
+                        point: anchor,
+                        delta: applied,
+                    } if point.as_anchor() == Some(anchor) && applied == delta => {}
+                    VectorModificationType::ApplyPrimaryDelta {
+                        segment,
+                        delta: applied,
+                    } if applied == delta
+                        && point == ManipulatorPointId::PrimaryHandle(segment) => {}
+                    VectorModificationType::ApplyEndDelta {
+                        segment,
+                        delta: applied,
+                    } if applied == delta && point == ManipulatorPointId::EndHandle(segment) => {}
+                    VectorModificationType::SetPrimaryHandle {
+                        segment,
+                        relative_position,
+                    } if relative_position.is_finite()
+                        && point.as_anchor().is_some_and(|anchor| {
+                            vector.end_connected(anchor).any(|id| id == segment)
+                        }) => {}
+                    VectorModificationType::SetG1Continuous {
+                        handles,
+                        enabled: false,
+                    } if point
+                        .as_handle()
+                        .is_some_and(|handle| handles.contains(&handle)) => {}
+                    _ => return Err(GddArchiveError::UnsupportedCanvasPathCoordinate),
+                }
+                Ok(modification_type)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(GddCanvasPathEdit {
+            snapshot: self.snapshot.clone(),
+            storage_id,
+            source_vector: source_vector.clone(),
+            change: CanvasPathChange::Coordinate {
+                point,
+                target: local_target,
+            },
+            modifications,
+        })
+    }
+
     pub fn prepare_canvas_path_nudge(
         &self,
         document: &DocumentMessageHandler,
@@ -8779,6 +8909,11 @@ impl InspectedGddV1 {
         let changed = changed.clone();
         let after = apply_bounded_path_modification(&changed, edit.source_vector.clone())?;
         match &edit.change {
+            CanvasPathChange::Coordinate { point, target }
+                if !path_coordinate_preserves_vector(&before, &after, *point, *target) =>
+            {
+                return Err(GddArchiveError::UnsupportedCanvasPathCoordinate);
+            }
             CanvasPathChange::Nudge { anchors, delta }
                 if !path_nudge_preserves_vector(&before, &after, anchors, *delta) =>
             {
@@ -15573,16 +15708,40 @@ fn apply_path_anchor_movement(
     Ok(edited)
 }
 
+fn path_coordinate_preserves_vector(
+    before: &Vector,
+    after: &Vector,
+    point: ManipulatorPointId,
+    target: DVec2,
+) -> bool {
+    let tolerance = 1e-8 + f64::EPSILON * 8. * target.abs().max_element();
+    path_has_same_topology(before, after)
+        && point
+            .get_position(after)
+            .is_some_and(|position| position.abs_diff_eq(target, tolerance))
+        && before
+            .point_domain
+            .ids()
+            .iter()
+            .zip(before.point_domain.positions())
+            .zip(after.point_domain.positions())
+            .all(|((&id, original), edited)| point.as_anchor() == Some(id) || edited == original)
+}
+
+fn path_has_same_topology(before: &Vector, after: &Vector) -> bool {
+    before.point_domain.ids() == after.point_domain.ids()
+        && before.segment_domain.ids() == after.segment_domain.ids()
+        && before.segment_domain.start_point() == after.segment_domain.start_point()
+        && before.segment_domain.end_point() == after.segment_domain.end_point()
+}
+
 fn path_nudge_preserves_vector(
     before: &Vector,
     after: &Vector,
     anchors: &BTreeSet<PointId>,
     delta: DVec2,
 ) -> bool {
-    before.point_domain.ids() == after.point_domain.ids()
-        && before.segment_domain.ids() == after.segment_domain.ids()
-        && before.segment_domain.start_point() == after.segment_domain.start_point()
-        && before.segment_domain.end_point() == after.segment_domain.end_point()
+    path_has_same_topology(before, after)
         && before
             .point_domain
             .ids()

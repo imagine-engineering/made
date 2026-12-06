@@ -4576,6 +4576,7 @@ impl GraphiteDocumentItem {
             layer_path,
             selected: Vec::new(),
             selection_press: None,
+            position_form: None,
             drag: None,
         });
         self.focus_handle.focus(window, cx);
@@ -4634,6 +4635,7 @@ impl GraphiteDocumentItem {
             else {
                 return false;
             };
+            tool.position_form = None;
             tool.selection_press = Some(crate::tools::CanvasPathSelectionPress {
                 point,
                 pane,
@@ -4693,6 +4695,7 @@ impl GraphiteDocumentItem {
         else {
             return false;
         };
+        tool.position_form = None;
         tool.selected.clear();
         tool.selected.push(target.point());
         tool.drag = Some(crate::tools::CanvasPathAnchorDrag {
@@ -5131,6 +5134,135 @@ impl GraphiteDocumentItem {
             cx,
         );
         true
+    }
+
+    fn toggle_scene_path_position(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_scene_path_position(window, cx) {
+            return;
+        }
+        let Some((archive, document, artwork)) = self.scene_path_context(cx) else {
+            return;
+        };
+        let Some(canvas) = self.scene_canvas.as_ref() else {
+            return;
+        };
+        let Some(point) = canvas
+            .path_tool
+            .as_ref()
+            .and_then(|tool| tool.idle_selected_point())
+        else {
+            return;
+        };
+        let Some(position) = archive.canvas_path_point_document_position(document, &artwork, point)
+        else {
+            return;
+        };
+        let form = crate::tools::CanvasPathPositionForm::new(
+            point,
+            canvas.revision.clone(),
+            position,
+            window,
+            cx,
+        );
+        if let Some(tool) = self
+            .scene_canvas
+            .as_mut()
+            .and_then(|canvas| canvas.path_tool.as_mut())
+        {
+            form.x.focus_handle(cx).focus(window, cx);
+            tool.position_form = Some(form);
+            cx.notify();
+        }
+    }
+
+    fn close_scene_path_position(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let closed = self
+            .scene_canvas
+            .as_mut()
+            .and_then(|canvas| canvas.path_tool.as_mut())
+            .and_then(|tool| tool.position_form.take())
+            .is_some();
+        if closed {
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+        }
+        closed
+    }
+
+    fn set_scene_path_coordinate(
+        &mut self,
+        axis: XY,
+        input_id: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((archive, document, artwork)) = self.scene_path_context(cx) else {
+            return;
+        };
+        let model = self.model.read(cx);
+        let Some(tool) = self
+            .scene_canvas
+            .as_ref()
+            .and_then(|canvas| canvas.path_tool.as_ref())
+        else {
+            return;
+        };
+        let Some(form) = tool.position_form.as_ref().filter(|form| {
+            Arc::ptr_eq(&form.revision, &model.revision)
+                && tool.idle_selected_point() == Some(form.point)
+        }) else {
+            return;
+        };
+        let input = match axis {
+            XY::X => &form.x,
+            XY::Y => &form.y,
+        };
+        if input.entity_id() != input_id {
+            return;
+        }
+        let edit = input
+            .read(cx)
+            .text(cx)
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| "Enter a finite coordinate in pixels.".to_string())
+            .and_then(|coordinate| {
+                archive
+                    .prepare_canvas_path_coordinate(
+                        document, &artwork, form.point, axis, coordinate,
+                    )
+                    .map_err(|error| error.to_string())
+            });
+        match edit {
+            Ok(edit) => {
+                let Some(archive) = model.gdd_contents().cloned() else {
+                    return;
+                };
+                let revision = model.revision.clone();
+                self.close_scene_path_position(window, cx);
+                self.stage_working_snapshot(
+                    revision,
+                    async move {
+                        archive
+                            .edit_canvas_path_in_copy(&edit, ARCHIVE_BUDGET)
+                            .await
+                    },
+                    window,
+                    cx,
+                );
+            }
+            Err(error) => {
+                if let Some(form) = self
+                    .scene_canvas
+                    .as_mut()
+                    .and_then(|canvas| canvas.path_tool.as_mut())
+                    .and_then(|tool| tool.position_form.as_mut())
+                {
+                    form.error = Some(error.into());
+                    cx.notify();
+                }
+            }
+        }
     }
 
     fn set_scene_path_handles_collinear(
@@ -5892,6 +6024,92 @@ impl GraphiteDocumentItem {
             )
     }
 
+    fn render_scene_path_position(
+        &self,
+        form: &crate::tools::CanvasPathPositionForm,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let coordinate =
+            |axis, name: &'static str, selector: &'static str, input: &Entity<Editor>| {
+                let input_id = input.entity_id();
+                h_flex()
+                    .gap_2()
+                    .child(Label::new(name).size(LabelSize::Small))
+                    .child(
+                        div()
+                            .id(name)
+                            .debug_selector(move || selector.into())
+                            .aria_label(name)
+                            .flex_1()
+                            .min_w_0()
+                            .px_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(cx.theme().colors().border)
+                            .bg(cx.theme().colors().editor_background)
+                            .on_key_down(cx.listener(
+                                move |item, event: &gpui::KeyDownEvent, window, cx| {
+                                    if event.keystroke.key == "enter"
+                                        && event.keystroke.modifiers == gpui::Modifiers::default()
+                                    {
+                                        cx.stop_propagation();
+                                        item.set_scene_path_coordinate(axis, input_id, window, cx);
+                                    }
+                                },
+                            ))
+                            .child(input.clone()),
+                    )
+                    .child(Label::new("px").size(LabelSize::Small))
+                    .child(
+                        Button::new(selector, format!("Set {name}")).on_click(cx.listener(
+                            move |item, _, window, cx| {
+                                item.set_scene_path_coordinate(axis, input_id, window, cx)
+                            },
+                        )),
+                    )
+            };
+        let x = coordinate(XY::X, "X", "GRAPHITE-GDD-PATH-X", &form.x);
+        let y = coordinate(XY::Y, "Y", "GRAPHITE-GDD-PATH-Y", &form.y);
+        v_flex()
+            .id("graphite-path-position")
+            .occlude()
+            .absolute()
+            .bottom_12()
+            .right_3()
+            .w(px(240.))
+            .max_w_full()
+            .p_2()
+            .gap_2()
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().colors().border)
+            .bg(cx.theme().colors().surface_background)
+            .capture_action(
+                cx.listener(|item, _: &editor::actions::Cancel, window, cx| {
+                    if item.close_scene_path_position(window, cx) {
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+            .on_key_down(cx.listener(|item, event: &gpui::KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape"
+                    && event.keystroke.modifiers == gpui::Modifiers::default()
+                    && item.close_scene_path_position(window, cx)
+                {
+                    cx.stop_propagation();
+                }
+            }))
+            .child(x)
+            .child(y)
+            .when_some(form.error.clone(), |panel, error| {
+                panel.child(
+                    div()
+                        .debug_selector(|| "GRAPHITE-GDD-PATH-POSITION-ERROR".into())
+                        .child(Label::new(error).color(Color::Error)),
+                )
+            })
+    }
+
     fn render_scene_canvas(
         &self,
         canvas: &SavedSceneCanvas,
@@ -6094,6 +6312,19 @@ impl GraphiteDocumentItem {
                     .filter(|_| tool.drag.is_none() && tool.selection_press.is_none())?;
                 archive.canvas_path_handles_collinear(document, artwork, point)
             });
+        let path_position = path_context
+            .as_ref()
+            .and_then(|(archive, document, artwork)| {
+                let point = canvas.path_tool.as_ref()?.idle_selected_point()?;
+                archive.canvas_path_point_document_position(document, artwork, point)
+            });
+        let position_form = canvas.path_tool.as_ref().and_then(|tool| {
+            tool.position_form.as_ref().filter(|form| {
+                path_position.is_some()
+                    && Arc::ptr_eq(&form.revision, &canvas.revision)
+                    && tool.idle_selected_point() == Some(form.point)
+            })
+        });
         let can_connect_points =
             path_context
                 .as_ref()
@@ -6664,6 +6895,14 @@ canvas.resize_armed = !canvas.resize_armed;
                                     item.toggle_scene_path_tool(window, cx);
                                 })))
                         ))
+                        .when(path_position.is_some(), |controls| controls.child(
+                            div().debug_selector(|| "GRAPHITE-GDD-CANVAS-PATH-POSITION".into())
+                                .child(Button::new("graphite-gdd-canvas-path-position", "Point Position")
+                                    .toggle_state(position_form.is_some())
+                                    .on_click(cx.listener(|item, _, window, cx| {
+                                        item.toggle_scene_path_position(window, cx);
+                                    }))),
+                        ))
                         .when(can_connect_points, |controls| {
                             controls.child(
                                 div().debug_selector(|| "GRAPHITE-GDD-CANVAS-PATH-CONNECT".into())
@@ -6703,6 +6942,7 @@ canvas.resize_armed = !canvas.resize_armed;
                     .map(|form| self.render_scene_grid_options(form, cx)),
             )
             .children(canvas.brush_options_form.as_ref().map(|form| self.render_scene_brush_options(form, cx)))
+            .children(position_form.map(|form| self.render_scene_path_position(form, cx)))
     }
 
     fn apply_scene_graph_fade(
@@ -14971,7 +15211,9 @@ impl Render for GraphiteDocumentItem {
             )
             .on_action(
                 cx.listener(|item, _: &CancelCanvasPathAnchorDrag, window, cx| {
-                    if item.cancel_scene_path_anchor(window, cx) {
+                    if item.close_scene_path_position(window, cx)
+                        || item.cancel_scene_path_anchor(window, cx)
+                    {
                         cx.stop_propagation();
                     } else {
                         cx.propagate();
@@ -33283,7 +33525,18 @@ mod tests {
         check_native_path_topology_edit(cx, NativePathTopologyTest::Nudge).await;
     }
 
+    #[gpui::test]
+    async fn at_gra_path_016_2_workspace_sets_the_selected_path_anchor_x(cx: &mut TestAppContext) {
+        check_native_path_topology_edit(cx, NativePathTopologyTest::Coordinate(XY::X)).await;
+    }
+
+    #[gpui::test]
+    async fn at_gra_path_017_2_workspace_sets_the_selected_path_handle_y(cx: &mut TestAppContext) {
+        check_native_path_topology_edit(cx, NativePathTopologyTest::Coordinate(XY::Y)).await;
+    }
+
     enum NativePathTopologyTest {
+        Coordinate(XY),
         Nudge,
         Break,
         Close,
@@ -33454,6 +33707,124 @@ mod tests {
                 }
             }
             nudged
+        } else if let NativePathTopologyTest::Coordinate(axis) = edit {
+            use graphite_std::vector::misc::ManipulatorPointId;
+
+            let position_control = "GRAPHITE-GDD-CANVAS-PATH-POSITION";
+            assert!(window.debug_bounds(position_control).is_none());
+            choose_point(window, *joining);
+            let point = match axis {
+                XY::X => ManipulatorPointId::Anchor(*joining),
+                XY::Y => {
+                    let handle = item.read_with(window, |item, cx| {
+                        let (archive, document, artwork) =
+                            item.scene_path_context(cx).expect("selected source Path");
+                        let (segment, ..) = before.segment_iter().next().expect("first cubic");
+                        let point = ManipulatorPointId::EndHandle(segment);
+                        archive
+                            .canvas_path_handle_markers(document, &artwork)
+                            .expect("visible handles")
+                            .into_iter()
+                            .find(|handle| handle.point == point)
+                            .expect("incoming cubic handle")
+                    });
+                    pick(window, handle.position);
+                    handle.point
+                }
+            };
+            click(window, position_control);
+            let transform = DAffine2::from_translation(origin) * curve_to_artboard;
+            let original_position =
+                transform.transform_point2(point.get_position(&before).expect("source position"));
+            item.read_with(window, |item, cx| {
+                let form = item
+                    .scene_canvas
+                    .as_ref()
+                    .and_then(|canvas| canvas.path_tool.as_ref())
+                    .and_then(|tool| tool.position_form.as_ref())
+                    .expect("Path Point Position form");
+                let x = form.x.read(cx).text(cx).parse().expect("X coordinate");
+                let y = form.y.read(cx).text(cx).parse().expect("Y coordinate");
+                assert!(DVec2::new(x, y).abs_diff_eq(original_position, 1e-8));
+            });
+            let field = match axis {
+                XY::X => "GRAPHITE-GDD-PATH-X",
+                XY::Y => "GRAPHITE-GDD-PATH-Y",
+            };
+            let edit = |window: &mut gpui::VisualTestContext, value: &str| {
+                click(window, field);
+                window.dispatch_action(editor::actions::SelectAll);
+                window.simulate_input(value);
+                paint(window);
+            };
+            edit(window, "NaN");
+            window.simulate_keystrokes("enter");
+            paint(window);
+            assert!(
+                window
+                    .debug_bounds("GRAPHITE-GDD-PATH-POSITION-ERROR")
+                    .is_some()
+            );
+            assert_eq!(saved_vector(window), before);
+            edit(window, "137.25");
+            window.simulate_keystrokes("escape");
+            paint(window);
+            assert!(window.debug_bounds(field).is_none());
+            item.read_with(window, |item, cx| {
+                assert!(Arc::ptr_eq(&item.model.read(cx).revision, &baseline.0));
+                assert!(!item.is_dirty(cx));
+            });
+            assert_eq!(saved_vector(window), before);
+            click(window, position_control);
+            let (value, expected) = match axis {
+                XY::X => (
+                    original_position.x + 19.25,
+                    original_position + DVec2::new(19.25, 0.),
+                ),
+                XY::Y => (
+                    original_position.y - 11.5,
+                    original_position + DVec2::new(0., -11.5),
+                ),
+            };
+            edit(window, &value.to_string());
+            window.simulate_keystrokes("enter");
+            window.run_until_parked();
+            paint(window);
+            assert!(window.debug_bounds(field).is_none());
+            let positioned = saved_vector(window);
+            let actual = transform
+                .transform_point2(point.get_position(&positioned).expect("edited position"));
+            assert!(
+                actual.abs_diff_eq(expected, 1e-8),
+                "{actual:?} != {expected:?}"
+            );
+            assert_eq!(positioned.point_domain.ids(), before.point_domain.ids());
+            for (&id, &original) in before
+                .point_domain
+                .ids()
+                .iter()
+                .zip(before.point_domain.positions())
+            {
+                if point.as_anchor() != Some(id) {
+                    assert_eq!(positioned.point_domain.position_from_id(id), Some(original));
+                }
+            }
+            assert_eq!(positioned.segment_domain.ids(), before.segment_domain.ids());
+            for (id, geometry, start, end) in before.segment_iter() {
+                let (actual_start, actual_end, actual_geometry) = positioned
+                    .segment_points_from_id(id)
+                    .expect("stable contour segment");
+                assert_eq!((start, end), (actual_start, actual_end));
+                if point
+                    .as_anchor()
+                    .is_some_and(|anchor| anchor == start || anchor == end)
+                    || point == ManipulatorPointId::EndHandle(id)
+                {
+                    continue;
+                }
+                assert_eq!(actual_geometry, geometry);
+            }
+            positioned
         } else if matches!(edit, NativePathTopologyTest::Close) {
             let mut open_contours =
                 before
