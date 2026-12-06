@@ -5109,6 +5109,45 @@ impl GraphiteDocumentItem {
         true
     }
 
+    fn try_slide_scene_path(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let revision = &self.model.read(cx).revision;
+        let Some(drag) = self
+            .scene_canvas
+            .as_mut()
+            .filter(|canvas| Arc::ptr_eq(&canvas.revision, revision))
+            .and_then(|canvas| canvas.path_tool.as_mut())
+            .and_then(|tool| tool.drag.as_mut())
+            .filter(|drag| !drag.gesture_failed)
+        else {
+            return false;
+        };
+        let CanvasPathTarget::Transform(gesture) = &mut drag.target else {
+            return false;
+        };
+        match gesture.try_begin_slide() {
+            Ok(true) => {
+                drag.identity = Arc::new(());
+                drag.preview_task = None;
+                drag.preview_attempted = None;
+                drag.preview_error = None;
+                if let Some(previous) = drag.preview.take() {
+                    cx.drop_image(previous.image, Some(window));
+                }
+            }
+            Ok(false) => return true,
+            Err(error) => {
+                drag.gesture_failed = true;
+                drag.preview_error = Some(error.to_string().into());
+                drag.preview_task = None;
+                if let Some(previous) = drag.preview.take() {
+                    cx.drop_image(previous.image, Some(window));
+                }
+            }
+        }
+        cx.notify();
+        true
+    }
+
     fn handle_scene_path_transform_key(
         &mut self,
         event: &gpui::KeyDownEvent,
@@ -5122,6 +5161,9 @@ impl GraphiteDocumentItem {
         }
         if event.keystroke.key == "enter" {
             return self.finish_scene_path_transform(window, cx);
+        }
+        if !event.is_held && event.keystroke.key == "g" && self.try_slide_scene_path(window, cx) {
+            return true;
         }
         let operation = match event.keystroke.key.as_str() {
             "g" => TransformType::Grab,
@@ -33831,7 +33873,16 @@ mod tests {
         .await;
     }
 
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_path_020_2_workspace_slides_a_saved_path_point_along_its_curve(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_path_topology_edit(cx, NativePathTopologyTest::Slide).await;
+    }
+
     enum NativePathTopologyTest {
+        Slide,
         Transform(ReferencePoint),
         Coordinate(XY),
         Nudge,
@@ -33931,6 +33982,20 @@ mod tests {
             let point = anchor_position(window, id);
             pick(window, point);
         };
+        let before = if matches!(edit, NativePathTopologyTest::Slide) {
+            choose_point(window, *joining);
+            click(window, "GRAPHITE-GDD-CANVAS-PATH-COLLINEAR");
+            choose_point(window, *joining);
+            let prepared = saved_vector(window);
+            assert!(
+                prepared.colinear(graphite_std::vector::misc::ManipulatorPointId::Anchor(
+                    *joining
+                ))
+            );
+            prepared
+        } else {
+            before.clone()
+        };
         let baseline = item.read_with(window, |item, cx| {
             let model = item.model.read(cx);
             (
@@ -34004,6 +34069,111 @@ mod tests {
                 }
             }
             nudged
+        } else if matches!(edit, NativePathTopologyTest::Slide) {
+            use graphite_std::vector_types::kurbo::ParamCurve;
+
+            let Some((_, segment, _, _)) = before.segment_iter().next() else {
+                panic!("source Path segment");
+            };
+            let on_curve = segment.eval(0.6);
+            let document_position =
+                origin + curve_to_artboard.transform_point2(DVec2::new(on_curve.x, on_curve.y));
+            let destination = item.read_with(window, |item, _| {
+                let canvas = item.scene_canvas.as_ref().expect("Path Canvas");
+                canvas
+                    .navigation
+                    .expect("render camera")
+                    .document_to_pane(canvas.target.expect("viewport").logical_size())
+                    .transform_point2(document_position)
+            });
+            let project = |position: DVec2| {
+                pane.origin + gpui::point(px(position.x as f32), px(position.y as f32))
+            };
+            let move_pointer = |window: &mut gpui::VisualTestContext, position| {
+                window.update(|window, cx| {
+                    window.dispatch_event(
+                        gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                            position: project(position),
+                            pressed_button: None,
+                            modifiers: Default::default(),
+                        }),
+                        cx,
+                    );
+                });
+                window.run_until_parked();
+                paint(window);
+            };
+            let start = anchor_position(window, *joining);
+            let slide = |window: &mut gpui::VisualTestContext| {
+                move_pointer(window, start);
+                window.simulate_keystrokes("g");
+                move_pointer(window, start + DVec2::new(27., 14.));
+                window.simulate_keystrokes("g");
+                move_pointer(window, destination);
+                item.read_with(window, |item, cx| {
+                    let drag = item
+                        .scene_canvas
+                        .as_ref()
+                        .and_then(|canvas| canvas.path_tool.as_ref())
+                        .and_then(|tool| tool.drag.as_ref())
+                        .unwrap_or_else(|| {
+                            panic!("Slide gesture did not start. {:?}", item.copy_feedback)
+                        });
+                    let anchors = drag
+                        .preview
+                        .as_ref()
+                        .and_then(|preview| preview.anchors.as_deref())
+                        .unwrap_or_else(|| {
+                            panic!("Missing slide preview. {:?}", drag.preview_error)
+                        });
+                    let (_, actual) = anchors
+                        .iter()
+                        .find(|(id, _)| id == joining)
+                        .expect("sliding anchor");
+                    assert!(
+                        actual.abs_diff_eq(destination, 1e-3),
+                        "{actual:?} != {destination:?}"
+                    );
+                    assert!(Arc::ptr_eq(&item.model.read(cx).revision, &baseline.0));
+                });
+            };
+            let assert_idle = |window: &gpui::VisualTestContext| {
+                item.read_with(window, |item, _| {
+                    let tool = item
+                        .scene_canvas
+                        .as_ref()
+                        .and_then(|canvas| canvas.path_tool.as_ref())
+                        .expect("Path tool");
+                    assert!(tool.drag.is_none());
+                    assert_eq!(
+                        tool.selected,
+                        vec![graphite_std::vector::misc::ManipulatorPointId::Anchor(
+                            *joining
+                        )]
+                    );
+                });
+            };
+            slide(window);
+            window.simulate_keystrokes("escape");
+            paint(window);
+            assert_idle(window);
+            assert_eq!(saved_vector(window), before);
+            slide(window);
+            pick(window, destination);
+            assert_idle(window);
+            assert!(anchor_position(window, *joining).abs_diff_eq(destination, 1e-3));
+            let slid = saved_vector(window);
+            assert_eq!(slid.point_domain.ids(), before.point_domain.ids());
+            assert_eq!(slid.segment_domain.ids(), before.segment_domain.ids());
+            for (id, segment, start, end) in before.segment_iter() {
+                let (new_start, new_end, new_segment) =
+                    slid.segment_points_from_id(id).expect("saved segment");
+                assert_eq!((start, end), (new_start, new_end));
+                if start != *joining && end != *joining {
+                    assert_eq!(new_segment, segment);
+                }
+            }
+            slid
         } else if let NativePathTopologyTest::Transform(reference) = edit {
             let pivot_control = "GRAPHITE-GDD-PATH-PIVOT";
             assert!(window.debug_bounds(pivot_control).is_none());

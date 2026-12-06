@@ -55,7 +55,7 @@ use graphite_editor::messages::portfolio::document::{
             },
         },
         nodes::CollapsedLayers,
-        transformation::TransformType,
+        transformation::{TransformOperation, TransformType},
     },
 };
 use graphite_editor::{
@@ -63,7 +63,7 @@ use graphite_editor::{
     messages::{
         input_mapper::utility_types::keyboard::Key,
         prelude::{
-            DocumentId, DocumentMessage, FontsMessageHandler, GraphOperationMessage,
+            DeferMessage, DocumentId, DocumentMessage, FontsMessageHandler, GraphOperationMessage,
             InputPreprocessorMessageHandler, Message, MessageHandler, PathToolMessage,
             PortfolioMessage, PreferencesMessageHandler, ToolMessage, ViewportMessage,
             ViewportMessageHandler,
@@ -921,19 +921,7 @@ impl GddCanvasPathHandleGesture {
 
     pub fn move_pointer(&mut self, pointer: GddCanvasPathPointer) -> Result<(), GddArchiveError> {
         if self.last_pointer != pointer {
-            self.dispatch(
-                PathToolMessage::PointerMove {
-                    toggle_colinear: Key::KeyC,
-                    equidistant: Key::Alt,
-                    move_anchor_with_handles: Key::Space,
-                    snap_angle: Key::Shift,
-                    lock_angle: Key::Control,
-                    delete_segment: Key::Alt,
-                    break_colinear_molding: Key::Alt,
-                    segment_editing_modifier: Key::Control,
-                },
-                pointer,
-            )?;
+            self.dispatch(source_canvas_path_pointer_move(), pointer)?;
         }
         Ok(())
     }
@@ -974,7 +962,13 @@ pub struct GddCanvasPathTransformStart {
     pub position: DVec2,
 }
 
+struct CanvasPathSlide {
+    tool: PathTool,
+    segments: [SegmentId; 2],
+}
+
 pub struct GddCanvasPathTransformGesture {
+    slide: Option<CanvasPathSlide>,
     snapshot: Arc<()>,
     storage_id: StorageNodeId,
     layer: LayerNodeIdentifier,
@@ -990,26 +984,31 @@ pub struct GddCanvasPathTransformGesture {
 }
 
 impl GddCanvasPathTransformGesture {
-    fn dispatch(&mut self, message: TransformLayerMessage) -> Result<(), GddArchiveError> {
+    fn process_transform(&mut self, message: TransformLayerMessage) -> VecDeque<Message> {
         let tool_data = ToolData {
             active_tool_type: ToolType::Path,
             active_shape_type: None,
             tools: Default::default(),
         };
+        let mut responses = VecDeque::new();
+        self.handler.process_message(
+            message,
+            &mut responses,
+            TransformLayerMessageContext {
+                document: &self.document,
+                input: &self.input,
+                tool_data: &tool_data,
+                shape_editor: &mut self.shape,
+                viewport: &self.viewport,
+            },
+        );
+        responses
+    }
+
+    fn dispatch(&mut self, message: TransformLayerMessage) -> Result<(), GddArchiveError> {
         let mut pending = VecDeque::from([message]);
         while let Some(message) = pending.pop_front() {
-            let mut responses = VecDeque::new();
-            self.handler.process_message(
-                message,
-                &mut responses,
-                TransformLayerMessageContext {
-                    document: &self.document,
-                    input: &self.input,
-                    tool_data: &tool_data,
-                    shape_editor: &mut self.shape,
-                    viewport: &self.viewport,
-                },
-            );
+            let responses = self.process_transform(message);
             for response in responses {
                 match response {
                     Message::Tool(ToolMessage::TransformLayer(
@@ -1020,32 +1019,129 @@ impl GddCanvasPathTransformGesture {
                         return Err(GddArchiveError::UnsupportedCanvasPathTransform);
                     }
                     Message::Portfolio(PortfolioMessage::Document(
-                        DocumentMessage::GraphOperation(GraphOperationMessage::Vector {
-                            layer,
-                            modification_type,
-                        }),
-                    )) if layer == self.layer => {
-                        match modification_type {
-                            VectorModificationType::ApplyPointDelta { point, delta }
-                                if self.anchors.contains(&point) && delta.is_finite() => {}
-                            VectorModificationType::SetPrimaryHandle {
-                                relative_position, ..
-                            }
-                            | VectorModificationType::SetEndHandle {
-                                relative_position, ..
-                            } if relative_position.is_finite() => {}
-                            VectorModificationType::SetG1Continuous { enabled: false, .. } => {}
-                            _ => return Err(GddArchiveError::UnsupportedCanvasPathTransform),
-                        }
-                        self.document
-                            .network_interface
-                            .vector_modify(&self.path, modification_type);
-                    }
-                    Message::Portfolio(PortfolioMessage::Document(
-                        DocumentMessage::GraphOperation(_),
-                    )) => return Err(GddArchiveError::UnsupportedCanvasPathTransform),
+                        DocumentMessage::GraphOperation(operation),
+                    )) => self.apply_operation(operation)?,
                     _ => {}
                 }
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_operation(&mut self, operation: GraphOperationMessage) -> Result<(), GddArchiveError> {
+        let GraphOperationMessage::Vector {
+            layer,
+            modification_type,
+        } = operation
+        else {
+            return Err(GddArchiveError::UnsupportedCanvasPathTransform);
+        };
+        if layer != self.layer {
+            return Err(GddArchiveError::UnsupportedCanvasPathTransform);
+        }
+        let segment_allowed = |segment| {
+            self.slide
+                .as_ref()
+                .is_none_or(|slide| slide.segments.contains(&segment))
+        };
+        match modification_type {
+            VectorModificationType::ApplyPointDelta { point, delta }
+                if self.anchors.contains(&point) && delta.is_finite() => {}
+            VectorModificationType::SetPrimaryHandle {
+                segment,
+                relative_position,
+            }
+            | VectorModificationType::SetEndHandle {
+                segment,
+                relative_position,
+            } if segment_allowed(segment) && relative_position.is_finite() => {}
+            VectorModificationType::SetG1Continuous { enabled: false, .. }
+                if self.slide.is_none() => {}
+            _ => return Err(GddArchiveError::UnsupportedCanvasPathTransform),
+        }
+        self.document
+            .network_interface
+            .vector_modify(&self.path, modification_type);
+        Ok(())
+    }
+
+    pub fn try_begin_slide(&mut self) -> Result<bool, GddArchiveError> {
+        if self.slide.is_some()
+            || !matches!(
+                self.handler.transform_operation,
+                TransformOperation::Grabbing(_)
+            )
+        {
+            return Ok(false);
+        }
+        let Some(&anchor) = self
+            .anchors
+            .iter()
+            .next()
+            .filter(|_| self.anchors.len() == 1)
+        else {
+            return Ok(false);
+        };
+        let vector = self
+            .document
+            .network_interface
+            .compute_modified_vector(self.layer)
+            .ok_or(GddArchiveError::UnsupportedCanvasPathTransform)?;
+        let connected = vector
+            .segment_iter()
+            .filter_map(|(id, _, start, end)| (start == anchor || end == anchor).then_some(id))
+            .collect::<Vec<_>>();
+        let [first, second] = connected.as_slice() else {
+            return Ok(false);
+        };
+        let responses = self.process_transform(TransformLayerMessage::BeginGRS {
+            operation: TransformType::Grab,
+        });
+        let should_slide = responses.iter().any(|response| {
+            let Message::Defer(DeferMessage::AfterGraphRun { messages }) = response else {
+                return false;
+            };
+            messages.iter().any(|message| {
+                matches!(
+                    message,
+                    Message::Tool(ToolMessage::Path(PathToolMessage::StartSlidingPoint))
+                )
+            })
+        });
+        if !should_slide {
+            return Ok(false);
+        }
+        // The source defers the slide until the abandoned Grab transaction has rolled back.
+        self.dispatch(TransformLayerMessage::CancelTransformOperation)?;
+        CanvasPathChanges::Input(Box::new(self.original_input.clone()))
+            .apply(&mut self.document.network_interface, self.path);
+        self.slide = Some(CanvasPathSlide {
+            tool: PathTool::default(),
+            segments: [*first, *second],
+        });
+        self.dispatch_slide(PathToolMessage::StartSlidingPoint)?;
+        Ok(true)
+    }
+
+    fn dispatch_slide(&mut self, message: PathToolMessage) -> Result<(), GddArchiveError> {
+        let slide = self
+            .slide
+            .as_mut()
+            .ok_or(GddArchiveError::UnsupportedCanvasPathTransform)?;
+        let responses = dispatch_source_path_tool(
+            &mut slide.tool,
+            &mut self.document,
+            &self.input,
+            &mut self.shape,
+            &self.viewport,
+            message,
+        )?;
+        for response in responses {
+            if let Message::Portfolio(PortfolioMessage::Document(
+                DocumentMessage::GraphOperation(operation),
+            )) = response
+            {
+                self.apply_operation(operation)?;
             }
         }
         Ok(())
@@ -1063,6 +1159,9 @@ impl GddCanvasPathTransformGesture {
         if pointer.control {
             self.input.keyboard.set(Key::Control as usize);
         }
+        if self.slide.is_some() {
+            return self.dispatch_slide(source_canvas_path_pointer_move());
+        }
         self.dispatch(TransformLayerMessage::PointerMove {
             slow_key: Key::Shift,
             increments_key: Key::Control,
@@ -1070,9 +1169,16 @@ impl GddCanvasPathTransformGesture {
     }
 
     pub fn finish(mut self) -> Result<Option<GddCanvasPathEdit>, GddArchiveError> {
-        self.dispatch(TransformLayerMessage::ApplyTransformOperation {
-            final_transform: true,
-        })?;
+        if self.slide.is_some() {
+            self.dispatch_slide(PathToolMessage::DragStop {
+                extend_selection: Key::Shift,
+                shrink_selection: Key::Alt,
+            })?;
+        } else {
+            self.dispatch(TransformLayerMessage::ApplyTransformOperation {
+                final_transform: true,
+            })?;
+        }
         self.edit()
     }
 
@@ -1087,6 +1193,19 @@ impl GddCanvasPathTransformGesture {
             },
             changes: CanvasPathChanges::Input(Box::new(input.clone())),
         }))
+    }
+}
+
+fn source_canvas_path_pointer_move() -> PathToolMessage {
+    PathToolMessage::PointerMove {
+        toggle_colinear: Key::KeyC,
+        equidistant: Key::Alt,
+        move_anchor_with_handles: Key::Space,
+        snap_angle: Key::Shift,
+        lock_angle: Key::Control,
+        delete_segment: Key::Alt,
+        break_colinear_molding: Key::Alt,
+        segment_editing_modifier: Key::Control,
     }
 }
 
@@ -7293,6 +7412,7 @@ impl InspectedGddV1 {
         let mut input = InputPreprocessorMessageHandler::default();
         input.mouse.position = start;
         let mut gesture = GddCanvasPathTransformGesture {
+            slide: None,
             snapshot: self.snapshot.clone(),
             storage_id,
             layer,
