@@ -387,6 +387,10 @@ pub enum GddArchiveError {
     UnsupportedCanvasArcGizmo,
     #[error("This Spiral does not have editable Canvas handles")]
     UnsupportedCanvasSpiralGizmo,
+    #[error("The selected saved Polygon does not support these Canvas handles")]
+    UnsupportedCanvasPolygonGizmo,
+    #[error("The selected saved Star does not support these Canvas handles")]
+    UnsupportedCanvasStarGizmo,
     #[error("The saved Grid cannot be resized from this Canvas selection")]
     UnsupportedCanvasGridResize,
     #[error("The shape dimensions or transform are outside the Canvas limits.")]
@@ -1843,45 +1847,40 @@ impl GddCanvasCircleRadiusGesture {
     }
 }
 
-const ARC_GIZMO_INPUTS: [usize; 3] = [
-    arc::RadiusInput::INDEX,
-    arc::StartAngleInput::INDEX,
-    arc::SweepAngleInput::INDEX,
-];
-
-const SPIRAL_GIZMO_INPUTS: [usize; 3] = [
-    spiral::StartAngleInput::INDEX,
-    spiral::TurnsInput::INDEX,
-    spiral::OuterRadiusInput::INDEX,
-];
-
 #[derive(Clone, Copy)]
 enum CanvasShapeGizmo {
     Arc,
     Spiral,
+    Polygon,
+    Star,
 }
 
 impl CanvasShapeGizmo {
-    fn parameters(self, profile: SavedGraphicProfile) -> Option<[f64; 3]> {
-        match (self, profile) {
-            (Self::Arc, SavedGraphicProfile::Arc { parameters, .. }) => Some(parameters),
-            (
-                Self::Spiral,
+    fn parameters(self, profile: SavedGraphicProfile) -> Option<[Option<f64>; 3]> {
+        match self {
+            Self::Arc => GddShapeParameter::ArcRadius.values(profile),
+            Self::Spiral => match profile {
                 SavedGraphicProfile::Spiral {
                     start_angle,
                     turns,
                     outer_radius,
                     ..
-                },
-            ) => Some([start_angle, turns, outer_radius]),
-            _ => None,
+                } => Some([Some(start_angle), Some(turns), Some(outer_radius)]),
+                _ => None,
+            },
+            Self::Polygon => GddShapeParameter::PolygonRadius.values(profile),
+            Self::Star => GddShapeParameter::StarOuterRadius.values(profile),
         }
     }
 
-    fn inputs(self) -> [usize; 3] {
+    fn fields(self) -> &'static [GddShapeParameter] {
+        use GddShapeParameter::*;
+
         match self {
-            Self::Arc => ARC_GIZMO_INPUTS,
-            Self::Spiral => SPIRAL_GIZMO_INPUTS,
+            Self::Arc => &[ArcRadius, ArcStartAngle, ArcSweepAngle],
+            Self::Spiral => &[SpiralStartAngle, SpiralTurns, SpiralOuterRadius],
+            Self::Polygon => &[PolygonRadius, PolygonSides],
+            Self::Star => &[StarOuterRadius, StarInnerRadius, StarSides],
         }
     }
 
@@ -1889,6 +1888,11 @@ impl CanvasShapeGizmo {
         match self {
             Self::Arc => matches!(inputs, [true, false, false] | [false, true, true]),
             Self::Spiral => matches!(inputs, [_, true, true]),
+            Self::Polygon => matches!(inputs, [true, false, false] | [false, true, false]),
+            Self::Star => matches!(
+                inputs,
+                [true, false, false] | [false, true, false] | [false, false, true]
+            ),
         }
     }
 
@@ -1896,6 +1900,23 @@ impl CanvasShapeGizmo {
         match self {
             Self::Arc => GddArchiveError::UnsupportedCanvasArcGizmo,
             Self::Spiral => GddArchiveError::UnsupportedCanvasSpiralGizmo,
+            Self::Polygon => GddArchiveError::UnsupportedCanvasPolygonGizmo,
+            Self::Star => GddArchiveError::UnsupportedCanvasStarGizmo,
+        }
+    }
+
+    fn radius_guides(
+        self,
+        cursor: MouseCursorIcon,
+        parameters: [Option<f64>; 3],
+        document: &DocumentMessageHandler,
+        layer: LayerNodeIdentifier,
+    ) -> Option<GddCanvasShapeRadiusGuides> {
+        match (self, cursor, parameters) {
+            (Self::Arc, MouseCursorIcon::EWResize, [Some(radius), ..]) => {
+                Some(GddCanvasShapeRadiusGuides::new(document, layer, radius))
+            }
+            _ => None,
         }
     }
 }
@@ -1905,8 +1926,8 @@ pub struct GddCanvasShapeGizmoEdit {
     kind: CanvasShapeGizmo,
     snapshot: Arc<()>,
     storage_id: StorageNodeId,
-    previous: [f64; 3],
-    parameters: [f64; 3],
+    previous: [Option<f64>; 3],
+    parameters: [Option<f64>; 3],
 }
 
 impl GddCanvasShapeGizmoEdit {
@@ -1925,19 +1946,25 @@ impl GddCanvasShapeGizmoEdit {
             .kind
             .parameters(profile)
             .ok_or_else(|| self.kind.unavailable())?;
-        if parameters.map(f64::to_bits) != self.previous.map(f64::to_bits) {
+        if parameters.map(|value| value.map(f64::to_bits))
+            != self.previous.map(|value| value.map(f64::to_bits))
+        {
             return Err(GddArchiveError::StaleGraphNode);
         }
         let mut changes = Vec::new();
-        for (index, (value, previous)) in self
+        for (&field, (value, previous)) in self
             .kind
-            .inputs()
-            .into_iter()
+            .fields()
+            .iter()
             .zip(self.parameters.into_iter().zip(self.previous))
         {
-            if value.to_bits() == previous.to_bits() {
+            if value.map(f64::to_bits) == previous.map(f64::to_bits) {
                 continue;
             }
+            let tagged_value = value
+                .and_then(|value| field.literal(value))
+                .ok_or_else(|| self.kind.unavailable())?;
+            let index = field.input();
             let input = expected
                 .inputs
                 .get_mut(index)
@@ -1945,7 +1972,7 @@ impl GddCanvasShapeGizmoEdit {
             if input.is_exposed() {
                 return Err(self.kind.unavailable());
             }
-            *input = NodeInput::value(TaggedValue::Number(value), false);
+            *input = NodeInput::value(tagged_value, false);
             changes.push((
                 index,
                 InputConnector::node_at_index(generator, index),
@@ -1968,7 +1995,7 @@ impl GddCanvasShapeGizmoEdit {
 struct CanvasShapeGizmoTarget {
     layer: LayerNodeIdentifier,
     generator: NodeId,
-    parameters: [f64; 3],
+    parameters: [Option<f64>; 3],
     handler: ShapeGizmoHandlers,
     kind: CanvasShapeGizmo,
 }
@@ -2012,10 +2039,11 @@ impl GddCanvasShapeGizmoGesture {
                     let field = self
                         .edit
                         .kind
-                        .inputs()
+                        .fields()
                         .iter()
-                        .position(|index| {
-                            input_connector == InputConnector::node_at_index(self.generator, *index)
+                        .position(|parameter| {
+                            input_connector
+                                == InputConnector::node_at_index(self.generator, parameter.input())
                         })
                         .ok_or_else(|| self.edit.kind.unavailable())?;
                     let (Some(seen), Some(parameter)) =
@@ -2030,14 +2058,20 @@ impl GddCanvasShapeGizmoGesture {
                     else {
                         return Err(self.edit.kind.unavailable());
                     };
-                    let TaggedValue::Number(value) = *tagged_value else {
+                    let tagged_value = &*tagged_value;
+                    let value = match tagged_value {
+                        TaggedValue::Number(number) if number.is_finite() => *number,
+                        TaggedValue::Integer(count) => *count as f64,
+                        _ => return Err(self.edit.kind.unavailable()),
+                    };
+                    let Some(field) = self.edit.kind.fields().get(field) else {
                         return Err(self.edit.kind.unavailable());
                     };
-                    if *seen || !value.is_finite() {
+                    if *seen || field.literal(value).as_ref() != Some(tagged_value) {
                         return Err(self.edit.kind.unavailable());
                     }
                     *seen = true;
-                    *parameter = value;
+                    *parameter = Some(value);
                 }
                 Message::Portfolio(PortfolioMessage::Document(DocumentMessage::NodeGraph(
                     NodeGraphMessage::RunDocumentGraph,
@@ -2075,17 +2109,17 @@ impl GddCanvasShapeGizmoGesture {
             .handle
             .gizmo_cursor_icon()
             .unwrap_or(MouseCursorIcon::Crosshair);
-        let guides = (matches!(self.edit.kind, CanvasShapeGizmo::Arc)
-            && cursor == MouseCursorIcon::EWResize)
-            .then(|| {
-                GddCanvasShapeRadiusGuides::new(&self.document, self.layer, self.edit.parameters[0])
-            });
+        let guides =
+            self.edit
+                .kind
+                .radius_guides(cursor, self.edit.parameters, &self.document, self.layer);
         (cursor, guides)
     }
 
     pub fn edit(&self) -> Option<GddCanvasShapeGizmoEdit> {
-        (self.edit.previous.map(f64::to_bits) != self.edit.parameters.map(f64::to_bits))
-            .then(|| self.edit.clone())
+        (self.edit.previous.map(|value| value.map(f64::to_bits))
+            != self.edit.parameters.map(|value| value.map(f64::to_bits)))
+        .then(|| self.edit.clone())
     }
 
     pub fn finish(
@@ -12439,7 +12473,7 @@ impl InspectedGddV1 {
         pointer: GddCanvasPathPointer,
     ) -> Result<Option<CanvasShapeGizmoTarget>, GddArchiveError> {
         use graphite_editor::messages::tool::common_functionality::graph_modification_utils::{
-            get_arc_id, get_spiral_id,
+            get_arc_id, get_polygon_id, get_spiral_id, get_star_id,
         };
 
         let layer = self.canvas_shape_gizmo_layer(document, selection)?;
@@ -12451,6 +12485,10 @@ impl InspectedGddV1 {
             return Ok(None);
         };
         let (kind, generator) = match handler {
+            ShapeGizmoHandlers::Polygon(_) => {
+                (CanvasShapeGizmo::Polygon, get_polygon_id(layer, interface))
+            }
+            ShapeGizmoHandlers::Star(_) => (CanvasShapeGizmo::Star, get_star_id(layer, interface)),
             ShapeGizmoHandlers::Arc(_) => (CanvasShapeGizmo::Arc, get_arc_id(layer, interface)),
             ShapeGizmoHandlers::Spiral(_) => {
                 (CanvasShapeGizmo::Spiral, get_spiral_id(layer, interface))
@@ -12468,9 +12506,9 @@ impl InspectedGddV1 {
         else {
             return Ok(None);
         };
-        if kind.inputs().iter().any(|index| {
+        if kind.fields().iter().any(|field| {
             !matches!(
-                node.inputs.get(*index),
+                node.inputs.get(field.input()),
                 Some(NodeInput::Value { exposed: false, .. }),
             )
         }) {
@@ -12517,8 +12555,7 @@ impl InspectedGddV1 {
         let cursor = handler
             .gizmo_cursor_icon()
             .unwrap_or(MouseCursorIcon::Crosshair);
-        let guides = (matches!(kind, CanvasShapeGizmo::Arc) && cursor == MouseCursorIcon::EWResize)
-            .then(|| GddCanvasShapeRadiusGuides::new(document, layer, parameters[0]));
+        let guides = kind.radius_guides(cursor, parameters, document, layer);
         Ok(Some((cursor, guides)))
     }
 

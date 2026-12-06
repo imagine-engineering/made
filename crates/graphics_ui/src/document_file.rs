@@ -39387,6 +39387,7 @@ mod tests {
         arc_gizmo: bool,
         spiral_gizmo: bool,
         shape_endpoint: bool,
+        polygon_star_gizmo: bool,
         grid_resize: bool,
         grid_drawing: Option<IsometricGridFixture>,
     }
@@ -39591,6 +39592,34 @@ mod tests {
 
     #[gpui::test]
     #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_r13_4_workspace_edits_saved_star_with_its_gizmos(cx: &mut TestAppContext) {
+        check_workspace_draws_shape(
+            cx,
+            GddCanvasShape::Star,
+            ShapeDrawingFixture {
+                polygon_star_gizmo: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_r13_3_workspace_edits_saved_polygon_with_its_gizmos(cx: &mut TestAppContext) {
+        check_workspace_draws_shape(
+            cx,
+            GddCanvasShape::Polygon,
+            ShapeDrawingFixture {
+                polygon_star_gizmo: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
     async fn at_r13_8_workspace_resizes_saved_grid_rows_and_columns(cx: &mut TestAppContext) {
         check_workspace_draws_shape(
             cx,
@@ -39770,6 +39799,7 @@ mod tests {
             arc_gizmo,
             spiral_gizmo,
             shape_endpoint,
+            polygon_star_gizmo,
             grid_resize,
             grid_drawing,
         }: ShapeDrawingFixture,
@@ -39866,7 +39896,9 @@ mod tests {
         let pane = window
             .debug_bounds("GRAPHITE-GDD-DOCUMENT-CANVAS")
             .expect("Canvas");
-        let finish = if circle_radius_handle {
+        let finish = if polygon_star_gizmo {
+            DVec2::new(261., 200.)
+        } else if circle_radius_handle {
             DVec2::new(236., 126.)
         } else {
             DVec2::new(201., 126.)
@@ -40352,6 +40384,11 @@ mod tests {
             GddCanvasShape::Line | GddCanvasShape::Arrow => start.midpoint(finish),
             _ => shape_origin,
         };
+        let (expected_polygon_star_radius, expected_polygon_star_aspect) = if polygon_star_gizmo {
+            (47.5, 97. / 95.)
+        } else {
+            (10.5, 37. / 21.)
+        };
         let inspect = |archive: &InspectedGddV1,
                        document: &DocumentMessageHandler,
                        circle_radius: Option<f64>,
@@ -40397,8 +40434,8 @@ mod tests {
                 GddCanvasShape::Star => (
                     get_star_id(layer, interface),
                     vec![
-                        (star::Radius1Input::INDEX, 10.5),
-                        (star::Radius2Input::INDEX, 5.25),
+                        (star::Radius1Input::INDEX, expected_polygon_star_radius),
+                        (star::Radius2Input::INDEX, expected_polygon_star_radius / 2.),
                     ],
                 ),
                 GddCanvasShape::Arrow => {
@@ -40451,7 +40488,10 @@ mod tests {
                 ),
                 GddCanvasShape::Polygon => (
                     get_polygon_id(layer, interface),
-                    vec![(regular_polygon::RadiusInput::INDEX, 10.5)],
+                    vec![(
+                        regular_polygon::RadiusInput::INDEX,
+                        expected_polygon_star_radius,
+                    )],
                 ),
                 GddCanvasShape::Rectangle => (
                     get_rectangle_id(layer, interface),
@@ -40514,7 +40554,7 @@ mod tests {
                 let matrix = document.metadata().transform_to_viewport(layer).matrix2;
                 let aspect = matrix.x_axis.length() / matrix.y_axis.length();
                 assert!(
-                    (aspect - 37. / 21.).abs() < 1e-3,
+                    (aspect - expected_polygon_star_aspect).abs() < 1e-3,
                     "{aspect} expected source aspect"
                 );
             }
@@ -41324,6 +41364,208 @@ mod tests {
                         .as_deref()
                         .expect("rendered saved shape")
                 ),
+                edited
+            );
+            assert_eq!(
+                filesystem.load_bytes(&source).await.expect("original ZIP"),
+                original.as_ref()
+            );
+            return;
+        }
+        if polygon_star_gizmo {
+            use graphite_editor::messages::tool::common_functionality::shapes::shape_utility::{
+                extract_polygon_parameters, extract_star_parameters, polygon_vertex_position,
+                star_vertex_position,
+            };
+
+            #[derive(Clone, Copy, Debug, PartialEq)]
+            struct SavedShapeState {
+                sides: u32,
+                radii: [Option<f64>; 2],
+                viewport: DAffine2,
+                generator: Option<StorageNodeId>,
+            }
+
+            let read_shape = |document: &DocumentMessageHandler| {
+                let layer = gizmo_layer(document);
+                let interface = &document.network_interface;
+                let (sides, radii, generator) = match shape {
+                    GddCanvasShape::Polygon => {
+                        let (sides, radius) = extract_polygon_parameters(Some(layer), document)
+                            .expect("saved Polygon parameters");
+                        (
+                            sides,
+                            [Some(radius), None],
+                            get_polygon_id(layer, interface),
+                        )
+                    }
+                    GddCanvasShape::Star => {
+                        let (sides, outer, inner) = extract_star_parameters(Some(layer), document)
+                            .expect("saved Star parameters");
+                        (
+                            sides,
+                            [Some(outer), Some(inner)],
+                            get_star_id(layer, interface),
+                        )
+                    }
+                    _ => panic!("fixture requires Polygon or Star"),
+                };
+                SavedShapeState {
+                    sides,
+                    radii,
+                    viewport: document.metadata().transform_to_viewport(layer),
+                    generator: generator.and_then(|generator| {
+                        StorageMetadataView::new(interface).storage_node_id(&[], generator)
+                    }),
+                }
+            };
+            let state = |window: &gpui::VisualTestContext| {
+                item.read_with(window, |item, cx| {
+                    let canvas = item.scene_canvas.as_ref().expect("working Canvas");
+                    let document = canvas
+                        .snapping_document
+                        .as_deref()
+                        .expect("rendered saved shape");
+                    (
+                        read_shape(document),
+                        item.model
+                            .read(cx)
+                            .gdd_contents()
+                            .expect("archive")
+                            .history_len(),
+                    )
+                })
+            };
+            let undo = |window: &mut gpui::VisualTestContext| {
+                window.dispatch_action(editor::actions::Undo);
+                window.run_until_parked();
+                paint(window);
+            };
+            let redo = |window: &mut gpui::VisualTestContext| {
+                window.dispatch_action(editor::actions::Redo);
+                window.run_until_parked();
+                paint(window);
+            };
+
+            select_gizmo_layer(window, hit_point);
+            let (before, history) = state(window);
+            assert_eq!(before.generator, drawn.1);
+            let center = before.viewport.transform_point2(DVec2::ZERO);
+            let count_target = center + DVec2::new(50., 0.);
+            start_gizmo_drag(
+                window,
+                center,
+                count_target,
+                gpui::CursorStyle::ResizeLeftRight,
+            );
+            assert_eq!(state(window), (before, history));
+            window.simulate_keystrokes("escape");
+            release(window, count_target);
+            assert_eq!(state(window), (before, history));
+
+            start_gizmo_drag(
+                window,
+                center,
+                count_target,
+                gpui::CursorStyle::ResizeLeftRight,
+            );
+            release(window, count_target);
+            let (counted, journal) = state(window);
+            assert_eq!(
+                counted,
+                SavedShapeState {
+                    sides: before.sides + 2,
+                    ..before
+                }
+            );
+            assert!(journal > history);
+            undo(window);
+            assert_eq!(state(window).0, before);
+            redo(window);
+            assert_eq!(state(window).0, counted);
+
+            select_gizmo_layer(window, center);
+            let outer_radius = counted.radii[0].expect("radius");
+            let outer_handle = match counted.radii[1] {
+                Some(inner_radius) => star_vertex_position(
+                    counted.viewport,
+                    0,
+                    counted.sides,
+                    outer_radius,
+                    inner_radius,
+                ),
+                None => polygon_vertex_position(counted.viewport, 0, counted.sides, outer_radius),
+            };
+            let radius_target = outer_handle + (outer_handle - center) * 0.25;
+            start_gizmo_drag(
+                window,
+                outer_handle,
+                radius_target,
+                gpui::CursorStyle::Arrow,
+            );
+            assert_eq!(state(window), (counted, journal));
+            release(window, radius_target);
+            let (outer_edited, journal_after_outer) = state(window);
+            assert_ne!(outer_edited.radii[0], counted.radii[0]);
+            assert_eq!(
+                outer_edited,
+                SavedShapeState {
+                    radii: [outer_edited.radii[0], counted.radii[1]],
+                    ..counted
+                }
+            );
+            assert!(journal_after_outer > journal);
+            undo(window);
+            assert_eq!(state(window).0, counted);
+            redo(window);
+            assert_eq!(state(window).0, outer_edited);
+
+            let edited = if let [Some(outer_radius), Some(inner_radius)] = outer_edited.radii {
+                select_gizmo_layer(window, center);
+                let handle = star_vertex_position(
+                    outer_edited.viewport,
+                    1,
+                    outer_edited.sides,
+                    outer_radius,
+                    inner_radius,
+                );
+                let target = handle + (handle - center) * 0.2;
+                start_gizmo_drag(window, handle, target, gpui::CursorStyle::Arrow);
+                assert_eq!(state(window), (outer_edited, journal_after_outer));
+                release(window, target);
+                let (inner_edited, journal) = state(window);
+                assert_ne!(inner_edited.radii[1], outer_edited.radii[1]);
+                assert_eq!(
+                    inner_edited,
+                    SavedShapeState {
+                        radii: [outer_edited.radii[0], inner_edited.radii[1]],
+                        ..outer_edited
+                    }
+                );
+                assert!(journal > journal_after_outer);
+                undo(window);
+                assert_eq!(state(window).0, outer_edited);
+                redo(window);
+                assert_eq!(state(window).0, inner_edited);
+                inner_edited
+            } else {
+                outer_edited
+            };
+
+            click(window, "GRAPHITE-GDD-CANVAS-BACK");
+            click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+            let destination = PathBuf::from("/project/f-saved-polygon-star-gizmos.gdd");
+            window.simulate_new_path_selection(|_| Some(destination.clone()));
+            window.run_until_parked();
+            let reopened = read_graphite_folder(filesystem.as_ref(), &destination)
+                .await
+                .expect("reopen editable shape");
+            let output = reopened
+                .render_document_canvas(mode.target(target), Some(navigation.camera))
+                .await
+                .expect("render reopened shape");
+            assert_eq!(
+                read_shape(output.snapping_document.as_deref().expect("rendered shape")),
                 edited
             );
             assert_eq!(
