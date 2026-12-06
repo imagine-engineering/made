@@ -765,31 +765,145 @@ pub fn change_canvas_working_colors(
         GddCanvasWorkingColorAction::Reset => ToolMessage::ResetColors,
         GddCanvasWorkingColorAction::Swap => ToolMessage::SwapColors,
     };
-    let executor = source_path_tool_executor()?.lock().map_err(|_| {
-        GddArchiveError::GraphLayerPreviewEvaluation(
-            "The source Graphite tool runtime is unavailable.".into(),
-        )
-    })?;
     let mut tool = ToolMessageHandler::default();
     tool.tool_state.document_tool_data = DocumentToolData {
         primary_color,
         secondary_color,
     };
-    tool.process_message(
-        message,
-        &mut VecDeque::new(),
-        ToolMessageContext {
-            document_id: DocumentId(0),
-            document: &mut DocumentMessageHandler::default(),
-            input: &InputPreprocessorMessageHandler::default(),
-            fonts: &FontsMessageHandler::default(),
-            node_graph: &executor,
-            preferences: &PreferencesMessageHandler::default(),
-            viewport: &ViewportMessageHandler::default(),
-        },
-    );
+    dispatch_canvas_tool_messages(&mut tool, [message])?;
     let data = &tool.tool_state.document_tool_data;
     Ok([data.primary_color, data.secondary_color])
+}
+
+#[derive(Debug, Default)]
+pub struct GddCanvasToolReadyStatus {
+    pub hints: Vec<String>,
+    pub cursor: graphite_editor::messages::frontend::utility_types::MouseCursorIcon,
+}
+
+pub fn canvas_tool_ready_status(
+    tool_type: ToolType,
+) -> Result<GddCanvasToolReadyStatus, GddArchiveError> {
+    use graphite_editor::messages::{
+        input_mapper::utility_types::misc::ActionShortcut,
+        layout::{
+            LayoutMessage,
+            utility_types::layout_widget::{LayoutGroup, LayoutTarget, Widget},
+        },
+    };
+
+    let mut tool = ToolMessageHandler::default();
+    tool.tool_state.tool_data.active_tool_type = tool_type;
+    let responses = dispatch_canvas_tool_messages(
+        &mut tool,
+        [ToolMessage::UpdateHints, ToolMessage::UpdateCursor],
+    )?;
+    let mut status = GddCanvasToolReadyStatus::default();
+    for response in responses {
+        match response {
+            Message::Frontend(FrontendMessage::UpdateMouseCursor { cursor }) => {
+                status.cursor = cursor
+            }
+            Message::Layout(LayoutMessage::SendLayout {
+                layout,
+                layout_target: LayoutTarget::StatusBarHints,
+            }) => {
+                let mut words = Vec::new();
+                for group in layout.0 {
+                    if let LayoutGroup::Row(row) = group {
+                        for item in row.widgets {
+                            match *item.widget {
+                                Widget::TextLabel(label) => words.push(label.value),
+                                Widget::ShortcutLabel(label) => {
+                                    if let Some(ActionShortcut::Shortcut(shortcut)) = label.shortcut
+                                    {
+                                        words.push(canvas_shortcut_hint(shortcut));
+                                    }
+                                }
+                                Widget::Separator(_) if !words.is_empty() => {
+                                    status.hints.push(words.join(" "));
+                                    words.clear();
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                if !words.is_empty() {
+                    status.hints.push(words.join(" "));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(status)
+}
+
+fn canvas_shortcut_hint(
+    shortcut: graphite_editor::messages::input_mapper::utility_types::keyboard::LabeledShortcut,
+) -> String {
+    use graphite_editor::messages::input_mapper::utility_types::keyboard::{
+        LabeledKeyOrMouseMotion, MouseMotion,
+    };
+
+    shortcut
+        .0
+        .into_iter()
+        .filter_map(|input| {
+            let description = match input {
+                LabeledKeyOrMouseMotion::Key(key) => return Some(key.key().to_string()),
+                LabeledKeyOrMouseMotion::MouseMotion(mouse) => match mouse {
+                    MouseMotion::None => return None,
+                    MouseMotion::Lmb => "Left click",
+                    MouseMotion::Rmb => "Right click",
+                    MouseMotion::Mmb => "Middle click",
+                    MouseMotion::ScrollUp => "Scroll up",
+                    MouseMotion::ScrollDown => "Scroll down",
+                    MouseMotion::Drag => "Drag",
+                    MouseMotion::LmbDouble => "Double-click",
+                    MouseMotion::LmbDrag => "Left drag",
+                    MouseMotion::RmbDrag => "Right drag",
+                    MouseMotion::RmbDouble => "Right double-click",
+                    MouseMotion::MmbDrag => "Middle drag",
+                },
+            };
+            Some(description.to_owned())
+        })
+        .collect::<Vec<_>>()
+        .join(" + ")
+}
+
+fn dispatch_canvas_tool_messages(
+    tool: &mut ToolMessageHandler,
+    messages: impl IntoIterator<Item = ToolMessage>,
+) -> Result<VecDeque<Message>, GddArchiveError> {
+    let executor = source_path_tool_executor()?.lock().map_err(|_| {
+        GddArchiveError::GraphLayerPreviewEvaluation(
+            "The source Graphite tool runtime is unavailable.".into(),
+        )
+    })?;
+    let mut document = DocumentMessageHandler::default();
+    let input = InputPreprocessorMessageHandler::default();
+    let fonts = FontsMessageHandler::default();
+    let preferences = PreferencesMessageHandler::default();
+    let viewport = ViewportMessageHandler::default();
+    let mut responses = VecDeque::new();
+    for message in messages {
+        tool.process_message(
+            message,
+            &mut responses,
+            ToolMessageContext {
+                document_id: DocumentId(0),
+                document: &mut document,
+                input: &input,
+                fonts: &fonts,
+                node_graph: &executor,
+                preferences: &preferences,
+                viewport: &viewport,
+            },
+        );
+    }
+    Ok(responses)
 }
 
 pub struct GddCanvasFillEdit {

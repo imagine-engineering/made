@@ -29,16 +29,16 @@ use graphics_core::formats::{
         GddCanvasPathDrawingGesture, GddCanvasPathDrawingTool, GddCanvasPathEdit,
         GddCanvasPathHandle, GddCanvasPathHandleEdit, GddCanvasPathHandleModifiers,
         GddCanvasPathPointer, GddCanvasPathTransformStart, GddCanvasRenderTarget,
-        GddCanvasWorkingColorAction, GddCombineVec2Input, GddDocumentCanvasOutput, GddEllipseAxis,
-        GddExportContent, GddGraphGeometry, GddGraphInputPort, GddGraphInspection,
-        GddGraphLayerPreview, GddGraphNetwork, GddGraphNode, GddGraphPortSource,
-        GddHistoryDirection, GddLayerBlendingChange, GddLayerGrouping, GddLayerOpacityKind,
-        GddLayerOrder, GddNoisePatternChoice, GddNumericGraphEvaluator, GddNumericImportKind,
-        GddNumericValue, GddPinnedNodeMove, GddRasterAdjustmentInput, GddRasterAdjustmentValue,
-        GddRecoverySource, GddRootLayer, GddRootLayerChange, GddSavedView, GddSplitVec2Input,
-        ImportOrExport, InspectedGddV1, StorageNodeId, change_canvas_working_colors,
-        create_gdd_folder, create_gdd_folder_from_image, inspect_gdd_folder_files,
-        open_gdd_archive,
+        GddCanvasToolReadyStatus, GddCanvasWorkingColorAction, GddCombineVec2Input,
+        GddDocumentCanvasOutput, GddEllipseAxis, GddExportContent, GddGraphGeometry,
+        GddGraphInputPort, GddGraphInspection, GddGraphLayerPreview, GddGraphNetwork, GddGraphNode,
+        GddGraphPortSource, GddHistoryDirection, GddLayerBlendingChange, GddLayerGrouping,
+        GddLayerOpacityKind, GddLayerOrder, GddNoisePatternChoice, GddNumericGraphEvaluator,
+        GddNumericImportKind, GddNumericValue, GddPinnedNodeMove, GddRasterAdjustmentInput,
+        GddRasterAdjustmentValue, GddRecoverySource, GddRootLayer, GddRootLayerChange,
+        GddSavedView, GddSplitVec2Input, ImportOrExport, InspectedGddV1, StorageNodeId,
+        canvas_tool_ready_status, change_canvas_working_colors, create_gdd_folder,
+        create_gdd_folder_from_image, inspect_gdd_folder_files, open_gdd_archive,
     },
     legacy::{LegacyDocumentSchema, PreservedLegacyDocument, inspect_legacy_document},
 };
@@ -58,6 +58,9 @@ use graphite_editor::messages::portfolio::fonts::utility_types::{
 use graphite_editor::messages::tool::tool_messages::{
     eyedropper_tool::PrimarySecondary, gradient_tool::GradientOptionsUpdate,
     path_tool::PathOverlayMode,
+};
+use graphite_editor::messages::{
+    frontend::utility_types::MouseCursorIcon, tool::utility_types::ToolType,
 };
 use graphite_graph_craft::document::value::{DAffine2, DVec2, RenderOutputType, UVec2};
 use graphite_resource::ResourceId;
@@ -1157,6 +1160,7 @@ struct SavedSceneCanvas {
     artwork_hit: Option<GddCanvasArtworkHit>,
     path_tool: Option<crate::tools::CanvasPathTool>,
     fill_armed: bool,
+    ready_tool_status: Option<(ToolType, GddCanvasToolReadyStatus)>,
     eyedropper_armed: bool,
     eyedropper_press: Option<SavedCanvasEyedropperPress>,
     gradient_armed: bool,
@@ -1672,6 +1676,7 @@ impl SavedSceneCanvas {
         self.path_tool = None;
         self.drawing_weight_form = None;
         self.fill_armed = false;
+        self.ready_tool_status = None;
         self.eyedropper_armed = false;
         self.eyedropper_press = None;
         self.gradient_armed = false;
@@ -2958,6 +2963,7 @@ impl GraphiteDocumentItem {
             artwork_hit: None,
             path_tool: None,
             fill_armed: false,
+            ready_tool_status: None,
             eyedropper_armed: false,
             eyedropper_press: None,
             gradient_armed: false,
@@ -4835,6 +4841,24 @@ impl GraphiteDocumentItem {
         true
     }
 
+    fn set_scene_ready_tool_status(&mut self, tool: ToolType) {
+        let status = match canvas_tool_ready_status(tool) {
+            Ok(mut status) => {
+                if tool == ToolType::Artboard {
+                    status.hints.retain(|hint| hint.ends_with("Draw Artboard"));
+                }
+                Some(status)
+            }
+            Err(error) => {
+                log::debug!("Unable to load Graphite Canvas tool hints: {error:#}");
+                None
+            }
+        };
+        if let Some(canvas) = &mut self.scene_canvas {
+            canvas.ready_tool_status = status.map(|status| (tool, status));
+        }
+    }
+
     fn toggle_scene_fill_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.scene_vector_document(cx).is_none() {
             return false;
@@ -4848,6 +4872,9 @@ impl GraphiteDocumentItem {
         }
         if let Some(canvas) = &mut self.scene_canvas {
             canvas.fill_armed = activate;
+        }
+        if activate {
+            self.set_scene_ready_tool_status(ToolType::Fill);
         }
         cx.notify();
         true
@@ -4989,6 +5016,9 @@ impl GraphiteDocumentItem {
         }
         if let Some(canvas) = &mut self.scene_canvas {
             canvas.eyedropper_armed = activate;
+        }
+        if activate {
+            self.set_scene_ready_tool_status(ToolType::Eyedropper);
         }
         cx.notify();
         true
@@ -5236,6 +5266,9 @@ impl GraphiteDocumentItem {
         }
         if let Some(canvas) = &mut self.scene_canvas {
             canvas.gradient_armed = activate;
+        }
+        if activate {
+            self.set_scene_ready_tool_status(ToolType::Gradient);
         }
         cx.notify();
         true
@@ -8523,6 +8556,34 @@ impl GraphiteDocumentItem {
         let mode_control = (current && matches!(canvas.frame, SavedSceneFrame::Ready(_)))
             .then(|| self.render_scene_mode_control(canvas, window, cx));
         let eyedropper_preview = self.render_scene_eyedropper_preview(canvas, cx);
+        let tool_status = canvas
+            .ready_tool_status
+            .as_ref()
+            .and_then(|(tool, status)| {
+                let active = match tool {
+                    ToolType::Fill => canvas.fill_armed,
+                    ToolType::Eyedropper => canvas.eyedropper_armed,
+                    ToolType::Gradient => canvas.gradient_armed,
+                    ToolType::Artboard => canvas.draw_armed,
+                    _ => false,
+                };
+                (active
+                    && current
+                    && canvas.graph_overlay.is_none()
+                    && canvas.pan.is_none()
+                    && canvas.eyedropper_press.is_none()
+                    && canvas.gradient_drag.is_none()
+                    && canvas.fill_press.is_none()
+                    && canvas.fill_colors_form.is_none()
+                    && canvas.artboard_draw.is_none()
+                    && canvas.artboard_drag.is_none())
+                .then_some(status)
+            });
+        let tool_cursor = tool_status.and_then(|status| match status.cursor {
+            MouseCursorIcon::Default => Some(gpui::CursorStyle::Arrow),
+            MouseCursorIcon::Crosshair => Some(gpui::CursorStyle::Crosshair),
+            _ => None,
+        });
         let gradient_options = self.render_scene_gradient_options(canvas, window, cx);
         let path_handle_overlay = self.render_scene_path_handle_overlay(canvas, window, cx);
         let path_pivot = self.render_scene_path_pivot(canvas, window, cx);
@@ -8719,8 +8780,11 @@ canvas.draw_armed = !canvas.draw_armed;
                                                 canvas.pick_armed = false;
                                                 canvas.move_armed = false;
                                                 canvas.resize_armed = false;
-                                                cx.notify();
                                             }
+                                            if item.scene_canvas.as_ref().is_some_and(|canvas| canvas.draw_armed) {
+                                                item.set_scene_ready_tool_status(ToolType::Artboard);
+                                            }
+                                            cx.notify();
                                             item.cancel_scene_artboard_edit(window, cx);
                                         },
                                     )),
@@ -8888,6 +8952,7 @@ canvas.resize_armed = !canvas.resize_armed;
                     .bg(cx.theme().colors().editor_background)
                     .aria_label("Graphite Document Canvas")
                     .debug_selector(|| "GRAPHITE-GDD-DOCUMENT-CANVAS".into())
+                    .when_some(tool_cursor, |pane, cursor| pane.cursor(cursor))
                     .when(
                         canvas.pan.is_some() || canvas.artboard_drag.is_some(),
                         |pane| pane.cursor(gpui::CursorStyle::ClosedHand),
@@ -9153,7 +9218,7 @@ canvas.resize_armed = !canvas.resize_armed;
                 view.child(
                     h_flex().gap_2().absolute().bottom_3().left_3().p_1().rounded_md()
                         .bg(cx.theme().colors().editor_background)
-                        .child(div().debug_selector(|| "GRAPHITE-GDD-CANVAS-SELECT-TOOL".into())
+                        .child(div().occlude().debug_selector(|| "GRAPHITE-GDD-CANVAS-SELECT-TOOL".into())
                             .child(Button::new("graphite-gdd-canvas-select-tool", "Select")
                             .toggle_state(canvas.select_tool_active())
                             .on_click(cx.listener(|item, _, window, cx| {
@@ -9296,6 +9361,14 @@ canvas.resize_armed = !canvas.resize_armed;
             )
             .children(canvas.brush_options_form.as_ref().map(|form| self.render_scene_brush_options(form, cx)))
             .children(canvas.drawing_weight_form.as_ref().map(|form| self.render_scene_drawing_weight(form, cx)))
+            .when_some(tool_status.filter(|status| !status.hints.is_empty()), |view, status| {
+                view.child(
+                    div().absolute().bottom_12().left_3().max_w_full().px_2().py_1()
+                        .bg(cx.theme().colors().surface_background).rounded_md()
+                        .debug_selector(|| "GRAPHITE-GDD-CANVAS-TOOL-HINTS".into())
+                        .child(Label::new(status.hints.join("  •  ")).size(LabelSize::Small))
+                )
+            })
             .children(canvas.fill_colors_form.as_ref().map(|form| self.render_scene_fill_colors(form, cx)))
             .children(position_form.map(|form| self.render_scene_path_position(form, cx)))
     }
@@ -36755,6 +36828,114 @@ mod tests {
             Some(["#2080C0", "rgba(245, 114, 30, 0.75)"]),
         )
         .await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_tool_009_2_workspace_updates_source_tool_hints_and_cursor(
+        cx: &mut TestAppContext,
+    ) {
+        let SavedVectorFixture { original, .. } =
+            saved_vector_fixture_with_full_path(None, None, false).await;
+        let (workspace, window) = native_workspace(cx).await;
+        window.simulate_resize(gpui::size(px(1200.), px(900.)));
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let source = PathBuf::from("/project/tool-hints.gdd.zip");
+        filesystem
+            .write(&source, &original)
+            .await
+            .expect("source ZIP");
+        let item = workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(source.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open saved vector scene")
+            .downcast::<GraphiteDocumentItem>()
+            .expect("Graphite document");
+        paint(window);
+        click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+        assert!(
+            window
+                .debug_bounds("GRAPHITE-GDD-CANVAS-TOOL-HINTS")
+                .is_none()
+        );
+        click(window, "GRAPHITE-GDD-CANVAS-BACK");
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+        click(window, "GRAPHITE-GDD-CANVAS-DRAW-ARTBOARD");
+        let revision = item.read_with(window, |item, cx| item.model.read(cx).revision.clone());
+        let check = |window: &mut gpui::VisualTestContext, hint: &str, cursor| {
+            assert!(
+                window
+                    .debug_bounds("GRAPHITE-GDD-CANVAS-TOOL-HINTS")
+                    .is_some()
+            );
+            item.read_with(window, |item, cx| {
+                let (_, status) = item
+                    .scene_canvas
+                    .as_ref()
+                    .expect("Canvas")
+                    .ready_tool_status
+                    .as_ref()
+                    .expect("pinned input hints");
+                assert!(
+                    status.hints.iter().any(|entry| entry.contains(hint)),
+                    "{:?}",
+                    status.hints
+                );
+                assert_eq!(status.cursor, cursor);
+                assert!(!item.is_dirty(cx));
+                assert!(Arc::ptr_eq(&item.model.read(cx).revision, &revision));
+            });
+        };
+        check(window, "Draw Artboard", MouseCursorIcon::Crosshair);
+        click(window, "GRAPHITE-GDD-CANVAS-SELECT-TOOL");
+        item.read_with(window, |item, _| {
+            let canvas = item.scene_canvas.as_ref().expect("Canvas");
+            assert!(canvas.select_tool_active() && canvas.ready_tool_status.is_none());
+        });
+        assert!(
+            window
+                .debug_bounds("GRAPHITE-GDD-CANVAS-TOOL-HINTS")
+                .is_none()
+        );
+        window.simulate_keystrokes("f");
+        paint(window);
+        check(window, "Fill with Primary", MouseCursorIcon::Default);
+        window.simulate_keystrokes("h");
+        paint(window);
+        check(window, "Draw Gradient", MouseCursorIcon::Default);
+        window.simulate_keystrokes("i");
+        paint(window);
+        check(window, "Sample to Primary", MouseCursorIcon::Default);
+        let shift = graphite_editor::messages::input_mapper::utility_types::keyboard::Key::Shift
+            .to_string();
+        item.read_with(window, |item, _| {
+            let (_, status) = item
+                .scene_canvas
+                .as_ref()
+                .expect("Canvas")
+                .ready_tool_status
+                .as_ref()
+                .expect("Eyedropper hints");
+            assert!(
+                status
+                    .hints
+                    .iter()
+                    .any(|entry| entry.contains(&shift) && entry.contains("Sample to Secondary"))
+            );
+        });
+        assert_eq!(
+            filesystem
+                .load_bytes(&source)
+                .await
+                .expect("original ZIP")
+                .as_slice(),
+            original.as_ref()
+        );
     }
 
     #[gpui::test]
