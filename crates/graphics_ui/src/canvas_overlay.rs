@@ -2,6 +2,8 @@ use std::{collections::VecDeque, sync::Arc};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use gpui::{FillRule, Pixels, Point, RenderImage, Rgba, Window, swap_rgba_pa_to_bgra};
+use graphics_core::formats::gdd::GddCanvasCircleRadiusGuides;
+use graphite_editor::consts::COLOR_OVERLAY_BLUE;
 use graphite_editor::messages::{
     portfolio::document::{
         DocumentMessageHandler,
@@ -23,7 +25,9 @@ use graphite_editor::messages::{
 };
 use graphite_graph_craft::document::value::DVec2;
 use graphite_std::renderer::Rect;
-use graphite_std::vector_types::kurbo::{Affine, BezPath, Cap, Join, Stroke, StrokeOpts, stroke};
+use graphite_std::vector_types::kurbo::{
+    Affine, BezPath, Cap, Ellipse, Join, Shape, Stroke, StrokeOpts, stroke,
+};
 use vello_encoding::{DrawTag, Encoding, Patch, PathSegmentType, PathTag, Style, math::f16_to_f32};
 
 use image::{Frame, RgbaImage};
@@ -108,6 +112,49 @@ struct OverlayPath {
 pub(crate) struct CanvasOverlay(Vec<OverlayPath>);
 
 impl CanvasOverlay {
+    pub fn for_circle_radius(guides: GddCanvasCircleRadiusGuides, scale: f64) -> Result<Self> {
+        const MAX_CIRCLE_GUIDE_SEGMENTS: usize = 16_384;
+        let GddCanvasCircleRadiusGuides { center, radii } = guides;
+        let radii = radii.into_iter().flatten();
+        ensure!(
+            center.is_finite() && scale.is_finite() && scale > 0.,
+            "Invalid Graphite Circle guide"
+        );
+        ensure!(
+            radii
+                .clone()
+                .all(|axes| axes.is_finite() && axes.min_element() >= 0.)
+                && radii.clone().map(DVec2::max_element).sum::<f64>() * std::f64::consts::TAU
+                    <= MAX_CIRCLE_GUIDE_SEGMENTS as f64,
+            "Graphite Circle guide exceeds the overlay budget",
+        );
+        // The pinned native OverlayContext leaves dashed ellipses empty.
+        let aligned = (center * scale).round() / scale;
+        ensure!(aligned.is_finite(), "Invalid Graphite Circle guide origin");
+        let color =
+            Rgba::try_from(COLOR_OVERLAY_BLUE).context("Invalid Graphite Circle guide color")?;
+        let style = Stroke::new(1.)
+            .with_caps(Cap::Butt)
+            .with_dashes(0.5, [4., 4.]);
+        let mut paths = Vec::new();
+        let mut segments = 0;
+        for axes in radii.filter(|axes| axes.min_element() > 0.) {
+            let ellipse = Ellipse::new((aligned.x, aligned.y), (axes.x, axes.y), 0.);
+            let path = stroke(ellipse.to_path(0.05), &style, &StrokeOpts::default(), 0.05);
+            segments += path.elements().len();
+            ensure!(
+                segments <= MAX_CIRCLE_GUIDE_SEGMENTS,
+                "Graphite Circle guide exceeds the overlay budget"
+            );
+            paths.push(OverlayPath {
+                path,
+                color,
+                fill_rule: FillRule::NonZero,
+            });
+        }
+        Ok(Self(paths))
+    }
+
     pub fn for_artboard_cage(
         document: &DocumentMessageHandler,
         selected: LayerNodeIdentifier,

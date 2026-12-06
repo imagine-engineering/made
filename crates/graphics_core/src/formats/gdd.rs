@@ -1,3 +1,4 @@
+use graphite_editor::messages::tool::common_functionality::gizmos::shape_gizmos::circle_arc_radius_handle::{RadiusHandle, RadiusHandleState};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     fmt,
@@ -376,6 +377,8 @@ pub enum GddArchiveError {
     UnsupportedCanvasPathInsertion,
     #[error("Draw inside an editable Artboard or at an open endpoint on the selected Path.")]
     UnsupportedCanvasDrawingGesture,
+    #[error("The selected Circle does not support this radius handle edit")]
+    UnsupportedCanvasCircleRadius,
     #[error("The shape dimensions or transform are outside the Canvas limits.")]
     InvalidCanvasShapeGeometry,
     #[error("Select an editable Graphite Rectangle with literal dimensions.")]
@@ -1708,6 +1711,122 @@ struct DrawingSourcePath {
     source_vector: Vector,
     original_points: BTreeSet<PointId>,
     original_segments: BTreeSet<SegmentId>,
+}
+
+pub struct GddCanvasCircleRadiusGuides {
+    pub center: DVec2,
+    pub radii: [Option<DVec2>; 2],
+}
+
+impl GddCanvasCircleRadiusGuides {
+    fn new(document: &DocumentMessageHandler, layer: LayerNodeIdentifier, radius: f64) -> Self {
+        use graphite_editor::messages::tool::common_functionality::graph_modification_utils::get_stroke_width;
+
+        let viewport = document.metadata().transform_to_viewport(layer);
+        let center = viewport.transform_point2(DVec2::ZERO);
+        let axes = |radius: f64| {
+            DVec2::new(
+                viewport.transform_vector2(DVec2::X * radius).length(),
+                viewport.transform_vector2(DVec2::Y * radius).length(),
+            )
+        };
+        let actual = axes(radius);
+        let radii = if let Some(stroke) = get_stroke_width(layer, &document.network_interface) {
+            let spacing = stroke + 10. * (actual.min_element() / 15.).min(1.);
+            [Some(axes(radius - spacing)), Some(axes(radius + spacing))]
+        } else {
+            [Some(actual), None]
+        };
+        Self { center, radii }
+    }
+}
+
+#[derive(Clone)]
+pub struct GddCanvasCircleRadiusEdit {
+    snapshot: Arc<()>,
+    storage_id: StorageNodeId,
+    initial_radius: f64,
+    radius: f64,
+}
+
+pub struct GddCanvasCircleRadiusGesture {
+    document: Box<DocumentMessageHandler>,
+    handle: RadiusHandle,
+    connector: InputConnector,
+    start: DVec2,
+    edit: GddCanvasCircleRadiusEdit,
+}
+
+impl GddCanvasCircleRadiusGesture {
+    pub fn move_pointer(&mut self, pointer: GddCanvasPathPointer) -> Result<(), GddArchiveError> {
+        if !pointer.position.is_finite() {
+            return Err(GddArchiveError::InvalidShapeRadius);
+        }
+        let mut input = InputPreprocessorMessageHandler::default();
+        input.mouse.position = pointer.position;
+        let mut responses = VecDeque::new();
+        self.handle
+            .update_inner_radius(&self.document, &input, &mut responses, self.start);
+        let mut value = None;
+        for message in responses {
+            match message {
+                Message::Portfolio(PortfolioMessage::Document(DocumentMessage::NodeGraph(
+                    NodeGraphMessage::SetInput {
+                        input_connector,
+                        input,
+                    },
+                ))) if input_connector == self.connector && value.is_none() => {
+                    let NodeInput::Value {
+                        tagged_value,
+                        exposed: false,
+                    } = &input
+                    else {
+                        return Err(GddArchiveError::UnsupportedCanvasCircleRadius);
+                    };
+                    let TaggedValue::Number(radius) = **tagged_value else {
+                        return Err(GddArchiveError::UnsupportedCanvasCircleRadius);
+                    };
+                    if !valid_saved_ellipse_radius(radius) {
+                        return Err(GddArchiveError::InvalidShapeRadius);
+                    }
+                    value = Some((input, radius));
+                }
+                Message::Portfolio(PortfolioMessage::Document(DocumentMessage::NodeGraph(
+                    NodeGraphMessage::RunDocumentGraph,
+                ))) => {}
+                _ => return Err(GddArchiveError::UnsupportedCanvasCircleRadius),
+            }
+        }
+        let (input, radius) = value.ok_or(GddArchiveError::UnsupportedCanvasCircleRadius)?;
+        let interface = &mut self.document.network_interface;
+        interface.set_input(&self.connector, input.clone(), &[]);
+        if interface.input_from_connector(&self.connector, &[]) != Some(&input) {
+            return Err(GddArchiveError::IncompleteGraphNodeEdit);
+        }
+        self.edit.radius = radius;
+        Ok(())
+    }
+
+    pub fn guides(&self) -> Option<GddCanvasCircleRadiusGuides> {
+        let layer = self.handle.layer?;
+        Some(GddCanvasCircleRadiusGuides::new(
+            &self.document,
+            layer,
+            self.edit.radius,
+        ))
+    }
+
+    pub fn edit(&self) -> Option<GddCanvasCircleRadiusEdit> {
+        (self.edit.radius != self.edit.initial_radius).then(|| self.edit.clone())
+    }
+
+    pub fn finish(
+        mut self,
+        pointer: GddCanvasPathPointer,
+    ) -> Result<Option<GddCanvasCircleRadiusEdit>, GddArchiveError> {
+        self.move_pointer(pointer)?;
+        Ok(self.edit())
+    }
 }
 
 pub struct GddCanvasDrawingGesture {
@@ -3265,6 +3384,7 @@ enum DocumentCanvasDraft<'a> {
     PathHandle(&'a GddGraphNode, &'a GddCanvasPathHandleEdit),
     PathEdit(&'a GddGraphNode, &'a GddCanvasPathEdit),
     DrawnLayer(&'a GddCanvasDrawnLayer),
+    CircleRadius(&'a GddCanvasCircleRadiusEdit),
 }
 
 pub struct GddNetworkView {
@@ -8471,6 +8591,23 @@ impl InspectedGddV1 {
         .await
     }
 
+    pub async fn render_document_circle_radius_draft(
+        &self,
+        edit: &GddCanvasCircleRadiusEdit,
+        target: GddCanvasRenderTarget<'_>,
+        camera: PTZ,
+    ) -> Result<GddDocumentCanvasOutput, GddArchiveError> {
+        if !Arc::ptr_eq(&self.snapshot, &edit.snapshot) {
+            return Err(GddArchiveError::StaleGraphNode);
+        }
+        self.render_canvas(
+            target,
+            Some(camera),
+            Some(DocumentCanvasDraft::CircleRadius(edit)),
+        )
+        .await
+    }
+
     async fn render_canvas(
         &self,
         target: GddCanvasRenderTarget<'_>,
@@ -8494,6 +8631,7 @@ impl InspectedGddV1 {
                     | DocumentCanvasDraft::PathHandle(..)
                     | DocumentCanvasDraft::PathEdit(..)
                     | DocumentCanvasDraft::DrawnLayer(..)
+                    | DocumentCanvasDraft::CircleRadius(..)
             )
         );
         let graph = self.runtime_graph().await?;
@@ -8538,6 +8676,22 @@ impl InspectedGddV1 {
                 .lock()
                 .map_err(|_| GddArchiveError::UnsupportedCanvasDrawingGesture)?
                 .clone();
+        }
+        if let Some(DocumentCanvasDraft::CircleRadius(edit)) = draft {
+            let generator = ids
+                .iter()
+                .find_map(|(node, storage_id)| (*storage_id == edit.storage_id).then_some(*node))
+                .ok_or(GddArchiveError::StaleGraphNode)?;
+            let connector = InputConnector::node(generator, circle::RadiusInput);
+            let initial = NodeInput::value(TaggedValue::Number(edit.initial_radius), false);
+            if interface.input_from_connector(&connector, &[]) != Some(&initial) {
+                return Err(GddArchiveError::StaleGraphNode);
+            }
+            let input = NodeInput::value(TaggedValue::Number(edit.radius), false);
+            interface.set_input(&connector, input.clone(), &[]);
+            if interface.input_from_connector(&connector, &[]) != Some(&input) {
+                return Err(GddArchiveError::IncompleteGraphNodeEdit);
+            }
         }
         let (_, mut detached) = saved_canvas_network(interface.document_network())?;
         if let Some(DocumentCanvasDraft::ArtworkText(node, font, draft_text)) = draft {
@@ -11170,6 +11324,133 @@ impl InspectedGddV1 {
                 })
                 .collect(),
         )
+    }
+
+    fn canvas_circle_radius_target(
+        &self,
+        document: &DocumentMessageHandler,
+        selection: &GddCanvasArtworkHit,
+        pointer: GddCanvasPathPointer,
+    ) -> Result<Option<(RadiusHandle, NodeId, f64)>, GddArchiveError> {
+        use graphite_editor::messages::tool::common_functionality::graph_modification_utils::get_circle_id;
+
+        if !Arc::ptr_eq(&self.snapshot, &selection.snapshot) {
+            return Err(GddArchiveError::StaleGraphNode);
+        }
+        if !pointer.position.is_finite() || pointer.control {
+            return Ok(None);
+        }
+        let Some(selected) = selection.layer_path.last() else {
+            return Ok(None);
+        };
+        let interface = &document.network_interface;
+        let storage = StorageMetadataView::new(interface);
+        let Some(layer) = document
+            .metadata()
+            .all_layers()
+            .find(|layer| storage.storage_node_id(&[], layer.to_node()).as_ref() == Some(selected))
+        else {
+            return Ok(None);
+        };
+        if interface.selected_nodes().layer_locked(layer, interface)
+            || !interface.selected_nodes().layer_visible(layer, interface)
+            || !document
+                .metadata()
+                .transform_to_viewport(layer)
+                .inverse()
+                .is_finite()
+        {
+            return Ok(None);
+        }
+        let Some(generator) = get_circle_id(layer, interface) else {
+            return Ok(None);
+        };
+        let Some((_, SavedGraphicProfile::Circle(radius))) = interface
+            .document_node(&generator, &[])
+            .and_then(checked_saved_graphic_node)
+        else {
+            return Ok(None);
+        };
+        let connector = InputConnector::node(generator, circle::RadiusInput);
+        let Some(NodeInput::Value { exposed: false, .. }) =
+            interface.input_from_connector(&connector, &[])
+        else {
+            return Ok(None);
+        };
+        let mut handle = RadiusHandle::default();
+        handle.handle_actions(layer, document, pointer.position, &mut VecDeque::new());
+        Ok(handle.hovered().then_some((handle, generator, radius)))
+    }
+
+    pub fn canvas_circle_radius_hover_guides(
+        &self,
+        document: &DocumentMessageHandler,
+        selection: &GddCanvasArtworkHit,
+        pointer: GddCanvasPathPointer,
+    ) -> Result<Option<GddCanvasCircleRadiusGuides>, GddArchiveError> {
+        Ok(self
+            .canvas_circle_radius_target(document, selection, pointer)?
+            .and_then(|(handle, _, radius)| {
+                handle
+                    .layer
+                    .map(|layer| GddCanvasCircleRadiusGuides::new(document, layer, radius))
+            }))
+    }
+
+    pub fn start_canvas_circle_radius(
+        &self,
+        document: &DocumentMessageHandler,
+        selection: &GddCanvasArtworkHit,
+        pointer: GddCanvasPathPointer,
+    ) -> Result<Option<GddCanvasCircleRadiusGesture>, GddArchiveError> {
+        let Some((mut handle, generator, radius)) =
+            self.canvas_circle_radius_target(document, selection, pointer)?
+        else {
+            return Ok(None);
+        };
+        handle.update_state(RadiusHandleState::Dragging);
+        let connector = InputConnector::node(generator, circle::RadiusInput);
+        let storage_id = StorageMetadataView::new(&document.network_interface)
+            .storage_node_id(&[], generator)
+            .ok_or(GddArchiveError::UnsupportedCanvasCircleRadius)?;
+        Ok(Some(GddCanvasCircleRadiusGesture {
+            document: detached_canvas_document(document)?,
+            handle,
+            connector,
+            start: pointer.position,
+            edit: GddCanvasCircleRadiusEdit {
+                snapshot: self.snapshot.clone(),
+                storage_id,
+                initial_radius: radius,
+                radius,
+            },
+        }))
+    }
+
+    pub async fn set_canvas_circle_radius_in_copy(
+        &self,
+        edit: &GddCanvasCircleRadiusEdit,
+        budget: GddArchiveBudget,
+    ) -> Result<Self, GddArchiveError> {
+        if !Arc::ptr_eq(&self.snapshot, &edit.snapshot) {
+            return Err(GddArchiveError::StaleGraphNode);
+        }
+        let node = self
+            .graph_nodes()
+            .await?
+            .into_iter()
+            .find(|node| {
+                node.storage_id() == edit.storage_id
+                    && node.circle_radius() == Some(edit.initial_radius)
+            })
+            .ok_or(GddArchiveError::StaleGraphNode)?;
+        self.set_shape_parameter_in_copy(
+            &node,
+            GddShapeParameter::CircleRadius,
+            edit.radius,
+            budget,
+        )
+        .await
     }
 
     fn canvas_path_layer(

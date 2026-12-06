@@ -4,9 +4,10 @@ use editor::Editor;
 use gpui::{App, AppContext as _, Entity, RenderImage, SharedString, Task, Window};
 use graphics_core::evaluate::BasicBrushStyle;
 use graphics_core::formats::gdd::{
-    GddCanvasArtworkTransform, GddCanvasDrawingGesture, GddCanvasDrawingTool, GddCanvasFillEdit,
-    GddCanvasPathAnchor, GddCanvasPathHandle, GddCanvasPathHandleGesture,
-    GddCanvasPathHandleMarker, GddCanvasPathPointer, GddCanvasPathTransformGesture, StorageNodeId,
+    GddCanvasArtworkTransform, GddCanvasCircleRadiusGesture, GddCanvasDrawingGesture,
+    GddCanvasDrawingTool, GddCanvasFillEdit, GddCanvasPathAnchor, GddCanvasPathHandle,
+    GddCanvasPathHandleGesture, GddCanvasPathHandleMarker, GddCanvasPathPointer,
+    GddCanvasPathTransformGesture, StorageNodeId,
 };
 use graphite_core_types::Color;
 use graphite_editor::{
@@ -131,6 +132,7 @@ pub(crate) enum CanvasPathTarget {
     DirectHandle(Arc<GddCanvasPathHandle>),
     Transform(Box<GddCanvasPathTransformGesture>),
     Drawing(Box<GddCanvasDrawingGesture>),
+    CircleRadius(Box<GddCanvasCircleRadiusGesture>),
     Handle {
         point: ManipulatorPointId,
         gesture: Box<GddCanvasPathHandleGesture>,
@@ -143,7 +145,7 @@ impl CanvasPathTarget {
             Self::Anchor(anchor) => Some(ManipulatorPointId::Anchor(anchor.point())),
             Self::DirectHandle(handle) => Some(handle.point()),
             Self::Handle { point, .. } => Some(*point),
-            Self::Transform(_) | Self::Drawing(_) => None,
+            Self::Transform(_) | Self::Drawing(_) | Self::CircleRadius(_) => None,
         }
     }
 
@@ -164,7 +166,8 @@ impl CanvasPathTarget {
                 Self::DirectHandle(_)
                 | Self::Handle { .. }
                 | Self::Transform(_)
-                | Self::Drawing(_) => gpui::Modifiers {
+                | Self::Drawing(_)
+                | Self::CircleRadius(_) => gpui::Modifiers {
                     alt: modifiers.alt,
                     control: modifiers.control,
                     shift: modifiers.shift,
