@@ -160,7 +160,7 @@ use graphite_std::{
     },
     vector_nodes::{
         auto_tangents, fill,
-        generator_nodes::{ellipse, rectangle, regular_polygon},
+        generator_nodes::{circle, ellipse, rectangle, regular_polygon},
         morph, solidify_stroke, spline, stroke,
     },
     vector_types::{
@@ -1461,6 +1461,7 @@ pub enum GddCanvasDrawingTool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GddCanvasShape {
     Polygon,
+    Circle,
     Rectangle,
     Ellipse,
 }
@@ -1469,6 +1470,7 @@ impl GddCanvasShape {
     fn source_type(self) -> ShapeType {
         match self {
             Self::Polygon => ShapeType::Polygon,
+            Self::Circle => ShapeType::Circle,
             Self::Rectangle => ShapeType::Rectangle,
             Self::Ellipse => ShapeType::Ellipse,
         }
@@ -1477,6 +1479,7 @@ impl GddCanvasShape {
     fn input_indices(self) -> &'static [usize] {
         match self {
             Self::Polygon => &[regular_polygon::RadiusInput::INDEX],
+            Self::Circle => &[circle::RadiusInput::INDEX],
             Self::Rectangle => &[rectangle::WidthInput::INDEX, rectangle::HeightInput::INDEX],
             Self::Ellipse => &[ellipse::RadiusXInput::INDEX, ellipse::RadiusYInput::INDEX],
         }
@@ -1485,6 +1488,7 @@ impl GddCanvasShape {
     fn valid_dimension(self, value: f64) -> bool {
         match self {
             Self::Polygon => valid_saved_ellipse_radius(value),
+            Self::Circle => value >= 0. && valid_saved_ellipse_radius(value),
             Self::Rectangle | Self::Ellipse => value.is_finite() && value >= 0.,
         }
     }
@@ -1492,6 +1496,7 @@ impl GddCanvasShape {
     fn matches_template(self, template: &NodeTemplate) -> bool {
         let identifier = match self {
             Self::Polygon => regular_polygon::IDENTIFIER,
+            Self::Circle => circle::IDENTIFIER,
             Self::Rectangle => rectangle::IDENTIFIER,
             Self::Ellipse => ellipse::IDENTIFIER,
         };
@@ -3334,6 +3339,7 @@ pub enum GddGraphLayerPreview {
 #[derive(Clone, Copy)]
 enum SavedGraphicProfile {
     Polygon,
+    Circle,
     Rectangle([f64; 2], GddRectangleCorners),
     ColorValue,
     GradientValue,
@@ -4218,6 +4224,7 @@ impl GddGraphNode {
             (
                 SavedGraphicProfile::Fill,
                 SavedGraphicProfile::Polygon
+                | SavedGraphicProfile::Circle
                 | SavedGraphicProfile::Rectangle(..)
                 | SavedGraphicProfile::Ellipse(_)
                 | SavedGraphicProfile::EllipseList
@@ -20318,6 +20325,19 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
                     .into_iter()
                     .collect(),
                 SavedGraphicProfile::TextOutline,
+            )
+        }
+        DocumentNodeImplementation::ProtoNode(identifier) if identifier == &circle::IDENTIFIER => {
+            let radius = node.input(circle::RadiusInput)?;
+            if !matches!(radius.as_value(), Some(TaggedValue::Number(radius))
+                if valid_saved_ellipse_radius(*radius))
+            {
+                return None;
+            }
+            (
+                resolve_proto_node_type(circle::IDENTIFIER)?,
+                vec![(circle::RadiusInput::INDEX, radius)],
+                SavedGraphicProfile::Circle,
             )
         }
         DocumentNodeImplementation::ProtoNode(identifier)

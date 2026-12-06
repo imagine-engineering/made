@@ -1046,6 +1046,7 @@ pub(crate) struct GraphiteDocumentItem {
     saved_view: SavedViewPanel,
     scene_canvas: Option<SavedSceneCanvas>,
     canvas_working_colors: [graphite_core_types::Color; 2],
+    canvas_shape_mode: GddCanvasShape,
     canvas_render_mode: SavedSceneRenderMode,
     canvas_graph_fade: f64,
     node_catalog: NodeCatalogPanel,
@@ -2922,6 +2923,7 @@ impl GraphiteDocumentItem {
             saved_view: SavedViewPanel::Closed,
             scene_canvas: None,
             canvas_working_colors: graphics_core::formats::gdd::DEFAULT_CANVAS_WORKING_COLORS,
+            canvas_shape_mode: GddCanvasShape::Polygon,
             canvas_render_mode: SavedSceneRenderMode::default(),
             canvas_graph_fade: 80.,
             node_catalog: NodeCatalogPanel::Closed,
@@ -5827,6 +5829,55 @@ impl GraphiteDocumentItem {
             return true;
         }
         false
+    }
+
+    fn render_scene_shape_mode(
+        &self,
+        canvas: &SavedSceneCanvas,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let item = cx.weak_entity();
+        let menu = ContextMenu::build(window, cx, |mut menu, _, _| {
+            for (mode, label) in [
+                (GddCanvasShape::Polygon, "Polygon"),
+                (GddCanvasShape::Circle, "Circle"),
+            ] {
+                let item = item.clone();
+                let instance = canvas.instance.clone();
+                let revision = canvas.revision.clone();
+                menu = menu.toggleable_entry(
+                    label,
+                    self.canvas_shape_mode == mode,
+                    IconPosition::Start,
+                    None,
+                    move |window, cx| {
+                        if let Err(error) = item.update(cx, |item, cx| {
+                            if item.scene_canvas.as_ref().is_some_and(|canvas| {
+                                Arc::ptr_eq(&instance, &canvas.instance)
+                                    && Arc::ptr_eq(&revision, &canvas.revision)
+                            }) && item.activate_scene_shape_tool(mode, window, cx)
+                            {
+                                item.canvas_shape_mode = mode;
+                                cx.notify();
+                            }
+                        }) {
+                            log::debug!(
+                                "Graphite Canvas closed before choosing a Shape mode: {error:#}"
+                            );
+                        }
+                    },
+                );
+            }
+            menu
+        });
+        div()
+            .debug_selector(|| "GRAPHITE-GDD-CANVAS-SHAPE-MODE".into())
+            .child(DropdownMenu::new(
+                "graphite-gdd-canvas-shape-mode",
+                "Shape Mode",
+                menu,
+            ))
     }
 
     fn activate_scene_shape_tool(
@@ -9376,8 +9427,12 @@ impl GraphiteDocumentItem {
         let spline_active = drawing_tool == Some(GddCanvasDrawingTool::Spline);
         let can_edit_vector = self.scene_vector_document(cx).is_some();
         let can_draw_path = !canvas.artboards.is_empty() && can_edit_vector;
-        let polygon_active =
-            drawing_tool == Some(GddCanvasDrawingTool::Shape(GddCanvasShape::Polygon));
+        let generic_shape_active = matches!(
+            drawing_tool,
+            Some(GddCanvasDrawingTool::Shape(
+                GddCanvasShape::Polygon | GddCanvasShape::Circle
+            ))
+        );
         let rectangle_active =
             drawing_tool == Some(GddCanvasDrawingTool::Shape(GddCanvasShape::Rectangle));
         let ellipse_active =
@@ -9760,7 +9815,7 @@ canvas.resize_armed = !canvas.resize_armed;
                             || pen_active
                             || freehand_active
                             || spline_active
-                            || polygon_active
+                            || generic_shape_active
                             || rectangle_active
                             || ellipse_active
                             || (can_draw && canvas.draw_armed))
@@ -10029,9 +10084,18 @@ canvas.resize_armed = !canvas.resize_armed;
                             .on_click(cx.listener(|item, _, window, cx| {
                                 item.activate_scene_select_tool(window, cx);
                             }))))
-                        .when(can_draw_path || polygon_active || rectangle_active || ellipse_active, |controls| {
+                        .when(can_draw_path || generic_shape_active, |controls| {
+                            controls
+                                .child(div().occlude().debug_selector(|| "GRAPHITE-GDD-CANVAS-SHAPE-TOOL".into())
+                                    .child(Button::new("graphite-gdd-canvas-shape-tool", "Shape")
+                                        .toggle_state(generic_shape_active)
+                                        .on_click(cx.listener(|item, _, window, cx| {
+                                            item.activate_scene_shape_tool(item.canvas_shape_mode, window, cx);
+                                        }))))
+                                .child(self.render_scene_shape_mode(canvas, window, cx))
+                        })
+                        .when(can_draw_path || rectangle_active || ellipse_active, |controls| {
                             controls.children([
-                                (GddCanvasShape::Polygon, "graphite-gdd-canvas-polygon-tool", "GRAPHITE-GDD-CANVAS-POLYGON-TOOL", "Polygon", polygon_active),
                                 (GddCanvasShape::Rectangle, "graphite-gdd-canvas-rectangle-tool", "GRAPHITE-GDD-CANVAS-RECTANGLE-TOOL", "Rectangle", rectangle_active),
                                 (GddCanvasShape::Ellipse, "graphite-gdd-canvas-ellipse-tool", "GRAPHITE-GDD-CANVAS-ELLIPSE-TOOL", "Ellipse", ellipse_active),
                             ].map(|(shape, id, selector, label, active)| {
@@ -18646,6 +18710,7 @@ impl Item for GraphiteDocumentItem {
             item.embed_legacy_document = self.embed_legacy_document;
             item.canvas_render_mode = self.canvas_render_mode.clone();
             item.canvas_graph_fade = self.canvas_graph_fade;
+            item.canvas_shape_mode = self.canvas_shape_mode;
             item
         })))
     }
@@ -18776,7 +18841,7 @@ impl Render for GraphiteDocumentItem {
             .on_action(
                 cx.listener(|item, _: &ActivateCanvasShapeTool, window, cx| {
                     if item.focus_handle.is_focused(window)
-                        && item.activate_scene_shape_tool(GddCanvasShape::Polygon, window, cx)
+                        && item.activate_scene_shape_tool(item.canvas_shape_mode, window, cx)
                     {
                         cx.stop_propagation();
                     } else {
@@ -37931,6 +37996,14 @@ mod tests {
 
     #[gpui::test]
     #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_shape_003_2_workspace_draws_and_reopens_an_editable_circle(
+        cx: &mut TestAppContext,
+    ) {
+        check_workspace_draws_editable_shape(cx, GddCanvasShape::Circle).await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
     async fn at_gra_shape_001_2_workspace_draws_and_reopens_an_editable_polygon(
         cx: &mut TestAppContext,
     ) {
@@ -37959,14 +38032,19 @@ mod tests {
         use graphite_editor::messages::{
             portfolio::document::utility_types::network_interface::storage_metadata::StorageMetadataView,
             tool::common_functionality::graph_modification_utils::{
-                get_ellipse_id, get_fill_color, get_polygon_id, get_rectangle_id, get_stroke_color,
+                get_circle_id, get_ellipse_id, get_fill_color, get_polygon_id, get_rectangle_id,
+                get_stroke_color,
             },
         };
         use graphite_graph_craft::document::{NodeInput, value::TaggedValue};
-        use graphite_std::vector_nodes::generator_nodes::{ellipse, rectangle, regular_polygon};
+        use graphite_std::vector_nodes::generator_nodes::{
+            circle, ellipse, rectangle, regular_polygon,
+        };
 
         let (key, selector) = match shape {
-            GddCanvasShape::Polygon => ("y", "GRAPHITE-GDD-CANVAS-POLYGON-TOOL"),
+            GddCanvasShape::Polygon | GddCanvasShape::Circle => {
+                ("y", "GRAPHITE-GDD-CANVAS-SHAPE-TOOL")
+            }
             GddCanvasShape::Rectangle => ("m", "GRAPHITE-GDD-CANVAS-RECTANGLE-TOOL"),
             GddCanvasShape::Ellipse => ("e", "GRAPHITE-GDD-CANVAS-ELLIPSE-TOOL"),
         };
@@ -38053,6 +38131,24 @@ mod tests {
             });
         };
         click(window, "GRAPHITE-GDD-CANVAS-SELECT-TOOL");
+        if shape == GddCanvasShape::Circle {
+            click(window, "GRAPHITE-GDD-CANVAS-SHAPE-MODE");
+            click(window, "MENU_ITEM-Circle");
+            window.simulate_keystrokes("m");
+            paint(window);
+            item.read_with(window, |item, _| {
+                let tool = item
+                    .scene_canvas
+                    .as_ref()
+                    .and_then(|canvas| canvas.path_tool.as_ref())
+                    .expect("Rectangle shortcut mode");
+                assert_eq!(
+                    tool.drawing_tool,
+                    Some(GddCanvasDrawingTool::Shape(GddCanvasShape::Rectangle))
+                );
+                assert_eq!(item.canvas_shape_mode, GddCanvasShape::Circle);
+            });
+        }
         window.simulate_keystrokes(key);
         paint(window);
         assert!(window.debug_bounds(selector).is_some());
@@ -38115,7 +38211,12 @@ mod tests {
         draft(window);
         release(window, finish);
 
-        let midpoint = start.midpoint(finish);
+        let midpoint = if shape == GddCanvasShape::Circle {
+            let delta = finish - start;
+            start + delta.signum() * delta.abs().max_element() / 2.
+        } else {
+            start.midpoint(finish)
+        };
         let inspect = |archive: &InspectedGddV1, document: &DocumentMessageHandler| {
             let hit = archive
                 .hit_test_canvas_artwork(document, midpoint)
@@ -38134,6 +38235,10 @@ mod tests {
             assert_eq!(get_fill_color(layer, interface), Some(Color::WHITE));
             assert_eq!(get_stroke_color(layer, interface), Some(Some(Color::BLACK)));
             let (generator, sizing) = match shape {
+                GddCanvasShape::Circle => (
+                    get_circle_id(layer, interface),
+                    vec![(circle::RadiusInput::INDEX, 18.5)],
+                ),
                 GddCanvasShape::Polygon => (
                     get_polygon_id(layer, interface),
                     vec![(regular_polygon::RadiusInput::INDEX, 10.5)],
