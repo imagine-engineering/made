@@ -160,7 +160,7 @@ use graphite_std::{
     },
     vector_nodes::{
         auto_tangents, fill,
-        generator_nodes::{circle, ellipse, rectangle, regular_polygon},
+        generator_nodes::{circle, ellipse, rectangle, regular_polygon, star},
         morph, solidify_stroke, spline, stroke,
     },
     vector_types::{
@@ -1461,6 +1461,7 @@ pub enum GddCanvasDrawingTool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GddCanvasShape {
     Polygon,
+    Star,
     Circle,
     Rectangle,
     Ellipse,
@@ -1470,6 +1471,7 @@ impl GddCanvasShape {
     fn source_type(self) -> ShapeType {
         match self {
             Self::Polygon => ShapeType::Polygon,
+            Self::Star => ShapeType::Star,
             Self::Circle => ShapeType::Circle,
             Self::Rectangle => ShapeType::Rectangle,
             Self::Ellipse => ShapeType::Ellipse,
@@ -1479,6 +1481,7 @@ impl GddCanvasShape {
     fn input_indices(self) -> &'static [usize] {
         match self {
             Self::Polygon => &[regular_polygon::RadiusInput::INDEX],
+            Self::Star => &[star::Radius1Input::INDEX, star::Radius2Input::INDEX],
             Self::Circle => &[circle::RadiusInput::INDEX],
             Self::Rectangle => &[rectangle::WidthInput::INDEX, rectangle::HeightInput::INDEX],
             Self::Ellipse => &[ellipse::RadiusXInput::INDEX, ellipse::RadiusYInput::INDEX],
@@ -1487,7 +1490,7 @@ impl GddCanvasShape {
 
     fn valid_dimension(self, value: f64) -> bool {
         match self {
-            Self::Polygon => valid_saved_ellipse_radius(value),
+            Self::Polygon | Self::Star => valid_saved_ellipse_radius(value),
             Self::Circle => value >= 0. && valid_saved_ellipse_radius(value),
             Self::Rectangle | Self::Ellipse => value.is_finite() && value >= 0.,
         }
@@ -1496,6 +1499,7 @@ impl GddCanvasShape {
     fn matches_template(self, template: &NodeTemplate) -> bool {
         let identifier = match self {
             Self::Polygon => regular_polygon::IDENTIFIER,
+            Self::Star => star::IDENTIFIER,
             Self::Circle => circle::IDENTIFIER,
             Self::Rectangle => rectangle::IDENTIFIER,
             Self::Ellipse => ellipse::IDENTIFIER,
@@ -1726,22 +1730,24 @@ impl GddCanvasDrawingGesture {
                 if self.source.is_none()
                     && self.layer.is_some_and(|(active, _)| active == layer) =>
             {
-                if matches!(
-                    self.tool,
-                    SourceCanvasDrawingTool::Shape(GddCanvasShape::Polygon, _)
-                ) && let GraphOperationMessage::TransformSet { transform, .. } = &operation
+                if let SourceCanvasDrawingTool::Shape(
+                    shape @ (GddCanvasShape::Polygon | GddCanvasShape::Star),
+                    _,
+                ) = &self.tool
+                    && let GraphOperationMessage::TransformSet { transform, .. } = &operation
                     && (!transform.is_finite() || transform.matrix2.determinant() == 0.)
                 {
-                    // The pinned Polygon tool emits a zero radius when one drag dimension vanishes.
-                    // Its aspect ratio can be nonfinite until the pointer moves away from that axis.
+                    // These source shapes emit a zero radius and a nonfinite aspect ratio
+                    // when one drag dimension vanishes.
                     if let Some((_, generator)) = self.layer
-                        && self
+                        && let Some(node) = self
                             .document
                             .network_interface
                             .document_node(&generator, &[])
-                            .and_then(|node| node.input(regular_polygon::RadiusInput))
-                            .and_then(NodeInput::as_value)
-                            == Some(&TaggedValue::Number(0.))
+                        && shape.input_indices().iter().all(|&index| {
+                            node.inputs.get(index).and_then(NodeInput::as_value)
+                                == Some(&TaggedValue::Number(0.))
+                        })
                     {
                         return Ok(());
                     }
@@ -3339,6 +3345,7 @@ pub enum GddGraphLayerPreview {
 #[derive(Clone, Copy)]
 enum SavedGraphicProfile {
     Polygon,
+    Star,
     Circle,
     Rectangle([f64; 2], GddRectangleCorners),
     ColorValue,
@@ -4224,6 +4231,7 @@ impl GddGraphNode {
             (
                 SavedGraphicProfile::Fill,
                 SavedGraphicProfile::Polygon
+                | SavedGraphicProfile::Star
                 | SavedGraphicProfile::Circle
                 | SavedGraphicProfile::Rectangle(..)
                 | SavedGraphicProfile::Ellipse(_)
@@ -20338,6 +20346,28 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
                 resolve_proto_node_type(circle::IDENTIFIER)?,
                 vec![(circle::RadiusInput::INDEX, radius)],
                 SavedGraphicProfile::Circle,
+            )
+        }
+        DocumentNodeImplementation::ProtoNode(identifier) if identifier == &star::IDENTIFIER => {
+            let sides = node.input(star::SidesInput)?;
+            let outer_radius = node.input(star::Radius1Input)?;
+            let inner_radius = node.input(star::Radius2Input)?;
+            if !matches!(sides.as_value(), Some(TaggedValue::Integer(sides))
+                if (2..=(MAX_PREVIEW_VALUES / 2) as i64).contains(sides))
+                || ![outer_radius, inner_radius].into_iter().all(|input| {
+                    matches!(input.as_value(), Some(TaggedValue::Number(radius)) if valid_saved_ellipse_radius(*radius))
+                })
+            {
+                return None;
+            }
+            (
+                resolve_proto_node_type(star::IDENTIFIER)?,
+                vec![
+                    (star::SidesInput::INDEX, sides),
+                    (star::Radius1Input::INDEX, outer_radius),
+                    (star::Radius2Input::INDEX, inner_radius),
+                ],
+                SavedGraphicProfile::Star,
             )
         }
         DocumentNodeImplementation::ProtoNode(identifier)

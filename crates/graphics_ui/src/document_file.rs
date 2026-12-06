@@ -5841,6 +5841,7 @@ impl GraphiteDocumentItem {
         let menu = ContextMenu::build(window, cx, |mut menu, _, _| {
             for (mode, label) in [
                 (GddCanvasShape::Polygon, "Polygon"),
+                (GddCanvasShape::Star, "Star"),
                 (GddCanvasShape::Circle, "Circle"),
             ] {
                 let item = item.clone();
@@ -9430,7 +9431,7 @@ impl GraphiteDocumentItem {
         let generic_shape_active = matches!(
             drawing_tool,
             Some(GddCanvasDrawingTool::Shape(
-                GddCanvasShape::Polygon | GddCanvasShape::Circle
+                GddCanvasShape::Polygon | GddCanvasShape::Star | GddCanvasShape::Circle
             ))
         );
         let rectangle_active =
@@ -37996,6 +37997,14 @@ mod tests {
 
     #[gpui::test]
     #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_shape_002_2_workspace_draws_and_reopens_an_editable_star(
+        cx: &mut TestAppContext,
+    ) {
+        check_workspace_draws_editable_shape(cx, GddCanvasShape::Star).await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
     async fn at_gra_shape_003_2_workspace_draws_and_reopens_an_editable_circle(
         cx: &mut TestAppContext,
     ) {
@@ -38033,16 +38042,16 @@ mod tests {
             portfolio::document::utility_types::network_interface::storage_metadata::StorageMetadataView,
             tool::common_functionality::graph_modification_utils::{
                 get_circle_id, get_ellipse_id, get_fill_color, get_polygon_id, get_rectangle_id,
-                get_stroke_color,
+                get_star_id, get_stroke_color,
             },
         };
         use graphite_graph_craft::document::{NodeInput, value::TaggedValue};
         use graphite_std::vector_nodes::generator_nodes::{
-            circle, ellipse, rectangle, regular_polygon,
+            circle, ellipse, rectangle, regular_polygon, star,
         };
 
         let (key, selector) = match shape {
-            GddCanvasShape::Polygon | GddCanvasShape::Circle => {
+            GddCanvasShape::Polygon | GddCanvasShape::Star | GddCanvasShape::Circle => {
                 ("y", "GRAPHITE-GDD-CANVAS-SHAPE-TOOL")
             }
             GddCanvasShape::Rectangle => ("m", "GRAPHITE-GDD-CANVAS-RECTANGLE-TOOL"),
@@ -38131,9 +38140,14 @@ mod tests {
             });
         };
         click(window, "GRAPHITE-GDD-CANVAS-SELECT-TOOL");
-        if shape == GddCanvasShape::Circle {
+        let menu_item = match shape {
+            GddCanvasShape::Star => Some("MENU_ITEM-Star"),
+            GddCanvasShape::Circle => Some("MENU_ITEM-Circle"),
+            _ => None,
+        };
+        if let Some(menu_item) = menu_item {
             click(window, "GRAPHITE-GDD-CANVAS-SHAPE-MODE");
-            click(window, "MENU_ITEM-Circle");
+            click(window, menu_item);
             window.simulate_keystrokes("m");
             paint(window);
             item.read_with(window, |item, _| {
@@ -38146,7 +38160,7 @@ mod tests {
                     tool.drawing_tool,
                     Some(GddCanvasDrawingTool::Shape(GddCanvasShape::Rectangle))
                 );
-                assert_eq!(item.canvas_shape_mode, GddCanvasShape::Circle);
+                assert_eq!(item.canvas_shape_mode, shape);
             });
         }
         window.simulate_keystrokes(key);
@@ -38235,6 +38249,13 @@ mod tests {
             assert_eq!(get_fill_color(layer, interface), Some(Color::WHITE));
             assert_eq!(get_stroke_color(layer, interface), Some(Some(Color::BLACK)));
             let (generator, sizing) = match shape {
+                GddCanvasShape::Star => (
+                    get_star_id(layer, interface),
+                    vec![
+                        (star::Radius1Input::INDEX, 10.5),
+                        (star::Radius2Input::INDEX, 5.25),
+                    ],
+                ),
                 GddCanvasShape::Circle => (
                     get_circle_id(layer, interface),
                     vec![(circle::RadiusInput::INDEX, 18.5)],
@@ -38277,19 +38298,23 @@ mod tests {
                     *value
                 })
                 .collect();
-            if shape == GddCanvasShape::Polygon {
+            let vertices = match shape {
+                GddCanvasShape::Polygon => Some((regular_polygon::SidesInput::INDEX, 5)),
+                GddCanvasShape::Star => Some((star::SidesInput::INDEX, 10)),
+                _ => None,
+            };
+            if let Some((sides_index, vertices)) = vertices {
                 assert_eq!(
-                    node.input(regular_polygon::SidesInput)
-                        .and_then(NodeInput::as_value),
+                    node.inputs.get(sides_index).and_then(NodeInput::as_value),
                     Some(&TaggedValue::Integer(5)),
                 );
                 let vector = document
                     .metadata()
                     .layer_vector_data
                     .get(&layer)
-                    .expect("evaluated polygon");
-                assert_eq!(vector.point_domain.ids().len(), 5);
-                assert_eq!(vector.segment_domain.ids().len(), 5);
+                    .expect("evaluated shape");
+                assert_eq!(vector.point_domain.ids().len(), vertices);
+                assert_eq!(vector.segment_domain.ids().len(), vertices);
                 let matrix = document.metadata().transform_to_viewport(layer).matrix2;
                 let aspect = matrix.x_axis.length() / matrix.y_axis.length();
                 assert!(
