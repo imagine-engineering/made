@@ -73,10 +73,12 @@ use graphite_editor::{
         },
         tool::{
             common_functionality::{
-                pivot::PivotGizmo, shape_editor::ShapeState, stroke_options::StrokeOptionsUpdate,
+                graph_modification_utils::get_fill_color, pivot::PivotGizmo,
+                shape_editor::ShapeState, stroke_options::StrokeOptionsUpdate,
                 utility_functions::closest_open_path_endpoint,
             },
             tool_messages::{
+                fill_tool::{FillTool, FillToolMessage},
                 freehand_tool::{FreehandOptionsUpdate, FreehandTool, FreehandToolMessage},
                 path_tool::{PathOptionsUpdate, PathOverlayMode, PathTool},
                 pen_tool::PenTool,
@@ -360,6 +362,10 @@ pub enum GddArchiveError {
     UnsupportedCanvasPathInsertion,
     #[error("Draw inside an editable Artboard or at an open endpoint on the selected Path.")]
     UnsupportedCanvasDrawingGesture,
+    #[error("Fill requires editable vector artwork.")]
+    UnsupportedCanvasFill,
+    #[error("The vector layer is locked.")]
+    LockedCanvasFill,
     #[error("Enter a valid nonnegative stroke weight.")]
     InvalidDrawingStrokeWeight,
     #[error("The source Graphite Path tool could not initialize its native environment.")]
@@ -731,6 +737,12 @@ impl GddCanvasArtworkHit {
             && node.network_path.is_empty()
             && self.layer_path.last() == Some(&node.storage_id)
     }
+}
+
+pub struct GddCanvasFillEdit {
+    snapshot: Arc<()>,
+    layer: StorageNodeId,
+    color: Color,
 }
 
 pub struct GddCanvasPathAnchor {
@@ -7333,6 +7345,87 @@ impl InspectedGddV1 {
         self.canvas_artwork_hit_for_layer(document, layer)
     }
 
+    pub fn prepare_canvas_fill(
+        &self,
+        source: &DocumentMessageHandler,
+        (viewport_size, viewport_scale): (DVec2, f64),
+        pointer: GddCanvasPathPointer,
+    ) -> Result<Option<GddCanvasFillEdit>, GddArchiveError> {
+        if !pointer.position.is_finite()
+            || !viewport_size.is_finite()
+            || viewport_size.min_element() <= 0.
+            || !viewport_scale.is_finite()
+            || viewport_scale <= 0.
+        {
+            return Err(GddArchiveError::GraphLayerPreviewBudget);
+        }
+        let mut document = detached_canvas_path_document(source)?;
+        let mut input = InputPreprocessorMessageHandler::default();
+        input.mouse.position = pointer.position;
+        let mut viewport = ViewportMessageHandler::default();
+        viewport.process_message(
+            ViewportMessage::Update {
+                x: 0.,
+                y: 0.,
+                width: viewport_size.x,
+                height: viewport_size.y,
+                scale: viewport_scale,
+            },
+            &mut VecDeque::new(),
+            (),
+        );
+        let message = if pointer.shift {
+            FillToolMessage::FillSecondaryColor
+        } else {
+            FillToolMessage::FillPrimaryColor
+        };
+        let responses = dispatch_source_canvas_tool(
+            &mut FillTool::default(),
+            &mut document,
+            &input,
+            &mut ShapeState::default(),
+            &viewport,
+            ToolMessage::Fill(message),
+        )?;
+        let mut operations = responses.into_iter().filter_map(|response| match response {
+            Message::Portfolio(PortfolioMessage::Document(DocumentMessage::GraphOperation(
+                operation,
+            ))) => Some(operation),
+            _ => None,
+        });
+        let Some(operation) = operations.next() else {
+            return Ok(None);
+        };
+        let GraphOperationMessage::FillColorSet {
+            layer,
+            color: Some(color),
+        } = operation
+        else {
+            return Err(GddArchiveError::UnsupportedCanvasFill);
+        };
+        let interface = &document.network_interface;
+        if operations.next().is_some()
+            || layer == LayerNodeIdentifier::ROOT_PARENT
+            || interface.is_artboard(&layer.to_node(), &[])
+        {
+            return Err(GddArchiveError::UnsupportedCanvasFill);
+        }
+        if interface.selected_nodes().layer_locked(layer, interface) {
+            return Err(GddArchiveError::LockedCanvasFill);
+        }
+        if get_fill_color(layer, interface) == Some(color) {
+            return Ok(None);
+        }
+        let layer = StorageMetadataView::new(interface)
+            .storage_node_id(&[], layer.to_node())
+            .ok_or(GddArchiveError::StaleGraphNode)?;
+        Ok(Some(GddCanvasFillEdit {
+            snapshot: self.snapshot.clone(),
+            layer,
+            color,
+        }))
+    }
+
     pub fn restore_canvas_artwork_selection(
         &self,
         document: &DocumentMessageHandler,
@@ -10373,6 +10466,49 @@ impl InspectedGddV1 {
             budget,
         )
         .await
+    }
+
+    pub async fn fill_canvas_layer_in_copy(
+        &self,
+        edit: &GddCanvasFillEdit,
+        budget: GddArchiveBudget,
+    ) -> Result<Self, GddArchiveError> {
+        if !Arc::ptr_eq(&self.snapshot, &edit.snapshot) {
+            return Err(GddArchiveError::StaleGraphNode);
+        }
+        let mut document = self.canvas_snapping_defaults();
+        document.network_interface = self.runtime_graph().await?.into_interface()?;
+        load_root_layer_structure(&mut document.network_interface)?;
+        let (copy, _) = self
+            .finish_root_layer_edit(
+                &mut document,
+                |document| {
+                    let interface = &mut document.network_interface;
+                    let storage = StorageMetadataView::new(interface);
+                    let layer = interface
+                        .document_metadata()
+                        .all_layers()
+                        .find(|layer| {
+                            storage.storage_node_id(&[], layer.to_node()) == Some(edit.layer)
+                        })
+                        .ok_or(GddArchiveError::StaleGraphNode)?;
+                    if interface.selected_nodes().layer_locked(layer, interface) {
+                        return Err(GddArchiveError::LockedCanvasFill);
+                    }
+                    let mut responses = VecDeque::new();
+                    let mut context =
+                        ModifyInputsContext::new_with_layer(layer, interface, &mut responses)
+                            .ok_or(GddArchiveError::UnsupportedCanvasFill)?;
+                    context.fill_color_set(Some(edit.color));
+                    if get_fill_color(layer, interface) != Some(edit.color) {
+                        return Err(GddArchiveError::IncompleteGraphNodeEdit);
+                    }
+                    Ok(())
+                },
+                budget,
+            )
+            .await?;
+        Ok(copy)
     }
 
     pub async fn create_canvas_drawn_path_in_copy(

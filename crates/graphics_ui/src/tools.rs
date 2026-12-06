@@ -4,7 +4,7 @@ use editor::Editor;
 use gpui::{App, AppContext as _, Entity, RenderImage, SharedString, Task, Window};
 use graphics_core::evaluate::BasicBrushStyle;
 use graphics_core::formats::gdd::{
-    GddCanvasPathAnchor, GddCanvasPathDrawingGesture, GddCanvasPathDrawingTool,
+    GddCanvasFillEdit, GddCanvasPathAnchor, GddCanvasPathDrawingGesture, GddCanvasPathDrawingTool,
     GddCanvasPathHandle, GddCanvasPathHandleGesture, GddCanvasPathHandleMarker,
     GddCanvasPathPointer, GddCanvasPathTransformGesture, StorageNodeId,
 };
@@ -20,6 +20,11 @@ use graphite_std::{
     vector::misc::ManipulatorPointId,
 };
 use settings::SettingsStore;
+
+pub(crate) struct CanvasFillPress {
+    pub edit: GddCanvasFillEdit,
+    pub pane: gpui::Bounds<gpui::Pixels>,
+}
 
 pub(crate) struct CanvasPathTool {
     pub drawing_tool: Option<GddCanvasPathDrawingTool>,
