@@ -80,6 +80,7 @@ use graphite_editor::{
                 freehand_tool::{FreehandOptionsUpdate, FreehandTool, FreehandToolMessage},
                 path_tool::{PathOptionsUpdate, PathOverlayMode, PathTool},
                 pen_tool::PenTool,
+                spline_tool::{SplineTool, SplineToolMessage},
             },
             transform_layer::{
                 TransformLayerMessage, TransformLayerMessageHandler,
@@ -992,6 +993,7 @@ pub struct GddCanvasDrawnPathLayer {
 pub enum GddCanvasPathDrawingTool {
     Pen,
     Freehand,
+    Spline,
 }
 
 pub const MAX_FREEHAND_STROKE_WEIGHT: f64 = (1_u64 << f64::MANTISSA_DIGITS) as f64;
@@ -999,6 +1001,7 @@ pub const MAX_FREEHAND_STROKE_WEIGHT: f64 = (1_u64 << f64::MANTISSA_DIGITS) as f
 enum SourcePathDrawingTool {
     Pen(Box<PenTool>),
     Freehand(Box<FreehandTool>),
+    Spline(Box<SplineTool>),
 }
 
 struct DrawingSourcePath {
@@ -1015,6 +1018,8 @@ pub struct GddCanvasPathDrawingGesture {
     layer: Option<(LayerNodeIdentifier, NodeId)>,
     inserted_points: BTreeSet<PointId>,
     inserted_segments: BTreeSet<SegmentId>,
+    aborted: bool,
+    last_removed_spline_point: Option<PointId>,
     document: Box<DocumentMessageHandler>,
     input: InputPreprocessorMessageHandler,
     viewport: ViewportMessageHandler,
@@ -1071,8 +1076,23 @@ impl GddCanvasPathDrawingGesture {
                             message,
                         )?);
                     }
+                    (SourcePathDrawingTool::Spline(tool), message @ ToolMessage::Spline(_)) => {
+                        pending.extend(dispatch_source_canvas_tool(
+                            tool.as_mut(),
+                            &mut self.document,
+                            &self.input,
+                            &mut self.shape,
+                            &self.viewport,
+                            message,
+                        )?);
+                    }
                     _ => {}
                 },
+                Message::Portfolio(PortfolioMessage::Document(
+                    DocumentMessage::AbortTransaction,
+                )) => {
+                    self.aborted = true;
+                }
                 Message::Portfolio(PortfolioMessage::Document(
                     DocumentMessage::GraphOperation(operation),
                 )) => {
@@ -1172,6 +1192,7 @@ impl GddCanvasPathDrawingGesture {
         parent: LayerNodeIdentifier,
         insert_index: usize,
     ) -> Result<(), GddArchiveError> {
+        let spline = self.is_spline();
         let interface = &mut self.document.network_interface;
         let metadata = interface.document_metadata();
         if parent == LayerNodeIdentifier::ROOT_PARENT
@@ -1181,36 +1202,52 @@ impl GddCanvasPathDrawingGesture {
             })
             || matches!(id, NodeId(0) | NodeId(u64::MAX))
             || interface.document_node(&id, &[]).is_some()
-            || nodes.len() != 1
             || insert_index != 0
         {
             return Err(GddArchiveError::UnsupportedCanvasDrawingGesture);
         }
-        let Some((NodeId(0), mut template)) = nodes.pop() else {
+        let path_template = if spline { NodeId(1) } else { NodeId(0) };
+        if nodes.len() != 1 + usize::from(spline) || !nodes.iter().all(|(local_id, template)| {
+            if spline && *local_id == NodeId(0) {
+                return template.implementation == NodeTemplateImplementation::ProtoNode(spline::IDENTIFIER)
+                    && template.inputs.as_slice() == [NodeInput::node(path_template, 0)];
+            }
+            *local_id == path_template && matches!(&template.implementation,
+                NodeTemplateImplementation::Network(network) if network.reference.as_deref() == Some("Path"))
+        }) {
             return Err(GddArchiveError::UnsupportedCanvasDrawingGesture);
-        };
+        }
         let parent_transform = metadata.transform_to_viewport(parent);
         if !parent_transform.is_finite() || parent_transform.matrix2.determinant() == 0. {
             return Err(GddArchiveError::InvalidPathAnchorGeometry);
         }
-        let path = NodeId::new();
-        if path == id || interface.document_node(&path, &[]).is_some() {
-            return Err(GddArchiveError::GraphNodeIdentityCollision);
+        let mut ids = HashMap::new();
+        let mut allocated = BTreeSet::from([id]);
+        for (local_id, template) in &mut nodes {
+            let new_id = NodeId::new();
+            if matches!(new_id, NodeId(0) | NodeId(u64::MAX))
+                || !allocated.insert(new_id)
+                || interface.document_node(&new_id, &[]).is_some()
+                || ids.insert(*local_id, new_id).is_some()
+            {
+                return Err(GddArchiveError::GraphNodeIdentityCollision);
+            }
+            template.normalize_stored_types();
         }
+        let (Some(&content), Some(&path)) = (ids.get(&NodeId(0)), ids.get(&path_template)) else {
+            return Err(GddArchiveError::UnsupportedCanvasDrawingGesture);
+        };
         let mut responses = VecDeque::new();
         let layer = ModifyInputsContext::new(interface, &mut responses).create_layer(id);
-        template.normalize_stored_types();
-        if interface.insert_node(path, template, &[]).is_some() {
-            return Err(GddArchiveError::GraphNodeIdentityCollision);
-        }
+        interface.insert_node_group(nodes, ids, &[]);
         interface.set_input(
             &InputConnector::layer_secondary_input(id),
-            NodeInput::node(path, 0),
+            NodeInput::node(content, 0),
             &[],
         );
         move_source_layer(interface, layer, parent, insert_index)?;
 
-        // The pinned Pen reads the evaluated transform and Path input before another render can run.
+        // The source drawing tools read the evaluated transform and Path input before another render can run.
         let metadata = interface.document_metadata();
         let mut footprints = metadata.upstream_footprints.clone();
         footprints.insert(
@@ -1297,6 +1334,19 @@ impl GddCanvasPathDrawingGesture {
                                 source.original_segments.contains(&handle.segment)
                             })
                     }) => {}
+            // Spline carries the previous preview point through DragStop into the next PointerMove.
+            VectorModificationType::RemovePoint { id }
+                if self.is_spline() && self.last_removed_spline_point == Some(id) =>
+            {
+                return Ok(());
+            }
+            VectorModificationType::RemovePoint { id }
+                if self.is_spline() && self.inserted_points.remove(&id) =>
+            {
+                self.last_removed_spline_point = Some(id);
+            }
+            VectorModificationType::RemoveSegment { id }
+                if self.is_spline() && self.inserted_segments.remove(&id) => {}
             _ => return Err(GddArchiveError::UnsupportedCanvasDrawingGesture),
         }
         self.document
@@ -1305,8 +1355,12 @@ impl GddCanvasPathDrawingGesture {
         Ok(())
     }
 
-    pub fn is_pen(&self) -> bool {
-        matches!(self.tool, SourcePathDrawingTool::Pen(_))
+    pub fn awaits_confirmation(&self) -> bool {
+        !matches!(self.tool, SourcePathDrawingTool::Freehand(_))
+    }
+
+    pub fn is_spline(&self) -> bool {
+        matches!(self.tool, SourcePathDrawingTool::Spline(_))
     }
 
     pub fn press(&mut self, pointer: GddCanvasPathPointer) -> Result<(), GddArchiveError> {
@@ -1319,6 +1373,9 @@ impl GddCanvasPathDrawingGesture {
                     append_to_selected: Key::Shift,
                 })
             }
+            SourcePathDrawingTool::Spline(_) => ToolMessage::Spline(SplineToolMessage::DragStart {
+                append_to_selected: Key::Shift,
+            }),
         };
         self.dispatch(message, pointer)
     }
@@ -1335,6 +1392,7 @@ impl GddCanvasPathDrawingGesture {
             SourcePathDrawingTool::Freehand(_) => {
                 ToolMessage::Freehand(FreehandToolMessage::PointerMove)
             }
+            SourcePathDrawingTool::Spline(_) => ToolMessage::Spline(SplineToolMessage::PointerMove),
         };
         self.dispatch(message, pointer)
     }
@@ -1345,6 +1403,7 @@ impl GddCanvasPathDrawingGesture {
             SourcePathDrawingTool::Freehand(_) => {
                 ToolMessage::Freehand(FreehandToolMessage::DragStop)
             }
+            SourcePathDrawingTool::Spline(_) => ToolMessage::Spline(SplineToolMessage::DragStop),
         };
         self.dispatch(message, pointer)
     }
@@ -1353,16 +1412,20 @@ impl GddCanvasPathDrawingGesture {
         mut self,
         pointer: GddCanvasPathPointer,
     ) -> Result<Option<GddCanvasPathDrawingEdit>, GddArchiveError> {
-        if self.is_pen() {
-            self.dispatch(ToolMessage::Pen(PenToolMessage::Confirm), pointer)?;
-        } else {
-            self.release(pointer)?;
+        match self.tool {
+            SourcePathDrawingTool::Pen(_) => {
+                self.dispatch(ToolMessage::Pen(PenToolMessage::Confirm), pointer)?
+            }
+            SourcePathDrawingTool::Spline(_) => {
+                self.dispatch(ToolMessage::Spline(SplineToolMessage::Confirm), pointer)?
+            }
+            SourcePathDrawingTool::Freehand(_) => self.release(pointer)?,
         }
         self.edit()
     }
 
     pub fn edit(&self) -> Result<Option<GddCanvasPathDrawingEdit>, GddArchiveError> {
-        if self.inserted_points.is_empty() || self.inserted_segments.is_empty() {
+        if self.aborted || self.inserted_points.is_empty() || self.inserted_segments.is_empty() {
             return Ok(None);
         }
         if let Some(source) = &self.source {
@@ -8134,6 +8197,9 @@ impl InspectedGddV1 {
                         std::iter::once(layer),
                     )
                     .map(|(_, point, _)| point),
+                    GddCanvasPathDrawingTool::Spline => {
+                        return None;
+                    }
                 };
                 if endpoint.is_none()
                     && !(tool == GddCanvasPathDrawingTool::Freehand && pointer.shift)
@@ -8177,6 +8243,9 @@ impl InspectedGddV1 {
             Some((layer, path, source)) => (Some((layer, path)), Some(source)),
             None => (None, None),
         };
+        let weight = (tool == GddCanvasPathDrawingTool::Freehand)
+            .then_some(freehand_weight)
+            .flatten();
         let (tool, working_color) = match tool {
             GddCanvasPathDrawingTool::Pen => (
                 SourcePathDrawingTool::Pen(Box::default()),
@@ -8186,6 +8255,10 @@ impl InspectedGddV1 {
                 SourcePathDrawingTool::Freehand(Box::default()),
                 ToolMessage::Freehand(FreehandToolMessage::WorkingColorChanged),
             ),
+            GddCanvasPathDrawingTool::Spline => (
+                SourcePathDrawingTool::Spline(Box::default()),
+                ToolMessage::Spline(SplineToolMessage::WorkingColorChanged),
+            ),
         };
         let mut gesture = GddCanvasPathDrawingGesture {
             snapshot: self.snapshot.clone(),
@@ -8193,15 +8266,15 @@ impl InspectedGddV1 {
             layer,
             inserted_points: BTreeSet::new(),
             inserted_segments: BTreeSet::new(),
+            aborted: false,
+            last_removed_spline_point: None,
             document,
             input: InputPreprocessorMessageHandler::default(),
             viewport,
             tool,
             shape: ShapeState::default(),
         };
-        if !gesture.is_pen()
-            && let Some(weight) = freehand_weight
-        {
+        if let Some(weight) = weight {
             if !(0. ..=MAX_FREEHAND_STROKE_WEIGHT).contains(&weight) {
                 return Err(GddArchiveError::InvalidFreehandStrokeWeight);
             }

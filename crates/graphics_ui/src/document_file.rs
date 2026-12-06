@@ -4828,7 +4828,12 @@ impl GraphiteDocumentItem {
                 return true;
             }
             let motion = drag.target.motion(start - drag.start, event.modifiers);
-            return self.step_scene_pen(motion, GddCanvasPathDrawingGesture::press, window, cx);
+            return self.step_scene_click_drawing(
+                motion,
+                GddCanvasPathDrawingGesture::press,
+                window,
+                cx,
+            );
         }
         let Some(viewport) = self.scene_canvas.as_ref().and_then(|canvas| canvas.target) else {
             return false;
@@ -4886,7 +4891,7 @@ impl GraphiteDocumentItem {
         true
     }
 
-    fn step_scene_pen(
+    fn step_scene_click_drawing(
         &mut self,
         motion: CanvasPathMotion,
         step: impl FnOnce(
@@ -5178,7 +5183,7 @@ impl GraphiteDocumentItem {
             .path_tool
             .as_ref()
             .and_then(|tool| tool.drag.as_ref())
-            && matches!(&drag.target, CanvasPathTarget::Drawing(gesture) if gesture.is_pen())
+            && matches!(&drag.target, CanvasPathTarget::Drawing(gesture) if gesture.awaits_confirmation())
         {
             if drag.pane != pane {
                 return self.cancel_scene_path_anchor(window, cx);
@@ -5187,7 +5192,12 @@ impl GraphiteDocumentItem {
                 logical_vector(event.position - pane.origin) - drag.start,
                 event.modifiers,
             );
-            return self.step_scene_pen(motion, GddCanvasPathDrawingGesture::release, window, cx);
+            return self.step_scene_click_drawing(
+                motion,
+                GddCanvasPathDrawingGesture::release,
+                window,
+                cx,
+            );
         }
         let Some(drag) = canvas.take_path_anchor_drag(Some(window), cx) else {
             return false;
@@ -5723,6 +5733,14 @@ impl GraphiteDocumentItem {
         }
         cx.notify();
         true
+    }
+
+    fn confirm_scene_spline(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.scene_canvas.as_ref()
+            .and_then(|canvas| canvas.path_tool.as_ref())
+            .and_then(|tool| tool.drag.as_ref())
+            .is_some_and(|drag| matches!(&drag.target, CanvasPathTarget::Drawing(gesture) if gesture.is_spline()))
+            && self.finish_scene_path_modal_edit(window, cx)
     }
 
     fn finish_scene_path_modal_edit(
@@ -7285,6 +7303,7 @@ impl GraphiteDocumentItem {
         let drawing_tool = canvas.path_tool.as_ref().and_then(|tool| tool.drawing_tool);
         let pen_active = drawing_tool == Some(GddCanvasPathDrawingTool::Pen);
         let freehand_active = drawing_tool == Some(GddCanvasPathDrawingTool::Freehand);
+        let spline_active = drawing_tool == Some(GddCanvasPathDrawingTool::Spline);
         let can_draw_path = !canvas.artboards.is_empty() && self.scene_path_document(cx).is_some();
         let path_active = canvas.path_tool.is_some() && drawing_tool.is_none();
         let path_context = self.scene_path_context(cx);
@@ -7654,6 +7673,7 @@ canvas.resize_armed = !canvas.resize_armed;
                             || path_active
                             || pen_active
                             || freehand_active
+                            || spline_active
                             || (can_draw && canvas.draw_armed))
                             && canvas.pan.is_none()
                             && canvas.artboard_drag.is_none(),
@@ -7882,14 +7902,22 @@ canvas.resize_armed = !canvas.resize_armed;
             )
             .when(!graph_overlay_open, |view| {
                 view.child(
-                    div().absolute().bottom_3().left_3().p_1().rounded_md()
+                    h_flex().gap_2().absolute().bottom_3().left_3().p_1().rounded_md()
                         .bg(cx.theme().colors().editor_background)
-                        .debug_selector(|| "GRAPHITE-GDD-CANVAS-SELECT-TOOL".into())
-                        .child(Button::new("graphite-gdd-canvas-select-tool", "Select")
+                        .child(div().debug_selector(|| "GRAPHITE-GDD-CANVAS-SELECT-TOOL".into())
+                            .child(Button::new("graphite-gdd-canvas-select-tool", "Select")
                             .toggle_state(canvas.select_tool_active())
                             .on_click(cx.listener(|item, _, window, cx| {
                                 item.activate_scene_select_tool(window, cx);
-                            }))),
+                            }))))
+                        .when(can_draw_path || spline_active, |controls| controls.child(
+                            div().occlude().debug_selector(|| "GRAPHITE-GDD-CANVAS-SPLINE-TOOL".into())
+                                .child(Button::new("graphite-gdd-canvas-spline-tool", "Spline")
+                                    .toggle_state(spline_active)
+                                    .on_click(cx.listener(|item, _, window, cx| {
+                                        item.toggle_scene_path_tool(Some(GddCanvasPathDrawingTool::Spline), window, cx);
+                                    }))),
+                        )),
                 )
             })
             .when(!graph_overlay_open && working_copy, |view| {
@@ -8299,7 +8327,8 @@ canvas.resize_armed = !canvas.resize_armed;
                         .scene_canvas
                         .as_ref()
                         .is_some_and(|canvas| Arc::ptr_eq(&canvas.instance, &instance))
-                        && (item.cancel_scene_path_anchor(window, cx)
+                        && (item.confirm_scene_spline(window, cx)
+                            || item.cancel_scene_path_anchor(window, cx)
                             || item.cancel_scene_brush(window, cx)
                             || item.cancel_scene_artboard_edit(window, cx))
                     {
@@ -16403,6 +16432,7 @@ impl Render for GraphiteDocumentItem {
             .on_action(
                 cx.listener(|item, _: &CancelCanvasPathAnchorDrag, window, cx| {
                     if item.close_scene_path_position(window, cx)
+                        || item.confirm_scene_spline(window, cx)
                         || item.cancel_scene_path_anchor(window, cx)
                     {
                         cx.stop_propagation();
@@ -34829,6 +34859,13 @@ mod tests {
         .await;
     }
 
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_tool_004_2_workspace_draws_and_saves_a_new_spline(cx: &mut TestAppContext) {
+        check_workspace_draws_and_saves_a_new_path(cx, GddCanvasPathDrawingTool::Spline, None)
+            .await;
+    }
+
     async fn check_workspace_draws_and_saves_a_new_path(
         cx: &mut TestAppContext,
         drawing_tool: GddCanvasPathDrawingTool,
@@ -34842,10 +34879,12 @@ mod tests {
             },
         };
         let pen = drawing_tool == GddCanvasPathDrawingTool::Pen;
-        let selector = if pen {
-            "GRAPHITE-GDD-CANVAS-PEN-TOOL"
-        } else {
-            "GRAPHITE-GDD-CANVAS-FREEHAND-TOOL"
+        let freehand = drawing_tool == GddCanvasPathDrawingTool::Freehand;
+        let spline = drawing_tool == GddCanvasPathDrawingTool::Spline;
+        let selector = match drawing_tool {
+            GddCanvasPathDrawingTool::Pen => "GRAPHITE-GDD-CANVAS-PEN-TOOL",
+            GddCanvasPathDrawingTool::Freehand => "GRAPHITE-GDD-CANVAS-FREEHAND-TOOL",
+            GddCanvasPathDrawingTool::Spline => "GRAPHITE-GDD-CANVAS-SPLINE-TOOL",
         };
         let SavedVectorFixture {
             original, origin, ..
@@ -34902,11 +34941,12 @@ mod tests {
                 model.gdd_contents().expect("archive").history_len(),
             )
         });
-        let [start, first, middle, second] = [
+        let [start, first, middle, second, hover] = [
             DVec2::new(169., 115.),
             DVec2::new(175., 120.),
             DVec2::new(184., 129.),
             DVec2::new(197., 138.),
+            DVec2::new(209., 127.),
         ]
         .map(|point| {
             navigation
@@ -34923,6 +34963,8 @@ mod tests {
         let finish = |window: &mut gpui::VisualTestContext| {
             if pen {
                 window.simulate_keystrokes("enter");
+            } else if spline {
+                window.simulate_keystrokes("escape");
             } else {
                 window.simulate_mouse_up(
                     window_position(second),
@@ -34932,20 +34974,27 @@ mod tests {
             }
         };
         let draw = |window: &mut gpui::VisualTestContext| {
-            if pen {
+            if !freehand {
                 click_graph_point(
                     window,
                     window_position(first),
                     gpui::MouseButton::Left,
                     Default::default(),
                 );
-                window.simulate_mouse_move(window_position(second), None, Default::default());
-                click_graph_point(
-                    window,
-                    window_position(second),
-                    gpui::MouseButton::Left,
-                    Default::default(),
-                );
+                for &point in &samples[1..] {
+                    window.simulate_mouse_move(window_position(point), None, Default::default());
+                    click_graph_point(
+                        window,
+                        window_position(point),
+                        gpui::MouseButton::Left,
+                        Default::default(),
+                    );
+                }
+                if spline {
+                    window.simulate_mouse_move(window_position(hover), None, Default::default());
+                    window.run_until_parked();
+                    paint(window);
+                }
             } else {
                 window.simulate_mouse_down(
                     window_position(start),
@@ -34974,7 +35023,7 @@ mod tests {
                 let CanvasPathTarget::Drawing(gesture) = &drag.target else {
                     panic!("native drawing gesture");
                 };
-                assert_eq!(gesture.is_pen(), pen);
+                assert_eq!(gesture.awaits_confirmation(), !freehand);
                 assert!(matches!(
                     gesture.edit().expect("new Path draft"),
                     Some(GddCanvasPathDrawingEdit::NewLayer(_))
@@ -35021,22 +35070,59 @@ mod tests {
                 assert!(!item.is_dirty(cx));
             });
         }
-        draw(window);
-        window.simulate_keystrokes("escape");
-        if !pen {
+        if spline {
+            click_graph_point(
+                window,
+                window_position(first),
+                gpui::MouseButton::Left,
+                Default::default(),
+            );
+            window.simulate_mouse_move(window_position(middle), None, Default::default());
             finish(window);
+            window.run_until_parked();
+            paint(window);
+            item.read_with(window, |item, cx| {
+                assert!(Arc::ptr_eq(&item.model.read(cx).revision, &revision));
+                let tool = item
+                    .scene_canvas
+                    .as_ref()
+                    .and_then(|canvas| canvas.path_tool.as_ref())
+                    .expect("Spline tool");
+                assert!(tool.drag.is_none());
+            });
         }
-        paint(window);
-        item.read_with(window, |item, cx| {
-            let tool = item
-                .scene_canvas
-                .as_ref()
-                .and_then(|canvas| canvas.path_tool.as_ref())
-                .expect("drawing tool");
-            assert_eq!(tool.drawing_tool, Some(drawing_tool));
-            assert!(tool.drag.is_none());
-            assert!(Arc::ptr_eq(&item.model.read(cx).revision, &revision));
-        });
+        draw(window);
+        if spline {
+            window.simulate_keystrokes("v");
+            paint(window);
+            item.read_with(window, |item, cx| {
+                assert!(
+                    item.scene_canvas
+                        .as_ref()
+                        .expect("Canvas")
+                        .path_tool
+                        .is_none()
+                );
+                assert!(Arc::ptr_eq(&item.model.read(cx).revision, &revision));
+            });
+            click(window, selector);
+        } else {
+            window.simulate_keystrokes("escape");
+            if freehand {
+                finish(window);
+            }
+            paint(window);
+            item.read_with(window, |item, cx| {
+                let tool = item
+                    .scene_canvas
+                    .as_ref()
+                    .and_then(|canvas| canvas.path_tool.as_ref())
+                    .expect("drawing tool");
+                assert_eq!(tool.drawing_tool, Some(drawing_tool));
+                assert!(tool.drag.is_none());
+                assert!(Arc::ptr_eq(&item.model.read(cx).revision, &revision));
+            });
+        }
         draw(window);
         window.simulate_resize(gpui::size(px(1290.), px(1000.)));
         window.run_until_parked();
@@ -35109,6 +35195,20 @@ mod tests {
                             graphite_std::vector::misc::BezierHandles::Linear
                         ))
                 );
+                if spline {
+                    let computed = document
+                        .metadata()
+                        .layer_vector_data
+                        .get(&layer)
+                        .expect("rendered spline");
+                    assert_eq!(computed.segment_domain.ids().len(), samples.len() - 1);
+                    assert!(computed.segment_domain.handles().iter().all(|handles| {
+                        matches!(
+                            handles,
+                            graphite_std::vector::misc::BezierHandles::Cubic { .. }
+                        )
+                    }));
+                }
             }
             assert_eq!(
                 artwork.layer_path().len(),

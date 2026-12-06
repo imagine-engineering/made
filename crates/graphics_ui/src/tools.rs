@@ -115,7 +115,7 @@ impl CanvasPathTarget {
 
     pub fn is_modal(&self) -> bool {
         matches!(self, Self::Transform(_))
-            || matches!(self, Self::Drawing(gesture) if gesture.is_pen())
+            || matches!(self, Self::Drawing(gesture) if gesture.awaits_confirmation())
     }
 
     pub fn motion(&self, offset: DVec2, modifiers: gpui::Modifiers) -> CanvasPathMotion {
