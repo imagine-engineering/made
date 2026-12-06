@@ -38,7 +38,7 @@ use graphics_core::formats::{
         GddLayerOrder, GddNoisePatternChoice, GddNumericGraphEvaluator, GddNumericImportKind,
         GddNumericValue, GddPinnedNodeMove, GddRasterAdjustmentInput, GddRasterAdjustmentValue,
         GddRecoverySource, GddRectangleCornerChange, GddRectangleCorners, GddRootLayer,
-        GddRootLayerChange, GddSavedView, GddShapeDimension, GddSplitVec2Input, ImportOrExport,
+        GddRootLayerChange, GddSavedView, GddShapeParameter, GddSplitVec2Input, ImportOrExport,
         InspectedGddV1, StorageNodeId, adjacent_drawing_shape_side_count, canvas_tool_ready_status,
         change_canvas_working_colors, create_gdd_folder, create_gdd_folder_from_image,
         inspect_gdd_folder_files, open_gdd_archive,
@@ -2014,7 +2014,7 @@ struct NodeCopyForm {
     artwork_font_preview: NodeOutputPreview,
     retained_artwork_fill: Option<(StorageNodeId, graphite_core_types::Color)>,
     color: Entity<Editor>,
-    shape_dimensions: [Entity<Editor>; 2],
+    shape_parameters: [Entity<Editor>; 3],
     rectangle_corner_radii: Entity<Editor>,
     combine_vec2_components: [Entity<Editor>; 2],
     empty_image_transform: [Entity<Editor>; 3],
@@ -2075,7 +2075,7 @@ impl NodeCopyForm {
             artwork_font_preview: NodeOutputPreview::Hidden,
             retained_artwork_fill: None,
             color: cx.new(|cx| Editor::single_line(window, cx)),
-            shape_dimensions: std::array::from_fn(|_| cx.new(|cx| Editor::single_line(window, cx))),
+            shape_parameters: std::array::from_fn(|_| cx.new(|cx| Editor::single_line(window, cx))),
             rectangle_corner_radii: cx.new(|cx| Editor::single_line(window, cx)),
             combine_vec2_components: std::array::from_fn(|_| {
                 cx.new(|cx| Editor::single_line(window, cx))
@@ -2677,7 +2677,7 @@ enum NodeCopyChange {
     EmptyImageColor([f32; 4]),
     EmptyImageTransform(DAffine2),
     ArtworkFill(Option<graphite_core_types::Color>),
-    ShapeDimension(GddShapeDimension, f64),
+    ShapeParameter(GddShapeParameter, f64),
     RectangleCorners(GddRectangleCornerChange),
     EllipseRadiusSource(GddEllipseAxis, Option<Box<GddGraphNode>>),
     SetDocumentArtboard,
@@ -2775,8 +2775,8 @@ impl NodeCopyChange {
             Self::RectangleCorners(change) => {
                 Box::pin(archive.set_rectangle_corners_in_copy(node, change, ARCHIVE_BUDGET))
             }
-            Self::ShapeDimension(dimension, value) => Box::pin(
-                archive.set_shape_dimension_in_copy(node, dimension, value, ARCHIVE_BUDGET),
+            Self::ShapeParameter(dimension, value) => Box::pin(
+                archive.set_shape_parameter_in_copy(node, dimension, value, ARCHIVE_BUDGET),
             ),
             Self::EllipseRadiusSource(axis, source) => Box::pin(async move {
                 archive
@@ -11528,18 +11528,18 @@ canvas.resize_armed = !canvas.resize_armed;
                     editor.set_text(text, window, cx);
                 });
             }
-            let dimensions = node
+            let parameters = node
                 .rectangle_dimensions()
                 .or_else(|| node.ellipse_radii())
                 .or_else(|| node.star_radii())
                 .into_iter()
                 .flatten()
                 .chain(node.circle_radius())
-                .chain(node.polygon_radius());
-            for (field, dimension) in form.shape_dimensions.iter().zip(dimensions) {
-                field.update(cx, |editor, cx| {
-                    editor.set_text(dimension.to_string(), window, cx)
-                });
+                .chain(node.polygon_radius())
+                .map(|value| value.to_string())
+                .chain(node.shape_sides().map(|value| value.to_string()));
+            for (field, value) in form.shape_parameters.iter().zip(parameters) {
+                field.update(cx, |editor, cx| editor.set_text(value, window, cx));
             }
             for (axis, field) in [XY::X, XY::Y]
                 .into_iter()
@@ -14438,9 +14438,9 @@ canvas.resize_armed = !canvas.resize_armed;
         );
     }
 
-    fn change_shape_dimension(
+    fn change_shape_parameter(
         &mut self,
-        dimension: GddShapeDimension,
+        parameter: GddShapeParameter,
         index: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -14454,26 +14454,29 @@ canvas.resize_armed = !canvas.resize_armed;
         let Some(node) = form.selected_node() else {
             return;
         };
-        let Some(field) = form.shape_dimensions.get(index) else {
+        let Some(field) = form.shape_parameters.get(index) else {
             return;
         };
         match field.read(cx).text(cx).trim().parse::<f64>() {
             Ok(value) => self.apply_graph_edit(
                 GraphiteCopy::EditNode {
                     node: Box::new(node.clone()),
-                    change: NodeCopyChange::ShapeDimension(dimension, value),
+                    change: NodeCopyChange::ShapeParameter(parameter, value),
                 },
                 window,
                 cx,
             ),
             Err(_) => {
-                let error = match dimension {
-                    GddShapeDimension::EllipseRadius(_) => GddArchiveError::InvalidEllipseRadius,
-                    GddShapeDimension::CircleRadius => GddArchiveError::InvalidCircleRadius,
-                    GddShapeDimension::PolygonRadius
-                    | GddShapeDimension::StarOuterRadius
-                    | GddShapeDimension::StarInnerRadius => GddArchiveError::InvalidShapeRadius,
-                    GddShapeDimension::RectangleWidth | GddShapeDimension::RectangleHeight => {
+                let error = match parameter {
+                    GddShapeParameter::EllipseRadius(_) => GddArchiveError::InvalidEllipseRadius,
+                    GddShapeParameter::CircleRadius => GddArchiveError::InvalidCircleRadius,
+                    GddShapeParameter::PolygonSides | GddShapeParameter::StarSides => {
+                        GddArchiveError::InvalidShapeSides
+                    }
+                    GddShapeParameter::PolygonRadius
+                    | GddShapeParameter::StarOuterRadius
+                    | GddShapeParameter::StarInnerRadius => GddArchiveError::InvalidShapeRadius,
+                    GddShapeParameter::RectangleWidth | GddShapeParameter::RectangleHeight => {
                         GddArchiveError::InvalidRectangleDimension
                     }
                 };
@@ -14725,7 +14728,7 @@ canvas.resize_armed = !canvas.resize_armed;
             || matches!(&self.node_copy, NodeCopyPanel::Ready(form) if
                 [&form.name, &form.value, &form.position, &form.artwork_text, &form.color].into_iter().any(editor_focused)
                     || form.artwork_bounds.iter().any(editor_focused)
-                    || form.shape_dimensions.iter().any(editor_focused)
+                    || form.shape_parameters.iter().any(editor_focused)
                     || editor_focused(&form.rectangle_corner_radii)
                     || form.port_rename.as_ref().is_some_and(|rename| editor_focused(&rename.name)));
         if field_focused || self.model.read(cx).working.is_none() {
@@ -15096,7 +15099,7 @@ canvas.resize_armed = !canvas.resize_armed;
         )
     }
 
-    fn render_shape_dimensions(
+    fn render_shape_parameters(
         &self,
         form: &NodeCopyForm,
         node: &GddGraphNode,
@@ -15106,7 +15109,7 @@ canvas.resize_armed = !canvas.resize_armed;
         let fields: &[_] = if node.rectangle_dimensions().is_some() {
             &[
                 (
-                    GddShapeDimension::RectangleWidth,
+                    GddShapeParameter::RectangleWidth,
                     "Width (px)",
                     "GRAPHITE-GDD-RECTANGLE-WIDTH",
                     "GRAPHITE-GDD-APPLY-RECTANGLE-WIDTH",
@@ -15114,7 +15117,7 @@ canvas.resize_armed = !canvas.resize_armed;
                     "Save Width in a Copy",
                 ),
                 (
-                    GddShapeDimension::RectangleHeight,
+                    GddShapeParameter::RectangleHeight,
                     "Height (px)",
                     "GRAPHITE-GDD-RECTANGLE-HEIGHT",
                     "GRAPHITE-GDD-APPLY-RECTANGLE-HEIGHT",
@@ -15124,7 +15127,7 @@ canvas.resize_armed = !canvas.resize_armed;
             ]
         } else if node.circle_radius().is_some() {
             &[(
-                GddShapeDimension::CircleRadius,
+                GddShapeParameter::CircleRadius,
                 "Radius (px)",
                 "GRAPHITE-GDD-CIRCLE-RADIUS",
                 "GRAPHITE-GDD-APPLY-CIRCLE-RADIUS",
@@ -15132,18 +15135,28 @@ canvas.resize_armed = !canvas.resize_armed;
                 "Save Radius in a Copy",
             )]
         } else if node.polygon_radius().is_some() {
-            &[(
-                GddShapeDimension::PolygonRadius,
-                "Radius (px)",
-                "GRAPHITE-GDD-POLYGON-RADIUS",
-                "GRAPHITE-GDD-APPLY-POLYGON-RADIUS",
-                "Apply Radius",
-                "Save Radius in a Copy",
-            )]
+            &[
+                (
+                    GddShapeParameter::PolygonRadius,
+                    "Radius (px)",
+                    "GRAPHITE-GDD-POLYGON-RADIUS",
+                    "GRAPHITE-GDD-APPLY-POLYGON-RADIUS",
+                    "Apply Radius",
+                    "Save Radius in a Copy",
+                ),
+                (
+                    GddShapeParameter::PolygonSides,
+                    "Sides",
+                    "GRAPHITE-GDD-SHAPE-SIDES",
+                    "GRAPHITE-GDD-APPLY-SHAPE-SIDES",
+                    "Apply Sides",
+                    "Save Sides in a Copy",
+                ),
+            ]
         } else if node.star_radii().is_some() {
             &[
                 (
-                    GddShapeDimension::StarOuterRadius,
+                    GddShapeParameter::StarOuterRadius,
                     "Outer Radius (px)",
                     "GRAPHITE-GDD-STAR-OUTER-RADIUS",
                     "GRAPHITE-GDD-APPLY-STAR-OUTER-RADIUS",
@@ -15151,18 +15164,26 @@ canvas.resize_armed = !canvas.resize_armed;
                     "Save Outer Radius in a Copy",
                 ),
                 (
-                    GddShapeDimension::StarInnerRadius,
+                    GddShapeParameter::StarInnerRadius,
                     "Inner Radius (px)",
                     "GRAPHITE-GDD-STAR-INNER-RADIUS",
                     "GRAPHITE-GDD-APPLY-STAR-INNER-RADIUS",
                     "Apply Inner Radius",
                     "Save Inner Radius in a Copy",
                 ),
+                (
+                    GddShapeParameter::StarSides,
+                    "Sides",
+                    "GRAPHITE-GDD-SHAPE-SIDES",
+                    "GRAPHITE-GDD-APPLY-SHAPE-SIDES",
+                    "Apply Sides",
+                    "Save Sides in a Copy",
+                ),
             ]
         } else {
             &[
                 (
-                    GddShapeDimension::EllipseRadius(GddEllipseAxis::X),
+                    GddShapeParameter::EllipseRadius(GddEllipseAxis::X),
                     "Radius X (px)",
                     "GRAPHITE-GDD-ELLIPSE-RADIUS-X",
                     "GRAPHITE-GDD-APPLY-ELLIPSE-RADIUS-X",
@@ -15170,7 +15191,7 @@ canvas.resize_armed = !canvas.resize_armed;
                     "Save Radius X in a Copy",
                 ),
                 (
-                    GddShapeDimension::EllipseRadius(GddEllipseAxis::Y),
+                    GddShapeParameter::EllipseRadius(GddEllipseAxis::Y),
                     "Radius Y (px)",
                     "GRAPHITE-GDD-ELLIPSE-RADIUS-Y",
                     "GRAPHITE-GDD-APPLY-ELLIPSE-RADIUS-Y",
@@ -15183,7 +15204,7 @@ canvas.resize_armed = !canvas.resize_armed;
             fields
                 .iter()
                 .copied()
-                .zip(&form.shape_dimensions)
+                .zip(&form.shape_parameters)
                 .enumerate()
                 .map(
                     |(index, ((dimension, label, field_id, button_id, apply, save), field))| {
@@ -15202,7 +15223,7 @@ canvas.resize_armed = !canvas.resize_armed;
                                     Button::new(button_id, if working { apply } else { save })
                                         .disabled(self.copy_task.is_some())
                                         .on_click(cx.listener(move |item, _, window, cx| {
-                                            item.change_shape_dimension(
+                                            item.change_shape_parameter(
                                                 dimension, index, window, cx,
                                             )
                                         })),
@@ -17833,7 +17854,7 @@ canvas.resize_armed = !canvas.resize_armed;
                             })
                             .when(selected.rectangle_dimensions().is_some() || selected.ellipse_radii().is_some() || selected.circle_radius().is_some()
                                 || selected.polygon_radius().is_some() || selected.star_radii().is_some(), |panel| {
-                                panel.child(self.render_shape_dimensions(form, selected, working, cx))
+                                panel.child(self.render_shape_parameters(form, selected, working, cx))
                             })
                             .when_some(selected.rectangle_corners().filter(|_| working), |panel, corners| {
                                 panel.child(self.render_rectangle_corners(form, corners, cx))
@@ -18397,7 +18418,7 @@ canvas.resize_armed = !canvas.resize_armed;
                             | NodeCopyChange::EmptyImageTransform(_)
                             | NodeCopyChange::ArtworkFill(_)
                             | NodeCopyChange::ArtboardBackground(_)
-                            | NodeCopyChange::ShapeDimension(_, _)
+                            | NodeCopyChange::ShapeParameter(_, _)
                             | NodeCopyChange::RectangleCorners(_)
                             | NodeCopyChange::EllipseRadiusSource(_, _),
                         ..
@@ -46647,6 +46668,36 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn at_r13_3_workspace_edits_and_reopens_polygon_sides(cx: &mut TestAppContext) {
+        verify_painted_artboard(
+            cx,
+            "Regular Polygon",
+            "GRAPHITE-NODE-CATALOG-ADD-Regular Polygon",
+            [0, 0, 0, 255],
+            Some(PaintedShapeEdit::Sides {
+                before: 6,
+                after: 7,
+            }),
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    async fn at_r13_4_workspace_edits_and_reopens_star_sides(cx: &mut TestAppContext) {
+        verify_painted_artboard(
+            cx,
+            "Star",
+            "GRAPHITE-NODE-CATALOG-ADD-Star",
+            [255; 4],
+            Some(PaintedShapeEdit::Sides {
+                before: 5,
+                after: 8,
+            }),
+        )
+        .await;
+    }
+
+    #[gpui::test]
     async fn at_r13_5_workspace_edits_and_reopens_circle_radius(cx: &mut TestAppContext) {
         verify_painted_artboard(
             cx,
@@ -48477,6 +48528,7 @@ mod tests {
     enum PaintedShapeEdit {
         Dimensions(ShapeDimensionFixture),
         Radius(SingleRadiusFixture),
+        Sides { before: i64, after: i64 },
         RectangleCorners,
     }
 
@@ -48631,6 +48683,9 @@ mod tests {
                 }
                 PaintedShapeEdit::Radius(kind) => {
                     verify_single_shape_radius_edit(&item, window, kind)
+                }
+                PaintedShapeEdit::Sides { before, after } => {
+                    verify_saved_shape_side_edits(&item, window, before, after)
                 }
                 PaintedShapeEdit::RectangleCorners => verify_rectangle_corner_edits(&item, window),
             }
@@ -48798,6 +48853,15 @@ mod tests {
             Some(PaintedShapeEdit::Dimensions(ShapeDimensionFixture::Star)) => {
                 assert_eq!(find(shape).star_radii(), Some([132.5, 92.5]));
             }
+            Some(PaintedShapeEdit::Sides { after, .. }) => {
+                let node = find(shape);
+                assert_eq!(node.shape_sides(), Some(after));
+                if shape == "Star" {
+                    assert_eq!(node.star_radii(), Some([50., 25.]));
+                } else {
+                    assert_eq!(node.polygon_radius(), Some(50.));
+                }
+            }
             Some(PaintedShapeEdit::RectangleCorners) => {
                 let corners = find(shape)
                     .rectangle_corners()
@@ -48830,6 +48894,79 @@ mod tests {
                 .expect("original entries"),
             original
         );
+    }
+
+    fn verify_saved_shape_side_edits(
+        item: &Entity<GraphiteDocumentItem>,
+        window: &mut gpui::VisualTestContext,
+        before: i64,
+        after: i64,
+    ) {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        struct ShapeState {
+            sides: Option<i64>,
+            identity: StorageNodeId,
+            polygon_radius: Option<f64>,
+            star_radii: Option<[f64; 2]>,
+            exposed: bool,
+            literal: bool,
+            history_len: usize,
+            can_redo: bool,
+        }
+        let state = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, cx| {
+                let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                    panic!("ready shape Inspector");
+                };
+                let node = form.selected_node().expect("selected shape");
+                let sides_port = node.input_ports().get(1).expect("pinned Sides port");
+                let contents = item.model.read(cx).gdd_contents().expect("working graph");
+                ShapeState {
+                    sides: node.shape_sides(),
+                    identity: node.storage_id(),
+                    polygon_radius: node.polygon_radius(),
+                    star_radii: node.star_radii(),
+                    exposed: sides_port.exposed,
+                    literal: sides_port.source.is_none(),
+                    history_len: contents.history_len(),
+                    can_redo: contents.can_move_history(GddHistoryDirection::Redo),
+                }
+            })
+        };
+        let enter = |window: &mut gpui::VisualTestContext, value: &str| {
+            click(window, "GRAPHITE-GDD-SHAPE-SIDES");
+            window.dispatch_action(editor::actions::SelectAll);
+            window.simulate_input(value);
+            click(window, "GRAPHITE-GDD-APPLY-SHAPE-SIDES");
+        };
+        let original = state(window);
+        assert_eq!(original.sides, Some(before));
+        assert!(original.literal && !original.can_redo);
+        for invalid in ["0", "7.5", "2000"] {
+            enter(window, invalid);
+            assert_eq!(state(window), original);
+            item.read_with(window, |item, _| assert!(item.copy_feedback.is_some()));
+        }
+        enter(window, &before.to_string());
+        assert_eq!(state(window), original);
+        enter(window, &after.to_string());
+        let expected = ShapeState {
+            sides: Some(after),
+            history_len: original.history_len + 1,
+            ..original
+        };
+        assert_eq!(state(window), expected);
+        click(window, "GRAPHITE-GDD-UNDO");
+        assert_eq!(
+            state(window),
+            ShapeState {
+                history_len: expected.history_len,
+                can_redo: true,
+                ..original
+            },
+        );
+        click(window, "GRAPHITE-GDD-REDO");
+        assert_eq!(state(window), expected);
     }
 
     fn verify_rectangle_corner_edits(
