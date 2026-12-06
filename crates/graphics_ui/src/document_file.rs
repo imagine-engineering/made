@@ -1233,6 +1233,7 @@ struct SavedGradientControls {
 struct SavedCanvasEyedropperPress {
     pane: gpui::Bounds<gpui::Pixels>,
     image: Arc<RenderImage>,
+    pointer: Option<gpui::Point<gpui::Pixels>>,
     secondary: bool,
 }
 
@@ -1789,6 +1790,21 @@ struct SavedSceneTarget {
 impl SavedSceneTarget {
     fn logical_size(self) -> DVec2 {
         self.resolution.as_dvec2() / self.scale
+    }
+
+    fn eyedropper_pixel(self, position: DVec2) -> Option<UVec2> {
+        let pixel = (position * self.scale).floor();
+        (pixel.is_finite()
+            && pixel.cmpge(DVec2::ZERO).all()
+            && pixel.cmplt(self.resolution.as_dvec2()).all())
+        .then(|| pixel.as_uvec2())
+    }
+
+    fn eyedropper_pixel_index(self, pixel: UVec2) -> Option<usize> {
+        if !pixel.cmplt(self.resolution).all() {
+            return None;
+        }
+        usize::try_from(u64::from(pixel.y) * u64::from(self.resolution.x) + u64::from(pixel.x)).ok()
     }
 
     fn render_image(
@@ -4938,6 +4954,7 @@ impl GraphiteDocumentItem {
             canvas.eyedropper_press = Some(SavedCanvasEyedropperPress {
                 pane,
                 image: image.clone(),
+                pointer: Some(event.position),
                 secondary: event.modifiers.shift,
             });
             self.copy_feedback = None;
@@ -4946,6 +4963,94 @@ impl GraphiteDocumentItem {
         cx.stop_propagation();
         cx.notify();
         true
+    }
+
+    fn move_scene_eyedropper(
+        &mut self,
+        instance: &Arc<()>,
+        pane: gpui::Bounds<gpui::Pixels>,
+        event: &gpui::MouseMoveEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(press) = self
+            .scene_canvas
+            .as_mut()
+            .filter(|canvas| canvas.eyedropper_armed && Arc::ptr_eq(&canvas.instance, instance))
+            .and_then(|canvas| canvas.eyedropper_press.as_mut())
+            .filter(|press| press.pane == pane)
+        else {
+            return false;
+        };
+        let pointer = pane.contains(&event.position).then_some(event.position);
+        if std::mem::replace(&mut press.pointer, pointer) != pointer {
+            cx.notify();
+        }
+        cx.stop_propagation();
+        true
+    }
+
+    fn render_scene_eyedropper_preview(
+        &self,
+        canvas: &SavedSceneCanvas,
+        cx: &App,
+    ) -> Option<gpui::Div> {
+        const PIXELS: u32 = 11;
+        const MAGNIFICATION: f32 = 10.;
+        self.scene_vector_document(cx)?;
+        let press = canvas.eyedropper_press.as_ref()?;
+        let target = canvas.target?;
+        let pointer = logical_vector(press.pointer? - press.pane.origin);
+        let centre = target.eyedropper_pixel(pointer)?;
+        let bytes = press.image.as_bytes(0)?.as_chunks::<4>().0;
+        if !matches!(&canvas.frame, SavedSceneFrame::Ready(image) if Arc::ptr_eq(image, &press.image))
+        {
+            return None;
+        }
+
+        let preview_size = f64::from(PIXELS) * f64::from(MAGNIFICATION) + 2.;
+        let pane_size = DVec2::new(
+            f64::from(press.pane.size.width.as_f32()),
+            f64::from(press.pane.size.height.as_f32()),
+        );
+        let top_left = (pointer + DVec2::splat(12.)).clamp(
+            DVec2::ZERO,
+            (pane_size - DVec2::splat(preview_size)).max(DVec2::ZERO),
+        );
+        let border = cx.theme().colors().border;
+        let marker = cx.theme().colors().text;
+        let half = i64::from(PIXELS / 2);
+        let range = -half..=half;
+        Some(
+            v_flex()
+                .absolute()
+                .left(px(top_left.x as f32))
+                .top(px(top_left.y as f32))
+                .border_1()
+                .border_color(border)
+                .bg(cx.theme().colors().editor_background)
+                .debug_selector(|| "GRAPHITE-GDD-CANVAS-EYEDROPPER-PREVIEW".into())
+                .children(range.clone().map(|row| {
+                    h_flex().children(range.clone().map(|column| {
+                        let x = i64::from(centre.x) + column;
+                        let y = i64::from(centre.y) + row;
+                        let color = u32::try_from(x)
+                            .ok()
+                            .zip(u32::try_from(y).ok())
+                            .and_then(|(x, y)| target.eyedropper_pixel_index(UVec2::new(x, y)))
+                            .and_then(|index| bytes.get(index))
+                            .copied()
+                            .map_or(0, |[blue, green, red, alpha]| {
+                                u32::from_be_bytes([red, green, blue, alpha])
+                            });
+                        div()
+                            .size(px(MAGNIFICATION))
+                            .bg(gpui::rgba(color))
+                            .when(row == 0 && column == 0, |cell| {
+                                cell.border_1().border_color(marker)
+                            })
+                    }))
+                })),
+        )
     }
 
     fn finish_scene_eyedropper(
@@ -5013,18 +5118,12 @@ impl GraphiteDocumentItem {
             return Err("The Canvas image changed before the color was sampled.".into());
         }
         let position = logical_vector(event.position - pane.origin);
-        let pixel = (position * target.scale).floor();
-        if !pixel.is_finite()
-            || !pixel.cmpge(DVec2::ZERO).all()
-            || !pixel.cmplt(target.resolution.as_dvec2()).all()
-        {
+        let Some(index) = target
+            .eyedropper_pixel(position)
+            .and_then(|pixel| target.eyedropper_pixel_index(pixel))
+        else {
             return Ok(None);
-        }
-        let pixel = pixel.as_uvec2();
-        let index = usize::try_from(
-            u64::from(pixel.y) * u64::from(target.resolution.x) + u64::from(pixel.x),
-        )
-        .map_err(|_| "The Canvas color sample is outside the render budget.")?;
+        };
         let [blue, green, red, alpha] = press
             .image
             .as_bytes(0)
@@ -8329,6 +8428,7 @@ impl GraphiteDocumentItem {
             .map(|visibility| self.render_scene_overlays_control(canvas, visibility, window, cx));
         let mode_control = (current && matches!(canvas.frame, SavedSceneFrame::Ready(_)))
             .then(|| self.render_scene_mode_control(canvas, window, cx));
+        let eyedropper_preview = self.render_scene_eyedropper_preview(canvas, cx);
         let gradient_options = self.render_scene_gradient_options(canvas, window, cx);
         let path_handle_overlay = self.render_scene_path_handle_overlay(canvas, window, cx);
         let path_pivot = self.render_scene_path_pivot(canvas, window, cx);
@@ -8950,6 +9050,7 @@ canvas.resize_armed = !canvas.resize_armed;
                         .absolute()
                         .size_full(),
                     )
+                    .when_some(eyedropper_preview, |pane, preview| pane.child(preview))
                     .when_some(canvas.graph_overlay.as_ref(), |pane, overlay| {
                         pane.child(self.render_scene_graph_overlay(&overlay.identity, target, window, cx))
                     }),
@@ -9325,7 +9426,8 @@ canvas.resize_armed = !canvas.resize_armed;
         window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, window, cx| {
             if phase == gpui::DispatchPhase::Capture
                 && let Err(error) = move_item.update(cx, |item, cx| {
-                    if item.move_scene_gradient(&move_instance, pane, event, cx)
+                    if item.move_scene_eyedropper(&move_instance, pane, event, cx)
+                        || item.move_scene_gradient(&move_instance, pane, event, cx)
                         || item.move_scene_path_anchor(&move_instance, pane, event, window, cx)
                     {
                         return;
@@ -37214,10 +37316,40 @@ mod tests {
         };
         window.simulate_mouse_down(position, gpui::MouseButton::Left, Default::default());
         assert_eq!(colors(window), original_colors);
+        paint(window);
+        assert!(
+            window
+                .debug_bounds("GRAPHITE-GDD-CANVAS-EYEDROPPER-PREVIEW")
+                .is_some()
+        );
+        window.simulate_mouse_move(
+            pane.origin - gpui::point(px(2.), px(2.)),
+            Some(gpui::MouseButton::Left),
+            Default::default(),
+        );
+        paint(window);
+        assert!(
+            window
+                .debug_bounds("GRAPHITE-GDD-CANVAS-EYEDROPPER-PREVIEW")
+                .is_none()
+        );
+        window.simulate_mouse_move(position, Some(gpui::MouseButton::Left), Default::default());
+        paint(window);
+        assert!(
+            window
+                .debug_bounds("GRAPHITE-GDD-CANVAS-EYEDROPPER-PREVIEW")
+                .is_some()
+        );
         window.simulate_keystrokes("escape");
         window.simulate_mouse_up(position, gpui::MouseButton::Left, Default::default());
         window.run_until_parked();
         assert_eq!(colors(window), original_colors);
+        paint(window);
+        assert!(
+            window
+                .debug_bounds("GRAPHITE-GDD-CANVAS-EYEDROPPER-PREVIEW")
+                .is_none()
+        );
 
         let secondary = gpui::Modifiers {
             shift: true,
