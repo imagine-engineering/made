@@ -29,22 +29,22 @@ use graphics_core::formats::{
         GddCanvasArtworkHit, GddCanvasArtworkNudge, GddCanvasArtworkTransform,
         GddCanvasBrushTarget, GddCanvasCircleRadiusEdit, GddCanvasDrawingEdit,
         GddCanvasDrawingGesture, GddCanvasDrawingSettings, GddCanvasDrawingTool,
-        GddCanvasDrawnLayer, GddCanvasPathAnchor, GddCanvasPathDeleteMode, GddCanvasPathEdit,
-        GddCanvasPathHandle, GddCanvasPathHandleEdit, GddCanvasPathHandleModifiers,
-        GddCanvasPathPointer, GddCanvasPathTransformStart, GddCanvasRenderTarget, GddCanvasShape,
-        GddCanvasShapeEndpointEdit, GddCanvasShapeGizmoEdit, GddCanvasShapePaint,
-        GddCanvasToolReadyStatus, GddCanvasWorkingColorAction, GddCombineVec2Input,
-        GddDocumentCanvasOutput, GddEllipseAxis, GddExportContent, GddGraphGeometry,
-        GddGraphInputPort, GddGraphInspection, GddGraphLayerPreview, GddGraphNetwork, GddGraphNode,
-        GddGraphPortSource, GddHistoryDirection, GddLayerBlendingChange, GddLayerGrouping,
-        GddLayerOpacityKind, GddLayerOrder, GddNoisePatternChoice, GddNumericGraphEvaluator,
-        GddNumericImportKind, GddNumericValue, GddPinnedNodeMove, GddRasterAdjustmentInput,
-        GddRasterAdjustmentValue, GddRecoverySource, GddRectangleCornerChange, GddRectangleCorners,
-        GddRootLayer, GddRootLayerChange, GddSavedView, GddShapeParameter, GddSplitVec2Input,
-        ImportOrExport, InspectedGddV1, StorageNodeId, adjacent_drawing_shape_side_count,
-        adjacent_drawing_spiral_turns, canvas_tool_ready_status, change_canvas_working_colors,
-        create_gdd_folder, create_gdd_folder_from_image, inspect_gdd_folder_files,
-        open_gdd_archive,
+        GddCanvasDrawnLayer, GddCanvasGridResizeEdit, GddCanvasPathAnchor, GddCanvasPathDeleteMode,
+        GddCanvasPathEdit, GddCanvasPathHandle, GddCanvasPathHandleEdit,
+        GddCanvasPathHandleModifiers, GddCanvasPathPointer, GddCanvasPathTransformStart,
+        GddCanvasRenderTarget, GddCanvasShape, GddCanvasShapeEndpointEdit, GddCanvasShapeGizmoEdit,
+        GddCanvasShapePaint, GddCanvasToolReadyStatus, GddCanvasWorkingColorAction,
+        GddCombineVec2Input, GddDocumentCanvasOutput, GddEllipseAxis, GddExportContent,
+        GddGraphGeometry, GddGraphInputPort, GddGraphInspection, GddGraphLayerPreview,
+        GddGraphNetwork, GddGraphNode, GddGraphPortSource, GddHistoryDirection,
+        GddLayerBlendingChange, GddLayerGrouping, GddLayerOpacityKind, GddLayerOrder,
+        GddNoisePatternChoice, GddNumericGraphEvaluator, GddNumericImportKind, GddNumericValue,
+        GddPinnedNodeMove, GddRasterAdjustmentInput, GddRasterAdjustmentValue, GddRecoverySource,
+        GddRectangleCornerChange, GddRectangleCorners, GddRootLayer, GddRootLayerChange,
+        GddSavedView, GddShapeParameter, GddSplitVec2Input, ImportOrExport, InspectedGddV1,
+        StorageNodeId, adjacent_drawing_shape_side_count, adjacent_drawing_spiral_turns,
+        canvas_tool_ready_status, change_canvas_working_colors, create_gdd_folder,
+        create_gdd_folder_from_image, inspect_gdd_folder_files, open_gdd_archive,
     },
     legacy::{LegacyDocumentSchema, PreservedLegacyDocument, inspect_legacy_document},
 };
@@ -1091,6 +1091,7 @@ enum CanvasPathEdit {
     DrawnLayer(Box<GddCanvasDrawnLayer>),
     CircleRadius(GddCanvasCircleRadiusEdit),
     ShapeGizmo(GddCanvasShapeGizmoEdit),
+    GridResize(GddCanvasGridResizeEdit),
     ShapeEndpoint(GddCanvasShapeEndpointEdit),
 }
 
@@ -1122,6 +1123,11 @@ impl CanvasPathEdit {
             Self::ShapeGizmo(edit) => {
                 archive
                     .set_canvas_shape_gizmo_in_copy(&edit, ARCHIVE_BUDGET)
+                    .await
+            }
+            Self::GridResize(edit) => {
+                archive
+                    .set_canvas_grid_resize_in_copy(&edit, ARCHIVE_BUDGET)
                     .await
             }
             Self::CircleRadius(edit) => {
@@ -1171,6 +1177,11 @@ impl CanvasPathEdit {
                     .render_document_shape_gizmo_draft(edit, target, camera)
                     .await
             }
+            Self::GridResize(edit) => {
+                archive
+                    .render_document_grid_resize_draft(edit, target, camera)
+                    .await
+            }
             Self::CircleRadius(edit) => {
                 archive
                     .render_document_circle_radius_draft(edit, target, camera)
@@ -1196,6 +1207,7 @@ impl CanvasPathEdit {
                 Self::DrawnLayer(_)
                 | Self::CircleRadius(_)
                 | Self::ShapeGizmo(_)
+                | Self::GridResize(_)
                 | Self::ShapeEndpoint(_) => false,
             })
             .ok_or(GddArchiveError::StaleGraphNode)
@@ -5622,6 +5634,7 @@ impl GraphiteDocumentItem {
             let (cursor, radius_guides) = if let Some(drag) = &tool.drag {
                 match &drag.target {
                     CanvasPathTarget::ShapeGizmo(gesture) => gesture.overlays(&mut context),
+                    CanvasPathTarget::GridResize(gesture) => (gesture.overlays(&mut context), None),
                     CanvasPathTarget::ShapeEndpoint(gesture) => {
                         let Some(cursor) = gesture.overlays(&mut context) else {
                             return Ok(None);
@@ -5641,6 +5654,10 @@ impl GraphiteDocumentItem {
                     archive.canvas_shape_gizmo_hover(document, artwork, pointer, &mut context)?
                 {
                     hover
+                } else if let Some(cursor) =
+                    archive.canvas_grid_resize_hover(document, artwork, pointer, &mut context)?
+                {
+                    (cursor, None)
                 } else {
                     let Some(cursor) = archive.canvas_shape_endpoint_hover(
                         document,
@@ -5661,6 +5678,7 @@ impl GraphiteDocumentItem {
                 overlay.append(CanvasOverlay::for_shape_radius(guides, target.scale)?);
             }
             let cursor = match cursor {
+                MouseCursorIcon::NSResize => gpui::CursorStyle::ResizeUpDown,
                 MouseCursorIcon::EWResize => gpui::CursorStyle::ResizeLeftRight,
                 MouseCursorIcon::Default => gpui::CursorStyle::Arrow,
                 _ => gpui::CursorStyle::Crosshair,
@@ -6813,6 +6831,20 @@ impl GraphiteDocumentItem {
         });
         let shape_gizmo = shape_gizmo.or_else(|| {
             let canvas = self.scene_canvas.as_ref()?;
+            if event.modifiers.platform || !matches!(drawing_tool, GddCanvasDrawingTool::Shape(_)) {
+                return None;
+            }
+            canvas
+                .overlay_visibility(self.model.read(cx))
+                .filter(OverlaysVisibilitySettings::all)?;
+            let artwork = canvas.artwork_hit.as_ref()?;
+            archive
+                .start_canvas_grid_resize(document, artwork, pointer)
+                .transpose()
+                .map(|result| result.map(|gesture| CanvasPathTarget::GridResize(Box::new(gesture))))
+        });
+        let shape_gizmo = shape_gizmo.or_else(|| {
+            let canvas = self.scene_canvas.as_ref()?;
             if !matches!(drawing_tool, GddCanvasDrawingTool::Shape(_)) {
                 return None;
             }
@@ -7237,6 +7269,9 @@ impl GraphiteDocumentItem {
                 CanvasPathTarget::ShapeGizmo(gesture) => gesture
                     .finish(motion.pointer_at(drag.start))
                     .map(|edit| edit.map(CanvasPathEdit::ShapeGizmo)),
+                CanvasPathTarget::GridResize(gesture) => gesture
+                    .finish(motion.pointer_at(drag.start))
+                    .map(|edit| edit.map(CanvasPathEdit::GridResize)),
                 CanvasPathTarget::CircleRadius(gesture) => gesture
                     .finish(motion.pointer_at(drag.start))
                     .map(|edit| edit.map(CanvasPathEdit::CircleRadius)),
@@ -7323,6 +7358,9 @@ impl GraphiteDocumentItem {
                 gesture.move_pointer(motion.pointer_at(drag.start))
             }
             CanvasPathTarget::ShapeGizmo(gesture) => {
+                gesture.move_pointer(motion.pointer_at(drag.start))
+            }
+            CanvasPathTarget::GridResize(gesture) => {
                 gesture.move_pointer(motion.pointer_at(drag.start))
             }
             CanvasPathTarget::CircleRadius(gesture) => {
@@ -8625,6 +8663,9 @@ impl GraphiteDocumentItem {
             }
             CanvasPathTarget::ShapeGizmo(gesture) => {
                 Ok(gesture.edit().map(CanvasPathEdit::ShapeGizmo))
+            }
+            CanvasPathTarget::GridResize(gesture) => {
+                Ok(gesture.edit().map(CanvasPathEdit::GridResize))
             }
             CanvasPathTarget::CircleRadius(gesture) => {
                 Ok(gesture.edit().map(CanvasPathEdit::CircleRadius))
@@ -39346,6 +39387,7 @@ mod tests {
         arc_gizmo: bool,
         spiral_gizmo: bool,
         shape_endpoint: bool,
+        grid_resize: bool,
         grid_drawing: Option<IsometricGridFixture>,
     }
 
@@ -39532,6 +39574,20 @@ mod tests {
 
     #[gpui::test]
     #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_r13_8_workspace_resizes_saved_grid_rows_and_columns(cx: &mut TestAppContext) {
+        check_workspace_draws_shape(
+            cx,
+            GddCanvasShape::Grid,
+            ShapeDrawingFixture {
+                grid_resize: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
     async fn at_r13_9_workspace_drags_saved_arrow_endpoints(cx: &mut TestAppContext) {
         check_workspace_draws_shape(
             cx,
@@ -39697,6 +39753,7 @@ mod tests {
             arc_gizmo,
             spiral_gizmo,
             shape_endpoint,
+            grid_resize,
             grid_drawing,
         }: ShapeDrawingFixture,
     ) {
@@ -40853,7 +40910,8 @@ mod tests {
                     .expect("native Shape handle drag");
                 assert!(match drag.target {
                     CanvasPathTarget::ShapeEndpoint(_) => shape_endpoint,
-                    CanvasPathTarget::ShapeGizmo(_) => !shape_endpoint,
+                    CanvasPathTarget::ShapeGizmo(_) => !shape_endpoint && !grid_resize,
+                    CanvasPathTarget::GridResize(_) => grid_resize,
                     _ => false,
                 });
                 assert!(drag.preview.is_some(), "{:?}", drag.preview_error);
@@ -41249,6 +41307,187 @@ mod tests {
                         .as_deref()
                         .expect("rendered saved shape")
                 ),
+                edited
+            );
+            assert_eq!(
+                filesystem.load_bytes(&source).await.expect("original ZIP"),
+                original.as_ref()
+            );
+            return;
+        }
+        if grid_resize {
+            use graphite_editor::{
+                consts::GRID_ROW_COLUMN_GIZMO_OFFSET,
+                messages::tool::common_functionality::{
+                    gizmos::shape_gizmos::grid_rows_columns_gizmo::RowColumnGizmoType,
+                    shapes::shape_utility::extract_grid_parameters,
+                },
+            };
+
+            #[derive(Debug, PartialEq)]
+            struct GridState {
+                mode: GridType,
+                spacing: DVec2,
+                columns: u32,
+                rows: u32,
+                angles: DVec2,
+                viewport: DAffine2,
+                generator: Option<StorageNodeId>,
+                connected: bool,
+            }
+
+            let read_grid = |document: &DocumentMessageHandler| {
+                let layer = gizmo_layer(document);
+                let interface = &document.network_interface;
+                let generator =
+                    get_grid_id(layer, interface).expect("editable saved Grid generator");
+                let node = interface
+                    .document_node(&generator, &[])
+                    .expect("saved Grid node");
+                let Some(TaggedValue::Bool(connected)) = node
+                    .input(grid::ConnectCellsInput)
+                    .and_then(NodeInput::as_value)
+                else {
+                    panic!("saved Grid Connect Cells input");
+                };
+                let (mode, spacing, columns, rows, angles) =
+                    extract_grid_parameters(layer, document).expect("literal Grid parameters");
+                GridState {
+                    mode,
+                    spacing,
+                    columns,
+                    rows,
+                    angles,
+                    viewport: document.metadata().transform_to_viewport(layer),
+                    generator: StorageMetadataView::new(interface).storage_node_id(&[], generator),
+                    connected: *connected,
+                }
+            };
+            let state = |window: &gpui::VisualTestContext| {
+                item.read_with(window, |item, cx| {
+                    let canvas = item.scene_canvas.as_ref().expect("working Canvas");
+                    let document = canvas
+                        .snapping_document
+                        .as_deref()
+                        .expect("rendered saved Grid");
+                    (
+                        read_grid(document),
+                        item.model
+                            .read(cx)
+                            .gdd_contents()
+                            .expect("archive")
+                            .history_len(),
+                    )
+                })
+            };
+            let handle_position = |side: &RowColumnGizmoType, grid: &GridState| {
+                let (first, last) = side.get_line_points(
+                    grid.mode,
+                    grid.columns,
+                    grid.rows,
+                    grid.spacing,
+                    grid.angles,
+                );
+                let direction = grid
+                    .viewport
+                    .inverse()
+                    .transform_vector2(side.direction(grid.viewport))
+                    .normalize();
+                grid.viewport.transform_point2(
+                    first.midpoint(last) + GRID_ROW_COLUMN_GIZMO_OFFSET * direction,
+                )
+            };
+
+            select_gizmo_layer(window, hit_point);
+            let (before, history) = state(window);
+            assert_eq!(before.mode, GridType::Rectangular);
+            assert_eq!(before.generator, drawn.1);
+            let top = RowColumnGizmoType::Top;
+            let handle = handle_position(&top, &before);
+            let step = top.direction(before.viewport) * before.spacing.y;
+            let row_target = handle + step * 1.5;
+            start_gizmo_drag(window, handle, row_target, gpui::CursorStyle::ResizeUpDown);
+            let (previewed, unchanged) = state(window);
+            assert_eq!(previewed, before);
+            assert_eq!(unchanged, history);
+            window.simulate_keystrokes("escape");
+            release(window, row_target);
+            let (cancelled, unchanged) = state(window);
+            assert_eq!(cancelled, before);
+            assert_eq!(unchanged, history);
+
+            start_gizmo_drag(window, handle, row_target, gpui::CursorStyle::ResizeUpDown);
+            move_gizmo_drag(window, handle + step * 2.5);
+            move_gizmo_drag(window, row_target);
+            release(window, row_target);
+            let (after_rows, journal) = state(window);
+            assert_eq!(
+                (after_rows.rows, after_rows.columns),
+                (before.rows + 1, before.columns)
+            );
+            assert!(
+                after_rows
+                    .viewport
+                    .translation
+                    .abs_diff_eq(before.viewport.translation + step, 1e-3)
+            );
+            assert_eq!(after_rows.viewport.matrix2, before.viewport.matrix2);
+            assert!(journal > history);
+            window.dispatch_action(editor::actions::Undo);
+            window.run_until_parked();
+            paint(window);
+            assert_eq!(state(window).0, before);
+            window.dispatch_action(editor::actions::Redo);
+            window.run_until_parked();
+            paint(window);
+            assert_eq!(state(window).0, after_rows);
+
+            select_gizmo_layer(window, hit_point);
+            let right = RowColumnGizmoType::Right;
+            let handle = handle_position(&right, &after_rows);
+            let col_target =
+                handle + right.direction(after_rows.viewport) * after_rows.spacing.x * 2.5;
+            start_gizmo_drag(
+                window,
+                handle,
+                col_target,
+                gpui::CursorStyle::ResizeLeftRight,
+            );
+            let (previewed, unchanged) = state(window);
+            assert_eq!(previewed, after_rows);
+            assert_eq!(unchanged, journal);
+            release(window, col_target);
+            let (edited, _) = state(window);
+            let expected = GridState {
+                columns: before.columns + 2,
+                rows: before.rows + 1,
+                viewport: after_rows.viewport,
+                ..before
+            };
+            assert_eq!(edited, expected);
+            window.dispatch_action(editor::actions::Undo);
+            window.run_until_parked();
+            paint(window);
+            assert_eq!(state(window).0, after_rows);
+            window.dispatch_action(editor::actions::Redo);
+            window.run_until_parked();
+            paint(window);
+            assert_eq!(state(window).0, edited);
+
+            click(window, "GRAPHITE-GDD-CANVAS-BACK");
+            click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+            let destination = PathBuf::from("/project/f-saved-grid-resize.gdd");
+            window.simulate_new_path_selection(|_| Some(destination.clone()));
+            window.run_until_parked();
+            let reopened = read_graphite_folder(filesystem.as_ref(), &destination)
+                .await
+                .expect("reopen editable Grid");
+            let output = reopened
+                .render_document_canvas(mode.target(target), Some(navigation.camera))
+                .await
+                .expect("render reopened Grid");
+            assert_eq!(
+                read_grid(output.snapping_document.as_deref().expect("rendered Grid")),
                 edited
             );
             assert_eq!(

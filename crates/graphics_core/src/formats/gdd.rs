@@ -387,6 +387,8 @@ pub enum GddArchiveError {
     UnsupportedCanvasArcGizmo,
     #[error("This Spiral does not have editable Canvas handles")]
     UnsupportedCanvasSpiralGizmo,
+    #[error("The saved Grid cannot be resized from this Canvas selection")]
+    UnsupportedCanvasGridResize,
     #[error("The shape dimensions or transform are outside the Canvas limits.")]
     InvalidCanvasShapeGeometry,
     #[error("Select an editable Graphite Rectangle with literal dimensions.")]
@@ -2097,6 +2099,303 @@ impl GddCanvasShapeGizmoGesture {
     }
 }
 
+fn canvas_shape_placement(
+    interface: &NodeNetworkInterface,
+    layer: LayerNodeIdentifier,
+) -> DAffine2 {
+    let definition = DefinitionIdentifier::ProtoNode(transform::IDENTIFIER);
+    ModifyInputsContext::locate_node_in_layer_chain(&definition, layer, interface)
+        .and_then(|id| interface.document_node(&id, &[]))
+        .map_or(DAffine2::IDENTITY, |node| {
+            get_current_transform(&node.inputs)
+        })
+}
+
+const GRID_RESIZE_INPUTS: [usize; 2] = [grid::ColumnsInput::INDEX, grid::RowsInput::INDEX];
+
+#[derive(Clone, Copy, PartialEq)]
+struct CanvasGridGeometry {
+    dimensions: [i64; 2],
+    placement: DAffine2,
+}
+
+fn saved_canvas_grid_geometry(
+    interface: &NodeNetworkInterface,
+    layer: LayerNodeIdentifier,
+) -> Option<(NodeId, CanvasGridGeometry)> {
+    use graphite_editor::messages::tool::common_functionality::graph_modification_utils::get_grid_id;
+
+    let generator = get_grid_id(layer, interface)?;
+    let node = interface.document_node(&generator, &[])?;
+    let (_, SavedGraphicProfile::Grid) = checked_saved_graphic_node(node)? else {
+        return None;
+    };
+    let [Some(columns), Some(rows)] = GRID_RESIZE_INPUTS.map(|index| {
+        let input = node.inputs.get(index).filter(|input| !input.is_exposed())?;
+        match input.as_value()? {
+            TaggedValue::Integer(count) => Some(*count),
+            _ => None,
+        }
+    }) else {
+        return None;
+    };
+    let placement = canvas_shape_placement(interface, layer);
+    placement.inverse().is_finite().then_some((
+        generator,
+        CanvasGridGeometry {
+            dimensions: [columns, rows],
+            placement,
+        },
+    ))
+}
+
+#[derive(Clone)]
+pub struct GddCanvasGridResizeEdit {
+    snapshot: Arc<()>,
+    layer: StorageNodeId,
+    generator: StorageNodeId,
+    previous: CanvasGridGeometry,
+    next: CanvasGridGeometry,
+}
+
+struct CanvasGridTarget {
+    layer: LayerNodeIdentifier,
+    generator: NodeId,
+    geometry: CanvasGridGeometry,
+}
+
+impl GddCanvasGridResizeEdit {
+    fn target(
+        &self,
+        interface: &mut NodeNetworkInterface,
+    ) -> Result<CanvasGridTarget, GddArchiveError> {
+        load_root_layer_structure(interface)?;
+        let storage = StorageMetadataView::new(interface);
+        let layer = interface
+            .document_metadata()
+            .all_layers()
+            .find(|layer| storage.storage_node_id(&[], layer.to_node()) == Some(self.layer))
+            .ok_or(GddArchiveError::StaleGraphNode)?;
+        let (generator, geometry) = saved_canvas_grid_geometry(interface, layer)
+            .ok_or(GddArchiveError::UnsupportedCanvasGridResize)?;
+        if storage.storage_node_id(&[], generator) != Some(self.generator) {
+            return Err(GddArchiveError::StaleGraphNode);
+        }
+        Ok(CanvasGridTarget {
+            layer,
+            generator,
+            geometry,
+        })
+    }
+
+    fn verify(&self, interface: &mut NodeNetworkInterface) -> Result<(), GddArchiveError> {
+        let current = self.target(interface)?.geometry;
+        if current.dimensions != self.next.dimensions
+            || !current.placement.abs_diff_eq(self.next.placement, 1e-9)
+        {
+            return Err(GddArchiveError::IncompleteGraphNodeEdit);
+        }
+        Ok(())
+    }
+
+    fn apply(&self, interface: &mut NodeNetworkInterface) -> Result<(), GddArchiveError> {
+        let CanvasGridTarget {
+            layer,
+            generator,
+            geometry,
+        } = self.target(interface)?;
+        if geometry.dimensions != self.previous.dimensions
+            || !geometry
+                .placement
+                .abs_diff_eq(self.previous.placement, 1e-9)
+        {
+            return Err(GddArchiveError::StaleGraphNode);
+        }
+        let mut candidate = interface
+            .document_node(&generator, &[])
+            .ok_or(GddArchiveError::StaleGraphNode)?
+            .clone();
+        let mut updates = Vec::new();
+        for (index, (count, previous)) in GRID_RESIZE_INPUTS.into_iter().zip(
+            self.next
+                .dimensions
+                .into_iter()
+                .zip(self.previous.dimensions),
+        ) {
+            if count == previous {
+                continue;
+            }
+            let input = candidate
+                .inputs
+                .get_mut(index)
+                .ok_or(GddArchiveError::UnsupportedCanvasGridResize)?;
+            *input = NodeInput::value(TaggedValue::Integer(count), false);
+            updates.push((
+                InputConnector::node_at_index(generator, index),
+                input.clone(),
+            ));
+        }
+        if checked_saved_graphic_node(&candidate).is_none()
+            || !self.next.placement.inverse().is_finite()
+        {
+            return Err(GddArchiveError::UnsupportedCanvasGridResize);
+        }
+        if self.next.placement != geometry.placement {
+            let mut responses = VecDeque::new();
+            ModifyInputsContext::new_with_layer(layer, interface, &mut responses)
+                .ok_or(GddArchiveError::UnsupportedCanvasGridResize)?
+                .transform_set(self.next.placement, TransformIn::Local, true);
+        }
+        for (connector, input) in updates {
+            interface.set_input(&connector, input, &[]);
+        }
+        if interface.document_node(&generator, &[]) != Some(&candidate) {
+            return Err(GddArchiveError::IncompleteGraphNodeEdit);
+        }
+        self.verify(interface)
+    }
+}
+
+struct CanvasGridResizeTarget {
+    layer: LayerNodeIdentifier,
+    generator: NodeId,
+    geometry: CanvasGridGeometry,
+    handle: ShapeGizmoHandlers,
+}
+
+pub struct GddCanvasGridResizeGesture {
+    document: Box<DocumentMessageHandler>,
+    handle: ShapeGizmoHandlers,
+    layer: LayerNodeIdentifier,
+    generator: NodeId,
+    start: DVec2,
+    position: DVec2,
+    edit: GddCanvasGridResizeEdit,
+}
+
+impl GddCanvasGridResizeGesture {
+    pub fn move_pointer(&mut self, pointer: GddCanvasPathPointer) -> Result<(), GddArchiveError> {
+        if !pointer.position.is_finite() {
+            return Err(GddArchiveError::UnsupportedCanvasGridResize);
+        }
+        if pointer.position == self.position {
+            return Ok(());
+        }
+        let mut input = InputPreprocessorMessageHandler::default();
+        input.mouse.position = pointer.position;
+        let mut handle = self.handle.clone();
+        let mut responses = VecDeque::new();
+        handle.handle_update(self.start, &self.document, &input, &mut responses);
+        if responses.is_empty() {
+            self.position = pointer.position;
+            return Ok(());
+        }
+        let (
+            Some(Message::Portfolio(PortfolioMessage::Document(DocumentMessage::NodeGraph(
+                NodeGraphMessage::SetInput {
+                    input_connector,
+                    input,
+                },
+            )))),
+            Some(Message::Portfolio(PortfolioMessage::Document(DocumentMessage::GraphOperation(
+                GraphOperationMessage::TransformChange {
+                    layer,
+                    transform,
+                    transform_in: TransformIn::Viewport,
+                    skip_rerender: false,
+                },
+            )))),
+            Some(Message::Portfolio(PortfolioMessage::Document(DocumentMessage::NodeGraph(
+                NodeGraphMessage::RunDocumentGraph,
+            )))),
+        ) = (
+            responses.pop_front(),
+            responses.pop_front(),
+            responses.pop_front(),
+        )
+        else {
+            return Err(GddArchiveError::UnsupportedCanvasGridResize);
+        };
+        let field = GRID_RESIZE_INPUTS
+            .iter()
+            .position(|index| {
+                input_connector == InputConnector::node_at_index(self.generator, *index)
+            })
+            .ok_or(GddArchiveError::UnsupportedCanvasGridResize)?;
+        if !responses.is_empty()
+            || layer != self.layer
+            || transform.matrix2 != DAffine2::IDENTITY.matrix2
+            || input.is_exposed()
+        {
+            return Err(GddArchiveError::UnsupportedCanvasGridResize);
+        }
+        let Some(TaggedValue::Integer(count)) = input.as_value() else {
+            return Err(GddArchiveError::UnsupportedCanvasGridResize);
+        };
+        let current = self.edit.next;
+        let mut next = current;
+        next.dimensions[field] = *count;
+        let transforms = if transform.translation == DVec2::ZERO {
+            None
+        } else {
+            let metadata = self.document.metadata();
+            let parent = metadata.downstream_transform_to_viewport(self.layer);
+            let offset = parent.inverse().transform_vector2(transform.translation);
+            next.placement.translation += offset;
+            let mut local_transforms = metadata.local_transforms.clone();
+            local_transforms
+                .entry(self.layer.to_node())
+                .or_default()
+                .translation += offset;
+            Some((metadata.upstream_footprints.clone(), local_transforms))
+        };
+        let draft = GddCanvasGridResizeEdit {
+            previous: current,
+            next,
+            ..self.edit.clone()
+        };
+        let interface = &mut self.document.network_interface;
+        draft.apply(interface)?;
+        if let Some((footprints, local)) = transforms {
+            interface.update_transforms(footprints, local);
+        }
+        self.edit.next = next;
+        self.handle = handle;
+        self.position = pointer.position;
+        Ok(())
+    }
+
+    pub fn overlays(
+        &self,
+        context: &mut graphite_editor::messages::portfolio::document::overlays::utility_types::OverlayContext,
+    ) -> MouseCursorIcon {
+        let mut input = InputPreprocessorMessageHandler::default();
+        input.mouse.position = self.position;
+        self.handle.dragging_overlays(
+            &self.document,
+            &input,
+            &mut &mut ShapeState::default(),
+            self.position,
+            context,
+        );
+        self.handle
+            .gizmo_cursor_icon()
+            .unwrap_or(MouseCursorIcon::Crosshair)
+    }
+
+    pub fn edit(&self) -> Option<GddCanvasGridResizeEdit> {
+        (self.edit.next != self.edit.previous).then(|| self.edit.clone())
+    }
+
+    pub fn finish(
+        mut self,
+        pointer: GddCanvasPathPointer,
+    ) -> Result<Option<GddCanvasGridResizeEdit>, GddArchiveError> {
+        self.move_pointer(pointer)?;
+        Ok(self.edit())
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum CanvasEndpointShape {
     Line,
@@ -2147,12 +2446,7 @@ fn saved_canvas_endpoint(
     ) {
         return None;
     }
-    let definition = DefinitionIdentifier::ProtoNode(transform::IDENTIFIER);
-    let placement = ModifyInputsContext::locate_node_in_layer_chain(&definition, layer, interface)
-        .and_then(|id| interface.document_node(&id, &[]))
-        .map_or(DAffine2::IDENTITY, |node| {
-            get_current_transform(&node.inputs)
-        });
+    let placement = canvas_shape_placement(interface, layer);
     placement.inverse().is_finite().then_some((
         shape,
         generator,
@@ -3979,6 +4273,7 @@ enum DocumentCanvasDraft<'a> {
     CircleRadius(&'a GddCanvasCircleRadiusEdit),
     ShapeGizmo(&'a GddCanvasShapeGizmoEdit),
     ShapeEndpoint(&'a GddCanvasShapeEndpointEdit),
+    GridResize(&'a GddCanvasGridResizeEdit),
 }
 
 pub struct GddNetworkView {
@@ -9291,6 +9586,7 @@ impl InspectedGddV1 {
                     | DocumentCanvasDraft::CircleRadius(..)
                     | DocumentCanvasDraft::ShapeGizmo(..)
                     | DocumentCanvasDraft::ShapeEndpoint(..)
+                    | DocumentCanvasDraft::GridResize(..)
             )
         );
         let graph = self.runtime_graph().await?;
@@ -9337,6 +9633,9 @@ impl InspectedGddV1 {
                 .clone();
         }
         if let Some(DocumentCanvasDraft::ShapeEndpoint(edit)) = draft {
+            edit.apply(&mut interface)?;
+        }
+        if let Some(DocumentCanvasDraft::GridResize(edit)) = draft {
             edit.apply(&mut interface)?;
         }
         if let Some(DocumentCanvasDraft::ShapeGizmo(edit)) = draft {
@@ -12301,6 +12600,102 @@ impl InspectedGddV1 {
         Ok(copy)
     }
 
+    fn canvas_grid_resize_target(
+        &self,
+        document: &DocumentMessageHandler,
+        selection: &GddCanvasArtworkHit,
+        pointer: GddCanvasPathPointer,
+    ) -> Result<Option<CanvasGridResizeTarget>, GddArchiveError> {
+        let layer = self.canvas_shape_gizmo_layer(document, selection)?;
+        let Some(layer) = layer.filter(|_| pointer.position.is_finite()) else {
+            return Ok(None);
+        };
+        let Some((generator, geometry)) =
+            saved_canvas_grid_geometry(&document.network_interface, layer)
+        else {
+            return Ok(None);
+        };
+        let Some(mut handle @ ShapeGizmoHandlers::Grid(_)) =
+            GizmoManager::detect_shape_handler(layer, document)
+        else {
+            return Ok(None);
+        };
+        handle.handle_state(layer, pointer.position, document, &mut VecDeque::new());
+        Ok(handle
+            .is_any_gizmo_hovered()
+            .then_some(CanvasGridResizeTarget {
+                layer,
+                generator,
+                geometry,
+                handle,
+            }))
+    }
+
+    pub fn canvas_grid_resize_hover(
+        &self,
+        document: &DocumentMessageHandler,
+        selection: &GddCanvasArtworkHit,
+        pointer: GddCanvasPathPointer,
+        context: &mut graphite_editor::messages::portfolio::document::overlays::utility_types::OverlayContext,
+    ) -> Result<Option<MouseCursorIcon>, GddArchiveError> {
+        let Some(CanvasGridResizeTarget { layer, handle, .. }) =
+            self.canvas_grid_resize_target(document, selection, pointer)?
+        else {
+            return Ok(None);
+        };
+        let mut input = InputPreprocessorMessageHandler::default();
+        input.mouse.position = pointer.position;
+        handle.overlays(
+            document,
+            Some(layer),
+            &input,
+            &mut &mut ShapeState::default(),
+            pointer.position,
+            context,
+        );
+        Ok(handle.gizmo_cursor_icon())
+    }
+
+    pub fn start_canvas_grid_resize(
+        &self,
+        document: &DocumentMessageHandler,
+        selection: &GddCanvasArtworkHit,
+        pointer: GddCanvasPathPointer,
+    ) -> Result<Option<GddCanvasGridResizeGesture>, GddArchiveError> {
+        let Some(CanvasGridResizeTarget {
+            layer,
+            generator,
+            geometry,
+            mut handle,
+        }) = self.canvas_grid_resize_target(document, selection, pointer)?
+        else {
+            return Ok(None);
+        };
+        handle.handle_click();
+        let storage = StorageMetadataView::new(&document.network_interface);
+        let layer_id = storage
+            .storage_node_id(&[], layer.to_node())
+            .ok_or(GddArchiveError::StaleGraphNode)?;
+        let generator_id = storage
+            .storage_node_id(&[], generator)
+            .ok_or(GddArchiveError::StaleGraphNode)?;
+        Ok(Some(GddCanvasGridResizeGesture {
+            document: detached_canvas_document(document)?,
+            handle,
+            layer,
+            generator,
+            start: pointer.position,
+            position: pointer.position,
+            edit: GddCanvasGridResizeEdit {
+                snapshot: self.snapshot.clone(),
+                layer: layer_id,
+                generator: generator_id,
+                previous: geometry,
+                next: geometry,
+            },
+        }))
+    }
+
     pub fn canvas_shape_endpoint_hover(
         &self,
         document: &DocumentMessageHandler,
@@ -12442,6 +12837,45 @@ impl InspectedGddV1 {
             target,
             Some(camera),
             Some(DocumentCanvasDraft::ShapeEndpoint(edit)),
+        )
+        .await
+    }
+
+    pub async fn set_canvas_grid_resize_in_copy(
+        &self,
+        edit: &GddCanvasGridResizeEdit,
+        budget: GddArchiveBudget,
+    ) -> Result<Self, GddArchiveError> {
+        if !Arc::ptr_eq(&self.snapshot, &edit.snapshot) {
+            return Err(GddArchiveError::StaleGraphNode);
+        }
+        let mut document = self.canvas_snapping_defaults();
+        document.network_interface = self.runtime_graph().await?.into_interface()?;
+        load_root_layer_structure(&mut document.network_interface)?;
+        let (copy, _) = self
+            .finish_root_layer_edit(
+                &mut document,
+                |document| edit.apply(&mut document.network_interface),
+                budget,
+            )
+            .await?;
+        edit.verify(&mut copy.runtime_graph().await?.into_interface()?)?;
+        Ok(copy)
+    }
+
+    pub async fn render_document_grid_resize_draft(
+        &self,
+        edit: &GddCanvasGridResizeEdit,
+        target: GddCanvasRenderTarget<'_>,
+        camera: PTZ,
+    ) -> Result<GddDocumentCanvasOutput, GddArchiveError> {
+        if !Arc::ptr_eq(&self.snapshot, &edit.snapshot) {
+            return Err(GddArchiveError::StaleGraphNode);
+        }
+        self.render_canvas(
+            target,
+            Some(camera),
+            Some(DocumentCanvasDraft::GridResize(edit)),
         )
         .await
     }

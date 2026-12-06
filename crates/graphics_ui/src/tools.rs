@@ -5,10 +5,10 @@ use gpui::{App, AppContext as _, Entity, RenderImage, SharedString, Task, Window
 use graphics_core::evaluate::BasicBrushStyle;
 use graphics_core::formats::gdd::{
     GddCanvasArtworkTransform, GddCanvasCircleRadiusGesture, GddCanvasDrawingGesture,
-    GddCanvasDrawingTool, GddCanvasFillEdit, GddCanvasPathAnchor, GddCanvasPathHandle,
-    GddCanvasPathHandleGesture, GddCanvasPathHandleMarker, GddCanvasPathPointer,
-    GddCanvasPathTransformGesture, GddCanvasShapeEndpointGesture, GddCanvasShapeGizmoGesture,
-    StorageNodeId,
+    GddCanvasDrawingTool, GddCanvasFillEdit, GddCanvasGridResizeGesture, GddCanvasPathAnchor,
+    GddCanvasPathHandle, GddCanvasPathHandleGesture, GddCanvasPathHandleMarker,
+    GddCanvasPathPointer, GddCanvasPathTransformGesture, GddCanvasShapeEndpointGesture,
+    GddCanvasShapeGizmoGesture, StorageNodeId,
 };
 use graphite_core_types::Color;
 use graphite_editor::{
@@ -135,6 +135,7 @@ pub(crate) enum CanvasPathTarget {
     Drawing(Box<GddCanvasDrawingGesture>),
     CircleRadius(Box<GddCanvasCircleRadiusGesture>),
     ShapeGizmo(Box<GddCanvasShapeGizmoGesture>),
+    GridResize(Box<GddCanvasGridResizeGesture>),
     ShapeEndpoint(Box<GddCanvasShapeEndpointGesture>),
     Handle {
         point: ManipulatorPointId,
@@ -152,6 +153,7 @@ impl CanvasPathTarget {
             | Self::Drawing(_)
             | Self::CircleRadius(_)
             | Self::ShapeGizmo(_)
+            | Self::GridResize(_)
             | Self::ShapeEndpoint(_) => None,
         }
     }
@@ -176,6 +178,7 @@ impl CanvasPathTarget {
                 | Self::Drawing(_)
                 | Self::CircleRadius(_)
                 | Self::ShapeGizmo(_)
+                | Self::GridResize(_)
                 | Self::ShapeEndpoint(_) => gpui::Modifiers {
                     alt: modifiers.alt,
                     control: modifiers.control,
