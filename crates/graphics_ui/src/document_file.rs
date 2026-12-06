@@ -24344,14 +24344,19 @@ mod tests {
             assert_ne!(wire_id(layer), wire_id(original));
             layer.storage_id()
         });
-        click(window, "GRAPHITE-GDD-UNDO");
-        item.read_with(window, |item, _| {
-            let NodeCopyPanel::Ready(form) = &item.node_copy else {
-                panic!("native Layers");
-            };
-            assert!(!form.nodes.iter().any(|node| node.storage_id() == pasted));
-        });
-        click(window, "GRAPHITE-GDD-REDO");
+        let paste_is_visible = |item: &GraphiteDocumentItem, expected| {
+            matches!(&item.node_copy, NodeCopyPanel::Ready(form)
+                if form.nodes.iter().any(|node| node.storage_id() == pasted) == expected)
+        };
+        window.dispatch_action(editor::actions::Undo);
+        window
+            .condition(&item, |item, _| paste_is_visible(item, false))
+            .await;
+        window.dispatch_action(editor::actions::Redo);
+        window
+            .condition(&item, |item, _| paste_is_visible(item, true))
+            .await;
+        paint(window);
         let destination = PathBuf::from("/project/pasted-layers.gdd");
         click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
         window.simulate_new_path_selection(|_| Some(destination.clone()));
@@ -30822,6 +30827,25 @@ mod tests {
                 .write(&path, &original)
                 .await
                 .expect("source file");
+            let indexed_entry = workspace.update_in(window, |workspace, _, cx| {
+                let project = workspace.project().read(cx);
+                let project_path = project
+                    .project_path_for_absolute_path(&path, cx)
+                    .expect("Vec2 fixture in the project");
+                let worktree = project
+                    .worktree_for_id(project_path.worktree_id, cx)
+                    .expect("fixture worktree");
+                worktree.update(cx, |worktree, cx| {
+                    worktree
+                        .as_local()
+                        .expect("local fixture worktree")
+                        .refresh_entry(project_path.path, None, cx)
+                })
+            });
+            indexed_entry
+                .await
+                .expect("index the Vec2 fixture")
+                .expect("indexed Vec2 fixture entry");
             let item = workspace
                 .update_in(window, |workspace, window, cx| {
                     workspace.open_abs_path(path.clone(), Default::default(), window, cx)
