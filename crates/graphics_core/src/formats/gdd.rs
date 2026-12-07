@@ -154,6 +154,7 @@ use graphite_raster_nodes::{
 };
 use graphite_std::raster_nodes::image_color_palette::image_color_palette;
 use graphite_std::vector_nodes::assign_colors;
+use graphite_std::vector_nodes::dash_pattern;
 use graphite_std::{
     Vector,
     application_io::{ExportFormat as SvgExportFormat, RenderConfig},
@@ -5333,6 +5334,7 @@ enum SavedGraphicProfile {
     GradientColorConversion,
     AssignColors,
     GradientTransform,
+    DashPattern,
     Image,
     ImageColorPalette,
     EmptyImage,
@@ -24889,6 +24891,77 @@ fn validate_saved_graphic_work(
     Ok(())
 }
 
+fn saved_stroke_dash_input(node: &DocumentNode) -> Option<&NodeInput> {
+    if !matches!(&node.implementation, DocumentNodeImplementation::ProtoNode(identifier)
+        if identifier == &stroke::IDENTIFIER)
+    {
+        return None;
+    }
+    let input = node.input(stroke::DashPatternInput)?;
+    (!matches!(input.as_value(), Some(TaggedValue::DashPattern(lengths)) if lengths.is_empty()))
+        .then_some(input)
+}
+
+fn saved_dashed_stroke_work(
+    network: &NodeNetwork,
+    stroke_node: &DocumentNode,
+    input: &NodeInput,
+) -> Result<usize, GddArchiveError> {
+    let lengths = match input.as_value() {
+        Some(TaggedValue::DashPattern(lengths)) => lengths,
+        _ => {
+            let pattern = input
+                .as_node()
+                .and_then(|id| network.nodes.get(&id))
+                .ok_or(GddArchiveError::UnsupportedGraphLayerPreview)?;
+            if !matches!(
+                checked_saved_graphic_node(pattern),
+                Some((_, SavedGraphicProfile::DashPattern))
+            ) {
+                return Err(GddArchiveError::UnsupportedGraphLayerPreview);
+            }
+            let Some(TaggedValue::Numbers(lengths)) = pattern
+                .input(dash_pattern::LengthsInput)
+                .and_then(NodeInput::as_value)
+            else {
+                return Err(GddArchiveError::UnsupportedGraphLayerPreview);
+            };
+            lengths
+        }
+    };
+    if lengths.is_empty() {
+        return Ok(0);
+    }
+    let shape = stroke_node
+        .input(stroke::ContentInput)
+        .and_then(NodeInput::as_node)
+        .and_then(|id| network.nodes.get(&id))
+        .ok_or(GddArchiveError::UnsupportedGraphLayerPreview)?;
+    let Some((_, SavedGraphicProfile::Rectangle([width, height], corners))) =
+        checked_saved_graphic_node(shape)
+    else {
+        return Err(GddArchiveError::UnsupportedGraphLayerPreview);
+    };
+    if corners.radii.iter().any(|&radius| radius != 0.) {
+        return Err(GddArchiveError::UnsupportedGraphLayerPreview);
+    }
+
+    // The dash iterator alternates roles across two copies of an odd-length list.
+    let copies = if lengths.len() % 2 == 0 { 1 } else { 2 };
+    let period = lengths.iter().map(|value| value.max(0.)).sum::<f64>() * copies as f64;
+    let perimeter = 2. * (width + height);
+    // Each side can use a partial period at either end in addition to its full periods.
+    let transitions = ((perimeter / period).ceil() + 8.) * (copies * lengths.len()) as f64;
+    if !(period > 0.
+        && period.is_finite()
+        && transitions.is_finite()
+        && transitions <= MAX_PREVIEW_VALUES as f64)
+    {
+        return Err(GddArchiveError::GraphLayerPreviewBudget);
+    }
+    Ok(transitions as usize)
+}
+
 fn validate_saved_repeat_work(network: &NodeNetwork) -> Result<(), GddArchiveError> {
     fn count_input(node: &DocumentNode) -> Option<usize> {
         match &node.implementation {
@@ -24909,7 +24982,7 @@ fn validate_saved_repeat_work(network: &NodeNetwork) -> Result<(), GddArchiveErr
     if !network
         .nodes
         .values()
-        .any(|node| count_input(node).is_some())
+        .any(|node| count_input(node).is_some() || saved_stroke_dash_input(node).is_some())
     {
         return Ok(());
     }
@@ -24926,6 +24999,9 @@ fn validate_saved_repeat_work(network: &NodeNetwork) -> Result<(), GddArchiveErr
             .get(&node_id)
             .ok_or(GddArchiveError::UnsupportedGraphLayerPreview)?;
         let mut work = 1_usize;
+        if let Some(input) = saved_stroke_dash_input(node) {
+            work = work.saturating_add(saved_dashed_stroke_work(network, node, input)?);
+        }
         let mut text_bytes = match &node.implementation {
             DocumentNodeImplementation::ProtoNode(identifier)
                 if *identifier == artwork_text::IDENTIFIER =>
@@ -26239,6 +26315,21 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
                 SavedGraphicProfile::AssignColors,
             )
         }
+        DocumentNodeImplementation::ProtoNode(identifier)
+            if identifier == &dash_pattern::IDENTIFIER =>
+        {
+            let lengths = node.input(dash_pattern::LengthsInput)?;
+            if !matches!(lengths.as_value(), Some(TaggedValue::Numbers(values))
+                if values.len() <= MAX_PREVIEW_VALUES && values.iter().all(|value| value.is_finite()))
+            {
+                return None;
+            }
+            (
+                resolve_proto_node_type(dash_pattern::IDENTIFIER)?,
+                vec![(dash_pattern::LengthsInput::INDEX, lengths)],
+                SavedGraphicProfile::DashPattern,
+            )
+        }
         DocumentNodeImplementation::ProtoNode(identifier) if identifier == &stroke::IDENTIFIER => {
             let [
                 content,
@@ -26267,7 +26358,9 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
                 || !matches!(align.as_value(), Some(TaggedValue::StrokeAlign(_)))
                 || !matches!(cap.as_value(), Some(TaggedValue::StrokeCap(_)))
                 || !matches!(join.as_value(), Some(TaggedValue::StrokeJoin(_)))
-                || !matches!(dash.as_value(), Some(TaggedValue::DashPattern(lengths)) if lengths.is_empty())
+                || !(output_wire(dash)
+                    || matches!(dash.as_value(), Some(TaggedValue::DashPattern(lengths))
+                        if lengths.len() <= MAX_PREVIEW_VALUES && lengths.iter().all(|value| value.is_finite())))
                 || !matches!(offset.as_value(), Some(TaggedValue::Number(value)) if value.is_finite())
             {
                 return None;
@@ -36931,6 +37024,183 @@ mod tests {
             ] {
                 assert!(checked_saved_graphic_node(&invalid).is_none());
             }
+        });
+    }
+
+    fn saved_dash_rectangle() -> DocumentNode {
+        resolve_proto_node_type(rectangle::IDENTIFIER)
+            .expect("pinned Rectangle")
+            .node_template_input_override([
+                None,
+                Some(NodeInput::value(TaggedValue::Number(30.), false)),
+                Some(NodeInput::value(TaggedValue::Number(20.), false)),
+            ])
+            .into_parts()
+            .0
+    }
+
+    fn saved_rectangle_stroke(dashes: NodeInput) -> DocumentNode {
+        let mut template = resolve_proto_node_type(stroke::IDENTIFIER)
+            .expect("pinned Stroke")
+            .node_template_input_override([
+                Some(NodeInput::node(NodeId(4), 0)),
+                Some(NodeInput::value(
+                    TaggedValue::Color(Color::BLUE.with_alpha(0.5)),
+                    false,
+                )),
+                Some(NodeInput::value(TaggedValue::Number(3.), false)),
+            ]);
+        template.inputs[stroke::DashPatternInput::INDEX] = dashes;
+        template.inputs[stroke::DashOffsetInput::INDEX] =
+            NodeInput::value(TaggedValue::Number(2.), false);
+        template.into_parts().0
+    }
+
+    #[test]
+    fn at_gra_node_271_273_2_renders_bounded_saved_rectangle_dashes() {
+        futures::executor::block_on(async {
+            let shape = saved_dash_rectangle();
+            let lengths = vec![4., -2., 6.];
+            let pattern = resolve_proto_node_type(dash_pattern::IDENTIFIER)
+                .expect("pinned Dash Pattern")
+                .node_template_input_override([Some(NodeInput::value(
+                    TaggedValue::Numbers(lengths.clone()),
+                    false,
+                ))])
+                .into_parts()
+                .0;
+            for (input, upstream) in [
+                (
+                    NodeInput::value(TaggedValue::DashPattern(lengths), false),
+                    vec![(NodeId(4), shape.clone())],
+                ),
+                (
+                    NodeInput::node(NodeId(5), 0),
+                    vec![(NodeId(4), shape.clone()), (NodeId(5), pattern)],
+                ),
+            ] {
+                let archive =
+                    saved_paint_value_artboard(saved_rectangle_stroke(input), upstream).await;
+                let original = archive.folder_files().expect("saved dashed rectangle");
+                let rendered = archive
+                    .render_document_canvas_svg(
+                        UVec2::splat(256),
+                        1.,
+                        None,
+                        path_monitor_viewport_budget(),
+                    )
+                    .await
+                    .expect("bounded pinned SVG stroke");
+                let RenderOutputType::Svg { svg, .. } = rendered.render.data else {
+                    panic!("saved dashed rectangle SVG");
+                };
+                for attribute in [
+                    r#"stroke-width="3""#,
+                    r#"stroke-opacity="0.5""#,
+                    r#"stroke-dasharray="4, 0, 6""#,
+                    r#"stroke-dashoffset="2""#,
+                ] {
+                    assert!(svg.contains(attribute), "{svg}");
+                }
+                assert_eq!(
+                    archive
+                        .folder_files()
+                        .expect("immutable saved dash profile"),
+                    original
+                );
+            }
+            for lengths in [vec![0., -2.], vec![1e-8, 1e-8]] {
+                let archive = saved_paint_value_artboard(
+                    saved_rectangle_stroke(NodeInput::value(
+                        TaggedValue::DashPattern(lengths),
+                        false,
+                    )),
+                    [(NodeId(4), shape.clone())],
+                )
+                .await;
+                assert!(matches!(
+                    archive
+                        .render_document_canvas_svg(
+                            UVec2::splat(256),
+                            1.,
+                            None,
+                            path_monitor_viewport_budget(),
+                        )
+                        .await,
+                    Err(GddArchiveError::GraphLayerPreviewBudget),
+                ));
+            }
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires a physical Metal adapter"]
+    fn at_gra_node_271_273_2_metal_renders_saved_rectangle_dashes() {
+        futures::executor::block_on(async {
+            let renderer = CanvasGpuRenderer::new()
+                .await
+                .expect("physical Metal renderer");
+            let adapter = renderer.metal_adapter_name().expect("Metal adapter");
+            let mut stroke_pixels = Vec::new();
+            for lengths in [vec![], vec![4., -2., 6.]] {
+                let archive = saved_paint_value_artboard(
+                    saved_rectangle_stroke(NodeInput::value(
+                        TaggedValue::DashPattern(lengths),
+                        false,
+                    )),
+                    [(NodeId(4), saved_dash_rectangle())],
+                )
+                .await;
+                let original = archive.folder_files().expect("immutable saved stroke");
+                let frame = archive
+                    .render_document_canvas(
+                        GddCanvasRenderTarget {
+                            resolution: UVec2::splat(256),
+                            scale: 1.,
+                            budget: path_monitor_viewport_budget(),
+                            raster: Some((&renderer, RenderMode::Normal)),
+                        },
+                        None,
+                    )
+                    .await
+                    .expect("render saved stroke on Metal");
+                let RenderOutputType::Buffer {
+                    data,
+                    width,
+                    height,
+                } = frame.render.data
+                else {
+                    panic!("physical Metal Canvas buffer");
+                };
+                assert_eq!((width, height), (256, 256));
+                stroke_pixels.push(
+                    data.as_chunks::<4>()
+                        .0
+                        .iter()
+                        .filter(|pixel| {
+                            let [red, green, blue, alpha] = **pixel;
+                            alpha > 32
+                                && blue > red.saturating_add(50)
+                                && blue > green.saturating_add(50)
+                        })
+                        .count(),
+                );
+                assert_eq!(
+                    archive.folder_files().expect("same source archive"),
+                    original
+                );
+            }
+            let [solid, dashed] = stroke_pixels.as_slice() else {
+                panic!("solid and dashed frames");
+            };
+            assert!(
+                *dashed > 0 && dashed < solid,
+                "solid {solid} colored pixels, dashed {dashed}"
+            );
+            eprintln!(
+                "Saved rectangle dashes rendered with {dashed} colored pixels versus {solid} solid pixels on {adapter}"
+            );
         });
     }
 
