@@ -120,7 +120,8 @@ use crate::graph::{
 use crate::node_catalog::{CatalogNodeInsert, NodeCatalog};
 use crate::tools::{
     CanvasArtworkMenuTarget, CanvasArtworkMenuTransform, CanvasArtworkNudgeForm,
-    CanvasArtworkTransformForm, CanvasPathMotion, CanvasPathPreview, CanvasPathTarget,
+    CanvasArtworkTransformForm, CanvasPathEditingChoice, CanvasPathEditingMode, CanvasPathMotion,
+    CanvasPathPreview, CanvasPathSelectionTarget, CanvasPathTarget,
 };
 
 actions!(
@@ -1302,6 +1303,7 @@ struct SavedSceneCanvas {
     selected_artboard: Option<StorageNodeId>,
     artwork_hit: Option<GddCanvasArtworkHit>,
     path_tool: Option<crate::tools::CanvasPathTool>,
+    path_editing_mode: CanvasPathEditingMode,
     fill_armed: bool,
     text_armed: bool,
     text_bounds_layer: Option<StorageNodeId>,
@@ -3308,6 +3310,7 @@ impl GraphiteDocumentItem {
             selected_artboard: None,
             artwork_hit: None,
             path_tool: None,
+            path_editing_mode: CanvasPathEditingMode::default(),
             fill_armed: false,
             text_armed: false,
             text_bounds_layer: None,
@@ -7308,6 +7311,8 @@ impl GraphiteDocumentItem {
             drawing_tool,
             layer_path,
             selected: Vec::new(),
+            selected_segments: Vec::new(),
+            selection_mode_error: None,
             pivot: ReferencePoint::None,
             handle_overlay: PathOverlayMode::AllHandles,
             selection_press: None,
@@ -7825,17 +7830,30 @@ impl GraphiteDocumentItem {
                 &tool.selected,
             )
         });
-        if event.modifiers.shift {
-            let point = handle.as_ref().map(|handle| handle.point()).or_else(|| {
-                archive
-                    .pick_canvas_path_anchor(document, &artwork, start)
-                    .map(|anchor| {
+        let anchor = (canvas.path_editing_mode.points() && handle.is_none())
+            .then(|| archive.pick_canvas_path_anchor(document, &artwork, start))
+            .flatten();
+        let segment = (canvas.path_editing_mode.segments()
+            && !event.modifiers.control
+            && handle.is_none()
+            && anchor.is_none())
+        .then(|| archive.pick_canvas_path_segment(document, &artwork, start))
+        .flatten();
+        let selection_target = segment.map(CanvasPathSelectionTarget::Segment).or_else(|| {
+            if !event.modifiers.shift {
+                return None;
+            }
+            handle
+                .as_ref()
+                .map(|handle| handle.point())
+                .or_else(|| {
+                    anchor.as_ref().map(|anchor| {
                         graphite_std::vector::misc::ManipulatorPointId::Anchor(anchor.point())
                     })
-            });
-            let Some(point) = point else {
-                return false;
-            };
+                })
+                .map(CanvasPathSelectionTarget::Point)
+        });
+        if let Some(target) = selection_target {
             let Some(tool) = self
                 .scene_canvas
                 .as_mut()
@@ -7845,7 +7863,7 @@ impl GraphiteDocumentItem {
             };
             tool.position_form = None;
             tool.selection_press = Some(crate::tools::CanvasPathSelectionPress {
-                point,
+                target,
                 pane,
                 start,
                 cancelled: false,
@@ -7888,8 +7906,7 @@ impl GraphiteDocumentItem {
                 }
             }
             None if !event.modifiers.alt => {
-                let Some(anchor) = archive.pick_canvas_path_anchor(document, &artwork, start)
-                else {
+                let Some(anchor) = anchor else {
                     return false;
                 };
                 CanvasPathTarget::Anchor(Arc::new(anchor))
@@ -7905,6 +7922,7 @@ impl GraphiteDocumentItem {
         };
         tool.position_form = None;
         tool.selected = target.point().into_iter().collect();
+        tool.selected_segments.clear();
         tool.drag = Some(crate::tools::CanvasPathAnchorDrag {
             identity: Arc::new(()),
             motion: target.motion(DVec2::ZERO, event.modifiers),
@@ -8001,14 +8019,7 @@ impl GraphiteDocumentItem {
                 && Arc::ptr_eq(&self.model.read(cx).revision, &canvas.revision)
                 && distance <= graphite_editor::consts::DRAG_THRESHOLD
             {
-                if !event.modifiers.shift {
-                    tool.selected.clear();
-                    tool.selected.push(press.point);
-                } else if tool.selected.contains(&press.point) {
-                    tool.selected.retain(|point| *point != press.point);
-                } else {
-                    tool.selected.push(press.point);
-                }
+                tool.select(press.target, event.modifiers.shift);
             }
             cx.stop_propagation();
             cx.notify();
@@ -10290,6 +10301,122 @@ impl GraphiteDocumentItem {
             )
     }
 
+    fn set_scene_path_editing_mode(
+        &mut self,
+        instance: &Arc<()>,
+        revision: &Arc<()>,
+        choice: CanvasPathEditingChoice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let shift = window.modifiers().shift;
+        let update = (|| {
+            let canvas = self.scene_canvas.as_ref().filter(|canvas| {
+                Arc::ptr_eq(instance, &canvas.instance) && Arc::ptr_eq(revision, &canvas.revision)
+            })?;
+            let tool = canvas.path_tool.as_ref().filter(|tool| {
+                tool.drawing_tool.is_none() && tool.drag.is_none() && tool.selection_press.is_none()
+            })?;
+            let (archive, document, artwork) = self.scene_path_context(cx)?;
+            let mode = canvas.path_editing_mode.click(choice, shift);
+            let mut points = tool.selected.clone();
+            let mut segments = tool.selected_segments.clone();
+            if !shift && mode != canvas.path_editing_mode {
+                match choice {
+                    CanvasPathEditingChoice::Point => {
+                        for point in archive
+                            .canvas_path_points_from_segments(document, &artwork, &segments)?
+                        {
+                            if !points.contains(&point) {
+                                points.push(point);
+                            }
+                        }
+                        segments.clear();
+                    }
+                    CanvasPathEditingChoice::Segment => {
+                        for segment in
+                            archive.canvas_path_segments_from_points(document, &artwork, &points)?
+                        {
+                            if !segments.contains(&segment) {
+                                segments.push(segment);
+                            }
+                        }
+                    }
+                }
+            }
+            Some((mode, points, segments))
+        })();
+        let Some(canvas) = self.scene_canvas.as_mut() else {
+            return;
+        };
+        let Some(tool) = canvas.path_tool.as_mut() else {
+            return;
+        };
+        if let Some((mode, points, segments)) = update {
+            if canvas.path_editing_mode != mode {
+                tool.position_form = None;
+            }
+            canvas.path_editing_mode = mode;
+            tool.selected = points;
+            tool.selected_segments = segments;
+            tool.selection_mode_error = None;
+            self.focus_handle.focus(window, cx);
+        } else {
+            tool.selection_mode_error =
+                Some("The selected Path is no longer available for this editing mode.".into());
+        }
+        cx.notify();
+    }
+
+    fn render_scene_path_editing_modes(
+        &self,
+        canvas: &SavedSceneCanvas,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        self.scene_path_context(cx)?;
+        let tool = canvas
+            .path_tool
+            .as_ref()
+            .filter(|tool| tool.drawing_tool.is_none())?;
+        let busy = tool.drag.is_some() || tool.selection_press.is_some();
+        let point_mode = canvas.path_editing_mode.points();
+        let segment_mode = canvas.path_editing_mode.segments();
+        let controls = [
+            (
+                "graphite-path-mode-point",
+                "Point Editing Mode",
+                "GRAPHITE-GDD-PATH-MODE-POINT",
+                CanvasPathEditingChoice::Point,
+                point_mode,
+            ),
+            (
+                "graphite-path-mode-segment",
+                "Segment Editing Mode",
+                "GRAPHITE-GDD-PATH-MODE-SEGMENT",
+                CanvasPathEditingChoice::Segment,
+                segment_mode,
+            ),
+        ];
+        Some(
+            h_flex()
+                .gap_1()
+                .children(controls.map(|(id, label, selector, choice, enabled)| {
+                    let instance = canvas.instance.clone();
+                    let revision = canvas.revision.clone();
+                    div().debug_selector(move || selector.into()).child(
+                        Button::new(id, label)
+                            .toggle_state(enabled)
+                            .disabled(busy)
+                            .on_click(cx.listener(move |item, _, window, cx| {
+                                item.set_scene_path_editing_mode(
+                                    &instance, &revision, choice, window, cx,
+                                );
+                            })),
+                    )
+                })),
+        )
+    }
+
     fn render_scene_path_handle_overlay(
         &self,
         canvas: &SavedSceneCanvas,
@@ -11281,6 +11408,7 @@ impl GraphiteDocumentItem {
             SavedSceneFrame::Failed(error) => Some((error.clone(), Color::Error)),
             _ => path_drag
                 .and_then(|drag| drag.preview_error.as_ref())
+                .or_else(|| canvas.path_tool.as_ref()?.selection_mode_error.as_ref())
                 .or(canvas.brush_error.as_ref())
                 .map(|error| (error.clone(), Color::Error)),
         };
@@ -11330,6 +11458,7 @@ impl GraphiteDocumentItem {
         });
         let shape_cursor = shape_gizmo.as_ref().map(|(_, cursor, _)| *cursor);
         let gradient_options = self.render_scene_gradient_options(canvas, window, cx);
+        let path_mode_controls = self.render_scene_path_editing_modes(canvas, cx);
         let path_handle_overlay = self.render_scene_path_handle_overlay(canvas, window, cx);
         let path_pivot = self.render_scene_path_pivot(canvas, window, cx);
         let drawing_tool = canvas.path_tool.as_ref().and_then(|tool| tool.drawing_tool);
@@ -11452,6 +11581,24 @@ impl GraphiteDocumentItem {
                 };
                 (points, tool.selected.clone(), offset)
             });
+        let path_segments = (|| {
+            let tool = canvas
+                .path_tool
+                .as_ref()
+                .filter(|tool| !tool.selected_segments.is_empty())?;
+            let (archive, document, artwork) = path_context.as_ref()?;
+            let target = canvas.target?;
+            let mut context =
+                source_overlay_context(target.logical_size(), target.scale, visibility?).ok()?;
+            archive.overlay_canvas_path_segments(
+                document,
+                artwork,
+                &tool.selected_segments,
+                &mut context,
+            )?;
+            let scene = context.take_scene();
+            CanvasOverlay::decode(scene.encoding(), target.scale, &SOURCE_HANDLE_BUDGET).ok()
+        })();
         let path_marker_colors = (cx.theme().colors().text_accent, cx.theme().colors().text);
         let brush_enabled = crate::tools::brush_tool_enabled(cx);
         let show_brush = !graph_overlay_open
@@ -11959,6 +12106,11 @@ canvas.resize_armed = !canvas.resize_armed;
                                         handles.paint(bounds.origin, window);
                                     });
                                 }
+                                if let Some(segments) = path_segments {
+                                    window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                                        segments.paint(bounds.origin, window);
+                                    });
+                                }
                                 if let Some((points, selected, offset)) = path_markers {
                                     window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
                                         crate::tools::paint_canvas_path_anchors(
@@ -12195,6 +12347,7 @@ canvas.resize_armed = !canvas.resize_armed;
                                     item.toggle_scene_path_tool(None, window, cx);
                                 })))
                         ))
+                        .children(path_mode_controls)
                         .children(path_handle_overlay)
                         .children(path_pivot)
                         .when(path_position.is_some(), |controls| controls.child(
@@ -41523,6 +41676,215 @@ pub(crate) mod tests {
         assert_eq!(
             original.segment_domain.end_point(),
             changed.segment_domain.end_point()
+        );
+    }
+
+    #[gpui::test]
+    async fn at_gra_path_001_002_2_workspace_switches_point_and_segment_modes(
+        cx: &mut TestAppContext,
+    ) {
+        use graphite_document_graph_storage::NodeMetadataSource;
+        use graphite_editor::messages::portfolio::document::utility_types::network_interface::storage_metadata::StorageMetadataView;
+        use graphite_std::{
+            vector::misc::{ManipulatorPointId, point_to_dvec2},
+            vector_types::kurbo::ParamCurve,
+        };
+
+        const POINT: &str = "GRAPHITE-GDD-PATH-MODE-POINT";
+        const SEGMENT: &str = "GRAPHITE-GDD-PATH-MODE-SEGMENT";
+        let SavedVectorFixture {
+            original,
+            origin,
+            curve_to_artboard,
+            ..
+        } = saved_vector_fixture_with_full_path(None, None, true).await;
+        let (workspace, window) = native_workspace(cx).await;
+        window.simulate_resize(gpui::size(px(1400.), px(1050.)));
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let source = PathBuf::from("/project/point-and-segment-modes.gdd.zip");
+        filesystem
+            .write(&source, &original)
+            .await
+            .expect("save F-PATH source");
+        let item = workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(source.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open saved Path")
+            .downcast::<GraphiteDocumentItem>()
+            .expect("native Graphite document");
+        paint(window);
+        click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+        assert!(window.debug_bounds(POINT).is_none());
+        assert!(window.debug_bounds(SEGMENT).is_none());
+        click(window, "GRAPHITE-GDD-CANVAS-BACK");
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+        let pane = window
+            .debug_bounds("GRAPHITE-GDD-DOCUMENT-CANVAS")
+            .expect("Canvas");
+        let to_window = |position: DVec2| {
+            pane.origin + gpui::point(px(position.x as f32), px(position.y as f32))
+        };
+        let curve_point = origin + curve_to_artboard.transform_point2(DVec2::new(35., 30.));
+        let pane_point = item.read_with(window, |item, _| {
+            let canvas = item.scene_canvas.as_ref().expect("Canvas");
+            canvas
+                .navigation
+                .expect("camera")
+                .document_to_pane(canvas.target.expect("target").logical_size())
+                .transform_point2(curve_point)
+        });
+        click_graph_point(
+            window,
+            to_window(pane_point),
+            gpui::MouseButton::Left,
+            Default::default(),
+        );
+        click(window, "GRAPHITE-GDD-CANVAS-PATH-POINTS");
+
+        let (vector, segment, segment_position, endpoints, baseline) =
+            item.read_with(window, |item, cx| {
+                let (archive, document, artwork) =
+                    item.scene_path_context(cx).expect("selected saved Path");
+                let vector = selected_f_path_vector(document, &artwork);
+                assert_f_path_fixture(&vector);
+                let (segment, curve, first, last) =
+                    vector.segment_iter().next().expect("first source curve");
+                let interface = &document.network_interface;
+                let storage = StorageMetadataView::new(interface);
+                let layer = document
+                    .metadata()
+                    .all_layers()
+                    .find(|layer| {
+                        storage.storage_node_id(&[], layer.to_node()).as_ref()
+                            == artwork.layer_path().last()
+                    })
+                    .expect("selected Path layer");
+                let transform = document
+                    .metadata()
+                    .transform_to_viewport_if_feeds(layer, interface);
+                let midpoint = transform.transform_point2(point_to_dvec2(curve.eval(0.5)));
+                assert_eq!(
+                    archive.pick_canvas_path_segment(document, &artwork, midpoint),
+                    Some(segment)
+                );
+                let endpoints = [first, last].map(|id| {
+                    let position = vector
+                        .point_domain
+                        .position_from_id(id)
+                        .expect("source anchor position");
+                    (
+                        ManipulatorPointId::Anchor(id),
+                        to_window(transform.transform_point2(position)),
+                    )
+                });
+                let baseline = (item.model.read(cx).revision.clone(), archive.history_len());
+                (vector, segment, to_window(midpoint), endpoints, baseline)
+            });
+        let state = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, _| {
+                let canvas = item.scene_canvas.as_ref().expect("Canvas");
+                let tool = canvas.path_tool.as_ref().expect("active Path tool");
+                (
+                    canvas.path_editing_mode,
+                    tool.selected.clone(),
+                    tool.selected_segments.clone(),
+                )
+            })
+        };
+        assert_eq!(
+            state(window),
+            (CanvasPathEditingMode::Point, vec![], vec![])
+        );
+        click(window, POINT);
+        assert_eq!(state(window).0, CanvasPathEditingMode::Point);
+
+        let shift = gpui::Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        click_graph_point(
+            window,
+            endpoints[0].1,
+            gpui::MouseButton::Left,
+            Default::default(),
+        );
+        click_graph_point(window, endpoints[1].1, gpui::MouseButton::Left, shift);
+        assert_eq!(state(window).1, [endpoints[0].0, endpoints[1].0]);
+        click(window, SEGMENT);
+        assert_eq!(
+            state(window),
+            (
+                CanvasPathEditingMode::Segment,
+                vec![endpoints[0].0, endpoints[1].0],
+                vec![segment]
+            )
+        );
+
+        let click_mode_with_shift = |window: &mut gpui::VisualTestContext, selector| {
+            let position = window
+                .debug_bounds(selector)
+                .expect("mode control")
+                .center();
+            window.simulate_modifiers_change(shift);
+            click_graph_point(window, position, gpui::MouseButton::Left, shift);
+            window.simulate_modifiers_change(gpui::Modifiers::default());
+            paint(window);
+        };
+        click_mode_with_shift(window, POINT);
+        assert_eq!(state(window).0, CanvasPathEditingMode::Both);
+        click_mode_with_shift(window, SEGMENT);
+        assert_eq!(state(window).0, CanvasPathEditingMode::Point);
+        click(window, SEGMENT);
+        assert_eq!(state(window).0, CanvasPathEditingMode::Segment);
+
+        window.simulate_mouse_down(segment_position, gpui::MouseButton::Left, shift);
+        paint(window);
+        window.simulate_keystrokes("escape");
+        window.simulate_mouse_up(segment_position, gpui::MouseButton::Left, shift);
+        window.run_until_parked();
+        paint(window);
+        assert_eq!(state(window).2, vec![segment]);
+        click_graph_point(window, segment_position, gpui::MouseButton::Left, shift);
+        assert!(state(window).2.is_empty());
+        click_graph_point(
+            window,
+            segment_position,
+            gpui::MouseButton::Left,
+            Default::default(),
+        );
+        assert_eq!(
+            state(window),
+            (CanvasPathEditingMode::Segment, vec![], vec![segment])
+        );
+        click(window, POINT);
+        let (mode, selected, segments) = state(window);
+        assert_eq!(mode, CanvasPathEditingMode::Point);
+        assert!(segments.is_empty());
+        assert_eq!(selected.len(), 2);
+        assert!(
+            endpoints
+                .iter()
+                .all(|endpoint| selected.contains(&endpoint.0))
+        );
+        item.read_with(window, |item, cx| {
+            let (archive, document, artwork) =
+                item.scene_path_context(cx).expect("same saved Path");
+            assert_eq!(selected_f_path_vector(document, &artwork), vector);
+            assert_eq!(archive.history_len(), baseline.1);
+            assert!(Arc::ptr_eq(&item.model.read(cx).revision, &baseline.0));
+            assert!(!item.is_dirty(cx));
+        });
+        assert_eq!(
+            filesystem
+                .load_bytes(&source)
+                .await
+                .expect("untouched input ZIP"),
+            original.as_ref()
         );
     }
 

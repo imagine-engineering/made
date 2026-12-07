@@ -22,7 +22,7 @@ use graphite_graph_craft::document::value::DVec2;
 use graphite_std::{
     brush::{Channel, Stroke},
     transform::ReferencePoint,
-    vector::misc::ManipulatorPointId,
+    vector::{SegmentId, misc::ManipulatorPointId},
 };
 use settings::SettingsStore;
 
@@ -61,10 +61,59 @@ pub(crate) struct CanvasArtworkTransformForm {
     pub error: Option<SharedString>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CanvasPathEditingMode {
+    #[default]
+    Point,
+    Segment,
+    Both,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum CanvasPathEditingChoice {
+    Point,
+    Segment,
+}
+
+impl CanvasPathEditingMode {
+    pub fn points(self) -> bool {
+        self != Self::Segment
+    }
+
+    pub fn segments(self) -> bool {
+        self != Self::Point
+    }
+
+    pub fn click(self, choice: CanvasPathEditingChoice, shift: bool) -> Self {
+        use CanvasPathEditingChoice::{Point, Segment};
+
+        if !shift {
+            return match choice {
+                Point => Self::Point,
+                Segment => Self::Segment,
+            };
+        }
+        match (self, choice) {
+            (Self::Both, Point) => Self::Segment,
+            (Self::Both, Segment) => Self::Point,
+            (Self::Point, Segment) | (Self::Segment, Point) => Self::Both,
+            _ => self,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum CanvasPathSelectionTarget {
+    Point(ManipulatorPointId),
+    Segment(SegmentId),
+}
+
 pub(crate) struct CanvasPathTool {
     pub drawing_tool: Option<GddCanvasDrawingTool>,
     pub layer_path: Vec<StorageNodeId>,
     pub selected: Vec<ManipulatorPointId>,
+    pub selected_segments: Vec<SegmentId>,
+    pub selection_mode_error: Option<SharedString>,
     pub pivot: ReferencePoint,
     pub handle_overlay: PathOverlayMode,
     pub selection_press: Option<CanvasPathSelectionPress>,
@@ -73,6 +122,26 @@ pub(crate) struct CanvasPathTool {
 }
 
 impl CanvasPathTool {
+    pub fn select(&mut self, target: CanvasPathSelectionTarget, extend: bool) {
+        match target {
+            CanvasPathSelectionTarget::Point(point) => {
+                if !extend {
+                    self.selected_segments.clear();
+                }
+                apply_path_selection(&mut self.selected, point, extend);
+            }
+            CanvasPathSelectionTarget::Segment(segment) => {
+                if !extend {
+                    if self.selected_segments.contains(&segment) {
+                        return;
+                    }
+                    self.selected.clear();
+                }
+                apply_path_selection(&mut self.selected_segments, segment, extend);
+            }
+        }
+    }
+
     pub fn idle_selected_point(&self) -> Option<ManipulatorPointId> {
         if self.drag.is_some() || self.selection_press.is_some() {
             return None;
@@ -86,6 +155,16 @@ impl CanvasPathTool {
         };
         Some(*point)
     }
+}
+
+fn apply_path_selection<T: PartialEq>(selection: &mut Vec<T>, target: T, extend: bool) {
+    if !extend {
+        selection.clear();
+    } else if let Some(index) = selection.iter().position(|selected| *selected == target) {
+        selection.remove(index);
+        return;
+    }
+    selection.push(target);
 }
 
 pub(crate) struct CanvasPathPositionForm {
@@ -122,7 +201,7 @@ impl CanvasPathPositionForm {
 }
 
 pub(crate) struct CanvasPathSelectionPress {
-    pub point: ManipulatorPointId,
+    pub target: CanvasPathSelectionTarget,
     pub pane: gpui::Bounds<gpui::Pixels>,
     pub start: DVec2,
     pub cancelled: bool,

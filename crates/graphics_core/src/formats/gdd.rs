@@ -13448,6 +13448,94 @@ impl InspectedGddV1 {
         Some(markers)
     }
 
+    pub fn pick_canvas_path_segment(
+        &self,
+        document: &DocumentMessageHandler,
+        selection: &GddCanvasArtworkHit,
+        position: DVec2,
+    ) -> Option<SegmentId> {
+        if !position.is_finite() {
+            return None;
+        }
+        let (layer, _) = self.canvas_path_layer(document, selection)?;
+        let mut shape = ShapeState::default();
+        shape.set_selected_layers(vec![layer]);
+        shape
+            .upper_closest_segment(
+                &document.network_interface,
+                position,
+                graphite_editor::consts::SELECTION_THRESHOLD,
+            )
+            .map(|target| target.segment())
+    }
+
+    pub fn canvas_path_segments_from_points(
+        &self,
+        document: &DocumentMessageHandler,
+        selection: &GddCanvasArtworkHit,
+        points: &[ManipulatorPointId],
+    ) -> Option<Vec<SegmentId>> {
+        let (layer, _) = self.canvas_path_layer(document, selection)?;
+        let vector = document.network_interface.compute_modified_vector(layer)?;
+        let anchors = points
+            .iter()
+            .filter_map(|point| point.as_anchor())
+            .collect::<BTreeSet<_>>();
+        Some(
+            vector
+                .segment_iter()
+                .filter(|(_, _, start, end)| anchors.contains(start) && anchors.contains(end))
+                .map(|(segment, _, _, _)| segment)
+                .collect(),
+        )
+    }
+
+    pub fn canvas_path_points_from_segments(
+        &self,
+        document: &DocumentMessageHandler,
+        selection: &GddCanvasArtworkHit,
+        segments: &[SegmentId],
+    ) -> Option<Vec<ManipulatorPointId>> {
+        let (layer, _) = self.canvas_path_layer(document, selection)?;
+        let vector = document.network_interface.compute_modified_vector(layer)?;
+        let mut anchors = BTreeSet::new();
+        for &segment in segments {
+            anchors.insert(vector.segment_start_from_id(segment)?);
+            anchors.insert(vector.segment_end_from_id(segment)?);
+        }
+        Some(
+            anchors
+                .into_iter()
+                .map(ManipulatorPointId::Anchor)
+                .collect(),
+        )
+    }
+
+    pub fn overlay_canvas_path_segments(
+        &self,
+        document: &DocumentMessageHandler,
+        selection: &GddCanvasArtworkHit,
+        segments: &[SegmentId],
+        overlay: &mut OverlayContext,
+    ) -> Option<()> {
+        let (layer, _) = self.canvas_path_layer(document, selection)?;
+        let interface = &document.network_interface;
+        let transform = document
+            .metadata()
+            .transform_to_viewport_if_feeds(layer, interface);
+        if !transform.inverse().is_finite() {
+            return None;
+        }
+        let vector = interface.compute_modified_vector(layer)?;
+        let segments = segments.iter().copied().collect::<BTreeSet<_>>();
+        for (id, curve, _, _) in vector.segment_iter() {
+            if segments.contains(&id) {
+                overlay.outline_select_bezier(curve, transform);
+            }
+        }
+        Some(())
+    }
+
     pub fn canvas_path_anchor_positions(
         &self,
         document: &DocumentMessageHandler,
