@@ -35,7 +35,7 @@ use graphics_core::formats::{
         GddCanvasDrawingGesture, GddCanvasDrawingSettings, GddCanvasDrawingTool,
         GddCanvasDrawnLayer, GddCanvasGridResizeEdit, GddCanvasPathAnchor, GddCanvasPathDeleteMode,
         GddCanvasPathEdit, GddCanvasPathHandle, GddCanvasPathHandleEdit, GddCanvasPathHandleKey,
-        GddCanvasPathHandleModifiers, GddCanvasPathPointer, GddCanvasPathSegmentSplit,
+        GddCanvasPathHandleModifiers, GddCanvasPathPointer, GddCanvasPathSegmentClick,
         GddCanvasPathTransformStart, GddCanvasRenderTarget, GddCanvasShape,
         GddCanvasShapeEndpointEdit, GddCanvasShapeGizmoEdit, GddCanvasShapePaint,
         GddCanvasTextBoundsGesture, GddCanvasTextDraft, GddCanvasTextStyle,
@@ -8268,8 +8268,8 @@ impl GraphiteDocumentItem {
                             .finish(motion.pointer_at(drag.start))
                             .map(|edit| edit.map(|edit| CanvasPathEdit::Handle(Box::new(edit))))
                     } else {
-                        self.commit_scene_path_segment_split(
-                            gesture.split(),
+                        self.commit_scene_path_segment_click(
+                            gesture.finish_click(),
                             event.modifiers.shift,
                             window,
                             cx,
@@ -8332,18 +8332,17 @@ impl GraphiteDocumentItem {
         true
     }
 
-    fn commit_scene_path_segment_split(
+    fn commit_scene_path_segment_click(
         &mut self,
-        split: Result<Option<GddCanvasPathSegmentSplit>, GddArchiveError>,
+        edit: Result<GddCanvasPathSegmentClick, GddArchiveError>,
         extend: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         use graphite_std::vector::misc::ManipulatorPointId;
 
-        let split = match split {
-            Ok(Some(split)) => split,
-            Ok(None) => return,
+        let edit = match edit {
+            Ok(edit) => edit,
             Err(error) => {
                 self.copy_feedback = Some((error.to_string().into(), Color::Error));
                 return;
@@ -8355,27 +8354,44 @@ impl GraphiteDocumentItem {
         let Some(tool) = &canvas.path_tool else {
             return;
         };
-        let segment_selected = tool.selected_segments.contains(&split.original_segment);
         let mut points = tool.selected.clone();
-        if canvas.path_editing_mode.points() || segment_selected {
-            if !extend {
-                points.clear();
-            }
-            points.push(ManipulatorPointId::Anchor(split.point));
-        }
         let mut segments = tool.selected_segments.clone();
-        if segment_selected {
-            segments.retain(|segment| *segment != split.original_segment);
-            segments.extend(split.segments);
-        }
-        self.stage_scene_path_selection_edit(
-            Ok(split.edit),
-            points,
-            Some(segments),
-            None,
-            window,
-            cx,
-        );
+        let edit = match edit {
+            GddCanvasPathSegmentClick::Split {
+                edit,
+                point,
+                original_segment,
+                segments: children,
+            } => {
+                let segment_selected = segments.contains(&original_segment);
+                if canvas.path_editing_mode.points() || segment_selected {
+                    if !extend {
+                        points.clear();
+                    }
+                    points.push(ManipulatorPointId::Anchor(point));
+                }
+                if segment_selected {
+                    segments.retain(|segment| *segment != original_segment);
+                    segments.extend(children);
+                }
+                edit
+            }
+            GddCanvasPathSegmentClick::Dissolve {
+                edit,
+                segment,
+                removed_anchors,
+            } => {
+                points.retain(|point| match point {
+                    ManipulatorPointId::Anchor(id) => !removed_anchors.contains(id),
+                    ManipulatorPointId::PrimaryHandle(id) | ManipulatorPointId::EndHandle(id) => {
+                        *id != segment
+                    }
+                });
+                segments.retain(|id| *id != segment);
+                edit
+            }
+        };
+        self.stage_scene_path_selection_edit(Ok(edit), points, Some(segments), None, window, cx);
     }
 
     fn prepare_direct_path_handle_edit(
@@ -43116,6 +43132,12 @@ pub(crate) mod tests {
 
     #[gpui::test]
     #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_path_002_2_workspace_dissolves_a_saved_cubic_segment(cx: &mut TestAppContext) {
+        check_native_path_topology_edit(cx, NativePathTopologyTest::DissolveSegment).await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
     async fn at_gra_path_002_2_workspace_molds_a_saved_cubic_segment(cx: &mut TestAppContext) {
         check_native_path_topology_edit(cx, NativePathTopologyTest::MoldSegment).await;
     }
@@ -49286,6 +49308,7 @@ pub(crate) mod tests {
         RestoreCollapsedHandle,
         MoldSegment,
         SplitSegment,
+        DissolveSegment,
         Duplicate,
         Copy,
         Cut,
@@ -49452,7 +49475,10 @@ pub(crate) mod tests {
             });
             (id, endpoints)
         };
-        let before = if matches!(edit, NativePathTopologyTest::Slide) {
+        let before = if matches!(
+            edit,
+            NativePathTopologyTest::Slide | NativePathTopologyTest::DissolveSegment
+        ) {
             choose_point(window, *joining);
             click(window, "GRAPHITE-GDD-CANVAS-PATH-COLLINEAR");
             choose_point(window, *joining);
@@ -50828,6 +50854,91 @@ pub(crate) mod tests {
                 2
             );
             closed
+        } else if matches!(edit, NativePathTopologyTest::DissolveSegment) {
+            use graphite_std::vector::misc::ManipulatorPointId;
+
+            let (segment, [start, end]) = select_segment(window);
+            assert_eq!(before.connected_count(start), 1);
+            assert_eq!(before.connected_count(end), 2);
+            let join = ManipulatorPointId::Anchor(end);
+            assert!(before.colinear(join));
+            let (_, position, _) = first_segment(window);
+            let location = pane.origin + gpui::point(px(position.x as f32), px(position.y as f32));
+            let modifiers = gpui::Modifiers {
+                alt: true,
+                control: true,
+                ..Default::default()
+            };
+            let begin = |window: &mut gpui::VisualTestContext| {
+                window.simulate_mouse_down(location, gpui::MouseButton::Left, modifiers);
+                paint(window);
+                item.read_with(window, |item, cx| {
+                    assert!(Arc::ptr_eq(&item.model.read(cx).revision, &baseline.0));
+                    let tool = item
+                        .scene_canvas
+                        .as_ref()
+                        .expect("Canvas")
+                        .path_tool
+                        .as_ref()
+                        .expect("Path");
+                    assert!(matches!(
+                        tool.drag.as_ref().map(|drag| &drag.target),
+                        Some(CanvasPathTarget::MoldSegment { moved: false, .. })
+                    ));
+                    assert_eq!(tool.selected_segments, [segment]);
+                });
+            };
+            begin(window);
+            window.simulate_keystrokes("escape");
+            window.simulate_mouse_up(location, gpui::MouseButton::Left, modifiers);
+            paint(window);
+            assert_eq!(saved_vector(window), before);
+            begin(window);
+            window.simulate_mouse_up(location, gpui::MouseButton::Left, modifiers);
+            window.run_until_parked();
+            paint(window);
+            let dissolved = saved_vector(window);
+            assert_eq!(
+                dissolved.point_domain.ids().len(),
+                before.point_domain.ids().len() - 1
+            );
+            assert_eq!(
+                dissolved.segment_domain.ids().len(),
+                before.segment_domain.ids().len() - 1
+            );
+            assert!(dissolved.segment_points_from_id(segment).is_none());
+            assert!(dissolved.point_domain.position_from_id(start).is_none());
+            assert_eq!(
+                dissolved.point_domain.position_from_id(end),
+                before.point_domain.position_from_id(end)
+            );
+            assert!(!dissolved.colinear(join));
+            assert!(
+                dissolved
+                    .colinear_manipulators
+                    .iter()
+                    .all(|pair| pair.iter().all(|handle| handle.segment != segment))
+            );
+            for (id, geometry, first, last) in before.segment_iter() {
+                if id != segment {
+                    assert_eq!(
+                        dissolved.segment_points_from_id(id),
+                        Some((first, last, geometry))
+                    );
+                }
+            }
+            item.read_with(window, |item, _| {
+                let tool = item
+                    .scene_canvas
+                    .as_ref()
+                    .expect("Canvas")
+                    .path_tool
+                    .as_ref()
+                    .expect("Path");
+                assert!(tool.selected.is_empty());
+                assert!(tool.selected_segments.is_empty());
+            });
+            dissolved
         } else if matches!(edit, NativePathTopologyTest::SplitSegment) {
             use graphite_std::{vector::misc::ManipulatorPointId, vector_types::kurbo::ParamCurve};
 

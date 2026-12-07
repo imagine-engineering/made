@@ -1783,11 +1783,18 @@ pub struct GddCanvasPathSegmentGesture {
     delete_pressed: bool,
 }
 
-pub struct GddCanvasPathSegmentSplit {
-    pub edit: GddCanvasPathEdit,
-    pub point: PointId,
-    pub original_segment: SegmentId,
-    pub segments: [SegmentId; 2],
+pub enum GddCanvasPathSegmentClick {
+    Split {
+        edit: GddCanvasPathEdit,
+        point: PointId,
+        original_segment: SegmentId,
+        segments: [SegmentId; 2],
+    },
+    Dissolve {
+        edit: GddCanvasPathEdit,
+        segment: SegmentId,
+        removed_anchors: Vec<PointId>,
+    },
 }
 
 impl GddCanvasPathSegmentGesture {
@@ -1806,10 +1813,15 @@ impl GddCanvasPathSegmentGesture {
         self.drag.finish(pointer)
     }
 
-    pub fn split(self) -> Result<Option<GddCanvasPathSegmentSplit>, GddArchiveError> {
+    pub fn finish_click(self) -> Result<GddCanvasPathSegmentClick, GddArchiveError> {
         if self.delete_pressed {
-            return Ok(None);
+            self.dissolve()
+        } else {
+            self.split()
         }
+    }
+
+    fn split(self) -> Result<GddCanvasPathSegmentClick, GddArchiveError> {
         let original_segment = self.target.segment();
         let mut responses = VecDeque::new();
         let (point, segments) = self.target.adjusted_insert(&mut responses);
@@ -1861,7 +1873,7 @@ impl GddCanvasPathSegmentGesture {
                 _ => Err(GddArchiveError::UnsupportedCanvasPathInsertion),
             })
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(Some(GddCanvasPathSegmentSplit {
+        Ok(GddCanvasPathSegmentClick::Split {
             edit: GddCanvasPathEdit {
                 snapshot,
                 storage_id,
@@ -1876,7 +1888,76 @@ impl GddCanvasPathSegmentGesture {
             point,
             original_segment,
             segments,
-        }))
+        })
+    }
+
+    fn dissolve(self) -> Result<GddCanvasPathSegmentClick, GddArchiveError> {
+        let GddCanvasPathDragGesture {
+            snapshot,
+            storage_id,
+            source_vector,
+            document,
+            shape,
+            layer,
+            ..
+        } = self.drag;
+        let segment = self.target.segment();
+        let points = self.target.points();
+        let vector = document
+            .network_interface
+            .compute_modified_vector(layer)
+            .filter(|vector| vector.segment_points_from_id(segment).is_some())
+            .ok_or(GddArchiveError::UnsupportedCanvasPathDelete)?;
+        let removed_anchors = points
+            .into_iter()
+            .filter(|&point| vector.connected_count(point) == 1)
+            .collect::<Vec<_>>();
+        let mut responses = VecDeque::new();
+        shape.dissolve_segment(&mut responses, layer, &vector, segment, points);
+        let changes = responses
+            .into_iter()
+            .map(|response| match response {
+                Message::Portfolio(PortfolioMessage::Document(
+                    DocumentMessage::GraphOperation(GraphOperationMessage::Vector {
+                        layer: owner,
+                        modification_type,
+                    }),
+                )) if owner == layer => match modification_type {
+                    VectorModificationType::RemoveSegment { id } if id == segment => {
+                        Ok(modification_type)
+                    }
+                    VectorModificationType::RemovePoint { id } if removed_anchors.contains(&id) => {
+                        Ok(modification_type)
+                    }
+                    VectorModificationType::SetG1Continuous {
+                        handles,
+                        enabled: false,
+                    } if handles.iter().any(|handle| handle.segment == segment)
+                        && vector.colinear_manipulators.contains(&handles) =>
+                    {
+                        Ok(modification_type)
+                    }
+                    _ => Err(GddArchiveError::UnsupportedCanvasPathDelete),
+                },
+                _ => Err(GddArchiveError::UnsupportedCanvasPathDelete),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(GddCanvasPathSegmentClick::Dissolve {
+            edit: GddCanvasPathEdit {
+                snapshot,
+                storage_id,
+                source_vector,
+                change: CanvasPathChange::Delete {
+                    points: Vec::new(),
+                    segments: vec![segment],
+                    segments_only: true,
+                    mode: GddCanvasPathDeleteMode::Repair,
+                },
+                changes: CanvasPathChanges::Operations(changes),
+            },
+            segment,
+            removed_anchors,
+        })
     }
 }
 
