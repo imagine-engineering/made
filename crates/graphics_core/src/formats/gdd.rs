@@ -153,6 +153,7 @@ use graphite_raster_nodes::{
     std_nodes::{combine_channels, empty_image, image as raster_image, mandelbrot, noise_pattern},
 };
 use graphite_std::raster_nodes::image_color_palette::image_color_palette;
+use graphite_std::vector_nodes::assign_colors;
 use graphite_std::{
     Vector,
     application_io::{ExportFormat as SvgExportFormat, RenderConfig},
@@ -5328,6 +5329,7 @@ enum SavedGraphicProfile {
     GradientSetting,
     GradientStops,
     GradientColorConversion,
+    AssignColors,
     GradientTransform,
     Image,
     ImageColorPalette,
@@ -26175,6 +26177,39 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
                 SavedGraphicProfile::Transform,
             )
         }
+        DocumentNodeImplementation::ProtoNode(identifier)
+            if identifier == &assign_colors::IDENTIFIER =>
+        {
+            let [
+                content,
+                fill,
+                stroke,
+                gradient,
+                reverse,
+                randomize,
+                seed,
+                repeat_every,
+            ] = node.inputs.as_slice()
+            else {
+                return None;
+            };
+            if !output_wire(content)
+                || [fill, stroke, reverse, randomize].into_iter().any(|input| {
+                    !matches!(input.as_value(), Some(TaggedValue::Bool(_)))
+                })
+                || !matches!(gradient.as_value(), Some(TaggedValue::GradientRamp(ramp)) if valid_saved_gradient_ramp(ramp))
+                || [seed, repeat_every].into_iter().any(|input| {
+                    !matches!(input.as_value(), Some(TaggedValue::Integer(value)) if *value >= 0)
+                })
+            {
+                return None;
+            }
+            (
+                resolve_proto_node_type(assign_colors::IDENTIFIER)?,
+                node.inputs.iter().enumerate().collect(),
+                SavedGraphicProfile::AssignColors,
+            )
+        }
         DocumentNodeImplementation::ProtoNode(identifier) if identifier == &stroke::IDENTIFIER => {
             let [
                 content,
@@ -36325,6 +36360,132 @@ mod tests {
                 transform(gradient_shift::IDENTIFIER, extreme, &[f64::MAX]),
                 transform(gradient_stretch::IDENTIFIER, ramp.clone(), &[f64::MAX, -1.]),
                 transform(gradient_stretch::IDENTIFIER, ramp, &[1., f64::NAN]),
+            ] {
+                assert!(checked_saved_graphic_node(&invalid).is_none());
+            }
+        });
+    }
+
+    #[test]
+    fn at_gra_node_270_2_assigns_saved_vector_fill_or_stroke_colors() {
+        use graphite_std::vector_types::gradient::GradientStops;
+
+        futures::executor::block_on(async {
+            let boolean = |value| Some(NodeInput::value(TaggedValue::Bool(value), false));
+            let number = |value| Some(NodeInput::value(TaggedValue::Number(value), false));
+            let integer = |value| Some(NodeInput::value(TaggedValue::Integer(value), false));
+            let color = |value| Some(NodeInput::value(TaggedValue::Color(value), false));
+            let wire = |node| Some(NodeInput::node(NodeId(node), 0));
+            let ramp = GradientRamp::from(GradientStops {
+                color: vec![
+                    Color::RED.with_alpha(0.25),
+                    Color::GREEN.with_alpha(0.5),
+                    Color::BLUE.with_alpha(0.75),
+                ],
+                position: Some(vec![0., 0.5, 1.]),
+                midpoint: None,
+            });
+            let assign = |fill, stroke, reverse, seed, repeat_every| {
+                resolve_proto_node_type(assign_colors::IDENTIFIER)
+                    .expect("pinned Assign Colors")
+                    .node_template_input_override([
+                        wire(7),
+                        boolean(fill),
+                        boolean(stroke),
+                        Some(NodeInput::value(
+                            TaggedValue::GradientRamp(ramp.clone()),
+                            false,
+                        )),
+                        boolean(reverse),
+                        boolean(false),
+                        integer(seed),
+                        integer(repeat_every),
+                    ])
+                    .into_parts()
+                    .0
+            };
+            for (fill_color, stroke_color, reverse) in [(true, false, false), (false, true, true)] {
+                let shape = resolve_proto_node_type(rectangle::IDENTIFIER)
+                    .expect("pinned Rectangle")
+                    .node_template_input_override([None, number(12.), number(12.)])
+                    .into_parts()
+                    .0;
+                let filled = resolve_proto_node_type(fill::IDENTIFIER)
+                    .expect("pinned Fill")
+                    .node_template_input_override([wire(4), color(Color::YELLOW)])
+                    .into_parts()
+                    .0;
+                let stroked = resolve_proto_node_type(stroke::IDENTIFIER)
+                    .expect("pinned Stroke")
+                    .node_template_input_override([wire(5), color(Color::BLACK), number(3.)])
+                    .into_parts()
+                    .0;
+                let repeated = resolve_proto_node_type(repeat_array::IDENTIFIER)
+                    .expect("pinned Repeat Array")
+                    .node_template_input_override([
+                        wire(6),
+                        Some(NodeInput::value(
+                            TaggedValue::DVec2(DVec2::new(24., 0.)),
+                            false,
+                        )),
+                        number(0.),
+                        integer(3),
+                    ])
+                    .into_parts()
+                    .0;
+                let archive = saved_paint_value_artboard(
+                    assign(fill_color, stroke_color, reverse, 0, 0),
+                    [
+                        (NodeId(4), shape),
+                        (NodeId(5), filled),
+                        (NodeId(6), stroked),
+                        (NodeId(7), repeated),
+                    ],
+                )
+                .await;
+                let files = archive.folder_files().expect("saved Assign Colors archive");
+                let rendered = archive
+                    .render_document_canvas_svg(
+                        UVec2::splat(256),
+                        1.,
+                        None,
+                        path_monitor_viewport_budget(),
+                    )
+                    .await
+                    .expect("pinned recolored paths");
+                let RenderOutputType::Svg { svg, .. } = rendered.render.data else {
+                    panic!("saved Assign Colors SVG");
+                };
+                let svg = svg.to_ascii_lowercase();
+                let attribute = if fill_color { "fill" } else { "stroke" };
+                let samples = if reverse {
+                    ["#0000ff", "#00ff00", "#ff0000"]
+                } else {
+                    ["#ff0000", "#00ff00", "#0000ff"]
+                };
+                let positions =
+                    samples.map(|sample| svg.find(&format!(r#"{attribute}="{sample}""#)));
+                let [Some(first), Some(second), Some(third)] = positions else {
+                    panic!("expected all original ramp samples in {svg}");
+                };
+                assert!(first < second && second < third, "{svg}");
+                assert!(svg.contains("stroke-width=\"3\""), "{svg}");
+                if fill_color {
+                    assert!(svg.contains("stroke=\"#000000\""), "{svg}");
+                } else {
+                    assert!(svg.contains("fill=\"#ffff00\""), "{svg}");
+                }
+                for alpha in ["0.25", "0.5", "0.75"] {
+                    assert!(
+                        svg.contains(&format!(r#"{attribute}-opacity="{alpha}""#)),
+                        "{svg}"
+                    );
+                }
+                assert_eq!(archive.folder_files().expect("immutable source"), files);
+            }
+            for invalid in [
+                assign(true, false, false, -1, 0),
+                assign(true, false, false, 0, -1),
             ] {
                 assert!(checked_saved_graphic_node(&invalid).is_none());
             }
