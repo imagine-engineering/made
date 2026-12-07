@@ -22790,10 +22790,14 @@ pub(crate) mod tests {
     }
 
     async fn layer_order_archive_with_transforms(transformed: bool) -> Vec<u8> {
-        layer_order_archive_with_options(transformed, false).await
+        layer_order_archive_with_options(transformed, false, None).await
     }
 
-    async fn layer_order_archive_with_options(transformed: bool, painted_strokes: bool) -> Vec<u8> {
+    async fn layer_order_archive_with_options(
+        transformed: bool,
+        painted_strokes: bool,
+        gradient: Option<graphite_std::vector_types::gradient::GradientRamp>,
+    ) -> Vec<u8> {
         use graphite_core_types::{Color, NodeParameter};
         use graphite_document_graph_storage::{NodeMetadataSource, Position};
         use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::{
@@ -22920,6 +22924,21 @@ pub(crate) mod tests {
                 .into_parts()
                 .0
         };
+        let raster = gradient.as_ref().map(|_| ResourceId::from(181_u64));
+        let mut red = preview_rectangle(NodeId(100), NodeId(101), 35., 24., Color::RED);
+        if let Some(ramp) = gradient {
+            let [_, (_, paint)] = &mut red;
+            paint.inputs[fill::PaintInput::INDEX] =
+                NodeInput::value(TaggedValue::GradientRamp(ramp), false);
+            paint.inputs[fill::TransformInput::INDEX] = NodeInput::value(
+                TaggedValue::DAffine2(DAffine2::from_scale_angle_translation(
+                    DVec2::new(35., 24.),
+                    0.,
+                    DVec2::new(-17.5, -12.),
+                )),
+                false,
+            );
+        }
         let mut gray = preview_rectangle(
             NodeId(140),
             NodeId(141),
@@ -22931,6 +22950,27 @@ pub(crate) mod tests {
             let [_, (_, paint)] = &mut gray;
             paint.inputs[fill::PaintInput::INDEX] =
                 NodeInput::value(TaggedValue::no_paint(), false);
+        }
+        let mut backdrop = preview_rectangle(
+            NodeId(110),
+            NodeId(111),
+            29.,
+            27.,
+            Color::from_rgbaf32_unchecked(0., 1., 0., 0.5),
+        );
+        if let Some(resource) = raster {
+            use graphite_std::raster_nodes::std_nodes::image as raster_image;
+            let mut image = resolve_proto_node_type(raster_image::IDENTIFIER)
+                .expect("pinned Image")
+                .node_template_input_override([
+                    None,
+                    Some(NodeInput::value(TaggedValue::Resource(resource), false)),
+                ]);
+            image.normalize_stored_types();
+            backdrop = [
+                (NodeId(110), image.into_parts().0),
+                (NodeId(111), transform(110, DVec2::new(-14.5, -13.5))),
+            ];
         }
         let graph = NodeNetwork {
             nodes: [
@@ -22963,20 +23003,8 @@ pub(crate) mod tests {
             .chain(transformed.then(|| (NodeId(152), transform(30, DVec2::new(43., 0.)))))
             .chain(painted_strokes.then(|| (NodeId(102), stroke(101, Color::BLUE))))
             .chain(painted_strokes.then(|| (NodeId(142), stroke(141, Color::YELLOW))))
-            .chain(preview_rectangle(
-                NodeId(100),
-                NodeId(101),
-                35.,
-                24.,
-                Color::RED,
-            ))
-            .chain(preview_rectangle(
-                NodeId(110),
-                NodeId(111),
-                29.,
-                27.,
-                Color::from_rgbaf32_unchecked(0., 1., 0., 0.5),
-            ))
+            .chain(red)
+            .chain(backdrop)
             .chain(preview_rectangle(
                 NodeId(120),
                 NodeId(121),
@@ -23006,8 +23034,36 @@ pub(crate) mod tests {
         )
         .expect("F-LAYERS storage");
         let resources = HashMapResourceStorage::new();
+        let registry = if let Some(resource) = raster {
+            use graphite_resource::ResourceStorage as _;
+
+            let pixels = image::RgbaImage::from_fn(29, 27, |x, _| {
+                image::Rgba([0, 205, 115, (32 + 7 * x) as u8])
+            });
+            let mut encoded = Vec::new();
+            {
+                let mut encoder = png::Encoder::new(&mut encoded, 29, 27);
+                encoder.set_color(png::ColorType::Rgba);
+                encoder.set_depth(png::BitDepth::Eight);
+                encoder
+                    .write_header()
+                    .expect("raster header")
+                    .write_image_data(pixels.as_raw())
+                    .expect("raster backdrop");
+            }
+            owner
+                .add_resource(resource, &encoded)
+                .expect("embed raster alpha ramp");
+            resources.store(&encoded);
+            owner
+                .registry()
+                .to_resource_registry()
+                .expect("embedded raster registry")
+        } else {
+            ResourceRegistry::new()
+        };
         owner
-            .commit_from_runtime(&graph, &LayerMetadata, &ResourceRegistry::new(), &resources)
+            .commit_from_runtime(&graph, &LayerMetadata, &registry, &resources)
             .expect("source layered Artboards");
         owner
             .export_to_bytes(
@@ -28812,7 +28868,9 @@ pub(crate) mod tests {
 
     #[gpui::test]
     async fn at_gra_layer_029_1_expands_source_stroke_geometry(_cx: &mut TestAppContext) {
-        let bytes = layer_order_archive_with_options(false, true).await.into();
+        let bytes = layer_order_archive_with_options(false, true, None)
+            .await
+            .into();
         let source = open_gdd_archive(&bytes, ARCHIVE_BUDGET)
             .await
             .expect("F-LAYERS");
@@ -28940,7 +28998,7 @@ pub(crate) mod tests {
     async fn at_gra_layer_029_2_workspace_expands_fill_and_stroke_in_one_step(
         cx: &mut TestAppContext,
     ) {
-        let original = layer_order_archive_with_options(false, true).await;
+        let original = layer_order_archive_with_options(false, true, None).await;
         let (workspace, window) = native_workspace(cx).await;
         let filesystem = workspace.read_with(window, |workspace, cx| {
             workspace.project().read(cx).fs().clone()
@@ -29906,6 +29964,375 @@ pub(crate) mod tests {
                     && layer.clipping == Some(false))
         );
         assert_eq!(snapshot.history_len(), original);
+    }
+
+    pub(crate) async fn verify_shared_native_gradient_appearance(cx: &mut TestAppContext) {
+        use graphite_core_types::Color;
+        use graphite_document_graph_storage::NodeMetadataSource;
+        use graphite_editor::messages::{
+            portfolio::document::utility_types::network_interface::storage_metadata::StorageMetadataView,
+            tool::common_functionality::graph_modification_utils::get_gradient_stops,
+        };
+        use graphite_std::vector_types::gradient::{GradientRamp, GradientStops};
+
+        let stops = GradientStops {
+            color: vec![
+                Color::RED.with_alpha(0.25),
+                Color::GREEN.with_alpha(0.50),
+                Color::BLUE.with_alpha(0.75),
+            ],
+            position: Some(vec![0., 0.375, 1.]),
+            midpoint: Some(vec![0.40, 0.55, 0.50]),
+        };
+        let original =
+            layer_order_archive_with_options(false, false, Some(GradientRamp::from(stops.clone())))
+                .await;
+        let (workspace, window) = native_workspace(cx).await;
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let source = PathBuf::from("/project/f-gradient.gdd.zip");
+        filesystem
+            .write(&source, &original)
+            .await
+            .expect("source F-GRADIENT");
+        let item = workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(source.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open F-GRADIENT")
+            .downcast::<GraphiteDocumentItem>()
+            .expect("native Graphite document");
+        choose_copy_node(window, "GRAPHITE-GDD-NODE-COPY-ITEM-0");
+        click(window, "GRAPHITE-GDD-TOGGLE-SAVED-GRAPH");
+        let select_gradient = |window: &mut gpui::VisualTestContext| {
+            click(window, "GRAPHITE-GDD-SAVED-LAYER-4");
+        };
+        select_gradient(window);
+        assert!(
+            window
+                .debug_bounds("GRAPHITE-GDD-LAYER-OPACITY-PERCENT")
+                .is_none()
+        );
+        assert!(
+            window
+                .debug_bounds("GRAPHITE-GDD-LAYER-BLEND-MODE")
+                .is_none()
+        );
+        assert!(window.debug_bounds("GRAPHITE-GDD-LAYER-CLIP-4").is_none());
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        select_gradient(window);
+
+        let layer = item.read_with(window, |item, _| {
+            let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                panic!("editable graph");
+            };
+            form.selected_node().expect("gradient layer").storage_id()
+        });
+        let read_stops = |document: &DocumentMessageHandler| {
+            let interface = &document.network_interface;
+            let storage = StorageMetadataView::new(interface);
+            let layer = document
+                .metadata()
+                .all_layers()
+                .find(|candidate| storage.storage_node_id(&[], candidate.to_node()) == Some(layer))
+                .expect("same source Gradient layer");
+            GradientStops::<Color>::from(
+                &get_gradient_stops(layer, interface).expect("typed source gradient"),
+            )
+        };
+        let style = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, _| {
+                let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                    panic!("editable graph");
+                };
+                let (_, source) = form
+                    .saved_layer_rows()
+                    .expect("typed source layers")
+                    .into_iter()
+                    .find(|(_, source)| source.storage_id == layer)
+                    .expect("same source gradient layer");
+                let opacity = source.opacity.expect("independent opacity");
+                (
+                    [opacity.overall, opacity.fill],
+                    source.blend_mode,
+                    source.clipping,
+                )
+            })
+        };
+        let capture = |window: &mut gpui::VisualTestContext| {
+            click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+            let image = item.read_with(window, |item, _| {
+                let canvas = item.scene_canvas.as_ref().expect("native Canvas");
+                assert_eq!(
+                    read_stops(canvas.snapping_document.as_deref().expect("source graph")),
+                    stops
+                );
+                match &canvas.frame {
+                    SavedSceneFrame::Ready(frame) => frame.clone(),
+                    SavedSceneFrame::Failed(error) => panic!("native gradient render: {error}"),
+                    _ => panic!("rendered gradient"),
+                }
+            });
+            click(window, "GRAPHITE-GDD-CANVAS-BACK");
+            select_gradient(window);
+            image
+        };
+        let enter = |window: &mut gpui::VisualTestContext, selector, value| {
+            click(window, selector);
+            window.dispatch_action(editor::actions::SelectAll);
+            window.simulate_input(value);
+            paint(window);
+        };
+        let baseline = capture(window);
+        let normal = ([100., 100.], Some(BlendMode::Normal), Some(false));
+        assert_eq!(style(window), normal);
+        let history = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, cx| {
+                item.model
+                    .read(cx)
+                    .gdd_contents()
+                    .expect("saved graph")
+                    .history_len()
+            })
+        };
+        let before = history(window);
+        let (snapshot, selected) = item.read_with(window, |item, _| {
+            let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                panic!("editable graph");
+            };
+            (
+                form.snapshot.clone(),
+                form.selected_node()
+                    .expect("editable gradient layer")
+                    .clone(),
+            )
+        });
+        assert!(matches!(
+            snapshot
+                .edit_root_layer_blending_in_copy(
+                    &[selected],
+                    GddLayerBlendingChange::BlendMode(BlendMode::Divide),
+                    ARCHIVE_BUDGET,
+                )
+                .await,
+            Err(GddArchiveError::UnsupportedLayerBlendMode)
+        ));
+        click(window, "GRAPHITE-GDD-LAYER-BLEND-MODE");
+        assert!(window.debug_bounds("MENU_ITEM-Divide").is_none());
+        click(window, "GRAPHITE-GDD-LAYER-BLEND-MODE");
+
+        click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+        click(window, "GRAPHITE-GDD-CANVAS-SELECT-TOOL");
+        window.simulate_keystrokes("f");
+        paint(window);
+        let working_colors = item.read_with(window, |item, _| item.canvas_working_colors);
+        click(window, "GRAPHITE-GDD-CANVAS-FILL-COLORS");
+        enter(window, "GRAPHITE-GDD-FILL-PRIMARY-COLOR", "invalid-color");
+        window.simulate_keystrokes("enter");
+        paint(window);
+        item.read_with(window, |item, cx| {
+            let canvas = item.scene_canvas.as_ref().expect("native Canvas");
+            assert!(
+                canvas
+                    .fill_colors_form
+                    .as_ref()
+                    .expect("color editor")
+                    .error
+                    .is_some()
+            );
+            assert_eq!(item.canvas_working_colors, working_colors);
+            assert_eq!(
+                read_stops(
+                    canvas
+                        .snapping_document
+                        .as_deref()
+                        .expect("source gradient")
+                ),
+                stops
+            );
+            assert!(!item.is_dirty(cx));
+        });
+        window.simulate_keystrokes("escape");
+        paint(window);
+        click(window, "GRAPHITE-GDD-CANVAS-BACK");
+        select_gradient(window);
+        assert_eq!(history(window), before);
+
+        enter(window, "GRAPHITE-GDD-LAYER-OPACITY-PERCENT", "NaN");
+        click(window, "GRAPHITE-GDD-LAYER-OPACITY-APPLY");
+        assert_eq!(style(window), normal);
+        assert_eq!(history(window), before);
+
+        enter(window, "GRAPHITE-GDD-LAYER-OPACITY-PERCENT", "60");
+        click(window, "GRAPHITE-GDD-LAYER-OPACITY-APPLY");
+        let overall = ([60., 100.], normal.1, normal.2);
+        assert_eq!(style(window), overall);
+        let dimmed = capture(window);
+        assert!(baseline.as_bytes(0) != dimmed.as_bytes(0));
+
+        enter(window, "GRAPHITE-GDD-LAYER-FILL-OPACITY-PERCENT", "30");
+        click(window, "GRAPHITE-GDD-LAYER-FILL-OPACITY-APPLY");
+        let fill = ([60., 30.], normal.1, normal.2);
+        assert_eq!(style(window), fill);
+        let filled = capture(window);
+        assert!(dimmed.as_bytes(0) != filled.as_bytes(0));
+
+        click(window, "GRAPHITE-GDD-LAYER-BLEND-MODE");
+        click(window, "MENU_ITEM-Multiply");
+        let multiply = (fill.0, Some(BlendMode::Multiply), normal.2);
+        assert_eq!(style(window), multiply);
+        let multiplied = capture(window);
+        assert!(filled.as_bytes(0) != multiplied.as_bytes(0));
+
+        click(window, "GRAPHITE-GDD-LAYER-BLEND-MODE");
+        click(window, "MENU_ITEM-Screen");
+        let screen = (fill.0, Some(BlendMode::Screen), normal.2);
+        assert_eq!(style(window), screen);
+        let screened = capture(window);
+        assert!(multiplied.as_bytes(0) != screened.as_bytes(0));
+
+        click(window, "GRAPHITE-GDD-LAYER-CLIP-4");
+        let clipping = (fill.0, screen.1, Some(true));
+        assert_eq!(style(window), clipping);
+        let clipped = capture(window);
+        assert!(screened.as_bytes(0) != clipped.as_bytes(0));
+
+        for (expected, image) in [(screen, screened), (multiply, multiplied)] {
+            click(window, "GRAPHITE-GDD-UNDO");
+            assert_eq!(style(window), expected);
+            assert!(capture(window).as_bytes(0) == image.as_bytes(0));
+        }
+        for expected in [screen, clipping] {
+            click(window, "GRAPHITE-GDD-REDO");
+            assert_eq!(style(window), expected);
+        }
+
+        click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+        let (canvas_target, camera, mode, renderer) = item.read_with(window, |item, cx| {
+            let canvas = item.scene_canvas.as_ref().expect("native Canvas");
+            (
+                canvas.target.expect("Canvas viewport"),
+                canvas.navigation.expect("saved camera").camera,
+                item.canvas_render_mode.clone(),
+                cx.svg_renderer(),
+            )
+        });
+        click(window, "GRAPHITE-GDD-CANVAS-BACK");
+        click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+        let destination = PathBuf::from("/project/f-gradient-edited.gdd");
+        window.simulate_new_path_selection(|_| Some(destination.clone()));
+        window.run_until_parked();
+        let reopened = read_graphite_folder(filesystem.as_ref(), &destination)
+            .await
+            .expect("editable F-GRADIENT");
+        let graph = reopened
+            .graph_inspection()
+            .await
+            .expect("saved typed graph");
+        let root = graph
+            .networks
+            .iter()
+            .find(|network| network.parent.is_none())
+            .expect("root network");
+        let layers = reopened
+            .graph_geometry(root)
+            .await
+            .expect("saved geometry")
+            .root_layers
+            .expect("typed document layers");
+        let source_layer = layers
+            .iter()
+            .find(|row| row.storage_id == layer)
+            .expect("same layer");
+        let opacity = source_layer.opacity.expect("retained opacity");
+        assert_eq!(
+            (
+                [opacity.overall, opacity.fill],
+                source_layer.blend_mode,
+                source_layer.clipping
+            ),
+            clipping
+        );
+        let rendered = reopened
+            .render_document_canvas(mode.target(canvas_target), Some(camera))
+            .await
+            .expect("reopened native gradient");
+        assert_eq!(
+            read_stops(
+                rendered
+                    .snapping_document
+                    .as_deref()
+                    .expect("reopened graph")
+            ),
+            stops
+        );
+        let pixels = canvas_target
+            .render_image(rendered.render, &renderer)
+            .expect("reopened pixels");
+        assert!(pixels.as_bytes(0) == clipped.as_bytes(0));
+
+        window.simulate_resize(gpui::size(px(1550.), px(1600.)));
+        paint(window);
+        item.update_in(window, |item, window, cx| {
+            let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                panic!("editable graph");
+            };
+            let main_artboard = form
+                .nodes
+                .iter()
+                .position(|node| node.display_name() == "Main Artboard")
+                .expect("original nested Artboard");
+            item.select_copy_node(main_artboard, window, cx);
+        });
+        window.run_until_parked();
+        paint(window);
+        let export = PathBuf::from("/project/f-gradient-edited.svg");
+        let button = "GRAPHITE-GDD-EXPORT-ARTBOARD-SVG";
+        click(window, button);
+        assert!(
+            window.did_prompt_for_new_path(),
+            "Artboard SVG export opened a file chooser"
+        );
+        window.simulate_new_path_selection(|_| None);
+        window.run_until_parked();
+        paint(window);
+        assert!(filesystem.load_bytes(&export).await.is_err());
+        click(window, button);
+        assert!(
+            window.did_prompt_for_new_path(),
+            "Artboard SVG export opened a file chooser"
+        );
+        window.simulate_new_path_selection(|_| Some(export.clone()));
+        window.run_until_parked();
+        paint(window);
+        let svg = filesystem
+            .load_bytes(&export)
+            .await
+            .expect("native Artboard SVG");
+        let svg = std::str::from_utf8(&svg).expect("UTF-8 SVG");
+        assert!(svg.contains("<linearGradient") && svg.contains("stop-opacity"));
+        assert!(
+            svg.contains("mix-blend-mode: screen"),
+            "exported Screen blend"
+        );
+        assert!(
+            svg.contains(r#"mask="url(#mask-"#) || svg.contains(r#"clip-path="url(#mask-"#),
+            "exported source clipping reference ({} mask definitions, {} clip paths)",
+            svg.matches("<mask ").count(),
+            svg.matches("<clipPath ").count(),
+        );
+        assert!(svg.contains("<image"));
+        eprintln!(
+            "Native Artboard SVG retained the gradient, raster, and Screen blend with {} alpha masks and {} clip paths",
+            svg.matches("<mask ").count(),
+            svg.matches("<clipPath ").count(),
+        );
+        assert_eq!(
+            filesystem.load_bytes(&source).await.expect("source ZIP"),
+            original
+        );
     }
 
     #[gpui::test]
