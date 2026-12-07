@@ -13845,7 +13845,6 @@ impl InspectedGddV1 {
         selected: &[ManipulatorPointId],
     ) -> Result<Option<GddCanvasPathHandleEdit>, GddArchiveError> {
         use graphite_editor::messages::tool::common_functionality::shape_editor::ShapeState;
-        use graphite_std::vector::misc::{BezierHandles, segment_to_handles};
 
         let Some((layer, path)) = self.canvas_path_layer(document, selection) else {
             return Ok(None);
@@ -13862,19 +13861,11 @@ impl InspectedGddV1 {
         if anchors.peek().is_none()
             || !anchors.clone().all(|anchor| {
                 let mut connected = vector.all_connected(anchor);
-                let (Some(incoming), Some(outgoing), None) =
-                    (connected.next(), connected.next(), connected.next())
-                else {
-                    return false;
-                };
-                incoming.segment != outgoing.segment
-                    && [incoming, outgoing].into_iter().all(|handle| {
-                        vector
-                            .segment_from_id(handle.segment)
-                            .is_some_and(|segment| {
-                                matches!(segment_to_handles(&segment), BezierHandles::Cubic { .. })
-                            })
-                    })
+                match (connected.next(), connected.next(), connected.next()) {
+                    (Some(_), None, None) => true,
+                    (Some(first), Some(second), None) => first.segment != second.segment,
+                    _ => false,
+                }
             })
         {
             return Ok(None);
@@ -25663,6 +25654,10 @@ fn saved_path_handle_operations(
                     return Err(GddArchiveError::InvalidPathAnchorGeometry);
                 }
             }
+            VectorModificationType::SetHandles {
+                handles: [None, None],
+                ..
+            } if matches!(change, SavedPathHandleChange::FlipCorner) => {}
             VectorModificationType::SetG1Continuous { enabled, .. }
                 if matches!(change, SavedPathHandleChange::FlipCorner)
                     || matches!(change, SavedPathHandleChange::Collinearity(requested) if requested == enabled) =>

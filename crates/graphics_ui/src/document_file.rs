@@ -41686,6 +41686,7 @@ pub(crate) mod tests {
         Full,
         FullFilled,
         CollapsedJoinHandle,
+        MixedCorner,
     }
 
     async fn saved_vector_fixture_with_full_path(
@@ -41738,7 +41739,11 @@ pub(crate) mod tests {
 
         let mut curve = BezPath::new();
         curve.move_to((0., 30.));
-        curve.curve_to((14., 0.), (56., 60.), (70., 30.));
+        if matches!(path, SavedVectorFixturePath::MixedCorner) {
+            curve.quad_to((35., 12.), (70., 30.));
+        } else {
+            curve.curve_to((14., 0.), (56., 60.), (70., 30.));
+        }
         if !matches!(path, SavedVectorFixturePath::SingleCurve) {
             let control = if matches!(path, SavedVectorFixturePath::CollapsedJoinHandle) {
                 (70., 30.)
@@ -43395,16 +43400,51 @@ pub(crate) mod tests {
     async fn at_gra_path_005_006_workspace_double_clicks_a_saved_cubic_to_sharp(
         cx: &mut TestAppContext,
     ) {
-        check_native_path_topology_edit(cx, NativePathTopologyTest::FlipCorner { restore: false })
-            .await;
+        check_native_path_topology_edit(
+            cx,
+            NativePathTopologyTest::FlipCorner(NativeCornerFixture::CubicSharp),
+        )
+        .await;
     }
 
     #[gpui::test]
     async fn at_gra_path_005_006_workspace_double_clicks_a_saved_cubic_to_smooth(
         cx: &mut TestAppContext,
     ) {
-        check_native_path_topology_edit(cx, NativePathTopologyTest::FlipCorner { restore: true })
-            .await;
+        check_native_path_topology_edit(
+            cx,
+            NativePathTopologyTest::FlipCorner(NativeCornerFixture::CubicSmooth),
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    async fn at_gra_path_006_2_workspace_smooths_a_join_between_saved_lines(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_path_topology_edit(
+            cx,
+            NativePathTopologyTest::FlipCorner(NativeCornerFixture::LinearSmooth),
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    async fn at_gra_path_005_2_workspace_sharpens_a_mixed_saved_path_join(cx: &mut TestAppContext) {
+        check_native_path_topology_edit(
+            cx,
+            NativePathTopologyTest::FlipCorner(NativeCornerFixture::MixedSharp),
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    async fn at_gra_path_005_2_workspace_sharpens_a_saved_path_endpoint(cx: &mut TestAppContext) {
+        check_native_path_topology_edit(
+            cx,
+            NativePathTopologyTest::FlipCorner(NativeCornerFixture::EndpointSharp),
+        )
+        .await;
     }
 
     #[gpui::test]
@@ -49670,6 +49710,15 @@ pub(crate) mod tests {
         check_native_path_topology_edit(cx, NativePathTopologyTest::CutAndPaste).await;
     }
 
+    #[derive(Clone, Copy)]
+    enum NativeCornerFixture {
+        CubicSharp,
+        CubicSmooth,
+        LinearSmooth,
+        MixedSharp,
+        EndpointSharp,
+    }
+
     enum NativePathTopologyTest {
         Pen,
         ConnectedContour,
@@ -49678,9 +49727,7 @@ pub(crate) mod tests {
         CoupleHandleAnchor,
         ToggleCollinearity,
         RestoreCollapsedHandle,
-        FlipCorner {
-            restore: bool,
-        },
+        FlipCorner(NativeCornerFixture),
         MoldSegment {
             mode: CanvasPathEditingMode,
         },
@@ -49726,12 +49773,21 @@ pub(crate) mod tests {
         } = if matches!(
             edit,
             NativePathTopologyTest::RestoreCollapsedHandle
-                | NativePathTopologyTest::FlipCorner { restore: true }
+                | NativePathTopologyTest::FlipCorner(NativeCornerFixture::CubicSmooth)
         ) {
             saved_vector_fixture_with_path(None, None, SavedVectorFixturePath::CollapsedJoinHandle)
                 .await
-        } else if matches!(edit, NativePathTopologyTest::ConnectedContour) {
+        } else if matches!(
+            edit,
+            NativePathTopologyTest::ConnectedContour
+                | NativePathTopologyTest::FlipCorner(NativeCornerFixture::LinearSmooth)
+        ) {
             saved_vector_fixture_with_path(None, None, SavedVectorFixturePath::FullFilled).await
+        } else if matches!(
+            edit,
+            NativePathTopologyTest::FlipCorner(NativeCornerFixture::MixedSharp)
+        ) {
+            saved_vector_fixture_with_path(None, None, SavedVectorFixturePath::MixedCorner).await
         } else {
             saved_vector_fixture_with_full_path(None, None, full_path).await
         };
@@ -49766,7 +49822,15 @@ pub(crate) mod tests {
         let pane = window
             .debug_bounds("GRAPHITE-GDD-DOCUMENT-CANVAS")
             .expect("Canvas pane");
-        let curve_point = origin + curve_to_artboard.transform_point2(DVec2::new(35., 30.));
+        let pick_curve_at = if matches!(
+            edit,
+            NativePathTopologyTest::FlipCorner(NativeCornerFixture::MixedSharp)
+        ) {
+            DVec2::new(35., 21.)
+        } else {
+            DVec2::new(35., 30.)
+        };
+        let curve_point = origin + curve_to_artboard.transform_point2(pick_curve_at);
         let pane_point = item.read_with(window, |item, _| {
             let canvas = item.scene_canvas.as_ref().expect("Canvas");
             canvas
@@ -51671,11 +51735,27 @@ pub(crate) mod tests {
                 }
             }
             shaped
-        } else if let NativePathTopologyTest::FlipCorner { restore } = edit {
-            use graphite_std::vector::misc::ManipulatorPointId;
+        } else if let NativePathTopologyTest::FlipCorner(fixture) = edit {
+            use graphite_std::{
+                vector::misc::{HandleId, ManipulatorPointId},
+                vector_types::kurbo::PathSeg,
+            };
 
-            let point = ManipulatorPointId::Anchor(*joining);
-            let position = anchor_position(window, *joining);
+            let anchor_id = match fixture {
+                NativeCornerFixture::LinearSmooth => before
+                    .point_domain
+                    .ids()
+                    .iter()
+                    .copied()
+                    .find(|id| {
+                        before.point_domain.position_from_id(*id) == Some(DVec2::new(97., 72.))
+                    })
+                    .expect("joined line corner"),
+                NativeCornerFixture::EndpointSharp => *endpoint,
+                _ => *joining,
+            };
+            let point = ManipulatorPointId::Anchor(anchor_id);
+            let position = anchor_position(window, anchor_id);
             let location = pane.origin + gpui::point(px(position.x as f32), px(position.y as f32));
             let default = gpui::Modifiers::default();
             let second_press = |window: &mut gpui::VisualTestContext| {
@@ -51701,7 +51781,7 @@ pub(crate) mod tests {
             second_release(window);
             assert_eq!(saved_vector(window), before);
 
-            choose_point(window, *joining);
+            choose_point(window, anchor_id);
             second_press(window);
             item.read_with(window, |item, cx| {
                 let tool = item
@@ -51719,51 +51799,136 @@ pub(crate) mod tests {
             second_release(window);
             assert_eq!(saved_vector(window), before);
 
-            choose_point(window, *joining);
+            choose_point(window, anchor_id);
             second_press(window);
             second_release(window);
             let flipped = saved_vector(window);
             assert_f_path_topology(&before, &flipped);
-            assert_eq!(before.point_domain, flipped.point_domain);
-            let handles = before.all_connected(*joining).collect::<Vec<_>>();
-            let [first, second] = handles.as_slice() else {
-                panic!("two source handles at the joined anchor");
-            };
             let anchor = point.get_position(&before).expect("source anchor");
-            let relative = |handle, vector: &graphite_std::Vector| {
-                let handle: graphite_std::vector::misc::HandleId = handle;
+            let relative = |handle: HandleId, vector: &graphite_std::Vector| {
                 handle
                     .to_manipulator_point()
                     .get_position(vector)
                     .expect("cubic handle")
                     - anchor
             };
-            if restore {
-                let (zero, nonzero) = if first.length(&before) < 1e-6 {
-                    (first, second)
-                } else {
-                    (second, first)
+            let handles = before.all_connected(anchor_id).collect::<Vec<_>>();
+            let is_type =
+                |vector: &graphite_std::Vector, handle: HandleId, kind: fn(PathSeg) -> bool| {
+                    vector.segment_from_id(handle.segment).is_some_and(kind)
                 };
-                assert!(zero.length(&before) < 1e-6);
-                assert!(
-                    relative(*nonzero, &flipped).abs_diff_eq(relative(*nonzero, &before), 1e-6)
-                );
-                assert!(relative(*zero, &flipped).abs_diff_eq(-relative(*nonzero, &before), 1e-6));
-                assert!(flipped.colinear(point));
-            } else {
-                assert!(first.length(&before) > 1e-6 && second.length(&before) > 1e-6);
-                assert!(relative(*first, &flipped).abs_diff_eq(DVec2::ZERO, 1e-6));
-                assert!(relative(*second, &flipped).abs_diff_eq(DVec2::ZERO, 1e-6));
-                assert!(!flipped.colinear(point));
-            }
-            for (segment, _, _, _) in before.segment_iter() {
-                for handle in [
-                    ManipulatorPointId::PrimaryHandle(segment),
-                    ManipulatorPointId::EndHandle(segment),
-                ] {
-                    if handle.get_anchor(&before) != Some(*joining) {
-                        assert_eq!(handle.get_position(&before), handle.get_position(&flipped));
+            match fixture {
+                NativeCornerFixture::CubicSmooth | NativeCornerFixture::CubicSharp => {
+                    let [first, second] = handles.as_slice() else {
+                        panic!("two source handles at the joined anchor");
+                    };
+                    if matches!(fixture, NativeCornerFixture::CubicSmooth) {
+                        let (zero, nonzero) = if first.length(&before) < 1e-6 {
+                            (first, second)
+                        } else {
+                            (second, first)
+                        };
+                        assert!(zero.length(&before) < 1e-6);
+                        assert!(
+                            relative(*nonzero, &flipped)
+                                .abs_diff_eq(relative(*nonzero, &before), 1e-6)
+                        );
+                        assert!(
+                            relative(*zero, &flipped)
+                                .abs_diff_eq(-relative(*nonzero, &before), 1e-6)
+                        );
+                        assert!(flipped.colinear(point));
+                    } else {
+                        assert!(first.length(&before) > 1e-6 && second.length(&before) > 1e-6);
+                        assert!(relative(*first, &flipped).abs_diff_eq(DVec2::ZERO, 1e-6));
+                        assert!(relative(*second, &flipped).abs_diff_eq(DVec2::ZERO, 1e-6));
+                        assert!(!flipped.colinear(point));
                     }
+                }
+                NativeCornerFixture::LinearSmooth => {
+                    let [first, second] = handles.as_slice() else {
+                        panic!("two line segments");
+                    };
+                    for &handle in [first, second] {
+                        assert!(is_type(&before, handle, |segment| matches!(
+                            segment,
+                            PathSeg::Line(_)
+                        )));
+                        assert!(is_type(&flipped, handle, |segment| matches!(
+                            segment,
+                            PathSeg::Cubic(_)
+                        )));
+                        assert!(handle.length(&flipped) > 1e-6);
+                        assert!(handle.opposite().length(&flipped) < 1e-6);
+                    }
+                    let incoming = relative(*first, &flipped).normalize();
+                    let outgoing = relative(*second, &flipped).normalize();
+                    assert!(incoming.abs_diff_eq(-outgoing, 1e-6));
+                    assert!(flipped.colinear(point));
+                }
+                NativeCornerFixture::MixedSharp => {
+                    let [first, second] = handles.as_slice() else {
+                        panic!("two mixed segments");
+                    };
+                    let (quadratic, cubic) = if is_type(&before, *first, |segment| {
+                        matches!(segment, PathSeg::Quad(_))
+                    }) {
+                        (*first, *second)
+                    } else {
+                        (*second, *first)
+                    };
+                    assert!(is_type(&before, quadratic, |segment| matches!(
+                        segment,
+                        PathSeg::Quad(_)
+                    )));
+                    assert!(is_type(&before, cubic, |segment| matches!(
+                        segment,
+                        PathSeg::Cubic(_)
+                    )));
+                    assert!(is_type(&flipped, quadratic, |segment| matches!(
+                        segment,
+                        PathSeg::Line(_)
+                    )));
+                    assert!(is_type(&flipped, cubic, |segment| matches!(
+                        segment,
+                        PathSeg::Cubic(_)
+                    )));
+                    assert!(relative(cubic, &flipped).abs_diff_eq(DVec2::ZERO, 1e-6));
+                    assert_eq!(
+                        cubic
+                            .opposite()
+                            .to_manipulator_point()
+                            .get_position(&before),
+                        cubic
+                            .opposite()
+                            .to_manipulator_point()
+                            .get_position(&flipped)
+                    );
+                    assert!(!flipped.colinear(point));
+                }
+                NativeCornerFixture::EndpointSharp => {
+                    let [handle] = handles.as_slice() else {
+                        panic!("one outgoing cubic");
+                    };
+                    assert!(handle.length(&before) > 1e-6);
+                    assert!(relative(*handle, &flipped).abs_diff_eq(DVec2::ZERO, 1e-6));
+                    assert!(!flipped.colinear(point));
+                }
+            }
+            for (segment, curve, _, _) in before.segment_iter() {
+                if handles.iter().all(|handle| handle.segment != segment) {
+                    assert_eq!(flipped.segment_from_id(segment), Some(curve));
+                }
+            }
+            if matches!(
+                fixture,
+                NativeCornerFixture::CubicSharp
+                    | NativeCornerFixture::CubicSmooth
+                    | NativeCornerFixture::EndpointSharp
+            ) {
+                for handle in handles {
+                    let far = handle.opposite().to_manipulator_point();
+                    assert_eq!(far.get_position(&before), far.get_position(&flipped));
                 }
             }
             flipped
