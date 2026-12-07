@@ -1600,6 +1600,12 @@ impl GddCanvasTextPlacement {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum GddCanvasPathHandleKey {
+    Space,
+    Collinearity,
+}
+
 pub struct GddCanvasPathHandleGesture {
     snapshot: Arc<()>,
     storage_id: StorageNodeId,
@@ -1614,6 +1620,7 @@ pub struct GddCanvasPathHandleGesture {
     shape: ShapeState,
     last_pointer: GddCanvasPathPointer,
     couple_anchor: bool,
+    toggle_collinearity: bool,
     moved_anchors: BTreeSet<PointId>,
 }
 
@@ -1622,11 +1629,22 @@ impl GddCanvasPathHandleGesture {
         self.shape.selected_points().copied()
     }
 
-    pub fn couple_anchor(&mut self, held: bool) -> Result<bool, GddArchiveError> {
-        if self.couple_anchor == held {
+    pub fn update_key(
+        &mut self,
+        key: GddCanvasPathHandleKey,
+        held: bool,
+    ) -> Result<bool, GddArchiveError> {
+        let previous = match key {
+            GddCanvasPathHandleKey::Space => &mut self.couple_anchor,
+            GddCanvasPathHandleKey::Collinearity => &mut self.toggle_collinearity,
+        };
+        if *previous == held {
             return Ok(false);
         }
-        self.couple_anchor = held;
+        *previous = held;
+        if matches!(key, GddCanvasPathHandleKey::Collinearity) && held {
+            self.dispatch(PathToolMessage::SelectedPointUpdated, self.last_pointer)?;
+        }
         self.dispatch(source_canvas_path_pointer_move(), self.last_pointer)?;
         Ok(true)
     }
@@ -1653,6 +1671,7 @@ impl GddCanvasPathHandleGesture {
             (Key::Control, pointer.control),
             (Key::Shift, pointer.shift),
             (Key::Space, self.couple_anchor),
+            (Key::KeyC, self.toggle_collinearity),
         ] {
             if pressed {
                 input.keyboard.set(key as usize);
@@ -11860,6 +11879,7 @@ impl InspectedGddV1 {
             shape,
             last_pointer: pointer,
             couple_anchor: false,
+            toggle_collinearity: false,
             moved_anchors: BTreeSet::new(),
         };
         gesture.dispatch(
