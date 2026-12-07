@@ -5324,6 +5324,7 @@ enum SavedGraphicProfile {
     ColorEvaluation,
     GradientValue,
     GradientForm,
+    GradientSetting,
     Image,
     EmptyImage,
     Mandelbrot,
@@ -24972,6 +24973,35 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
             )
         }
         DocumentNodeImplementation::ProtoNode(identifier)
+            if [
+                graphite_math_nodes::gradient_cyclic::IDENTIFIER,
+                graphite_math_nodes::gradient_hue_direction::IDENTIFIER,
+                graphite_math_nodes::gradient_interpolation::IDENTIFIER,
+                graphite_math_nodes::gradient_space::IDENTIFIER,
+                graphite_math_nodes::gradient_spread::IDENTIFIER,
+            ]
+            .contains(identifier) =>
+        {
+            let [gradient, setting] = node.inputs.as_slice() else {
+                return None;
+            };
+            if !(output_wire(gradient)
+                || matches!(gradient.as_value(), Some(TaggedValue::GradientRamp(ramp)) if valid_saved_gradient_ramp(ramp)))
+            {
+                return None;
+            }
+            let definition = resolve_proto_node_type(identifier.clone())?;
+            let default = definition.node_template.inputs.get(1)?.as_value()?;
+            if setting.as_value()?.ty() != default.ty() {
+                return None;
+            }
+            (
+                definition,
+                node.inputs.iter().enumerate().collect(),
+                SavedGraphicProfile::GradientSetting,
+            )
+        }
+        DocumentNodeImplementation::ProtoNode(identifier)
             if identifier == &graphite_math_nodes::gradient_form::IDENTIFIER =>
         {
             let [gradient, form] = node.inputs.as_slice() else {
@@ -35443,6 +35473,169 @@ mod tests {
                     assert!(checked_saved_graphic_node(&invalid).is_none());
                 }
             }
+        });
+    }
+
+    #[test]
+    fn at_gra_node_065_067_068_073_074_2_reopens_and_evaluates_saved_gradient_settings() {
+        use graphite_core_types::{ATTR_GRADIENT_FORM, Context, item, list::Item};
+        use graphite_graph_craft::{graphene_compiler::Compiler, proto::TypingContext};
+        use graphite_interpreted_executor::dynamic_executor::BorrowTree;
+        use graphite_math_nodes::{
+            gradient_cyclic, gradient_form, gradient_hue_direction, gradient_interpolation,
+            gradient_space, gradient_spread, gradient_value,
+        };
+        use graphite_std::vector_types::{
+            GradientHueDirection, GradientInterpolation, GradientSpace, GradientSpread,
+            gradient::GradientStops,
+        };
+
+        futures::executor::block_on(async {
+            let stops = GradientStops {
+                color: vec![
+                    Color::RED.with_alpha(0.25),
+                    Color::GREEN.with_alpha(0.5),
+                    Color::BLUE.with_alpha(0.75),
+                ],
+                position: Some(vec![0., 0.375, 1.]),
+                midpoint: Some(vec![0.375, 0.625, 0.5]),
+            };
+            let value = resolve_proto_node_type(gradient_value::IDENTIFIER)
+                .expect("pinned Gradient Value")
+                .node_template_input_override([
+                    None,
+                    Some(NodeInput::value(
+                        TaggedValue::GradientRamp(GradientRamp::from(stops.clone())),
+                        false,
+                    )),
+                ])
+                .into_parts()
+                .0;
+            let mut upstream = vec![(NodeId(4), value)];
+            let mut source = NodeId(4);
+            let make_setting = |identifier, source, setting| {
+                resolve_proto_node_type(identifier)
+                    .expect("pinned gradient setting")
+                    .node_template_input_override([
+                        Some(NodeInput::node(source, 0)),
+                        Some(NodeInput::value(setting, false)),
+                    ])
+                    .into_parts()
+                    .0
+            };
+            for (number, identifier, setting) in [
+                (5, gradient_cyclic::IDENTIFIER, TaggedValue::Bool(true)),
+                (
+                    6,
+                    gradient_hue_direction::IDENTIFIER,
+                    TaggedValue::GradientHueDirection(GradientHueDirection::Longer),
+                ),
+                (
+                    7,
+                    gradient_interpolation::IDENTIFIER,
+                    TaggedValue::GradientInterpolation(GradientInterpolation::Smooth),
+                ),
+                (
+                    8,
+                    gradient_space::IDENTIFIER,
+                    TaggedValue::GradientSpace(GradientSpace::OkLCh),
+                ),
+                (
+                    9,
+                    gradient_spread::IDENTIFIER,
+                    TaggedValue::GradientSpread(GradientSpread::Reflect),
+                ),
+            ] {
+                let setting = make_setting(identifier, source, setting);
+                assert!(checked_saved_graphic_node(&setting).is_some());
+                let mut invalid = setting.clone();
+                invalid.inputs[1] =
+                    NodeInput::value(TaggedValue::String("wrong setting".to_owned()), false);
+                assert!(checked_saved_graphic_node(&invalid).is_none());
+                source = NodeId(number);
+                upstream.push((source, setting));
+            }
+            let archive = saved_paint_value_artboard(
+                make_setting(
+                    gradient_form::IDENTIFIER,
+                    source,
+                    TaggedValue::GradientForm(GradientForm::Radial),
+                ),
+                upstream,
+            )
+            .await;
+            let files = archive
+                .folder_files()
+                .expect("saved editable gradient source");
+            let runtime = archive
+                .runtime_graph()
+                .await
+                .expect("reopen gradient settings");
+            let (id, _) = runtime.network.nodes.iter().find(|(_, document)| {
+                matches!(&document.implementation, DocumentNodeImplementation::ProtoNode(identifier)
+                    if identifier == &gradient_form::IDENTIFIER)
+            }).expect("original Gradient Form node");
+            let mut branch = NodeNetwork {
+                exports: vec![NodeInput::node(*id, 0)],
+                ..Default::default()
+            };
+            collect_layer_preview_node(&runtime.network, *id, &mut branch, &mut BTreeSet::new())
+                .expect("actual saved Gradient branch");
+            graphite_preprocessor::Preprocessor::new()
+                .preprocess(&mut branch, &|_| None)
+                .expect("source preprocessing");
+            branch.remove_dead_nodes(0);
+            let compiled = Compiler {}.compile_single(branch).expect("pinned compile");
+            let output = compiled.output;
+            let mut types = TypingContext::new(&NODE_REGISTRY);
+            types.update(&compiled).expect("pinned gradient type");
+            assert_eq!(
+                types
+                    .type_of(output)
+                    .expect("pinned output")
+                    .return_value
+                    .nested_type(),
+                &item!(Gradient)
+            );
+            let tree = BorrowTree::new(compiled, &types)
+                .await
+                .expect("pinned constructors");
+            let result: Item<Gradient> = tree
+                .eval(output, Context::default())
+                .await
+                .expect("typed saved ramp");
+            assert_eq!(GradientStops::from(result.element()), stops);
+            assert_eq!(
+                GradientSettings::from(&result),
+                GradientSettings {
+                    cyclic: true,
+                    hue_direction: GradientHueDirection::Longer,
+                    interpolation: GradientInterpolation::Smooth,
+                    space: GradientSpace::OkLCh,
+                    spread: GradientSpread::Reflect,
+                }
+            );
+            assert_eq!(
+                result.attribute::<GradientForm>(ATTR_GRADIENT_FORM),
+                Some(&GradientForm::Radial)
+            );
+            let rendered = archive
+                .render_document_canvas_svg(
+                    UVec2::splat(256),
+                    1.,
+                    None,
+                    path_monitor_viewport_budget(),
+                )
+                .await
+                .expect("source radial gradient SVG");
+            let RenderOutputType::Svg { svg, .. } = rendered.render.data else {
+                panic!("saved gradient SVG");
+            };
+            assert!(
+                svg.contains("<radialGradient") && svg.contains("spreadMethod=\"reflect\""),
+                "{svg}"
+            );
+            assert_eq!(archive.folder_files().expect("immutable source"), files);
         });
     }
 
