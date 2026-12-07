@@ -5328,6 +5328,7 @@ enum SavedGraphicProfile {
     GradientSetting,
     GradientStops,
     GradientColorConversion,
+    GradientTransform,
     Image,
     ImageColorPalette,
     EmptyImage,
@@ -25102,6 +25103,54 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
             )
         }
         DocumentNodeImplementation::ProtoNode(identifier)
+            if identifier == &graphite_math_nodes::gradient_shift::IDENTIFIER
+                || identifier == &graphite_math_nodes::gradient_stretch::IDENTIFIER =>
+        {
+            let (input, parameters) = node.inputs.split_first()?;
+            let TaggedValue::GradientRamp(ramp) = input.as_value()? else {
+                return None;
+            };
+            if !valid_saved_gradient_ramp(ramp) {
+                return None;
+            }
+            let mut gradient = Gradient::from(ramp);
+            match parameters {
+                [fraction] if identifier == &graphite_math_nodes::gradient_shift::IDENTIFIER => {
+                    let TaggedValue::Number(fraction) = fraction.as_value()? else {
+                        return None;
+                    };
+                    if !fraction.is_finite() {
+                        return None;
+                    }
+                    gradient.shift_positions(*fraction, ramp.gradient_cyclic);
+                }
+                [factor, pivot]
+                    if identifier == &graphite_math_nodes::gradient_stretch::IDENTIFIER =>
+                {
+                    let (TaggedValue::Number(factor), TaggedValue::Number(pivot)) =
+                        (factor.as_value()?, pivot.as_value()?)
+                    else {
+                        return None;
+                    };
+                    if !factor.is_finite() || !pivot.is_finite() {
+                        return None;
+                    }
+                    gradient.stretch_positions(*factor, *pivot, ramp.gradient_cyclic);
+                }
+                _ => return None,
+            }
+            // The source only validates the operands before deriving positions.
+            let stops = graphite_std::vector_types::gradient::GradientStops::from(&gradient);
+            if !valid_saved_gradient_ramp(&GradientRamp::from(stops)) {
+                return None;
+            }
+            (
+                resolve_proto_node_type(identifier.clone())?,
+                node.inputs.iter().enumerate().collect(),
+                SavedGraphicProfile::GradientTransform,
+            )
+        }
+        DocumentNodeImplementation::ProtoNode(identifier)
             if identifier == &graphite_math_nodes::gradient_form::IDENTIFIER =>
         {
             let [gradient, form] = node.inputs.as_slice() else {
@@ -36089,6 +36138,108 @@ mod tests {
                 checked_saved_graphic_node(&conversion(colors_to_gradient::IDENTIFIER, wrong))
                     .is_none()
             );
+        });
+    }
+
+    #[test]
+    fn at_gra_node_072_075_2_evaluates_saved_gradient_shift_and_stretch() {
+        use graphite_math_nodes::{gradient_shift, gradient_stretch};
+        use graphite_std::vector_types::gradient::GradientStops;
+
+        futures::executor::block_on(async {
+            let source_colors = [
+                Color::RED.with_alpha(0.25),
+                Color::GREEN.with_alpha(0.5),
+                Color::BLUE.with_alpha(0.75),
+            ];
+            let ramp = GradientRamp::from(GradientStops {
+                color: source_colors.to_vec(),
+                position: Some(vec![0., 0.375, 1.]),
+                midpoint: Some(vec![0.375, 0.625, 0.5]),
+            });
+            let transform = |identifier, ramp, parameters: &[f64]| {
+                let inputs = std::iter::once(Some(NodeInput::value(
+                    TaggedValue::GradientRamp(ramp),
+                    false,
+                )))
+                .chain(
+                    parameters
+                        .iter()
+                        .map(|value| Some(NodeInput::value(TaggedValue::Number(*value), false))),
+                );
+                resolve_proto_node_type(identifier)
+                    .expect("pinned Gradient stop transform")
+                    .node_template_input_override(inputs)
+                    .into_parts()
+                    .0
+            };
+            for (identifier, cyclic, numbers, positions, midpoints, row_order) in [
+                (
+                    gradient_shift::IDENTIFIER,
+                    false,
+                    &[0.25][..],
+                    [0.25, 0.625, 1.25],
+                    [0.375, 0.625, 0.5],
+                    [0, 1, 2],
+                ),
+                (
+                    gradient_shift::IDENTIFIER,
+                    true,
+                    &[0.75][..],
+                    [0.125, 0.75, 0.75],
+                    [0.625, 0.375, 0.5],
+                    [1, 0, 2],
+                ),
+                (
+                    gradient_stretch::IDENTIFIER,
+                    false,
+                    &[-2., 0.375][..],
+                    [-0.875, 0.375, 1.125],
+                    [0.375, 0.625, 0.5],
+                    [2, 1, 0],
+                ),
+            ] {
+                let mut ramp = ramp.clone();
+                ramp.gradient_cyclic = cyclic;
+                let node = transform(identifier.clone(), ramp, numbers);
+                let archive = saved_paint_value_artboard(node, []).await;
+                let files = archive
+                    .folder_files()
+                    .expect("immutable Gradient transform archive");
+                let result = evaluate_saved_gradient(&archive, &identifier).await;
+                assert_eq!(
+                    GradientStops::from(result.element()),
+                    GradientStops {
+                        color: row_order.map(|index| source_colors[index]).to_vec(),
+                        position: Some(positions.to_vec()),
+                        midpoint: Some(midpoints.to_vec()),
+                    }
+                );
+                assert_eq!(GradientSettings::from(&result).cyclic, cyclic);
+                let rendered = archive
+                    .render_document_canvas_svg(
+                        UVec2::splat(256),
+                        1.,
+                        None,
+                        path_monitor_viewport_budget(),
+                    )
+                    .await
+                    .expect("source strip with transformed gradient stops");
+                let RenderOutputType::Svg { svg, .. } = rendered.render.data else {
+                    panic!("saved Gradient transform SVG");
+                };
+                assert!(svg.contains("<linearGradient"), "{svg}");
+                assert_eq!(archive.folder_files().expect("preserved source"), files);
+            }
+            let mut extreme = ramp.clone();
+            extreme.stops.position = Some(vec![0., 0.375, f64::MAX]);
+            for invalid in [
+                transform(gradient_shift::IDENTIFIER, extreme, &[f64::MAX]),
+                transform(gradient_stretch::IDENTIFIER, ramp.clone(), &[f64::MAX, -1.]),
+                transform(gradient_stretch::IDENTIFIER, ramp, &[1., f64::NAN]),
+            ] {
+                assert!(checked_saved_graphic_node(&invalid).is_none());
+            }
         });
     }
 
