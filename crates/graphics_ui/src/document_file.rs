@@ -47046,6 +47046,83 @@ pub(crate) mod tests {
             });
             click(window, "GRAPHITE-GDD-CANVAS-PATH-POINTS");
             assert_eq!(saved_vector(window), before);
+
+            let marker = item.read_with(window, |item, cx| {
+                let (archive, document, artwork) = item.scene_path_context(cx).expect("F-PATH");
+                archive
+                    .canvas_path_handle_markers(document, &artwork)
+                    .expect("visible F-PATH handles")
+                    .into_iter()
+                    .next()
+                    .expect("source cubic handle")
+            });
+            let offset = DVec2::new(19., -13.);
+            let destination = position(marker.position + offset);
+            let modifiers = gpui::Modifiers {
+                alt: true,
+                shift: true,
+                ..Default::default()
+            };
+            window.simulate_mouse_down(
+                position(marker.position),
+                gpui::MouseButton::Left,
+                Default::default(),
+            );
+            paint(window);
+            window.simulate_mouse_move(destination, gpui::MouseButton::Left, Default::default());
+            window.simulate_event(gpui::ModifiersChangedEvent {
+                modifiers,
+                capslock: Default::default(),
+            });
+            window.run_until_parked();
+            paint(window);
+            item.read_with(window, |item, cx| {
+                let (_, document, _) = item.scene_path_context(cx).expect("F-PATH document");
+                let drag = item
+                    .scene_canvas
+                    .as_ref()
+                    .and_then(|canvas| canvas.path_tool.as_ref())
+                    .and_then(|tool| tool.drag.as_ref())
+                    .expect("active F-PATH handle drag");
+                assert_eq!(drag.target.point(), Some(marker.point));
+                assert!(drag.motion.modifiers.alt && drag.motion.modifiers.shift);
+                let moved = drag
+                    .preview
+                    .as_ref()
+                    .and_then(|preview| preview.handles.as_ref())
+                    .and_then(|handles| handles.iter().find(|handle| handle.point == marker.point))
+                    .expect("rendered snapped handle");
+                let to_document = document.metadata().document_to_viewport.inverse();
+                let pointer =
+                    to_document.transform_vector2(marker.position + offset - moved.anchor);
+                let snapped = to_document.transform_vector2(moved.position - moved.anchor);
+                let increment = graphite_editor::consts::HANDLE_ROTATE_SNAP_ANGLE.to_radians();
+                let snapped_steps = snapped.y.atan2(snapped.x) / increment;
+                let nearest_step = (pointer.y.atan2(pointer.x) / increment).round();
+                assert!((snapped_steps - nearest_step).abs() < 1e-5);
+                assert!(!moved.position.abs_diff_eq(marker.position + offset, 0.05));
+                assert!(Arc::ptr_eq(&item.model.read(cx).revision, &baseline.0));
+                assert!(!item.is_dirty(cx));
+            });
+            window.simulate_event(gpui::ModifiersChangedEvent {
+                modifiers: Default::default(),
+                capslock: Default::default(),
+            });
+            window.simulate_keystrokes("v");
+            window.simulate_mouse_up(destination, gpui::MouseButton::Left, Default::default());
+            window.run_until_parked();
+            paint(window);
+            click(window, "GRAPHITE-GDD-CANVAS-PATH-POINTS");
+            assert_eq!(saved_vector(window), before);
+            item.read_with(window, |item, cx| {
+                let model = item.model.read(cx);
+                assert!(Arc::ptr_eq(&model.revision, &baseline.0));
+                assert_eq!(
+                    model.gdd_contents().expect("source archive").history_len(),
+                    baseline.1
+                );
+                assert!(!item.is_dirty(cx));
+            });
         }
         let cutting = cut_and_paste || matches!(edit, NativePathTopologyTest::Cut);
         let cut_key = if cfg!(target_os = "macos") {
