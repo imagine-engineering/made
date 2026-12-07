@@ -24894,10 +24894,16 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
             let [primary, first, second, third, alpha] = node.inputs.as_slice() else {
                 return None;
             };
-            if primary != &NodeInput::value(TaggedValue::None, false)
-                || [first, second, third, alpha].into_iter().any(|input| {
-                    !matches!(input.as_value(), Some(TaggedValue::Number(value)) if value.is_finite() && (*value as f32).is_finite())
-                })
+            let channels = [first, second, third, alpha];
+            let valid_channel = |value: &f64| value.is_finite() && (*value as f32).is_finite();
+            let all_scalar = channels.iter().all(|channel| {
+                matches!(channel.as_value(), Some(TaggedValue::Number(value)) if valid_channel(value))
+            });
+            let all_mapped = channels.iter().all(|channel| {
+                matches!(channel.as_value(), Some(TaggedValue::Numbers(values))
+                    if values.len() <= MAX_PREVIEW_VALUES && values.iter().all(valid_channel))
+            });
+            if primary != &NodeInput::value(TaggedValue::None, false) || !(all_scalar || all_mapped)
             {
                 return None;
             }
@@ -35275,6 +35281,167 @@ mod tests {
                     "pinned source color and opacity for {identifier:?}: {svg}",
                 );
                 assert_eq!(original.folder_files().expect("immutable source"), files);
+            }
+        });
+    }
+
+    #[test]
+    fn at_gra_node_024_025_028_2_saved_color_channels_use_the_pinned_list_profiles() {
+        use graphite_core_types::{
+            Context, list,
+            list::{Item, List},
+        };
+        use graphite_graph_craft::{graphene_compiler::Compiler, proto::TypingContext};
+        use graphite_interpreted_executor::dynamic_executor::BorrowTree;
+        use graphite_math_nodes::{hsla_to_color, hsva_to_color, rgba_to_color};
+
+        futures::executor::block_on(async {
+            let node = |identifier, channels: [&[f64]; 4]| {
+                let inputs = std::iter::once(None).chain(channels.into_iter().map(|values| {
+                    Some(NodeInput::value(
+                        TaggedValue::Numbers(values.to_vec()),
+                        false,
+                    ))
+                }));
+                resolve_proto_node_type(identifier)
+                    .expect("pinned mapped color converter")
+                    .node_template_input_override(inputs)
+                    .into_parts()
+                    .0
+            };
+            let cases = [
+                (
+                    hsla_to_color::IDENTIFIER,
+                    [
+                        [0.08623324, 0.025842883, 0.0258429, 0.25],
+                        [0.17064494, 0.0039359406, 0.10048161, 0.5],
+                        [0.17064494, 0.10048152, 0.0039359406, 0.75],
+                    ],
+                ),
+                (
+                    hsva_to_color::IDENTIFIER,
+                    [
+                        [0.05087609, 0.025842873, 0.025842873, 0.25],
+                        [0.05087609, 0.003935939, 0.033104762, 0.5],
+                        [0.05087609, 0.033104762, 0.003935939, 0.75],
+                    ],
+                ),
+                (
+                    rgba_to_color::IDENTIFIER,
+                    [
+                        [0., 0.07323897, 0.05087609, 0.25],
+                        [0.7388448, 0.6038274, 0.05087609, 0.5],
+                        [1., 0.6038274, 0.05087609, 0.75],
+                    ],
+                ),
+            ];
+            for (identifier, expected) in cases {
+                let source = node(
+                    identifier.clone(),
+                    [
+                        &[0., 0.875, 1.125],
+                        &[0.3, 0.8],
+                        &[0.25],
+                        &[0.25, 0.5, 0.75],
+                    ],
+                );
+                let original = saved_paint_value_artboard(source, []).await;
+                let files = original
+                    .folder_files()
+                    .expect("original mapped color archive");
+                let archived = original
+                    .runtime_graph()
+                    .await
+                    .expect("reopened mapped graph");
+                let (id, node) = archived
+                    .network
+                    .nodes
+                    .iter()
+                    .find(|(_, node)| {
+                        matches!(&node.implementation, DocumentNodeImplementation::ProtoNode(actual)
+                        if actual == &identifier)
+                    })
+                    .expect("same pinned Color node");
+                let mut branch = NodeNetwork {
+                    exports: vec![NodeInput::node(*id, 0)],
+                    ..Default::default()
+                };
+                collect_layer_preview_node(
+                    &archived.network,
+                    *id,
+                    &mut branch,
+                    &mut BTreeSet::new(),
+                )
+                .expect("admit saved rank-one source branch");
+                graphite_preprocessor::Preprocessor::new()
+                    .preprocess(&mut branch, &|_| None)
+                    .expect("pinned source preprocessing");
+                branch.remove_dead_nodes(0);
+                let compiled = Compiler {}
+                    .compile_single(branch)
+                    .expect("source mapped color graph");
+                let output = compiled.output;
+                let mut types = TypingContext::new(&NODE_REGISTRY);
+                types.update(&compiled).expect("pinned mapped signature");
+                assert_eq!(
+                    types
+                        .type_of(output)
+                        .expect("registered output")
+                        .return_value
+                        .nested_type(),
+                    &list!(Color),
+                );
+                let tree = BorrowTree::new(compiled, &types)
+                    .await
+                    .expect("source mapped constructors");
+                let typed: List<Color> = tree
+                    .eval(output, Context::default())
+                    .await
+                    .expect("registered color list");
+                assert_eq!(typed.len(), expected.len());
+                let typed = typed
+                    .into_iter()
+                    .map(Item::into_element)
+                    .collect::<Vec<_>>();
+                for (color, [red, green, blue, alpha]) in typed.into_iter().zip(expected) {
+                    for (value, expected) in
+                        [(color.r(), red), (color.g(), green), (color.b(), blue)]
+                    {
+                        assert!((value - expected).abs() < 0.000_000_2);
+                    }
+                    assert_eq!(color.a(), alpha);
+                }
+                let rendered = original
+                    .render_document_canvas_svg(
+                        UVec2::splat(256),
+                        1.,
+                        None,
+                        path_monitor_viewport_budget(),
+                    )
+                    .await
+                    .expect("paint mapped colors on the saved Canvas");
+                let RenderOutputType::Svg { svg, .. } = rendered.render.data else {
+                    panic!("saved mapped color SVG");
+                };
+                let [first, second, last] = [0.25, 0.5, 0.75].map(|alpha| {
+                    svg.find(&format!(r#"fill-opacity="{alpha}""#))
+                        .expect("source paint alpha")
+                });
+                assert!(
+                    first < second && second < last,
+                    "mapped color paint order: {svg}"
+                );
+
+                assert_eq!(
+                    original.folder_files().expect("original immutable source"),
+                    files
+                );
+                let mut invalid = node.clone();
+                for values in [vec![f64::NAN], vec![0.5; MAX_PREVIEW_VALUES + 1]] {
+                    *invalid.inputs.last_mut().expect("mapped alpha") =
+                        NodeInput::value(TaggedValue::Numbers(values), false);
+                    assert!(checked_saved_graphic_node(&invalid).is_none());
+                }
             }
         });
     }
