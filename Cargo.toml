@@ -1129,6 +1129,8 @@ minidumper = { opt-level = 3 }
 serde_json = { opt-level = 3 }
 # The pinned registry initializer exceeds native dispatch-worker stacks without optimization.
 interpreted-executor = { opt-level = 1 }
+# Keep the pinned render preprocessor within the native dispatch-worker stack.
+preprocessor = { opt-level = 1 }
 # Build single-source-file crates with cg=1 as it helps make `cargo build` of a whole workspace a bit faster
 activity_indicator = { codegen-units = 1 }
 assets = { codegen-units = 1 }
