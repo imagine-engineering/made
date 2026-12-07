@@ -1075,11 +1075,13 @@ fn val_sampling_foundation_001() -> Result<(), Box<dyn Error>> {
         "summary": {"passed": passed, "failed": failed, "skipped": 0},
         "skipped": [],
     });
-    let output = root.join("target/sim-parity/val-sampling-foundation-001.json");
-    let parent = output.parent().ok_or("artifact parent is unavailable")?;
-    fs::create_dir_all(parent)?;
+    let artifact_directory = root.join("target/comfy-parity");
+    fs::create_dir_all(&artifact_directory)?;
+    let output = artifact_directory.join("val-sampling-foundation-001.json");
+    let temporary = output.with_extension(format!("{}.tmp", std::process::id()));
     let mut bytes = serde_json::to_vec_pretty(&value)?;
     bytes.push(b'\n');
-    fs::write(output, bytes)?;
+    fs::write(&temporary, bytes)?;
+    fs::rename(temporary, output)?;
     Ok(())
 }
