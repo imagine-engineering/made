@@ -152,6 +152,7 @@ use graphite_raster_nodes::{
     filter::{blur, median_filter},
     std_nodes::{combine_channels, empty_image, image as raster_image, mandelbrot, noise_pattern},
 };
+use graphite_std::raster_nodes::image_color_palette::image_color_palette;
 use graphite_std::{
     Vector,
     application_io::{ExportFormat as SvgExportFormat, RenderConfig},
@@ -5328,6 +5329,7 @@ enum SavedGraphicProfile {
     GradientStops,
     GradientColorConversion,
     Image,
+    ImageColorPalette,
     EmptyImage,
     Mandelbrot,
     NoisePattern,
@@ -22710,6 +22712,16 @@ fn collect_saved_layer_preview_branch(
         checked_saved_graphic_node(source_node)
             .ok_or(GddArchiveError::UnsupportedGraphLayerPreview)?
     };
+    if matches!(profile, SavedGraphicProfile::ImageColorPalette) {
+        let image = saved_palette_source(&node)
+            .and_then(|input| source.nodes.get(&input))
+            .filter(|node| node.visible);
+        // The pinned palette bin index assumes every channel is within 0..=1.
+        // The encoded Image source normalizes its pixels before exposing them.
+        if image.and_then(saved_image_resource).is_none() {
+            return Err(GddArchiveError::UnsupportedGraphLayerPreview);
+        }
+    }
     for (index, input) in node.inputs.iter().enumerate() {
         if let NodeInput::Node {
             node_id,
@@ -23596,6 +23608,20 @@ fn validate_saved_raster_work(
         (u64::from(budget.max_viewport_pixels) * 64).min(64 * 1024 * 1024);
     let mut dimensions = BTreeMap::new();
     for (&id, node) in &network.nodes {
+        if matches!(&node.implementation, DocumentNodeImplementation::ProtoNode(identifier)
+            if identifier == &image_color_palette::IDENTIFIER)
+        {
+            let image =
+                saved_palette_source(node).ok_or(GddArchiveError::UnsupportedGraphLayerPreview)?;
+            let size = bounded_channel_raster_size(network, image, 0, &mut dimensions, resources)
+                .ok_or(GddArchiveError::UnsupportedGraphLayerPreview)?;
+            // The source temporarily stores each four-channel pixel again in a growing bin.
+            let samples = u64::from(size.x) * u64::from(size.y);
+            remaining = remaining
+                .checked_sub(samples.saturating_mul(2))
+                .ok_or(GddArchiveError::GraphLayerPreviewBudget)?;
+            continue;
+        }
         let (output, buffers) = match &node.implementation {
             DocumentNodeImplementation::Network(_)
                 if pinned_split_channels_input(node).is_some() =>
@@ -24091,6 +24117,20 @@ fn read_embedded_resource(
 enum SavedGraphResourceKind {
     Font,
     Image,
+}
+
+fn saved_palette_source(node: &DocumentNode) -> Option<NodeId> {
+    let [
+        NodeInput::Node {
+            node_id,
+            output_index: 0,
+        },
+        count,
+    ] = node.inputs.as_slice()
+    else {
+        return None;
+    };
+    matches!(count.as_value(), Some(TaggedValue::Integer(count)) if *count > 0).then_some(*node_id)
 }
 
 fn saved_image_resource(node: &DocumentNode) -> Option<ResourceId> {
@@ -25612,6 +25652,16 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
                     node.inputs.get(raster_image::ResourceInput::INDEX)?,
                 )],
                 SavedGraphicProfile::Image,
+            )
+        }
+        DocumentNodeImplementation::ProtoNode(identifier)
+            if identifier == &image_color_palette::IDENTIFIER =>
+        {
+            saved_palette_source(node)?;
+            (
+                resolve_proto_node_type(image_color_palette::IDENTIFIER)?,
+                node.inputs.iter().enumerate().collect(),
+                SavedGraphicProfile::ImageColorPalette,
             )
         }
         DocumentNodeImplementation::ProtoNode(identifier)
@@ -30706,10 +30756,20 @@ mod tests {
         }
     }
 
-    async fn saved_image_resource_fixture(data: &[u8], embedded: bool) -> PreservedGddV1 {
+    async fn saved_image_resource_fixture(
+        data: &[u8],
+        embedded: bool,
+        adjustment: Option<(NodeId, DocumentNode)>,
+    ) -> PreservedGddV1 {
         let id = ResourceId::from(65_u64);
         let [image, merge, board] = [NodeId(5), NodeId(9), NodeId(11)];
-        let mut graph = raster_adjustment_artboard([image, merge, board], Some(image));
+        let mut graph = raster_adjustment_artboard(
+            [image, merge, board],
+            Some(adjustment.as_ref().map_or(image, |(id, _)| *id)),
+        );
+        if let Some((id, node)) = adjustment {
+            graph.nodes.insert(id, node);
+        }
         let mut template = resolve_proto_node_type(raster_image::IDENTIFIER)
             .expect("pinned Image")
             .node_template_input_override([
@@ -30768,6 +30828,100 @@ mod tests {
                 .expect("distinct source RGBA bytes");
         }
         (pixels, bytes)
+    }
+
+    #[test]
+    fn at_gra_node_027_2_extracts_colors_from_a_saved_embedded_image() {
+        futures::executor::block_on(async {
+            let (_, png_bytes) = distinct_saved_image_png();
+            let image = NodeId(5);
+            let palette = NodeId(6);
+            let make_palette = |count| {
+                resolve_proto_node_type(image_color_palette::IDENTIFIER)
+                    .expect("pinned Image Color Palette")
+                    .node_template_input_override([
+                        Some(NodeInput::node(image, 0)),
+                        Some(NodeInput::value(TaggedValue::Integer(count), false)),
+                    ])
+                    .into_parts()
+                    .0
+            };
+            let archive =
+                saved_image_resource_fixture(&png_bytes, true, Some((palette, make_palette(2))))
+                    .await;
+            let saved_files = archive.folder_files().expect("saved palette graph");
+            let rendered = archive
+                .render_document_canvas_svg(
+                    UVec2::splat(16),
+                    1.,
+                    None,
+                    path_monitor_viewport_budget(),
+                )
+                .await
+                .expect("saved palette SVG");
+            let RenderOutputType::Svg { svg, .. } = rendered.render.data else {
+                panic!("saved embedded palette renders SVG");
+            };
+            assert!(
+                svg.contains("#555555") && svg.contains("fill-opacity"),
+                "{svg}"
+            );
+            assert_eq!(
+                archive
+                    .folder_files()
+                    .expect("source archive remains immutable"),
+                saved_files
+            );
+
+            let runtime = archive.runtime_graph().await.expect("saved palette graph");
+            let palette = runtime
+                .network
+                .nodes
+                .iter()
+                .find_map(|(id, node)| {
+                    matches!(&node.implementation, DocumentNodeImplementation::ProtoNode(identifier)
+                    if identifier == &image_color_palette::IDENTIFIER)
+                    .then_some(*id)
+                })
+                .expect("same Image Color Palette");
+            let mut branch = NodeNetwork {
+                exports: vec![NodeInput::node(palette, 0)],
+                ..Default::default()
+            };
+            collect_layer_preview_node(
+                &runtime.network,
+                palette,
+                &mut branch,
+                &mut BTreeSet::new(),
+            )
+            .expect("normalized Image input");
+            let resources = archive
+                .saved_graph_resources(&branch, 12)
+                .expect("bounded Image resource");
+            let raster_budget = |max_viewport_pixels| CpuSvgEvaluationBudget {
+                max_viewport_pixels,
+                max_output_bytes: 64 * 1024,
+            };
+            assert!(validate_saved_raster_work(&branch, raster_budget(12), &resources).is_ok());
+            assert!(matches!(
+                validate_saved_raster_work(&branch, raster_budget(11), &resources),
+                Err(GddArchiveError::GraphLayerPreviewBudget),
+            ));
+            let direct_source = saved_palette_source(branch.nodes.get(&palette).expect("palette"))
+                .expect("source Image");
+            let mut wrong = runtime.network.clone();
+            let non_image = resolve_proto_node_type(empty_image::IDENTIFIER)
+                .expect("pinned Empty Image")
+                .node_template
+                .clone();
+            wrong.nodes.insert(direct_source, non_image.into_parts().0);
+            let mut branch = NodeNetwork::default();
+            assert!(matches!(
+                collect_layer_preview_node(&wrong, palette, &mut branch, &mut BTreeSet::new()),
+                Err(GddArchiveError::UnsupportedGraphLayerPreview),
+            ));
+            assert!(checked_saved_graphic_node(&make_palette(0)).is_none());
+        });
     }
 
     #[test]
@@ -31045,7 +31199,7 @@ mod tests {
 
         futures::executor::block_on(async {
             let (pixels, bytes) = distinct_saved_image_png();
-            let source = saved_image_resource_fixture(&bytes, true).await;
+            let source = saved_image_resource_fixture(&bytes, true, None).await;
             let original = source.original_bytes().to_vec();
             let render_budget = CpuSvgEvaluationBudget {
                 max_viewport_pixels: 80 * 60,
@@ -31086,12 +31240,12 @@ mod tests {
                     .await,
                 Err(GddArchiveError::GraphLayerPreviewBudget)
             ));
-            let external = saved_image_resource_fixture(&bytes, false).await;
+            let external = saved_image_resource_fixture(&bytes, false, None).await;
             assert!(matches!(
                 render(&external).await,
                 Err(GddArchiveError::EmbeddedImageUnavailable(_))
             ));
-            let invalid = saved_image_resource_fixture(b"broken encoded Image", true).await;
+            let invalid = saved_image_resource_fixture(b"broken encoded Image", true, None).await;
             assert!(matches!(
                 render(&invalid).await,
                 Err(GddArchiveError::InvalidEmbeddedImage(_))
@@ -31105,7 +31259,7 @@ mod tests {
     fn at_gra_raster_001_metal_renders_the_reopened_embedded_image() {
         futures::executor::block_on(async {
             let (_, bytes) = distinct_saved_image_png();
-            let source = saved_image_resource_fixture(&bytes, true).await;
+            let source = saved_image_resource_fixture(&bytes, true, None).await;
             let blank = create_gdd_folder(81, 60, "Photo study".into(), budget())
                 .await
                 .expect("a blank Canvas for the new Image layer");
