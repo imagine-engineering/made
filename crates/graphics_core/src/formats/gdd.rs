@@ -5326,6 +5326,7 @@ enum SavedGraphicProfile {
     GradientForm,
     GradientSetting,
     GradientStops,
+    GradientColorConversion,
     Image,
     EmptyImage,
     Mandelbrot,
@@ -25042,6 +25043,25 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
             )
         }
         DocumentNodeImplementation::ProtoNode(identifier)
+            if identifier == &graphite_std::graphic::colors_to_gradient::IDENTIFIER
+                || identifier == &graphite_std::graphic::gradient_to_colors::IDENTIFIER =>
+        {
+            let [input] = node.inputs.as_slice() else {
+                return None;
+            };
+            if !(output_wire(input)
+                || (identifier == &graphite_std::graphic::gradient_to_colors::IDENTIFIER
+                    && matches!(input.as_value(), Some(TaggedValue::GradientRamp(ramp)) if valid_saved_gradient_ramp(ramp))))
+            {
+                return None;
+            }
+            (
+                resolve_proto_node_type(identifier.clone())?,
+                node.inputs.iter().enumerate().collect(),
+                SavedGraphicProfile::GradientColorConversion,
+            )
+        }
+        DocumentNodeImplementation::ProtoNode(identifier)
             if identifier == &graphite_math_nodes::gradient_form::IDENTIFIER =>
         {
             let [gradient, form] = node.inputs.as_slice() else {
@@ -35813,6 +35833,108 @@ mod tests {
                         .is_none()
                 );
             }
+        });
+    }
+
+    #[test]
+    fn at_gra_node_064_076_2_evaluates_saved_gradient_color_roundtrip() {
+        use graphite_math_nodes::{gradient_spread, gradient_value};
+        use graphite_std::{
+            graphic::{colors_to_gradient, gradient_to_colors},
+            vector_types::{GradientSpread, gradient::GradientStops},
+        };
+
+        futures::executor::block_on(async {
+            let stops = GradientStops {
+                color: vec![
+                    Color::RED.with_alpha(0.25),
+                    Color::GREEN.with_alpha(0.5),
+                    Color::BLUE.with_alpha(0.75),
+                ],
+                position: Some(vec![0.125, 0.5, 0.875]),
+                midpoint: Some(vec![0.25, 0.625, 0.5]),
+            };
+            let value = resolve_proto_node_type(gradient_value::IDENTIFIER)
+                .expect("pinned Gradient Value")
+                .node_template_input_override([
+                    None,
+                    Some(NodeInput::value(
+                        TaggedValue::GradientRamp(GradientRamp::from(stops.clone())),
+                        false,
+                    )),
+                ])
+                .into_parts()
+                .0;
+            let spread = resolve_proto_node_type(gradient_spread::IDENTIFIER)
+                .expect("pinned Gradient Spread")
+                .node_template_input_override([
+                    Some(NodeInput::node(NodeId(4), 0)),
+                    Some(NodeInput::value(
+                        TaggedValue::GradientSpread(GradientSpread::Reflect),
+                        false,
+                    )),
+                ])
+                .into_parts()
+                .0;
+            let conversion = |identifier, input| {
+                resolve_proto_node_type(identifier)
+                    .expect("pinned Gradient conversion")
+                    .node_template_input_override([Some(input)])
+                    .into_parts()
+                    .0
+            };
+            let colors = conversion(
+                gradient_to_colors::IDENTIFIER,
+                NodeInput::node(NodeId(5), 0),
+            );
+            let roundtrip = conversion(
+                colors_to_gradient::IDENTIFIER,
+                NodeInput::node(NodeId(6), 0),
+            );
+            let archive = saved_paint_value_artboard(
+                roundtrip,
+                [(NodeId(4), value), (NodeId(5), spread), (NodeId(6), colors)],
+            )
+            .await;
+            let files = archive
+                .folder_files()
+                .expect("saved Gradient conversion archive");
+            let result = evaluate_saved_gradient(&archive, &colors_to_gradient::IDENTIFIER).await;
+            assert_eq!(GradientStops::from(result.element()), stops);
+            assert_eq!(GradientSettings::from(&result), GradientSettings::default());
+            let rendered = archive
+                .render_document_canvas_svg(
+                    UVec2::splat(256),
+                    1.,
+                    None,
+                    path_monitor_viewport_budget(),
+                )
+                .await
+                .expect("source round-tripped Canvas SVG");
+            let RenderOutputType::Svg { svg, .. } = rendered.render.data else {
+                panic!("saved color conversion SVG");
+            };
+            assert!(svg.contains("<linearGradient"), "{svg}");
+            for opacity in ["0.25", "0.5", "0.75"] {
+                assert!(
+                    svg.contains(&format!(r#"stop-opacity="{opacity}""#)),
+                    "{svg}"
+                );
+            }
+            assert_eq!(archive.folder_files().expect("immutable source"), files);
+
+            let wrong = NodeInput::value(TaggedValue::Bool(true), false);
+            assert!(
+                checked_saved_graphic_node(&conversion(
+                    gradient_to_colors::IDENTIFIER,
+                    wrong.clone()
+                ))
+                .is_none()
+            );
+            assert!(
+                checked_saved_graphic_node(&conversion(colors_to_gradient::IDENTIFIER, wrong))
+                    .is_none()
+            );
         });
     }
 
