@@ -1328,7 +1328,7 @@ struct SavedSceneCanvas {
     grid_frame: Option<SavedSceneGridFrame>,
     grid_task: Option<Task<()>>,
     graph_overlay: Option<SavedSceneGraphOverlay>,
-    measurement_pointer: Option<(gpui::Point<gpui::Pixels>, bool)>,
+    canvas_pointer: Option<(gpui::Point<gpui::Pixels>, bool)>,
     render_mode_task: Option<Task<()>>,
     render_mode_error: Option<SharedString>,
     pan: Option<SavedScenePan>,
@@ -1901,11 +1901,24 @@ impl SavedSceneCanvas {
         self.frame = SavedSceneFrame::Ready(frame.image);
     }
 
-    fn update_measurement_pointer(
+    fn path_segment_hover_ready(&self) -> bool {
+        self.graph_overlay.is_none()
+            && self.path_tool.as_ref().is_some_and(|tool| {
+                tool.drawing_tool.is_none()
+                    && tool.drag.is_none()
+                    && tool.selection_press.is_none()
+                    && tool.pending_region.is_none()
+            })
+    }
+
+    fn update_canvas_pointer(
         &mut self,
         pointer: Option<(gpui::Point<gpui::Pixels>, bool)>,
     ) -> bool {
-        let previous = std::mem::replace(&mut self.measurement_pointer, pointer);
+        let previous = std::mem::replace(&mut self.canvas_pointer, pointer);
+        if self.path_segment_hover_ready() {
+            return previous != pointer;
+        }
         let holding_alt = |pointer: Option<(_, bool)>| pointer.filter(|(_, alt)| *alt);
         holding_alt(previous) != holding_alt(pointer)
     }
@@ -3273,7 +3286,7 @@ impl GraphiteDocumentItem {
                 item.cancel_scene_eyedropper(cx);
                 item.cancel_scene_gradient(cx);
                 if let Some(canvas) = &mut item.scene_canvas
-                    && canvas.update_measurement_pointer(None)
+                    && canvas.update_canvas_pointer(None)
                 {
                     cx.notify();
                 }
@@ -3341,7 +3354,7 @@ impl GraphiteDocumentItem {
             grid_frame: None,
             grid_task: None,
             graph_overlay: None,
-            measurement_pointer: None,
+            canvas_pointer: None,
             render_mode_task: None,
             render_mode_error: None,
             pan: None,
@@ -3448,7 +3461,7 @@ impl GraphiteDocumentItem {
                 fade_error: false,
             });
             canvas.grid_options = None;
-            canvas.measurement_pointer = None;
+            canvas.canvas_pointer = None;
             if let Some(navigation) = &mut canvas.navigation
                 && navigation.camera.unmodified_tilt() != 0.
             {
@@ -6431,7 +6444,7 @@ impl GraphiteDocumentItem {
                 gesture.guides()
             } else {
                 let Some((position, _)) = canvas
-                    .measurement_pointer
+                    .canvas_pointer
                     .filter(|(position, _)| pane.contains(position))
                 else {
                     return Ok(None);
@@ -6542,6 +6555,66 @@ impl GraphiteDocumentItem {
                 None
             }
         }
+    }
+
+    fn scene_path_segment_hover(
+        &self,
+        instance: &Arc<()>,
+        pane: gpui::Bounds<gpui::Pixels>,
+        window: &Window,
+        cx: &App,
+    ) -> Option<Arc<CanvasOverlay>> {
+        let canvas = self.scene_canvas.as_ref().filter(|canvas| {
+            Arc::ptr_eq(instance, &canvas.instance) && canvas.path_segment_hover_ready()
+        })?;
+        let target = canvas.target?;
+        if Some(target) != SavedSceneTarget::measure(pane.size, window.scale_factor()) {
+            return None;
+        }
+        let tool = canvas.path_tool.as_ref()?;
+        let (position, _) = canvas
+            .canvas_pointer
+            .filter(|(position, _)| pane.contains(position))?;
+        let pointer = CanvasPathMotion {
+            offset: DVec2::ZERO,
+            modifiers: window.modifiers(),
+        }
+        .pointer_at(logical_vector(position - pane.origin));
+        let (archive, document, artwork) = self.scene_path_context(cx)?;
+        let mode = canvas.path_editing_mode;
+        if (mode.points()
+            && archive
+                .pick_canvas_path_anchor(document, &artwork, pointer.position)
+                .is_some())
+            || archive
+                .pick_canvas_path_handle_for_mode(
+                    document,
+                    &artwork,
+                    pointer.position,
+                    tool.handle_overlay,
+                    &tool.selected,
+                )
+                .is_some()
+        {
+            return None;
+        }
+        let visibility = canvas
+            .overlay_visibility(self.model.read(cx))
+            .filter(OverlaysVisibilitySettings::all)?;
+        let mut context =
+            source_overlay_context(target.logical_size(), target.scale, visibility).ok()?;
+        archive.overlay_canvas_path_segment_hover(
+            document,
+            &artwork,
+            pointer,
+            mode.segments() && !pointer.control,
+            &mut context,
+        )?;
+        let scene = context.take_scene();
+        CanvasOverlay::decode(scene.encoding(), target.scale, &SOURCE_HANDLE_BUDGET)
+            .ok()
+            .filter(|overlay| !overlay.is_empty())
+            .map(Arc::new)
     }
 
     fn scene_gradient_handles(
@@ -10597,7 +10670,7 @@ impl GraphiteDocumentItem {
     ) -> Option<CanvasOverlay> {
         let canvas = self.scene_canvas.as_ref()?;
         let model = self.model.read(cx);
-        canvas.measurement_pointer?;
+        canvas.canvas_pointer?;
         let position = window.mouse_position();
         if !window.modifiers().alt
             || !pane.contains(&position)
@@ -12454,6 +12527,7 @@ canvas.resize_armed = !canvas.resize_armed;
                                                     .filter(|(pane, _, _)| *pane == bounds)
                                                     .map(|(_, _, handles)| handles)
                                                     .or_else(|| item.scene_gradient_handles(&instance, bounds, window, cx))
+                                                    .or_else(|| item.scene_path_segment_hover(&instance, bounds, window, cx))
                                             }).flatten(),
                                         ))
                                         .unwrap_or_default()
@@ -13113,7 +13187,7 @@ canvas.resize_armed = !canvas.resize_armed;
                     if let Some(canvas) = &mut item.scene_canvas
                         && Arc::ptr_eq(&move_instance, &canvas.instance)
                     {
-                        let moved = canvas.update_measurement_pointer(
+                        let moved = canvas.update_canvas_pointer(
                             pane.contains(&event.position)
                                 .then_some((event.position, event.modifiers.alt)),
                         );
@@ -13164,7 +13238,7 @@ canvas.resize_armed = !canvas.resize_armed;
                         && Arc::ptr_eq(&exit_instance, &canvas.instance)
                     {
                         let cleared = canvas.clear_fill_hover(Some(window), cx);
-                        let moved = canvas.update_measurement_pointer(None);
+                        let moved = canvas.update_canvas_pointer(None);
                         if moved
                             || cleared
                             || canvas.path_tool.as_ref().is_some_and(|tool| {
@@ -22679,10 +22753,13 @@ impl Render for GraphiteDocumentItem {
                         );
                     }
                     if let Some(canvas) = &mut item.scene_canvas
-                        && let Some((position, _)) = canvas.measurement_pointer
-                        && canvas.update_measurement_pointer(Some((position, event.modifiers.alt)))
+                        && let Some((position, _)) = canvas.canvas_pointer
                     {
-                        cx.notify();
+                        let moved =
+                            canvas.update_canvas_pointer(Some((position, event.modifiers.alt)));
+                        if moved || canvas.path_segment_hover_ready() {
+                            cx.notify();
+                        }
                     }
                 },
             ))
@@ -42659,6 +42736,31 @@ pub(crate) mod tests {
         click(window, POINT);
         assert_eq!(state(window).0, CanvasPathEditingMode::Point);
 
+        let hover = |window: &mut gpui::VisualTestContext, position, modifiers| {
+            window.simulate_modifiers_change(modifiers);
+            window.simulate_event(gpui::MouseMoveEvent {
+                position,
+                modifiers,
+                pressed_button: None,
+            });
+            paint(window);
+            item.update_in(window, |item, window, cx| {
+                let canvas = item.scene_canvas.as_ref().expect("Canvas");
+                item.scene_path_segment_hover(&canvas.instance, pane, window, cx)
+            })
+        };
+        let split_hover =
+            hover(window, segment_position, Default::default()).expect("source split indicator");
+        let alt = gpui::Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        let dissolve_hover = hover(window, segment_position, alt).expect("source remove indicator");
+        assert!(split_hover != dissolve_hover);
+        assert!(hover(window, endpoints[0].1, Default::default()).is_none());
+        let outside = pane.origin - gpui::point(px(1.), px(1.));
+        assert!(hover(window, outside, Default::default()).is_none());
+
         let shift = gpui::Modifiers {
             shift: true,
             ..Default::default()
@@ -42697,6 +42799,19 @@ pub(crate) mod tests {
         assert_eq!(state(window).0, CanvasPathEditingMode::Point);
         click(window, SEGMENT);
         assert_eq!(state(window).0, CanvasPathEditingMode::Segment);
+
+        let outline =
+            hover(window, segment_position, Default::default()).expect("source segment outline");
+        assert!(outline != split_hover && outline != dissolve_hover);
+        let control = gpui::Modifiers {
+            control: true,
+            ..Default::default()
+        };
+        assert!(
+            hover(window, segment_position, control).is_some_and(|overlay| overlay == split_hover)
+        );
+        window.simulate_modifiers_change(Default::default());
+        paint(window);
 
         window.simulate_mouse_down(segment_position, gpui::MouseButton::Left, shift);
         paint(window);

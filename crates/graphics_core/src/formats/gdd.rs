@@ -14148,6 +14148,61 @@ impl InspectedGddV1 {
         )
     }
 
+    pub fn overlay_canvas_path_segment_hover(
+        &self,
+        document: &DocumentMessageHandler,
+        selection: &GddCanvasArtworkHit,
+        pointer: GddCanvasPathPointer,
+        outline_segment: bool,
+        overlay: &mut OverlayContext,
+    ) -> Option<()> {
+        use graphite_editor::consts::{
+            COLOR_OVERLAY_BLUE, SEGMENT_INSERTION_DISTANCE, SEGMENT_OVERLAY_SIZE,
+        };
+
+        if !pointer.position.is_finite() {
+            return None;
+        }
+        let (layer, _) = self.canvas_path_layer(document, selection)?;
+        let interface = &document.network_interface;
+        let transform = document
+            .metadata()
+            .transform_to_viewport_if_feeds(layer, interface);
+        if !transform.inverse().is_finite() {
+            return None;
+        }
+        let mut shape = ShapeState::default();
+        shape.set_selected_layers(vec![layer]);
+        let segment =
+            shape.upper_closest_segment(interface, pointer.position, SEGMENT_INSERTION_DISTANCE)?;
+        if outline_segment {
+            overlay.outline_overlay_bezier(segment.pathseg(), transform);
+            return Some(());
+        }
+        let center = segment.closest_point(document.metadata(), interface);
+        let normal = segment.calculate_perp(document);
+        if !center.is_finite() || !normal.is_finite() || normal == DVec2::ZERO {
+            return None;
+        }
+        let mut paint_line = |axis: DVec2| {
+            let offset = axis * SEGMENT_OVERLAY_SIZE;
+            overlay.line(
+                center - offset,
+                center + offset,
+                Some(COLOR_OVERLAY_BLUE),
+                None,
+            );
+        };
+        if pointer.alt {
+            let diagonal = DVec2::from_angle(45_f64.to_radians()).rotate(normal);
+            paint_line(diagonal);
+            paint_line(diagonal.perp());
+        } else {
+            paint_line(normal);
+        }
+        Some(())
+    }
+
     pub fn overlay_canvas_path_segments(
         &self,
         document: &DocumentMessageHandler,
