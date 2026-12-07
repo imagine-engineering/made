@@ -4,18 +4,21 @@ use editor::Editor;
 use gpui::{App, AppContext as _, Entity, RenderImage, SharedString, Task, Window};
 use graphics_core::evaluate::BasicBrushStyle;
 use graphics_core::formats::gdd::{
-    GddCanvasArtworkTransform, GddCanvasCircleRadiusGesture, GddCanvasDrawingGesture,
-    GddCanvasDrawingTool, GddCanvasFillEdit, GddCanvasGridResizeGesture, GddCanvasPathAnchor,
-    GddCanvasPathHandle, GddCanvasPathHandleGesture, GddCanvasPathHandleMarker,
-    GddCanvasPathPointer, GddCanvasPathTransformGesture, GddCanvasShapeEndpointGesture,
-    GddCanvasShapeGizmoGesture, StorageNodeId,
+    GDD_CANVAS_PATH_LASSO_LIMIT, GddCanvasArtworkTransform, GddCanvasCircleRadiusGesture,
+    GddCanvasDrawingGesture, GddCanvasDrawingTool, GddCanvasFillEdit, GddCanvasGridResizeGesture,
+    GddCanvasPathAnchor, GddCanvasPathHandle, GddCanvasPathHandleGesture,
+    GddCanvasPathHandleMarker, GddCanvasPathPointer, GddCanvasPathTransformGesture,
+    GddCanvasShapeEndpointGesture, GddCanvasShapeGizmoGesture, StorageNodeId,
 };
 use graphite_core_types::Color;
 use graphite_editor::{
     consts::{BRUSH_FLOW_DEFAULT, BRUSH_HARDNESS_DEFAULT, BRUSH_SIZE_DEFAULT},
     messages::{
         portfolio::document::utility_types::misc::{AlignAggregate, AlignAxis, FlipAxis},
-        tool::tool_messages::path_tool::PathOverlayMode,
+        tool::{
+            common_functionality::shape_editor::SelectionShape,
+            tool_messages::{path_tool::PathOverlayMode, select_tool::extend_lasso},
+        },
     },
 };
 use graphite_graph_craft::document::value::DVec2;
@@ -23,6 +26,7 @@ use graphite_std::{
     brush::{Channel, Stroke},
     transform::ReferencePoint,
     vector::{SegmentId, misc::ManipulatorPointId},
+    vector_types::kurbo::Rect,
 };
 use settings::SettingsStore;
 
@@ -117,6 +121,7 @@ pub(crate) struct CanvasPathTool {
     pub pivot: ReferencePoint,
     pub handle_overlay: PathOverlayMode,
     pub selection_press: Option<CanvasPathSelectionPress>,
+    pub pending_region: Option<CanvasPathSelectionPress>,
     pub position_form: Option<CanvasPathPositionForm>,
     pub drag: Option<CanvasPathAnchorDrag>,
 }
@@ -200,11 +205,56 @@ impl CanvasPathPositionForm {
     }
 }
 
+pub(crate) enum CanvasPathSelectionGesture {
+    Pick(CanvasPathSelectionTarget),
+    Box(DVec2),
+    Lasso(Vec<DVec2>),
+}
+
 pub(crate) struct CanvasPathSelectionPress {
-    pub target: CanvasPathSelectionTarget,
+    pub gesture: CanvasPathSelectionGesture,
     pub pane: gpui::Bounds<gpui::Pixels>,
     pub start: DVec2,
     pub cancelled: bool,
+}
+
+impl CanvasPathSelectionPress {
+    pub fn update(&mut self, position: DVec2) {
+        if self.cancelled || !position.is_finite() {
+            self.cancelled = true;
+            return;
+        }
+        match &mut self.gesture {
+            CanvasPathSelectionGesture::Pick(_) => {
+                self.cancelled =
+                    position.distance(self.start) > graphite_editor::consts::DRAG_THRESHOLD;
+            }
+            CanvasPathSelectionGesture::Box(end) => *end = position,
+            CanvasPathSelectionGesture::Lasso(polygon) => {
+                extend_lasso(polygon, position);
+                self.cancelled = polygon.len() > GDD_CANVAS_PATH_LASSO_LIMIT;
+            }
+        }
+    }
+
+    pub fn region(&self) -> Option<SelectionShape<'_>> {
+        if self.cancelled {
+            return None;
+        }
+        match &self.gesture {
+            CanvasPathSelectionGesture::Box(end) if self.start.distance(*end) >= 1e-8 => Some(
+                SelectionShape::Box(Rect::new(self.start.x, self.start.y, end.x, end.y).abs()),
+            ),
+            CanvasPathSelectionGesture::Lasso(polygon)
+                if polygon
+                    .last()
+                    .is_some_and(|point| self.start.distance(*point) >= 1e-8) =>
+            {
+                Some(SelectionShape::Lasso(polygon))
+            }
+            _ => None,
+        }
+    }
 }
 
 pub(crate) enum CanvasPathTarget {

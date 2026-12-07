@@ -80,9 +80,12 @@ use graphite_editor::{
         tool::{
             ToolMessageContext, ToolMessageHandler,
             common_functionality::{
-                graph_modification_utils::get_fill_color, pivot::PivotGizmo,
-                shape_editor::ShapeState, shapes::shape_utility::ShapeType,
-                stroke_options::StrokeOptionsUpdate, transformation_cage::BoundingBoxManager,
+                graph_modification_utils::get_fill_color,
+                pivot::PivotGizmo,
+                shape_editor::{SelectionChange, SelectionShape, ShapeState},
+                shapes::shape_utility::ShapeType,
+                stroke_options::StrokeOptionsUpdate,
+                transformation_cage::BoundingBoxManager,
                 utility_functions::closest_open_path_endpoint,
             },
             tool_messages::{
@@ -4645,6 +4648,18 @@ enum CanvasPathInsertionSource<'a> {
 pub struct GddCanvasPathInsertion {
     pub edit: GddCanvasPathEdit,
     pub points: Vec<ManipulatorPointId>,
+}
+
+pub const GDD_CANVAS_PATH_LASSO_LIMIT: usize = MAX_PREVIEW_VALUES;
+
+pub struct GddCanvasPathRegionSelection<'a> {
+    pub shape: SelectionShape<'a>,
+    pub change: SelectionChange,
+    pub overlay_mode: PathOverlayMode,
+    pub select_points: bool,
+    pub select_segments: bool,
+    pub selected_points: &'a [ManipulatorPointId],
+    pub selected_segments: &'a [SegmentId],
 }
 
 pub struct GddCanvasPathEdit {
@@ -13533,6 +13548,96 @@ impl InspectedGddV1 {
                 graphite_editor::consts::SELECTION_THRESHOLD,
             )
             .map(|target| target.segment())
+    }
+
+    pub fn select_canvas_path_region(
+        &self,
+        document: &DocumentMessageHandler,
+        selection: &GddCanvasArtworkHit,
+        region: GddCanvasPathRegionSelection<'_>,
+    ) -> Option<(Vec<ManipulatorPointId>, Vec<SegmentId>)> {
+        let (layer, _) = self.canvas_path_layer(document, selection)?;
+        let interface = &document.network_interface;
+        let vector = interface.compute_modified_vector(layer)?;
+        let transform = document
+            .metadata()
+            .transform_to_viewport_if_feeds(layer, interface);
+        if !transform.inverse().is_finite()
+            || region
+                .selected_points
+                .iter()
+                .any(|point| point.get_position(&vector).is_none())
+            || region
+                .selected_segments
+                .iter()
+                .any(|&segment| vector.segment_points_from_id(segment).is_none())
+        {
+            return None;
+        }
+        let valid_region = match region.shape {
+            SelectionShape::Box(rect) => [rect.x0, rect.x1, rect.y0, rect.y1]
+                .into_iter()
+                .all(f64::is_finite),
+            SelectionShape::Lasso(points) => {
+                (1..=GDD_CANVAS_PATH_LASSO_LIMIT).contains(&points.len())
+                    && points.iter().all(|point| point.is_finite())
+            }
+        };
+        if !valid_region || (!region.select_points && !region.select_segments) {
+            return None;
+        }
+        let mut shape = ShapeState::default();
+        shape.set_selected_layers(vec![layer]);
+        for &point in region.selected_points {
+            shape.select_point_by_layer_and_id(point, layer);
+        }
+        let state = shape.selected_shape_state.get_mut(&layer)?;
+        for &segment in region.selected_segments {
+            state.select_segment(segment);
+        }
+        let frontier = (region.overlay_mode == PathOverlayMode::FrontierHandles
+            && region.selected_points.len() != 1)
+            .then(|| {
+                let mut focused = path_focused_segments(&vector, region.selected_points);
+                focused.extend(region.selected_segments);
+                HashMap::from([(
+                    layer,
+                    path_frontier_handle_anchors(&vector, &focused, region.selected_points),
+                )])
+            });
+        shape.select_all_in_shape(
+            interface,
+            region.shape,
+            region.change,
+            region.overlay_mode,
+            frontier.as_ref(),
+            region.select_segments,
+            region.select_points,
+            PreferencesMessageHandler::default().get_selection_mode(),
+        );
+        let state = shape.selected_shape_state.get(&layer)?;
+        let points = vector
+            .point_domain
+            .ids()
+            .iter()
+            .copied()
+            .map(ManipulatorPointId::Anchor)
+            .chain(vector.segment_domain.ids().iter().copied().flat_map(|id| {
+                [
+                    ManipulatorPointId::PrimaryHandle(id),
+                    ManipulatorPointId::EndHandle(id),
+                ]
+            }))
+            .filter(|point| state.is_point_selected(*point))
+            .collect();
+        let segments = vector
+            .segment_domain
+            .ids()
+            .iter()
+            .copied()
+            .filter(|segment| state.is_segment_selected(*segment))
+            .collect();
+        Some((points, segments))
     }
 
     pub fn canvas_path_segments_from_points(

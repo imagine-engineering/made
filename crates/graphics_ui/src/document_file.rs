@@ -121,7 +121,7 @@ use crate::node_catalog::{CatalogNodeInsert, NodeCatalog};
 use crate::tools::{
     CanvasArtworkMenuTarget, CanvasArtworkMenuTransform, CanvasArtworkNudgeForm,
     CanvasArtworkTransformForm, CanvasPathEditingChoice, CanvasPathEditingMode, CanvasPathMotion,
-    CanvasPathPreview, CanvasPathSelectionTarget, CanvasPathTarget,
+    CanvasPathPreview, CanvasPathSelectionGesture, CanvasPathSelectionTarget, CanvasPathTarget,
 };
 
 actions!(
@@ -7316,6 +7316,7 @@ impl GraphiteDocumentItem {
             pivot: ReferencePoint::None,
             handle_overlay: PathOverlayMode::AllHandles,
             selection_press: None,
+            pending_region: None,
             position_form: None,
             drag: None,
         });
@@ -7821,6 +7822,9 @@ impl GraphiteDocumentItem {
             return false;
         };
         let start = logical_vector(event.position - pane.origin);
+        if !start.is_finite() {
+            return false;
+        }
         let handle = canvas.path_tool.as_ref().and_then(|tool| {
             archive.pick_canvas_path_handle_for_mode(
                 document,
@@ -7853,7 +7857,18 @@ impl GraphiteDocumentItem {
                 })
                 .map(CanvasPathSelectionTarget::Point)
         });
-        if let Some(target) = selection_target {
+        let gesture = selection_target
+            .map(CanvasPathSelectionGesture::Pick)
+            .or_else(|| {
+                (handle.is_none() && anchor.is_none()).then(|| {
+                    if event.modifiers.control {
+                        CanvasPathSelectionGesture::Lasso(Vec::new())
+                    } else {
+                        CanvasPathSelectionGesture::Box(start)
+                    }
+                })
+            });
+        if let Some(gesture) = gesture {
             let Some(tool) = self
                 .scene_canvas
                 .as_mut()
@@ -7861,16 +7876,23 @@ impl GraphiteDocumentItem {
             else {
                 return false;
             };
-            tool.position_form = None;
-            tool.selection_press = Some(crate::tools::CanvasPathSelectionPress {
-                target,
+            let pick = matches!(gesture, CanvasPathSelectionGesture::Pick(_));
+            let press = crate::tools::CanvasPathSelectionPress {
+                gesture,
                 pane,
                 start,
                 cancelled: false,
-            });
-            self.focus_handle.focus(window, cx);
-            cx.stop_propagation();
-            cx.notify();
+            };
+            if pick {
+                tool.position_form = None;
+                tool.pending_region = None;
+                tool.selection_press = Some(press);
+                self.focus_handle.focus(window, cx);
+                cx.stop_propagation();
+                cx.notify();
+            } else {
+                tool.pending_region = Some(press);
+            }
             return true;
         }
 
@@ -7921,6 +7943,7 @@ impl GraphiteDocumentItem {
             return false;
         };
         tool.position_form = None;
+        tool.pending_region = None;
         tool.selected = target.point().into_iter().collect();
         tool.selected_segments.clear();
         tool.drag = Some(crate::tools::CanvasPathAnchorDrag {
@@ -7960,6 +7983,22 @@ impl GraphiteDocumentItem {
         let Some(tool) = &mut canvas.path_tool else {
             return false;
         };
+        if let Some(mut press) = tool.pending_region.take()
+            && event.pressed_button == Some(gpui::MouseButton::Left)
+            && press.pane == pane
+            && Arc::ptr_eq(revision, &canvas.revision)
+        {
+            press.update(logical_vector(event.position - pane.origin));
+            if press.region().is_some() || press.cancelled {
+                tool.position_form = None;
+                tool.selection_press = Some(press);
+                self.focus_handle.focus(window, cx);
+                cx.stop_propagation();
+                cx.notify();
+                return true;
+            }
+            tool.pending_region = Some(press);
+        }
         if let Some(press) = &mut tool.selection_press {
             if event.pressed_button != Some(gpui::MouseButton::Left)
                 || press.pane != pane
@@ -7969,9 +8008,8 @@ impl GraphiteDocumentItem {
                 cx.notify();
                 return false;
             }
-            let distance = logical_vector(event.position - pane.origin).distance(press.start);
-            press.cancelled |=
-                !distance.is_finite() || distance > graphite_editor::consts::DRAG_THRESHOLD;
+            press.update(logical_vector(event.position - pane.origin));
+            cx.notify();
             cx.stop_propagation();
             return true;
         }
@@ -7995,6 +8033,59 @@ impl GraphiteDocumentItem {
         true
     }
 
+    fn finish_scene_path_region(
+        &mut self,
+        press: crate::tools::CanvasPathSelectionPress,
+        modifiers: gpui::Modifiers,
+        cx: &mut Context<Self>,
+    ) {
+        use graphics_core::formats::gdd::GddCanvasPathRegionSelection;
+        use graphite_editor::messages::tool::common_functionality::shape_editor::SelectionChange;
+
+        let Some(canvas) = self.scene_canvas.as_ref() else {
+            return;
+        };
+        let Some(tool) = canvas.path_tool.as_ref() else {
+            return;
+        };
+        let Some((archive, document, artwork)) = self.scene_path_context(cx) else {
+            return;
+        };
+        let selection = if let Some(shape) = press.region() {
+            let change = if modifiers.alt {
+                SelectionChange::Shrink
+            } else if modifiers.shift {
+                SelectionChange::Extend
+            } else {
+                SelectionChange::Clear
+            };
+            archive.select_canvas_path_region(
+                document,
+                &artwork,
+                GddCanvasPathRegionSelection {
+                    shape,
+                    change,
+                    overlay_mode: tool.handle_overlay,
+                    select_points: canvas.path_editing_mode.points(),
+                    select_segments: canvas.path_editing_mode.segments(),
+                    selected_points: &tool.selected,
+                    selected_segments: &tool.selected_segments,
+                },
+            )
+        } else {
+            None
+        };
+        if let Some((points, segments)) = selection
+            && let Some(tool) = self
+                .scene_canvas
+                .as_mut()
+                .and_then(|canvas| canvas.path_tool.as_mut())
+        {
+            tool.selected = points;
+            tool.selected_segments = segments;
+        }
+    }
+
     fn finish_scene_path_anchor(
         &mut self,
         instance: &Arc<()>,
@@ -8010,16 +8101,22 @@ impl GraphiteDocumentItem {
         else {
             return false;
         };
+        if let Some(tool) = &mut canvas.path_tool {
+            tool.pending_region = None;
+        }
         if let Some(tool) = &mut canvas.path_tool
-            && let Some(press) = tool.selection_press.take()
+            && let Some(mut press) = tool.selection_press.take()
         {
-            let distance = logical_vector(event.position - pane.origin).distance(press.start);
-            if !press.cancelled
-                && press.pane == pane
-                && Arc::ptr_eq(&self.model.read(cx).revision, &canvas.revision)
-                && distance <= graphite_editor::consts::DRAG_THRESHOLD
-            {
-                tool.select(press.target, event.modifiers.shift);
+            if press.pane == pane && Arc::ptr_eq(&self.model.read(cx).revision, &canvas.revision) {
+                let position = logical_vector(event.position - pane.origin);
+                if let CanvasPathSelectionGesture::Pick(target) = press.gesture {
+                    press.update(position);
+                    if !press.cancelled {
+                        tool.select(target, event.modifiers.shift);
+                    }
+                } else {
+                    self.finish_scene_path_region(press, event.modifiers, cx);
+                }
             }
             cx.stop_propagation();
             cx.notify();
@@ -9638,11 +9735,10 @@ impl GraphiteDocumentItem {
             return false;
         };
         let cancelled_drag = canvas.take_path_anchor_drag(Some(window), cx).is_some();
-        let cancelled_selection = canvas
-            .path_tool
-            .as_mut()
-            .and_then(|tool| tool.selection_press.take())
-            .is_some();
+        let cancelled_selection = canvas.path_tool.as_mut().is_some_and(|tool| {
+            let cancelled_pending = tool.pending_region.take().is_some();
+            tool.selection_press.take().is_some() || cancelled_pending
+        });
         let cancelled = cancelled_drag || cancelled_selection;
         if cancelled {
             cx.notify();
@@ -11611,10 +11707,19 @@ impl GraphiteDocumentItem {
                 (points, tool.selected.clone(), offset)
             });
         let path_segments = (|| {
-            let tool = canvas
-                .path_tool
+            use graphite_editor::{
+                consts::COLOR_OVERLAY_BLUE_05,
+                messages::tool::common_functionality::shape_editor::SelectionShape,
+            };
+
+            let tool = canvas.path_tool.as_ref()?;
+            let region = tool
+                .selection_press
                 .as_ref()
-                .filter(|tool| !tool.selected_segments.is_empty())?;
+                .and_then(|press| press.region());
+            if tool.selected_segments.is_empty() && region.is_none() {
+                return None;
+            }
             let (archive, document, artwork) = path_context.as_ref()?;
             let target = canvas.target?;
             let mut context =
@@ -11625,6 +11730,21 @@ impl GraphiteDocumentItem {
                 &tool.selected_segments,
                 &mut context,
             )?;
+            match region {
+                Some(SelectionShape::Box(rect)) => {
+                    let polygon = [
+                        DVec2::new(rect.x0, rect.y0),
+                        DVec2::new(rect.x1, rect.y0),
+                        DVec2::new(rect.x1, rect.y1),
+                        DVec2::new(rect.x0, rect.y1),
+                    ];
+                    context.polygon(&polygon, None, Some(COLOR_OVERLAY_BLUE_05));
+                }
+                Some(SelectionShape::Lasso(polygon)) => {
+                    context.polygon(polygon, None, Some(COLOR_OVERLAY_BLUE_05))
+                }
+                None => {}
+            }
             let scene = context.take_scene();
             CanvasOverlay::decode(scene.encoding(), target.scale, &SOURCE_HANDLE_BUDGET).ok()
         })();
@@ -42110,6 +42230,69 @@ pub(crate) mod tests {
                 .iter()
                 .all(|endpoint| selected.contains(&endpoint.0))
         );
+        let lasso = |window: &mut gpui::VisualTestContext,
+                     origin: gpui::Point<gpui::Pixels>,
+                     change: gpui::Modifiers,
+                     cancel| {
+            let modifiers = gpui::Modifiers {
+                control: true,
+                ..change
+            };
+            let [first, second, third, fourth, end] = [
+                (-14., -14.),
+                (14., -14.),
+                (14., 14.),
+                (-14., 14.),
+                (-15., -10.),
+            ]
+            .map(|(x, y)| origin + gpui::point(px(x), px(y)));
+            window.simulate_mouse_down(first, gpui::MouseButton::Left, modifiers);
+            for point in [first, second, third, fourth, end] {
+                window.simulate_mouse_move(point, gpui::MouseButton::Left, modifiers);
+                paint(window);
+            }
+            if cancel {
+                window.simulate_keystrokes("escape");
+            }
+            window.simulate_mouse_up(end, gpui::MouseButton::Left, modifiers);
+            window.run_until_parked();
+            paint(window);
+        };
+        let selected_anchors = |window: &gpui::VisualTestContext| {
+            state(window)
+                .1
+                .into_iter()
+                .filter_map(|point| point.as_anchor())
+                .collect::<BTreeSet<_>>()
+        };
+        lasso(window, endpoints[0].1, gpui::Modifiers::default(), false);
+        let first = endpoints[0].0.as_anchor().expect("first anchor");
+        let second = endpoints[1].0.as_anchor().expect("second anchor");
+        assert_eq!(selected_anchors(window), BTreeSet::from([first]));
+        lasso(window, endpoints[1].1, shift, true);
+        assert_eq!(selected_anchors(window), BTreeSet::from([first]));
+        lasso(window, endpoints[1].1, shift, false);
+        assert_eq!(selected_anchors(window), BTreeSet::from([first, second]));
+        lasso(
+            window,
+            endpoints[0].1,
+            gpui::Modifiers {
+                alt: true,
+                ..Default::default()
+            },
+            false,
+        );
+        assert_eq!(selected_anchors(window), BTreeSet::from([second]));
+
+        let start = endpoints[0].1 - gpui::point(px(14.), px(14.));
+        let end = endpoints[0].1 + gpui::point(px(14.), px(14.));
+        window.simulate_mouse_down(start, gpui::MouseButton::Left, gpui::Modifiers::default());
+        window.simulate_mouse_move(end, gpui::MouseButton::Left, gpui::Modifiers::default());
+        paint(window);
+        window.simulate_mouse_up(end, gpui::MouseButton::Left, gpui::Modifiers::default());
+        window.run_until_parked();
+        paint(window);
+        assert_eq!(selected_anchors(window), BTreeSet::from([first]));
         item.read_with(window, |item, cx| {
             let (archive, document, artwork) =
                 item.scene_path_context(cx).expect("same saved Path");
