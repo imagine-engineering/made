@@ -2122,6 +2122,228 @@ mod tests {
     }
 
     #[test]
+    fn at_gra_node_020_1_resolves_the_pinned_blend_mode_profiles() {
+        use graphite_core_types::BlendMode;
+        use graphite_std::blending_nodes::blend_mode;
+
+        let identifier = blend_mode::IDENTIFIER;
+        assert_eq!(identifier.as_str(), "blending_nodes::BlendModeNode");
+        let registered = assert_blending_profiles(
+            identifier,
+            "Blend Mode",
+            &["Content", "Blend Mode"],
+            &[(item!(BlendMode), list!(BlendMode))],
+            &[NodeInput::value(
+                TaggedValue::BlendMode(BlendMode::Normal),
+                false,
+            )],
+        );
+        assert!(matches!(
+            registered.metadata.fields[blend_mode::BlendModeInput::INDEX].widget_override,
+            RegistryWidgetOverride::None
+        ));
+        let choices = BlendMode::list_svg_subset()
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect::<Vec<_>>();
+        assert_eq!(
+            choices,
+            [
+                BlendMode::Normal,
+                BlendMode::Darken,
+                BlendMode::Multiply,
+                BlendMode::ColorBurn,
+                BlendMode::Lighten,
+                BlendMode::Screen,
+                BlendMode::ColorDodge,
+                BlendMode::Overlay,
+                BlendMode::SoftLight,
+                BlendMode::HardLight,
+                BlendMode::Difference,
+                BlendMode::Exclusion,
+                BlendMode::Hue,
+                BlendMode::Saturation,
+                BlendMode::Color,
+                BlendMode::Luminosity,
+            ]
+        );
+        for group in BlendMode::list() {
+            for &mode in group {
+                assert_eq!(mode.to_svg_style_name().is_some(), choices.contains(&mode));
+            }
+        }
+    }
+
+    #[test]
+    fn at_gra_node_021_1_resolves_the_pinned_clipping_mask_profiles() {
+        use graphite_std::blending_nodes::clipping_mask;
+
+        let identifier = clipping_mask::IDENTIFIER;
+        assert_eq!(identifier.as_str(), "blending_nodes::ClippingMaskNode");
+        let registered = assert_blending_profiles(
+            identifier,
+            "Clipping Mask",
+            &["Content", "Clip"],
+            &[(item!(bool), list!(bool))],
+            &[NodeInput::value(TaggedValue::Bool(false), false)],
+        );
+        assert!(matches!(
+            registered.metadata.fields[clipping_mask::ClipInput::INDEX].widget_override,
+            RegistryWidgetOverride::None
+        ));
+    }
+
+    #[test]
+    fn at_gra_node_022_1_resolves_the_pinned_opacity_profiles() {
+        use graphite_std::blending_nodes::opacity;
+
+        let identifier = opacity::IDENTIFIER;
+        assert_eq!(identifier.as_str(), "blending_nodes::OpacityNode");
+        let registered = assert_blending_profiles(
+            identifier,
+            "Opacity",
+            &["Content", "Has Opacity", "Opacity", "Has Fill", "Fill"],
+            &[
+                (item!(bool), list!(bool)),
+                (item!(f64), list!(f64)),
+                (item!(bool), list!(bool)),
+                (item!(f64), list!(f64)),
+            ],
+            &[
+                NodeInput::value(TaggedValue::Bool(true), false),
+                NodeInput::value(TaggedValue::Number(100.), false),
+                NodeInput::value(TaggedValue::Bool(false), false),
+                NodeInput::value(TaggedValue::Number(100.), false),
+            ],
+        );
+        for index in [
+            opacity::HasOpacityInput::INDEX,
+            opacity::HasFillInput::INDEX,
+        ] {
+            assert!(matches!(
+                registered.metadata.fields[index].widget_override,
+                RegistryWidgetOverride::Hidden
+            ));
+        }
+        for index in [opacity::OpacityInput::INDEX, opacity::FillInput::INDEX] {
+            let field = &registered.metadata.fields[index];
+            assert!(matches!(
+                field.widget_override,
+                RegistryWidgetOverride::Custom("optional_percentage")
+            ));
+            assert_eq!(
+                (field.number_hard_min, field.number_hard_max),
+                (Some(0.), Some(100.))
+            );
+            assert_eq!(field.unit, Some("%"));
+        }
+    }
+
+    fn assert_blending_profiles(
+        identifier: ProtoNodeIdentifier,
+        title: &str,
+        labels: &[&str],
+        arguments: &[(Type, Type)],
+        defaults: &[NodeInput],
+    ) -> RegisteredNode {
+        use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::resolve_proto_node_type;
+        use graphite_raster_types::GPU;
+
+        let registered = registered_node(identifier.as_str()).expect("pinned Blending node");
+        assert_eq!(registered.metadata.display_name, title);
+        assert_eq!(registered.metadata.category, "Blending");
+        assert!(registered.metadata.context_features.is_empty());
+        assert_eq!(
+            registered
+                .metadata
+                .fields
+                .iter()
+                .map(|field| field.name)
+                .collect::<Vec<_>>(),
+            labels,
+        );
+
+        let signature_pairs = [
+            (
+                item!(Graphic),
+                list!(Graphic),
+                concrete!(Item<Graphic>),
+                concrete!(List<Graphic>),
+            ),
+            (
+                item!(Vector),
+                list!(Vector),
+                concrete!(Item<Vector>),
+                concrete!(List<Vector>),
+            ),
+            (
+                item!(Raster<CPU>),
+                list!(Raster<CPU>),
+                concrete!(Item<Raster<CPU>>),
+                concrete!(List<Raster<CPU>>),
+            ),
+            (
+                item!(Raster<GPU>),
+                list!(Raster<GPU>),
+                concrete!(Item<Raster<GPU>>),
+                concrete!(List<Raster<GPU>>),
+            ),
+            (
+                item!(Color),
+                list!(Color),
+                concrete!(Item<Color>),
+                concrete!(List<Color>),
+            ),
+            (
+                item!(Gradient),
+                list!(Gradient),
+                concrete!(Item<Gradient>),
+                concrete!(List<Gradient>),
+            ),
+            (
+                item!(String),
+                list!(String),
+                concrete!(Item<String>),
+                concrete!(List<String>),
+            ),
+        ];
+        assert_eq!(registered.signatures.len(), signature_pairs.len() * 2);
+        for (item_input, list_input, item_output, list_output) in signature_pairs {
+            for (content, output, is_list) in [
+                (item_input, item_output, false),
+                (list_input, list_output, true),
+            ] {
+                let inputs =
+                    std::iter::once(content).chain(arguments.iter().map(|(item, list)| {
+                        if is_list { list.clone() } else { item.clone() }
+                    }));
+                let signature = ranked_signature(inputs, output);
+                assert_eq!(
+                    registered
+                        .signatures
+                        .iter()
+                        .filter(|source| **source == signature)
+                        .count(),
+                    1,
+                    "missing or duplicate {signature:?}"
+                );
+            }
+        }
+        let definition =
+            resolve_proto_node_type(identifier.clone()).expect("pinned Blending template");
+        assert_eq!(
+            definition.node_template.implementation,
+            NodeTemplateImplementation::ProtoNode(identifier)
+        );
+        let inputs = &definition.node_template.inputs;
+        let (content, parameters) = inputs.split_first().expect("content input");
+        assert_eq!(*content, NodeInput::type_default(list!(Graphic), true));
+        assert_eq!(parameters, defaults);
+        registered
+    }
+
+    #[test]
     fn at_gra_node_066_1_resolves_the_pinned_gradient_form_profiles() {
         use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::resolve_proto_node_type;
         use graphite_math_nodes::gradient_form;
