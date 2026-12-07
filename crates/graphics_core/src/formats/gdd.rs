@@ -1777,6 +1777,11 @@ impl GddCanvasPathDragGesture {
     }
 }
 
+pub enum GddCanvasPathSegmentMode {
+    Point,
+    Segment { points_enabled: bool },
+}
+
 pub struct GddCanvasPathSegmentGesture {
     drag: GddCanvasPathDragGesture,
     target: ClosestSegment,
@@ -12041,15 +12046,18 @@ impl InspectedGddV1 {
         .map(Some)
     }
 
-    pub fn start_canvas_path_segment_mold(
+    pub fn start_canvas_path_segment_gesture(
         &self,
         document: &DocumentMessageHandler,
         selection: &GddCanvasArtworkHit,
         segment: SegmentId,
         context: OverlayContext,
         pointer: GddCanvasPathPointer,
+        mode: GddCanvasPathSegmentMode,
     ) -> Result<GddCanvasPathSegmentGesture, GddArchiveError> {
-        if !pointer.control || !pointer.position.is_finite() {
+        if !pointer.position.is_finite()
+            || (matches!(mode, GddCanvasPathSegmentMode::Segment { .. }) && !pointer.control)
+        {
             return Err(GddArchiveError::UnsupportedCanvasPathHandle);
         }
         let (layer, path) = self
@@ -12076,12 +12084,22 @@ impl InspectedGddV1 {
             context.viewport.scale(),
             pointer,
         )?;
-        gesture.dispatch(
-            PathToolMessage::UpdateOptions {
-                options: PathOptionsUpdate::SegmentEditingMode { enabled: true },
-            },
-            pointer,
-        )?;
+        if let GddCanvasPathSegmentMode::Segment { points_enabled } = mode {
+            gesture.dispatch(
+                PathToolMessage::UpdateOptions {
+                    options: PathOptionsUpdate::PointEditingMode {
+                        enabled: points_enabled,
+                    },
+                },
+                pointer,
+            )?;
+            gesture.dispatch(
+                PathToolMessage::UpdateOptions {
+                    options: PathOptionsUpdate::SegmentEditingMode { enabled: true },
+                },
+                pointer,
+            )?;
+        }
         gesture.dispatch(source_canvas_path_pointer_move(), pointer)?;
         // The source overlays pass caches the hovered segment used by the drag.
         gesture.dispatch(PathToolMessage::Overlays { context }, pointer)?;
@@ -13945,19 +13963,16 @@ impl InspectedGddV1 {
         document: &DocumentMessageHandler,
         selection: &GddCanvasArtworkHit,
         position: DVec2,
+        tolerance: f64,
     ) -> Option<SegmentId> {
-        if !position.is_finite() {
+        if !position.is_finite() || !tolerance.is_finite() || tolerance < 0. {
             return None;
         }
         let (layer, _) = self.canvas_path_layer(document, selection)?;
         let mut shape = ShapeState::default();
         shape.set_selected_layers(vec![layer]);
         shape
-            .upper_closest_segment(
-                &document.network_interface,
-                position,
-                graphite_editor::consts::SELECTION_THRESHOLD,
-            )
+            .upper_closest_segment(&document.network_interface, position, tolerance)
             .map(|target| target.segment())
     }
 

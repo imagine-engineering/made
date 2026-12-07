@@ -36,8 +36,8 @@ use graphics_core::formats::{
         GddCanvasDrawnLayer, GddCanvasGridResizeEdit, GddCanvasPathAnchor, GddCanvasPathDeleteMode,
         GddCanvasPathEdit, GddCanvasPathHandle, GddCanvasPathHandleEdit, GddCanvasPathHandleKey,
         GddCanvasPathHandleModifiers, GddCanvasPathPointer, GddCanvasPathSegmentClick,
-        GddCanvasPathTransformStart, GddCanvasRenderTarget, GddCanvasShape,
-        GddCanvasShapeEndpointEdit, GddCanvasShapeGizmoEdit, GddCanvasShapePaint,
+        GddCanvasPathSegmentMode, GddCanvasPathTransformStart, GddCanvasRenderTarget,
+        GddCanvasShape, GddCanvasShapeEndpointEdit, GddCanvasShapeGizmoEdit, GddCanvasShapePaint,
         GddCanvasTextBoundsGesture, GddCanvasTextDraft, GddCanvasTextStyle,
         GddCanvasToolReadyStatus, GddCanvasWorkingColorAction, GddCombineVec2Input,
         GddDocumentCanvasOutput, GddEllipseAxis, GddExportContent, GddGraphGeometry,
@@ -7879,10 +7879,17 @@ impl GraphiteDocumentItem {
         let anchor = (canvas.path_editing_mode.points() && handle.is_none())
             .then(|| archive.pick_canvas_path_anchor(document, &artwork, start))
             .flatten();
-        let segment = (canvas.path_editing_mode.segments() && handle.is_none() && anchor.is_none())
-            .then(|| archive.pick_canvas_path_segment(document, &artwork, start))
+        let path_mode = canvas.path_editing_mode;
+        let edits_segment = !path_mode.segments() || event.modifiers.control;
+        let tolerance = if edits_segment {
+            graphite_editor::consts::SEGMENT_INSERTION_DISTANCE
+        } else {
+            graphite_editor::consts::SELECTION_THRESHOLD
+        };
+        let segment = (handle.is_none() && anchor.is_none())
+            .then(|| archive.pick_canvas_path_segment(document, &artwork, start, tolerance))
             .flatten();
-        let (segment, mold) = if event.modifiers.control {
+        let (segment, mold) = if edits_segment {
             (None, segment)
         } else {
             (segment, None)
@@ -7971,14 +7978,21 @@ impl GraphiteDocumentItem {
                 }
             }
             (None, Some(segment)) => {
+                let mode = if path_mode.segments() {
+                    GddCanvasPathSegmentMode::Segment {
+                        points_enabled: path_mode.points(),
+                    }
+                } else {
+                    GddCanvasPathSegmentMode::Point
+                };
                 let gesture = source_overlay_context(
                     viewport.logical_size(),
                     viewport.scale,
                     OverlaysVisibilitySettings::default(),
                 )
                 .and_then(|context| {
-                    Ok(archive.start_canvas_path_segment_mold(
-                        document, &artwork, segment, context, pointer,
+                    Ok(archive.start_canvas_path_segment_gesture(
+                        document, &artwork, segment, context, pointer, mode,
                     )?)
                 });
                 match gesture {
@@ -10900,6 +10914,7 @@ impl GraphiteDocumentItem {
         });
         Some(
             div()
+                .occlude()
                 .debug_selector(|| "GRAPHITE-GDD-PATH-HANDLE-OVERLAY".into())
                 .child(DropdownMenu::new(
                     "graphite-path-handle-overlay",
@@ -10984,6 +10999,7 @@ impl GraphiteDocumentItem {
         });
         Some(
             div()
+                .occlude()
                 .debug_selector(|| "GRAPHITE-GDD-PATH-PIVOT".into())
                 .child(DropdownMenu::new(
                     "graphite-path-pivot",
@@ -12781,7 +12797,7 @@ canvas.resize_armed = !canvas.resize_armed;
                                     }))),
                         ))
                         .when(can_edit_path || path_active, |controls| controls.child(
-                            div().debug_selector(|| "GRAPHITE-GDD-CANVAS-PATH-POINTS".into())
+                            div().occlude().debug_selector(|| "GRAPHITE-GDD-CANVAS-PATH-POINTS".into())
                                 .child(Button::new("graphite-gdd-canvas-path-points",
                                     if path_active { "Stop Editing Path Points" } else { "Edit Path Points" },
                                 ).on_click(cx.listener(|item, _, window, cx| {
@@ -12792,7 +12808,7 @@ canvas.resize_armed = !canvas.resize_armed;
                         .children(path_handle_overlay)
                         .children(path_pivot)
                         .when(path_position.is_some(), |controls| controls.child(
-                            div().debug_selector(|| "GRAPHITE-GDD-CANVAS-PATH-POSITION".into())
+                            div().occlude().debug_selector(|| "GRAPHITE-GDD-CANVAS-PATH-POSITION".into())
                                 .child(Button::new("graphite-gdd-canvas-path-position", "Point Position")
                                     .toggle_state(position_form.is_some())
                                     .on_click(cx.listener(|item, _, window, cx| {
@@ -42604,7 +42620,12 @@ pub(crate) mod tests {
                     .transform_to_viewport_if_feeds(layer, interface);
                 let midpoint = transform.transform_point2(point_to_dvec2(curve.eval(0.5)));
                 assert_eq!(
-                    archive.pick_canvas_path_segment(document, &artwork, midpoint),
+                    archive.pick_canvas_path_segment(
+                        document,
+                        &artwork,
+                        midpoint,
+                        graphite_editor::consts::SELECTION_THRESHOLD,
+                    ),
                     Some(segment)
                 );
                 let endpoints = [first, last].map(|id| {
@@ -43127,19 +43148,79 @@ pub(crate) mod tests {
     #[gpui::test]
     #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
     async fn at_gra_path_002_2_workspace_splits_a_saved_cubic_segment(cx: &mut TestAppContext) {
-        check_native_path_topology_edit(cx, NativePathTopologyTest::SplitSegment).await;
+        check_native_path_topology_edit(
+            cx,
+            NativePathTopologyTest::SplitSegment {
+                mode: CanvasPathEditingMode::Segment,
+            },
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_path_001_2_workspace_splits_a_saved_cubic_segment_in_point_mode(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_path_topology_edit(
+            cx,
+            NativePathTopologyTest::SplitSegment {
+                mode: CanvasPathEditingMode::Point,
+            },
+        )
+        .await;
     }
 
     #[gpui::test]
     #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
     async fn at_gra_path_002_2_workspace_dissolves_a_saved_cubic_segment(cx: &mut TestAppContext) {
-        check_native_path_topology_edit(cx, NativePathTopologyTest::DissolveSegment).await;
+        check_native_path_topology_edit(
+            cx,
+            NativePathTopologyTest::DissolveSegment {
+                mode: CanvasPathEditingMode::Segment,
+            },
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_path_001_2_workspace_dissolves_a_saved_cubic_segment_in_point_mode(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_path_topology_edit(
+            cx,
+            NativePathTopologyTest::DissolveSegment {
+                mode: CanvasPathEditingMode::Point,
+            },
+        )
+        .await;
     }
 
     #[gpui::test]
     #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
     async fn at_gra_path_002_2_workspace_molds_a_saved_cubic_segment(cx: &mut TestAppContext) {
-        check_native_path_topology_edit(cx, NativePathTopologyTest::MoldSegment).await;
+        check_native_path_topology_edit(
+            cx,
+            NativePathTopologyTest::MoldSegment {
+                mode: CanvasPathEditingMode::Segment,
+            },
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_path_001_2_workspace_molds_a_saved_cubic_segment_in_point_mode(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_path_topology_edit(
+            cx,
+            NativePathTopologyTest::MoldSegment {
+                mode: CanvasPathEditingMode::Point,
+            },
+        )
+        .await;
     }
 
     #[gpui::test]
@@ -49306,9 +49387,15 @@ pub(crate) mod tests {
         CoupleHandleAnchor,
         ToggleCollinearity,
         RestoreCollapsedHandle,
-        MoldSegment,
-        SplitSegment,
-        DissolveSegment,
+        MoldSegment {
+            mode: CanvasPathEditingMode,
+        },
+        SplitSegment {
+            mode: CanvasPathEditingMode,
+        },
+        DissolveSegment {
+            mode: CanvasPathEditingMode,
+        },
         Duplicate,
         Copy,
         Cut,
@@ -49475,9 +49562,22 @@ pub(crate) mod tests {
             });
             (id, endpoints)
         };
+        let start_segment_gesture =
+            |window: &mut gpui::VisualTestContext, mode: CanvasPathEditingMode| {
+                if mode.segments() {
+                    select_segment(window)
+                } else {
+                    item.read_with(window, |item, _| {
+                        let canvas = item.scene_canvas.as_ref().expect("Canvas");
+                        assert_eq!(canvas.path_editing_mode, CanvasPathEditingMode::Point);
+                    });
+                    let (segment, _, endpoints) = first_segment(window);
+                    (segment, endpoints)
+                }
+            };
         let before = if matches!(
             edit,
-            NativePathTopologyTest::Slide | NativePathTopologyTest::DissolveSegment
+            NativePathTopologyTest::Slide | NativePathTopologyTest::DissolveSegment { .. }
         ) {
             choose_point(window, *joining);
             click(window, "GRAPHITE-GDD-CANVAS-PATH-COLLINEAR");
@@ -50444,6 +50544,12 @@ pub(crate) mod tests {
             let second = select_anchors(window);
             if reference == ReferencePoint::TopLeft {
                 click(window, pivot_control);
+                item.read_with(window, |item, cx| {
+                    assert!(
+                        Arc::ptr_eq(&item.model.read(cx).revision, &baseline.0),
+                        "opening the pivot menu must leave the underlying Path untouched"
+                    );
+                });
                 click(window, "MENU_ITEM-Top Left");
                 item.read_with(window, |item, cx| {
                     let tool = item
@@ -50854,10 +50960,10 @@ pub(crate) mod tests {
                 2
             );
             closed
-        } else if matches!(edit, NativePathTopologyTest::DissolveSegment) {
+        } else if let NativePathTopologyTest::DissolveSegment { mode } = edit {
             use graphite_std::vector::misc::ManipulatorPointId;
 
-            let (segment, [start, end]) = select_segment(window);
+            let (segment, [start, end]) = start_segment_gesture(window, mode);
             assert_eq!(before.connected_count(start), 1);
             assert_eq!(before.connected_count(end), 2);
             let join = ManipulatorPointId::Anchor(end);
@@ -50866,7 +50972,7 @@ pub(crate) mod tests {
             let location = pane.origin + gpui::point(px(position.x as f32), px(position.y as f32));
             let modifiers = gpui::Modifiers {
                 alt: true,
-                control: true,
+                control: mode.segments(),
                 ..Default::default()
             };
             let begin = |window: &mut gpui::VisualTestContext| {
@@ -50885,7 +50991,10 @@ pub(crate) mod tests {
                         tool.drag.as_ref().map(|drag| &drag.target),
                         Some(CanvasPathTarget::MoldSegment { moved: false, .. })
                     ));
-                    assert_eq!(tool.selected_segments, [segment]);
+                    assert_eq!(
+                        tool.selected_segments.as_slice(),
+                        mode.segments().then_some(segment).as_slice()
+                    );
                 });
             };
             begin(window);
@@ -50935,18 +51044,21 @@ pub(crate) mod tests {
                     .path_tool
                     .as_ref()
                     .expect("Path");
-                assert!(tool.selected.is_empty());
+                assert_eq!(
+                    tool.selected.as_slice(),
+                    (!mode.segments()).then_some(join).as_slice()
+                );
                 assert!(tool.selected_segments.is_empty());
             });
             dissolved
-        } else if matches!(edit, NativePathTopologyTest::SplitSegment) {
+        } else if let NativePathTopologyTest::SplitSegment { mode } = edit {
             use graphite_std::{vector::misc::ManipulatorPointId, vector_types::kurbo::ParamCurve};
 
-            let (segment, [start, end]) = select_segment(window);
+            let (segment, [start, end]) = start_segment_gesture(window, mode);
             let (_, position, _) = first_segment(window);
             let location = pane.origin + gpui::point(px(position.x as f32), px(position.y as f32));
             let control = gpui::Modifiers {
-                control: true,
+                control: mode.segments(),
                 ..Default::default()
             };
             let begin = |window: &mut gpui::VisualTestContext| {
@@ -50965,7 +51077,10 @@ pub(crate) mod tests {
                         tool.drag.as_ref().map(|drag| &drag.target),
                         Some(CanvasPathTarget::MoldSegment { moved: false, .. })
                     ));
-                    assert_eq!(tool.selected_segments, [segment]);
+                    assert_eq!(
+                        tool.selected_segments.as_slice(),
+                        mode.segments().then_some(segment).as_slice()
+                    );
                 });
             };
             begin(window);
@@ -51017,19 +51132,23 @@ pub(crate) mod tests {
                     .as_ref()
                     .expect("Path");
                 assert_eq!(tool.selected, [ManipulatorPointId::Anchor(inserted)]);
-                assert_eq!(tool.selected_segments, [first.0, second.0]);
+                if mode.segments() {
+                    assert_eq!(tool.selected_segments, [first.0, second.0]);
+                } else {
+                    assert!(tool.selected_segments.is_empty());
+                }
             });
             split
-        } else if matches!(edit, NativePathTopologyTest::MoldSegment) {
+        } else if let NativePathTopologyTest::MoldSegment { mode } = edit {
             use graphite_std::vector::misc::ManipulatorPointId;
 
-            let (segment, endpoints) = select_segment(window);
+            let (segment, endpoints) = start_segment_gesture(window, mode);
             let (_, position, _) = first_segment(window);
             let endpoint_positions = endpoints.map(|id| anchor_position(window, id));
             let start = pane.origin + gpui::point(px(position.x as f32), px(position.y as f32));
             let finish = start + gpui::point(px(19.), px(-20.));
             let control = gpui::Modifiers {
-                control: true,
+                control: mode.segments(),
                 ..Default::default()
             };
             let begin =
@@ -51048,7 +51167,10 @@ pub(crate) mod tests {
                             .path_tool
                             .as_ref()
                             .expect("Path");
-                        assert_eq!(tool.selected_segments, [segment]);
+                        assert_eq!(
+                            tool.selected_segments.as_slice(),
+                            mode.segments().then_some(segment).as_slice()
+                        );
                         let drag = tool.drag.as_ref().unwrap_or_else(|| {
                             panic!("active curve draft: {:?}", item.copy_feedback)
                         });
