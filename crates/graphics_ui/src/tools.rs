@@ -6,9 +6,9 @@ use graphics_core::evaluate::BasicBrushStyle;
 use graphics_core::formats::gdd::{
     GDD_CANVAS_PATH_LASSO_LIMIT, GddCanvasArtworkTransform, GddCanvasCircleRadiusGesture,
     GddCanvasDrawingGesture, GddCanvasDrawingTool, GddCanvasFillEdit, GddCanvasGridResizeGesture,
-    GddCanvasPathAnchor, GddCanvasPathHandle, GddCanvasPathHandleGesture,
-    GddCanvasPathHandleMarker, GddCanvasPathPointer, GddCanvasPathTransformGesture,
-    GddCanvasShapeEndpointGesture, GddCanvasShapeGizmoGesture, StorageNodeId,
+    GddCanvasPathAnchor, GddCanvasPathDragGesture, GddCanvasPathHandle, GddCanvasPathHandleMarker,
+    GddCanvasPathPointer, GddCanvasPathTransformGesture, GddCanvasShapeEndpointGesture,
+    GddCanvasShapeGizmoGesture, StorageNodeId,
 };
 use graphite_core_types::Color;
 use graphite_editor::{
@@ -267,7 +267,11 @@ pub(crate) enum CanvasPathTarget {
     GridResize(Box<GddCanvasGridResizeGesture>),
     ShapeEndpoint(Box<GddCanvasShapeEndpointGesture>),
     Handle {
-        gesture: Box<GddCanvasPathHandleGesture>,
+        gesture: Box<GddCanvasPathDragGesture>,
+    },
+    MoldSegment {
+        gesture: Box<GddCanvasPathDragGesture>,
+        moved: bool,
     },
 }
 
@@ -277,7 +281,8 @@ impl CanvasPathTarget {
             Self::Anchor(anchor) => Some(ManipulatorPointId::Anchor(anchor.point())),
             Self::DirectHandle(handle) => Some(handle.point()),
             Self::Handle { gesture } => gesture.selected_handle(),
-            Self::Transform(_)
+            Self::MoldSegment { .. }
+            | Self::Transform(_)
             | Self::Drawing(_)
             | Self::CircleRadius(_)
             | Self::ShapeGizmo(_)
@@ -302,6 +307,7 @@ impl CanvasPathTarget {
                 Self::Anchor(_) => gpui::Modifiers::default(),
                 Self::DirectHandle(_)
                 | Self::Handle { .. }
+                | Self::MoldSegment { .. }
                 | Self::Transform(_)
                 | Self::Drawing(_)
                 | Self::CircleRadius(_)

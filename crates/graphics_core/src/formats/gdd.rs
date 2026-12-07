@@ -1606,7 +1606,7 @@ pub enum GddCanvasPathHandleKey {
     Collinearity,
 }
 
-pub struct GddCanvasPathHandleGesture {
+pub struct GddCanvasPathDragGesture {
     snapshot: Arc<()>,
     storage_id: StorageNodeId,
     layer: LayerNodeIdentifier,
@@ -1624,7 +1624,7 @@ pub struct GddCanvasPathHandleGesture {
     moved_anchors: BTreeSet<PointId>,
 }
 
-impl GddCanvasPathHandleGesture {
+impl GddCanvasPathDragGesture {
     pub fn selection(&self) -> impl Iterator<Item = ManipulatorPointId> + '_ {
         self.shape.selected_points().copied()
     }
@@ -4347,6 +4347,16 @@ impl GddCanvasPathTransformGesture {
             },
             changes: CanvasPathChanges::Input(Box::new(input.clone())),
         }))
+    }
+}
+
+fn source_canvas_path_mouse_down() -> PathToolMessage {
+    PathToolMessage::MouseDown {
+        extend_selection: Key::Shift,
+        lasso_select: Key::Control,
+        handle_drag_from_anchor: Key::Alt,
+        drag_restore_handle: Key::Control,
+        segment_editing_modifier: Key::Control,
     }
 }
 
@@ -11756,7 +11766,7 @@ impl InspectedGddV1 {
         size: DVec2,
         scale: f64,
         pointer: GddCanvasPathPointer,
-    ) -> Result<GddCanvasPathHandleGesture, GddArchiveError> {
+    ) -> Result<GddCanvasPathDragGesture, GddArchiveError> {
         if !Arc::ptr_eq(&handle.snapshot, &self.snapshot) {
             return Err(GddArchiveError::StaleGraphNode);
         }
@@ -11778,7 +11788,7 @@ impl InspectedGddV1 {
         size: DVec2,
         scale: f64,
         pointer: GddCanvasPathPointer,
-    ) -> Result<Option<GddCanvasPathHandleGesture>, GddArchiveError> {
+    ) -> Result<Option<GddCanvasPathDragGesture>, GddArchiveError> {
         if !Arc::ptr_eq(&anchor.snapshot, &self.snapshot) {
             return Err(GddArchiveError::StaleGraphNode);
         }
@@ -11828,6 +11838,49 @@ impl InspectedGddV1 {
         .map(Some)
     }
 
+    pub fn start_canvas_path_segment_mold(
+        &self,
+        document: &DocumentMessageHandler,
+        selection: &GddCanvasArtworkHit,
+        segment: SegmentId,
+        context: OverlayContext,
+        pointer: GddCanvasPathPointer,
+    ) -> Result<GddCanvasPathDragGesture, GddArchiveError> {
+        if !pointer.control
+            || self.pick_canvas_path_segment(document, selection, pointer.position) != Some(segment)
+        {
+            return Err(GddArchiveError::UnsupportedCanvasPathHandle);
+        }
+        let (_, path) = self
+            .canvas_path_layer(document, selection)
+            .ok_or(GddArchiveError::UnsupportedCanvasPathHandle)?;
+        let storage_id = StorageMetadataView::new(&document.network_interface)
+            .storage_node_id(&[], path)
+            .ok_or(GddArchiveError::StaleGraphNode)?;
+        let mut gesture = self.prepare_canvas_path_drag(
+            document,
+            selection,
+            storage_id,
+            context.viewport.size().into_dvec2(),
+            context.viewport.scale(),
+            pointer,
+        )?;
+        gesture.dispatch(
+            PathToolMessage::UpdateOptions {
+                options: PathOptionsUpdate::SegmentEditingMode { enabled: true },
+            },
+            pointer,
+        )?;
+        gesture.dispatch(source_canvas_path_pointer_move(), pointer)?;
+        // The source overlays pass caches the hovered segment used by the drag.
+        gesture.dispatch(PathToolMessage::Overlays { context }, pointer)?;
+        gesture.dispatch(source_canvas_path_mouse_down(), pointer)?;
+        if gesture.selection().next().is_some() {
+            return Err(GddArchiveError::UnsupportedCanvasPathHandle);
+        }
+        Ok(gesture)
+    }
+
     fn start_canvas_path_handle_drag(
         &self,
         document: &DocumentMessageHandler,
@@ -11836,7 +11889,31 @@ impl InspectedGddV1 {
         size: DVec2,
         scale: f64,
         pointer: GddCanvasPathPointer,
-    ) -> Result<GddCanvasPathHandleGesture, GddArchiveError> {
+    ) -> Result<GddCanvasPathDragGesture, GddArchiveError> {
+        let mut gesture =
+            self.prepare_canvas_path_drag(document, selection, storage_id, size, scale, pointer)?;
+        gesture.dispatch(
+            PathToolMessage::UpdateOptions {
+                options: PathOptionsUpdate::OverlayModeType(PathOverlayMode::AllHandles),
+            },
+            pointer,
+        )?;
+        gesture.dispatch(source_canvas_path_mouse_down(), pointer)?;
+        if gesture.selected_handle() != Some(point) {
+            return Err(GddArchiveError::UnsupportedCanvasPathHandle);
+        }
+        Ok(gesture)
+    }
+
+    fn prepare_canvas_path_drag(
+        &self,
+        document: &DocumentMessageHandler,
+        selection: &GddCanvasArtworkHit,
+        storage_id: StorageNodeId,
+        size: DVec2,
+        scale: f64,
+        pointer: GddCanvasPathPointer,
+    ) -> Result<GddCanvasPathDragGesture, GddArchiveError> {
         if !pointer.position.is_finite()
             || !size.is_finite()
             || size.min_element() <= 0.
@@ -11880,7 +11957,7 @@ impl InspectedGddV1 {
         );
         let mut shape = ShapeState::default();
         shape.set_selected_layers(vec![layer]);
-        let mut gesture = GddCanvasPathHandleGesture {
+        Ok(GddCanvasPathDragGesture {
             snapshot: self.snapshot.clone(),
             storage_id,
             layer,
@@ -11896,27 +11973,7 @@ impl InspectedGddV1 {
             couple_anchor: false,
             toggle_collinearity: false,
             moved_anchors: BTreeSet::new(),
-        };
-        gesture.dispatch(
-            PathToolMessage::UpdateOptions {
-                options: PathOptionsUpdate::OverlayModeType(PathOverlayMode::AllHandles),
-            },
-            pointer,
-        )?;
-        gesture.dispatch(
-            PathToolMessage::MouseDown {
-                extend_selection: Key::Shift,
-                lasso_select: Key::Control,
-                handle_drag_from_anchor: Key::Alt,
-                drag_restore_handle: Key::Control,
-                segment_editing_modifier: Key::Control,
-            },
-            pointer,
-        )?;
-        if gesture.selected_handle() != Some(point) {
-            return Err(GddArchiveError::UnsupportedCanvasPathHandle);
-        }
-        Ok(gesture)
+        })
     }
 
     pub fn prepare_canvas_path_break(
