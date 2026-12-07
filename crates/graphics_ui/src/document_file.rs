@@ -179,6 +179,10 @@ actions!(
         BreakCanvasPath,
         /// Closes the selected open Path contour.
         CloseCanvasPath,
+        /// Selects all anchors and, in Segment mode, all segments in the active Path.
+        SelectAllCanvasPathGeometry,
+        /// Clears point, handle, and segment selection in the active Path.
+        DeselectAllCanvasPathGeometry,
         /// Copies the selected Path geometry to the clipboard.
         CopyCanvasPathPoints,
         /// Cuts the selected Path geometry to the clipboard.
@@ -314,6 +318,29 @@ pub(crate) fn init(cx: &mut App) {
             "escape",
             CancelCanvasPathAnchorDrag,
             Some("GraphiteCanvasPathAnchorDrag"),
+        ),
+        gpui::KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-a"
+            } else {
+                "ctrl-a"
+            },
+            SelectAllCanvasPathGeometry,
+            Some("GraphiteCanvasPathTool"),
+        ),
+        gpui::KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-shift-a"
+            } else {
+                "ctrl-shift-a"
+            },
+            DeselectAllCanvasPathGeometry,
+            Some("GraphiteCanvasPathTool"),
+        ),
+        gpui::KeyBinding::new(
+            "alt-a",
+            DeselectAllCanvasPathGeometry,
+            Some("GraphiteCanvasPathTool"),
         ),
         gpui::KeyBinding::new("tab", SwapCanvasPathHandle, Some("GraphiteCanvasPathTool")),
         gpui::KeyBinding::new(
@@ -8379,6 +8406,56 @@ impl GraphiteDocumentItem {
             _ => return false,
         };
         self.update_scene_path_motion(CanvasPathGestureUpdate::HandleKey { key, held }, window, cx)
+    }
+
+    fn set_scene_path_geometry_selection(
+        &mut self,
+        select_all: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(canvas) = &self.scene_canvas else {
+            return false;
+        };
+        let Some(tool) = canvas.path_tool.as_ref().filter(|tool| {
+            tool.drawing_tool.is_none()
+                && tool.drag.is_none()
+                && tool.selection_press.is_none()
+                && tool.pending_region.is_none()
+        }) else {
+            return false;
+        };
+        if canvas.graph_overlay.is_some() {
+            return false;
+        }
+        let Some((archive, document, artwork)) = self.scene_path_context(cx) else {
+            return false;
+        };
+        let (points, segments) = if select_all {
+            let Some(selection) = archive.select_all_canvas_path_geometry(
+                document,
+                &artwork,
+                canvas.path_editing_mode.segments(),
+                &tool.selected_segments,
+            ) else {
+                return false;
+            };
+            selection
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let Some(tool) = self
+            .scene_canvas
+            .as_mut()
+            .and_then(|canvas| canvas.path_tool.as_mut())
+        else {
+            return false;
+        };
+        tool.selected = points;
+        tool.selected_segments = segments;
+        tool.position_form = None;
+        tool.selection_mode_error = None;
+        cx.notify();
+        true
     }
 
     fn swap_scene_path_handle(&mut self, cx: &mut Context<Self>) -> bool {
@@ -22689,6 +22766,22 @@ impl Render for GraphiteDocumentItem {
                     cx.propagate();
                 }
             }))
+            .on_action(cx.listener(|item, _: &SelectAllCanvasPathGeometry, _, cx| {
+                if item.set_scene_path_geometry_selection(true, cx) {
+                    cx.stop_propagation();
+                } else {
+                    cx.propagate();
+                }
+            }))
+            .on_action(
+                cx.listener(|item, _: &DeselectAllCanvasPathGeometry, _, cx| {
+                    if item.set_scene_path_geometry_selection(false, cx) {
+                        cx.stop_propagation();
+                    } else {
+                        cx.propagate();
+                    }
+                }),
+            )
             .on_action(cx.listener(|item, _: &SwapCanvasPathHandle, _, cx| {
                 if item.swap_scene_path_handle(cx) {
                     cx.stop_propagation();
@@ -42164,6 +42257,128 @@ pub(crate) mod tests {
         assert_eq!(
             original.segment_domain.end_point(),
             changed.segment_domain.end_point()
+        );
+    }
+
+    #[gpui::test]
+    async fn at_gra_path_003_2_workspace_selects_all_saved_path_geometry(cx: &mut TestAppContext) {
+        use graphite_std::vector::{SegmentId, misc::ManipulatorPointId};
+
+        let SavedVectorFixture {
+            original,
+            origin,
+            curve_to_artboard,
+            ..
+        } = saved_vector_fixture_with_full_path(None, None, true).await;
+        let (workspace, window) = native_workspace(cx).await;
+        window.simulate_resize(gpui::size(px(1400.), px(1050.)));
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let source = PathBuf::from("/project/path-select-all.gdd.zip");
+        filesystem
+            .write(&source, &original)
+            .await
+            .expect("save source ZIP");
+        let item = workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(source.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open source Path")
+            .downcast::<GraphiteDocumentItem>()
+            .expect("Graphite document");
+        paint(window);
+        click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+        assert!(
+            window
+                .debug_bounds("GRAPHITE-GDD-CANVAS-PATH-POINTS")
+                .is_none()
+        );
+        click(window, "GRAPHITE-GDD-CANVAS-BACK");
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+        let pane = window
+            .debug_bounds("GRAPHITE-GDD-DOCUMENT-CANVAS")
+            .expect("Canvas pane");
+        let curve = origin + curve_to_artboard.transform_point2(DVec2::new(35., 30.));
+        let hit = item.read_with(window, |item, _| {
+            let canvas = item.scene_canvas.as_ref().expect("Canvas");
+            canvas
+                .navigation
+                .expect("camera")
+                .document_to_pane(canvas.target.expect("viewport").logical_size())
+                .transform_point2(curve)
+        });
+        click_graph_point(
+            window,
+            pane.origin + gpui::point(px(hit.x as f32), px(hit.y as f32)),
+            gpui::MouseButton::Left,
+            Default::default(),
+        );
+        click(window, "GRAPHITE-GDD-CANVAS-PATH-POINTS");
+        let (revision, vector) = item.read_with(window, |item, cx| {
+            let (_, document, artwork) = item.scene_path_context(cx).expect("editable source Path");
+            (
+                item.model.read(cx).revision.clone(),
+                selected_f_path_vector(document, &artwork),
+            )
+        });
+        assert_f_path_fixture(&vector);
+        let anchors = vector
+            .point_domain
+            .ids()
+            .iter()
+            .copied()
+            .map(ManipulatorPointId::Anchor)
+            .collect::<Vec<_>>();
+        let all = if cfg!(target_os = "macos") {
+            "cmd-a"
+        } else {
+            "ctrl-a"
+        };
+        let none = if cfg!(target_os = "macos") {
+            "cmd-shift-a"
+        } else {
+            "ctrl-shift-a"
+        };
+        let check = |window: &gpui::VisualTestContext,
+                     points: &[ManipulatorPointId],
+                     segments: &[SegmentId]| {
+            item.read_with(window, |item, cx| {
+                let tool = item
+                    .scene_canvas
+                    .as_ref()
+                    .expect("Canvas")
+                    .path_tool
+                    .as_ref()
+                    .expect("Path tool");
+                assert_eq!(tool.selected, points);
+                assert_eq!(tool.selected_segments, segments);
+                assert!(Arc::ptr_eq(&item.model.read(cx).revision, &revision));
+                assert!(!item.is_dirty(cx));
+            });
+        };
+        window.simulate_keystrokes(all);
+        paint(window);
+        check(window, &anchors, &[]);
+        window.simulate_keystrokes(none);
+        paint(window);
+        check(window, &[], &[]);
+
+        click(window, "GRAPHITE-GDD-PATH-MODE-SEGMENT");
+        window.simulate_keystrokes(all);
+        paint(window);
+        check(window, &anchors, vector.segment_domain.ids());
+        window.simulate_keystrokes("alt-a");
+        paint(window);
+        check(window, &[], &[]);
+        assert_eq!(
+            filesystem
+                .load_bytes(&source)
+                .await
+                .expect("original source ZIP"),
+            original.as_ref()
         );
     }
 

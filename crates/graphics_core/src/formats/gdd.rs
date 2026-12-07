@@ -13779,6 +13779,46 @@ impl InspectedGddV1 {
         Some((points, segments))
     }
 
+    pub fn select_all_canvas_path_geometry(
+        &self,
+        document: &DocumentMessageHandler,
+        selection: &GddCanvasArtworkHit,
+        select_segments: bool,
+        previous_segments: &[SegmentId],
+    ) -> Option<(Vec<ManipulatorPointId>, Vec<SegmentId>)> {
+        let (layer, _) = self.canvas_path_layer(document, selection)?;
+        let vector = document.network_interface.compute_modified_vector(layer)?;
+        let mut shape = ShapeState::default();
+        shape.set_selected_layers(vec![layer]);
+        shape.select_all_anchors_in_selected_layers(document);
+        if select_segments {
+            shape.select_all_segments_in_selected_layers(document);
+        } else {
+            let state = shape.selected_shape_state.get_mut(&layer)?;
+            for &segment in previous_segments {
+                vector.segment_points_from_id(segment)?;
+                state.select_segment(segment);
+            }
+        }
+        let state = shape.selected_shape_state.get(&layer)?;
+        let points = vector
+            .point_domain
+            .ids()
+            .iter()
+            .copied()
+            .map(ManipulatorPointId::Anchor)
+            .filter(|point| state.is_point_selected(*point))
+            .collect();
+        let segments = vector
+            .segment_domain
+            .ids()
+            .iter()
+            .copied()
+            .filter(|segment| state.is_segment_selected(*segment))
+            .collect();
+        Some((points, segments))
+    }
+
     pub fn canvas_path_segments_from_points(
         &self,
         document: &DocumentMessageHandler,
