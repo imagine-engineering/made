@@ -41,15 +41,15 @@ use graphics_core::formats::{
         GddCanvasToolReadyStatus, GddCanvasWorkingColorAction, GddCombineVec2Input,
         GddDocumentCanvasOutput, GddEllipseAxis, GddExportContent, GddGraphGeometry,
         GddGraphInputPort, GddGraphInspection, GddGraphLayerPreview, GddGraphNetwork, GddGraphNode,
-        GddGraphPortSource, GddHistoryDirection, GddLayerBlendingChange, GddLayerGrouping,
-        GddLayerOpacityKind, GddLayerOrder, GddNoisePatternChoice, GddNumericGraphEvaluator,
-        GddNumericImportKind, GddNumericValue, GddPinnedNodeMove, GddRasterAdjustmentInput,
-        GddRasterAdjustmentValue, GddRecoverySource, GddRectangleCornerChange, GddRectangleCorners,
-        GddRootLayer, GddRootLayerChange, GddSavedView, GddShapeParameter, GddSplitVec2Input,
-        ImportOrExport, InspectedGddV1, StorageNodeId, adjacent_drawing_shape_side_count,
-        adjacent_drawing_spiral_turns, canvas_tool_ready_status, change_canvas_working_colors,
-        create_gdd_folder, create_gdd_folder_from_image, inspect_gdd_folder_files,
-        open_gdd_archive,
+        GddGraphOpacity, GddGraphOpacityChange, GddGraphPortSource, GddHistoryDirection,
+        GddLayerBlendingChange, GddLayerGrouping, GddLayerOpacityKind, GddLayerOrder,
+        GddNoisePatternChoice, GddNumericGraphEvaluator, GddNumericImportKind, GddNumericValue,
+        GddPinnedNodeMove, GddRasterAdjustmentInput, GddRasterAdjustmentValue, GddRecoverySource,
+        GddRectangleCornerChange, GddRectangleCorners, GddRootLayer, GddRootLayerChange,
+        GddSavedView, GddShapeParameter, GddSplitVec2Input, ImportOrExport, InspectedGddV1,
+        StorageNodeId, adjacent_drawing_shape_side_count, adjacent_drawing_spiral_turns,
+        canvas_tool_ready_status, change_canvas_working_colors, create_gdd_folder,
+        create_gdd_folder_from_image, inspect_gdd_folder_files, open_gdd_archive,
     },
     legacy::{LegacyDocumentSchema, PreservedLegacyDocument, inspect_legacy_document},
 };
@@ -2586,7 +2586,12 @@ impl NodeCopyForm {
     }
 
     fn refresh_layer_opacity(&self, window: &mut Window, cx: &mut App) {
-        if let Some(values) = self.selected_layer_opacity() {
+        let values = self
+            .selected_node()
+            .and_then(GddGraphNode::graph_opacity)
+            .map(|opacity| [Some(opacity.overall.percent), Some(opacity.fill.percent)])
+            .or_else(|| self.selected_layer_opacity());
+        if let Some(values) = values {
             for (input, value) in self.layer_opacity.iter().zip(values) {
                 input.update(cx, |input, cx| {
                     input.set_text(
@@ -2912,6 +2917,7 @@ enum NetworkPortChange {
 enum NodeCopyChange {
     Rename(String),
     AxisInput(XY),
+    GraphOpacity(GddLayerOpacityKind, GddGraphOpacityChange),
     BlendMode(BlendMode),
     ExtractChannel(RedGreenBlueAlpha),
     RasterAdjustmentInput(usize, GddRasterAdjustmentValue),
@@ -2974,6 +2980,9 @@ impl NodeCopyChange {
             }
             Self::BlendMode(mode) => {
                 Box::pin(archive.set_graph_blend_mode_in_copy(node, mode, ARCHIVE_BUDGET))
+            }
+            Self::GraphOpacity(kind, change) => {
+                Box::pin(archive.set_graph_opacity_in_copy(node, kind, change, ARCHIVE_BUDGET))
             }
             Self::AxisInput(axis) => {
                 Box::pin(archive.set_graph_axis_input_in_copy(node, axis, ARCHIVE_BUDGET))
@@ -13591,6 +13600,148 @@ canvas.resize_armed = !canvas.resize_armed;
         }
     }
 
+    fn render_graph_opacity(
+        &self,
+        node: &GddGraphNode,
+        opacity: GddGraphOpacity,
+        form: &NodeCopyForm,
+        working: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let busy = self.copy_task.is_some();
+        v_flex().gap_2().children(
+            [
+                (
+                    GddLayerOpacityKind::Overall,
+                    "Opacity",
+                    opacity.overall,
+                    &form.layer_opacity[0],
+                ),
+                (
+                    GddLayerOpacityKind::Fill,
+                    "Fill",
+                    opacity.fill,
+                    &form.layer_opacity[1],
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(row_index, (kind, label, input, editor))| {
+                let toggle_node = Box::new(node.clone());
+                let field = editor.clone();
+                let activate = format!("GRAPHITE-GDD-NODE-{label}-ENABLED");
+                let selector = format!("GRAPHITE-GDD-NODE-{label}-PERCENT");
+                let apply = format!("GRAPHITE-GDD-NODE-{label}-APPLY");
+                h_flex()
+                    .gap_2()
+                    .child(
+                        div().debug_selector(move || activate.clone()).child(
+                            Switch::new(
+                                ("graphite-opacity-enabled", row_index),
+                                ToggleState::from(input.enabled),
+                            )
+                            .label(label)
+                            .label_position(SwitchLabelPosition::End)
+                            .disabled(!working || busy)
+                            .on_click(cx.listener(
+                                move |item, choice: &ToggleState, window, cx| {
+                                    if item.model.read(cx).working.is_some() {
+                                        item.apply_graph_edit(
+                                            GraphiteCopy::EditNode {
+                                                node: toggle_node.clone(),
+                                                change: NodeCopyChange::GraphOpacity(
+                                                    kind,
+                                                    GddGraphOpacityChange::Enabled(
+                                                        choice.selected(),
+                                                    ),
+                                                ),
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                },
+                            )),
+                        ),
+                    )
+                    .when_else(
+                        input.enabled && working && !busy,
+                        |row| {
+                            row.child(
+                                div()
+                                    .id(("graphite-node-opacity-percent", row_index))
+                                    .aria_label(format!("{label} percentage"))
+                                    .debug_selector(move || selector.clone())
+                                    .w_20()
+                                    .child(field)
+                                    .on_action(cx.listener(
+                                        move |item, _: &menu::Confirm, window, cx| {
+                                            item.apply_graph_opacity_percent(kind, window, cx);
+                                            cx.stop_propagation();
+                                        },
+                                    )),
+                            )
+                            .child(Label::new("%"))
+                            .child(
+                                div().debug_selector(move || apply.clone()).child(
+                                    Button::new(
+                                        ("graphite-node-opacity-apply", row_index),
+                                        "Apply",
+                                    )
+                                    .on_click(cx.listener(
+                                        move |item, _, window, cx| {
+                                            item.apply_graph_opacity_percent(kind, window, cx);
+                                        },
+                                    )),
+                                ),
+                            )
+                        },
+                        |row| row.child(Label::new(format!("{}%", input.percent))),
+                    )
+            }),
+        )
+    }
+
+    fn apply_graph_opacity_percent(
+        &mut self,
+        kind: GddLayerOpacityKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.copy_task.is_some() || self.model.read(cx).working.is_none() {
+            return;
+        }
+        let NodeCopyPanel::Ready(form) = &self.node_copy else {
+            return;
+        };
+        let Some(node) = form
+            .selected_node()
+            .filter(|node| node.graph_opacity().is_some())
+        else {
+            return;
+        };
+        let field = match kind {
+            GddLayerOpacityKind::Overall => &form.layer_opacity[0],
+            GddLayerOpacityKind::Fill => &form.layer_opacity[1],
+        };
+        let Ok(percent) = field.read(cx).text(cx).trim().parse::<f64>() else {
+            self.copy_feedback = Some((
+                GddArchiveError::InvalidGraphOpacity.to_string().into(),
+                Color::Error,
+            ));
+            cx.notify();
+            return;
+        };
+        self.apply_graph_edit(
+            GraphiteCopy::EditNode {
+                node: Box::new(node.clone()),
+                change: NodeCopyChange::GraphOpacity(kind, GddGraphOpacityChange::Percent(percent)),
+            },
+            window,
+            cx,
+        );
+    }
+
     fn apply_saved_layer_opacity(
         &mut self,
         kind: GddLayerOpacityKind,
@@ -20267,6 +20418,9 @@ canvas.resize_armed = !canvas.resize_armed;
                             .when_some(selected.blend_mode(), |panel, current| {
                                 panel.child(self.render_graph_blend_mode(selected, current, form.revision.clone(), working, window, cx))
                             })
+                            .when_some(selected.graph_opacity(), |panel, opacity| {
+                                panel.child(self.render_graph_opacity(selected, opacity, form, working, cx))
+                            })
                             .when_some(selected.axis_input(), |panel, current| {
                                 panel.child(h_flex().id("graphite-gdd-axis-group").gap_2().role(gpui::Role::RadioGroup)
                                     .aria_label("Extract XY Axis")
@@ -20977,6 +21131,7 @@ canvas.resize_armed = !canvas.resize_armed;
                             NodeCopyChange::NumericInput(_)
                             | NodeCopyChange::BooleanInput(_)
                             | NodeCopyChange::AxisInput(_)
+                            | NodeCopyChange::GraphOpacity(_, _)
                             | NodeCopyChange::BlendMode(_)
                             | NodeCopyChange::ExtractChannel(_)
                             | NodeCopyChange::RasterAdjustmentInput(_, _)
@@ -30188,6 +30343,130 @@ pub(crate) mod tests {
         assert_eq!(
             filesystem.load_bytes(&source).await.expect("source ZIP"),
             bytes
+        );
+    }
+
+    #[gpui::test]
+    async fn at_gra_node_022_2_workspace_edits_independent_graph_opacity_fields(
+        cx: &mut TestAppContext,
+    ) {
+        let original = layer_order_archive().await;
+        let (workspace, window) = native_workspace(cx).await;
+        window.simulate_resize(gpui::size(px(1500.), px(1450.)));
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let path = PathBuf::from("/project/graph-opacity-source.gdd.zip");
+        filesystem
+            .write(&path, &original)
+            .await
+            .expect("source F-LAYERS");
+        let item = workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(path.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open opacity fixture")
+            .downcast::<GraphiteDocumentItem>()
+            .expect("Graphite document");
+        choose_copy_node(window, "GRAPHITE-GDD-NODE-COPY-ITEM-0");
+        click(window, "GRAPHITE-GDD-TOGGLE-SAVED-GRAPH");
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        click(window, "GRAPHITE-GDD-SAVED-LAYER-6");
+
+        let enter = |window: &mut gpui::VisualTestContext, selector, value| {
+            click(window, selector);
+            window.dispatch_action(editor::actions::SelectAll);
+            window.simulate_input(value);
+            paint(window);
+        };
+        enter(window, "GRAPHITE-GDD-LAYER-OPACITY-PERCENT", "60");
+        click(window, "GRAPHITE-GDD-LAYER-OPACITY-APPLY");
+
+        let storage = item.update_in(window, |item, window, cx| {
+            let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                panic!("editable saved graph");
+            };
+            let index = form
+                .nodes
+                .iter()
+                .position(|node| node.graph_opacity().is_some())
+                .expect("source Opacity node");
+            let storage = form.nodes[index].storage_id();
+            item.select_copy_node(index, window, cx);
+            storage
+        });
+        window.run_until_parked();
+        paint(window);
+        let settings = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, _| {
+                let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                    panic!("editable saved graph");
+                };
+                form.nodes
+                    .iter()
+                    .find(|node| node.storage_id() == storage)
+                    .and_then(GddGraphNode::graph_opacity)
+                    .expect("same source Opacity")
+            })
+        };
+        let original_opacity = settings(window);
+        assert!(original_opacity.overall.enabled);
+        assert_eq!(original_opacity.overall.percent, 60.);
+        assert!(!original_opacity.fill.enabled);
+        assert_eq!(original_opacity.fill.percent, 100.);
+        assert!(
+            window
+                .debug_bounds("GRAPHITE-GDD-NODE-Fill-PERCENT")
+                .is_none()
+        );
+
+        click(window, "GRAPHITE-GDD-NODE-Fill-ENABLED");
+        assert!(settings(window).fill.enabled);
+        enter(window, "GRAPHITE-GDD-NODE-Fill-PERCENT", "NaN");
+        click(window, "GRAPHITE-GDD-NODE-Fill-APPLY");
+        assert_eq!(settings(window).fill.percent, 100.);
+        item.read_with(window, |item, _| {
+            assert!(
+                matches!(&item.copy_feedback, Some((diagnostic, Color::Error))
+                if diagnostic.as_ref() == GddArchiveError::InvalidGraphOpacity.to_string())
+            );
+        });
+        enter(window, "GRAPHITE-GDD-NODE-Fill-PERCENT", "30");
+        click(window, "GRAPHITE-GDD-NODE-Fill-APPLY");
+        let filled = settings(window);
+        assert_eq!(filled.overall, original_opacity.overall);
+        assert_eq!(filled.fill.percent, 30.);
+        assert!(filled.fill.enabled);
+
+        click(window, "GRAPHITE-GDD-NODE-Fill-ENABLED");
+        let disabled = settings(window);
+        assert!(!disabled.fill.enabled);
+        assert_eq!(disabled.fill.percent, 30.);
+        assert_eq!(disabled.overall, original_opacity.overall);
+        click(window, "GRAPHITE-GDD-UNDO");
+        assert_eq!(settings(window), filled);
+        click(window, "GRAPHITE-GDD-REDO");
+        assert_eq!(settings(window), disabled);
+        click(window, "GRAPHITE-GDD-NODE-Fill-ENABLED");
+        assert_eq!(settings(window), filled);
+
+        click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+        let destination = PathBuf::from("/project/graph-opacity-edited.gdd");
+        window.simulate_new_path_selection(|_| Some(destination.clone()));
+        window.run_until_parked();
+        let reopened = read_graphite_folder(filesystem.as_ref(), &destination)
+            .await
+            .expect("editable opacity");
+        let nodes = reopened.graph_nodes().await.expect("saved graph ports");
+        assert!(
+            nodes
+                .iter()
+                .any(|node| node.storage_id() == storage && node.graph_opacity() == Some(filled))
+        );
+        assert_eq!(
+            filesystem.load_bytes(&path).await.expect("source ZIP"),
+            original
         );
     }
 

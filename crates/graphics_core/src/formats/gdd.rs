@@ -665,6 +665,10 @@ pub enum GddArchiveError {
     EllipseRadiusConnectionType(String),
     #[error("Choose a supported node with a hidden Boolean literal.")]
     UnsupportedGraphBooleanInput,
+    #[error("The Graphite node does not have editable opacity fields.")]
+    UnsupportedGraphOpacity,
+    #[error("Enable this opacity field and enter a percentage between 0 and 100.")]
+    InvalidGraphOpacity,
     #[error("This node does not have an editable Blend Mode supported by the source renderer")]
     UnsupportedGraphBlendMode,
     #[error("Graphite could not allocate an unused node ID.")]
@@ -4987,6 +4991,24 @@ pub struct GddLayerOpacity {
     pub fill: f64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GddGraphOpacityInput {
+    pub enabled: bool,
+    pub percent: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GddGraphOpacity {
+    pub overall: GddGraphOpacityInput,
+    pub fill: GddGraphOpacityInput,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum GddGraphOpacityChange {
+    Enabled(bool),
+    Percent(f64),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum GddLayerOpacityKind {
     Overall,
@@ -5965,6 +5987,7 @@ pub struct GddGraphNode {
     numeric_input: Option<GddNumericInput>,
     boolean_input: Option<GddGraphBooleanInput>,
     axis_input: Option<XY>,
+    graph_opacity: Option<GddGraphOpacity>,
     blend_mode: Option<BlendMode>,
     combine_vec2_inputs: [Option<GddCombineVec2Input>; 2],
     artwork_text: Option<String>,
@@ -6740,6 +6763,10 @@ impl GddGraphNode {
 
     pub fn blend_mode(&self) -> Option<BlendMode> {
         self.blend_mode
+    }
+
+    pub fn graph_opacity(&self) -> Option<GddGraphOpacity> {
+        self.graph_opacity
     }
 
     pub fn axis_input(&self) -> Option<XY> {
@@ -7531,6 +7558,7 @@ impl InspectedGddV1 {
                     numeric_input: None,
                     boolean_input: None,
                     axis_input: None,
+                    graph_opacity: None,
                     blend_mode: None,
                     combine_vec2_inputs: [None; 2],
                     artwork_text: None,
@@ -7841,6 +7869,9 @@ impl InspectedGddV1 {
                 }
                 if matches!(profile, SavedGraphicProfile::ClippingMask) {
                     node.boolean_input = graph_boolean_literal(document);
+                }
+                if matches!(profile, SavedGraphicProfile::Opacity) {
+                    node.graph_opacity = graph_opacity_literals(document);
                 }
                 if matches!(profile, SavedGraphicProfile::Fill) {
                     node.fill_color = hidden_graph_color(document, fill::PaintInput::INDEX);
@@ -18120,6 +18151,71 @@ impl InspectedGddV1 {
         Ok(copy)
     }
 
+    pub async fn set_graph_opacity_in_copy(
+        &self,
+        node: &GddGraphNode,
+        kind: GddLayerOpacityKind,
+        change: GddGraphOpacityChange,
+        budget: GddArchiveBudget,
+    ) -> Result<Self, GddArchiveError> {
+        self.check_node_edit_target(node)?;
+        let previous = node
+            .graph_opacity()
+            .ok_or(GddArchiveError::UnsupportedGraphOpacity)?;
+        let mut expected = previous;
+        let (editable, enabled_index, percent_index) = match kind {
+            GddLayerOpacityKind::Overall => (
+                &mut expected.overall,
+                opacity::HasOpacityInput::INDEX,
+                opacity::OpacityInput::INDEX,
+            ),
+            GddLayerOpacityKind::Fill => (
+                &mut expected.fill,
+                opacity::HasFillInput::INDEX,
+                opacity::FillInput::INDEX,
+            ),
+        };
+        let (index, input) = match change {
+            GddGraphOpacityChange::Enabled(enabled) => {
+                editable.enabled = enabled;
+                (enabled_index, TaggedValue::Bool(enabled))
+            }
+            GddGraphOpacityChange::Percent(percent) => {
+                if !editable.enabled || !(0. ..=100.).contains(&percent) {
+                    return Err(GddArchiveError::InvalidGraphOpacity);
+                }
+                editable.percent = percent;
+                (percent_index, TaggedValue::Number(percent))
+            }
+        };
+        if expected == previous {
+            return Err(GddArchiveError::UnchangedGraphInput);
+        }
+
+        let path = &node.network_path;
+        let mut interface = self.runtime_graph().await?.into_interface()?;
+        let opacity = |interface: &NodeNetworkInterface| {
+            interface
+                .document_node(&node.local_id, path)
+                .and_then(graph_opacity_literals)
+        };
+        if opacity(&interface) != Some(previous) {
+            return Err(GddArchiveError::UnsupportedGraphOpacity);
+        }
+        interface.set_input(
+            &InputConnector::node_at_index(node.local_id, index),
+            NodeInput::value(input, false),
+            path,
+        );
+        let copy = self
+            .finish_graph_input(node, interface, index, None, budget)
+            .await?;
+        if opacity(&copy.runtime_graph().await?.into_interface()?) != Some(expected) {
+            return Err(GddArchiveError::IncompleteGraphNodeEdit);
+        }
+        Ok(copy)
+    }
+
     pub async fn set_graph_axis_input_in_copy(
         &self,
         node: &GddGraphNode,
@@ -26142,6 +26238,33 @@ fn graph_blend_mode_literal(document: &DocumentNode) -> Option<BlendMode> {
         TaggedValue::BlendMode(mode) => Some(mode),
         _ => None,
     }
+}
+
+fn graph_opacity_literals(document: &DocumentNode) -> Option<GddGraphOpacity> {
+    if !matches!(
+        checked_saved_graphic_node(document),
+        Some((_, SavedGraphicProfile::Opacity))
+    ) {
+        return None;
+    }
+    let percent = |enabled_index: usize, percent_index: usize| {
+        let enabled = hidden_graph_boolean(&document.inputs, enabled_index, "Enabled")?.value;
+        let input = document.inputs.get(percent_index)?.as_non_exposed_value()?;
+        let TaggedValue::Number(percent) = input else {
+            return None;
+        };
+        Some(GddGraphOpacityInput {
+            enabled,
+            percent: *percent,
+        })
+    };
+    Some(GddGraphOpacity {
+        overall: percent(
+            opacity::HasOpacityInput::INDEX,
+            opacity::OpacityInput::INDEX,
+        )?,
+        fill: percent(opacity::HasFillInput::INDEX, opacity::FillInput::INDEX)?,
+    })
 }
 
 fn graph_axis_literal(document: &DocumentNode) -> Option<XY> {
@@ -34724,6 +34847,128 @@ mod tests {
             assert_eq!(
                 reopened.input_ports()[blend_mode::ContentInput::INDEX].source,
                 selected.input_ports()[blend_mode::ContentInput::INDEX].source,
+            );
+        });
+    }
+
+    #[test]
+    fn at_gra_node_022_2_edits_one_enabled_opacity_port_in_the_saved_graph() {
+        use graphite_math_nodes::color_value;
+
+        futures::executor::block_on(async {
+            let color = resolve_proto_node_type(color_value::IDENTIFIER)
+                .expect("pinned Color Value")
+                .node_template_input_override([
+                    None,
+                    Some(NodeInput::value(
+                        TaggedValue::Color(Color::RED.with_alpha(0.4)),
+                        false,
+                    )),
+                ])
+                .into_parts()
+                .0;
+            let opacity = resolve_proto_node_type(opacity::IDENTIFIER)
+                .expect("pinned Opacity")
+                .node_template_input_override([
+                    Some(NodeInput::node(NodeId(4), 0)),
+                    None,
+                    Some(NodeInput::value(TaggedValue::Number(60.), false)),
+                    None,
+                    Some(NodeInput::value(TaggedValue::Number(30.), false)),
+                ])
+                .into_parts()
+                .0;
+            let source = saved_paint_value_artboard(opacity, [(NodeId(4), color)]).await;
+            let nodes = source.graph_nodes().await.expect("source archive");
+            let selected = nodes
+                .iter()
+                .find(|node| node.graph_opacity().is_some())
+                .expect("source Opacity");
+            let original = selected.graph_opacity().expect("literal properties");
+            assert_eq!(
+                original.overall,
+                GddGraphOpacityInput {
+                    enabled: true,
+                    percent: 60.
+                }
+            );
+            assert_eq!(
+                original.fill,
+                GddGraphOpacityInput {
+                    enabled: false,
+                    percent: 30.
+                }
+            );
+            let history = source.history_len();
+            for (kind, value) in [
+                (GddLayerOpacityKind::Fill, 25.),
+                (GddLayerOpacityKind::Overall, f64::NAN),
+                (GddLayerOpacityKind::Overall, 101.),
+            ] {
+                assert!(matches!(
+                    source
+                        .set_graph_opacity_in_copy(
+                            selected,
+                            kind,
+                            GddGraphOpacityChange::Percent(value),
+                            budget()
+                        )
+                        .await,
+                    Err(GddArchiveError::InvalidGraphOpacity)
+                ));
+            }
+            assert!(matches!(
+                source
+                    .set_graph_opacity_in_copy(
+                        selected,
+                        GddLayerOpacityKind::Fill,
+                        GddGraphOpacityChange::Enabled(false),
+                        budget()
+                    )
+                    .await,
+                Err(GddArchiveError::UnchangedGraphInput)
+            ));
+            assert_eq!(source.history_len(), history);
+
+            let edited = source
+                .set_graph_opacity_in_copy(
+                    selected,
+                    GddLayerOpacityKind::Fill,
+                    GddGraphOpacityChange::Enabled(true),
+                    budget(),
+                )
+                .await
+                .expect("one valid source update");
+            assert_eq!(edited.history_len(), history + 1);
+            assert!(matches!(
+                edited
+                    .set_graph_opacity_in_copy(
+                        selected,
+                        GddLayerOpacityKind::Overall,
+                        GddGraphOpacityChange::Percent(35.),
+                        budget()
+                    )
+                    .await,
+                Err(GddArchiveError::StaleGraphNode)
+            ));
+            let nodes = edited.graph_nodes().await.expect("editable archive");
+            let same = nodes
+                .iter()
+                .find(|node| node.storage_id() == selected.storage_id())
+                .expect("same Opacity node");
+            assert_eq!(
+                same.graph_opacity(),
+                Some(GddGraphOpacity {
+                    overall: original.overall,
+                    fill: GddGraphOpacityInput {
+                        enabled: true,
+                        percent: 30.
+                    },
+                })
+            );
+            assert_eq!(
+                same.input_ports()[opacity::ContentInput::INDEX].source,
+                selected.input_ports()[opacity::ContentInput::INDEX].source,
             );
         });
     }
