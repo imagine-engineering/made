@@ -7314,7 +7314,7 @@ impl GraphiteDocumentItem {
             selected_segments: Vec::new(),
             selection_mode_error: None,
             pivot: ReferencePoint::None,
-            handle_overlay: PathOverlayMode::AllHandles,
+            handle_overlay: PathOverlayMode::default(),
             selection_press: None,
             pending_region: None,
             position_form: None,
@@ -10528,16 +10528,19 @@ impl GraphiteDocumentItem {
                 .children(controls.map(|(id, label, selector, choice, enabled)| {
                     let instance = canvas.instance.clone();
                     let revision = canvas.revision.clone();
-                    div().debug_selector(move || selector.into()).child(
-                        Button::new(id, label)
-                            .toggle_state(enabled)
-                            .disabled(busy)
-                            .on_click(cx.listener(move |item, _, window, cx| {
-                                item.set_scene_path_editing_mode(
-                                    &instance, &revision, choice, window, cx,
-                                );
-                            })),
-                    )
+                    div()
+                        .occlude()
+                        .debug_selector(move || selector.into())
+                        .child(
+                            Button::new(id, label)
+                                .toggle_state(enabled)
+                                .disabled(busy)
+                                .on_click(cx.listener(move |item, _, window, cx| {
+                                    item.set_scene_path_editing_mode(
+                                        &instance, &revision, choice, window, cx,
+                                    );
+                                })),
+                        )
                 })),
         )
     }
@@ -12520,7 +12523,7 @@ canvas.resize_armed = !canvas.resize_armed;
                         })
                         .when_some(handle_constraint, |controls, collinear| {
                             controls.child(
-                                div().debug_selector(|| "GRAPHITE-GDD-CANVAS-PATH-COLLINEAR".into())
+                                div().occlude().debug_selector(|| "GRAPHITE-GDD-CANVAS-PATH-COLLINEAR".into())
                                     .child(
                                         Checkbox::new("graphite-gdd-canvas-path-collinear", ToggleState::from(collinear))
                                             .label("Collinear handles")
@@ -41713,6 +41716,13 @@ pub(crate) mod tests {
             })
         };
         let (original_anchors, original_handles) = geometry(window);
+        let (_, first_anchor) = original_anchors.first().expect("first saved Path anchor");
+        click_graph_point(
+            window,
+            in_window(*first_anchor),
+            gpui::MouseButton::Left,
+            Default::default(),
+        );
         let source_topology = check_angle_lock.then(|| {
             item.read_with(window, |item, cx| {
                 let (_, document, artwork) = item.scene_path_context(cx).expect("F-PATH source");
@@ -42499,6 +42509,7 @@ pub(crate) mod tests {
         let (_, opposing_length) = assert_opposing(&collinear_handles);
         assert!((opposing_length - outgoing.distance(*join)).abs() < 1e-8);
         assert!(is_collinear(window));
+        assert_eq!(selection(window), *selected);
 
         let destination = in_window(*incoming + DVec2::new(-14., -17.));
         window.simulate_mouse_down(
@@ -42535,7 +42546,19 @@ pub(crate) mod tests {
         let (after_anchors, equidistant_handles, equidistant_history) = geometry(window);
         assert_eq!(equidistant_history, history + 2);
         assert_eq!(after_anchors, anchors);
-        assert_eq!(equidistant_handles, preview_pair);
+        let visible_handles = equidistant_handles
+            .iter()
+            .copied()
+            .filter(|(point, ..)| preview_pair.iter().any(|(visible, ..)| point == visible))
+            .collect::<Vec<_>>();
+        assert_eq!(visible_handles, preview_pair);
+        assert_eq!(equidistant_handles.len(), collinear_handles.len());
+        assert!(
+            equidistant_handles
+                .iter()
+                .zip(&collinear_handles)
+                .all(|(handle, original)| visible_handles.contains(handle) || handle == original)
+        );
         click(window, control);
         assert!(!is_collinear(window));
         let freed = geometry(window);
@@ -48949,17 +48972,6 @@ pub(crate) mod tests {
         if matches!(edit, NativePathTopologyTest::HandleOverlay) {
             use graphite_std::vector::misc::ManipulatorPointId;
 
-            choose_point(window, *endpoint);
-            let second = anchor_position(window, *joining);
-            click_graph_point(
-                window,
-                pane.origin + gpui::point(px(second.x as f32), px(second.y as f32)),
-                gpui::MouseButton::Left,
-                gpui::Modifiers {
-                    shift: true,
-                    ..Default::default()
-                },
-            );
             let markers = |window: &gpui::VisualTestContext, expected| {
                 item.read_with(window, |item, cx| {
                     let (archive, document, artwork) =
@@ -48980,13 +48992,38 @@ pub(crate) mod tests {
                         .expect("visible source handles")
                 })
             };
-            let all = markers(window, PathOverlayMode::AllHandles);
-            assert_eq!(all.len(), 5);
-            let dropdown = "GRAPHITE-GDD-PATH-HANDLE-OVERLAY";
-            click(window, dropdown);
-            click(window, "MENU_ITEM-Connected Handles");
+            assert!(markers(window, PathOverlayMode::SelectedPointHandles).is_empty());
+            choose_point(window, *endpoint);
+            let second = anchor_position(window, *joining);
+            click_graph_point(
+                window,
+                pane.origin + gpui::point(px(second.x as f32), px(second.y as f32)),
+                gpui::MouseButton::Left,
+                gpui::Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+            );
             let connected = markers(window, PathOverlayMode::SelectedPointHandles);
             assert_eq!(connected.len(), 4);
+            let dropdown = "GRAPHITE-GDD-PATH-HANDLE-OVERLAY";
+            click(window, dropdown);
+            click(window, "MENU_ITEM-All Handles");
+            let all = markers(window, PathOverlayMode::AllHandles);
+            assert_eq!(all.len(), 5);
+            click(window, dropdown);
+            click(window, "MENU_ITEM-Connected Handles");
+            let restored = markers(window, PathOverlayMode::SelectedPointHandles);
+            assert_eq!(
+                restored
+                    .iter()
+                    .map(|marker| marker.point)
+                    .collect::<Vec<_>>(),
+                connected
+                    .iter()
+                    .map(|marker| marker.point)
+                    .collect::<Vec<_>>(),
+            );
             let [first, second, ..] = before.segment_domain.ids() else {
                 panic!("two joined source cubics");
             };
@@ -49110,6 +49147,12 @@ pub(crate) mod tests {
                     .next()
                     .expect("source cubic handle")
             });
+            click_graph_point(
+                window,
+                position(marker.anchor),
+                gpui::MouseButton::Left,
+                Default::default(),
+            );
             let offset = DVec2::new(19., -13.);
             let destination = position(marker.position + offset);
             let modifiers = gpui::Modifiers {
@@ -50293,6 +50336,18 @@ pub(crate) mod tests {
                     });
             let [start, _] = open_contours.next().expect("first open contour");
             let [coincident, end] = open_contours.next().expect("unrelated contour");
+            let end_before_pan = anchor_position(window, end);
+            let pan_start = pane.center();
+            let pan_end = pan_start - gpui::point(px(0.), px(120.));
+            window.simulate_mouse_down(pan_start, gpui::MouseButton::Middle, Default::default());
+            window.simulate_mouse_move(pan_end, gpui::MouseButton::Middle, Default::default());
+            window.simulate_mouse_up(pan_end, gpui::MouseButton::Middle, Default::default());
+            window.run_until_parked();
+            paint(window);
+            assert!(
+                anchor_position(window, end)
+                    .abs_diff_eq(end_before_pan - DVec2::new(0., 120.), 1e-4)
+            );
             let connect = "GRAPHITE-GDD-CANVAS-PATH-CONNECT";
             let shift_click = |window: &mut gpui::VisualTestContext, id| {
                 let position = anchor_position(window, id);
@@ -50318,6 +50373,21 @@ pub(crate) mod tests {
 
             choose_point(window, start);
             shift_click(window, end);
+            item.read_with(window, |item, _| {
+                use graphite_std::vector::misc::ManipulatorPointId;
+                let tool = item
+                    .scene_canvas
+                    .as_ref()
+                    .and_then(|canvas| canvas.path_tool.as_ref())
+                    .expect("Path editing tool");
+                assert_eq!(
+                    tool.selected,
+                    [
+                        ManipulatorPointId::Anchor(start),
+                        ManipulatorPointId::Anchor(end)
+                    ]
+                );
+            });
             click(window, connect);
             let connected = saved_vector(window);
             assert_eq!(connected.point_domain, before.point_domain);
