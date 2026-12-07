@@ -1,3 +1,4 @@
+use crate::execution_surfaces::short_attempt_label;
 use crate::{NativeImageImportBinding, NativeImageOutputReader, native_asset_services};
 use gpui::{
     AnyElement, App, AppContext as _, Context, FocusHandle, Image, ImageFormat, ImageSource,
@@ -173,7 +174,7 @@ impl RenderOnce for OutputView {
                                 .text_color(cx.theme().colors().text_muted)
                                 .child(format!(
                                     "Attempt {} · {} · {} outputs",
-                                    attempt_label(attempt.attempt_id),
+                                    short_attempt_label(attempt.attempt_id),
                                     projected_state_name(attempt),
                                     attempt.outputs.len()
                                 )),
@@ -896,7 +897,7 @@ fn render_active_attempts(
                         format!("sim-output-history-select-{}", attempt_id.0),
                         format!(
                             "Attempt {} · {}",
-                            attempt_label(attempt_id),
+                            short_attempt_label(attempt_id),
                             projected_state_name(attempt)
                         ),
                     )
@@ -1042,7 +1043,7 @@ fn render_attempt_progress(attempt: &AttemptPresentation, cx: &mut App) -> AnyEl
     };
     let total = progress.total.max(1);
     let completed = progress.completed.min(total);
-    let attempt_label = attempt_label(attempt.attempt_id);
+    let attempt_label = short_attempt_label(attempt.attempt_id);
 
     v_flex()
         .id(format!("sim-output-progress-{}", attempt.attempt_id.0))
@@ -1837,16 +1838,6 @@ fn provider_state_name(state: &sim_runtime::ProviderAttemptState) -> &str {
         sim_runtime::ProviderAttemptState::Interrupted => "interrupted",
         sim_runtime::ProviderAttemptState::Unknown { raw_state } => raw_state,
     }
-}
-
-fn attempt_label(attempt_id: AttemptId) -> SharedString {
-    attempt_id
-        .0
-        .to_string()
-        .chars()
-        .take(8)
-        .collect::<String>()
-        .into()
 }
 
 fn output_label(output_id: Uuid) -> SharedString {

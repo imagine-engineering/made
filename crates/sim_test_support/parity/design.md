@@ -122,7 +122,7 @@ The graph workspace item applies typed commands for nodes, links, widgets, selec
 
 ### D9: Represent execution attempts independently
 
-Prompt, attempt, worker, queue, history, cache, and output identities are distinct. The attempt reducer accepts only legal state transitions and strictly increasing native event sequences, rejects every event after a terminal state, and represents retry with a new attempt ID plus an explicit source-attempt reference so stale progress and late cancellation cannot mutate newer attempts. `AttemptEvent.sequence` is the sole canonical execution sequence; WebSocket delivery and reconnect sequence values are bounded wire projections and never become execution-state owners.
+Prompt, attempt, worker, queue, history, cache, and output identities are distinct. The attempt reducer accepts only legal state transitions and strictly increasing native event sequences, rejects every event after a terminal state, and represents retry with a new attempt ID plus an explicit source-attempt reference so stale progress and late cancellation cannot mutate newer attempts. `AttemptEvent.sequence` is the sole canonical execution sequence; WebSocket delivery and reconnect sequence values are bounded wire projections and never become execution-state owners. Compact attempt labels in the native queue, history, output, and details use one formatter with both ends of the UUID so consecutive retries are distinguishable. Selection and clipboard actions use the complete attempt ID.
 
 
 
