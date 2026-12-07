@@ -207,7 +207,7 @@ impl CanvasPathPositionForm {
 
 pub(crate) enum CanvasPathSelectionGesture {
     Pick(CanvasPathSelectionTarget),
-    Connected {
+    Contour {
         points: Vec<ManipulatorPointId>,
         segments: Vec<SegmentId>,
     },
@@ -217,7 +217,7 @@ pub(crate) enum CanvasPathSelectionGesture {
 
 impl CanvasPathSelectionGesture {
     pub fn is_click(&self) -> bool {
-        matches!(self, Self::Pick(_) | Self::Connected { .. })
+        matches!(self, Self::Pick(_) | Self::Contour { .. })
     }
 }
 
@@ -235,7 +235,7 @@ impl CanvasPathSelectionPress {
             return;
         }
         match &mut self.gesture {
-            CanvasPathSelectionGesture::Pick(_) | CanvasPathSelectionGesture::Connected { .. } => {
+            CanvasPathSelectionGesture::Pick(_) | CanvasPathSelectionGesture::Contour { .. } => {
                 self.cancelled =
                     position.distance(self.start) > graphite_editor::consts::DRAG_THRESHOLD;
             }

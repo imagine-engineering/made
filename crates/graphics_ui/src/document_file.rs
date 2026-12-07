@@ -7984,8 +7984,13 @@ impl GraphiteDocumentItem {
         let gesture = selection_target
             .map(CanvasPathSelectionGesture::Pick)
             .or_else(|| {
+                let shrink = event.modifiers
+                    == gpui::Modifiers {
+                        alt: true,
+                        ..Default::default()
+                    };
                 if event.click_count != 2
-                    || event.modifiers != gpui::Modifiers::default()
+                    || (!shrink && event.modifiers != gpui::Modifiers::default())
                     || handle.is_some()
                     || anchor.is_some()
                     || mold.is_some()
@@ -8000,7 +8005,7 @@ impl GraphiteDocumentItem {
                         path_mode.points(),
                         path_mode.segments(),
                     )
-                    .map(|(points, segments)| CanvasPathSelectionGesture::Connected {
+                    .map(|(points, segments)| CanvasPathSelectionGesture::Contour {
                         points,
                         segments,
                     })
@@ -8315,11 +8320,18 @@ impl GraphiteDocumentItem {
                             CanvasPathSelectionGesture::Pick(target) => {
                                 tool.select(target, event.modifiers.shift);
                             }
-                            CanvasPathSelectionGesture::Connected { points, segments }
-                                if event.modifiers == gpui::Modifiers::default() =>
-                            {
-                                tool.selected = points;
-                                tool.selected_segments = segments;
+                            CanvasPathSelectionGesture::Contour { points, segments } => {
+                                let shrink = gpui::Modifiers {
+                                    alt: true,
+                                    ..Default::default()
+                                };
+                                if event.modifiers == shrink {
+                                    tool.selected.clear();
+                                    tool.selected_segments.clear();
+                                } else if event.modifiers == gpui::Modifiers::default() {
+                                    tool.selected = points;
+                                    tool.selected_segments = segments;
+                                }
                             }
                             _ => {}
                         }
@@ -49811,17 +49823,15 @@ pub(crate) mod tests {
                     .expect("rendered contour interior");
                 assert_eq!(hit.layer_path(), artwork.layer_path());
             });
-            let double_click = |window: &mut gpui::VisualTestContext, cancel| {
-                click_graph_point(
-                    window,
-                    location,
-                    gpui::MouseButton::Left,
-                    Default::default(),
-                );
+            let double_click = |window: &mut gpui::VisualTestContext,
+                                pressed: gpui::Modifiers,
+                                released: gpui::Modifiers,
+                                cancel| {
+                click_graph_point(window, location, gpui::MouseButton::Left, pressed);
                 window.simulate_event(gpui::MouseDownEvent {
                     position: location,
                     button: gpui::MouseButton::Left,
-                    modifiers: Default::default(),
+                    modifiers: pressed,
                     click_count: 2,
                     first_mouse: false,
                 });
@@ -49832,13 +49842,13 @@ pub(crate) mod tests {
                 window.simulate_event(gpui::MouseUpEvent {
                     position: location,
                     button: gpui::MouseButton::Left,
-                    modifiers: Default::default(),
+                    modifiers: released,
                     click_count: 2,
                 });
                 window.run_until_parked();
                 paint(window);
             };
-            double_click(window, true);
+            double_click(window, Default::default(), Default::default(), true);
             item.read_with(window, |item, _| {
                 let path = item
                     .scene_canvas
@@ -49873,7 +49883,7 @@ pub(crate) mod tests {
                         paint(window);
                     }
                 }
-                double_click(window, false);
+                double_click(window, Default::default(), Default::default(), false);
                 item.read_with(window, |item, cx| {
                     let canvas = item.scene_canvas.as_ref().expect("Canvas");
                     let tool = canvas.path_tool.as_ref().expect("Path");
@@ -49904,6 +49914,26 @@ pub(crate) mod tests {
                     }
                     assert!(Arc::ptr_eq(&item.model.read(cx).revision, &baseline.0));
                     assert!(!item.is_dirty(cx));
+                });
+                assert_eq!(saved_vector(window), before);
+                let shrink = gpui::Modifiers {
+                    alt: true,
+                    ..Default::default()
+                };
+                let pressed = if mode == CanvasPathEditingMode::Point {
+                    Default::default()
+                } else {
+                    shrink
+                };
+                double_click(window, pressed, shrink, false);
+                item.read_with(window, |item, cx| {
+                    let tool = item
+                        .scene_canvas
+                        .as_ref()
+                        .and_then(|canvas| canvas.path_tool.as_ref())
+                        .expect("Path");
+                    assert!(tool.selected.is_empty() && tool.selected_segments.is_empty());
+                    assert!(Arc::ptr_eq(&item.model.read(cx).revision, &baseline.0));
                 });
                 assert_eq!(saved_vector(window), before);
             }
