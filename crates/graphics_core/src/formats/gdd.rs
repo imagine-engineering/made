@@ -1380,6 +1380,7 @@ pub struct GddCanvasPathHandleEdit {
     storage_id: StorageNodeId,
     source_vector: Vector,
     changes: CanvasPathChanges,
+    moved_anchors: BTreeSet<PointId>,
 }
 
 enum CanvasPathChanges {
@@ -1431,10 +1432,8 @@ impl GddCanvasPathHandleEdit {
         let (_, edited) = saved_path_inputs(interface, node)?;
         let edited = edited.clone();
         let after = apply_bounded_path_modification(&edited, self.source_vector.clone())?;
-        if before.point_domain != after.point_domain
-            || before.segment_domain.ids() != after.segment_domain.ids()
-            || before.segment_domain.start_point() != after.segment_domain.start_point()
-            || before.segment_domain.end_point() != after.segment_domain.end_point()
+        if !path_has_same_topology(&before, &after)
+            || !path_preserves_unselected_anchors(&before, &after, &self.moved_anchors)
         {
             return Err(GddArchiveError::InvalidPathAnchorGeometry);
         }
@@ -1614,9 +1613,24 @@ pub struct GddCanvasPathHandleGesture {
     tool: PathTool,
     shape: ShapeState,
     last_pointer: GddCanvasPathPointer,
+    couple_anchor: bool,
+    moved_anchors: BTreeSet<PointId>,
 }
 
 impl GddCanvasPathHandleGesture {
+    pub fn selection(&self) -> impl Iterator<Item = ManipulatorPointId> + '_ {
+        self.shape.selected_points().copied()
+    }
+
+    pub fn couple_anchor(&mut self, held: bool) -> Result<bool, GddArchiveError> {
+        if self.couple_anchor == held {
+            return Ok(false);
+        }
+        self.couple_anchor = held;
+        self.dispatch(source_canvas_path_pointer_move(), self.last_pointer)?;
+        Ok(true)
+    }
+
     pub fn selected_handle(&self) -> Option<ManipulatorPointId> {
         let mut selected = self.shape.selected_points().copied();
         let point = selected.next()?;
@@ -1638,6 +1652,7 @@ impl GddCanvasPathHandleGesture {
             (Key::Alt, pointer.alt),
             (Key::Control, pointer.control),
             (Key::Shift, pointer.shift),
+            (Key::Space, self.couple_anchor),
         ] {
             if pressed {
                 input.keyboard.set(key as usize);
@@ -1677,12 +1692,28 @@ impl GddCanvasPathHandleGesture {
                     GraphOperationMessage::Vector {
                         layer,
                         modification_type:
+                            modification @ VectorModificationType::ApplyPointDelta { point, delta },
+                    } if layer == self.layer
+                        && self.couple_anchor
+                        && delta.is_finite()
+                        && self
+                            .selection()
+                            .any(|selected| selected.as_anchor() == Some(point)) =>
+                    {
+                        Ok(modification)
+                    }
+                    GraphOperationMessage::Vector {
+                        layer,
+                        modification_type:
                             modification @ VectorModificationType::SetG1Continuous { .. },
                     } if layer == self.layer => Ok(modification),
                     _ => Err(GddArchiveError::UnsupportedCanvasPathHandle),
                 })
                 .collect::<Result<Vec<_>, _>>()?;
         for modification in modifications {
+            if let VectorModificationType::ApplyPointDelta { point, .. } = &modification {
+                self.moved_anchors.insert(*point);
+            }
             self.document
                 .network_interface
                 .vector_modify(&self.path, modification);
@@ -1721,6 +1752,7 @@ impl GddCanvasPathHandleGesture {
                 storage_id: self.storage_id,
                 source_vector: self.source_vector.clone(),
                 changes: CanvasPathChanges::Input(Box::new(input.clone())),
+                moved_anchors: self.moved_anchors.clone(),
             }),
         )
     }
@@ -11693,6 +11725,7 @@ impl InspectedGddV1 {
             storage_id: handle.storage_id,
             source_vector: source_vector.clone(),
             changes: CanvasPathChanges::Operations(modifications),
+            moved_anchors: BTreeSet::new(),
         })
     }
 
@@ -11826,6 +11859,8 @@ impl InspectedGddV1 {
             tool: PathTool::default(),
             shape,
             last_pointer: pointer,
+            couple_anchor: false,
+            moved_anchors: BTreeSet::new(),
         };
         gesture.dispatch(
             PathToolMessage::UpdateOptions {
@@ -13469,6 +13504,7 @@ impl InspectedGddV1 {
             storage_id,
             source_vector: source_vector.clone(),
             changes: CanvasPathChanges::Operations(modifications),
+            moved_anchors: BTreeSet::new(),
         })
     }
 

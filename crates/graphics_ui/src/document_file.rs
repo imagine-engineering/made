@@ -1148,6 +1148,11 @@ struct PendingTransferCurveDrag {
     remove_on_release: bool,
 }
 
+enum CanvasPathGestureUpdate {
+    Pointer(CanvasPathMotion),
+    AnchorCoupling(bool),
+}
+
 enum CanvasPathEdit {
     Anchor(Arc<GddCanvasPathAnchor>, DVec2),
     Handle(Box<GddCanvasPathHandleEdit>),
@@ -8047,7 +8052,7 @@ impl GraphiteDocumentItem {
             return false;
         }
         let motion = drag.target.motion(offset, event.modifiers);
-        self.update_scene_path_motion(motion, window, cx);
+        self.update_scene_path_motion(CanvasPathGestureUpdate::Pointer(motion), window, cx);
         cx.stop_propagation();
         true
     }
@@ -8193,16 +8198,19 @@ impl GraphiteDocumentItem {
                 }
                 CanvasPathTarget::Handle { mut gesture } => {
                     let pointer = motion.pointer_at(drag.start);
-                    gesture.move_pointer(pointer).and_then(|()| {
-                        if let Some(point) = gesture.selected_handle()
-                            && let Some(tool) = &mut canvas.path_tool
-                        {
-                            tool.selected = vec![point];
-                        }
-                        gesture
-                            .finish(pointer)
-                            .map(|edit| edit.map(|edit| CanvasPathEdit::Handle(Box::new(edit))))
-                    })
+                    gesture
+                        .move_pointer(pointer)
+                        .and_then(|()| gesture.couple_anchor(false))
+                        .and_then(|_| {
+                            if let Some(point) = gesture.selected_handle()
+                                && let Some(tool) = &mut canvas.path_tool
+                            {
+                                tool.selected = vec![point];
+                            }
+                            gesture
+                                .finish(pointer)
+                                .map(|edit| edit.map(|edit| CanvasPathEdit::Handle(Box::new(edit))))
+                        })
                 }
                 CanvasPathTarget::Transform(_) => Ok(None),
                 CanvasPathTarget::ShapeEndpoint(gesture) => gesture
@@ -8271,10 +8279,10 @@ impl GraphiteDocumentItem {
 
     fn update_scene_path_motion(
         &mut self,
-        motion: CanvasPathMotion,
+        update: CanvasPathGestureUpdate,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let revision = &self.model.read(cx).revision;
         let Some(tool) = self
             .scene_canvas
@@ -8282,38 +8290,58 @@ impl GraphiteDocumentItem {
             .filter(|canvas| Arc::ptr_eq(revision, &canvas.revision))
             .and_then(|canvas| canvas.path_tool.as_mut())
         else {
-            return;
+            return false;
         };
         let Some(drag) = &mut tool.drag else {
-            return;
+            return false;
         };
-        if drag.motion == motion || drag.gesture_failed {
-            return;
+        if drag.gesture_failed {
+            return false;
         }
-        drag.motion = motion;
-        let moved = match &mut drag.target {
-            CanvasPathTarget::Handle { gesture, .. } => {
-                gesture.move_pointer(motion.pointer_at(drag.start))
+        let moved = match update {
+            CanvasPathGestureUpdate::Pointer(motion) => {
+                if drag.motion == motion {
+                    return false;
+                }
+                drag.motion = motion;
+                match &mut drag.target {
+                    CanvasPathTarget::Handle { gesture, .. } => {
+                        gesture.move_pointer(motion.pointer_at(drag.start))
+                    }
+                    CanvasPathTarget::Transform(gesture) => {
+                        gesture.move_pointer(motion.pointer_at(drag.start))
+                    }
+                    CanvasPathTarget::ShapeEndpoint(gesture) => {
+                        gesture.move_pointer(motion.pointer_at(drag.start))
+                    }
+                    CanvasPathTarget::ShapeGizmo(gesture) => {
+                        gesture.move_pointer(motion.pointer_at(drag.start))
+                    }
+                    CanvasPathTarget::GridResize(gesture) => {
+                        gesture.move_pointer(motion.pointer_at(drag.start))
+                    }
+                    CanvasPathTarget::CircleRadius(gesture) => {
+                        gesture.move_pointer(motion.pointer_at(drag.start))
+                    }
+                    CanvasPathTarget::Drawing(gesture) => {
+                        gesture.move_pointer(motion.pointer_at(drag.start))
+                    }
+                    _ => Ok(()),
+                }
             }
-            CanvasPathTarget::Transform(gesture) => {
-                gesture.move_pointer(motion.pointer_at(drag.start))
+            CanvasPathGestureUpdate::AnchorCoupling(held) => {
+                let CanvasPathTarget::Handle { gesture } = &mut drag.target else {
+                    return false;
+                };
+                match gesture.couple_anchor(held) {
+                    Ok(false) => return true,
+                    result => {
+                        drag.preview_task = None;
+                        drag.preview_attempted = None;
+                        result.map(|_| ())
+                    }
+                }
             }
-            CanvasPathTarget::ShapeEndpoint(gesture) => {
-                gesture.move_pointer(motion.pointer_at(drag.start))
-            }
-            CanvasPathTarget::ShapeGizmo(gesture) => {
-                gesture.move_pointer(motion.pointer_at(drag.start))
-            }
-            CanvasPathTarget::GridResize(gesture) => {
-                gesture.move_pointer(motion.pointer_at(drag.start))
-            }
-            CanvasPathTarget::CircleRadius(gesture) => {
-                gesture.move_pointer(motion.pointer_at(drag.start))
-            }
-            CanvasPathTarget::Drawing(gesture) => {
-                gesture.move_pointer(motion.pointer_at(drag.start))
-            }
-            _ => Ok(()),
         };
         if let Err(error) = moved {
             drag.gesture_failed = true;
@@ -8323,15 +8351,13 @@ impl GraphiteDocumentItem {
                 cx.drop_image(preview.image, Some(window));
             }
         } else {
-            if let CanvasPathTarget::Handle { gesture } = &drag.target
-                && let Some(point) = gesture.selected_handle()
-                && tool.selected.as_slice() != [point]
-            {
-                tool.selected = vec![point];
+            if let CanvasPathTarget::Handle { gesture } = &drag.target {
+                tool.selected = gesture.selection().collect();
             }
             self.render_scene_path_anchor_draft(window, cx);
         }
         cx.notify();
+        true
     }
 
     fn swap_scene_path_handle(&mut self, cx: &mut Context<Self>) -> bool {
@@ -22351,10 +22377,27 @@ impl Render for GraphiteDocumentItem {
                 _ => "GraphiteGdd",
             })
             .on_key_down(cx.listener(|item, event: &gpui::KeyDownEvent, window, cx| {
-                if item.handle_scene_path_transform_key(event, window, cx)
+                if (event.keystroke.key == "space"
+                    && item.update_scene_path_motion(
+                        CanvasPathGestureUpdate::AnchorCoupling(true),
+                        window,
+                        cx,
+                    ))
+                    || item.handle_scene_path_transform_key(event, window, cx)
                     || item.start_scene_artwork_transform(event, window, cx)
                     || item.nudge_scene_path(event, window, cx)
                     || item.nudge_scene_artwork(event, window, cx)
+                {
+                    cx.stop_propagation();
+                }
+            }))
+            .on_key_up(cx.listener(|item, event: &gpui::KeyUpEvent, window, cx| {
+                if event.keystroke.key == "space"
+                    && item.update_scene_path_motion(
+                        CanvasPathGestureUpdate::AnchorCoupling(false),
+                        window,
+                        cx,
+                    )
                 {
                     cx.stop_propagation();
                 }
@@ -22368,7 +22411,11 @@ impl Render for GraphiteDocumentItem {
                         .and_then(|tool| tool.drag.as_ref())
                     {
                         let motion = drag.target.motion(drag.motion.offset, event.modifiers);
-                        item.update_scene_path_motion(motion, window, cx);
+                        item.update_scene_path_motion(
+                            CanvasPathGestureUpdate::Pointer(motion),
+                            window,
+                            cx,
+                        );
                     }
                     if let Some(canvas) = item.scene_canvas.as_ref()
                         && let Some(drag) = &canvas.gradient_drag
@@ -42689,6 +42736,14 @@ pub(crate) mod tests {
 
     #[gpui::test]
     #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_path_004_2_workspace_couples_an_anchor_to_a_handle_drag(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_path_topology_edit(cx, NativePathTopologyTest::CoupleHandleAnchor).await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
     async fn at_gra_path_012_2_native_workspace_connects_selected_points_by_position(
         cx: &mut TestAppContext,
     ) {
@@ -48834,6 +48889,7 @@ pub(crate) mod tests {
         Pen,
         HandleOverlay,
         HandleFromAnchor,
+        CoupleHandleAnchor,
         Duplicate,
         Copy,
         Cut,
@@ -50368,6 +50424,170 @@ pub(crate) mod tests {
                 2
             );
             closed
+        } else if matches!(edit, NativePathTopologyTest::CoupleHandleAnchor) {
+            use graphite_std::vector::misc::ManipulatorPointId;
+
+            let joining_id = ManipulatorPointId::Anchor(*joining);
+            let snapping_enabled = |window: &gpui::VisualTestContext| {
+                item.read_with(window, |item, cx| {
+                    let (_, document, _) = item.scene_path_context(cx).expect("editable F-PATH");
+                    document.snapping_state.snapping_enabled
+                })
+            };
+            if snapping_enabled(window) {
+                click(window, "GRAPHITE-GDD-CANVAS-SNAPPING");
+            }
+            assert!(!snapping_enabled(window));
+            choose_point(window, *joining);
+            let anchor = anchor_position(window, *joining);
+            let connected = before.all_connected(*joining).collect::<Vec<_>>();
+            let [handle, opposite] = connected.as_slice() else {
+                panic!("two source handles at the joined anchor");
+            };
+            let handle = handle.to_manipulator_point();
+            let opposite = opposite.to_manipulator_point();
+            let coupling = DVec2::new(21., -16.);
+            let only_handle = DVec2::new(13., -9.);
+            let (start, coupling_path, only_handle_path) = item.read_with(window, |item, cx| {
+                let (archive, document, artwork) =
+                    item.scene_path_context(cx).expect("editable F-PATH");
+                let pick = archive
+                    .pick_canvas_path_anchor(document, &artwork, anchor)
+                    .expect("joining anchor");
+                let marker = archive
+                    .canvas_path_handle_markers(document, &artwork)
+                    .expect("visible Path handles")
+                    .into_iter()
+                    .find(|marker| marker.point == handle)
+                    .expect("first joined handle");
+                (
+                    marker.position,
+                    pick.path_delta(coupling).expect("coupled move"),
+                    pick.path_delta(only_handle).expect("handle-only move"),
+                )
+            });
+            let in_window = |position: DVec2| {
+                pane.origin + gpui::point(px(position.x as f32), px(position.y as f32))
+            };
+            let space = || gpui::Keystroke::parse("space").expect("Space key");
+            let assert_preview = |window: &gpui::VisualTestContext, coupled: bool| {
+                item.read_with(window, |item, cx| {
+                    assert!(Arc::ptr_eq(&item.model.read(cx).revision, &baseline.0));
+                    assert!(!item.is_dirty(cx));
+                    let tool = item
+                        .scene_canvas
+                        .as_ref()
+                        .expect("Canvas")
+                        .path_tool
+                        .as_ref()
+                        .expect("Path");
+                    let coupled_selection = [joining_id, handle, opposite];
+                    let expected = if coupled {
+                        coupled_selection.as_slice()
+                    } else {
+                        std::slice::from_ref(&handle)
+                    };
+                    assert_eq!(tool.selected.len(), expected.len());
+                    assert!(expected.iter().all(|point| tool.selected.contains(point)));
+                    let drag = tool.drag.as_ref().expect("working Path drag");
+                    let preview = drag.preview.as_ref().unwrap_or_else(|| {
+                        panic!("private source draft: {:?}", drag.preview_error)
+                    });
+                    let (_, position) = preview
+                        .anchors
+                        .as_ref()
+                        .expect("draft anchors")
+                        .iter()
+                        .find(|(point, _)| *point == *joining)
+                        .expect("joining draft anchor");
+                    assert!(
+                        position.abs_diff_eq(anchor + coupling, 1e-3),
+                        "coupled={coupled}: {position:?} != {:?}",
+                        anchor + coupling
+                    );
+                });
+            };
+            let begin = |window: &mut gpui::VisualTestContext| {
+                choose_point(window, *joining);
+                window.simulate_mouse_down(
+                    in_window(start),
+                    gpui::MouseButton::Left,
+                    Default::default(),
+                );
+                paint(window);
+                window.simulate_event(gpui::KeyDownEvent {
+                    keystroke: space(),
+                    is_held: false,
+                    prefer_character_input: false,
+                });
+                window.simulate_mouse_move(
+                    in_window(start + coupling),
+                    gpui::MouseButton::Left,
+                    Default::default(),
+                );
+                window.run_until_parked();
+                paint(window);
+                assert_preview(window, true);
+                window.simulate_event(gpui::KeyUpEvent { keystroke: space() });
+                window.simulate_mouse_move(
+                    in_window(start + coupling + only_handle),
+                    gpui::MouseButton::Left,
+                    Default::default(),
+                );
+                window.run_until_parked();
+                paint(window);
+                assert_preview(window, false);
+            };
+            let finish = in_window(start + coupling + only_handle);
+            begin(window);
+            window.simulate_keystrokes("escape");
+            window.simulate_mouse_up(finish, gpui::MouseButton::Left, Default::default());
+            window.run_until_parked();
+            paint(window);
+            assert_eq!(saved_vector(window), before);
+
+            begin(window);
+            window.simulate_mouse_up(finish, gpui::MouseButton::Left, Default::default());
+            window.run_until_parked();
+            paint(window);
+            let moved = saved_vector(window);
+            assert_eq!(moved.point_domain.ids(), before.point_domain.ids());
+            assert_eq!(moved.segment_domain.ids(), before.segment_domain.ids());
+            assert_eq!(
+                moved.segment_domain.start_point(),
+                before.segment_domain.start_point()
+            );
+            assert_eq!(
+                moved.segment_domain.end_point(),
+                before.segment_domain.end_point()
+            );
+            for (point, position) in before.point_domain.iter() {
+                let expected = if point == *joining {
+                    position + coupling_path
+                } else {
+                    position
+                };
+                assert!(
+                    moved
+                        .point_domain
+                        .position_from_id(point)
+                        .expect("saved anchor")
+                        .abs_diff_eq(expected, 1e-3)
+                );
+            }
+            for (point, offset) in [
+                (handle, coupling_path + only_handle_path),
+                (opposite, coupling_path),
+            ] {
+                let expected = point.get_position(&before).expect("source handle") + offset;
+                assert!(
+                    point
+                        .get_position(&moved)
+                        .expect("saved handle")
+                        .abs_diff_eq(expected, 1e-3)
+                );
+            }
+            moved
         } else if matches!(edit, NativePathTopologyTest::HandleFromAnchor) {
             let start = anchor_position(window, *joining);
             let adjacent = before.all_connected(*joining).collect::<Vec<_>>();
