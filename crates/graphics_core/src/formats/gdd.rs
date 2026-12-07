@@ -11778,16 +11778,18 @@ impl InspectedGddV1 {
         size: DVec2,
         scale: f64,
         pointer: GddCanvasPathPointer,
-    ) -> Result<GddCanvasPathHandleGesture, GddArchiveError> {
+    ) -> Result<Option<GddCanvasPathHandleGesture>, GddArchiveError> {
         if !Arc::ptr_eq(&anchor.snapshot, &self.snapshot) {
             return Err(GddArchiveError::StaleGraphNode);
         }
-        if !pointer.alt
-            || self
-                .pick_canvas_path_anchor(document, selection, pointer.position)
-                .is_none_or(|picked| {
-                    picked.storage_id != anchor.storage_id || picked.point != anchor.point
-                })
+        if !pointer.alt && !pointer.control {
+            return Ok(None);
+        }
+        if self
+            .pick_canvas_path_anchor(document, selection, pointer.position)
+            .is_none_or(|picked| {
+                picked.storage_id != anchor.storage_id || picked.point != anchor.point
+            })
         {
             return Err(GddArchiveError::UnsupportedCanvasPathHandle);
         }
@@ -11798,19 +11800,32 @@ impl InspectedGddV1 {
             .network_interface
             .compute_modified_vector(layer)
             .ok_or(GddArchiveError::UnsupportedCanvasPathHandle)?;
-        let point = vector
-            .all_connected(anchor.point)
-            .next()
-            .map(|handle| handle.to_manipulator_point())
-            .ok_or(GddArchiveError::UnsupportedCanvasPathHandle)?;
+        let restored =
+            if pointer.control && !vector.anchor_endpoints().any(|point| point == anchor.point) {
+                let mut collapsed = vector
+                    .all_connected(anchor.point)
+                    .filter(|handle| handle.length(&vector) < 1e-6);
+                collapsed.next().filter(|_| collapsed.next().is_none())
+            } else {
+                None
+            };
+        let handle = match (restored, pointer.alt) {
+            (Some(handle), _) => handle,
+            (None, true) => vector
+                .all_connected(anchor.point)
+                .next()
+                .ok_or(GddArchiveError::UnsupportedCanvasPathHandle)?,
+            (None, false) => return Ok(None),
+        };
         self.start_canvas_path_handle_drag(
             document,
             selection,
-            (anchor.storage_id, point),
+            (anchor.storage_id, handle.to_manipulator_point()),
             size,
             scale,
             pointer,
         )
+        .map(Some)
     }
 
     fn start_canvas_path_handle_drag(

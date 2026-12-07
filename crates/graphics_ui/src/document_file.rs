@@ -7938,9 +7938,7 @@ impl GraphiteDocumentItem {
                 let Some(anchor) = anchor else {
                     return false;
                 };
-                if !pointer.alt {
-                    CanvasPathTarget::Anchor(Arc::new(anchor))
-                } else {
+                if pointer.alt || pointer.control {
                     match archive.start_canvas_path_handle_from_anchor(
                         document,
                         &artwork,
@@ -7949,9 +7947,10 @@ impl GraphiteDocumentItem {
                         viewport.scale,
                         pointer,
                     ) {
-                        Ok(gesture) => CanvasPathTarget::Handle {
+                        Ok(Some(gesture)) => CanvasPathTarget::Handle {
                             gesture: Box::new(gesture),
                         },
+                        Ok(None) => CanvasPathTarget::Anchor(Arc::new(anchor)),
                         Err(error) => {
                             self.copy_feedback = Some((error.to_string().into(), Color::Error));
                             cx.stop_propagation();
@@ -7959,6 +7958,8 @@ impl GraphiteDocumentItem {
                             return true;
                         }
                     }
+                } else {
+                    CanvasPathTarget::Anchor(Arc::new(anchor))
                 }
             }
         };
@@ -41227,10 +41228,30 @@ pub(crate) mod tests {
         saved_vector_fixture_with_full_path(visibility, extra_artboard, false).await
     }
 
+    #[derive(Clone, Copy)]
+    enum SavedVectorFixturePath {
+        SingleCurve,
+        Full,
+        CollapsedJoinHandle,
+    }
+
     async fn saved_vector_fixture_with_full_path(
         visibility: Option<OverlaysVisibilitySettings>,
         extra_artboard: Option<GddArtboardGeometry>,
         full_path: bool,
+    ) -> SavedVectorFixture {
+        let path = if full_path {
+            SavedVectorFixturePath::Full
+        } else {
+            SavedVectorFixturePath::SingleCurve
+        };
+        saved_vector_fixture_with_path(visibility, extra_artboard, path).await
+    }
+
+    async fn saved_vector_fixture_with_path(
+        visibility: Option<OverlaysVisibilitySettings>,
+        extra_artboard: Option<GddArtboardGeometry>,
+        path: SavedVectorFixturePath,
     ) -> SavedVectorFixture {
         use graphite_core_types::Color;
         use graphite_document_graph_storage::NodeMetadataSource;
@@ -41265,8 +41286,13 @@ pub(crate) mod tests {
         let mut curve = BezPath::new();
         curve.move_to((0., 30.));
         curve.curve_to((14., 0.), (56., 60.), (70., 30.));
-        if full_path {
-            curve.curve_to((86., 45.), (102., 15.), (118., 30.));
+        if !matches!(path, SavedVectorFixturePath::SingleCurve) {
+            let control = if matches!(path, SavedVectorFixturePath::CollapsedJoinHandle) {
+                (70., 30.)
+            } else {
+                (86., 45.)
+            };
+            curve.curve_to(control, (102., 15.), (118., 30.));
             curve.move_to((102., 57.));
             curve.quad_to((121., 58.), (114., 76.));
             curve.line_to((97., 72.));
@@ -42749,6 +42775,12 @@ pub(crate) mod tests {
         cx: &mut TestAppContext,
     ) {
         check_native_path_topology_edit(cx, NativePathTopologyTest::CoupleHandleAnchor).await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_path_004_2_workspace_restores_a_collapsed_path_handle(cx: &mut TestAppContext) {
+        check_native_path_topology_edit(cx, NativePathTopologyTest::RestoreCollapsedHandle).await;
     }
 
     #[gpui::test]
@@ -48908,6 +48940,7 @@ pub(crate) mod tests {
         HandleFromAnchor,
         CoupleHandleAnchor,
         ToggleCollinearity,
+        RestoreCollapsedHandle,
         Duplicate,
         Copy,
         Cut,
@@ -48941,7 +48974,12 @@ pub(crate) mod tests {
             origin,
             curve_to_artboard,
             ..
-        } = saved_vector_fixture_with_full_path(None, None, full_path).await;
+        } = if matches!(edit, NativePathTopologyTest::RestoreCollapsedHandle) {
+            saved_vector_fixture_with_path(None, None, SavedVectorFixturePath::CollapsedJoinHandle)
+                .await
+        } else {
+            saved_vector_fixture_with_full_path(None, None, full_path).await
+        };
         let (workspace, window) = native_workspace(cx).await;
         window.simulate_resize(gpui::size(px(1400.), px(1050.)));
         let filesystem = workspace.read_with(window, |workspace, cx| {
@@ -50442,6 +50480,121 @@ pub(crate) mod tests {
                 2
             );
             closed
+        } else if matches!(edit, NativePathTopologyTest::RestoreCollapsedHandle) {
+            let connected = before.all_connected(*joining).collect::<Vec<_>>();
+            let [first, second] = connected.as_slice() else {
+                panic!("expected a paired source handle");
+            };
+            let (collapsed, opposite) = if first.length(&before) < 1e-6 {
+                (first, second)
+            } else {
+                (second, first)
+            };
+            assert!(collapsed.length(&before) < 1e-6);
+            assert!(opposite.length(&before) > 1e-6);
+            let collapsed = collapsed.to_manipulator_point();
+            let opposite = opposite.to_manipulator_point();
+            let in_window = |position: DVec2| {
+                pane.origin + gpui::point(px(position.x as f32), px(position.y as f32))
+            };
+            let control = gpui::Modifiers {
+                control: true,
+                ..Default::default()
+            };
+
+            let end_position = in_window(anchor_position(window, *endpoint));
+            window.simulate_mouse_down(end_position, gpui::MouseButton::Left, control);
+            item.read_with(window, |item, _| {
+                let tool = item
+                    .scene_canvas
+                    .as_ref()
+                    .expect("Canvas")
+                    .path_tool
+                    .as_ref()
+                    .expect("Path");
+                assert!(matches!(
+                    tool.drag.as_ref().map(|drag| &drag.target),
+                    Some(CanvasPathTarget::Anchor(_))
+                ));
+            });
+            window.simulate_mouse_up(end_position, gpui::MouseButton::Left, control);
+            paint(window);
+            assert_eq!(saved_vector(window), before);
+
+            let start = anchor_position(window, *joining);
+            let finish = in_window(start + DVec2::new(22., -17.));
+            let begin = |window: &mut gpui::VisualTestContext| {
+                window.simulate_mouse_down(in_window(start), gpui::MouseButton::Left, control);
+                paint(window);
+                item.read_with(window, |item, _| {
+                    let tool = item
+                        .scene_canvas
+                        .as_ref()
+                        .expect("Canvas")
+                        .path_tool
+                        .as_ref()
+                        .expect("Path");
+                    assert_eq!(tool.selected, [collapsed]);
+                    assert!(matches!(
+                        tool.drag.as_ref().map(|drag| &drag.target),
+                        Some(CanvasPathTarget::Handle { .. })
+                    ));
+                });
+                window.simulate_event(gpui::ModifiersChangedEvent {
+                    modifiers: gpui::Modifiers::default(),
+                    capslock: Default::default(),
+                });
+                window.simulate_mouse_move(finish, gpui::MouseButton::Left, Default::default());
+                window.run_until_parked();
+                paint(window);
+                item.read_with(window, |item, cx| {
+                    assert!(Arc::ptr_eq(&item.model.read(cx).revision, &baseline.0));
+                    let drag = item
+                        .scene_canvas
+                        .as_ref()
+                        .expect("Canvas")
+                        .path_tool
+                        .as_ref()
+                        .expect("Path")
+                        .drag
+                        .as_ref()
+                        .expect("private source drag");
+                    let preview = drag.preview.as_ref().unwrap_or_else(|| {
+                        panic!("private source draft: {:?}", drag.preview_error)
+                    });
+                    let handle = preview
+                        .handles
+                        .as_ref()
+                        .expect("draft handles")
+                        .iter()
+                        .find(|handle| handle.point == collapsed)
+                        .expect("newly visible handle");
+                    assert!(handle.anchor.abs_diff_eq(start, 1e-3));
+                    assert!(handle.position.distance(handle.anchor) > 1.);
+                });
+            };
+            begin(window);
+            window.simulate_keystrokes("escape");
+            window.simulate_mouse_up(finish, gpui::MouseButton::Left, Default::default());
+            window.run_until_parked();
+            paint(window);
+            assert_eq!(saved_vector(window), before);
+
+            begin(window);
+            window.simulate_mouse_up(finish, gpui::MouseButton::Left, Default::default());
+            window.run_until_parked();
+            paint(window);
+            let moved = saved_vector(window);
+            assert_f_path_topology(&before, &moved);
+            assert_ne!(
+                collapsed.get_position(&moved),
+                collapsed.get_position(&before)
+            );
+            assert_eq!(
+                opposite.get_position(&moved),
+                opposite.get_position(&before)
+            );
+            moved
         } else if matches!(edit, NativePathTopologyTest::ToggleCollinearity) {
             let connected = before.all_connected(*joining).collect::<Vec<_>>();
             let [moving, opposite] = connected.as_slice() else {
