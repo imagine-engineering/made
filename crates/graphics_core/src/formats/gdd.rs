@@ -25030,15 +25030,14 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
             };
             let channels = [first, second, third, alpha];
             let valid_channel = |value: &f64| value.is_finite() && (*value as f32).is_finite();
-            let all_scalar = channels.iter().all(|channel| {
-                matches!(channel.as_value(), Some(TaggedValue::Number(value)) if valid_channel(value))
+            let valid_channels = channels.iter().all(|channel| match channel.as_value() {
+                Some(TaggedValue::Number(value)) => valid_channel(value),
+                Some(TaggedValue::Numbers(values)) => {
+                    values.len() <= MAX_PREVIEW_VALUES && values.iter().all(valid_channel)
+                }
+                _ => false,
             });
-            let all_mapped = channels.iter().all(|channel| {
-                matches!(channel.as_value(), Some(TaggedValue::Numbers(values))
-                    if values.len() <= MAX_PREVIEW_VALUES && values.iter().all(valid_channel))
-            });
-            if primary != &NodeInput::value(TaggedValue::None, false) || !(all_scalar || all_mapped)
-            {
+            if primary != &NodeInput::value(TaggedValue::None, false) || !valid_channels {
                 return None;
             }
             (
@@ -25053,7 +25052,8 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
             let [input] = node.inputs.as_slice() else {
                 return None;
             };
-            if !matches!(input.as_value(), Some(TaggedValue::String(value)) if value.len() <= MAX_PREVIEW_VALUES)
+            if !output_wire(input)
+                && !matches!(input.as_value(), Some(TaggedValue::String(value)) if value.len() <= MAX_PREVIEW_VALUES)
             {
                 return None;
             }
@@ -25072,10 +25072,17 @@ fn checked_saved_graphic_node(node: &DocumentNode) -> Option<(DocumentNode, Save
             let [primary, gradient, position] = node.inputs.as_slice() else {
                 return None;
             };
+            let valid_positions = match position.as_value() {
+                Some(TaggedValue::Number(value)) => value.is_finite(),
+                Some(TaggedValue::Numbers(values)) => {
+                    values.len() <= MAX_PREVIEW_VALUES && values.iter().copied().all(f64::is_finite)
+                }
+                _ => false,
+            };
             if primary != &NodeInput::value(TaggedValue::None, false)
                 || !(output_wire(gradient)
                     || matches!(gradient.as_value(), Some(TaggedValue::GradientRamp(ramp)) if valid_saved_gradient_ramp(ramp)))
-                || !matches!(position.as_value(), Some(TaggedValue::Number(value)) if value.is_finite())
+                || !valid_positions
             {
                 return None;
             }
@@ -35701,24 +35708,250 @@ mod tests {
         });
     }
 
-    #[test]
-    fn at_gra_node_024_025_028_2_saved_color_channels_use_the_pinned_list_profiles() {
-        use graphite_core_types::{
-            Context, list,
-            list::{Item, List},
-        };
+    async fn evaluate_saved_color_list(
+        network: &NodeNetwork,
+        root: NodeId,
+    ) -> graphite_core_types::list::List<Color> {
+        use graphite_core_types::{Context, list, list::List};
         use graphite_graph_craft::{graphene_compiler::Compiler, proto::TypingContext};
         use graphite_interpreted_executor::dynamic_executor::BorrowTree;
+
+        let mut branch = NodeNetwork {
+            exports: vec![NodeInput::node(root, 0)],
+            ..Default::default()
+        };
+        collect_layer_preview_node(network, root, &mut branch, &mut BTreeSet::new())
+            .expect("admit saved rank-one source branch");
+        graphite_preprocessor::Preprocessor::new()
+            .preprocess(&mut branch, &|_| None)
+            .expect("pinned source preprocessing");
+        branch.remove_dead_nodes(0);
+        let compiled = Compiler {}
+            .compile_single(branch)
+            .expect("source mapped color graph");
+        let output = compiled.output;
+        let mut types = TypingContext::new(&NODE_REGISTRY);
+        types.update(&compiled).expect("pinned mapped signature");
+        assert_eq!(
+            types
+                .type_of(output)
+                .expect("registered output")
+                .return_value
+                .nested_type(),
+            &list!(Color),
+        );
+        let tree = BorrowTree::new(compiled, &types)
+            .await
+            .expect("source mapped constructors");
+        let typed: List<Color> = tree
+            .eval(output, Context::default())
+            .await
+            .expect("registered color list");
+        typed
+    }
+
+    #[test]
+    fn at_gra_node_026_2_evaluates_a_saved_string_list_as_color() {
+        use graphite_math_nodes::string_to_color;
+
+        futures::executor::block_on(async {
+            let convert = |input| {
+                resolve_proto_node_type(string_to_color::IDENTIFIER)
+                    .expect("pinned String to Color")
+                    .node_template_input_override([Some(input)])
+                    .into_parts()
+                    .0
+            };
+            let valid = "#2A80FF7F";
+            let cases = [
+                (
+                    valid,
+                    graphite_core_types::misc::parse_css_color(valid).expect("pinned scalar paint"),
+                ),
+                ("invalid paint", Color::default()),
+            ];
+            for (text, expected) in cases {
+                let mut literal = resolve_proto_node_type(artwork_text::IDENTIFIER)
+                    .expect("pinned Text")
+                    .default_node_template();
+                literal.inputs[artwork_text::TextInput::INDEX] =
+                    NodeInput::value(TaggedValue::String(text.to_owned()), false);
+                let repeated = resolve_proto_node_type(repeat_array::IDENTIFIER)
+                    .expect("pinned Repeat Array")
+                    .node_template_input_override([
+                        Some(NodeInput::node(NodeId(4), 0)),
+                        Some(NodeInput::value(TaggedValue::DVec2(DVec2::ZERO), false)),
+                        Some(NodeInput::value(TaggedValue::Number(0.), false)),
+                        Some(NodeInput::value(TaggedValue::Integer(3), false)),
+                    ])
+                    .into_parts()
+                    .0;
+                let archive = saved_paint_value_artboard(
+                    convert(NodeInput::node(NodeId(5), 0)),
+                    [(NodeId(4), literal.into_parts().0), (NodeId(5), repeated)],
+                )
+                .await;
+                let files = archive.folder_files().expect("saved String list");
+                let runtime = archive.runtime_graph().await.expect("reopen String list");
+                let root = runtime
+                    .network
+                    .nodes
+                    .iter()
+                    .find_map(|(id, node)| {
+                        matches!(&node.implementation, DocumentNodeImplementation::ProtoNode(actual)
+                        if actual == &string_to_color::IDENTIFIER)
+                        .then_some(*id)
+                    })
+                    .expect("same pinned String to Color node");
+                let colors = evaluate_saved_color_list(&runtime.network, root).await;
+                assert_eq!(
+                    colors.iter_element_values().copied().collect::<Vec<_>>(),
+                    [expected; 3]
+                );
+                if text == valid {
+                    let rendered = archive
+                        .render_document_canvas_svg(
+                            UVec2::splat(256),
+                            1.,
+                            None,
+                            path_monitor_viewport_budget(),
+                        )
+                        .await
+                        .expect("saved String list as native Canvas color");
+                    let RenderOutputType::Svg { svg, .. } = rendered.render.data else {
+                        panic!("saved String color list SVG");
+                    };
+                    assert!(
+                        svg.to_ascii_lowercase().contains(r##"fill="#2a80ff""##),
+                        "{svg}"
+                    );
+                }
+                assert_eq!(
+                    archive.folder_files().expect("immutable source text graph"),
+                    files
+                );
+            }
+            assert!(
+                checked_saved_graphic_node(&convert(NodeInput::value(
+                    TaggedValue::Bool(true),
+                    false
+                )))
+                .is_none()
+            );
+        });
+    }
+
+    #[test]
+    fn at_gra_node_023_2_samples_a_saved_gradient_at_a_list_of_positions() {
+        use graphite_math_nodes::evaluate_gradient;
+        use graphite_std::vector_types::{GradientSpace, GradientSpread, gradient::GradientStops};
+
+        futures::executor::block_on(async {
+            let ramp = GradientRamp {
+                stops: GradientStops {
+                    color: vec![Color::RED.with_alpha(0.25), Color::BLUE.with_alpha(0.75)],
+                    position: None,
+                    midpoint: None,
+                },
+                gradient_space: GradientSpace::RgbGamma,
+                gradient_spread: GradientSpread::Repeat,
+                ..Default::default()
+            };
+            let sampling = |positions| {
+                resolve_proto_node_type(evaluate_gradient::IDENTIFIER)
+                    .expect("pinned Evaluate Gradient")
+                    .node_template_input_override([
+                        None,
+                        Some(NodeInput::value(
+                            TaggedValue::GradientRamp(ramp.clone()),
+                            false,
+                        )),
+                        Some(NodeInput::value(TaggedValue::Numbers(positions), false)),
+                    ])
+                    .into_parts()
+                    .0
+            };
+            let exact = [
+                [0.05087609, 0., 0.5225215, 0.625],
+                [0.5225215, 0., 0.050876077, 0.375],
+                [0.5225215, 0., 0.050876077, 0.375],
+            ];
+            for (positions, expected) in
+                [(vec![-0.25, 0.25, 1.25], exact.as_slice()), (vec![], &[])]
+            {
+                let archive = saved_paint_value_artboard(sampling(positions), []).await;
+                let files = archive.folder_files().expect("original saved samples");
+                let runtime = archive
+                    .runtime_graph()
+                    .await
+                    .expect("reopen Evaluate Gradient");
+                let root = runtime
+                    .network
+                    .nodes
+                    .iter()
+                    .find_map(|(id, node)| {
+                        matches!(&node.implementation, DocumentNodeImplementation::ProtoNode(actual)
+                        if actual == &evaluate_gradient::IDENTIFIER)
+                        .then_some(*id)
+                    })
+                    .expect("original Evaluate Gradient node");
+                let colors = evaluate_saved_color_list(&runtime.network, root).await;
+                assert_eq!(colors.len(), expected.len());
+                for (color, [red, green, blue, alpha]) in colors.iter_element_values().zip(expected)
+                {
+                    for (actual, expected) in
+                        [(color.r(), red), (color.g(), green), (color.b(), blue)]
+                    {
+                        assert!((actual - expected).abs() < 0.000_000_2);
+                    }
+                    assert_eq!(color.a(), *alpha);
+                }
+                if !expected.is_empty() {
+                    let rendered = archive
+                        .render_document_canvas_svg(
+                            UVec2::splat(256),
+                            1.,
+                            None,
+                            path_monitor_viewport_budget(),
+                        )
+                        .await
+                        .expect("pinned sampled-color Canvas SVG");
+                    let RenderOutputType::Svg { svg, .. } = rendered.render.data else {
+                        panic!("saved gradient sampling SVG");
+                    };
+                    let first = svg
+                        .find(r#"fill-opacity="0.625""#)
+                        .expect("first repeated sample");
+                    let rest = svg
+                        .match_indices(r#"fill-opacity="0.375""#)
+                        .map(|(index, _)| index)
+                        .collect::<Vec<_>>();
+                    assert_eq!(rest.len(), 2, "{svg}");
+                    assert!(rest.into_iter().all(|index| index > first), "{svg}");
+                }
+                assert_eq!(
+                    archive.folder_files().expect("unchanged sampling archive"),
+                    files
+                );
+            }
+            for positions in [vec![f64::INFINITY], vec![0.; MAX_PREVIEW_VALUES + 1]] {
+                assert!(checked_saved_graphic_node(&sampling(positions)).is_none());
+            }
+        });
+    }
+
+    #[test]
+    fn at_gra_node_024_025_028_2_saved_color_channels_use_the_pinned_list_profiles() {
+        use graphite_core_types::list::{Item, List};
         use graphite_math_nodes::{hsla_to_color, hsva_to_color, rgba_to_color};
 
         futures::executor::block_on(async {
-            let node = |identifier, channels: [&[f64]; 4]| {
-                let inputs = std::iter::once(None).chain(channels.into_iter().map(|values| {
-                    Some(NodeInput::value(
-                        TaggedValue::Numbers(values.to_vec()),
-                        false,
-                    ))
-                }));
+            let node = |identifier, channels: [TaggedValue; 4]| {
+                let inputs = std::iter::once(None).chain(
+                    channels
+                        .into_iter()
+                        .map(|value| Some(NodeInput::value(value, false))),
+                );
                 resolve_proto_node_type(identifier)
                     .expect("pinned mapped color converter")
                     .node_template_input_override(inputs)
@@ -35752,24 +35985,29 @@ mod tests {
                 ),
             ];
             for (identifier, expected) in cases {
-                let source = node(
-                    identifier.clone(),
-                    [
-                        &[0., 0.875, 1.125],
-                        &[0.3, 0.8],
-                        &[0.25],
-                        &[0.25, 0.5, 0.75],
-                    ],
-                );
-                let original = saved_paint_value_artboard(source, []).await;
-                let files = original
-                    .folder_files()
-                    .expect("original mapped color archive");
-                let archived = original
-                    .runtime_graph()
-                    .await
-                    .expect("reopened mapped graph");
-                let (id, node) = archived
+                for mixed in [false, true] {
+                    let source = node(
+                        identifier.clone(),
+                        [
+                            TaggedValue::Numbers(vec![0., 0.875, 1.125]),
+                            TaggedValue::Numbers(vec![0.3, 0.8]),
+                            if mixed {
+                                TaggedValue::Number(0.25)
+                            } else {
+                                TaggedValue::Numbers(vec![0.25])
+                            },
+                            TaggedValue::Numbers(vec![0.25, 0.5, 0.75]),
+                        ],
+                    );
+                    let original = saved_paint_value_artboard(source, []).await;
+                    let files = original
+                        .folder_files()
+                        .expect("original mapped color archive");
+                    let archived = original
+                        .runtime_graph()
+                        .await
+                        .expect("reopened mapped graph");
+                    let (id, node) = archived
                     .network
                     .nodes
                     .iter()
@@ -35778,84 +36016,62 @@ mod tests {
                         if actual == &identifier)
                     })
                     .expect("same pinned Color node");
-                let mut branch = NodeNetwork {
-                    exports: vec![NodeInput::node(*id, 0)],
-                    ..Default::default()
-                };
-                collect_layer_preview_node(
-                    &archived.network,
-                    *id,
-                    &mut branch,
-                    &mut BTreeSet::new(),
-                )
-                .expect("admit saved rank-one source branch");
-                graphite_preprocessor::Preprocessor::new()
-                    .preprocess(&mut branch, &|_| None)
-                    .expect("pinned source preprocessing");
-                branch.remove_dead_nodes(0);
-                let compiled = Compiler {}
-                    .compile_single(branch)
-                    .expect("source mapped color graph");
-                let output = compiled.output;
-                let mut types = TypingContext::new(&NODE_REGISTRY);
-                types.update(&compiled).expect("pinned mapped signature");
-                assert_eq!(
-                    types
-                        .type_of(output)
-                        .expect("registered output")
-                        .return_value
-                        .nested_type(),
-                    &list!(Color),
-                );
-                let tree = BorrowTree::new(compiled, &types)
-                    .await
-                    .expect("source mapped constructors");
-                let typed: List<Color> = tree
-                    .eval(output, Context::default())
-                    .await
-                    .expect("registered color list");
-                assert_eq!(typed.len(), expected.len());
-                let typed = typed
-                    .into_iter()
-                    .map(Item::into_element)
-                    .collect::<Vec<_>>();
-                for (color, [red, green, blue, alpha]) in typed.into_iter().zip(expected) {
-                    for (value, expected) in
-                        [(color.r(), red), (color.g(), green), (color.b(), blue)]
-                    {
-                        assert!((value - expected).abs() < 0.000_000_2);
+                    assert_eq!(
+                        node.inputs.get(3).and_then(NodeInput::as_value),
+                        Some(&if mixed {
+                            TaggedValue::Number(0.25)
+                        } else {
+                            TaggedValue::Numbers(vec![0.25])
+                        }),
+                    );
+                    let typed: List<Color> =
+                        evaluate_saved_color_list(&archived.network, *id).await;
+                    assert_eq!(typed.len(), expected.len());
+                    let typed = typed
+                        .into_iter()
+                        .map(Item::into_element)
+                        .collect::<Vec<_>>();
+                    for (color, [red, green, blue, alpha]) in typed.into_iter().zip(expected) {
+                        for (value, expected) in
+                            [(color.r(), red), (color.g(), green), (color.b(), blue)]
+                        {
+                            assert!((value - expected).abs() < 0.000_000_2);
+                        }
+                        assert_eq!(color.a(), alpha);
                     }
-                    assert_eq!(color.a(), alpha);
-                }
-                let rendered = original
-                    .render_document_canvas_svg(
-                        UVec2::splat(256),
-                        1.,
-                        None,
-                        path_monitor_viewport_budget(),
-                    )
-                    .await
-                    .expect("paint mapped colors on the saved Canvas");
-                let RenderOutputType::Svg { svg, .. } = rendered.render.data else {
-                    panic!("saved mapped color SVG");
-                };
-                let [first, second, last] = [0.25, 0.5, 0.75].map(|alpha| {
-                    svg.find(&format!(r#"fill-opacity="{alpha}""#))
-                        .expect("source paint alpha")
-                });
-                assert!(
-                    first < second && second < last,
-                    "mapped color paint order: {svg}"
-                );
+                    let rendered = original
+                        .render_document_canvas_svg(
+                            UVec2::splat(256),
+                            1.,
+                            None,
+                            path_monitor_viewport_budget(),
+                        )
+                        .await
+                        .expect("paint mapped colors on the saved Canvas");
+                    let RenderOutputType::Svg { svg, .. } = rendered.render.data else {
+                        panic!("saved mapped color SVG");
+                    };
+                    let [first, second, last] = [0.25, 0.5, 0.75].map(|alpha| {
+                        svg.find(&format!(r#"fill-opacity="{alpha}""#))
+                            .expect("source paint alpha")
+                    });
+                    assert!(
+                        first < second && second < last,
+                        "mapped color paint order: {svg}"
+                    );
 
-                assert_eq!(
-                    original.folder_files().expect("original immutable source"),
-                    files
-                );
-                let mut invalid = node.clone();
-                for values in [vec![f64::NAN], vec![0.5; MAX_PREVIEW_VALUES + 1]] {
+                    assert_eq!(
+                        original.folder_files().expect("original immutable source"),
+                        files
+                    );
+                    let mut invalid = node.clone();
+                    for values in [vec![f64::NAN], vec![0.5; MAX_PREVIEW_VALUES + 1]] {
+                        *invalid.inputs.last_mut().expect("mapped alpha") =
+                            NodeInput::value(TaggedValue::Numbers(values), false);
+                        assert!(checked_saved_graphic_node(&invalid).is_none());
+                    }
                     *invalid.inputs.last_mut().expect("mapped alpha") =
-                        NodeInput::value(TaggedValue::Numbers(values), false);
+                        NodeInput::value(TaggedValue::Number(f64::INFINITY), false);
                     assert!(checked_saved_graphic_node(&invalid).is_none());
                 }
             }
