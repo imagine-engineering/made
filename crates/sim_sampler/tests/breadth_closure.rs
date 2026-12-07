@@ -576,14 +576,33 @@ fn patch_rows(root: &Path) -> Result<Vec<PatchRow>, Box<dyn std::error::Error>> 
     let mut contract_ids = BTreeSet::new();
     let mut owner_counts = BTreeMap::new();
     let workspace = root.canonicalize()?;
-    let receipts = ["VAL-PATCH-001", "VAL-PATCH-ADAPTER-001"]
+    let receipt_commands = [
+        (
+            "VAL-PATCH-001",
+            "cargo test --locked -p sim_model val_patch_001",
+        ),
+        (
+            "VAL-PATCH-ADAPTER-001",
+            "cargo test --locked -p sim_model --test patch_adapters",
+        ),
+    ];
+    let receipts = receipt_commands
         .into_iter()
-        .map(|id| {
+        .map(|(id, command)| {
             let path = workspace.join(format!(
                 "target/comfy-parity/{}.json",
                 id.to_ascii_lowercase()
             ));
-            assert_eq!(path.canonicalize()?, path);
+            let canonical_path = path.canonicalize().map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "cannot locate {id} receipt at {} ({error}); run `{command}` in the same checkout",
+                        path.display()
+                    ),
+                )
+            })?;
+            assert_eq!(canonical_path, path);
             let bytes = fs::read(&path)?;
             let receipt: Value = serde_json::from_slice(&bytes)?;
             assert_eq!(receipt["schema_version"], 1);
