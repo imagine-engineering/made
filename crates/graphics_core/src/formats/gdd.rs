@@ -1460,6 +1460,13 @@ impl GddCanvasTextDraft {
         }
     }
 
+    pub fn existing_generator(&self) -> Option<StorageNodeId> {
+        match self {
+            Self::Create(_) => None,
+            Self::Edit(selection) => Some(selection.generator),
+        }
+    }
+
     pub fn selected_layer(&self) -> Option<StorageNodeId> {
         match self {
             Self::Create(_) => None,

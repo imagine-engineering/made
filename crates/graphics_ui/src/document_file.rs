@@ -1359,6 +1359,7 @@ struct SavedCanvasTextDraft {
     revision: Arc<()>,
     edit: GddCanvasTextDraft,
     editor: Entity<Editor>,
+    font_preview: NodeOutputPreview,
 }
 
 fn canvas_text_pointer(
@@ -5508,6 +5509,7 @@ impl GraphiteDocumentItem {
                         revision,
                         edit,
                         editor,
+                        font_preview: NodeOutputPreview::Hidden,
                     });
                 }
             }
@@ -5576,6 +5578,94 @@ impl GraphiteDocumentItem {
             cx.notify();
         }
         pressed || drafting
+    }
+
+    fn refresh_scene_text_font_preview(&mut self, cx: &mut Context<Self>) {
+        let Some((contents, _)) = self.scene_text_document(cx) else {
+            return;
+        };
+        let contents = contents.clone();
+        let Some(canvas) = &mut self.scene_canvas else {
+            return;
+        };
+        let Some(draft) = canvas.text_draft.as_mut() else {
+            return;
+        };
+        let Some(generator) = draft.edit.existing_generator() else {
+            return;
+        };
+        let text = draft.editor.read(cx).text(cx);
+        if let Err(error) = draft.edit.validate_text(&text, ARCHIVE_BUDGET) {
+            draft.font_preview = NodeOutputPreview::Failed(error.to_string().into());
+            cx.notify();
+            return;
+        }
+        let revision = draft.revision.clone();
+        let editor = draft.editor.entity_id();
+        let requested_text = text.clone();
+        let renderer = cx.svg_renderer();
+        let rendered = cx.background_spawn(async move {
+            futures::executor::block_on(async {
+                let graph = contents
+                    .graph_nodes()
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let node = graph
+                    .iter()
+                    .find(|node| node.storage_id() == generator)
+                    .ok_or_else(|| GddArchiveError::StaleGraphNode.to_string())?;
+                preview_artwork_font_image(
+                    &contents,
+                    node,
+                    node.artwork_font_resource(),
+                    None,
+                    Some(&text),
+                    &renderer,
+                )
+                .await
+            })
+        });
+        let request = Arc::new(());
+        draft.font_preview = NodeOutputPreview::Pending {
+            request: request.clone(),
+            _task: cx.spawn(async move |item, cx| {
+                let result = rendered.await;
+                if let Err(error) = item.update(cx, |item, cx| {
+                    let canvas = item.scene_canvas.as_ref();
+                    if !Arc::ptr_eq(&item.model.read(cx).revision, &revision)
+                        || !canvas
+                            .and_then(|canvas| canvas.text_draft.as_ref())
+                            .is_some_and(|draft| {
+                                draft.view.matches(canvas) && draft.editor.entity_id() == editor
+                            })
+                    {
+                        return;
+                    }
+                    let Some(draft) = item
+                        .scene_canvas
+                        .as_mut()
+                        .and_then(|canvas| canvas.text_draft.as_mut())
+                        .filter(|draft| draft.font_preview.is_pending_request(&request))
+                    else {
+                        return;
+                    };
+                    if draft.editor.read(cx).text(cx) != requested_text {
+                        draft.font_preview = NodeOutputPreview::Hidden;
+                    } else {
+                        draft.font_preview = match result {
+                            Ok(image) => NodeOutputPreview::ReadyImage(image),
+                            Err(error) => NodeOutputPreview::Failed(error.into()),
+                        };
+                    }
+                    cx.notify();
+                }) {
+                    log::debug!(
+                        "Graphite Canvas text editor closed before font refresh: {error:#}"
+                    );
+                }
+            }),
+        };
+        cx.notify();
     }
 
     fn apply_scene_text_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -9758,9 +9848,19 @@ impl GraphiteDocumentItem {
     ) -> impl IntoElement {
         let viewport = draft.view.target.logical_size();
         let width = viewport.x.min(300.);
+
+        let panel_height = match &draft.font_preview {
+            NodeOutputPreview::ReadyImage(_) => 240.,
+            NodeOutputPreview::Pending { .. } | NodeOutputPreview::Failed(_) => 140.,
+            _ if draft.edit.existing_generator().is_some() => 120.,
+            _ => 92.,
+        };
         let origin = draft.edit.viewport_origin().clamp(
             DVec2::ZERO,
-            DVec2::new((viewport.x - width).max(0.), (viewport.y - 92.).max(0.)),
+            DVec2::new(
+                (viewport.x - width).max(0.),
+                (viewport.y - panel_height).max(0.),
+            ),
         );
         v_flex()
             .absolute()
@@ -9802,6 +9902,47 @@ impl GraphiteDocumentItem {
                                 ),
                             ),
                     ),
+            )
+            .when(draft.edit.existing_generator().is_some(), |panel| {
+                panel.child(
+                    div()
+                        .debug_selector(|| "GRAPHITE-GDD-CANVAS-TEXT-REFRESH-FONT".into())
+                        .child(
+                            Button::new(
+                                "graphite-canvas-text-refresh-font",
+                                "Refresh Font Preview",
+                            )
+                            .on_click(cx.listener(|item, _, _, cx| {
+                                item.refresh_scene_text_font_preview(cx)
+                            })),
+                        ),
+                )
+            })
+            .when_some(
+                match &draft.font_preview {
+                    NodeOutputPreview::Pending { .. } => Some(
+                        Label::new("Rendering font preview…")
+                            .color(Color::Muted)
+                            .into_any_element(),
+                    ),
+                    NodeOutputPreview::ReadyImage(image) => Some(
+                        div()
+                            .debug_selector(|| "GRAPHITE-GDD-CANVAS-TEXT-FONT-PREVIEW".into())
+                            .child(
+                                img(ImageSource::Render(image.clone()))
+                                    .w_full()
+                                    .max_h(px(112.)),
+                            )
+                            .into_any_element(),
+                    ),
+                    NodeOutputPreview::Failed(error) => Some(
+                        Label::new(error.clone())
+                            .color(Color::Error)
+                            .into_any_element(),
+                    ),
+                    _ => None,
+                },
+                |panel, preview| panel.child(preview),
             )
     }
 
@@ -27272,7 +27413,152 @@ pub(crate) mod tests {
         );
     }
 
-    async fn pinned_artwork_font_fixture(with_embedded_fonts: bool) -> Vec<u8> {
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_text_010_2_canvas_refreshes_the_active_saved_font(cx: &mut TestAppContext) {
+        use graphite_editor::messages::tool::common_functionality::graph_modification_utils::get_text_id;
+
+        let font = ResourceId::from(17_u64);
+        let original = pinned_artwork_font_fixture(true, Some(font)).await;
+        let (workspace, window) = native_workspace(cx).await;
+        window.simulate_resize(gpui::size(px(1380.), px(1000.)));
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let source = PathBuf::from("/project/canvas-font-refresh.gdd.zip");
+        filesystem
+            .write(&source, &original)
+            .await
+            .expect("source text");
+        let item = workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(source.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open Text fixture")
+            .downcast::<GraphiteDocumentItem>()
+            .expect("native document");
+        choose_copy_node(window, "GRAPHITE-GDD-NODE-COPY-ITEM-0");
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+        let pane = window
+            .debug_bounds("GRAPHITE-GDD-DOCUMENT-CANVAS")
+            .expect("Canvas pane");
+        window.simulate_keystrokes("t");
+        paint(window);
+        let position = item.read_with(window, |item, _| {
+            let canvas = item.scene_canvas.as_ref().expect("Text Canvas");
+            let source = canvas
+                .snapping_document
+                .as_ref()
+                .expect("native rendered Text");
+            let (layer, frame) = source
+                .metadata()
+                .text_frames
+                .iter()
+                .find(|(layer, _)| get_text_id(**layer, &source.network_interface).is_some())
+                .expect("pinned saved Text frame");
+            let center = (source.metadata().transform_to_viewport(*layer) * *frame)
+                .transform_point2(DVec2::splat(0.5));
+            pane.origin + gpui::point(px(center.x as f32), px(center.y as f32))
+        });
+        click_graph_point(
+            window,
+            position,
+            gpui::MouseButton::Left,
+            Default::default(),
+        );
+        window.run_until_parked();
+        paint(window);
+
+        let snapshot = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, cx| {
+                item.model
+                    .read(cx)
+                    .gdd_contents()
+                    .expect("Text archive")
+                    .clone()
+            })
+        };
+        let active_preview = |window: &gpui::VisualTestContext, expected| {
+            item.read_with(window, |item, cx| {
+                let draft = item
+                    .scene_canvas
+                    .as_ref()
+                    .and_then(|canvas| canvas.text_draft.as_ref())
+                    .expect("active text draft");
+                assert_eq!(draft.editor.read(cx).text(cx), expected);
+                match &draft.font_preview {
+                    NodeOutputPreview::ReadyImage(image) => image.clone(),
+                    NodeOutputPreview::Failed(error) => panic!("Canvas font preview: {error}"),
+                    _ => panic!("rendered draft"),
+                }
+            })
+        };
+        let refresh = "GRAPHITE-GDD-CANVAS-TEXT-REFRESH-FONT";
+        let before = snapshot(window);
+        let generator = item.read_with(window, |item, _| {
+            item.scene_canvas
+                .as_ref()
+                .and_then(|canvas| canvas.text_draft.as_ref())
+                .and_then(|draft| draft.edit.existing_generator())
+                .expect("active saved Text generator")
+        });
+        let assert_font_and_text = async |archive: &InspectedGddV1, expected_text| {
+            let nodes = archive.graph_nodes().await.expect("saved Text graph");
+            let text = nodes
+                .iter()
+                .find(|node| node.storage_id() == generator)
+                .expect("same editable Text generator");
+            assert_eq!(text.artwork_text(), Some(expected_text));
+            assert_eq!(text.artwork_font_resource(), Some(font));
+        };
+        assert_font_and_text(&before, "Made").await;
+        click(window, refresh);
+        let original_preview = active_preview(window, "Made");
+        click(window, "GRAPHITE-GDD-CANVAS-TEXT-EDITOR");
+        window.dispatch_action(editor::actions::SelectAll);
+        let updated = "Слой e\u{301}\nText";
+        window.simulate_input(updated);
+        paint(window);
+        click(window, refresh);
+        let refreshed = active_preview(window, updated);
+        assert_ne!(refreshed.as_bytes(0), original_preview.as_bytes(0));
+        assert!(Arc::ptr_eq(&snapshot(window), &before));
+        click(window, "GRAPHITE-GDD-CANVAS-TEXT-APPLY");
+        let edited = snapshot(window);
+        assert!(edited.history_len() > before.history_len());
+        assert_font_and_text(&edited, updated).await;
+        window.dispatch_action(editor::actions::Undo);
+        window.run_until_parked();
+        paint(window);
+        assert_font_and_text(&snapshot(window), "Made").await;
+        window.dispatch_action(editor::actions::Redo);
+        window.run_until_parked();
+        paint(window);
+        assert_font_and_text(&snapshot(window), updated).await;
+        click(window, "GRAPHITE-GDD-CANVAS-BACK");
+        let saved = PathBuf::from("/project/canvas-font-refresh.gdd");
+        click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+        window.simulate_new_path_selection(|_| Some(saved.clone()));
+        window.run_until_parked();
+        let reopened = read_graphite_folder(filesystem.as_ref(), &saved)
+            .await
+            .expect("saved editable text");
+        assert_font_and_text(&reopened, updated).await;
+        assert_eq!(
+            filesystem
+                .load_bytes(&source)
+                .await
+                .expect("source archive"),
+            original
+        );
+    }
+
+    async fn pinned_artwork_font_fixture(
+        with_embedded_fonts: bool,
+        initial_font: Option<ResourceId>,
+    ) -> Vec<u8> {
         use graphite_core_types::NodeParameter as _;
         use graphite_document_graph_storage::NodeMetadataSource;
         use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::{
@@ -27351,6 +27637,10 @@ pub(crate) mod tests {
             .0;
         text.inputs[graphite_std::text::text::TextInput::INDEX] =
             NodeInput::value(TaggedValue::String("Made".into()), false);
+        if let Some(font) = initial_font {
+            text.inputs[graphite_std::text::text::FontInput::INDEX] =
+                NodeInput::value(TaggedValue::Resource(font), false);
+        }
         let layer = resolve_network_node_type("Merge")
             .expect("pinned Merge")
             .node_template_input_override([None, Some(NodeInput::node(NodeId(4), 0))])
@@ -27436,7 +27726,7 @@ pub(crate) mod tests {
             }
         });
 
-        let original = pinned_artwork_font_fixture(false).await;
+        let original = pinned_artwork_font_fixture(false, None).await;
         let (workspace, window) = native_workspace(cx).await;
         window.simulate_resize(gpui::size(px(1380.), px(1060.)));
         window.update(|_, cx| cx.set_http_client(client));
@@ -27597,7 +27887,7 @@ pub(crate) mod tests {
     async fn at_gra_text_004_005_workspace_chooses_embedded_family_and_style(
         cx: &mut TestAppContext,
     ) {
-        let original = pinned_artwork_font_fixture(true).await;
+        let original = pinned_artwork_font_fixture(true, None).await;
         let (workspace, window) = native_workspace(cx).await;
         let filesystem = workspace.read_with(window, |workspace, cx| {
             workspace.project().read(cx).fs().clone()
