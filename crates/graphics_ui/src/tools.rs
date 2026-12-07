@@ -6,9 +6,10 @@ use graphics_core::evaluate::BasicBrushStyle;
 use graphics_core::formats::gdd::{
     GDD_CANVAS_PATH_LASSO_LIMIT, GddCanvasArtworkTransform, GddCanvasCircleRadiusGesture,
     GddCanvasDrawingGesture, GddCanvasDrawingTool, GddCanvasFillEdit, GddCanvasGridResizeGesture,
-    GddCanvasPathAnchor, GddCanvasPathDragGesture, GddCanvasPathHandle, GddCanvasPathHandleMarker,
-    GddCanvasPathPointer, GddCanvasPathSegmentGesture, GddCanvasPathTransformGesture,
-    GddCanvasShapeEndpointGesture, GddCanvasShapeGizmoGesture, StorageNodeId,
+    GddCanvasPathAnchor, GddCanvasPathDragGesture, GddCanvasPathHandle, GddCanvasPathHandleEdit,
+    GddCanvasPathHandleMarker, GddCanvasPathPointer, GddCanvasPathSegmentGesture,
+    GddCanvasPathTransformGesture, GddCanvasShapeEndpointGesture, GddCanvasShapeGizmoGesture,
+    StorageNodeId,
 };
 use graphite_core_types::Color;
 use graphite_editor::{
@@ -121,6 +122,7 @@ pub(crate) struct CanvasPathTool {
     pub pivot: ReferencePoint,
     pub handle_overlay: PathOverlayMode,
     pub selection_press: Option<CanvasPathSelectionPress>,
+    pub last_anchor_click: Option<CanvasPathAnchorClick>,
     pub pending_region: Option<CanvasPathSelectionPress>,
     pub position_form: Option<CanvasPathPositionForm>,
     pub drag: Option<CanvasPathAnchorDrag>,
@@ -205,7 +207,19 @@ impl CanvasPathPositionForm {
     }
 }
 
+pub(crate) struct CanvasPathAnchorClick {
+    pub point: ManipulatorPointId,
+    pub selected: Vec<ManipulatorPointId>,
+    pub pane: gpui::Bounds<gpui::Pixels>,
+    pub revision: Arc<()>,
+    pub pressed_at: Instant,
+}
+
 pub(crate) enum CanvasPathSelectionGesture {
+    FlipCorner {
+        selected: Vec<ManipulatorPointId>,
+        edit: Box<GddCanvasPathHandleEdit>,
+    },
     Pick(CanvasPathSelectionTarget),
     Contour {
         points: Vec<ManipulatorPointId>,
@@ -217,7 +231,10 @@ pub(crate) enum CanvasPathSelectionGesture {
 
 impl CanvasPathSelectionGesture {
     pub fn is_click(&self) -> bool {
-        matches!(self, Self::Pick(_) | Self::Contour { .. })
+        matches!(
+            self,
+            Self::Pick(_) | Self::Contour { .. } | Self::FlipCorner { .. }
+        )
     }
 }
 
@@ -235,7 +252,9 @@ impl CanvasPathSelectionPress {
             return;
         }
         match &mut self.gesture {
-            CanvasPathSelectionGesture::Pick(_) | CanvasPathSelectionGesture::Contour { .. } => {
+            CanvasPathSelectionGesture::Pick(_)
+            | CanvasPathSelectionGesture::Contour { .. }
+            | CanvasPathSelectionGesture::FlipCorner { .. } => {
                 self.cancelled =
                     position.distance(self.start) > graphite_editor::consts::DRAG_THRESHOLD;
             }
@@ -268,7 +287,10 @@ impl CanvasPathSelectionPress {
 }
 
 pub(crate) enum CanvasPathTarget {
-    Anchor(Arc<GddCanvasPathAnchor>),
+    Anchor {
+        anchor: Arc<GddCanvasPathAnchor>,
+        click: Option<CanvasPathAnchorClick>,
+    },
     DirectHandle(Arc<GddCanvasPathHandle>),
     Transform(Box<GddCanvasPathTransformGesture>),
     Drawing(Box<GddCanvasDrawingGesture>),
@@ -288,7 +310,7 @@ pub(crate) enum CanvasPathTarget {
 impl CanvasPathTarget {
     pub fn point(&self) -> Option<ManipulatorPointId> {
         match self {
-            Self::Anchor(anchor) => Some(ManipulatorPointId::Anchor(anchor.point())),
+            Self::Anchor { anchor, .. } => Some(ManipulatorPointId::Anchor(anchor.point())),
             Self::DirectHandle(handle) => Some(handle.point()),
             Self::Handle { gesture } => gesture.selected_handle(),
             Self::MoldSegment { .. }
@@ -314,7 +336,7 @@ impl CanvasPathTarget {
         CanvasPathMotion {
             offset,
             modifiers: match self {
-                Self::Anchor(_) => gpui::Modifiers::default(),
+                Self::Anchor { .. } => gpui::Modifiers::default(),
                 Self::DirectHandle(_)
                 | Self::Handle { .. }
                 | Self::MoldSegment { .. }

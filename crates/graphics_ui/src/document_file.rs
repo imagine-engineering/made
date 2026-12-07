@@ -121,8 +121,9 @@ use crate::graph::{
 use crate::node_catalog::{CatalogNodeInsert, NodeCatalog};
 use crate::tools::{
     CanvasArtworkMenuTarget, CanvasArtworkMenuTransform, CanvasArtworkNudgeForm,
-    CanvasArtworkTransformForm, CanvasPathEditingChoice, CanvasPathEditingMode, CanvasPathMotion,
-    CanvasPathPreview, CanvasPathSelectionGesture, CanvasPathSelectionTarget, CanvasPathTarget,
+    CanvasArtworkTransformForm, CanvasPathAnchorClick, CanvasPathEditingChoice,
+    CanvasPathEditingMode, CanvasPathMotion, CanvasPathPreview, CanvasPathSelectionGesture,
+    CanvasPathSelectionTarget, CanvasPathTarget,
 };
 
 actions!(
@@ -7432,6 +7433,7 @@ impl GraphiteDocumentItem {
             handle_overlay: PathOverlayMode::default(),
             selection_press: None,
             pending_region: None,
+            last_anchor_click: None,
             position_form: None,
             drag: None,
         });
@@ -7967,6 +7969,58 @@ impl GraphiteDocumentItem {
         } else {
             (segment, None)
         };
+        let anchor_click = anchor.as_ref().and_then(|anchor| {
+            use graphite_std::vector::misc::ManipulatorPointId;
+
+            let tool = canvas.path_tool.as_ref()?;
+            let point = ManipulatorPointId::Anchor(anchor.point());
+            if event.modifiers != gpui::Modifiers::default() {
+                return None;
+            }
+            let selected = if tool.selected.contains(&point) {
+                tool.selected.clone()
+            } else {
+                vec![point]
+            };
+            Some(CanvasPathAnchorClick {
+                point,
+                selected,
+                pane,
+                revision: canvas.revision.clone(),
+                pressed_at: std::time::Instant::now(),
+            })
+        });
+        let corner = if event.click_count == 2
+            && let Some(current) = &anchor_click
+            && let Some(tool) = &canvas.path_tool
+            && let Some(first) = &tool.last_anchor_click
+            && current.point == first.point
+            && tool.selected.as_slice() == [first.point]
+            && first.pane == pane
+            && Arc::ptr_eq(&first.revision, &canvas.revision)
+            && first.pressed_at.elapsed().as_millis()
+                <= u128::from(graphite_editor::consts::DOUBLE_CLICK_MILLISECONDS)
+        {
+            match archive.prepare_canvas_path_anchor_corner_flip(
+                document,
+                &artwork,
+                &first.selected,
+            ) {
+                Ok(Some(edit)) => Some(CanvasPathSelectionGesture::FlipCorner {
+                    selected: first.selected.clone(),
+                    edit: Box::new(edit),
+                }),
+                Ok(None) => None,
+                Err(error) => {
+                    self.copy_feedback = Some((error.to_string().into(), Color::Error));
+                    cx.stop_propagation();
+                    cx.notify();
+                    return true;
+                }
+            }
+        } else {
+            None
+        };
         let selection_target = segment.map(CanvasPathSelectionTarget::Segment).or_else(|| {
             if !event.modifiers.shift {
                 return None;
@@ -7981,8 +8035,8 @@ impl GraphiteDocumentItem {
                 })
                 .map(CanvasPathSelectionTarget::Point)
         });
-        let gesture = selection_target
-            .map(CanvasPathSelectionGesture::Pick)
+        let gesture = corner
+            .or_else(|| selection_target.map(CanvasPathSelectionGesture::Pick))
             .or_else(|| {
                 let shrink = event.modifiers
                     == gpui::Modifiers {
@@ -8027,6 +8081,7 @@ impl GraphiteDocumentItem {
             else {
                 return false;
             };
+            tool.last_anchor_click = None;
             let click = gesture.is_click();
             let press = crate::tools::CanvasPathSelectionPress {
                 gesture,
@@ -8124,7 +8179,10 @@ impl GraphiteDocumentItem {
                         Ok(Some(gesture)) => CanvasPathTarget::Handle {
                             gesture: Box::new(gesture),
                         },
-                        Ok(None) => CanvasPathTarget::Anchor(Arc::new(anchor)),
+                        Ok(None) => CanvasPathTarget::Anchor {
+                            anchor: Arc::new(anchor),
+                            click: None,
+                        },
                         Err(error) => {
                             self.copy_feedback = Some((error.to_string().into(), Color::Error));
                             cx.stop_propagation();
@@ -8133,7 +8191,10 @@ impl GraphiteDocumentItem {
                         }
                     }
                 } else {
-                    CanvasPathTarget::Anchor(Arc::new(anchor))
+                    CanvasPathTarget::Anchor {
+                        anchor: Arc::new(anchor),
+                        click: anchor_click.filter(|_| event.click_count == 1),
+                    }
                 }
             }
         };
@@ -8146,6 +8207,7 @@ impl GraphiteDocumentItem {
         };
         tool.position_form = None;
         tool.pending_region = None;
+        tool.last_anchor_click = None;
         if !matches!(target, CanvasPathTarget::MoldSegment { .. }) {
             tool.selected = target.point().into_iter().collect();
             tool.selected_segments.clear();
@@ -8333,6 +8395,25 @@ impl GraphiteDocumentItem {
                                     tool.selected_segments = segments;
                                 }
                             }
+                            CanvasPathSelectionGesture::FlipCorner { selected, edit }
+                                if event.click_count == 2
+                                    && event.modifiers == gpui::Modifiers::default() =>
+                            {
+                                let model = self.model.read(cx);
+                                if model.working.is_some()
+                                    && self.copy_task.is_none()
+                                    && let Some(archive) = model.gdd_contents().cloned()
+                                {
+                                    let revision = model.revision.clone();
+                                    tool.selected = selected;
+                                    self.stage_working_snapshot(
+                                        revision,
+                                        async move { CanvasPathEdit::Handle(edit).save(&archive).await },
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -8388,7 +8469,14 @@ impl GraphiteDocumentItem {
             let revision = model.revision.clone();
             let motion = drag.target.motion(delta, event.modifiers);
             let edit = match drag.target {
-                CanvasPathTarget::Anchor(anchor) => {
+                CanvasPathTarget::Anchor { anchor, click } => {
+                    if delta == DVec2::ZERO
+                        && event.click_count == 1
+                        && event.modifiers == gpui::Modifiers::default()
+                        && let Some(tool) = &mut canvas.path_tool
+                    {
+                        tool.last_anchor_click = click;
+                    }
                     Ok((delta != DVec2::ZERO).then_some(CanvasPathEdit::Anchor(anchor, delta)))
                 }
                 CanvasPathTarget::DirectHandle(handle) => {
@@ -10007,7 +10095,7 @@ impl GraphiteDocumentItem {
             return;
         }
         let edit = match &drag.target {
-            CanvasPathTarget::Anchor(anchor) => Ok((motion.offset != DVec2::ZERO)
+            CanvasPathTarget::Anchor { anchor, .. } => Ok((motion.offset != DVec2::ZERO)
                 .then(|| CanvasPathEdit::Anchor(anchor.clone(), motion.offset))),
             CanvasPathTarget::DirectHandle(handle) => {
                 self.prepare_direct_path_handle_edit(handle, motion, cx)
@@ -10157,6 +10245,7 @@ impl GraphiteDocumentItem {
         };
         let cancelled_drag = canvas.take_path_anchor_drag(Some(window), cx).is_some();
         let cancelled_selection = canvas.path_tool.as_mut().is_some_and(|tool| {
+            tool.last_anchor_click = None;
             let cancelled_pending = tool.pending_region.take().is_some();
             tool.selection_press.take().is_some() || cancelled_pending
         });
@@ -43303,6 +43392,22 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn at_gra_path_005_006_workspace_double_clicks_a_saved_cubic_to_sharp(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_path_topology_edit(cx, NativePathTopologyTest::FlipCorner { restore: false })
+            .await;
+    }
+
+    #[gpui::test]
+    async fn at_gra_path_005_006_workspace_double_clicks_a_saved_cubic_to_smooth(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_path_topology_edit(cx, NativePathTopologyTest::FlipCorner { restore: true })
+            .await;
+    }
+
+    #[gpui::test]
     async fn at_gra_path_003_2_workspace_double_click_selects_a_connected_contour(
         cx: &mut TestAppContext,
     ) {
@@ -49573,6 +49678,9 @@ pub(crate) mod tests {
         CoupleHandleAnchor,
         ToggleCollinearity,
         RestoreCollapsedHandle,
+        FlipCorner {
+            restore: bool,
+        },
         MoldSegment {
             mode: CanvasPathEditingMode,
         },
@@ -49615,7 +49723,11 @@ pub(crate) mod tests {
             origin,
             curve_to_artboard,
             ..
-        } = if matches!(edit, NativePathTopologyTest::RestoreCollapsedHandle) {
+        } = if matches!(
+            edit,
+            NativePathTopologyTest::RestoreCollapsedHandle
+                | NativePathTopologyTest::FlipCorner { restore: true }
+        ) {
             saved_vector_fixture_with_path(None, None, SavedVectorFixturePath::CollapsedJoinHandle)
                 .await
         } else if matches!(edit, NativePathTopologyTest::ConnectedContour) {
@@ -51559,6 +51671,102 @@ pub(crate) mod tests {
                 }
             }
             shaped
+        } else if let NativePathTopologyTest::FlipCorner { restore } = edit {
+            use graphite_std::vector::misc::ManipulatorPointId;
+
+            let point = ManipulatorPointId::Anchor(*joining);
+            let position = anchor_position(window, *joining);
+            let location = pane.origin + gpui::point(px(position.x as f32), px(position.y as f32));
+            let default = gpui::Modifiers::default();
+            let second_press = |window: &mut gpui::VisualTestContext| {
+                window.simulate_event(gpui::MouseDownEvent {
+                    position: location,
+                    button: gpui::MouseButton::Left,
+                    modifiers: default,
+                    click_count: 2,
+                    first_mouse: false,
+                });
+            };
+            let second_release = |window: &mut gpui::VisualTestContext| {
+                window.simulate_event(gpui::MouseUpEvent {
+                    position: location,
+                    button: gpui::MouseButton::Left,
+                    modifiers: default,
+                    click_count: 2,
+                });
+                window.run_until_parked();
+                paint(window);
+            };
+            second_press(window);
+            second_release(window);
+            assert_eq!(saved_vector(window), before);
+
+            choose_point(window, *joining);
+            second_press(window);
+            item.read_with(window, |item, cx| {
+                let tool = item
+                    .scene_canvas
+                    .as_ref()
+                    .and_then(|canvas| canvas.path_tool.as_ref())
+                    .expect("Path tool");
+                assert!(matches!(
+                    tool.selection_press.as_ref().map(|press| &press.gesture),
+                    Some(CanvasPathSelectionGesture::FlipCorner { .. }),
+                ));
+                assert!(Arc::ptr_eq(&item.model.read(cx).revision, &baseline.0));
+            });
+            window.simulate_keystrokes("escape");
+            second_release(window);
+            assert_eq!(saved_vector(window), before);
+
+            choose_point(window, *joining);
+            second_press(window);
+            second_release(window);
+            let flipped = saved_vector(window);
+            assert_f_path_topology(&before, &flipped);
+            assert_eq!(before.point_domain, flipped.point_domain);
+            let handles = before.all_connected(*joining).collect::<Vec<_>>();
+            let [first, second] = handles.as_slice() else {
+                panic!("two source handles at the joined anchor");
+            };
+            let anchor = point.get_position(&before).expect("source anchor");
+            let relative = |handle, vector: &graphite_std::Vector| {
+                let handle: graphite_std::vector::misc::HandleId = handle;
+                handle
+                    .to_manipulator_point()
+                    .get_position(vector)
+                    .expect("cubic handle")
+                    - anchor
+            };
+            if restore {
+                let (zero, nonzero) = if first.length(&before) < 1e-6 {
+                    (first, second)
+                } else {
+                    (second, first)
+                };
+                assert!(zero.length(&before) < 1e-6);
+                assert!(
+                    relative(*nonzero, &flipped).abs_diff_eq(relative(*nonzero, &before), 1e-6)
+                );
+                assert!(relative(*zero, &flipped).abs_diff_eq(-relative(*nonzero, &before), 1e-6));
+                assert!(flipped.colinear(point));
+            } else {
+                assert!(first.length(&before) > 1e-6 && second.length(&before) > 1e-6);
+                assert!(relative(*first, &flipped).abs_diff_eq(DVec2::ZERO, 1e-6));
+                assert!(relative(*second, &flipped).abs_diff_eq(DVec2::ZERO, 1e-6));
+                assert!(!flipped.colinear(point));
+            }
+            for (segment, _, _, _) in before.segment_iter() {
+                for handle in [
+                    ManipulatorPointId::PrimaryHandle(segment),
+                    ManipulatorPointId::EndHandle(segment),
+                ] {
+                    if handle.get_anchor(&before) != Some(*joining) {
+                        assert_eq!(handle.get_position(&before), handle.get_position(&flipped));
+                    }
+                }
+            }
+            flipped
         } else if matches!(edit, NativePathTopologyTest::RestoreCollapsedHandle) {
             let connected = before.all_connected(*joining).collect::<Vec<_>>();
             let [first, second] = connected.as_slice() else {
@@ -51593,7 +51801,7 @@ pub(crate) mod tests {
                     .expect("Path");
                 assert!(matches!(
                     tool.drag.as_ref().map(|drag| &drag.target),
-                    Some(CanvasPathTarget::Anchor(_))
+                    Some(CanvasPathTarget::Anchor { .. })
                 ));
             });
             window.simulate_mouse_up(end_position, gpui::MouseButton::Left, control);

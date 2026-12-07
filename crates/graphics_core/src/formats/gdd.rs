@@ -11956,7 +11956,8 @@ impl InspectedGddV1 {
             false,
             &mut responses,
         );
-        let modifications = saved_path_handle_operations(layer, responses, None)?;
+        let modifications =
+            saved_path_handle_operations(layer, responses, SavedPathHandleChange::Move)?;
         Ok(GddCanvasPathHandleEdit {
             snapshot: handle.snapshot.clone(),
             storage_id: handle.storage_id,
@@ -13823,7 +13824,11 @@ impl InspectedGddV1 {
         } else {
             shape.disable_colinear_handles_state_on_selected(interface, &mut responses);
         }
-        let modifications = saved_path_handle_operations(layer, responses, Some(collinear))?;
+        let modifications = saved_path_handle_operations(
+            layer,
+            responses,
+            SavedPathHandleChange::Collinearity(collinear),
+        )?;
         Ok(GddCanvasPathHandleEdit {
             snapshot: self.snapshot.clone(),
             storage_id,
@@ -13831,6 +13836,79 @@ impl InspectedGddV1 {
             changes: CanvasPathChanges::Operations(modifications),
             moved_anchors: BTreeSet::new(),
         })
+    }
+
+    pub fn prepare_canvas_path_anchor_corner_flip(
+        &self,
+        document: &DocumentMessageHandler,
+        selection: &GddCanvasArtworkHit,
+        selected: &[ManipulatorPointId],
+    ) -> Result<Option<GddCanvasPathHandleEdit>, GddArchiveError> {
+        use graphite_editor::messages::tool::common_functionality::shape_editor::ShapeState;
+        use graphite_std::vector::misc::{BezierHandles, segment_to_handles};
+
+        let Some((layer, path)) = self.canvas_path_layer(document, selection) else {
+            return Ok(None);
+        };
+        let interface = &document.network_interface;
+        let metadata = document.metadata();
+        let Some(vector) = interface.compute_modified_vector(layer) else {
+            return Ok(None);
+        };
+        let mut anchors = selected
+            .iter()
+            .filter_map(|point| point.as_anchor())
+            .peekable();
+        if anchors.peek().is_none()
+            || !anchors.clone().all(|anchor| {
+                let mut connected = vector.all_connected(anchor);
+                let (Some(incoming), Some(outgoing), None) =
+                    (connected.next(), connected.next(), connected.next())
+                else {
+                    return false;
+                };
+                incoming.segment != outgoing.segment
+                    && [incoming, outgoing].into_iter().all(|handle| {
+                        vector
+                            .segment_from_id(handle.segment)
+                            .is_some_and(|segment| {
+                                matches!(segment_to_handles(&segment), BezierHandles::Cubic { .. })
+                            })
+                    })
+            })
+        {
+            return Ok(None);
+        }
+        if !metadata
+            .transform_to_document_if_feeds(layer, interface)
+            .inverse()
+            .is_finite()
+        {
+            return Err(GddArchiveError::InvalidPathAnchorGeometry);
+        }
+        let storage_id = StorageMetadataView::new(interface)
+            .storage_node_id(&[], path)
+            .ok_or(GddArchiveError::StaleGraphNode)?;
+        let source_vector = metadata
+            .vector_modify
+            .get(&path)
+            .ok_or(GddArchiveError::UnsupportedCanvasPathHandle)?;
+        let mut shape = ShapeState::default();
+        shape.set_selected_layers(vec![layer]);
+        for anchor in anchors {
+            shape.select_point_by_layer_and_id(ManipulatorPointId::Anchor(anchor), layer);
+        }
+        let mut responses = VecDeque::new();
+        shape.flip_smooth_sharp(interface, &mut responses);
+        let modifications =
+            saved_path_handle_operations(layer, responses, SavedPathHandleChange::FlipCorner)?;
+        Ok(Some(GddCanvasPathHandleEdit {
+            snapshot: self.snapshot.clone(),
+            storage_id,
+            source_vector: source_vector.clone(),
+            changes: CanvasPathChanges::Operations(modifications),
+            moved_anchors: BTreeSet::new(),
+        }))
     }
 
     fn canvas_path_handle_constraint_target(
@@ -25543,10 +25621,17 @@ fn snap_path_handle_angle(
         .ok_or(GddArchiveError::InvalidPathAnchorGeometry)
 }
 
+#[derive(Clone, Copy)]
+enum SavedPathHandleChange {
+    Move,
+    Collinearity(bool),
+    FlipCorner,
+}
+
 fn saved_path_handle_operations(
     layer: LayerNodeIdentifier,
     responses: VecDeque<graphite_editor::messages::prelude::Message>,
-    constraint: Option<bool>,
+    change: SavedPathHandleChange,
 ) -> Result<Vec<VectorModificationType>, GddArchiveError> {
     use graphite_editor::messages::prelude::{
         DocumentMessage, GraphOperationMessage, Message, PortfolioMessage,
@@ -25573,13 +25658,14 @@ fn saved_path_handle_operations(
             }
             | VectorModificationType::SetEndHandle {
                 relative_position, ..
-            } if constraint != Some(false) => {
+            } if !matches!(change, SavedPathHandleChange::Collinearity(false)) => {
                 if !relative_position.is_finite() {
                     return Err(GddArchiveError::InvalidPathAnchorGeometry);
                 }
             }
             VectorModificationType::SetG1Continuous { enabled, .. }
-                if constraint == Some(enabled) =>
+                if matches!(change, SavedPathHandleChange::FlipCorner)
+                    || matches!(change, SavedPathHandleChange::Collinearity(requested) if requested == enabled) =>
             {
                 has_constraint = true;
             }
@@ -25587,7 +25673,9 @@ fn saved_path_handle_operations(
         }
         modifications.push(modification_type);
     }
-    if modifications.is_empty() || (constraint.is_some() && !has_constraint) {
+    if modifications.is_empty()
+        || (matches!(change, SavedPathHandleChange::Collinearity(_)) && !has_constraint)
+    {
         return Err(GddArchiveError::UnsupportedCanvasPathHandle);
     }
     Ok(modifications)
