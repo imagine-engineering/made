@@ -2343,6 +2343,499 @@ mod tests {
         registered
     }
 
+    fn check_registered_appearance_node(
+        identifier: ProtoNodeIdentifier,
+        display_name: &str,
+        category: &str,
+        fields: &[&str],
+        signatures: &[NodeIOTypes],
+        defaults: &[NodeInput],
+    ) {
+        use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::resolve_proto_node_type;
+
+        let registered = registered_node(identifier.as_str()).expect("pinned appearance node");
+        assert_eq!(registered.metadata.display_name, display_name);
+        assert_eq!(registered.metadata.category, category, "{display_name}");
+        assert_eq!(
+            registered
+                .metadata
+                .fields
+                .iter()
+                .map(|field| field.name)
+                .collect::<Vec<&str>>(),
+            fields,
+            "{display_name}"
+        );
+        assert_eq!(
+            registered.signatures.len(),
+            signatures.len(),
+            "{display_name}"
+        );
+        for signature in signatures {
+            assert_eq!(
+                registered
+                    .signatures
+                    .iter()
+                    .filter(|actual| *actual == signature)
+                    .count(),
+                1,
+                "{display_name}: {signature:?}"
+            );
+        }
+        let template = &resolve_proto_node_type(identifier.clone())
+            .expect("pinned appearance template")
+            .node_template;
+        assert_eq!(
+            template.implementation,
+            NodeTemplateImplementation::ProtoNode(identifier)
+        );
+        assert_eq!(template.inputs, defaults, "{display_name}");
+    }
+
+    #[test]
+    fn at_gra_node_023_024_025_026_027_028_1_resolves_the_pinned_color_profiles() {
+        use graphite_math_nodes::{
+            evaluate_gradient, hsla_to_color, hsva_to_color, rgba_to_color, string_to_color,
+        };
+        use graphite_std::raster_nodes::image_color_palette::image_color_palette;
+        use graphite_vector_types::GradientRamp;
+
+        let number = |value| NodeInput::value(TaggedValue::Number(value), false);
+        check_registered_appearance_node(
+            evaluate_gradient::IDENTIFIER,
+            "Evaluate Gradient",
+            "Color",
+            &["Primary", "Gradient", "Position"],
+            &[
+                ranked_signature(
+                    [concrete!(()), item!(Gradient), item!(f64)],
+                    concrete!(Item<Color>),
+                ),
+                ranked_signature(
+                    [concrete!(()), list!(Gradient), list!(f64)],
+                    concrete!(List<Color>),
+                ),
+            ],
+            &[
+                NodeInput::value(TaggedValue::None, false),
+                NodeInput::value(
+                    TaggedValue::GradientRamp(GradientRamp::from(Gradient::black_to_white())),
+                    false,
+                ),
+                number(0.),
+            ],
+        );
+        let color_converter_signatures = [
+            ranked_signature(
+                [
+                    concrete!(()),
+                    item!(f64),
+                    item!(f64),
+                    item!(f64),
+                    item!(f64),
+                ],
+                concrete!(Item<Color>),
+            ),
+            ranked_signature(
+                [
+                    concrete!(()),
+                    list!(f64),
+                    list!(f64),
+                    list!(f64),
+                    list!(f64),
+                ],
+                concrete!(List<Color>),
+            ),
+        ];
+        for (identifier, label, fields, channels) in [
+            (
+                hsla_to_color::IDENTIFIER,
+                "HSLA to Color",
+                ["Primary", "Hue", "Saturation", "Lightness", "Alpha"],
+                [0., 1., 0.5, 1.],
+            ),
+            (
+                hsva_to_color::IDENTIFIER,
+                "HSVA to Color",
+                ["Primary", "Hue", "Saturation", "Value", "Alpha"],
+                [0., 1., 1., 1.],
+            ),
+            (
+                rgba_to_color::IDENTIFIER,
+                "RGBA to Color",
+                ["Primary", "Red", "Green", "Blue", "Alpha"],
+                [0., 0., 0., 1.],
+            ),
+        ] {
+            let defaults = std::iter::once(NodeInput::value(TaggedValue::None, false))
+                .chain(channels.into_iter().map(number))
+                .collect::<Vec<_>>();
+            check_registered_appearance_node(
+                identifier,
+                label,
+                "Color",
+                &fields,
+                &color_converter_signatures,
+                &defaults,
+            );
+        }
+
+        check_registered_appearance_node(
+            string_to_color::IDENTIFIER,
+            "String to Color",
+            "Color",
+            &["String"],
+            &[
+                ranked_signature([item!(String)], concrete!(Item<Color>)),
+                ranked_signature([list!(String)], concrete!(List<Color>)),
+            ],
+            &[NodeInput::value(TaggedValue::String(String::new()), true)],
+        );
+        check_registered_appearance_node(
+            image_color_palette::IDENTIFIER,
+            "Image Color Palette",
+            "Color",
+            &["Image", "Count"],
+            &[
+                ranked_signature([item!(Raster<CPU>), item!(i64)], concrete!(List<Color>)),
+                ranked_signature([list!(Raster<CPU>), list!(i64)], concrete!(List<Color>)),
+            ],
+            &[
+                NodeInput::type_default(item!(Raster<CPU>), true),
+                NodeInput::value(TaggedValue::Integer(4), false),
+            ],
+        );
+    }
+
+    #[test]
+    fn at_gra_node_064_065_067_075_1_resolves_the_pinned_gradient_operations_profiles() {
+        use graphite_math_nodes::{
+            gradient_cyclic, gradient_hue_direction, gradient_interpolation, gradient_midpoints,
+            gradient_positions, gradient_reverse, gradient_shift, gradient_space, gradient_spread,
+            gradient_stretch,
+        };
+        use graphite_std::graphic_nodes::graphic::colors_to_gradient;
+        use graphite_vector_types::{
+            GradientHueDirection, GradientInterpolation, GradientRamp, GradientSpace,
+            GradientSpread,
+        };
+
+        check_registered_appearance_node(
+            colors_to_gradient::IDENTIFIER,
+            "Colors to Gradient",
+            "Gradient",
+            &["Colors"],
+            &[ranked_signature(
+                [list!(Graphic)],
+                concrete!(Item<Gradient>),
+            )],
+            &[NodeInput::type_default(list!(Graphic), true)],
+        );
+
+        let check = |identifier,
+                     label,
+                     parameter_names: &[&str],
+                     arguments: &[(Type, Type)],
+                     parameters: Vec<TaggedValue>| {
+            let signatures = [
+                ranked_signature(
+                    std::iter::once(item!(Gradient))
+                        .chain(arguments.iter().map(|argument| argument.0.clone())),
+                    concrete!(Item<Gradient>),
+                ),
+                ranked_signature(
+                    std::iter::once(list!(Gradient))
+                        .chain(arguments.iter().map(|argument| argument.1.clone())),
+                    concrete!(List<Gradient>),
+                ),
+            ];
+            let names = std::iter::once("Gradient")
+                .chain(parameter_names.iter().copied())
+                .collect::<Vec<_>>();
+            let defaults = std::iter::once(NodeInput::value(
+                TaggedValue::GradientRamp(GradientRamp::default()),
+                true,
+            ))
+            .chain(
+                parameters
+                    .into_iter()
+                    .map(|value| NodeInput::value(value, false)),
+            )
+            .collect::<Vec<_>>();
+            check_registered_appearance_node(
+                identifier,
+                label,
+                "Gradient",
+                &names,
+                &signatures,
+                &defaults,
+            );
+        };
+
+        check(
+            gradient_cyclic::IDENTIFIER,
+            "Gradient Cyclic",
+            &["Cyclic"],
+            &[(item!(bool), list!(bool))],
+            vec![TaggedValue::Bool(false)],
+        );
+        check(
+            gradient_hue_direction::IDENTIFIER,
+            "Gradient Hue Direction",
+            &["Hue Direction"],
+            &[(item!(GradientHueDirection), list!(GradientHueDirection))],
+            vec![TaggedValue::GradientHueDirection(
+                GradientHueDirection::Shorter,
+            )],
+        );
+        check(
+            gradient_interpolation::IDENTIFIER,
+            "Gradient Interpolation",
+            &["Interpolation"],
+            &[(item!(GradientInterpolation), list!(GradientInterpolation))],
+            vec![TaggedValue::GradientInterpolation(
+                GradientInterpolation::Linear,
+            )],
+        );
+        for (identifier, label, field) in [
+            (
+                gradient_midpoints::IDENTIFIER,
+                "Gradient Midpoints",
+                "Midpoints",
+            ),
+            (
+                gradient_positions::IDENTIFIER,
+                "Gradient Positions",
+                "Positions",
+            ),
+        ] {
+            check(
+                identifier,
+                label,
+                &[field],
+                &[(list!(f64), list!(f64))],
+                vec![TaggedValue::Numbers(Vec::new())],
+            );
+        }
+        check(
+            gradient_reverse::IDENTIFIER,
+            "Gradient Reverse",
+            &[],
+            &[],
+            Vec::new(),
+        );
+        let number_ranks = (item!(f64), list!(f64));
+        check(
+            gradient_shift::IDENTIFIER,
+            "Gradient Shift",
+            &["Fraction"],
+            std::slice::from_ref(&number_ranks),
+            vec![TaggedValue::Number(0.)],
+        );
+        check(
+            gradient_space::IDENTIFIER,
+            "Gradient Space",
+            &["Space"],
+            &[(item!(GradientSpace), list!(GradientSpace))],
+            vec![TaggedValue::GradientSpace(GradientSpace::OkLab)],
+        );
+        check(
+            gradient_spread::IDENTIFIER,
+            "Gradient Spread",
+            &["Gradient Spread"],
+            &[(item!(GradientSpread), list!(GradientSpread))],
+            vec![TaggedValue::GradientSpread(GradientSpread::Pad)],
+        );
+        check(
+            gradient_stretch::IDENTIFIER,
+            "Gradient Stretch",
+            &["Factor", "Pivot"],
+            &[number_ranks.clone(), number_ranks],
+            vec![TaggedValue::Number(1.), TaggedValue::Number(0.5)],
+        );
+    }
+
+    #[test]
+    fn at_gra_node_076_270_1_resolves_the_pinned_gradient_color_assignment_profiles() {
+        use graphite_std::{graphic::gradient_to_colors, vector_nodes::assign_colors};
+        use graphite_vector_types::GradientRamp;
+
+        check_registered_appearance_node(
+            gradient_to_colors::IDENTIFIER,
+            "Gradient to Colors",
+            "Gradient",
+            &["Gradient"],
+            &[
+                ranked_signature([item!(Gradient)], concrete!(List<Color>)),
+                ranked_signature([list!(Gradient)], concrete!(List<Color>)),
+            ],
+            &[NodeInput::value(
+                TaggedValue::GradientRamp(GradientRamp::default()),
+                true,
+            )],
+        );
+
+        let parameters = || {
+            [
+                item!(bool),
+                item!(bool),
+                item!(Gradient),
+                item!(bool),
+                item!(bool),
+                item!(i64),
+                item!(i64),
+            ]
+        };
+        let signatures = [
+            ranked_signature(
+                std::iter::once(list!(Graphic)).chain(parameters()),
+                concrete!(List<Graphic>),
+            ),
+            ranked_signature(
+                std::iter::once(list!(Vector)).chain(parameters()),
+                concrete!(List<Vector>),
+            ),
+        ];
+        let boolean = |value| NodeInput::value(TaggedValue::Bool(value), false);
+        check_registered_appearance_node(
+            assign_colors::IDENTIFIER,
+            "Assign Colors",
+            "Vector: Style",
+            &[
+                "Content",
+                "Fill",
+                "Stroke",
+                "Gradient",
+                "Reverse",
+                "Randomize",
+                "Seed",
+                "Repeat Every",
+            ],
+            &signatures,
+            &[
+                NodeInput::type_default(list!(Graphic), true),
+                boolean(true),
+                boolean(false),
+                NodeInput::value(
+                    TaggedValue::GradientRamp(GradientRamp::from(Gradient::black_to_white())),
+                    false,
+                ),
+                boolean(false),
+                boolean(false),
+                NodeInput::value(TaggedValue::Integer(0), false),
+                NodeInput::value(TaggedValue::Integer(0), false),
+            ],
+        );
+    }
+
+    #[test]
+    fn at_gra_node_271_272_273_1_resolves_the_pinned_vector_style_profiles() {
+        use graphite_glam::DAffine2;
+        use graphite_std::vector_nodes::{dash_pattern, fill, stroke};
+        use graphite_vector_types::{
+            GradientForm, GradientRamp,
+            vector::style::{DashPattern, StrokeAlign, StrokeCap, StrokeJoin},
+        };
+
+        check_registered_appearance_node(
+            dash_pattern::IDENTIFIER,
+            "Dash Pattern",
+            "Vector: Style",
+            &["Lengths"],
+            &[ranked_signature([list!(f64)], concrete!(Item<DashPattern>))],
+            &[NodeInput::value(TaggedValue::Numbers(Vec::new()), true)],
+        );
+
+        let signatures = |parameters: &[(Type, Type)]| {
+            [
+                (item!(Graphic), concrete!(Item<Graphic>), false),
+                (list!(Graphic), concrete!(List<Graphic>), true),
+                (item!(Vector), concrete!(Item<Vector>), false),
+                (list!(Vector), concrete!(List<Vector>), true),
+            ]
+            .map(|(content, output, is_list)| {
+                ranked_signature(
+                    std::iter::once(content).chain(parameters.iter().map(|(item, list)| {
+                        if is_list { list.clone() } else { item.clone() }
+                    })),
+                    output,
+                )
+            })
+        };
+        let literal = |value| NodeInput::value(value, false);
+        check_registered_appearance_node(
+            fill::IDENTIFIER,
+            "Fill",
+            "Vector: Style",
+            &[
+                "Content",
+                "Paint",
+                "Backup Color",
+                "Backup Gradient",
+                "Gradient Form",
+                "Has Transform",
+                "Transform",
+            ],
+            &signatures(&[
+                (item!(Graphic), list!(Graphic)),
+                (item!(Color), list!(Color)),
+                (item!(Gradient), list!(Gradient)),
+                (item!(GradientForm), list!(GradientForm)),
+                (item!(bool), list!(bool)),
+                (item!(DAffine2), list!(DAffine2)),
+            ]),
+            &[
+                NodeInput::type_default(list!(Vector), true),
+                literal(TaggedValue::Color(Color::BLACK)),
+                literal(TaggedValue::Color(Color::BLACK.with_alpha(0.))),
+                literal(TaggedValue::GradientRamp(GradientRamp::from(
+                    Gradient::black_to_white(),
+                ))),
+                literal(TaggedValue::GradientForm(GradientForm::Linear)),
+                literal(TaggedValue::Bool(false)),
+                literal(TaggedValue::DAffine2(DAffine2::IDENTITY)),
+            ],
+        );
+        let number = (item!(f64), list!(f64));
+        check_registered_appearance_node(
+            stroke::IDENTIFIER,
+            "Stroke",
+            "Vector: Style",
+            &[
+                "Content",
+                "Paint",
+                "Weight",
+                "Align",
+                "Cap",
+                "Join",
+                "Miter Limit",
+                "Dash Pattern",
+                "Dash Offset",
+            ],
+            &signatures(&[
+                (item!(Graphic), list!(Graphic)),
+                number.clone(),
+                (item!(StrokeAlign), list!(StrokeAlign)),
+                (item!(StrokeCap), list!(StrokeCap)),
+                (item!(StrokeJoin), list!(StrokeJoin)),
+                number.clone(),
+                (item!(DashPattern), list!(DashPattern)),
+                number,
+            ]),
+            &[
+                NodeInput::type_default(list!(Vector), true),
+                literal(TaggedValue::Color(Color::BLACK)),
+                literal(TaggedValue::Number(2.)),
+                literal(TaggedValue::StrokeAlign(StrokeAlign::Center)),
+                literal(TaggedValue::StrokeCap(StrokeCap::Butt)),
+                literal(TaggedValue::StrokeJoin(StrokeJoin::Miter)),
+                literal(TaggedValue::Number(4.)),
+                literal(TaggedValue::DashPattern(Vec::new())),
+                literal(TaggedValue::Number(0.)),
+            ],
+        );
+    }
+
     #[test]
     fn at_gra_node_066_1_resolves_the_pinned_gradient_form_profiles() {
         use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::resolve_proto_node_type;
