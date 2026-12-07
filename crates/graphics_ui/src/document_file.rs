@@ -1349,6 +1349,8 @@ struct SavedCanvasTextPress {
 struct SavedCanvasTextStyleForm {
     size: Entity<Editor>,
     alignment: TextAlign,
+    fill_enabled: bool,
+    fill_color: Entity<Editor>,
     error: Option<SharedString>,
 }
 
@@ -5264,10 +5266,24 @@ impl GraphiteDocumentItem {
                 editor.set_text(style.size.to_string(), window, cx);
                 editor
             });
+            let fill_color = cx.new(|cx| {
+                let mut editor = Editor::single_line(window, cx);
+                editor.set_placeholder_text("Primary working color", window, cx);
+                if let Some(color) = style.fill_color {
+                    editor.set_text(
+                        graphite_core_types::color::SRGBA8::from(color).to_css_hex(),
+                        window,
+                        cx,
+                    );
+                }
+                editor
+            });
             size.focus_handle(cx).focus(window, cx);
             canvas.text_style_form = Some(SavedCanvasTextStyleForm {
                 size,
                 alignment: style.alignment,
+                fill_enabled: style.fill_enabled,
+                fill_color,
                 error: None,
             });
         }
@@ -5297,9 +5313,31 @@ impl GraphiteDocumentItem {
         else {
             return;
         };
+        let value = form.fill_color.read(cx).text(cx);
+        let color = value.trim();
+        let fill_color = if color.is_empty() {
+            None
+        } else {
+            let Some(parsed) = graphite_core_types::misc::parse_css_color(color) else {
+                form.error = Some("Enter a valid CSS color.".into());
+                cx.notify();
+                return;
+            };
+            Some(parsed)
+        };
         match GddCanvasTextStyle::parse(&form.size.read(cx).text(cx), form.alignment) {
             Ok(style) => {
-                self.canvas_text_style = style;
+                if self.canvas_text_style.fill_color != fill_color
+                    && let Some(color) = fill_color
+                    && canvas.text_bounds_layer.is_none()
+                {
+                    self.canvas_working_colors[0] = color;
+                }
+                self.canvas_text_style = GddCanvasTextStyle {
+                    fill_enabled: form.fill_enabled,
+                    fill_color,
+                    ..style
+                };
                 canvas.text_style_form = None;
                 self.focus_handle.focus(window, cx);
             }
@@ -10631,6 +10669,43 @@ impl GraphiteDocumentItem {
                             .aria_label("New text alignment"),
                         ),
                 ),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .debug_selector(|| "GRAPHITE-GDD-CANVAS-NEW-TEXT-FILL".into())
+                            .child(
+                                Checkbox::new(
+                                    "graphite-canvas-new-text-fill",
+                                    ToggleState::from(form.fill_enabled),
+                                )
+                                .label("Fill")
+                                .on_click(cx.listener(
+                                    move |item, checked: &ToggleState, _, cx| {
+                                        if let Some(form) = item
+                                            .scene_canvas
+                                            .as_mut()
+                                            .and_then(|canvas| canvas.text_style_form.as_mut())
+                                            .filter(|form| form.size.entity_id() == input)
+                                        {
+                                            form.fill_enabled = checked.selected();
+                                            cx.notify();
+                                        }
+                                    },
+                                )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("graphite-canvas-new-text-fill-color")
+                            .min_w_0()
+                            .flex_1()
+                            .aria_label("New text fill color")
+                            .debug_selector(|| "GRAPHITE-GDD-CANVAS-NEW-TEXT-FILL-COLOR".into())
+                            .child(form.fill_color.clone()),
+                    ),
             )
             .child(
                 div()
@@ -16341,7 +16416,7 @@ canvas.resize_armed = !canvas.resize_armed;
                 .scene_canvas
                 .as_ref()
                 .and_then(|canvas| canvas.text_style_form.as_ref())
-                .is_some_and(|form| editor_focused(&form.size))
+                .is_some_and(|form| editor_focused(&form.size) || editor_focused(&form.fill_color))
             || self
                 .scene_canvas
                 .as_ref()
@@ -41285,6 +41360,7 @@ pub(crate) mod tests {
         EditExisting,
         ResizeFrame,
         StyleOptions,
+        FillOptions,
     }
 
     #[gpui::test]
@@ -41293,6 +41369,14 @@ pub(crate) mod tests {
         cx: &mut TestAppContext,
     ) {
         verify_canvas_text_fixture(cx, CanvasTextFixtureOperation::StyleOptions).await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_text_008_2_workspace_places_text_with_source_fill_options(
+        cx: &mut TestAppContext,
+    ) {
+        verify_canvas_text_fixture(cx, CanvasTextFixtureOperation::FillOptions).await;
     }
 
     pub(crate) async fn verify_create_canvas_text(cx: &mut TestAppContext, edit_existing: bool) {
@@ -41574,6 +41658,14 @@ pub(crate) mod tests {
             (24., TextAlign::AlignLeft)
         };
 
+        if matches!(operation, CanvasTextFixtureOperation::FillOptions) {
+            let previous = snapshot(window);
+            click(window, "GRAPHITE-GDD-CANVAS-NEW-TEXT-OPTIONS");
+            click(window, "GRAPHITE-GDD-CANVAS-NEW-TEXT-FILL-COLOR");
+            window.simulate_input("#ff0000");
+            click(window, "GRAPHITE-GDD-CANVAS-TEXT-OPTIONS-APPLY");
+            assert!(Arc::ptr_eq(&snapshot(window), &previous));
+        }
         let frame_origin = DVec2::new(92., 66.);
         let frame_extent = if matches!(operation, CanvasTextFixtureOperation::StyleOptions) {
             DVec2::new(120., 88.)
@@ -41609,6 +41701,88 @@ pub(crate) mod tests {
         paint(window);
         let redone = snapshot(window).graph_nodes().await.expect("one Redo");
         assert_eq!(text_snapshot(&redone, body), frame_text);
+
+        let mut additional_text = Vec::new();
+        if matches!(operation, CanvasTextFixtureOperation::FillOptions) {
+            use graphite_document_graph_storage::NodeMetadataSource;
+            use graphite_editor::messages::{
+                portfolio::document::utility_types::network_interface::storage_metadata::StorageMetadataView,
+                tool::common_functionality::graph_modification_utils::{
+                    get_fill_color, get_text_id,
+                },
+            };
+            let fill_of = |window: &gpui::VisualTestContext, generator| {
+                item.read_with(window, |item, _| {
+                    let source = item
+                        .scene_canvas
+                        .as_ref()
+                        .and_then(|canvas| canvas.snapping_document.as_ref())
+                        .expect("rendered Text Canvas");
+                    let storage = StorageMetadataView::new(&source.network_interface);
+                    let layer = source
+                        .metadata()
+                        .all_layers()
+                        .find(|layer| {
+                            get_text_id(*layer, &source.network_interface)
+                                .and_then(|node| storage.storage_node_id(&[], node))
+                                == Some(generator)
+                        })
+                        .expect("editable Text layer");
+                    get_fill_color(layer, &source.network_interface)
+                })
+            };
+            let red = graphite_core_types::Color::RED;
+            assert_eq!(fill_of(window, frame_text.0), Some(red));
+            assert_eq!(
+                fill_of(window, point_text.0),
+                Some(graphite_core_types::Color::BLACK)
+            );
+            for (label, position, enabled) in [
+                ("No fill", DVec2::new(22., 122.), false),
+                ("Red restored", DVec2::new(166., 121.), true),
+            ] {
+                let before = snapshot(window);
+                click(window, "GRAPHITE-GDD-CANVAS-NEW-TEXT-OPTIONS");
+                click(window, "GRAPHITE-GDD-CANVAS-NEW-TEXT-FILL");
+                click(window, "GRAPHITE-GDD-CANVAS-TEXT-OPTIONS-APPLY");
+                assert!(Arc::ptr_eq(&snapshot(window), &before));
+                place(window, position, position);
+                window.simulate_input(label);
+                paint(window);
+                click(window, "GRAPHITE-GDD-CANVAS-TEXT-APPLY");
+                let graph = snapshot(window)
+                    .graph_nodes()
+                    .await
+                    .expect("new editable Text");
+                let text = text_snapshot(&graph, label);
+                assert!(
+                    matches!(&text.2, GddArtworkFont::Resource { authored: Some(font), embedded: true, .. }
+                    if font.font_family == "Lato" && font.font_style == "Regular (400)")
+                );
+                assert_eq!(text_snapshot(&graph, title), point_text);
+                assert_eq!(text_snapshot(&graph, body), frame_text);
+                assert_eq!(fill_of(window, text.0), enabled.then_some(red));
+                window.dispatch_action(editor::actions::Undo);
+                window.run_until_parked();
+                paint(window);
+                let undone = snapshot(window)
+                    .graph_nodes()
+                    .await
+                    .expect("one Undo of new Text");
+                assert!(undone.iter().all(|node| node.artwork_text() != Some(label)));
+                assert_eq!(text_snapshot(&undone, body), frame_text);
+                window.dispatch_action(editor::actions::Redo);
+                window.run_until_parked();
+                paint(window);
+                let redone = snapshot(window)
+                    .graph_nodes()
+                    .await
+                    .expect("one Redo of new Text");
+                assert_eq!(text_snapshot(&redone, label), text);
+                assert_eq!(fill_of(window, text.0), enabled.then_some(red));
+                additional_text.push((label, text));
+            }
+        }
 
         let mut title = title;
         if matches!(operation, CanvasTextFixtureOperation::EditExisting) {
@@ -41878,6 +42052,9 @@ pub(crate) mod tests {
             .await
             .expect("editable folder");
         let graph = reopened.graph_nodes().await.expect("reopened Text graph");
+        for (label, expected) in additional_text {
+            assert_eq!(text_snapshot(&graph, label), expected);
+        }
         assert_eq!(text_snapshot(&graph, title), point_text);
         assert_eq!(text_snapshot(&graph, body), frame_text);
         let rendered = reopened

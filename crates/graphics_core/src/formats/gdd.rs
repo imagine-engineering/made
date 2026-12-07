@@ -1500,6 +1500,8 @@ impl GddCanvasTextDraft {
 pub struct GddCanvasTextStyle {
     pub size: f64,
     pub alignment: TextAlign,
+    pub fill_enabled: bool,
+    pub fill_color: Option<Color>,
 }
 
 impl Default for GddCanvasTextStyle {
@@ -1507,6 +1509,8 @@ impl Default for GddCanvasTextStyle {
         Self {
             size: 24.,
             alignment: TextAlign::default(),
+            fill_enabled: true,
+            fill_color: None,
         }
     }
 }
@@ -1520,7 +1524,11 @@ impl GddCanvasTextStyle {
                     .clamp(1., (1_u64 << f64::MANTISSA_DIGITS) as f64)
             })
             .ok_or(GddArchiveError::InvalidArtworkFontSize)?;
-        Ok(Self { size, alignment })
+        Ok(Self {
+            size,
+            alignment,
+            ..Self::default()
+        })
     }
 }
 
@@ -12225,6 +12233,24 @@ impl InspectedGddV1 {
         ] {
             send(start, TextToolMessage::UpdateOptions { options })?;
         }
+        if let Some(color) = style.fill_color {
+            send(
+                start,
+                TextToolMessage::UpdateOptions {
+                    options: TextOptionsUpdate::FillColor(
+                        graphite_std::vector::style::FillChoice::Solid(color),
+                    ),
+                },
+            )?;
+        }
+        if !style.fill_enabled {
+            send(
+                start,
+                TextToolMessage::UpdateOptions {
+                    options: TextOptionsUpdate::FillEnabled(false),
+                },
+            )?;
+        }
         send(start, TextToolMessage::DragStart)?;
         if start.position != end.position {
             send(
@@ -12309,6 +12335,10 @@ impl InspectedGddV1 {
             || !text.is_empty()
             || typesetting.font_size != style.size
             || typesetting.align != style.alignment
+            || color
+                != style
+                    .fill_enabled
+                    .then_some(style.fill_color.unwrap_or(colors[0]))
             || !transform.is_finite()
             || !transform.inverse().is_finite()
         {
