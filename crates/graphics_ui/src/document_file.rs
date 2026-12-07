@@ -8365,6 +8365,8 @@ impl GraphiteDocumentItem {
             document,
             &artwork,
             &tool.selected,
+            &[],
+            false,
             GddCanvasPathDeleteMode::Break,
         );
         self.stage_scene_path_selection_edit(
@@ -8458,20 +8460,37 @@ impl GraphiteDocumentItem {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(tool) = self
-            .scene_canvas
+        let Some(canvas) = self.scene_canvas.as_ref() else {
+            return false;
+        };
+        let Some(tool) = canvas
+            .path_tool
             .as_ref()
-            .and_then(|canvas| canvas.path_tool.as_ref())
-            .filter(|tool| {
-                tool.drag.is_none() && tool.selection_press.is_none() && !tool.selected.is_empty()
-            })
+            .filter(|tool| tool.drag.is_none() && tool.selection_press.is_none())
         else {
             return false;
         };
+        let repairing = mode == GddCanvasPathDeleteMode::Repair;
+        let segments = if repairing {
+            tool.selected_segments.as_slice()
+        } else {
+            &[]
+        };
+        if tool.selected.is_empty() && segments.is_empty() {
+            return false;
+        };
+        let segments_only = repairing && !canvas.path_editing_mode.points();
         let Some((archive, document, artwork)) = self.scene_path_context(cx) else {
             return false;
         };
-        let edit = archive.prepare_canvas_path_delete(document, &artwork, &tool.selected, mode);
+        let edit = archive.prepare_canvas_path_delete(
+            document,
+            &artwork,
+            &tool.selected,
+            segments,
+            segments_only,
+            mode,
+        );
         let model = self.model.read(cx);
         let Some(archive) = model.gdd_contents().cloned() else {
             return false;
@@ -8559,7 +8578,9 @@ impl GraphiteDocumentItem {
             return false;
         };
         let Some(tool) = canvas.path_tool.as_ref().filter(|tool| {
-            tool.drag.is_none() && tool.selection_press.is_none() && !tool.selected.is_empty()
+            tool.drag.is_none()
+                && tool.selection_press.is_none()
+                && (!tool.selected.is_empty() || !tool.selected_segments.is_empty())
         }) else {
             return false;
         };
@@ -8571,7 +8592,7 @@ impl GraphiteDocumentItem {
             document,
             &artwork,
             &tool.selected,
-            &[],
+            &tool.selected_segments,
             GddCanvasPathTransformStart {
                 operation,
                 pivot: tool.pivot,
@@ -9242,7 +9263,9 @@ impl GraphiteDocumentItem {
             .as_ref()
             .and_then(|canvas| canvas.path_tool.as_ref())
             .filter(|tool| {
-                tool.drag.is_none() && tool.selection_press.is_none() && !tool.selected.is_empty()
+                tool.drag.is_none()
+                    && tool.selection_press.is_none()
+                    && (!tool.selected.is_empty() || !tool.selected_segments.is_empty())
             })
         else {
             return false;
@@ -9250,7 +9273,13 @@ impl GraphiteDocumentItem {
         let Some((archive, document, artwork)) = self.scene_path_context(cx) else {
             return false;
         };
-        let edit = archive.prepare_canvas_path_nudge(document, &artwork, &tool.selected, delta);
+        let edit = archive.prepare_canvas_path_nudge(
+            document,
+            &artwork,
+            &tool.selected,
+            &tool.selected_segments,
+            delta,
+        );
         let model = self.model.read(cx);
         let Some(archive) = model.gdd_contents().cloned() else {
             return false;
@@ -42425,6 +42454,11 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn at_gra_path_013_2_workspace_deletes_a_selected_segment(cx: &mut TestAppContext) {
+        check_native_path_topology_edit(cx, NativePathTopologyTest::DeleteSegment).await;
+    }
+
+    #[gpui::test]
     async fn at_gra_path_014_2_workspace_deletes_a_point_and_breaks_the_contour(
         cx: &mut TestAppContext,
     ) {
@@ -42435,7 +42469,14 @@ pub(crate) mod tests {
     async fn at_gra_path_015_2_workspace_nudges_selected_anchors_in_document_axes(
         cx: &mut TestAppContext,
     ) {
-        check_native_path_topology_edit(cx, NativePathTopologyTest::Nudge).await;
+        check_native_path_topology_edit(cx, NativePathTopologyTest::Nudge { use_segment: false })
+            .await;
+    }
+
+    #[gpui::test]
+    async fn at_gra_path_015_2_workspace_nudges_a_selected_segment(cx: &mut TestAppContext) {
+        check_native_path_topology_edit(cx, NativePathTopologyTest::Nudge { use_segment: true })
+            .await;
     }
 
     #[gpui::test]
@@ -42458,6 +42499,23 @@ pub(crate) mod tests {
             NativePathTopologyTest::Transform {
                 reference: ReferencePoint::None,
                 cancel_on_tool_switch: false,
+                use_segment: false,
+            },
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_path_018_2_workspace_previews_and_commits_selected_segment_transforms(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_path_topology_edit(
+            cx,
+            NativePathTopologyTest::Transform {
+                reference: ReferencePoint::None,
+                cancel_on_tool_switch: false,
+                use_segment: true,
             },
         )
         .await;
@@ -42473,6 +42531,7 @@ pub(crate) mod tests {
             NativePathTopologyTest::Transform {
                 reference: ReferencePoint::TopLeft,
                 cancel_on_tool_switch: false,
+                use_segment: false,
             },
         )
         .await;
@@ -42488,6 +42547,7 @@ pub(crate) mod tests {
             NativePathTopologyTest::Transform {
                 reference: ReferencePoint::None,
                 cancel_on_tool_switch: true,
+                use_segment: false,
             },
         )
         .await;
@@ -48533,13 +48593,17 @@ pub(crate) mod tests {
         Transform {
             reference: ReferencePoint,
             cancel_on_tool_switch: bool,
+            use_segment: bool,
         },
         Coordinate(XY),
-        Nudge,
+        Nudge {
+            use_segment: bool,
+        },
         Break,
         Close,
         Connect,
         Delete,
+        DeleteSegment,
         DeleteAndBreak,
     }
 
@@ -48634,6 +48698,49 @@ pub(crate) mod tests {
         let choose_point = |window: &mut gpui::VisualTestContext, id| {
             let point = anchor_position(window, id);
             pick(window, point);
+        };
+        let select_segment = |window: &mut gpui::VisualTestContext| {
+            use graphite_document_graph_storage::NodeMetadataSource;
+        use graphite_editor::messages::portfolio::document::{
+                utility_types::network_interface::storage_metadata::StorageMetadataView,
+            };
+        use graphite_std::{vector::misc::point_to_dvec2, vector_types::kurbo::ParamCurve};
+
+            click(window, "GRAPHITE-GDD-PATH-MODE-SEGMENT");
+            let (id, location, endpoints) = item.read_with(window, |item, cx| {
+                let (_, document, artwork) = item.scene_path_context(cx).expect("saved Path");
+                let source = selected_f_path_vector(document, &artwork);
+                let (id, curve, start, end) = source.segment_iter().next().expect("first cubic");
+                let interface = &document.network_interface;
+                let storage = StorageMetadataView::new(interface);
+                let layer = document
+                    .metadata()
+                    .all_layers()
+                    .find(|layer| {
+                        storage.storage_node_id(&[], layer.to_node()).as_ref()
+                            == artwork.layer_path().last()
+                    })
+                    .expect("selected Path layer");
+                let transform = document
+                    .metadata()
+                    .transform_to_viewport_if_feeds(layer, interface);
+                (
+                    id,
+                    transform.transform_point2(point_to_dvec2(curve.eval(0.5))),
+                    [start, end],
+                )
+            });
+            pick(window, location);
+            item.read_with(window, |item, _| {
+                let path = item
+                    .scene_canvas
+                    .as_ref()
+                    .and_then(|canvas| canvas.path_tool.as_ref())
+                    .expect("Path tool");
+                assert!(path.selected.is_empty());
+                assert_eq!(path.selected_segments, [id]);
+            });
+            (id, endpoints)
         };
         let before = if matches!(edit, NativePathTopologyTest::Slide) {
             choose_point(window, *joining);
@@ -48997,7 +49104,7 @@ pub(crate) mod tests {
         }
         let edit_count = match edit {
             NativePathTopologyTest::Transform { .. } => 3,
-            NativePathTopologyTest::Nudge | NativePathTopologyTest::CutAndPaste => 2,
+            NativePathTopologyTest::Nudge { .. } | NativePathTopologyTest::CutAndPaste => 2,
             _ => 1,
         };
         let mut after_cut = None;
@@ -49377,20 +49484,25 @@ pub(crate) mod tests {
                 );
             });
             pasted
-        } else if matches!(edit, NativePathTopologyTest::Nudge) {
+        } else if let NativePathTopologyTest::Nudge { use_segment } = edit {
             use graphite_editor::consts::{BIG_NUDGE_AMOUNT, NUDGE_AMOUNT};
 
-            choose_point(window, *endpoint);
-            let position = anchor_position(window, *joining);
-            click_graph_point(
-                window,
-                pane.origin + gpui::point(px(position.x as f32), px(position.y as f32)),
-                gpui::MouseButton::Left,
-                gpui::Modifiers {
-                    shift: true,
-                    ..Default::default()
-                },
-            );
+            let moved_anchors = if use_segment {
+                select_segment(window).1
+            } else {
+                choose_point(window, *endpoint);
+                let position = anchor_position(window, *joining);
+                click_graph_point(
+                    window,
+                    pane.origin + gpui::point(px(position.x as f32), px(position.y as f32)),
+                    gpui::MouseButton::Left,
+                    gpui::Modifiers {
+                        shift: true,
+                        ..Default::default()
+                    },
+                );
+                [*endpoint, *joining]
+            };
             window.simulate_keystrokes("right");
             window.run_until_parked();
             paint(window);
@@ -49431,7 +49543,7 @@ pub(crate) mod tests {
                     .point_domain
                     .position_from_id(id)
                     .expect("existing anchor");
-                if [*endpoint, *joining].contains(&id) {
+                if moved_anchors.contains(&id) {
                     assert!(edited.abs_diff_eq(original + expected_delta, 1e-8));
                 } else {
                     assert_eq!(edited, original);
@@ -49546,6 +49658,7 @@ pub(crate) mod tests {
         } else if let NativePathTopologyTest::Transform {
             reference,
             cancel_on_tool_switch,
+            use_segment,
         } = edit
         {
             let pivot_control = "GRAPHITE-GDD-PATH-PIVOT";
@@ -49554,6 +49667,10 @@ pub(crate) mod tests {
                 pane.origin + gpui::point(px(position.x as f32), px(position.y as f32))
             };
             let select_anchors = |window: &mut gpui::VisualTestContext| {
+                if use_segment {
+                    select_segment(window);
+                    return anchor_position(window, *joining);
+                }
                 choose_point(window, *endpoint);
                 assert!(window.debug_bounds(pivot_control).is_none());
                 let second = anchor_position(window, *joining);
@@ -50055,6 +50172,45 @@ pub(crate) mod tests {
                 1
             );
             connected
+        } else if matches!(edit, NativePathTopologyTest::DeleteSegment) {
+            let (selected, endpoints) = select_segment(window);
+            let terminal = endpoints
+                .into_iter()
+                .find(|&point| before.connected_count(point) == 1)
+                .expect("terminal segment endpoint");
+            let attached = endpoints
+                .into_iter()
+                .find(|&point| point != terminal)
+                .expect("attached segment endpoint");
+            assert_eq!(before.connected_count(attached), 2);
+            window.simulate_keystrokes("backspace");
+            window.run_until_parked();
+            paint(window);
+            let deleted = saved_vector(window);
+            assert_eq!(
+                deleted.point_domain.ids().len() + 1,
+                before.point_domain.ids().len()
+            );
+            assert_eq!(
+                deleted.segment_domain.ids().len() + 1,
+                before.segment_domain.ids().len()
+            );
+            assert!(deleted.point_domain.position_from_id(terminal).is_none());
+            assert!(deleted.segment_points_from_id(selected).is_none());
+            for (id, position) in before.point_domain.iter() {
+                if id != terminal {
+                    assert_eq!(deleted.point_domain.position_from_id(id), Some(position));
+                }
+            }
+            for (id, geometry, start, end) in before.segment_iter() {
+                if id != selected {
+                    assert_eq!(
+                        deleted.segment_points_from_id(id),
+                        Some((start, end, geometry))
+                    );
+                }
+            }
+            deleted
         } else if matches!(
             edit,
             NativePathTopologyTest::Delete | NativePathTopologyTest::DeleteAndBreak

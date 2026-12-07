@@ -4679,6 +4679,8 @@ enum CanvasPathChange {
     },
     Delete {
         points: Vec<ManipulatorPointId>,
+        segments: Vec<SegmentId>,
+        segments_only: bool,
         mode: GddCanvasPathDeleteMode,
     },
     Break {
@@ -4753,8 +4755,19 @@ impl GddCanvasPathEdit {
             {
                 return Err(GddArchiveError::UnsupportedCanvasPathConnection);
             }
-            CanvasPathChange::Delete { points, mode }
-                if !path_deletion_preserves_vector(&before, &after, points, *mode) =>
+            CanvasPathChange::Delete {
+                points,
+                segments,
+                segments_only,
+                mode,
+            } if !path_deletion_preserves_vector(
+                &before,
+                &after,
+                points,
+                segments,
+                *segments_only,
+                *mode,
+            ) =>
             {
                 return Err(GddArchiveError::UnsupportedCanvasPathDelete);
             }
@@ -12972,6 +12985,7 @@ impl InspectedGddV1 {
         document: &DocumentMessageHandler,
         selection: &GddCanvasArtworkHit,
         points: &[ManipulatorPointId],
+        segments: &[SegmentId],
         delta: DVec2,
     ) -> Result<GddCanvasPathEdit, GddArchiveError> {
         if !delta.is_finite() {
@@ -12987,7 +13001,7 @@ impl InspectedGddV1 {
         let current = interface
             .compute_modified_vector(layer)
             .ok_or(GddArchiveError::UnsupportedCanvasPathNudge)?;
-        if points.is_empty()
+        if (points.is_empty() && segments.is_empty())
             || points
                 .iter()
                 .any(|point| point.get_position(&current).is_none())
@@ -13001,10 +13015,16 @@ impl InspectedGddV1 {
         if !local_delta.is_finite() {
             return Err(GddArchiveError::InvalidPathAnchorGeometry);
         }
-        let anchors = points
+        let mut anchors = points
             .iter()
             .filter_map(|point| point.as_anchor())
             .collect::<BTreeSet<_>>();
+        for &segment in segments {
+            let (start, end, _) = current
+                .segment_points_from_id(segment)
+                .ok_or(GddArchiveError::UnsupportedCanvasPathNudge)?;
+            anchors.extend([start, end]);
+        }
         let source_vector = metadata
             .vector_modify
             .get(&path)
@@ -13016,6 +13036,13 @@ impl InspectedGddV1 {
         shape.set_selected_layers(vec![layer]);
         for &point in points {
             shape.select_point_by_layer_and_id(point, layer);
+        }
+        let selected = shape
+            .selected_shape_state
+            .get_mut(&layer)
+            .ok_or(GddArchiveError::UnsupportedCanvasPathNudge)?;
+        for &segment in segments {
+            selected.select_segment(segment);
         }
         let mut responses = VecDeque::new();
         shape.move_selected_points_and_segments(
@@ -13079,6 +13106,8 @@ impl InspectedGddV1 {
         document: &DocumentMessageHandler,
         selection: &GddCanvasArtworkHit,
         points: &[ManipulatorPointId],
+        segments: &[SegmentId],
+        segments_only: bool,
         mode: GddCanvasPathDeleteMode,
     ) -> Result<GddCanvasPathEdit, GddArchiveError> {
         let (layer, path) = self
@@ -13088,7 +13117,11 @@ impl InspectedGddV1 {
         let current = interface
             .compute_modified_vector(layer)
             .ok_or(GddArchiveError::UnsupportedCanvasPathDelete)?;
-        if points.is_empty()
+        if (points.is_empty() && segments.is_empty())
+            || (mode == GddCanvasPathDeleteMode::Break && (!segments.is_empty() || segments_only))
+            || segments
+                .iter()
+                .any(|&segment| current.segment_points_from_id(segment).is_none())
             || points
                 .iter()
                 .any(|point| point.get_position(&current).is_none())
@@ -13108,10 +13141,22 @@ impl InspectedGddV1 {
         for &point in points {
             shape.select_point_by_layer_and_id(point, layer);
         }
+        let selection = shape
+            .selected_shape_state
+            .get_mut(&layer)
+            .ok_or(GddArchiveError::UnsupportedCanvasPathDelete)?;
+        for &segment in segments {
+            selection.select_segment(segment);
+        }
         let mut responses = VecDeque::new();
         match mode {
             GddCanvasPathDeleteMode::Repair => {
-                shape.delete_selected_points(document, &mut responses, true)
+                let started = shape.delete_selected_segments(document, &mut responses, true);
+                if segments_only {
+                    shape.delete_hanging_selected_anchors(document, &mut responses, !started);
+                } else {
+                    shape.delete_selected_points(document, &mut responses, !started);
+                }
             }
             GddCanvasPathDeleteMode::Break => {
                 if !shape.delete_point_and_break_path(document, &mut responses) {
@@ -13164,6 +13209,8 @@ impl InspectedGddV1 {
             source_vector: source_vector.clone(),
             change: CanvasPathChange::Delete {
                 points: points.to_vec(),
+                segments: segments.to_vec(),
+                segments_only,
                 mode,
             },
             changes: CanvasPathChanges::Operations(modifications),
@@ -24597,15 +24644,34 @@ fn path_deletion_preserves_vector(
     before: &Vector,
     after: &Vector,
     points: &[ManipulatorPointId],
+    segments: &[SegmentId],
+    segments_only: bool,
     mode: GddCanvasPathDeleteMode,
 ) -> bool {
-    let removed = points
+    let selected_segments = segments.iter().copied().collect::<BTreeSet<_>>();
+    let mut removed = points
         .iter()
         .filter_map(|point| match mode {
             GddCanvasPathDeleteMode::Repair => point.as_anchor(),
             GddCanvasPathDeleteMode::Break => point.get_anchor(before),
         })
+        .filter(|anchor| {
+            !segments_only
+                || before
+                    .all_connected(*anchor)
+                    .all(|handle| selected_segments.contains(&handle.segment))
+        })
         .collect::<BTreeSet<_>>();
+    for &segment in segments {
+        let Some((start, end, _)) = before.segment_points_from_id(segment) else {
+            return false;
+        };
+        removed.extend(
+            [start, end]
+                .into_iter()
+                .filter(|&point| before.connected_count(point) == 1),
+        );
+    }
     let retained_points = before
         .point_domain
         .ids()
@@ -24637,11 +24703,17 @@ fn path_deletion_preserves_vector(
         .map(|handle| handle.segment)
         .collect::<BTreeSet<_>>();
     old_segments.iter().all(|(id, (start, end, geometry))| {
+        if selected_segments.contains(id) {
+            return !new_segments.contains_key(id);
+        }
         let affected = removed.contains(start) || removed.contains(end);
         if affected {
             return mode == GddCanvasPathDeleteMode::Repair || !new_segments.contains_key(id);
         }
-        if mode == GddCanvasPathDeleteMode::Repair && selected_handles.contains(id) {
+        if mode == GddCanvasPathDeleteMode::Repair
+            && !segments_only
+            && selected_handles.contains(id)
+        {
             return new_segments
                 .get(id)
                 .is_some_and(|(first, last, _)| first == start && last == end);
@@ -24649,6 +24721,7 @@ fn path_deletion_preserves_vector(
         new_segments.get(id) == Some(&(*start, *end, *geometry))
     }) && points.iter().all(|point| {
         if mode == GddCanvasPathDeleteMode::Repair
+            && !segments_only
             && let Some(handle) = point.as_handle()
             && new_segments.contains_key(&handle.segment)
             && old_segments
