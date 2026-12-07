@@ -2248,6 +2248,19 @@ enum ArtworkCatalogSelection {
     Ready(GddCatalogArtworkFont),
 }
 
+#[derive(Clone, Copy)]
+struct GraphOpacityDrag {
+    initial_pointer: gpui::Pixels,
+    pointer_offset: gpui::Pixels,
+    started_on_marker: bool,
+    percent: f64,
+}
+
+fn opacity_track_percent(bounds: gpui::Bounds<gpui::Pixels>, pointer: gpui::Pixels) -> f64 {
+    let fraction = (pointer - bounds.left()) / bounds.size.width;
+    f64::from(fraction.clamp(0., 1.)) * 100.
+}
+
 struct NodeCopyForm {
     snapshot: Arc<InspectedGddV1>,
     revision: Arc<()>,
@@ -2273,6 +2286,8 @@ struct NodeCopyForm {
     empty_image_transform: [Entity<Editor>; 3],
     raster_adjustment_values: BTreeMap<usize, Entity<Editor>>,
     layer_opacity: [Entity<Editor>; 2],
+    opacity_tracks: [Rc<Cell<Option<GraphOpacityDrag>>>; 2],
+    opacity_track_focus: [FocusHandle; 2],
     output_preview: NodeOutputPreview,
     document_run: NodeOutputPreview,
     document_run_evaluator: Option<Arc<GddNumericGraphEvaluator>>,
@@ -2339,6 +2354,8 @@ impl NodeCopyForm {
                 cx.new(|cx| Editor::single_line(window, cx))
             }),
             raster_adjustment_values: BTreeMap::new(),
+            opacity_tracks: std::array::from_fn(|_| Rc::new(Cell::new(None))),
+            opacity_track_focus: std::array::from_fn(|_| cx.focus_handle()),
             layer_opacity: std::array::from_fn(|_| {
                 cx.new(|cx| {
                     let mut editor = Editor::single_line(window, cx);
@@ -2586,6 +2603,9 @@ impl NodeCopyForm {
     }
 
     fn refresh_layer_opacity(&self, window: &mut Window, cx: &mut App) {
+        for drag in &self.opacity_tracks {
+            drag.set(None);
+        }
         let values = self
             .selected_node()
             .and_then(GddGraphNode::graph_opacity)
@@ -13600,6 +13620,173 @@ canvas.resize_armed = !canvas.resize_armed;
         }
     }
 
+    fn render_graph_opacity_track(
+        &self,
+        node: &GddGraphNode,
+        kind: GddLayerOpacityKind,
+        label: &'static str,
+        percent: f64,
+        form: &NodeCopyForm,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let (drag, focus) = match kind {
+            GddLayerOpacityKind::Overall => (&form.opacity_tracks[0], &form.opacity_track_focus[0]),
+            GddLayerOpacityKind::Fill => (&form.opacity_tracks[1], &form.opacity_track_focus[1]),
+        };
+        let bounds = Rc::new(Cell::new(None::<gpui::Bounds<Pixels>>));
+        let drag_preview = drag.get().map_or(percent, |drag| drag.percent);
+        let theme = cx.theme().colors();
+        let background = theme.border;
+        let foreground = theme.text;
+        let prepaint = bounds.clone();
+        let begin_bounds = bounds.clone();
+        let begin_focus = focus.clone();
+        let begin = drag.clone();
+        let motion = drag.clone();
+        let motion_bounds = bounds.clone();
+        let finish = drag.clone();
+        let finish_bounds = bounds;
+        let clear = drag.clone();
+        let node = node.clone();
+        let revision = form.revision.clone();
+        let selector = format!("GRAPHITE-GDD-NODE-{label}-SLIDER");
+        let apply = Rc::new(
+            move |item: &mut Self, value, window: &mut Window, cx: &mut Context<Self>| {
+                let current = matches!(&item.node_copy, NodeCopyPanel::Ready(form)
+                if Arc::ptr_eq(&form.revision, &revision)
+                && form.selected_node().is_some_and(|selected| selected.storage_id() == node.storage_id()));
+                if current && value != percent && item.model.read(cx).working.is_some() {
+                    item.apply_graph_edit(
+                        GraphiteCopy::EditNode {
+                            node: Box::new(node.clone()),
+                            change: NodeCopyChange::GraphOpacity(
+                                kind,
+                                GddGraphOpacityChange::Percent(value),
+                            ),
+                        },
+                        window,
+                        cx,
+                    );
+                }
+            },
+        );
+        let apply_mouse = apply.clone();
+
+        div()
+            .id((
+                gpui::ElementId::Name("graphite-opacity-track".into()),
+                label,
+            ))
+            .debug_selector(move || selector.clone())
+            .track_focus(focus)
+            .tab_index(0)
+            .role(gpui::Role::Slider)
+            .aria_label(format!("{label} range"))
+            .aria_numeric_value(drag_preview)
+            .aria_min_numeric_value(0.)
+            .aria_max_numeric_value(100.)
+            .w_24()
+            .h_5()
+            .child(
+                gpui::canvas(
+                    move |bounds, _, _| prepaint.set(Some(bounds)),
+                    move |bounds, (), window, _| {
+                        let middle = bounds.center().y;
+                        let track = gpui::Bounds::new(
+                            gpui::point(bounds.left(), middle - px(1.)),
+                            gpui::size(bounds.size.width, px(2.)),
+                        );
+                        let marker_x =
+                            bounds.left() + bounds.size.width * (drag_preview as f32 / 100.);
+                        let marker = gpui::Bounds::new(
+                            gpui::point(marker_x - px(3.), middle - px(6.)),
+                            gpui::size(px(6.), px(12.)),
+                        );
+                        window.paint_quad(gpui::fill(track, background));
+                        window.paint_quad(gpui::fill(marker, foreground));
+                    },
+                )
+                .size_full(),
+            )
+            .on_mouse_down(gpui::MouseButton::Left, move |event, window, cx| {
+                let Some(bounds) = begin_bounds.get() else {
+                    return;
+                };
+                begin_focus.focus(window, cx);
+                let marker = bounds.left() + bounds.size.width * (percent as f32 / 100.);
+                let started_on_marker =
+                    event.position.x >= marker - px(6.) && event.position.x <= marker + px(6.);
+                let pointer_offset = if started_on_marker {
+                    event.position.x - marker
+                } else {
+                    px(0.)
+                };
+                begin.set(Some(GraphOpacityDrag {
+                    initial_pointer: event.position.x,
+                    pointer_offset,
+                    started_on_marker,
+                    percent: if started_on_marker {
+                        percent
+                    } else {
+                        opacity_track_percent(bounds, event.position.x)
+                    },
+                }));
+                window.refresh();
+                cx.stop_propagation();
+            })
+            .on_mouse_move(move |event, window, _| {
+                if let (Some(mut draft), Some(bounds)) = (motion.get(), motion_bounds.get())
+                    && event.dragging()
+                {
+                    draft.percent =
+                        opacity_track_percent(bounds, event.position.x - draft.pointer_offset);
+                    motion.set(Some(draft));
+                    window.refresh();
+                }
+            })
+            .capture_any_mouse_up(cx.listener(
+                move |item, event: &gpui::MouseUpEvent, window, cx| {
+                    if event.button != gpui::MouseButton::Left {
+                        return;
+                    }
+                    let (Some(draft), Some(bounds)) = (finish.take(), finish_bounds.get()) else {
+                        return;
+                    };
+                    window.refresh();
+                    cx.stop_propagation();
+                    let unchanged_pointer =
+                        (event.position.x - draft.initial_pointer).abs() <= px(1.);
+                    let value = if draft.started_on_marker && unchanged_pointer {
+                        if event.click_count < 2 {
+                            return;
+                        }
+                        100.
+                    } else {
+                        opacity_track_percent(bounds, event.position.x - draft.pointer_offset)
+                    };
+                    apply_mouse(item, value, window, cx);
+                },
+            ))
+            .on_key_down(
+                cx.listener(move |item, event: &gpui::KeyDownEvent, window, cx| {
+                    let value = match event.keystroke.key.as_str() {
+                        "escape" if clear.take().is_some() => {
+                            window.refresh();
+                            cx.stop_propagation();
+                            return;
+                        }
+                        "left" | "down" => percent - 1.,
+                        "right" | "up" => percent + 1.,
+                        "home" => 0.,
+                        "end" => 100.,
+                        _ => return,
+                    };
+                    cx.stop_propagation();
+                    apply(item, value.clamp(0., 100.), window, cx);
+                }),
+            )
+    }
+
     fn render_graph_opacity(
         &self,
         node: &GddGraphNode,
@@ -13667,7 +13854,15 @@ canvas.resize_armed = !canvas.resize_armed;
                     .when_else(
                         input.enabled && working && !busy,
                         |row| {
-                            row.child(
+                            row.child(self.render_graph_opacity_track(
+                                node,
+                                kind,
+                                label,
+                                input.percent,
+                                form,
+                                cx,
+                            ))
+                            .child(
                                 div()
                                     .id(("graphite-node-opacity-percent", row_index))
                                     .aria_label(format!("{label} percentage"))
@@ -30449,6 +30644,72 @@ pub(crate) mod tests {
         click(window, "GRAPHITE-GDD-REDO");
         assert_eq!(settings(window), disabled);
         click(window, "GRAPHITE-GDD-NODE-Fill-ENABLED");
+        assert_eq!(settings(window), filled);
+
+        let track_position = |window: &mut gpui::VisualTestContext, fraction| {
+            let track = window
+                .debug_bounds("GRAPHITE-GDD-NODE-Fill-SLIDER")
+                .expect("enabled fill slider");
+            gpui::point(track.left() + track.size.width * fraction, track.center().y)
+        };
+        let revision = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, cx| item.model.read(cx).revision.clone())
+        };
+        let original_revision = revision(window);
+        let start = track_position(window, 0.30);
+        let destination = track_position(window, 0.625);
+        let drag_fill = |window: &mut gpui::VisualTestContext| {
+            window.simulate_mouse_down(start, gpui::MouseButton::Left, Default::default());
+            paint(window);
+            window.simulate_mouse_move(destination, gpui::MouseButton::Left, Default::default());
+            paint(window);
+            assert_eq!(settings(window), filled);
+            assert!(Arc::ptr_eq(&revision(window), &original_revision));
+        };
+
+        drag_fill(window);
+        window.simulate_keystrokes("escape");
+        window.simulate_mouse_up(destination, gpui::MouseButton::Left, Default::default());
+        window.run_until_parked();
+        paint(window);
+        assert_eq!(settings(window), filled);
+        assert!(Arc::ptr_eq(&revision(window), &original_revision));
+
+        drag_fill(window);
+        window.simulate_mouse_up(destination, gpui::MouseButton::Left, Default::default());
+        window.run_until_parked();
+        paint(window);
+        let adjusted = settings(window);
+        assert_eq!(adjusted.overall, filled.overall);
+        assert!(adjusted.fill.enabled);
+        assert!((adjusted.fill.percent - 62.5).abs() < 0.001);
+        click(window, "GRAPHITE-GDD-UNDO");
+        assert_eq!(settings(window), filled);
+        click(window, "GRAPHITE-GDD-REDO");
+        assert_eq!(settings(window), adjusted);
+
+        let marker = track_position(window, 0.625);
+        window.simulate_event(gpui::MouseDownEvent {
+            button: gpui::MouseButton::Left,
+            position: marker,
+            modifiers: Default::default(),
+            click_count: 2,
+            first_mouse: false,
+        });
+        paint(window);
+        window.simulate_event(gpui::MouseUpEvent {
+            button: gpui::MouseButton::Left,
+            position: marker,
+            modifiers: Default::default(),
+            click_count: 2,
+        });
+        window.run_until_parked();
+        paint(window);
+        assert_eq!(settings(window).fill.percent, 100.);
+        assert_eq!(settings(window).overall, filled.overall);
+        click(window, "GRAPHITE-GDD-UNDO");
+        assert_eq!(settings(window), adjusted);
+        click(window, "GRAPHITE-GDD-UNDO");
         assert_eq!(settings(window), filled);
 
         click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
