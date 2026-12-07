@@ -82,7 +82,7 @@ use graphite_editor::{
             common_functionality::{
                 graph_modification_utils::get_fill_color,
                 pivot::PivotGizmo,
-                shape_editor::{SelectionChange, SelectionShape, ShapeState},
+                shape_editor::{ClosestSegment, SelectionChange, SelectionShape, ShapeState},
                 shapes::shape_utility::ShapeType,
                 stroke_options::StrokeOptionsUpdate,
                 transformation_cage::BoundingBoxManager,
@@ -1774,6 +1774,109 @@ impl GddCanvasPathDragGesture {
                 moved_anchors: self.moved_anchors.clone(),
             }),
         )
+    }
+}
+
+pub struct GddCanvasPathSegmentGesture {
+    drag: GddCanvasPathDragGesture,
+    target: ClosestSegment,
+    delete_pressed: bool,
+}
+
+pub struct GddCanvasPathSegmentSplit {
+    pub edit: GddCanvasPathEdit,
+    pub point: PointId,
+    pub original_segment: SegmentId,
+    pub segments: [SegmentId; 2],
+}
+
+impl GddCanvasPathSegmentGesture {
+    pub fn move_pointer(&mut self, pointer: GddCanvasPathPointer) -> Result<(), GddArchiveError> {
+        self.drag.move_pointer(pointer)
+    }
+
+    pub fn edit(&self) -> Result<Option<GddCanvasPathHandleEdit>, GddArchiveError> {
+        self.drag.edit()
+    }
+
+    pub fn finish(
+        self,
+        pointer: GddCanvasPathPointer,
+    ) -> Result<Option<GddCanvasPathHandleEdit>, GddArchiveError> {
+        self.drag.finish(pointer)
+    }
+
+    pub fn split(self) -> Result<Option<GddCanvasPathSegmentSplit>, GddArchiveError> {
+        if self.delete_pressed {
+            return Ok(None);
+        }
+        let original_segment = self.target.segment();
+        let mut responses = VecDeque::new();
+        let (point, segments) = self.target.adjusted_insert(&mut responses);
+        let GddCanvasPathDragGesture {
+            snapshot,
+            storage_id,
+            layer,
+            source_vector,
+            ..
+        } = self.drag;
+        let changes = responses
+            .into_iter()
+            .filter_map(|response| match response {
+                Message::Portfolio(PortfolioMessage::Document(
+                    DocumentMessage::GraphOperation(operation),
+                )) => Some(operation),
+                _ => None,
+            })
+            .map(|operation| match operation {
+                GraphOperationMessage::Vector {
+                    layer: owner,
+                    modification_type,
+                } if owner == layer => match modification_type {
+                    VectorModificationType::InsertPoint { id, position }
+                        if id == point && position.is_finite() =>
+                    {
+                        Ok(modification_type)
+                    }
+                    VectorModificationType::InsertSegment { id, handles, .. }
+                        if segments.contains(&id)
+                            && handles.iter().flatten().all(|handle| handle.is_finite()) =>
+                    {
+                        Ok(modification_type)
+                    }
+                    VectorModificationType::RemoveSegment { id } if id == original_segment => {
+                        Ok(modification_type)
+                    }
+                    VectorModificationType::SetG1Continuous {
+                        handles,
+                        enabled: true,
+                    } if handles
+                        .iter()
+                        .any(|handle| segments.contains(&handle.segment)) =>
+                    {
+                        Ok(modification_type)
+                    }
+                    _ => Err(GddArchiveError::UnsupportedCanvasPathInsertion),
+                },
+                _ => Err(GddArchiveError::UnsupportedCanvasPathInsertion),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Some(GddCanvasPathSegmentSplit {
+            edit: GddCanvasPathEdit {
+                snapshot,
+                storage_id,
+                source_vector,
+                change: CanvasPathChange::SplitSegment {
+                    original_segment,
+                    point,
+                    segments,
+                },
+                changes: CanvasPathChanges::Operations(changes),
+            },
+            point,
+            original_segment,
+            segments,
+        }))
     }
 }
 
@@ -4744,6 +4847,11 @@ pub enum GddCanvasPathDeleteMode {
 }
 
 enum CanvasPathChange {
+    SplitSegment {
+        original_segment: SegmentId,
+        point: PointId,
+        segments: [SegmentId; 2],
+    },
     Insert {
         points: BTreeSet<PointId>,
         segments: BTreeSet<SegmentId>,
@@ -4801,6 +4909,20 @@ impl GddCanvasPathEdit {
         let changed = changed.clone();
         let after = apply_bounded_path_modification(&changed, self.source_vector.clone())?;
         match &self.change {
+            CanvasPathChange::SplitSegment {
+                original_segment,
+                point,
+                segments,
+            } if !path_split_preserves_vector(
+                &before,
+                &after,
+                *original_segment,
+                *point,
+                *segments,
+            ) =>
+            {
+                return Err(GddArchiveError::UnsupportedCanvasPathInsertion);
+            }
             CanvasPathChange::Insert { points, segments }
                 if !path_insertion_preserves_vector(&before, &after, points, segments) =>
             {
@@ -11845,14 +11967,22 @@ impl InspectedGddV1 {
         segment: SegmentId,
         context: OverlayContext,
         pointer: GddCanvasPathPointer,
-    ) -> Result<GddCanvasPathDragGesture, GddArchiveError> {
-        if !pointer.control
-            || self.pick_canvas_path_segment(document, selection, pointer.position) != Some(segment)
-        {
+    ) -> Result<GddCanvasPathSegmentGesture, GddArchiveError> {
+        if !pointer.control || !pointer.position.is_finite() {
             return Err(GddArchiveError::UnsupportedCanvasPathHandle);
         }
-        let (_, path) = self
+        let (layer, path) = self
             .canvas_path_layer(document, selection)
+            .ok_or(GddArchiveError::UnsupportedCanvasPathHandle)?;
+        let mut shape = ShapeState::default();
+        shape.set_selected_layers(vec![layer]);
+        let target = shape
+            .upper_closest_segment(
+                &document.network_interface,
+                pointer.position,
+                graphite_editor::consts::SEGMENT_INSERTION_DISTANCE,
+            )
+            .filter(|target| target.segment() == segment)
             .ok_or(GddArchiveError::UnsupportedCanvasPathHandle)?;
         let storage_id = StorageMetadataView::new(&document.network_interface)
             .storage_node_id(&[], path)
@@ -11878,7 +12008,11 @@ impl InspectedGddV1 {
         if gesture.selection().next().is_some() {
             return Err(GddArchiveError::UnsupportedCanvasPathHandle);
         }
-        Ok(gesture)
+        Ok(GddCanvasPathSegmentGesture {
+            drag: gesture,
+            target,
+            delete_pressed: pointer.alt,
+        })
     }
 
     fn start_canvas_path_handle_drag(
@@ -24909,6 +25043,50 @@ fn valid_path_clipboard_fragment(vector: &Vector, transform: DAffine2) -> bool {
             .flatten()
             .all(|handle| segments.contains(&handle.segment))
         && crate::render::validate_vector_geometry(vector, transform, DAffine2::IDENTITY).is_ok()
+}
+
+fn path_split_preserves_vector(
+    before: &Vector,
+    after: &Vector,
+    original_segment: SegmentId,
+    point: PointId,
+    [first, second]: [SegmentId; 2],
+) -> bool {
+    let Some((start, end, _)) = before.segment_points_from_id(original_segment) else {
+        return false;
+    };
+    !before.point_domain.ids().contains(&point)
+        && !before.segment_domain.ids().contains(&first)
+        && !before.segment_domain.ids().contains(&second)
+        && first != second
+        && after.point_domain.ids().len() == before.point_domain.ids().len() + 1
+        && after.segment_domain.ids().len() == before.segment_domain.ids().len() + 1
+        && !after.segment_domain.ids().contains(&original_segment)
+        && after
+            .point_domain
+            .position_from_id(point)
+            .is_some_and(|position| position.is_finite())
+        && after
+            .segment_points_from_id(first)
+            .is_some_and(|(child_start, child_end, _)| child_start == start && child_end == point)
+        && after
+            .segment_points_from_id(second)
+            .is_some_and(|(child_start, child_end, _)| child_start == point && child_end == end)
+        && before
+            .point_domain
+            .iter()
+            .all(|(id, position)| after.point_domain.position_from_id(id) == Some(position))
+        && before
+            .segment_iter()
+            .filter(|(id, ..)| *id != original_segment)
+            .all(|(id, curve, start, end)| {
+                after.segment_points_from_id(id) == Some((start, end, curve))
+            })
+        && before
+            .colinear_manipulators
+            .iter()
+            .filter(|pair| pair.iter().all(|handle| handle.segment != original_segment))
+            .all(|pair| after.colinear_manipulators.contains(pair))
 }
 
 fn path_insertion_preserves_vector(

@@ -7,8 +7,8 @@ use graphics_core::formats::gdd::{
     GDD_CANVAS_PATH_LASSO_LIMIT, GddCanvasArtworkTransform, GddCanvasCircleRadiusGesture,
     GddCanvasDrawingGesture, GddCanvasDrawingTool, GddCanvasFillEdit, GddCanvasGridResizeGesture,
     GddCanvasPathAnchor, GddCanvasPathDragGesture, GddCanvasPathHandle, GddCanvasPathHandleMarker,
-    GddCanvasPathPointer, GddCanvasPathTransformGesture, GddCanvasShapeEndpointGesture,
-    GddCanvasShapeGizmoGesture, StorageNodeId,
+    GddCanvasPathPointer, GddCanvasPathSegmentGesture, GddCanvasPathTransformGesture,
+    GddCanvasShapeEndpointGesture, GddCanvasShapeGizmoGesture, StorageNodeId,
 };
 use graphite_core_types::Color;
 use graphite_editor::{
@@ -270,7 +270,7 @@ pub(crate) enum CanvasPathTarget {
         gesture: Box<GddCanvasPathDragGesture>,
     },
     MoldSegment {
-        gesture: Box<GddCanvasPathDragGesture>,
+        gesture: Box<GddCanvasPathSegmentGesture>,
         moved: bool,
     },
 }
