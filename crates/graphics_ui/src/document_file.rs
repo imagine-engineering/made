@@ -2912,6 +2912,7 @@ enum NetworkPortChange {
 enum NodeCopyChange {
     Rename(String),
     AxisInput(XY),
+    BlendMode(BlendMode),
     ExtractChannel(RedGreenBlueAlpha),
     RasterAdjustmentInput(usize, GddRasterAdjustmentValue),
     CombineVec2Input(XY, GddCombineVec2Input),
@@ -2970,6 +2971,9 @@ impl NodeCopyChange {
         match self {
             Self::Rename(name) => {
                 Box::pin(archive.rename_graph_node_in_copy(node, name, ARCHIVE_BUDGET))
+            }
+            Self::BlendMode(mode) => {
+                Box::pin(archive.set_graph_blend_mode_in_copy(node, mode, ARCHIVE_BUDGET))
             }
             Self::AxisInput(axis) => {
                 Box::pin(archive.set_graph_axis_input_in_copy(node, axis, ARCHIVE_BUDGET))
@@ -13713,6 +13717,83 @@ canvas.resize_armed = !canvas.resize_armed;
         );
     }
 
+    fn render_graph_blend_mode(
+        &self,
+        node: &GddGraphNode,
+        current: BlendMode,
+        revision: Arc<()>,
+        working: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let item = cx.weak_entity();
+        let node = node.clone();
+        let menu = ContextMenu::build(window, cx, |mut menu, _, _| {
+            for (index, group) in BlendMode::list_svg_subset().into_iter().enumerate() {
+                if index > 0 {
+                    menu = menu.separator();
+                }
+                for &mode in group {
+                    let item = item.clone();
+                    let revision = revision.clone();
+                    let node = node.clone();
+                    menu = menu.toggleable_entry(
+                        mode.to_string(),
+                        mode == current,
+                        IconPosition::Start,
+                        None,
+                        move |window, cx| {
+                            if mode == current {
+                                return;
+                            }
+                            if let Err(error) = item.update(cx, |item, cx| {
+                                if item.copy_task.is_some() || item.model.read(cx).working.is_none()
+                                {
+                                    return;
+                                }
+                                if item.saved_graph_surface_is_current(None)
+                                    && let NodeCopyPanel::Ready(form) = &item.node_copy
+                                    && Arc::ptr_eq(&form.revision, &revision)
+                                    && form.selected_node().is_some_and(|selected| {
+                                        selected.storage_id() == node.storage_id()
+                                    })
+                                {
+                                    item.apply_graph_edit(
+                                        GraphiteCopy::EditNode {
+                                            node: Box::new(node.clone()),
+                                            change: NodeCopyChange::BlendMode(mode),
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                } else {
+                                    item.copy_feedback = Some((
+                                        "The Graphite node selection changed. Reopen Blend Mode."
+                                            .into(),
+                                        Color::Error,
+                                    ));
+                                    cx.notify();
+                                }
+                            }) {
+                                log::debug!("Graphite node Blend Mode menu closed: {error:#}");
+                            }
+                        },
+                    );
+                }
+            }
+            menu
+        });
+        h_flex().gap_2().child(Label::new("Blend Mode")).child(
+            div()
+                .debug_selector(|| "GRAPHITE-GDD-NODE-BLEND-MODE".into())
+                .child(
+                    DropdownMenu::new("graphite-gdd-node-blend-mode", current.to_string(), menu)
+                        .aria_label("Blend Mode")
+                        .disabled(!working || self.copy_task.is_some()),
+                ),
+        )
+    }
+
     fn saved_layer_blend_mode_menu(
         item: WeakEntity<Self>,
         revision: Arc<()>,
@@ -20183,6 +20264,9 @@ canvas.resize_armed = !canvas.resize_armed;
                                     ),
                                 )
                             })
+                            .when_some(selected.blend_mode(), |panel, current| {
+                                panel.child(self.render_graph_blend_mode(selected, current, form.revision.clone(), working, window, cx))
+                            })
                             .when_some(selected.axis_input(), |panel, current| {
                                 panel.child(h_flex().id("graphite-gdd-axis-group").gap_2().role(gpui::Role::RadioGroup)
                                     .aria_label("Extract XY Axis")
@@ -20893,6 +20977,7 @@ canvas.resize_armed = !canvas.resize_armed;
                             NodeCopyChange::NumericInput(_)
                             | NodeCopyChange::BooleanInput(_)
                             | NodeCopyChange::AxisInput(_)
+                            | NodeCopyChange::BlendMode(_)
                             | NodeCopyChange::ExtractChannel(_)
                             | NodeCopyChange::RasterAdjustmentInput(_, _)
                             | NodeCopyChange::CombineVec2Input(_, _)
@@ -29964,6 +30049,146 @@ pub(crate) mod tests {
                     && layer.clipping == Some(false))
         );
         assert_eq!(snapshot.history_len(), original);
+    }
+
+    #[gpui::test]
+    async fn at_gra_node_020_2_and_at_gra_node_021_2_workspace_edits_graph_blend_and_clip(
+        cx: &mut TestAppContext,
+    ) {
+        let bytes = layer_order_archive().await;
+        let (workspace, window) = native_workspace(cx).await;
+        window.simulate_resize(gpui::size(px(1500.), px(1450.)));
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let source = PathBuf::from("/project/graph-blend-clip.gdd.zip");
+        filesystem
+            .write(&source, &bytes)
+            .await
+            .expect("source F-LAYERS");
+        let item = workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(source.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("native F-LAYERS")
+            .downcast::<GraphiteDocumentItem>()
+            .expect("Graphite document");
+
+        choose_copy_node(window, "GRAPHITE-GDD-NODE-COPY-ITEM-0");
+        click(window, "GRAPHITE-GDD-TOGGLE-SAVED-GRAPH");
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        let select_layer = |window: &mut gpui::VisualTestContext| {
+            click(window, "GRAPHITE-GDD-SAVED-LAYER-4");
+        };
+        select_layer(window);
+        let layer = item.read_with(window, |item, _| {
+            let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                panic!("saved layer");
+            };
+            form.selected_node().expect("selected layer").storage_id()
+        });
+        let style = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, _| {
+                let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                    panic!("saved graph");
+                };
+                form.saved_layer_rows()
+                    .expect("native layer rows")
+                    .into_iter()
+                    .find_map(|(_, row)| {
+                        (row.storage_id == layer).then_some((row.blend_mode, row.clipping))
+                    })
+                    .expect("same source layer")
+            })
+        };
+        assert_eq!(style(window), (Some(BlendMode::Normal), Some(false)));
+        click(window, "GRAPHITE-GDD-LAYER-BLEND-MODE");
+        click(window, "MENU_ITEM-Multiply");
+
+        let select_node = |window: &mut gpui::VisualTestContext, storage| {
+            item.update_in(window, |item, window, cx| {
+                let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                    panic!("editable graph");
+                };
+                let index = form
+                    .nodes
+                    .iter()
+                    .position(|node| node.storage_id() == storage)
+                    .expect("same editable source node");
+                item.select_copy_node(index, window, cx);
+            });
+            window.run_until_parked();
+            paint(window);
+        };
+        let blend = item.read_with(window, |item, _| {
+            let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                panic!("editable graph");
+            };
+            form.nodes
+                .iter()
+                .find(|node| node.blend_mode() == Some(BlendMode::Multiply))
+                .expect("pinned Multiply node")
+                .storage_id()
+        });
+        select_node(window, blend);
+        click(window, "GRAPHITE-GDD-NODE-BLEND-MODE");
+        assert!(window.debug_bounds("MENU_ITEM-Divide").is_none());
+        click(window, "MENU_ITEM-Screen");
+        assert_eq!(style(window), (Some(BlendMode::Screen), Some(false)));
+        click(window, "GRAPHITE-GDD-UNDO");
+        assert_eq!(style(window), (Some(BlendMode::Multiply), Some(false)));
+        click(window, "GRAPHITE-GDD-REDO");
+        assert_eq!(style(window), (Some(BlendMode::Screen), Some(false)));
+
+        let clip_nodes = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, _| {
+                let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                    panic!("editable graph");
+                };
+                form.nodes
+                    .iter()
+                    .filter(|node| node.display_name() == "Clipping Mask")
+                    .map(GddGraphNode::storage_id)
+                    .collect::<Vec<_>>()
+            })
+        };
+        let prior_clips = clip_nodes(window);
+        select_layer(window);
+        click(window, "GRAPHITE-GDD-LAYER-CLIP-4");
+        assert_eq!(style(window), (Some(BlendMode::Screen), Some(true)));
+        let clip = clip_nodes(window)
+            .into_iter()
+            .find(|node| !prior_clips.contains(node))
+            .expect("pinned Clipping Mask node");
+        select_node(window, clip);
+        click(window, "GRAPHITE-GDD-BOOLEAN-INPUT");
+        assert_eq!(style(window), (Some(BlendMode::Screen), Some(false)));
+        click(window, "GRAPHITE-GDD-UNDO");
+        assert_eq!(style(window), (Some(BlendMode::Screen), Some(true)));
+        click(window, "GRAPHITE-GDD-REDO");
+        assert_eq!(style(window), (Some(BlendMode::Screen), Some(false)));
+
+        click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+        let destination = PathBuf::from("/project/graph-blend-clip-edited.gdd");
+        window.simulate_new_path_selection(|_| Some(destination.clone()));
+        window.run_until_parked();
+        let saved = read_graphite_folder(filesystem.as_ref(), &destination)
+            .await
+            .expect("saved editable graph");
+        let nodes = saved.graph_nodes().await.expect("reopened pinned nodes");
+        assert!(
+            nodes
+                .iter()
+                .any(|node| node.storage_id() == blend
+                    && node.blend_mode() == Some(BlendMode::Screen))
+        );
+        assert!(nodes.iter().any(|node| node.storage_id() == clip
+            && node.boolean_input().is_some_and(|input| !input.value)));
+        assert_eq!(
+            filesystem.load_bytes(&source).await.expect("source ZIP"),
+            bytes
+        );
     }
 
     pub(crate) async fn verify_shared_native_gradient_appearance(cx: &mut TestAppContext) {

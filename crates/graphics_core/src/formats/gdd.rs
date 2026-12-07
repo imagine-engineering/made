@@ -665,6 +665,8 @@ pub enum GddArchiveError {
     EllipseRadiusConnectionType(String),
     #[error("Choose a supported node with a hidden Boolean literal.")]
     UnsupportedGraphBooleanInput,
+    #[error("This node does not have an editable Blend Mode supported by the source renderer")]
+    UnsupportedGraphBlendMode,
     #[error("Graphite could not allocate an unused node ID.")]
     GraphNodeIdentityCollision,
     #[error("Saved layers could not be read from this Graphite layer graph.")]
@@ -5963,6 +5965,7 @@ pub struct GddGraphNode {
     numeric_input: Option<GddNumericInput>,
     boolean_input: Option<GddGraphBooleanInput>,
     axis_input: Option<XY>,
+    blend_mode: Option<BlendMode>,
     combine_vec2_inputs: [Option<GddCombineVec2Input>; 2],
     artwork_text: Option<String>,
     artwork_text_layout: Option<GddArtworkTextLayout>,
@@ -6733,6 +6736,10 @@ impl GddGraphNode {
 
     pub fn boolean_input(&self) -> Option<GddGraphBooleanInput> {
         self.boolean_input
+    }
+
+    pub fn blend_mode(&self) -> Option<BlendMode> {
+        self.blend_mode
     }
 
     pub fn axis_input(&self) -> Option<XY> {
@@ -7524,6 +7531,7 @@ impl InspectedGddV1 {
                     numeric_input: None,
                     boolean_input: None,
                     axis_input: None,
+                    blend_mode: None,
                     combine_vec2_inputs: [None; 2],
                     artwork_text: None,
                     artwork_text_layout: None,
@@ -7827,6 +7835,12 @@ impl InspectedGddV1 {
                         grid::ConnectCellsInput::INDEX,
                         "Connect Cells",
                     );
+                }
+                if matches!(profile, SavedGraphicProfile::BlendMode) {
+                    node.blend_mode = graph_blend_mode_literal(document);
+                }
+                if matches!(profile, SavedGraphicProfile::ClippingMask) {
+                    node.boolean_input = graph_boolean_literal(document);
                 }
                 if matches!(profile, SavedGraphicProfile::Fill) {
                     node.fill_color = hidden_graph_color(document, fill::PaintInput::INDEX);
@@ -18066,6 +18080,46 @@ impl InspectedGddV1 {
         Ok(copy)
     }
 
+    pub async fn set_graph_blend_mode_in_copy(
+        &self,
+        node: &GddGraphNode,
+        blend_mode: BlendMode,
+        budget: GddArchiveBudget,
+    ) -> Result<Self, GddArchiveError> {
+        self.check_node_edit_target(node)?;
+        let previous = node
+            .blend_mode()
+            .filter(|_| blend_mode.index_in_list_svg_subset().is_some())
+            .ok_or(GddArchiveError::UnsupportedGraphBlendMode)?;
+        if blend_mode == previous {
+            return Err(GddArchiveError::UnchangedGraphInput);
+        }
+
+        let path = &node.network_path;
+        let mut interface = self.runtime_graph().await?.into_interface()?;
+        let literal = |interface: &NodeNetworkInterface| {
+            interface
+                .document_node(&node.local_id, path)
+                .and_then(graph_blend_mode_literal)
+        };
+        if literal(&interface) != Some(previous) {
+            return Err(GddArchiveError::UnsupportedGraphBlendMode);
+        }
+        let index = blend_mode::BlendModeInput::INDEX;
+        interface.set_input(
+            &InputConnector::node_at_index(node.local_id, index),
+            NodeInput::value(TaggedValue::BlendMode(blend_mode), false),
+            path,
+        );
+        let copy = self
+            .finish_graph_input(node, interface, index, None, budget)
+            .await?;
+        if literal(&copy.runtime_graph().await?.into_interface()?) != Some(blend_mode) {
+            return Err(GddArchiveError::IncompleteGraphNodeEdit);
+        }
+        Ok(copy)
+    }
+
     pub async fn set_graph_axis_input_in_copy(
         &self,
         node: &GddGraphNode,
@@ -26045,6 +26099,12 @@ fn graph_boolean_literal(document: &DocumentNode) -> Option<GddGraphBooleanInput
                 "Connect Cells",
             )
         }
+        DocumentNodeImplementation::ProtoNode(identifier)
+            if identifier == &clipping_mask::IDENTIFIER =>
+        {
+            checked_saved_graphic_node(document)?;
+            hidden_graph_boolean(&document.inputs, clipping_mask::ClipInput::INDEX, "Clip")
+        }
         DocumentNodeImplementation::ProtoNode(identifier) => {
             let (index, name) = numeric_boolean_port(identifier)?;
             hidden_graph_boolean(numeric_preview_inputs(document)?, index, name)
@@ -26060,6 +26120,26 @@ fn graph_boolean_literal(document: &DocumentNode) -> Option<GddGraphBooleanInput
         {
             hidden_graph_boolean(&document.inputs, ARTBOARD_CLIP_INPUT, "Clip")
         }
+        _ => None,
+    }
+}
+
+fn graph_blend_mode_literal(document: &DocumentNode) -> Option<BlendMode> {
+    if !matches!(
+        checked_saved_graphic_node(document),
+        Some((_, SavedGraphicProfile::BlendMode))
+    ) {
+        return None;
+    }
+    let NodeInput::Value {
+        tagged_value,
+        exposed: false,
+    } = document.input(blend_mode::BlendModeInput)?
+    else {
+        return None;
+    };
+    match **tagged_value {
+        TaggedValue::BlendMode(mode) => Some(mode),
         _ => None,
     }
 }
@@ -34576,6 +34656,76 @@ mod tests {
         open_gdd_zip(&bytes, budget())
             .await
             .expect("reopen paint value")
+    }
+
+    #[test]
+    fn at_gra_node_020_2_edits_the_supported_literal_blend_mode_in_the_saved_graph() {
+        use graphite_math_nodes::color_value;
+
+        futures::executor::block_on(async {
+            let color = resolve_proto_node_type(color_value::IDENTIFIER)
+                .expect("pinned Color Value")
+                .node_template_input_override([
+                    None,
+                    Some(NodeInput::value(
+                        TaggedValue::Color(Color::RED.with_alpha(0.5)),
+                        false,
+                    )),
+                ])
+                .into_parts()
+                .0;
+            let blend = resolve_proto_node_type(blend_mode::IDENTIFIER)
+                .expect("pinned Blend Mode")
+                .node_template_input_override([
+                    Some(NodeInput::node(NodeId(4), 0)),
+                    Some(NodeInput::value(
+                        TaggedValue::BlendMode(BlendMode::Normal),
+                        false,
+                    )),
+                ])
+                .into_parts()
+                .0;
+            let original = saved_paint_value_artboard(blend, [(NodeId(4), color)]).await;
+            let nodes = original.graph_nodes().await.expect("saved source graph");
+            let selected = nodes
+                .iter()
+                .find(|node| node.blend_mode() == Some(BlendMode::Normal))
+                .expect("editable literal source mode");
+            let history = original.history_len();
+            assert!(matches!(
+                original
+                    .set_graph_blend_mode_in_copy(selected, BlendMode::Divide, budget())
+                    .await,
+                Err(GddArchiveError::UnsupportedGraphBlendMode)
+            ));
+            assert!(matches!(
+                original
+                    .set_graph_blend_mode_in_copy(selected, BlendMode::Normal, budget())
+                    .await,
+                Err(GddArchiveError::UnchangedGraphInput)
+            ));
+            assert_eq!(original.history_len(), history);
+            let copy = original
+                .set_graph_blend_mode_in_copy(selected, BlendMode::Screen, budget())
+                .await
+                .expect("apply pinned Screen");
+            assert_eq!(copy.history_len(), history + 1);
+            assert!(matches!(
+                copy.set_graph_blend_mode_in_copy(selected, BlendMode::Multiply, budget())
+                    .await,
+                Err(GddArchiveError::StaleGraphNode)
+            ));
+            let reopened = copy.graph_nodes().await.expect("same saved graphic nodes");
+            let reopened = reopened
+                .iter()
+                .find(|node| node.storage_id() == selected.storage_id())
+                .expect("same editable Blend Mode node");
+            assert_eq!(reopened.blend_mode(), Some(BlendMode::Screen));
+            assert_eq!(
+                reopened.input_ports()[blend_mode::ContentInput::INDEX].source,
+                selected.input_ports()[blend_mode::ContentInput::INDEX].source,
+            );
+        });
     }
 
     #[test]
