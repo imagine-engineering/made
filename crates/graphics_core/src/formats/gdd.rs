@@ -671,6 +671,8 @@ pub enum GddArchiveError {
     UnsupportedGraphOpacity,
     #[error("Enable this opacity field and enter a percentage between 0 and 100.")]
     InvalidGraphOpacity,
+    #[error("Palette Count must be at least 1.")]
+    InvalidGraphPaletteCount,
     #[error("This node does not have an editable Blend Mode supported by the source renderer")]
     UnsupportedGraphBlendMode,
     #[error("Graphite could not allocate an unused node ID.")]
@@ -6752,10 +6754,20 @@ impl GddGraphNode {
     }
 
     pub fn numeric_input_exposed(&self) -> Option<bool> {
-        if self.interpolation_parameter_name().is_some() {
+        if self.literal_numeric_parameter_name().is_some() {
             return None;
         }
         self.numeric_port().map(|port| port.exposed)
+    }
+
+    pub fn literal_numeric_parameter_name(&self) -> Option<&'static str> {
+        if matches!(
+            self.graphic_profile,
+            Some(SavedGraphicProfile::ImageColorPalette)
+        ) {
+            return Some("Count");
+        }
+        self.interpolation_parameter_name()
     }
 
     pub fn interpolation_parameter_name(&self) -> Option<&'static str> {
@@ -7876,7 +7888,10 @@ impl InspectedGddV1 {
                 if matches!(profile, SavedGraphicProfile::BlendMode) {
                     node.blend_mode = graph_blend_mode_literal(document);
                 }
-                if matches!(profile, SavedGraphicProfile::ClippingMask) {
+                if matches!(
+                    profile,
+                    SavedGraphicProfile::ClippingMask | SavedGraphicProfile::GradientSetting
+                ) {
                     node.boolean_input = graph_boolean_literal(document);
                 }
                 if matches!(profile, SavedGraphicProfile::Opacity) {
@@ -18154,6 +18169,13 @@ impl InspectedGddV1 {
         {
             return Err(GddArchiveError::GraphLayerPreviewBudget);
         }
+        if matches!(
+            node.graphic_profile,
+            Some(SavedGraphicProfile::ImageColorPalette)
+        ) && matches!(&tagged_value, TaggedValue::Integer(value) if *value < 1)
+        {
+            return Err(GddArchiveError::InvalidGraphPaletteCount);
+        }
         let input = NodeInput::value(tagged_value, false);
         self.write_graph_numeric_port(
             node,
@@ -20125,7 +20147,7 @@ impl InspectedGddV1 {
         budget: GddArchiveBudget,
     ) -> Result<Self, GddArchiveError> {
         self.check_node_edit_target(node)?;
-        if node.interpolation_parameter_name().is_some() {
+        if node.literal_numeric_parameter_name().is_some() {
             return Err(GddArchiveError::UnsupportedGraphNumericInput);
         }
         let interface = self.runtime_graph().await?.into_interface()?;
@@ -20327,7 +20349,7 @@ impl InspectedGddV1 {
             return Err(GddArchiveError::UnchangedGraphInput);
         }
         interface.set_input(&connector, input, path);
-        if node.interpolation_parameter_name().is_some() {
+        if node.literal_numeric_parameter_name().is_some() {
             let mut detached = NodeNetwork {
                 exports: vec![NodeInput::node(node.local_id, 0)],
                 ..Default::default()
@@ -26586,6 +26608,16 @@ fn graph_boolean_literal(document: &DocumentNode) -> Option<GddGraphBooleanInput
             checked_saved_graphic_node(document)?;
             hidden_graph_boolean(&document.inputs, clipping_mask::ClipInput::INDEX, "Clip")
         }
+        DocumentNodeImplementation::ProtoNode(identifier)
+            if identifier == &graphite_math_nodes::gradient_cyclic::IDENTIFIER =>
+        {
+            checked_saved_graphic_node(document)?;
+            hidden_graph_boolean(
+                &document.inputs,
+                graphite_math_nodes::gradient_cyclic::CyclicInput::INDEX,
+                "Cyclic",
+            )
+        }
         DocumentNodeImplementation::ProtoNode(identifier) => {
             let (index, name) = numeric_boolean_port(identifier)?;
             hidden_graph_boolean(numeric_preview_inputs(document)?, index, name)
@@ -26885,6 +26917,31 @@ fn graph_numeric_input(
     else {
         return None;
     };
+    if path.is_empty() && identifier == &image_color_palette::IDENTIFIER {
+        let document = interface.document_node(&node.local_id, path)?;
+        if !matches!(
+            checked_saved_graphic_node(document),
+            Some((_, SavedGraphicProfile::ImageColorPalette))
+        ) {
+            return None;
+        }
+        let index = image_color_palette::CountInput::INDEX;
+        let NodeInput::Value {
+            tagged_value,
+            exposed: false,
+        } = document.inputs.get(index)?
+        else {
+            return None;
+        };
+        let TaggedValue::Integer(count) = &**tagged_value else {
+            return None;
+        };
+        return Some(GddNumericInput::Literal(GddNumericPort {
+            index,
+            value: GddNumericValue::Integer(*count),
+            exposed: false,
+        }));
+    }
     let (_, input_index, integer_supported) = [
         (
             absolute_value::IDENTIFIER,
@@ -31100,6 +31157,112 @@ mod tests {
                 Err(GddArchiveError::UnsupportedGraphLayerPreview),
             ));
             assert!(checked_saved_graphic_node(&make_palette(0)).is_none());
+            let palette_node = |nodes: Vec<GddGraphNode>| {
+                nodes
+                    .into_iter()
+                    .find(|node| {
+                        matches!(
+                            node.graphic_profile,
+                            Some(SavedGraphicProfile::ImageColorPalette)
+                        )
+                    })
+                    .expect("saved Image Color Palette")
+            };
+            let selected = palette_node(archive.graph_nodes().await.expect("saved graph nodes"));
+            assert_eq!(selected.literal_numeric_parameter_name(), Some("Count"));
+            assert!(matches!(
+                selected.numeric_input(),
+                Some(GddNumericValue::Integer(2))
+            ));
+            assert_eq!(selected.numeric_input_exposed(), None);
+            assert!(matches!(
+                archive
+                    .set_graph_numeric_input_in_copy(
+                        &selected,
+                        GddNumericValue::Integer(0),
+                        budget()
+                    )
+                    .await,
+                Err(GddArchiveError::InvalidGraphPaletteCount),
+            ));
+            assert!(matches!(
+                archive
+                    .set_graph_numeric_input_exposed_in_copy(&selected, true, budget())
+                    .await,
+                Err(GddArchiveError::UnsupportedGraphNumericInput),
+            ));
+            let edited = archive
+                .set_graph_numeric_input_in_copy(&selected, GddNumericValue::Integer(1), budget())
+                .await
+                .expect("edit Palette Count in one transaction");
+            assert_eq!(edited.history_len(), archive.history_len() + 1);
+            let edited_node = palette_node(edited.graph_nodes().await.expect("edited graph nodes"));
+            assert_eq!(edited_node.storage_id, selected.storage_id);
+            assert!(matches!(
+                edited_node.numeric_input(),
+                Some(GddNumericValue::Integer(1))
+            ));
+            assert!(matches!(
+                edited
+                    .set_graph_numeric_input_in_copy(
+                        &selected,
+                        GddNumericValue::Integer(3),
+                        budget()
+                    )
+                    .await,
+                Err(GddArchiveError::StaleGraphNode),
+            ));
+            let recolored = edited
+                .render_document_canvas_svg(
+                    UVec2::splat(16),
+                    1.,
+                    None,
+                    path_monitor_viewport_budget(),
+                )
+                .await
+                .expect("single-bin Palette SVG");
+            let RenderOutputType::Svg { svg, .. } = recolored.render.data else {
+                panic!("single-bin Palette output");
+            };
+            assert!(!svg.contains("#555555"), "{svg}");
+            let undo = edited
+                .move_history_in_copy(GddHistoryDirection::Undo, budget())
+                .await
+                .expect("undo the Palette count edit");
+            let undone = palette_node(undo.graph_nodes().await.expect("undo graph nodes"));
+            assert!(matches!(
+                undone.numeric_input(),
+                Some(GddNumericValue::Integer(2))
+            ));
+            let redo = undo
+                .move_history_in_copy(GddHistoryDirection::Redo, budget())
+                .await
+                .expect("redo the Palette count edit");
+            let redo_node = palette_node(redo.graph_nodes().await.expect("redo graph nodes"));
+            assert!(matches!(
+                redo_node.numeric_input(),
+                Some(GddNumericValue::Integer(1))
+            ));
+            let encoded: Arc<[u8]> = redo
+                .export_archive(ArchiveFormat::Zip, budget().max_archive_bytes)
+                .expect("write updated Palette ZIP")
+                .into();
+            let reopened = open_gdd_zip(&encoded, budget())
+                .await
+                .expect("reopen edited Palette ZIP");
+            let reopened =
+                palette_node(reopened.graph_nodes().await.expect("find reopened Palette"));
+            assert_eq!(reopened.storage_id, selected.storage_id);
+            assert!(matches!(
+                reopened.numeric_input(),
+                Some(GddNumericValue::Integer(1))
+            ));
+            assert_eq!(
+                archive
+                    .folder_files()
+                    .expect("unchanged original Palette ZIP"),
+                saved_files
+            );
         });
     }
 
@@ -36079,7 +36242,7 @@ mod tests {
     }
 
     async fn evaluate_saved_gradient(
-        archive: &PreservedGddV1,
+        archive: &InspectedGddV1,
         identifier: &ProtoNodeIdentifier,
     ) -> graphite_core_types::list::Item<Gradient> {
         use graphite_core_types::{Context, item};
@@ -36251,6 +36414,69 @@ mod tests {
                 "{svg}"
             );
             assert_eq!(archive.folder_files().expect("immutable source"), files);
+            let find_cyclic = |nodes: Vec<GddGraphNode>| {
+                nodes
+                    .into_iter()
+                    .find(|node| {
+                        node.boolean_input()
+                            .is_some_and(|input| input.name == "Cyclic")
+                    })
+                    .expect("saved Gradient Cyclic node and Inspector switch")
+            };
+            let cyclic = find_cyclic(archive.graph_nodes().await.expect("saved graph nodes"));
+            assert_eq!(cyclic.boolean_input().map(|input| input.value), Some(true));
+            assert!(matches!(
+                archive
+                    .set_graph_boolean_input_in_copy(&cyclic, true, budget())
+                    .await,
+                Err(GddArchiveError::UnchangedGraphInput),
+            ));
+            let copy = archive
+                .set_graph_boolean_input_in_copy(&cyclic, false, budget())
+                .await
+                .expect("one saved Cyclic edit");
+            assert_eq!(copy.history_len(), archive.history_len() + 1);
+            let edited = find_cyclic(copy.graph_nodes().await.expect("reopened edited graph"));
+            assert_eq!(edited.storage_id, cyclic.storage_id);
+            assert_eq!(edited.boolean_input().map(|input| input.value), Some(false));
+            let output = evaluate_saved_gradient(&copy, &gradient_form::IDENTIFIER).await;
+            assert!(!GradientSettings::from(&output).cyclic);
+            assert_eq!(GradientStops::from(output.element()), stops);
+            let undone = copy
+                .move_history_in_copy(GddHistoryDirection::Undo, budget())
+                .await
+                .expect("undo the Cyclic change");
+            let undone_node = find_cyclic(undone.graph_nodes().await.expect("reopened undo"));
+            assert_eq!(
+                undone_node.boolean_input().map(|input| input.value),
+                Some(true)
+            );
+            let redone = undone
+                .move_history_in_copy(GddHistoryDirection::Redo, budget())
+                .await
+                .expect("redo the Cyclic change");
+            let reopened: Arc<[u8]> = redone
+                .export_archive(ArchiveFormat::Zip, budget().max_archive_bytes)
+                .expect("export working Gradient ZIP")
+                .into();
+            let reopened = open_gdd_zip(&reopened, budget())
+                .await
+                .expect("open exported working Gradient");
+            let reopened = find_cyclic(
+                reopened
+                    .graph_nodes()
+                    .await
+                    .expect("reopened Graphite nodes"),
+            );
+            assert_eq!(reopened.storage_id, cyclic.storage_id);
+            assert_eq!(
+                reopened.boolean_input().map(|input| input.value),
+                Some(false)
+            );
+            assert_eq!(
+                archive.folder_files().expect("immutable source gradient"),
+                files
+            );
         });
     }
 

@@ -20686,7 +20686,7 @@ canvas.resize_armed = !canvas.resize_armed;
                                 let label = match value {
                                     GddNumericValue::Vector(_) => "Value (x, y)",
                                     GddNumericValue::NumberList(_) => "Value (comma-separated numbers)",
-                                    _ => selected.interpolation_parameter_name().unwrap_or("Value"),
+                                    _ => selected.literal_numeric_parameter_name().unwrap_or("Value"),
                                 };
                                 panel
                                     .child(Label::new(label))
@@ -30880,6 +30880,216 @@ pub(crate) mod tests {
         );
         assert_eq!(
             filesystem.load_bytes(&path).await.expect("source ZIP"),
+            original
+        );
+    }
+
+    #[gpui::test]
+    async fn at_gra_node_027_065_workspace_edits_saved_palette_and_gradient_controls(
+        cx: &mut TestAppContext,
+    ) {
+        use graphite_core_types::Color as SourceColor;
+        use graphite_document_graph_storage::NoMetadata;
+        use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::resolve_proto_node_type;
+        use graphite_graph_craft::document::{NodeId, NodeInput, NodeNetwork, value::TaggedValue};
+        use graphite_resource::ResourceStorage as _;
+        use graphite_std::{
+            math_nodes::gradient_cyclic,
+            raster_nodes::{
+                image_color_palette::image_color_palette, std_nodes::image as raster_image,
+            },
+            vector_types::gradient::{GradientRamp, GradientStops},
+        };
+
+        let resource = ResourceId::from(181_u64);
+        let image = resolve_proto_node_type(raster_image::IDENTIFIER)
+            .expect("pinned Image")
+            .node_template_input_override([
+                None,
+                Some(NodeInput::value(TaggedValue::Resource(resource), false)),
+            ])
+            .into_parts()
+            .0;
+        let palette = resolve_proto_node_type(image_color_palette::IDENTIFIER)
+            .expect("pinned Image Color Palette")
+            .node_template_input_override([
+                Some(NodeInput::node(NodeId(7), 0)),
+                Some(NodeInput::value(TaggedValue::Integer(2), false)),
+            ])
+            .into_parts()
+            .0;
+        let ramp = GradientRamp::from(GradientStops {
+            color: vec![SourceColor::RED, SourceColor::BLUE],
+            position: Some(vec![0., 1.]),
+            midpoint: None,
+        });
+        let gradient = resolve_proto_node_type(gradient_cyclic::IDENTIFIER)
+            .expect("pinned Gradient Cyclic")
+            .node_template_input_override([
+                Some(NodeInput::value(TaggedValue::GradientRamp(ramp), false)),
+                Some(NodeInput::value(TaggedValue::Bool(false), false)),
+            ])
+            .into_parts()
+            .0;
+        let graph = NodeNetwork {
+            nodes: [
+                (NodeId(7), image),
+                (NodeId(8), palette),
+                (NodeId(9), gradient),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        let mut owner = GddV1::create_in(
+            AnyContainer::Memory(MemoryBackend::new()),
+            GddV1Layout,
+            Default::default(),
+            682,
+            "Pinned Graphite".into(),
+            "Pinned library".into(),
+        )
+        .expect("Graphite storage");
+        let mut encoded = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut encoded, 2, 1);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .expect("raster header")
+                .write_image_data(&[255, 0, 0, 255, 0, 0, 255, 255])
+                .expect("two palette colors");
+        }
+        owner
+            .add_resource(resource, &encoded)
+            .expect("embedded image");
+        let resources = HashMapResourceStorage::new();
+        resources.store(&encoded);
+        let registry = owner
+            .registry()
+            .to_resource_registry()
+            .expect("image registry");
+        owner
+            .commit_from_runtime(&graph, &NoMetadata, &registry, &resources)
+            .expect("saved palette and gradient nodes");
+        let original_history = owner.session().history().count();
+        let original = owner
+            .export_to_bytes(
+                ExportFormat::Zip,
+                ExportOptions::default(),
+                &resources,
+                None,
+            )
+            .await
+            .expect("saved inspector fixture");
+        let (workspace, window) = native_workspace(cx).await;
+        window.simulate_resize(gpui::size(px(1380.), px(1000.)));
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let source = PathBuf::from("/project/palette-gradient-controls.gdd.zip");
+        filesystem
+            .write(&source, &original)
+            .await
+            .expect("source ZIP");
+        let item = workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(source.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open saved graph")
+            .downcast::<GraphiteDocumentItem>()
+            .expect("native Graphite item");
+        choose_copy_node(window, "GRAPHITE-GDD-NODE-COPY-ITEM-0");
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        let select = |window: &mut gpui::VisualTestContext, name| {
+            item.update_in(window, |item, window, cx| {
+                let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                    panic!("editable Graphite graph");
+                };
+                let index = form
+                    .nodes
+                    .iter()
+                    .position(|node| {
+                        node.literal_numeric_parameter_name() == Some(name)
+                            || node
+                                .boolean_input()
+                                .is_some_and(|property| property.name == name)
+                    })
+                    .expect("source node with the expected Inspector property");
+                item.select_copy_node(index, window, cx);
+            });
+            window.run_until_parked();
+            paint(window);
+        };
+        let inspect = |window: &gpui::VisualTestContext, count, cyclic, edits| {
+            item.read_with(window, |item, cx| {
+                let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                    panic!("editable Graphite graph");
+                };
+                assert!(form.nodes.iter().any(|node| node.literal_numeric_parameter_name() == Some("Count")
+                    && matches!(node.numeric_input(), Some(GddNumericValue::Integer(value)) if *value == count)));
+                assert!(form.nodes.iter().any(|node| node.boolean_input().is_some_and(|property| property.name == "Cyclic" && property.value == cyclic)));
+                assert_eq!(item.model.read(cx).gdd_contents().expect("current graph").history_len(), original_history + edits);
+            });
+        };
+        select(window, "Count");
+        inspect(window, 2, false, 0);
+        assert!(
+            window
+                .debug_bounds("GRAPHITE-GDD-SAVE-VALUE-EXPOSURE")
+                .is_none()
+        );
+        let edit_count = |window: &mut gpui::VisualTestContext, value| {
+            let field = item.read_with(window, |item, _| {
+                let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                    panic!("open node editor");
+                };
+                form.value.clone()
+            });
+            field.update_in(window, |editor, window, cx| {
+                editor.set_text(value, window, cx)
+            });
+            paint(window);
+            click(window, "GRAPHITE-GDD-APPLY-NUMERIC-INPUT");
+        };
+        edit_count(window, "0");
+        inspect(window, 2, false, 0);
+        item.read_with(window, |item, _| {
+            assert!(matches!(&item.copy_feedback, Some((message, Color::Error)) if message.contains("at least 1")));
+        });
+        edit_count(window, "1");
+        inspect(window, 1, false, 1);
+        select(window, "Cyclic");
+        click(window, "GRAPHITE-GDD-BOOLEAN-INPUT");
+        inspect(window, 1, true, 2);
+        click(window, "GRAPHITE-GDD-UNDO");
+        inspect(window, 1, false, 2);
+        click(window, "GRAPHITE-GDD-UNDO");
+        inspect(window, 2, false, 2);
+        click(window, "GRAPHITE-GDD-REDO");
+        inspect(window, 1, false, 2);
+        click(window, "GRAPHITE-GDD-REDO");
+        inspect(window, 1, true, 2);
+        click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+        let destination = PathBuf::from("/project/palette-gradient-edited.gdd");
+        window.simulate_new_path_selection(|_| Some(destination.clone()));
+        window.run_until_parked();
+        let saved = read_graphite_folder(filesystem.as_ref(), &destination)
+            .await
+            .expect("save and reopen Inspector values");
+        let nodes = saved.graph_nodes().await.expect("saved source nodes");
+        assert!(nodes.iter().any(
+            |node| node.literal_numeric_parameter_name() == Some("Count")
+                && matches!(node.numeric_input(), Some(GddNumericValue::Integer(1)))
+        ));
+        assert!(nodes.iter().any(|node| {
+            node.boolean_input()
+                .is_some_and(|property| property.name == "Cyclic" && property.value)
+        }));
+        assert_eq!(
+            filesystem.load_bytes(&source).await.expect("original ZIP"),
             original
         );
     }
