@@ -122,7 +122,7 @@ pub(crate) struct CanvasPathTool {
     pub pivot: ReferencePoint,
     pub handle_overlay: PathOverlayMode,
     pub selection_press: Option<CanvasPathSelectionPress>,
-    pub last_anchor_click: Option<CanvasPathAnchorClick>,
+    pub last_path_point_click: Option<CanvasPathPointClick>,
     pub pending_region: Option<CanvasPathSelectionPress>,
     pub position_form: Option<CanvasPathPositionForm>,
     pub drag: Option<CanvasPathAnchorDrag>,
@@ -207,7 +207,7 @@ impl CanvasPathPositionForm {
     }
 }
 
-pub(crate) struct CanvasPathAnchorClick {
+pub(crate) struct CanvasPathPointClick {
     pub point: ManipulatorPointId,
     pub selected: Vec<ManipulatorPointId>,
     pub pane: gpui::Bounds<gpui::Pixels>,
@@ -287,10 +287,7 @@ impl CanvasPathSelectionPress {
 }
 
 pub(crate) enum CanvasPathTarget {
-    Anchor {
-        anchor: Arc<GddCanvasPathAnchor>,
-        click: Option<CanvasPathAnchorClick>,
-    },
+    Anchor(Arc<GddCanvasPathAnchor>),
     DirectHandle(Arc<GddCanvasPathHandle>),
     Transform(Box<GddCanvasPathTransformGesture>),
     Drawing(Box<GddCanvasDrawingGesture>),
@@ -310,7 +307,7 @@ pub(crate) enum CanvasPathTarget {
 impl CanvasPathTarget {
     pub fn point(&self) -> Option<ManipulatorPointId> {
         match self {
-            Self::Anchor { anchor, .. } => Some(ManipulatorPointId::Anchor(anchor.point())),
+            Self::Anchor(anchor) => Some(ManipulatorPointId::Anchor(anchor.point())),
             Self::DirectHandle(handle) => Some(handle.point()),
             Self::Handle { gesture } => gesture.selected_handle(),
             Self::MoldSegment { .. }
@@ -336,7 +333,7 @@ impl CanvasPathTarget {
         CanvasPathMotion {
             offset,
             modifiers: match self {
-                Self::Anchor { .. } => gpui::Modifiers::default(),
+                Self::Anchor(_) => gpui::Modifiers::default(),
                 Self::DirectHandle(_)
                 | Self::Handle { .. }
                 | Self::MoldSegment { .. }
@@ -383,6 +380,7 @@ pub(crate) struct CanvasPathPreview {
 pub(crate) struct CanvasPathAnchorDrag {
     pub identity: Arc<()>,
     pub target: CanvasPathTarget,
+    pub point_click: Option<CanvasPathPointClick>,
     pub pane: gpui::Bounds<gpui::Pixels>,
     pub start: DVec2,
     pub motion: CanvasPathMotion,
