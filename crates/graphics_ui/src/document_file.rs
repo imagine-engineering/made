@@ -7896,14 +7896,14 @@ impl GraphiteDocumentItem {
             return true;
         }
 
+        let pointer = GddCanvasPathPointer {
+            position: start,
+            alt: event.modifiers.alt,
+            control: event.modifiers.control,
+            shift: event.modifiers.shift,
+        };
         let target = match handle {
             Some(handle) => {
-                let pointer = GddCanvasPathPointer {
-                    position: start,
-                    alt: event.modifiers.alt,
-                    control: event.modifiers.control,
-                    shift: event.modifiers.shift,
-                };
                 match archive.start_canvas_path_handle_gesture(
                     document,
                     &artwork,
@@ -7913,7 +7913,6 @@ impl GraphiteDocumentItem {
                     pointer,
                 ) {
                     Ok(gesture) => CanvasPathTarget::Handle {
-                        point: handle.point(),
                         gesture: Box::new(gesture),
                     },
                     Err(GddArchiveError::SourcePathToolUnavailable) => {
@@ -7927,13 +7926,33 @@ impl GraphiteDocumentItem {
                     }
                 }
             }
-            None if !event.modifiers.alt => {
+            None => {
                 let Some(anchor) = anchor else {
                     return false;
                 };
-                CanvasPathTarget::Anchor(Arc::new(anchor))
+                if !pointer.alt {
+                    CanvasPathTarget::Anchor(Arc::new(anchor))
+                } else {
+                    match archive.start_canvas_path_handle_from_anchor(
+                        document,
+                        &artwork,
+                        &anchor,
+                        viewport.logical_size(),
+                        viewport.scale,
+                        pointer,
+                    ) {
+                        Ok(gesture) => CanvasPathTarget::Handle {
+                            gesture: Box::new(gesture),
+                        },
+                        Err(error) => {
+                            self.copy_feedback = Some((error.to_string().into(), Color::Error));
+                            cx.stop_propagation();
+                            cx.notify();
+                            return true;
+                        }
+                    }
+                }
             }
-            None => return false,
         };
         let Some(tool) = self
             .scene_canvas
@@ -8172,9 +8191,19 @@ impl GraphiteDocumentItem {
                 CanvasPathTarget::DirectHandle(handle) => {
                     self.prepare_direct_path_handle_edit(&handle, motion, cx)
                 }
-                CanvasPathTarget::Handle { gesture, .. } => gesture
-                    .finish(motion.pointer_at(drag.start))
-                    .map(|edit| edit.map(|edit| CanvasPathEdit::Handle(Box::new(edit)))),
+                CanvasPathTarget::Handle { mut gesture } => {
+                    let pointer = motion.pointer_at(drag.start);
+                    gesture.move_pointer(pointer).and_then(|()| {
+                        if let Some(point) = gesture.selected_handle()
+                            && let Some(tool) = &mut canvas.path_tool
+                        {
+                            tool.selected = vec![point];
+                        }
+                        gesture
+                            .finish(pointer)
+                            .map(|edit| edit.map(|edit| CanvasPathEdit::Handle(Box::new(edit))))
+                    })
+                }
                 CanvasPathTarget::Transform(_) => Ok(None),
                 CanvasPathTarget::ShapeEndpoint(gesture) => gesture
                     .finish(motion.pointer_at(drag.start))
@@ -8247,13 +8276,15 @@ impl GraphiteDocumentItem {
         cx: &mut Context<Self>,
     ) {
         let revision = &self.model.read(cx).revision;
-        let Some(drag) = self
+        let Some(tool) = self
             .scene_canvas
             .as_mut()
             .filter(|canvas| Arc::ptr_eq(revision, &canvas.revision))
             .and_then(|canvas| canvas.path_tool.as_mut())
-            .and_then(|tool| tool.drag.as_mut())
         else {
+            return;
+        };
+        let Some(drag) = &mut tool.drag else {
             return;
         };
         if drag.motion == motion || drag.gesture_failed {
@@ -8292,6 +8323,12 @@ impl GraphiteDocumentItem {
                 cx.drop_image(preview.image, Some(window));
             }
         } else {
+            if let CanvasPathTarget::Handle { gesture } = &drag.target
+                && let Some(point) = gesture.selected_handle()
+                && tool.selected.as_slice() != [point]
+            {
+                tool.selected = vec![point];
+            }
             self.render_scene_path_anchor_draft(window, cx);
         }
         cx.notify();
@@ -42646,6 +42683,12 @@ pub(crate) mod tests {
 
     #[gpui::test]
     #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_path_004_2_workspace_drags_a_handle_from_an_anchor(cx: &mut TestAppContext) {
+        check_native_path_topology_edit(cx, NativePathTopologyTest::HandleFromAnchor).await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
     async fn at_gra_path_012_2_native_workspace_connects_selected_points_by_position(
         cx: &mut TestAppContext,
     ) {
@@ -48790,6 +48833,7 @@ pub(crate) mod tests {
     enum NativePathTopologyTest {
         Pen,
         HandleOverlay,
+        HandleFromAnchor,
         Duplicate,
         Copy,
         Cut,
@@ -50324,6 +50368,138 @@ pub(crate) mod tests {
                 2
             );
             closed
+        } else if matches!(edit, NativePathTopologyTest::HandleFromAnchor) {
+            let start = anchor_position(window, *joining);
+            let adjacent = before.all_connected(*joining).collect::<Vec<_>>();
+            let [first, other] = adjacent.as_slice() else {
+                panic!("two source handles at the joined anchor");
+            };
+            let anchor = before
+                .point_domain
+                .position_from_id(*joining)
+                .expect("joining anchor position");
+            let tangent = |handle: &graphite_std::vector::misc::HandleId| {
+                let far_end = before
+                    .other_point(handle.segment, *joining)
+                    .expect("far endpoint");
+                let far_handle = before
+                    .all_connected(far_end)
+                    .find(|candidate| candidate.segment == handle.segment)
+                    .expect("far handle");
+                let from = far_handle
+                    .to_manipulator_point()
+                    .get_position(&before)
+                    .expect("source tangent end");
+                (from - anchor).try_normalize().expect("source tangent")
+            };
+            let direction = (tangent(other) - tangent(first))
+                .try_normalize()
+                .expect("different source directions");
+            let movement = direction * 23.;
+            let expected_delta = item.read_with(window, |item, cx| {
+                let (archive, document, artwork) =
+                    item.scene_path_context(cx).expect("editable F-PATH");
+                archive
+                    .pick_canvas_path_anchor(document, &artwork, start)
+                    .expect("joining anchor")
+                    .path_delta(movement)
+                    .expect("source handle movement")
+            });
+            let initial = first.to_manipulator_point();
+            let chosen = other.to_manipulator_point();
+            let in_window = |position: DVec2| {
+                pane.origin + gpui::point(px(position.x as f32), px(position.y as f32))
+            };
+            let alt = gpui::Modifiers {
+                alt: true,
+                ..Default::default()
+            };
+            let begin = |window: &mut gpui::VisualTestContext| {
+                window.simulate_mouse_down(in_window(start), gpui::MouseButton::Left, alt);
+                paint(window);
+                item.read_with(window, |item, _| {
+                    let tool = item
+                        .scene_canvas
+                        .as_ref()
+                        .expect("Canvas")
+                        .path_tool
+                        .as_ref()
+                        .expect("Path");
+                    assert_eq!(tool.selected, vec![initial]);
+                });
+                window.simulate_mouse_move(
+                    in_window(start + movement),
+                    gpui::MouseButton::Left,
+                    gpui::Modifiers::default(),
+                );
+                window.run_until_parked();
+                paint(window);
+                item.read_with(window, |item, cx| {
+                    assert!(Arc::ptr_eq(&item.model.read(cx).revision, &baseline.0));
+                    assert!(!item.is_dirty(cx));
+                    let tool = item
+                        .scene_canvas
+                        .as_ref()
+                        .expect("Canvas")
+                        .path_tool
+                        .as_ref()
+                        .expect("Path");
+                    let drag = tool.drag.as_ref().expect("original Alt-anchor gesture");
+                    assert_eq!(drag.target.point(), Some(chosen));
+                    assert_eq!(tool.selected, vec![chosen]);
+                    let preview = drag.preview.as_ref().expect("private source handle draft");
+                    let handle = preview
+                        .handles
+                        .as_ref()
+                        .expect("visible draft handles")
+                        .iter()
+                        .find(|handle| handle.point == chosen)
+                        .expect("new control");
+                    assert!(handle.position.abs_diff_eq(start + movement, 1e-3));
+                });
+            };
+            begin(window);
+            window.simulate_keystrokes("escape");
+            window.simulate_mouse_up(
+                in_window(start + movement),
+                gpui::MouseButton::Left,
+                gpui::Modifiers::default(),
+            );
+            window.run_until_parked();
+            paint(window);
+            assert_eq!(saved_vector(window), before);
+            item.read_with(window, |item, cx| {
+                assert!(Arc::ptr_eq(&item.model.read(cx).revision, &baseline.0));
+                assert!(!item.is_dirty(cx));
+            });
+
+            begin(window);
+            window.simulate_mouse_up(
+                in_window(start + movement),
+                gpui::MouseButton::Left,
+                gpui::Modifiers::default(),
+            );
+            window.run_until_parked();
+            paint(window);
+            let moved = saved_vector(window);
+            assert_eq!(moved.point_domain, before.point_domain);
+            assert_eq!(moved.segment_domain.ids(), before.segment_domain.ids());
+            assert_eq!(
+                moved.segment_domain.start_point(),
+                before.segment_domain.start_point()
+            );
+            assert_eq!(
+                moved.segment_domain.end_point(),
+                before.segment_domain.end_point()
+            );
+            assert!(
+                chosen
+                    .get_position(&moved)
+                    .expect("saved handle")
+                    .abs_diff_eq(anchor + expected_delta, 1e-3)
+            );
+            assert_eq!(initial.get_position(&moved), Some(anchor));
+            moved
         } else if matches!(edit, NativePathTopologyTest::Connect) {
             let mut open_contours =
                 before

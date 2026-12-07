@@ -267,7 +267,6 @@ pub(crate) enum CanvasPathTarget {
     GridResize(Box<GddCanvasGridResizeGesture>),
     ShapeEndpoint(Box<GddCanvasShapeEndpointGesture>),
     Handle {
-        point: ManipulatorPointId,
         gesture: Box<GddCanvasPathHandleGesture>,
     },
 }
@@ -277,7 +276,7 @@ impl CanvasPathTarget {
         match self {
             Self::Anchor(anchor) => Some(ManipulatorPointId::Anchor(anchor.point())),
             Self::DirectHandle(handle) => Some(handle.point()),
-            Self::Handle { point, .. } => Some(*point),
+            Self::Handle { gesture } => gesture.selected_handle(),
             Self::Transform(_)
             | Self::Drawing(_)
             | Self::CircleRadius(_)

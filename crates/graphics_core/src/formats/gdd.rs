@@ -1617,6 +1617,12 @@ pub struct GddCanvasPathHandleGesture {
 }
 
 impl GddCanvasPathHandleGesture {
+    pub fn selected_handle(&self) -> Option<ManipulatorPointId> {
+        let mut selected = self.shape.selected_points().copied();
+        let point = selected.next()?;
+        (point.as_handle().is_some() && selected.next().is_none()).then_some(point)
+    }
+
     fn dispatch(
         &mut self,
         message: PathToolMessage,
@@ -11702,6 +11708,68 @@ impl InspectedGddV1 {
         if !Arc::ptr_eq(&handle.snapshot, &self.snapshot) {
             return Err(GddArchiveError::StaleGraphNode);
         }
+        self.start_canvas_path_handle_drag(
+            document,
+            selection,
+            (handle.storage_id, handle.point),
+            size,
+            scale,
+            pointer,
+        )
+    }
+
+    pub fn start_canvas_path_handle_from_anchor(
+        &self,
+        document: &DocumentMessageHandler,
+        selection: &GddCanvasArtworkHit,
+        anchor: &GddCanvasPathAnchor,
+        size: DVec2,
+        scale: f64,
+        pointer: GddCanvasPathPointer,
+    ) -> Result<GddCanvasPathHandleGesture, GddArchiveError> {
+        if !Arc::ptr_eq(&anchor.snapshot, &self.snapshot) {
+            return Err(GddArchiveError::StaleGraphNode);
+        }
+        if !pointer.alt
+            || self
+                .pick_canvas_path_anchor(document, selection, pointer.position)
+                .is_none_or(|picked| {
+                    picked.storage_id != anchor.storage_id || picked.point != anchor.point
+                })
+        {
+            return Err(GddArchiveError::UnsupportedCanvasPathHandle);
+        }
+        let (layer, _) = self
+            .canvas_path_layer(document, selection)
+            .ok_or(GddArchiveError::UnsupportedCanvasPathHandle)?;
+        let vector = document
+            .network_interface
+            .compute_modified_vector(layer)
+            .ok_or(GddArchiveError::UnsupportedCanvasPathHandle)?;
+        let point = vector
+            .all_connected(anchor.point)
+            .next()
+            .map(|handle| handle.to_manipulator_point())
+            .ok_or(GddArchiveError::UnsupportedCanvasPathHandle)?;
+        self.start_canvas_path_handle_drag(
+            document,
+            selection,
+            (anchor.storage_id, point),
+            size,
+            scale,
+            pointer,
+        )
+    }
+
+    fn start_canvas_path_handle_drag(
+        &self,
+        document: &DocumentMessageHandler,
+        selection: &GddCanvasArtworkHit,
+        (storage_id, point): (StorageNodeId, ManipulatorPointId),
+        size: DVec2,
+        scale: f64,
+        pointer: GddCanvasPathPointer,
+    ) -> Result<GddCanvasPathHandleGesture, GddArchiveError> {
         if !pointer.position.is_finite()
             || !size.is_finite()
             || size.min_element() <= 0.
@@ -11714,7 +11782,7 @@ impl InspectedGddV1 {
             .canvas_path_layer(document, selection)
             .ok_or(GddArchiveError::UnsupportedCanvasPathHandle)?;
         if StorageMetadataView::new(&document.network_interface).storage_node_id(&[], path)
-            != Some(handle.storage_id)
+            != Some(storage_id)
         {
             return Err(GddArchiveError::StaleGraphNode);
         }
@@ -11747,7 +11815,7 @@ impl InspectedGddV1 {
         shape.set_selected_layers(vec![layer]);
         let mut gesture = GddCanvasPathHandleGesture {
             snapshot: self.snapshot.clone(),
-            storage_id: handle.storage_id,
+            storage_id,
             layer,
             path,
             source_vector,
@@ -11775,7 +11843,7 @@ impl InspectedGddV1 {
             },
             pointer,
         )?;
-        if !gesture.shape.selected_points().copied().eq([handle.point]) {
+        if gesture.selected_handle() != Some(point) {
             return Err(GddArchiveError::UnsupportedCanvasPathHandle);
         }
         Ok(gesture)
