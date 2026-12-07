@@ -14066,6 +14066,62 @@ impl InspectedGddV1 {
         Some((points, segments))
     }
 
+    pub fn select_canvas_path_connected_contour(
+        &self,
+        document: &DocumentMessageHandler,
+        selection: &GddCanvasArtworkHit,
+        position: DVec2,
+        select_points: bool,
+        select_segments: bool,
+    ) -> Option<(Vec<ManipulatorPointId>, Vec<SegmentId>)> {
+        if !position.is_finite() || (!select_points && !select_segments) {
+            return None;
+        }
+        let (layer, _) = self.canvas_path_layer(document, selection)?;
+        let hit = self.hit_test_canvas_artwork(document, position)?;
+        if hit.layer_path() != selection.layer_path() {
+            return None;
+        }
+        let interface = &document.network_interface;
+        let transform = document
+            .metadata()
+            .transform_to_viewport_if_feeds(layer, interface);
+        if !transform.inverse().is_finite() {
+            return None;
+        }
+        let vector = interface.compute_modified_vector(layer)?;
+        let mut shape = ShapeState::default();
+        shape.set_selected_layers(vec![layer]);
+        if shape
+            .find_nearest_point_indices(
+                interface,
+                position,
+                graphite_editor::consts::SELECTION_THRESHOLD,
+            )
+            .is_some()
+        {
+            return None;
+        }
+        shape.select_connected(document, layer, position, select_points, select_segments);
+        let state = shape.selected_shape_state.get(&layer)?;
+        let points = vector
+            .point_domain
+            .ids()
+            .iter()
+            .copied()
+            .map(ManipulatorPointId::Anchor)
+            .filter(|point| state.is_point_selected(*point))
+            .collect();
+        let segments = vector
+            .segment_domain
+            .ids()
+            .iter()
+            .copied()
+            .filter(|segment| state.is_segment_selected(*segment))
+            .collect();
+        Some((points, segments))
+    }
+
     pub fn select_all_canvas_path_geometry(
         &self,
         document: &DocumentMessageHandler,

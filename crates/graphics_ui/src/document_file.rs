@@ -7984,6 +7984,28 @@ impl GraphiteDocumentItem {
         let gesture = selection_target
             .map(CanvasPathSelectionGesture::Pick)
             .or_else(|| {
+                if event.click_count != 2
+                    || event.modifiers != gpui::Modifiers::default()
+                    || handle.is_some()
+                    || anchor.is_some()
+                    || mold.is_some()
+                {
+                    return None;
+                }
+                archive
+                    .select_canvas_path_connected_contour(
+                        document,
+                        &artwork,
+                        start,
+                        path_mode.points(),
+                        path_mode.segments(),
+                    )
+                    .map(|(points, segments)| CanvasPathSelectionGesture::Connected {
+                        points,
+                        segments,
+                    })
+            })
+            .or_else(|| {
                 (handle.is_none() && anchor.is_none() && mold.is_none()).then(|| {
                     if event.modifiers.control {
                         CanvasPathSelectionGesture::Lasso(Vec::new())
@@ -8000,14 +8022,14 @@ impl GraphiteDocumentItem {
             else {
                 return false;
             };
-            let pick = matches!(gesture, CanvasPathSelectionGesture::Pick(_));
+            let click = gesture.is_click();
             let press = crate::tools::CanvasPathSelectionPress {
                 gesture,
                 pane,
                 start,
                 cancelled: false,
             };
-            if pick {
+            if click {
                 tool.position_form = None;
                 tool.pending_region = None;
                 tool.selection_press = Some(press);
@@ -8286,10 +8308,21 @@ impl GraphiteDocumentItem {
         {
             if press.pane == pane && Arc::ptr_eq(&self.model.read(cx).revision, &canvas.revision) {
                 let position = logical_vector(event.position - pane.origin);
-                if let CanvasPathSelectionGesture::Pick(target) = press.gesture {
+                if press.gesture.is_click() {
                     press.update(position);
                     if !press.cancelled {
-                        tool.select(target, event.modifiers.shift);
+                        match press.gesture {
+                            CanvasPathSelectionGesture::Pick(target) => {
+                                tool.select(target, event.modifiers.shift);
+                            }
+                            CanvasPathSelectionGesture::Connected { points, segments }
+                                if event.modifiers == gpui::Modifiers::default() =>
+                            {
+                                tool.selected = points;
+                                tool.selected_segments = segments;
+                            }
+                            _ => {}
+                        }
                     }
                 } else {
                     self.finish_scene_path_region(press, event.modifiers, cx);
@@ -41550,6 +41583,7 @@ pub(crate) mod tests {
     enum SavedVectorFixturePath {
         SingleCurve,
         Full,
+        FullFilled,
         CollapsedJoinHandle,
     }
 
@@ -41620,6 +41654,18 @@ pub(crate) mod tests {
             curve.line_to((61., 77.));
         }
         let curve = VectorModification::create_from_vector(&Vector::from_bezpath(curve));
+        let paint = matches!(path, SavedVectorFixturePath::FullFilled).then(|| {
+            let paint = resolve_proto_node_type(graphite_std::vector_nodes::fill::IDENTIFIER)
+                .expect("pinned Fill")
+                .node_template_input_override([
+                    Some(NodeInput::node(NodeId(10), 0)),
+                    Some(NodeInput::value(TaggedValue::Color(Color::BLUE), false)),
+                ])
+                .into_parts()
+                .0;
+            (NodeId(17), paint)
+        });
+        let content = paint.as_ref().map_or(NodeId(10), |(id, _)| *id);
         let path = resolve_network_node_type("Path")
             .expect("pinned Path")
             .node_template_input_override([
@@ -41634,7 +41680,7 @@ pub(crate) mod tests {
         let stroke = resolve_proto_node_type(stroke::IDENTIFIER)
             .expect("pinned Stroke")
             .node_template_input_override([
-                Some(NodeInput::node(NodeId(10), 0)),
+                Some(NodeInput::node(content, 0)),
                 Some(NodeInput::value(TaggedValue::Color(Color::BLUE), false)),
                 Some(NodeInput::value(TaggedValue::Number(6.), false)),
             ])
@@ -41715,7 +41761,11 @@ pub(crate) mod tests {
                         extra_board.as_ref().map(|(id, _)| NodeInput::node(*id, 0)),
                         Some(NodeInput::node(NodeId(2), 0)),
                         origin,
-                        DVec2::new(220., 160.),
+                        if paint.is_some() {
+                            DVec2::new(300., 240.)
+                        } else {
+                            DVec2::new(220., 160.)
+                        },
                     ),
                 ),
                 (NodeId(2), group(None, NodeId(16))),
@@ -41729,6 +41779,7 @@ pub(crate) mod tests {
             ]
             .into_iter()
             .chain(extra_board)
+            .chain(paint)
             .chain(preview_rectangle(
                 NodeId(12),
                 NodeId(13),
@@ -43237,6 +43288,13 @@ pub(crate) mod tests {
         cx: &mut TestAppContext,
     ) {
         check_native_path_topology_edit(cx, NativePathTopologyTest::Break).await;
+    }
+
+    #[gpui::test]
+    async fn at_gra_path_003_2_workspace_double_click_selects_a_connected_contour(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_path_topology_edit(cx, NativePathTopologyTest::ConnectedContour).await;
     }
 
     #[gpui::test]
@@ -49497,6 +49555,7 @@ pub(crate) mod tests {
 
     enum NativePathTopologyTest {
         Pen,
+        ConnectedContour,
         HandleOverlay,
         HandleFromAnchor,
         CoupleHandleAnchor,
@@ -49547,6 +49606,8 @@ pub(crate) mod tests {
         } = if matches!(edit, NativePathTopologyTest::RestoreCollapsedHandle) {
             saved_vector_fixture_with_path(None, None, SavedVectorFixturePath::CollapsedJoinHandle)
                 .await
+        } else if matches!(edit, NativePathTopologyTest::ConnectedContour) {
+            saved_vector_fixture_with_path(None, None, SavedVectorFixturePath::FullFilled).await
         } else {
             saved_vector_fixture_with_full_path(None, None, full_path).await
         };
@@ -49714,6 +49775,144 @@ pub(crate) mod tests {
                 model.gdd_contents().expect("source archive").history_len(),
             )
         });
+        if matches!(edit, NativePathTopologyTest::ConnectedContour) {
+            use graphite_std::vector::misc::ManipulatorPointId;
+            use std::collections::BTreeSet;
+
+            let closed = before
+                .stroke_manipulator_groups()
+                .find(|(_, closed)| *closed)
+                .expect("closed contour")
+                .0;
+            let anchors = closed.iter().map(|group| group.id).collect::<BTreeSet<_>>();
+            let segments = before
+                .segment_iter()
+                .filter_map(|(id, _, first, last)| {
+                    (anchors.contains(&first) && anchors.contains(&last)).then_some(id)
+                })
+                .collect::<BTreeSet<_>>();
+            assert_eq!(anchors.len(), 3);
+            assert_eq!(segments.len(), 3);
+            let inside = origin + curve_to_artboard.transform_point2(DVec2::new(108., 67.));
+            let pane_point = item.read_with(window, |item, _| {
+                let canvas = item.scene_canvas.as_ref().expect("Canvas");
+                canvas
+                    .navigation
+                    .expect("scene camera")
+                    .document_to_pane(canvas.target.expect("Canvas target").logical_size())
+                    .transform_point2(inside)
+            });
+            let location =
+                pane.origin + gpui::point(px(pane_point.x as f32), px(pane_point.y as f32));
+            item.read_with(window, |item, cx| {
+                let (archive, document, artwork) = item.scene_path_context(cx).expect("saved Path");
+                let hit = archive
+                    .hit_test_canvas_artwork(document, pane_point)
+                    .expect("rendered contour interior");
+                assert_eq!(hit.layer_path(), artwork.layer_path());
+            });
+            let double_click = |window: &mut gpui::VisualTestContext, cancel| {
+                click_graph_point(
+                    window,
+                    location,
+                    gpui::MouseButton::Left,
+                    Default::default(),
+                );
+                window.simulate_event(gpui::MouseDownEvent {
+                    position: location,
+                    button: gpui::MouseButton::Left,
+                    modifiers: Default::default(),
+                    click_count: 2,
+                    first_mouse: false,
+                });
+                paint(window);
+                if cancel {
+                    window.simulate_keystrokes("escape");
+                }
+                window.simulate_event(gpui::MouseUpEvent {
+                    position: location,
+                    button: gpui::MouseButton::Left,
+                    modifiers: Default::default(),
+                    click_count: 2,
+                });
+                window.run_until_parked();
+                paint(window);
+            };
+            double_click(window, true);
+            item.read_with(window, |item, _| {
+                let path = item
+                    .scene_canvas
+                    .as_ref()
+                    .expect("Canvas")
+                    .path_tool
+                    .as_ref()
+                    .expect("Path");
+                assert!(path.selected.is_empty() && path.selected_segments.is_empty());
+            });
+            for mode in [
+                CanvasPathEditingMode::Point,
+                CanvasPathEditingMode::Segment,
+                CanvasPathEditingMode::Both,
+            ] {
+                match mode {
+                    CanvasPathEditingMode::Point => {}
+                    CanvasPathEditingMode::Segment => {
+                        click(window, "GRAPHITE-GDD-PATH-MODE-SEGMENT")
+                    }
+                    CanvasPathEditingMode::Both => {
+                        let shift = gpui::Modifiers {
+                            shift: true,
+                            ..Default::default()
+                        };
+                        let control = window
+                            .debug_bounds("GRAPHITE-GDD-PATH-MODE-POINT")
+                            .expect("Point mode");
+                        window.simulate_modifiers_change(shift);
+                        click_graph_point(window, control.center(), gpui::MouseButton::Left, shift);
+                        window.simulate_modifiers_change(Default::default());
+                        paint(window);
+                    }
+                }
+                double_click(window, false);
+                item.read_with(window, |item, cx| {
+                    let canvas = item.scene_canvas.as_ref().expect("Canvas");
+                    let tool = canvas.path_tool.as_ref().expect("Path");
+                    assert_eq!(canvas.path_editing_mode, mode);
+                    let selected = tool
+                        .selected
+                        .iter()
+                        .map(|point| match point {
+                            ManipulatorPointId::Anchor(id) => *id,
+                            _ => panic!("connected contour selected a handle"),
+                        })
+                        .collect::<BTreeSet<_>>();
+                    if mode.points() {
+                        assert_eq!(selected, anchors);
+                    } else {
+                        assert!(selected.is_empty());
+                    }
+                    if mode.segments() {
+                        assert_eq!(
+                            tool.selected_segments
+                                .iter()
+                                .copied()
+                                .collect::<BTreeSet<_>>(),
+                            segments
+                        );
+                    } else {
+                        assert!(tool.selected_segments.is_empty());
+                    }
+                    assert!(Arc::ptr_eq(&item.model.read(cx).revision, &baseline.0));
+                    assert!(!item.is_dirty(cx));
+                });
+                assert_eq!(saved_vector(window), before);
+            }
+            assert_eq!(
+                filesystem.load_bytes(&source).await.expect("original ZIP"),
+                original.as_ref()
+            );
+            return;
+        }
         if matches!(edit, NativePathTopologyTest::HandleOverlay) {
             use graphite_std::vector::misc::ManipulatorPointId;
 
