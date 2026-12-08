@@ -6330,7 +6330,9 @@ pub(crate) mod tests {
                     "goal",
                     "grind",
                     "recipe/builtin/release-risk",
-                    "release-risk"
+                    "release-risk",
+                    "recipe/builtin/feature-specification",
+                    "feature-specification"
                 ]
             );
             assert!(!native_names.iter().any(|name| name == "help"));
@@ -6345,6 +6347,8 @@ pub(crate) mod tests {
                             | "schedules"
                             | "recipe/builtin/release-risk"
                             | "release-risk"
+                            | "recipe/builtin/feature-specification"
+                            | "feature-specification"
                     )
                 );
             }

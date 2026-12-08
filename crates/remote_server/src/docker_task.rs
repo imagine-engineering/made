@@ -158,10 +158,6 @@ pub(super) fn run(identity: &str, mut command: Command) -> Result<i32> {
     }
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "Docker Task control runs outside GPUI"
-)]
 pub(super) fn cancel(identity: &str) -> Result<()> {
     let address = address(identity)?;
     let deadline = Instant::now() + CANCEL_TIMEOUT;

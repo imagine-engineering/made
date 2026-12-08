@@ -5856,7 +5856,9 @@ mod internal_tests {
                     "goal",
                     "grind",
                     "recipe/builtin/release-risk",
-                    "release-risk"
+                    "release-risk",
+                    "recipe/builtin/feature-specification",
+                    "feature-specification"
                 ]
             );
             for command_name in [GOAL_COMMAND_NAME, GRIND_COMMAND_NAME] {
