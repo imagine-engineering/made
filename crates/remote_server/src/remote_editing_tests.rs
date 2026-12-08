@@ -9505,6 +9505,54 @@ async fn test_remote_root_rename(cx: &mut TestAppContext, server_cx: &mut TestAp
 }
 
 #[gpui::test]
+async fn test_remote_file_preserves_private_classification(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(
+        "/code/classification",
+        json!({
+            "private.txt": "fixture",
+            "ordinary.txt": "fixture",
+        }),
+    )
+    .await;
+
+    let (project, _) = init_test(&fs, cx, server_cx).await;
+    server_cx.update(|cx| {
+        SettingsStore::update_global(cx, |store, cx| {
+            store
+                .set_server_settings(r#"{"private_files": ["**/private.txt"]}"#, cx)
+                .expect("valid private file settings");
+        });
+    });
+    let (worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree("/code/classification", true, cx)
+        })
+        .await
+        .expect("remote classification worktree");
+    let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
+
+    for (path, expected_private) in [("private.txt", true), ("ordinary.txt", false)] {
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_buffer((worktree_id, rel_path(path)), cx)
+            })
+            .await
+            .expect("remote fixture buffer");
+        buffer.read_with(cx, |buffer, _| {
+            assert_eq!(
+                buffer.file().expect("remote fixture file").is_private(),
+                expected_private,
+                "unexpected privacy classification for {path}",
+            );
+        });
+    }
+}
+
+#[gpui::test]
 async fn test_remote_rename_entry(cx: &mut TestAppContext, server_cx: &mut TestAppContext) {
     let fs = FakeFs::new(server_cx.executor());
     fs.insert_tree(
