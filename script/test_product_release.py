@@ -46,12 +46,15 @@ def published_release(version, scope="full"):
     decision = dict(DECISION, version=version, tag="copper-v" + version,
                     channel="preview" if "-" in version else "stable", prerelease="-" in version,
                     preparation_scope=scope)
-    names = list(release.verification_asset_names("rust", version))
+    names = list(release.verification_asset_names(f"rust-{version}"))
     names += [f"rust-{version}-macos-aarch64.dmg", "verification-rust-macos-aarch64.json"]
     if scope == "full":
         linux = f"rust-{version}-linux-x86_64.tar.gz"
         names += [linux, linux + ".asc", linux + ".pub", "verification-rust-linux-x86_64.json",
                   f"rust-{version}-windows-x86_64.exe", "verification-rust-windows-x86_64.json"]
+    elif scope == release.MIXED_PREVIEW_SCOPE:
+        names += [f"rust-{version}-linux-x86_64-unsigned-manual-install.tar.gz", "verification-rust-linux-x86_64.json",
+                  f"rust-{version}-windows-x86_64-unsigned-manual-install.exe", "verification-rust-windows-x86_64.json"]
     return dict(draft(), tag_name=decision["tag"], draft=False, published_at="date", prerelease=decision["prerelease"],
                 body=release.marker(decision) + "\n" + release.ready_marker(decision),
                 assets=[{"name": name, "state": "uploaded", "digest": "sha256:" + "a" * 64} for name in names])
@@ -357,8 +360,11 @@ class DraftSafety(unittest.TestCase):
                 def text(path, *args, **kwargs):
                     return json.dumps(plan if path.name == row["plan_file"] else receipt)
                 read.side_effect = text
-                hashes, _ = release.package_inventory(decision, root)
-                self.assertIn(filename, hashes)
+                assets, _ = release.package_inventory(decision, root)
+                self.assertEqual(assets, {
+                    f"{decision['tag']}-macos-aarch64.dmg": root / filename,
+                    f"{decision['tag']}-macos-aarch64-verification.json": receipt_path,
+                })
                 for key, value in (("commit_sha", "b" * 40), ("product_id", "jvm"), ("version", "0.2.0"), ("channel", "stable"), ("signing", "off"), ("sha256", "bad")):
                     bad = dict(receipt, **{key: value})
                     read.side_effect = lambda path, *args, **kwargs: json.dumps(plan if path.name == row["plan_file"] else bad)
@@ -379,7 +385,7 @@ class DraftSafety(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, patch.object(release, "load_decision", return_value=DECISION), \
                 patch.dict(os.environ, EXPECTED_COMMIT=DECISION["commit_sha"], EXPECTED_PRODUCT="rust", EXPECTED_TAG=DECISION["tag"], EXPECTED_SCOPE="full", GITHUB_RUN_ID="123"), \
                 patch.object(release, "guard", return_value=("owner/repo", [run()])) as guard, \
-                patch.object(release, "package_inventory", return_value=({"package": "digest"}, [])), \
+                patch.object(release, "package_inventory", return_value=({"package": Path("package")}, [])), \
                 patch.object(release, "release_notes", return_value="notes"), \
                 patch.object(release, "existing_release", return_value=None), \
                 patch.object(release, "checksum", return_value="digest"), \
@@ -390,7 +396,7 @@ class DraftSafety(unittest.TestCase):
             os.chdir(directory)
             try:
                 Path("release-artifacts").mkdir()
-                assets = [{"name": name, "state": "uploaded", "digest": "sha256:digest"} for name in ("package", "rust-0.1.0-rc.1-verification.json", "rust-0.1.0-rc.1-SHA256SUMS")]
+                assets = [{"name": name, "state": "uploaded", "digest": "sha256:digest"} for name in ("package", "copper-v0.1.0-rc.1-verification.json", "copper-v0.1.0-rc.1-SHA256SUMS")]
                 api.side_effect = [draft(), draft(), draft(), draft(), draft(assets=assets), draft(assets=assets)]
                 with contextlib.redirect_stdout(io.StringIO()):
                     release.draft()
@@ -485,11 +491,11 @@ class TagPushAndDraft(unittest.TestCase):
             return {"status": "identical"}
         self.fail(f"unexpected API request: {path}")
 
-    def store_asset(self, name, live, path):
+    def store_asset(self, name, live, path, filename):
         self.assertEqual(name, "owner/repo")
         self.assertEqual(live["id"], 42)
-        self.uploaded.append(path.name)
-        self.live["assets"].append({"name": path.name, "state": "uploaded",
+        self.uploaded.append(filename)
+        self.live["assets"].append({"name": filename, "state": "uploaded",
                                     "digest": "sha256:" + release.checksum(path)})
 
     def prepare_files(self):
@@ -646,12 +652,28 @@ class TagPushAndDraft(unittest.TestCase):
         self.assertFalse(self.live["draft"])
         self.assertTrue(self.live["prerelease"])
         self.assertIn("unsigned, manual install", self.live["body"])
-        assets = {asset["name"] for asset in self.live["assets"]}
-        self.assertIn(rows["macos"]["artifact_name"], assets)
-        self.assertIn(f"rust-{self.decision['version']}-windows-x86_64-unsigned-manual-install.exe", assets)
-        self.assertIn(f"rust-{self.decision['version']}-linux-x86_64-unsigned-manual-install.tar.gz", assets)
-        self.assertNotIn(rows["windows"]["artifact_name"], assets)
-        self.assertNotIn(rows["linux"]["artifact_name"], assets)
+        assets = {asset["name"]: asset["digest"] for asset in self.live["assets"]}
+        tag = self.decision["tag"]
+        macos_package = f"{tag}-macos-aarch64.dmg"
+        manifest_name = f"{tag}-verification.json"
+        checksum_name = f"{tag}-SHA256SUMS"
+        self.assertEqual(set(assets), {
+            macos_package, f"{tag}-macos-aarch64-verification.json",
+            f"{tag}-windows-x86_64-unsigned-manual-install.exe", f"{tag}-windows-x86_64-verification.json",
+            f"{tag}-linux-x86_64-unsigned-manual-install.tar.gz", f"{tag}-linux-x86_64-verification.json",
+            manifest_name, checksum_name,
+        })
+        directory = Path("release-artifacts")
+        expected_digests = {name: digest.removeprefix("sha256:") for name, digest in assets.items()}
+        manifest = json.loads((directory / manifest_name).read_text())
+        self.assertEqual(manifest["sha256"], {name: digest for name, digest in expected_digests.items()
+                                               if name not in (manifest_name, checksum_name)})
+        for record in manifest["packages"]:
+            self.assertEqual(record["sha256"], expected_digests[record["release_asset_name"]])
+            self.assertIn(record["release_receipt_name"], manifest["sha256"])
+            self.assertEqual(record["sha256"], release.checksum(directory / record["artifact_name"]))
+        self.assertEqual((directory / checksum_name).read_text().splitlines(),
+                         [f"{digest}  {name}" for name, digest in sorted(expected_digests.items()) if name != checksum_name])
         product = next(product for product in release.catalog_products() if product["id"] == "rust")
         for platform in (None, "windows", "linux"):
             self.assertIsNone(release.latest_release([self.live], product, "preview", platform))
@@ -659,8 +681,11 @@ class TagPushAndDraft(unittest.TestCase):
         self.assertIsNone(release.latest_release([self.live], product, "stable", "macos"))
         with contextlib.redirect_stdout(io.StringIO()) as output:
             release.latest("rust", "preview", "macos")
-        self.assertEqual([asset["name"] for asset in json.loads(output.getvalue())["assets"]],
-                         [rows["macos"]["artifact_name"]])
+        self.assertEqual([asset["name"] for asset in json.loads(output.getvalue())["assets"]], [macos_package])
+        mixed_names = dict(self.live, assets=[dict(asset, name=rows["macos"]["artifact_name"])
+                                             if asset["name"] == macos_package else asset
+                                             for asset in self.live["assets"]])
+        self.assertIsNone(release.latest_release([mixed_names], product, "preview", "macos"))
         changes = self.changes.copy()
         release.plan_copper_release(self.decision["tag"], "prerelease", include_unsigned_downloads=True)
         self.assertEqual(self.changes, changes)
@@ -685,9 +710,9 @@ class TagPushAndDraft(unittest.TestCase):
         package_path.write_bytes(b"linux")
         self.assertEqual(self.changes, [])
 
-        def corrupt_uploaded_digest(name, live, path):
-            self.store_asset(name, live, path)
-            if path.name.endswith("-unsigned-manual-install.tar.gz"):
+        def corrupt_uploaded_digest(name, live, path, filename):
+            self.store_asset(name, live, path, filename)
+            if filename.endswith("-unsigned-manual-install.tar.gz"):
                 self.live["assets"][-1]["digest"] = "sha256:" + "0" * 64
 
         self.upload.side_effect = corrupt_uploaded_digest
@@ -751,6 +776,9 @@ class TagPushAndDraft(unittest.TestCase):
         self.assertEqual(self.live["make_latest"], "false" if prerelease else "true")
         self.assertFalse(self.live["draft"])
         self.assertIn(f"/releases/tag/{self.decision['tag']}", (self.root / "summary").read_text())
+        self.assertEqual({asset["name"] for asset in self.live["assets"]},
+                         {f"{self.decision['tag']}-{suffix}" for suffix in (
+                             "macos-aarch64.dmg", "macos-aarch64-verification.json", "verification.json", "SHA256SUMS")})
         changes = self.changes.copy()
         release.draft()
         os.environ["GITHUB_OUTPUT"] = str(self.root / "outputs")
@@ -786,10 +814,10 @@ class TagPushAndDraft(unittest.TestCase):
 
     def test_interrupted_upload_reuses_identical_assets_preserves_notes_and_completes(self):
         self.prepare_files()
-        def interrupt(name, live, path):
+        def interrupt(name, live, path, filename):
             if self.uploaded:
                 raise RuntimeError("simulated transport failure")
-            self.store_asset(name, live, path)
+            self.store_asset(name, live, path, filename)
         self.upload.side_effect = interrupt
         with self.assertRaisesRegex(RuntimeError, "transport failure"):
             release.draft()
@@ -810,8 +838,8 @@ class TagPushAndDraft(unittest.TestCase):
 
     def test_moved_tag_stops_mid_upload(self):
         self.prepare_files()
-        def move_tag(name, live, path):
-            self.store_asset(name, live, path)
+        def move_tag(name, live, path, filename):
+            self.store_asset(name, live, path, filename)
             self.tag_sha = "b" * 40
         self.upload.side_effect = move_tag
         with self.assertRaisesRegex(ValueError, "tag changed"):
@@ -820,8 +848,8 @@ class TagPushAndDraft(unittest.TestCase):
 
     def test_retagging_the_draft_stops_mid_upload(self):
         self.prepare_files()
-        def retag_draft(name, live, path):
-            self.store_asset(name, live, path)
+        def retag_draft(name, live, path, filename):
+            self.store_asset(name, live, path, filename)
             self.live["tag_name"] = "copper-v0.2.0-rc.1"
         self.upload.side_effect = retag_draft
         with self.assertRaisesRegex(ValueError, "different product, commit, version"):
@@ -844,21 +872,29 @@ class TagPushAndDraft(unittest.TestCase):
     def test_upload_transport_is_bound_to_the_release_id(self):
         self.prepare_files()
         path = Path("release-artifacts", self.row["artifact_name"])
+        filename = f"{self.decision['tag']}-macos-aarch64.dmg"
         live = {"id": 42, "upload_url": "https://uploads.github.com/repos/owner/repo/releases/42/assets{?name,label}"}
         with patch.object(release, "HTTPSConnection") as connection, patch.dict(os.environ, GH_TOKEN="test-token"):
             connection.return_value.getresponse.return_value.status = 201
-            self.real_upload("owner/repo", live, path)
+            self.real_upload("owner/repo", live, path, filename)
             args = connection.return_value.request.call_args.args
-            self.assertEqual(args[:2], ("POST", f"/repos/owner/repo/releases/42/assets?name={path.name}"))
+            self.assertEqual(args[:2], ("POST", f"/repos/owner/repo/releases/42/assets?name={filename}"))
             self.assertEqual(args[3]["Content-Length"], str(path.stat().st_size))
             connection.return_value.getresponse.return_value.status = 403
             with self.assertRaisesRegex(RuntimeError, "immutability"):
-                self.real_upload("owner/repo", live, path)
+                self.real_upload("owner/repo", live, path, filename)
             with self.assertRaisesRegex(ValueError, "endpoint does not match"):
-                self.real_upload("owner/repo", dict(live, upload_url="https://example.com/assets"), path)
+                self.real_upload("owner/repo", dict(live, upload_url="https://example.com/assets"), path, filename)
 
 
 class ProductIsolation(unittest.TestCase):
+    def test_historical_mixed_downloads_keep_preview_update_eligibility(self):
+        product = next(product for product in release.catalog_products() if product["id"] == "rust")
+        published = published_release("0.1.1-rc.1", release.MIXED_PREVIEW_SCOPE)
+        self.assertEqual(release.latest_release([published], product, "preview", "macos"), published)
+        for platform in (None, "linux", "windows"):
+            self.assertIsNone(release.latest_release([published], product, "preview", platform))
+
     def test_macos_only_publication_never_becomes_a_windows_linux_or_generic_update(self):
         partial = dict(DECISION, tag="copper-v0.2.0", version="0.2.0", channel="stable", prerelease=False,
                        preparation_scope="macos-only", matrix={"include": [{"platform": "macos"}]})
@@ -933,11 +969,12 @@ class ProductIsolation(unittest.TestCase):
             self.assertEqual(release.check_release_ci("owner/repo", decision)[0]["id"], 10)
         with self.assertRaisesRegex(ValueError, "independent gate"):
             release.check_groovy_prerelease(dict(decision, release_gate_variable="OTHER"))
-        names = [*release.verification_asset_names("jvm", decision["version"]),
-                 "jvm-0.1.0-rc.1-macos-aarch64.dmg", "verification-jvm-macos-aarch64.json",
-                 "jvm-0.1.0-rc.1-linux-x86_64-unsigned-manual-install.tar.gz",
-                 "jvm-0.1.0-rc.1-windows-x86_64-unsigned-manual-install.exe",
-                 "verification-jvm-linux-x86_64.json", "verification-jvm-windows-x86_64.json"]
+        names = ["jvm-v0.1.0-rc.1-verification.json", "jvm-v0.1.0-rc.1-SHA256SUMS",
+                 "jvm-v0.1.0-rc.1-macos-aarch64.dmg", "jvm-v0.1.0-rc.1-macos-aarch64-verification.json",
+                 "jvm-v0.1.0-rc.1-linux-x86_64-unsigned-manual-install.tar.gz",
+                 "jvm-v0.1.0-rc.1-windows-x86_64-unsigned-manual-install.exe",
+                 "jvm-v0.1.0-rc.1-linux-x86_64-verification.json",
+                 "jvm-v0.1.0-rc.1-windows-x86_64-verification.json"]
         published = dict(draft(), tag_name=decision["tag"], draft=False, published_at="date",
                          body=release.marker(decision) + "\n" + release.ready_marker(decision),
                          assets=[{"name": name, "state": "uploaded", "digest": "sha256:" + "a" * 64}
