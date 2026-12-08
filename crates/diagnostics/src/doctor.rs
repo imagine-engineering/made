@@ -5695,7 +5695,10 @@ impl DoctorHistoryStore {
         Ok(store)
     }
 
-    #[cfg(test)]
+    #[cfg(all(
+        test,
+        any(feature = "agentic", feature = "jvm-tools", feature = "rust-tools")
+    ))]
     pub(crate) fn for_test_database(database: &db::AppDatabase) -> Self {
         Self::from_database(database)
     }
@@ -5852,74 +5855,6 @@ impl DoctorHistoryStore {
             Ok(())
         })
         .await
-    }
-
-    pub(crate) async fn review_clear(&self, product: DoctorProduct) -> Result<String> {
-        let cache = self.snapshots.lock().await;
-        self.database.write(|_| ()).await;
-        let value = self
-            .database
-            .scoped(HISTORY_NAMESPACE)
-            .read(product.name())?;
-        Self::ensure_clearable(product, value.as_deref(), cache.get(&product))?;
-        Ok(Self::history_fingerprint(value.as_deref()))
-    }
-
-    fn history_fingerprint(value: Option<&str>) -> String {
-        use sha2::{Digest as _, Sha256};
-        format!("{:x}", Sha256::digest(value.unwrap_or_default().as_bytes()))
-    }
-
-    fn ensure_clearable(
-        product: DoctorProduct,
-        value: Option<&str>,
-        cached: Option<&DoctorHistorySnapshot>,
-    ) -> Result<()> {
-        ensure!(
-            !cached.is_some_and(|snapshot| snapshot
-                .records
-                .iter()
-                .any(|record| record.outcome.is_active())),
-            "Stop active Doctor actions before clearing history"
-        );
-        if let Some(value) = value.filter(|value| value.len() <= MAX_HISTORY_BYTES)
-            && let Ok(snapshot) = serde_json::from_str::<DoctorHistorySnapshot>(value)
-            && snapshot.validate(product).is_ok()
-        {
-            ensure!(
-                !snapshot
-                    .records
-                    .iter()
-                    .any(|record| record.outcome.is_active()),
-                "Stop active Doctor actions before clearing history"
-            );
-        }
-        Ok(())
-    }
-
-    pub(crate) async fn clear_reviewed(
-        &self,
-        product: DoctorProduct,
-        expected: &str,
-    ) -> Result<()> {
-        let mut cache = self.snapshots.lock().await;
-        self.database.write(|_| ()).await;
-        let value = self
-            .database
-            .scoped(HISTORY_NAMESPACE)
-            .read(product.name())?;
-        ensure!(
-            Self::history_fingerprint(value.as_deref()) == expected,
-            "Doctor history changed after review; review clearing again"
-        );
-        Self::ensure_clearable(product, value.as_deref(), cache.get(&product))?;
-        let empty = DoctorHistorySnapshot::default();
-        self.database
-            .scoped(HISTORY_NAMESPACE)
-            .write(product.name().to_owned(), serde_json::to_string(&empty)?)
-            .await?;
-        cache.insert(product, empty);
-        Ok(())
     }
 
     pub async fn clear(&self, product: DoctorProduct, now: u64) -> Result<()> {

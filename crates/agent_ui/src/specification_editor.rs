@@ -558,7 +558,12 @@ impl SpecificationEditor {
                             if let Some((offset, length)) = target.range(&text) {
                                 let range =
                                     MultiBufferOffset(offset)..MultiBufferOffset(offset + length);
-                                editor.unfold_ranges(&[range.clone()], false, false, cx);
+                                editor.unfold_ranges(
+                                    std::slice::from_ref(&range),
+                                    false,
+                                    false,
+                                    cx,
+                                );
                                 editor.change_selections(
                                     SelectionEffects::scroll(Autoscroll::center()),
                                     window,

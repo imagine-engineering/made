@@ -417,13 +417,28 @@ pub fn init(cx: &mut App) {
                     new_thread_in_workspace(workspace, window, cx);
                 })
                 .register_action(|workspace, _: &ResumeSpecification, window, cx| {
-                    AgentPanel::specification_workspace_action(workspace, SpecificationAction::Resume, window, cx);
+                    AgentPanel::specification_workspace_action(
+                        workspace,
+                        SpecificationAction::Resume,
+                        window,
+                        cx,
+                    );
                 })
                 .register_action(|workspace, _: &ReviewSpecification, window, cx| {
-                    AgentPanel::specification_workspace_action(workspace, SpecificationAction::Review, window, cx);
+                    AgentPanel::specification_workspace_action(
+                        workspace,
+                        SpecificationAction::Review,
+                        window,
+                        cx,
+                    );
                 })
                 .register_action(|workspace, _: &CheckSpecificationDrift, window, cx| {
-                    AgentPanel::specification_workspace_action(workspace, SpecificationAction::Drift, window, cx);
+                    AgentPanel::specification_workspace_action(
+                        workspace,
+                        SpecificationAction::Drift,
+                        window,
+                        cx,
+                    );
                 })
                 .register_action(|workspace, _: &NewTerminalThread, window, cx| {
                     if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
@@ -479,14 +494,19 @@ pub fn init(cx: &mut App) {
                 })
                 .register_action(|workspace, _: &ManageRecipes, window, cx| {
                     crate::recipe_dashboard::RecipeDashboard::open(
-                        workspace, crate::recipe_dashboard::RecipePage::Library, window, cx,
+                        workspace,
+                        crate::recipe_dashboard::RecipePage::Library,
+                        window,
+                        cx,
                     );
                 })
                 .register_action(|workspace, _: &crate::OpenRecipeDecision, window, cx| {
                     if let Some(dashboard) = workspace.active_item(cx).and_then(|item| {
                         item.downcast::<crate::recipe_dashboard::RecipeDashboard>()
                     }) {
-                        dashboard.update(cx, |dashboard, cx| dashboard.open_pending_decision(window, cx));
+                        dashboard.update(cx, |dashboard, cx| {
+                            dashboard.open_pending_decision(window, cx)
+                        });
                     }
                 })
                 .register_action(|workspace, _: &OpenGlobalAgentsMdRules, window, cx| {

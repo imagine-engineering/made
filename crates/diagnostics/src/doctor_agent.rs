@@ -38,6 +38,7 @@ impl DoctorNativeRepairAction {
     pub fn session_id(&self) -> Option<String> {
         self.session.borrow().clone()
     }
+    #[cfg(test)]
     pub(crate) fn mark_prompt_submitted(&self, cx: &App) -> anyhow::Result<()> {
         anyhow::ensure!(
             !self.submitted.get(),
@@ -2697,90 +2698,6 @@ pub(crate) mod tests {
         fn settings_view(&self, _: &mut App) -> Option<language_model::ProviderSettingsView> {
             None
         }
-    }
-
-    #[cfg(unix)]
-    pub(crate) fn doctor_docker_fixture(
-        generation: u64,
-        invalid_runtime: bool,
-        wait_for_cancellation: bool,
-        cx: &mut gpui::TestAppContext,
-    ) -> (util::test::TempTree, DockerPrerequisitePreview) {
-        use std::os::unix::fs::PermissionsExt;
-        cx.executor().allow_parking();
-        cx.update(|cx| {
-            release_channel::init_test(
-                "1.0.0".parse().expect("Fixture version"),
-                release_channel::ReleaseChannel::Stable,
-                cx,
-            )
-        });
-        let image_name = format!("example.com/made-test@sha256:{}", "a".repeat(64));
-        let engine = serde_json::json!({"ID":"fixture-engine", "OSType":"linux", "MemoryLimit":true, "SwapLimit":true, "CpuCfsPeriod":true, "CpuCfsQuota":true, "PidsLimit":true});
-        let image = serde_json::json!([{"Id":format!("sha256:{}", "b".repeat(64)), "Os":"linux", "Architecture":"amd64", "RepoDigests":[image_name], "Config":{"Volumes":null, "Env":["PATH=/usr/bin:/bin"]}}]);
-        let tree = util::test::TempTree::new(
-            serde_json::json!({ "engine": engine.to_string(), "image": image.to_string() }),
-        );
-        let root = tree
-            .path()
-            .canonicalize()
-            .expect("Private native CLI fixture");
-        let executable = root.join("docker");
-        let quote = |path: &std::path::Path| {
-            format!(
-                "'{}'",
-                path.to_str()
-                    .expect("Fixture path")
-                    .replace('\'', "'\"'\"'")
-            )
-        };
-        let wait = if wait_for_cancellation {
-            "exec /bin/sleep 300\n"
-        } else {
-            ""
-        };
-        let script = format!(
-            "#!/bin/sh\n/bin/echo query >> {}\n{wait}case \"$*\" in\n*'info --format='*) /bin/cat {} ;;\n*'image inspect '*) /bin/cat {} ;;\n*) /usr/bin/touch {}; exit 2 ;;\nesac\n",
-            quote(&root.join("queries")),
-            quote(&root.join("engine")),
-            quote(&root.join("image")),
-            quote(&root.join("unexpected-command"))
-        );
-        std::fs::write(&executable, script).expect("Native CLI fixture");
-        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))
-            .expect("Executable fixture");
-        let runtime_path = root.join("runtime");
-        let mut runtime = vec![0; 64];
-        runtime
-            .get_mut(..4)
-            .expect("Header")
-            .copy_from_slice(b"\x7fELF");
-        *runtime.get_mut(4).expect("Class") = 2;
-        *runtime.get_mut(5).expect("Endian") = 1;
-        *runtime.get_mut(18).expect("Architecture") = 62;
-        if invalid_runtime {
-            runtime.clear();
-        }
-        std::fs::write(&runtime_path, runtime)
-            .expect("Structure-only runtime fixture; never executed");
-        let client = agent::recipe_scan::ScanDockerClient::with_cli_for_test(
-            "unix:///tmp/doctor-fixture.sock".into(),
-            executable.clone(),
-        )
-        .expect("Existing CLI owner");
-        let preview = DockerPrerequisitePreview {
-            client,
-            identity: agent::recipe_scan::ScanContainerIdentity::new(
-                uuid::Uuid::new_v4(),
-                image_name,
-            )
-            .expect("Immutable fixture image"),
-            runtime: ReviewedDockerFile::inspect(&runtime_path).expect("Selected regular file"),
-            executable: ReviewedDockerFile::inspect(&executable).expect("Selected private CLI"),
-            expected_version: "1.0.0".into(),
-            generation,
-        };
-        (tree, preview)
     }
 
     #[test]

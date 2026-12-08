@@ -574,7 +574,7 @@ impl RecipeDashboard {
     ) -> AnyElement {
         let can_run = recipe.resolve_parameters(&self.parameters(cx)).is_ok();
         let launch_entry = entry.clone();
-        let schedule_entry = entry.clone();
+        let schedule_entry = entry;
         let mut content = v_flex().gap_4()
             .child(h_flex().justify_between().items_start().gap_2().flex_wrap()
                 .child(Headline::new(recipe.title.clone()).size(HeadlineSize::Medium))
