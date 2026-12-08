@@ -66,6 +66,11 @@ notarization API key. Configure the following GitHub secrets:
    signing and notarization checks. Open the run summary for the release link.
    Stable releases are marked **Latest**.
 
+Published filenames start with the full tag. For example,
+`copper-v0.1.2-rc.1-macos-aarch64.dmg` is listed under that same name in
+`copper-v0.1.2-rc.1-SHA256SUMS`. Existing releases keep the filenames recorded
+in their published checksums and download URLs.
+
 The optional Windows installer and Linux archive have
 `-unsigned-manual-install` in their filenames. Download them from GitHub
 Releases for manual installation. They stay out of automatic update feeds, and
