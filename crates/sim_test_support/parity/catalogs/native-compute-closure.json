@@ -28,7 +28,7 @@
     "crates/sim_tensor/src/backends": "7b7451c59f00510c5501522b687b9783bb363d9ca28b759fe5b4870e8d69d8e9",
     "crates/sim_tensor/src/operation_contract_records.rs": "ecd04f3dcbadc21c34c7b7282790961759d86f18d2c05c5c18e8648abdd24c08",
     "crates/sim_tensor/src/operation_resolutions": "a01476804bd34c2a721500058ccf1c3ae155fc4ac973c720a41aae68718748a2",
-    "crates/sim_tensor/src/ops": "fba11035b784471706aa99682a477414147b35d2309a735a7e745510983a5b18",
+    "crates/sim_tensor/src/ops": "f29c1918d7dd7aadd387ef4eb9f0f7d3dea76b44ffc16f2b8dfc3ce0348fe8c3",
     "crates/sim_test_support/fixtures/samplers/lms_comfy_model_0192/source_high_orders.json": "d32c51dec45ae1958e99e88fa9e74da35293e27d8b14f5080615c0d4374339bc",
     "crates/sim_test_support/fixtures/samplers/lms_comfy_model_0192/verify_source_high_orders.py": "365dc49d79203197e9e055b82ae4d6488b7e08db5560f8058884586608dac58e",
     "crates/sim_test_support/fixtures/tensor_operations": "9592f00b034686b88fc0aa9e715545592c7413eb20dbbb7e63e75865d932555a",

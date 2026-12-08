@@ -590,6 +590,118 @@ fn convolution_supports_grouped_three_dimensional_and_transposed_geometry()
 }
 
 #[test]
+fn convolution_rows_preserve_exact_grouped_fused_accumulation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (backend, workspace_authority) = backend()?;
+    let cancellation = CancellationToken::default();
+    let context = backend.execution_context(
+        StreamId::DEFAULT,
+        workspace_authority.authorize_workspace(0)?,
+        &cancellation,
+    );
+    let [batches, input_channels, height, width] = [2, 4, 16, 64];
+    let [
+        output_channels,
+        channels_per_group,
+        kernel_height,
+        kernel_width,
+    ] = [8, 2, 3, 3];
+    let input_shape = [batches, input_channels, height, width];
+    let weight_shape = [
+        output_channels,
+        channels_per_group,
+        kernel_height,
+        kernel_width,
+    ];
+    let input: Vec<f32> = (0..input_shape.iter().product())
+        .map(|index: usize| ((index % 29) as f32 - 14.0) / 13.0)
+        .collect();
+    let weights: Vec<f32> = (0..weight_shape.iter().product())
+        .map(|index: usize| ((index % 19) as f32 - 9.0) / 7.0)
+        .collect();
+    let biases = [-0.0, 0.3, -0.1, 0.1, 0.2, -0.7, 0.5, -0.5];
+    for (stride, padding, dilation, bias) in [
+        ([1, 1], [1, 1], [1, 1], Some(biases.as_slice())),
+        ([2, 3], [2, 3], [2, 1], None),
+    ] {
+        let geometry = ConvolutionGeometry::new(
+            2,
+            stride.to_vec(),
+            padding.to_vec(),
+            dilation.to_vec(),
+            2,
+            false,
+            vec![0, 0],
+        )?;
+        let result = convolution_with_context_exact_native(
+            &input,
+            &input_shape,
+            &weights,
+            &weight_shape,
+            bias,
+            &geometry,
+            DeviceId::CPU,
+            &context,
+        )?;
+        let output_height =
+            (height + padding[0] * 2 - (kernel_height - 1) * dilation[0] - 1) / stride[0] + 1;
+        let output_width =
+            (width + padding[1] * 2 - (kernel_width - 1) * dilation[1] - 1) / stride[1] + 1;
+        assert_eq!(
+            result.shape,
+            [batches, output_channels, output_height, output_width]
+        );
+        for batch in 0..batches {
+            for channel in 0..output_channels {
+                let group = channel / (output_channels / 2);
+                for output_y in 0..output_height {
+                    for output_x in 0..output_width {
+                        let mut expected = bias.map_or(0.0, |values| values[channel]);
+                        for input_channel in 0..channels_per_group {
+                            for kernel_y in 0..kernel_height {
+                                for kernel_x in 0..kernel_width {
+                                    let (Some(y), Some(x)) = (
+                                        (output_y * stride[0] + kernel_y * dilation[0])
+                                            .checked_sub(padding[0]),
+                                        (output_x * stride[1] + kernel_x * dilation[1])
+                                            .checked_sub(padding[1]),
+                                    ) else {
+                                        continue;
+                                    };
+                                    if y < height && x < width {
+                                        let input_index = ((batch * input_channels
+                                            + group * channels_per_group
+                                            + input_channel)
+                                            * height
+                                            + y)
+                                            * width
+                                            + x;
+                                        let weight_index = ((channel * channels_per_group
+                                            + input_channel)
+                                            * kernel_height
+                                            + kernel_y)
+                                            * kernel_width
+                                            + kernel_x;
+                                        expected = input[input_index]
+                                            .mul_add(weights[weight_index], expected);
+                                    }
+                                }
+                            }
+                        }
+                        let output_index = ((batch * output_channels + channel) * output_height
+                            + output_y)
+                            * output_width
+                            + output_x;
+                        assert_eq!(result.values[output_index].to_bits(), expected.to_bits());
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn every_assigned_convolution_geometry_preserves_cancellation_and_device_boundaries()
 -> Result<(), Box<dyn std::error::Error>> {
     let active = CancellationToken::default();
