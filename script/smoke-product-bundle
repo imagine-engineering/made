@@ -114,9 +114,10 @@ def main():
                 raise RuntimeError("Missing local Groovy qualification plan")
             plan["preparation_scope"] = "groovy-local-qualification"
     qualification_only = plan.get("qualification_only") is True
-    if qualification_only and (arguments.product != "jvm" or plan["channel"] != "preview"
+    if qualification_only and (arguments.product not in ("rust", "jvm")
+                               or plan["channel"] not in ("stable", "preview")
                                or os.environ.get("RELEASE_TAG")):
-        raise RuntimeError("Groovy qualification plans must be tagless and use the preview channel")
+        raise RuntimeError("qualification plans must be tagless and use a supported release channel")
     target_dir = Path(os.environ.get("CARGO_TARGET_DIR", plan["target_dir"]))
     artifact = (target_dir / "release" / plan["artifact_name"]).resolve(strict=True)
     executable = plan["executable_name"]
@@ -131,9 +132,13 @@ def main():
         and plan.get("channel") == "preview" and arguments.platform in ("windows", "linux")
         and plan.get("signing") == "off" and bool(os.environ.get("RELEASE_TAG"))
     )
-    if qualification_only and arguments.platform in ("linux", "windows"):
+    if qualification_only and arguments.platform == "macos" and plan["signing"] != "required":
+        raise RuntimeError("macOS qualification packages require signing")
+    if qualification_only and arguments.platform != "macos":
+        if plan["channel"] != "preview" or plan["signing"] != "off":
+            raise RuntimeError("Windows and Linux qualification packages must be unsigned prereleases")
         suffix = "-unsigned-manual-install" + (".exe" if arguments.platform == "windows" else ".tar.gz")
-        if plan["signing"] != "off" or not artifact.name.endswith(suffix):
+        if arguments.product == "jvm" and not artifact.name.endswith(suffix):
             raise RuntimeError("Groovy qualification requires a labelled unsigned manual-install package")
     icon_set = Path("assets/product_flavors") / arguments.product
     windows_verifier = str(Path("crates/zed/resources/windows/sign.ps1").resolve())

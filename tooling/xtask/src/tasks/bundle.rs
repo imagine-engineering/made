@@ -63,7 +63,7 @@ pub struct BundleArgs {
     /// Release build phase. The generated release workflow uses this to compile components in parallel.
     #[arg(long, value_enum, default_value = "all")]
     phase: BundlePhase,
-    /// Build a local Groovy preview candidate while the shared catalog remains planned.
+    /// Build a non-publishing Groovy qualification package, including from a planned catalog.
     #[arg(long, conflicts_with_all = ["catalog_commit", "sim"])]
     groovy_qualification: bool,
     /// Include the optional native Sim workflow integration and its worker.
@@ -133,9 +133,8 @@ pub fn run(args: BundleArgs) -> Result<()> {
     if args.groovy_qualification {
         ensure!(
             product.id == "jvm"
-                && product.status == ProductStatus::Planned
                 && crate::product_manifest::GROOVY_PRERELEASE_TARGETS.contains(&target_key),
-            "local Groovy qualification requires the planned Groovy product and a prerelease target"
+            "Groovy qualification requires a supported Groovy target"
         );
     } else {
         ensure!(
@@ -165,9 +164,10 @@ pub fn run(args: BundleArgs) -> Result<()> {
     let semantic_version =
         semver::Version::parse(&version).context("bundle version must be a semantic version")?;
     if product.id == "jvm" {
+        let prerelease = !semantic_version.pre.is_empty();
+        let expected_channel = if prerelease { "preview" } else { "stable" };
         ensure!(
-            args.channel == "preview"
-                && !semantic_version.pre.is_empty()
+            args.channel == expected_channel
                 && [
                     semantic_version.major,
                     semantic_version.minor,
@@ -175,7 +175,11 @@ pub fn run(args: BundleArgs) -> Result<()> {
                 ]
                 .into_iter()
                 .all(|part| part <= u16::MAX.into()),
-            "Groovy packages require a platform-compatible preview version"
+            "Groovy packages require a platform-compatible version matching the release channel"
+        );
+        ensure!(
+            prerelease || platform == Platform::Macos,
+            "Groovy stable packages require macOS"
         );
         let expected_signing = if platform == Platform::Macos {
             SigningPolicy::Required
@@ -184,7 +188,7 @@ pub fn run(args: BundleArgs) -> Result<()> {
         };
         ensure!(
             args.signing == expected_signing,
-            "Groovy preview packages require macOS signing and unsigned manual-install packages on Linux and Windows"
+            "Groovy packages require macOS signing and unsigned manual-install prereleases on Linux and Windows"
         );
     }
     let mut artifact_name = product.render_name(
@@ -276,9 +280,9 @@ pub fn run(args: BundleArgs) -> Result<()> {
         command.env("ZED_PRODUCT_MACOS_MINIMUM_SYSTEM_VERSION", version);
     }
     command.env("ZED_PRODUCT_ID", &product.id);
-    command.env_remove("ZED_PRODUCT_GROOVY_PREVIEW_PACKAGE");
+    command.env_remove("ZED_PRODUCT_GROOVY_RELEASE_PACKAGE");
     if product.id == "jvm" {
-        command.env("ZED_PRODUCT_GROOVY_PREVIEW_PACKAGE", "1");
+        command.env("ZED_PRODUCT_GROOVY_RELEASE_PACKAGE", "1");
     }
     command.env("ZED_PRODUCT_DISPLAY_NAME", display_name);
     command.env("ZED_PRODUCT_EXECUTABLE", &product.executable_name);

@@ -31,7 +31,7 @@ targets = ["linux-x86_64", "macos-aarch64", "windows-x86_64"]
 
 [[products]]
 id = "jvm"
-release_tag_prefix = "jvm-v"
+release_tag_prefix = "groovy-v"
 release_gate_variable = "GROOVY_RELEASE_ENABLED"
 required_ci_workflows = ["run_tests.yml"]
 status = "planned"

@@ -1,19 +1,25 @@
 # Groovy prerelease preparation
 
-The proposed first version is `0.1.0-rc.1` with tag `jvm-v0.1.0-rc.1`.
+The proposed first version is `0.1.0-rc.1` with tag `groovy-v0.1.0-rc.1`.
 Groovy remains planned in the shared catalog. The prerelease requires approval
 to enable its three targets and its separate `GROOVY_RELEASE_ENABLED` gate.
 The release controller also requires successful exact-commit main-push CI.
-The generated `release_groovy.yml` runs the complete release pipeline from
-a Groovy prerelease tag. Its tagless mode qualifies packages for review. Its signing, packaging and verification jobs come
-from the same generators as Copper's. Copper keeps its existing dispatch,
-tags and signing policy.
+The **Release Groovy** workflow accepts a base tag such as `groovy-v0.1.0` and
+resolves it to `groovy-v0.1.0-rc.1`. Enter the full tag for a later candidate,
+such as `groovy-v0.1.0-rc.2`. Choose **prerelease** and run from `main` after
+the required CI passes. The workflow creates the tag on the dispatch commit
+or reuses it if it already points to that commit. For a stable macOS release,
+select **stable** and enter the base tag, such as `groovy-v0.1.0`.
+
+The release includes signed and notarized macOS by default. Select **Include
+unsigned Windows and Linux downloads** to add the manual-install packages.
+Use tagless prerelease qualification to prepare all three packages for review.
 
 | Platform            | Proposed asset                                               | Delivery                          |
 | ------------------- | ------------------------------------------------------------ | --------------------------------- |
-| macOS Apple Silicon | `jvm-0.1.0-rc.1-macos-aarch64.dmg`                           | Developer ID signed and notarized |
-| Windows x86_64      | `jvm-0.1.0-rc.1-windows-x86_64-unsigned-manual-install.exe`  | Unsigned installer                |
-| Linux x86_64        | `jvm-0.1.0-rc.1-linux-x86_64-unsigned-manual-install.tar.gz` | Unsigned archive                  |
+| macOS Apple Silicon | `groovy-v0.1.0-rc.1-macos-aarch64.dmg`                           | Developer ID signed and notarized |
+| Windows x86_64      | `groovy-v0.1.0-rc.1-windows-x86_64-unsigned-manual-install.exe`  | Optional unsigned installer       |
+| Linux x86_64        | `groovy-v0.1.0-rc.1-linux-x86_64-unsigned-manual-install.tar.gz` | Optional unsigned archive         |
 
 The Windows and Linux assets are manual downloads. Only the signed macOS
 asset can enter the Groovy preview update feed, if a Groovy update service
@@ -105,7 +111,10 @@ gh workflow run release_groovy.yml --repo imagine-engineering/made \
   --ref <approved-qualification-ref> -f qualification_version=0.1.0-rc.1
 ```
 
-Leave the tag empty for qualification. This mode uses the existing Apple
-signing and notarization inputs only for macOS and produces checksummed
-Actions artifacts for all three targets. The tag and release jobs are
-skipped. Verify the run's source commit before relying on its artifacts.
+Leave the tag empty and keep the unsigned-downloads checkbox unchecked for
+qualification. The example prepares all three targets, signing and notarizing
+macOS. For stable qualification, enter a base version such as `0.1.0` and select
+**stable** (`-f release_type=stable` on the command line). It prepares only signed
+and notarized macOS. Both modes produce checksummed Actions artifacts and skip
+the tag and release jobs. Verify the run's source commit before relying on its
+artifacts. See [product release operation](./product-releases.md#qualify-packages-without-a-tag).
