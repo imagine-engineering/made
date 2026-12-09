@@ -244,6 +244,25 @@ jobs:
       with:
         clean: false
         ref: ${{ needs.prepare_release.outputs.commit_sha }}
+    - name: steps::free_linux_disk_space
+      if: matrix.platform == 'linux'
+      run: |
+        sudo swapoff -a
+        sudo rm -rf -- \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /usr/share/dotnet \
+            /usr/local/share/boost \
+            /opt/hostedtoolcache \
+            /usr/share/swift \
+            /opt/az \
+            /opt/microsoft \
+            /usr/share/miniconda \
+            /usr/local/share/powershell \
+            /usr/local/share/chromium
+        sudo rm -f -- /mnt/swapfile
+        df -h /
     - name: release::application_builds
       uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
       with:
@@ -299,6 +318,7 @@ jobs:
       env:
         ARTIFACT_SUFFIX: ${{ matrix.artifact_suffix }}
         ZED_PREGENERATED_LICENSES: '1'
+        CARGO_PROFILE_RELEASE_DEBUG: '0'
         CC: clang
         CXX: clang++
     - name: release::application_builds

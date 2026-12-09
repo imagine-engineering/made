@@ -610,6 +610,10 @@ fn application_builds(
         )
         .add_step(steps::checkout_repo().with_ref(prepared.commit_sha.to_string()))
         .add_step(
+            steps::free_linux_disk_space()
+                .if_condition(Expression::new("matrix.platform == 'linux'")),
+        )
+        .add_step(
             steps::download_artifact()
                 .artifact_name("release-licenses")
                 .path("release-licenses"),
@@ -633,6 +637,8 @@ fn application_builds(
                 .if_condition(Expression::new("matrix.platform == 'linux'"))
                 .add_env(("ARTIFACT_SUFFIX", "${{ matrix.artifact_suffix }}"))
                 .add_env(("ZED_PREGENERATED_LICENSES", "1"))
+                // Linux packaging strips debug info from these binaries.
+                .add_env(("CARGO_PROFILE_RELEASE_DEBUG", "0"))
                 .add_env(("CC", "clang"))
                 .add_env(("CXX", "clang++")),
         )
@@ -1106,6 +1112,38 @@ fn upload_release(
 #[cfg(test)]
 mod release_workflow_tests {
     use super::*;
+    use anyhow::Context as _;
+
+    #[test]
+    fn linux_release_builds_reclaim_disk_before_installing_dependencies() -> anyhow::Result<()> {
+        for workflow in [release_copper(), release_groovy()] {
+            let workflow = serde_json::to_value(workflow)?;
+            let steps = workflow["jobs"]["application_builds"]["steps"]
+                .as_array()
+                .context("release application build steps")?;
+            let cleanup = steps
+                .iter()
+                .position(|step| step["name"] == "steps::free_linux_disk_space")
+                .context("reclaim Linux runner disk space")?;
+            let setup = steps
+                .iter()
+                .position(|step| step["run"] == "./script/linux && ./script/download-wasi-sdk")
+                .context("install Linux build dependencies")?;
+            assert!(cleanup < setup);
+            assert_eq!(steps[cleanup]["if"], "matrix.platform == 'linux'");
+            let compile = steps
+                .iter()
+                .find(|step| {
+                    step["run"]
+                        .as_str()
+                        .is_some_and(|run| run.contains("script/bundle-linux"))
+                })
+                .context("compile the Linux application")?;
+            assert_eq!(compile["if"], "matrix.platform == 'linux'");
+            assert_eq!(compile["env"]["CARGO_PROFILE_RELEASE_DEBUG"], "0");
+        }
+        Ok(())
+    }
 
     #[test]
     fn release_copper_runs_the_verified_package_pipeline() -> anyhow::Result<()> {
