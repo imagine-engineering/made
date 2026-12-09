@@ -118,6 +118,13 @@ class LinuxBundleSmoke(unittest.TestCase):
                     receipt = json.loads(receipt_file.read_text())
                     self.assertTrue(receipt["smoke_passed"])
                     self.assertEqual(receipt["sha256"], hashlib.sha256(archive.read_bytes()).hexdigest())
+                    plan_file.write_text(json.dumps(dict(plan, qualification_only=True)))
+                    environment["RELEASE_TAG"] = ""
+                    result = subprocess.run(result.args, env=environment, capture_output=True, text=True, timeout=30)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    receipt = json.loads(receipt_file.read_text())
+                    self.assertEqual(receipt["tag"], "")
+                    self.assertTrue(receipt["qualification_only"])
                 else:
                     self.assertFalse(receipt_file.exists())
 
@@ -257,7 +264,7 @@ class Eligibility(unittest.TestCase):
                 release.repository()
 
 
-class HostedGroovyQualification(unittest.TestCase):
+class HostedProductQualification(unittest.TestCase):
     def test_uses_a_tagless_matrix_and_refuses_to_publish_qualification_receipts(self):
         targets = {
             "macos": ("aarch64-apple-darwin", "aarch64", "dmg"),
@@ -280,7 +287,7 @@ class HostedGroovyQualification(unittest.TestCase):
                 patch.object(release, "catalog_products", return_value=[groovy]), \
                 patch.object(release, "command", side_effect=[DECISION["commit_sha"], json.dumps(plan)]) as command, \
                 patch.object(release, "api") as api:
-            release.contract_groovy("0.1.0-rc.1", DECISION["commit_sha"])
+            release.qualify_product("jvm", "0.1.0-rc.1", DECISION["commit_sha"], "prerelease")
             self.assertIn("--groovy-qualification", command.call_args.args)
             api.assert_not_called()
             result = release.load_decision()
@@ -300,16 +307,47 @@ class HostedGroovyQualification(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "qualification or development"):
                     release.checked_decision()
 
-    def test_wrong_event_or_stable_version_has_no_release_authority(self):
+    def test_wrong_event_or_mismatched_version_cannot_qualify(self):
         with patch.dict(os.environ, GITHUB_EVENT_NAME="push"), patch.object(release, "command") as command:
             with self.assertRaisesRegex(ValueError, "manual run"):
-                release.contract_groovy("0.1.0-rc.1", DECISION["commit_sha"])
+                release.qualify_product("jvm", "0.1.0-rc.1", DECISION["commit_sha"], "prerelease")
             command.assert_not_called()
         with patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_SHA=DECISION["commit_sha"]), \
                 patch.object(release, "command", return_value=DECISION["commit_sha"]) as command:
-            with self.assertRaisesRegex(ValueError, "prerelease version"):
-                release.contract_groovy("0.1.0", DECISION["commit_sha"])
+            with self.assertRaisesRegex(ValueError, "version must match"):
+                release.qualify_product("jvm", "0.1.0", DECISION["commit_sha"], "prerelease")
             command.assert_called_once_with("git", "rev-parse", "HEAD")
+
+    def test_stable_qualification_uses_only_signed_macos_and_has_no_release_authority(self):
+        for product_id, prefix in (("rust", "copper-v"), ("jvm", "groovy-v")):
+            row = {"platform": "macos", "target": release.APPLE_SILICON_TARGET,
+                   "artifact": f"{product_id}-macos-aarch64", "plan_file": "macos.json"}
+            decision = dict(DECISION, product_id=product_id, channel="stable", prerelease=False,
+                            tag=prefix + "0.1.0", version="0.1.0", matrix={"include": [row]})
+            if product_id == "jvm":
+                decision["release_gate_variable"] = release.GROOVY_RELEASE_GATE
+            with self.subTest(product_id=product_id), tempfile.TemporaryDirectory() as temporary, \
+                    contextlib.chdir(temporary), patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch",
+                       GITHUB_SHA=DECISION["commit_sha"], GITHUB_OUTPUT="outputs"), \
+                    patch.object(release, "catalog_products", return_value=[{"id": product_id, "release_tag_prefix": prefix}]), \
+                    patch.object(release, "command", side_effect=[DECISION["commit_sha"], json.dumps(decision), "{}"]) as command, \
+                    patch.object(release, "api") as api:
+                release.qualify_product(product_id, "0.1.0", DECISION["commit_sha"], "stable")
+                self.assertIn("macos-only", command.call_args.args)
+                self.assertEqual("--groovy-qualification" in command.call_args.args, product_id == "jvm")
+                release.bundle_plans()
+                result = release.load_decision()
+                self.assertEqual(result["tag"], "")
+                self.assertTrue(result["qualification_only"])
+                self.assertEqual(result["matrix"]["include"][0]["signing"], "required")
+                self.assertTrue(json.loads(Path("release-bundle-plans/macos.json").read_text())["qualification_only"])
+                with patch.dict(os.environ, EXPECTED_COMMIT=result["commit_sha"], EXPECTED_PRODUCT=product_id,
+                                EXPECTED_TAG="", EXPECTED_SCOPE="macos-only"):
+                    with self.assertRaisesRegex(ValueError, "qualification or development"):
+                        release.create_product_tag(product_id, product_id)
+                    with self.assertRaisesRegex(ValueError, "qualification or development"):
+                        release.draft()
+                api.assert_not_called()
 
 
 class DraftSafety(unittest.TestCase):
@@ -324,7 +362,7 @@ class DraftSafety(unittest.TestCase):
         release.check_draft(None, DECISION)
         release.check_draft(draft(), DECISION)
         for change in ({"draft": False}, {"published_at": "date"}, {"target_commitish": "b" * 40},
-                       {"tag_name": "jvm-v0.1.0"}, {"body": "unowned draft"}, {"prerelease": False}):
+                       {"tag_name": "groovy-v0.1.0"}, {"body": "unowned draft"}, {"prerelease": False}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 release.check_draft(draft(**change), DECISION)
 
@@ -514,11 +552,12 @@ class TagPushAndDraft(unittest.TestCase):
         package = packages / self.row["artifact_name"]
         package.write_bytes(b"test fixture, not a signed artifact")
         receipt = dict(plan, sha256=release.checksum(package), signing_identity="fixture",
+                       product_identity_and_artwork_verified=True,
                        macos_verification={kind: {"stapled_ticket_validated": True, "gatekeeper_assessed": True,
                                                   "signature": {"timestamp": "fixture"}, "nested_code": ["fixture"],
                                                   "entitlements": {"fixture": True}}
                                            for kind in ("application", "dmg")})
-        self.receipt_path = packages / "verification-rust-macos-aarch64.json"
+        self.receipt_path = packages / f"verification-{self.row['artifact']}.json"
         self.receipt_path.write_text(json.dumps(receipt))
 
     def test_push_stable_and_prerelease_bind_event_sha_and_select_only_apple_silicon(self):
@@ -611,22 +650,36 @@ class TagPushAndDraft(unittest.TestCase):
             self.decision.update(tag="copper-v0.1.0", version="0.1.0", channel="stable", prerelease=False)
             self.row["artifact_name"] = "rust-0.1.0-macos-aarch64.dmg"
             os.environ["EXPECTED_TAG"] = self.decision["tag"]
-        self.enterContext(patch.object(release, "command", side_effect=lambda command, *args:
-                                       DECISION["commit_sha"] if command == "git" else json.dumps(self.decision)))
+        self.planner = self.enterContext(patch.object(release, "command", side_effect=lambda command, *args:
+                                        DECISION["commit_sha"] if command == "git" else json.dumps(self.decision)))
 
-    def prepare_mixed_prerelease(self):
+    def groovy_dispatch(self, version):
+        groovy = dict(next(product for product in release.catalog_products() if product["id"] == "jvm"),
+                      status="enabled", targets=["macos-aarch64", "linux-x86_64", "windows-x86_64"])
+        self.enterContext(patch.object(release, "catalog_products", return_value=[groovy]))
+        self.decision.update(product_id="jvm", display_name="Groovy", update_namespace="jvm",
+                             tag=f"groovy-v{version}", version=version, release_gate_variable=release.GROOVY_RELEASE_GATE)
+        self.row.update(artifact="jvm-macos-aarch64", plan_file="jvm-macos-aarch64.json",
+                        artifact_name=f"jvm-{version}-macos-aarch64.dmg")
+        self.enterContext(patch.dict(os.environ, EXPECTED_PRODUCT="jvm", EXPECTED_RELEASE_PRODUCT="jvm",
+                                     EXPECTED_TAG=self.decision["tag"], GITHUB_OUTPUT=str(self.root / "outputs"),
+                                     RELEASE_GATES='{"GROOVY_RELEASE_ENABLED":"true"}'))
+
+    def prepare_mixed_prerelease(self, planner=release.plan_copper_release):
         self.dispatch()
         self.enterContext(patch.dict(os.environ, EXPECTED_UNSIGNED_DOWNLOADS="true",
                                      EXPECTED_SCOPE=release.MIXED_PREVIEW_SCOPE,
                                      GITHUB_OUTPUT=str(self.root / "outputs")))
         for platform, target, extension in (("linux", "x86_64-unknown-linux-gnu", "tar.gz"),
                                             ("windows", "x86_64-pc-windows-msvc", "exe")):
-            artifact = f"rust-{platform}-x86_64"
+            product = self.decision["product_id"]
+            artifact = f"{product}-{platform}-x86_64"
             self.decision["matrix"]["include"].append({
                 "platform": platform, "target": target, "artifact": artifact, "plan_file": f"{artifact}.json",
-                "artifact_name": f"rust-{self.decision['version']}-{platform}-x86_64.{extension}",
+                "artifact_name": f"{product}-{self.decision['version']}-{platform}-x86_64.{extension}",
             })
-        release.plan_copper_release(self.decision["tag"], "prerelease", include_unsigned_downloads=True)
+        planner(self.decision["tag"], "prerelease", include_unsigned_downloads=True)
+        self.assertIn(self.decision["tag"], self.planner.call_args.args)
         self.decision = release.load_decision()
         self.prepare_files()
         for row in self.decision["matrix"]["include"]:
@@ -637,7 +690,8 @@ class TagPushAndDraft(unittest.TestCase):
             Path("release-bundle-plans", row["plan_file"]).write_text(json.dumps(plan))
             package = Path("release-artifacts", row["artifact_name"])
             package.write_bytes(row["platform"].encode())
-            receipt = dict(plan, sha256=release.checksum(package), smoke_passed=True)
+            receipt = dict(plan, sha256=release.checksum(package), smoke_passed=True,
+                           product_identity_and_artwork_verified=True)
             Path("release-artifacts", f"verification-{row['artifact']}.json").write_text(json.dumps(receipt))
 
     def test_mixed_prerelease_checks_all_downloads_and_only_feeds_macos(self):
@@ -731,7 +785,8 @@ class TagPushAndDraft(unittest.TestCase):
         self.dispatch()
         self.tag_sha = None
         os.environ["GITHUB_OUTPUT"] = str(self.root / "outputs")
-        release.plan_copper_release(self.decision["tag"], "prerelease")
+        release.plan_copper_release("copper-v0.1.0", "prerelease")
+        self.assertIn("copper-v0.1.0-rc.1", self.planner.call_args.args)
         self.assertIn('signed_platforms=["macos"]', (self.root / "outputs").read_text())
         self.assertEqual(len(release.load_decision()["matrix"]["include"]), 1)
         self.assertEqual(self.changes, [])
@@ -744,9 +799,112 @@ class TagPushAndDraft(unittest.TestCase):
         self.tag_sha = "b" * 40
         with self.assertRaisesRegex(ValueError, "different commit"):
             release.plan_copper_release(self.decision["tag"], "prerelease")
-        with self.assertRaisesRegex(ValueError, "removed or moved"):
+        with self.assertRaisesRegex(ValueError, "tag changed"):
             release.create_copper_tag()
         self.assertEqual(len(self.changes), 1)
+
+    def test_groovy_base_tag_creates_and_publishes_a_signed_macos_prerelease(self):
+        self.groovy_dispatch("0.1.0-rc.1")
+        self.dispatch()
+        self.tag_sha = None
+        release.plan_groovy_release("groovy-v0.1.0", "prerelease")
+        self.assertIn("groovy-v0.1.0-rc.1", self.planner.call_args.args)
+        self.assertEqual(self.changes, [])
+        self.decision = release.load_decision()
+        release.create_product_tag("jvm", "Groovy")
+        self.assertEqual(self.tag_sha, self.decision["commit_sha"])
+        self.prepare_files()
+        release.draft()
+        self.assertFalse(self.live["draft"])
+        self.assertTrue(self.live["prerelease"])
+        self.assertEqual(self.live["make_latest"], "false")
+        self.assertEqual({asset["name"] for asset in self.live["assets"]}, {
+            "groovy-v0.1.0-rc.1-macos-aarch64.dmg", "groovy-v0.1.0-rc.1-macos-aarch64-verification.json",
+            "groovy-v0.1.0-rc.1-verification.json", "groovy-v0.1.0-rc.1-SHA256SUMS",
+        })
+        changes = self.changes.copy()
+        release.plan_groovy_release("groovy-v0.1.0-rc.1", "prerelease")
+        self.assertEqual(release.load_decision()["already_published"], "true")
+        self.tag_sha = "b" * 40
+        with self.assertRaisesRegex(ValueError, "different commit"):
+            release.plan_groovy_release("groovy-v0.1.0", "prerelease")
+        self.assertEqual(self.changes, changes)
+
+    def test_copper_explicit_candidate_is_unchanged(self):
+        self.decision.update(tag="copper-v0.1.0-rc.2", version="0.1.0-rc.2")
+        self.dispatch()
+        os.environ["GITHUB_OUTPUT"] = str(self.root / "outputs")
+        release.plan_copper_release("copper-v0.1.0-rc.2", "prerelease")
+        self.assertIn("copper-v0.1.0-rc.2", self.planner.call_args.args)
+        self.assertEqual(release.load_decision()["tag"], "copper-v0.1.0-rc.2")
+        self.assertEqual(self.changes, [])
+
+    def test_tag_created_during_the_write_is_rechecked(self):
+        self.dispatch()
+        self.tag_sha = None
+        os.environ["GITHUB_OUTPUT"] = str(self.root / "outputs")
+        release.plan_copper_release("copper-v0.1.0", "prerelease")
+
+        def competing_create(path, method="GET", payload=None, **kwargs):
+            if path == "repos/owner/repo/git/refs" and method == "POST":
+                self.tag_sha = competing_commit
+                raise RuntimeError("GitHub POST did not succeed")
+            return self.github(path, method, payload, **kwargs)
+
+        with patch.object(self.api, "side_effect", competing_create):
+            competing_commit = self.decision["commit_sha"]
+            release.create_copper_tag()
+            self.tag_sha = None
+            competing_commit = "b" * 40
+            with self.assertRaisesRegex(ValueError, "tag changed"):
+                release.create_copper_tag()
+
+    def test_groovy_explicit_candidate_preserves_unsigned_download_policy(self):
+        self.groovy_dispatch("0.1.0-rc.2")
+        self.tag_sha = None
+        self.prepare_mixed_prerelease(release.plan_groovy_release)
+        self.assertEqual(self.decision["tag"], "groovy-v0.1.0-rc.2")
+        self.assertEqual({row["platform"]: row["signing"] for row in self.decision["matrix"]["include"]},
+                         {"macos": "required", "windows": "off", "linux": "off"})
+        release.create_product_tag("jvm", "Groovy")
+        release.draft()
+        names = {asset["name"] for asset in self.live["assets"]}
+        self.assertIn("groovy-v0.1.0-rc.2-linux-x86_64-unsigned-manual-install.tar.gz", names)
+        self.assertIn("groovy-v0.1.0-rc.2-windows-x86_64-unsigned-manual-install.exe", names)
+
+    def test_groovy_stable_publishes_signed_macos_and_marks_it_latest(self):
+        self.dispatch("stable")
+        self.groovy_dispatch("0.1.0")
+        self.tag_sha = None
+        with patch.dict(os.environ, RELEASE_GATES="{}"), self.assertRaisesRegex(ValueError, "GROOVY_RELEASE_ENABLED"):
+            release.plan_groovy_release("groovy-v0.1.0", "stable")
+        self.assertEqual(self.changes, [])
+        release.plan_groovy_release("groovy-v0.1.0", "stable")
+        self.decision = release.load_decision()
+        release.create_product_tag("jvm", "Groovy")
+        self.prepare_files()
+        release.draft()
+        self.assertEqual(self.live["tag_name"], "groovy-v0.1.0")
+        self.assertFalse(self.live["draft"])
+        self.assertFalse(self.live["prerelease"])
+        self.assertEqual(self.live["make_latest"], "true")
+        product, = release.catalog_products()
+        self.assertEqual(release.latest_release([self.live], product, "stable", "macos"), self.live)
+        for platform in (None, "linux", "windows"):
+            self.assertIsNone(release.latest_release([self.live], product, "stable", platform))
+        changes = self.changes.copy()
+        release.plan_groovy_release("groovy-v0.1.0", "stable")
+        self.assertEqual(release.load_decision()["already_published"], "true")
+        self.assertEqual(self.changes, changes)
+
+    def test_groovy_stable_rejects_candidates_and_unsigned_downloads(self):
+        self.dispatch()
+        self.groovy_dispatch("0.1.0-rc.1")
+        with self.assertRaisesRegex(ValueError, "tag version must match"):
+            release.plan_groovy_release("groovy-v0.1.0-rc.1", "stable")
+        with self.assertRaisesRegex(ValueError, "require a Groovy prerelease"):
+            release.plan_groovy_release("groovy-v0.1.0", "stable", include_unsigned_downloads=True)
+        self.assertEqual(self.changes, [])
 
     def test_dispatch_rejects_release_type_wrong_ref_and_unsuccessful_ci(self):
         self.dispatch()
@@ -911,7 +1069,7 @@ class ProductIsolation(unittest.TestCase):
 
     def test_scope_is_bound_to_draft_ownership_and_cannot_expand_partial_matrix(self):
         partial = dict(DECISION, preparation_scope="macos-only", matrix={"include": [{"platform": "windows"}]})
-        with self.assertRaisesRegex(ValueError, "only Copper macOS"):
+        with self.assertRaisesRegex(ValueError, "exactly the catalog Apple Silicon target"):
             release.check_release_ci("owner/repo", partial)
         with self.assertRaisesRegex(ValueError, "different product, commit, version"):
             release.check_draft(draft(), partial)
@@ -919,14 +1077,14 @@ class ProductIsolation(unittest.TestCase):
     def test_latest_is_semantic_product_and_channel_specific_and_excludes_drafts(self):
         def published(tag, prerelease=False, **changes):
             return {"tag_name": tag, "draft": False, "prerelease": prerelease, "published_at": "date", **changes}
-        releases = [published("jvm-v99.0.0"), published("copper-v0.9.0"), published("copper-v0.10.0"),
+        releases = [published("groovy-v99.0.0"), published("copper-v0.9.0"), published("copper-v0.10.0"),
                     published("copper-v0.11.0-rc.10", True), published("copper-v0.11.0-rc.2", True),
                     published("copper-v9.0.0", draft=True), published("copper-v2.0.0", published_at=None),
                     published("copper-v3.0.0-rc.1", False), published("copper-v01.1.0")]
         copper = {"release_tag_prefix": "copper-v"}
-        groovy = {"release_tag_prefix": "jvm-v"}
+        groovy = {"release_tag_prefix": "groovy-v"}
         self.assertEqual(release.latest_release(releases, copper, "stable")["tag_name"], "copper-v0.10.0")
-        self.assertEqual(release.latest_release(releases, groovy, "stable")["tag_name"], "jvm-v99.0.0")
+        self.assertEqual(release.latest_release(releases, groovy, "stable")["tag_name"], "groovy-v99.0.0")
         self.assertIsNone(release.latest_release(releases, groovy, "preview"))
 
     def test_stable_and_preview_feeds_wait_for_verified_assets_and_isolate_platforms(self):
@@ -955,7 +1113,7 @@ class ProductIsolation(unittest.TestCase):
         groovy = dict(next(product for product in release.catalog_products() if product["id"] == "jvm"),
                       status="enabled", targets=["macos-aarch64", "linux-x86_64", "windows-x86_64"])
         decision = dict(DECISION, product_id="jvm", display_name="Groovy", update_namespace="jvm",
-                        tag="jvm-v0.1.0-rc.1", preparation_scope=release.MIXED_PREVIEW_SCOPE,
+                        tag="groovy-v0.1.0-rc.1", preparation_scope=release.MIXED_PREVIEW_SCOPE,
                         release_gate_variable="GROOVY_RELEASE_ENABLED", publish_release_type="prerelease",
                         matrix={"include": [{"platform": platform, "target": target}
                                             for platform, target in release.MIXED_PREVIEW_TARGETS]})
@@ -968,13 +1126,13 @@ class ProductIsolation(unittest.TestCase):
                 patch.object(release, "pages", return_value=[run()]):
             self.assertEqual(release.check_release_ci("owner/repo", decision)[0]["id"], 10)
         with self.assertRaisesRegex(ValueError, "independent gate"):
-            release.check_groovy_prerelease(dict(decision, release_gate_variable="OTHER"))
-        names = ["jvm-v0.1.0-rc.1-verification.json", "jvm-v0.1.0-rc.1-SHA256SUMS",
-                 "jvm-v0.1.0-rc.1-macos-aarch64.dmg", "jvm-v0.1.0-rc.1-macos-aarch64-verification.json",
-                 "jvm-v0.1.0-rc.1-linux-x86_64-unsigned-manual-install.tar.gz",
-                 "jvm-v0.1.0-rc.1-windows-x86_64-unsigned-manual-install.exe",
-                 "jvm-v0.1.0-rc.1-linux-x86_64-verification.json",
-                 "jvm-v0.1.0-rc.1-windows-x86_64-verification.json"]
+            release.check_groovy_scope(dict(decision, release_gate_variable="OTHER"))
+        names = ["groovy-v0.1.0-rc.1-verification.json", "groovy-v0.1.0-rc.1-SHA256SUMS",
+                 "groovy-v0.1.0-rc.1-macos-aarch64.dmg", "groovy-v0.1.0-rc.1-macos-aarch64-verification.json",
+                 "groovy-v0.1.0-rc.1-linux-x86_64-unsigned-manual-install.tar.gz",
+                 "groovy-v0.1.0-rc.1-windows-x86_64-unsigned-manual-install.exe",
+                 "groovy-v0.1.0-rc.1-linux-x86_64-verification.json",
+                 "groovy-v0.1.0-rc.1-windows-x86_64-verification.json"]
         published = dict(draft(), tag_name=decision["tag"], draft=False, published_at="date",
                          body=release.marker(decision) + "\n" + release.ready_marker(decision),
                          assets=[{"name": name, "state": "uploaded", "digest": "sha256:" + "a" * 64}
@@ -992,12 +1150,12 @@ class ProductIsolation(unittest.TestCase):
                 patch.object(release, "command", return_value=json.dumps(dict(DECISION, product_id="jvm"))), \
                 patch.object(release, "repository") as repository:
             with self.assertRaisesRegex(ValueError, "Copper release requires its own"):
-                release.plan_copper_release("jvm-v0.1.0-rc.1", "prerelease", True)
+                release.plan_copper_release("groovy-v0.1.0-rc.1", "prerelease", True)
             repository.assert_not_called()
 
     def test_catalog_rejects_ambiguous_product_prefixes_and_namespaces(self):
         copper = {"id": "rust", "update_namespace": "rust", "release_tag_prefix": "copper-v"}
-        groovy = {"id": "jvm", "update_namespace": "jvm", "release_tag_prefix": "jvm-v"}
+        groovy = {"id": "jvm", "update_namespace": "jvm", "release_tag_prefix": "groovy-v"}
         release.validate_catalog([copper, groovy])
         for changes in ({"release_tag_prefix": "copper-v"}, {"release_tag_prefix": "copper-v-extra-v"},
                         {"update_namespace": "rust"}, {"id": "rust"}):
@@ -1014,7 +1172,7 @@ class ProductIsolation(unittest.TestCase):
 
     def test_notes_use_product_baseline_without_copying_other_product_commit_messages(self):
         releases = [
-            {"tag_name": "jvm-v99.0.0", "draft": False, "published_at": "date", "prerelease": False},
+            {"tag_name": "groovy-v99.0.0", "draft": False, "published_at": "date", "prerelease": False},
             {"tag_name": "copper-v0.0.9", "draft": False, "published_at": "date", "prerelease": False},
             {"tag_name": "copper-v0.1.0-rc.1", "draft": False, "published_at": "date", "prerelease": True},
         ]
@@ -1027,7 +1185,7 @@ class ProductIsolation(unittest.TestCase):
             api.assert_not_called()
 
     def test_notes_baseline_cannot_use_other_products(self):
-        releases = [{"tag_name": "jvm-v9.0.0", "draft": False, "published_at": "date", "prerelease": False}]
+        releases = [{"tag_name": "groovy-v9.0.0", "draft": False, "published_at": "date", "prerelease": False}]
         with patch.object(release, "pages", return_value=releases), patch.object(release, "api") as api:
             notes = release.release_notes(dict(DECISION, version="0.1.0", prerelease=False, channel="stable"), "owner/repo")
             self.assertIn("Copper 0.1.0", notes)

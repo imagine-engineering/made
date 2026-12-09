@@ -4,7 +4,7 @@ name: Release Groovy
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: '1'
-  ZED_PRODUCT_GROOVY_PREVIEW_PACKAGE: '1'
+  ZED_PRODUCT_GROOVY_RELEASE_PACKAGE: '1'
 permissions:
   contents: read
 jobs:
@@ -32,9 +32,17 @@ jobs:
       name: release::prepare_release
       run: |
         if [[ -n "$RELEASE_TAG" && -z "$QUALIFICATION_VERSION" ]]; then
-            python3 script/product_release.py plan-groovy-prerelease --tag "$RELEASE_TAG"
+            options=(--tag "$RELEASE_TAG" --release-type "$PUBLISH_RELEASE_TYPE")
+            if [[ "$INCLUDE_UNSIGNED_DOWNLOADS" == true ]]; then
+                options+=(--include-unsigned-downloads)
+            fi
+            python3 script/product_release.py plan-groovy-release "${options[@]}"
         elif [[ -z "$RELEASE_TAG" && -n "$QUALIFICATION_VERSION" ]]; then
-            python3 script/product_release.py contract-groovy --version "$QUALIFICATION_VERSION" --commit "$GITHUB_SHA"
+            if [[ "$INCLUDE_UNSIGNED_DOWNLOADS" == true ]]; then
+                echo "Leave Include unsigned Windows and Linux downloads unchecked for qualification" >&2
+                exit 1
+            fi
+            python3 script/product_release.py qualify --product jvm --version "$QUALIFICATION_VERSION" --commit "$GITHUB_SHA" --release-type "$PUBLISH_RELEASE_TYPE"
         else
             echo "Supply exactly one of tag or qualification_version" >&2
             exit 1
@@ -42,6 +50,8 @@ jobs:
       env:
         RELEASE_TAG: ${{ inputs.tag }}
         QUALIFICATION_VERSION: ${{ inputs.qualification_version }}
+        PUBLISH_RELEASE_TYPE: ${{ inputs.release_type || 'invalid' }}
+        INCLUDE_UNSIGNED_DOWNLOADS: ${{ inputs.include_unsigned_downloads }}
         RELEASE_GATES: ${{ toJSON(vars) }}
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     - name: release::generate_release_bundle_plans
@@ -104,9 +114,9 @@ jobs:
         EXPECTED_PRODUCT: ${{ needs.prepare_release.outputs.product_id }}
         EXPECTED_TAG: ${{ needs.prepare_release.outputs.tag }}
         EXPECTED_SCOPE: ${{ needs.prepare_release.outputs.preparation_scope }}
+        EXPECTED_RELEASE_TYPE: ${{ inputs.release_type || 'invalid' }}
+        EXPECTED_UNSIGNED_DOWNLOADS: ${{ inputs.include_unsigned_downloads }}
         EXPECTED_RELEASE_PRODUCT: jvm
-        EXPECTED_RELEASE_TYPE: prerelease
-        EXPECTED_UNSIGNED_DOWNLOADS: 'true'
     timeout-minutes: 5
   signing_preflight:
     needs:
@@ -236,6 +246,25 @@ jobs:
       with:
         clean: false
         ref: ${{ needs.prepare_release.outputs.commit_sha }}
+    - name: steps::free_linux_disk_space
+      if: matrix.platform == 'linux'
+      run: |
+        sudo swapoff -a
+        sudo rm -rf -- \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /usr/share/dotnet \
+            /usr/local/share/boost \
+            /opt/hostedtoolcache \
+            /usr/share/swift \
+            /opt/az \
+            /opt/microsoft \
+            /usr/share/miniconda \
+            /usr/local/share/powershell \
+            /usr/local/share/chromium
+        sudo rm -f -- /mnt/swapfile
+        df -h /
     - name: release::application_builds
       uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
       with:
@@ -291,6 +320,7 @@ jobs:
       env:
         ARTIFACT_SUFFIX: ${{ matrix.artifact_suffix }}
         ZED_PREGENERATED_LICENSES: '1'
+        CARGO_PROFILE_RELEASE_DEBUG: '0'
         CC: clang
         CXX: clang++
     - name: release::application_builds
@@ -699,9 +729,9 @@ jobs:
     - name: release::product_builds
       if: matrix.platform == 'linux'
       run: |
-        options=()
+        options=(--signing "$ZED_PRODUCT_SIGNING")
         if [[ "$GROOVY_QUALIFICATION" == true ]]; then options+=(--groovy-qualification); fi
-        cargo xtask bundle --product "$ZED_PRODUCT_ID" --platform linux --target "$TARGET" --channel "$ZED_RELEASE_CHANNEL" --phase package --signing "$ZED_PRODUCT_SIGNING" "${options[@]}"
+        cargo xtask bundle --product "$ZED_PRODUCT_ID" --platform linux --target "$TARGET" --channel "$ZED_RELEASE_CHANNEL" --phase package "${options[@]}"
       env:
         TARGET: ${{ matrix.target }}
         CC: clang
@@ -712,9 +742,9 @@ jobs:
     - name: release::product_builds
       if: matrix.platform == 'macos'
       run: |
-        options=()
+        options=(--signing "$ZED_PRODUCT_SIGNING")
         if [[ "$GROOVY_QUALIFICATION" == true ]]; then options+=(--groovy-qualification); fi
-        cargo xtask bundle --product "$ZED_PRODUCT_ID" --platform macos --target "$TARGET" --channel "$ZED_RELEASE_CHANNEL" --phase package --signing "$ZED_PRODUCT_SIGNING" "${options[@]}"
+        cargo xtask bundle --product "$ZED_PRODUCT_ID" --platform macos --target "$TARGET" --channel "$ZED_RELEASE_CHANNEL" --phase package "${options[@]}"
       env:
         ARTIFACT_SUFFIX: ${{ matrix.artifact_suffix }}
         TARGET: ${{ matrix.target }}
@@ -846,13 +876,13 @@ jobs:
         EXPECTED_PRODUCT: ${{ needs.prepare_release.outputs.product_id }}
         EXPECTED_TAG: ${{ needs.prepare_release.outputs.tag }}
         EXPECTED_SCOPE: ${{ needs.prepare_release.outputs.preparation_scope }}
+        EXPECTED_RELEASE_TYPE: ${{ inputs.release_type || 'invalid' }}
+        EXPECTED_UNSIGNED_DOWNLOADS: ${{ inputs.include_unsigned_downloads }}
         EXPECTED_RELEASE_PRODUCT: jvm
-        EXPECTED_RELEASE_TYPE: prerelease
-        EXPECTED_UNSIGNED_DOWNLOADS: 'true'
         LINUX_SIGNING_KEY_FINGERPRINT: ${{ secrets.LINUX_SIGNING_KEY_FINGERPRINT }}
     timeout-minutes: 20
 concurrency:
-  group: product-release-${{ inputs.tag || inputs.qualification_version }}
+  group: release_groovy-${{ inputs.qualification_version || inputs.release_type == 'stable' && inputs.tag || 'prerelease' }}
   cancel-in-progress: false
 defaults:
   run:
@@ -861,8 +891,21 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Groovy prerelease tag for publishing, for example jvm-v0.1.0-rc.1
+        description: Groovy tag (for example, groovy-v0.1.2-rc.1 or groovy-v0.1.2)
+        required: false
         type: string
+      release_type:
+        description: Release type
+        required: true
+        type: choice
+        default: prerelease
+        options:
+        - prerelease
+        - stable
+      include_unsigned_downloads:
+        description: Include unsigned Windows and Linux downloads
+        type: boolean
+        default: false
       qualification_version:
-        description: Prerelease version for package qualification, for example 0.1.0-rc.1
+        description: Version for tagless qualification (for example, 0.1.2-rc.1 or 0.1.2)
         type: string

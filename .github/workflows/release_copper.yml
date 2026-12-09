@@ -30,13 +30,25 @@ jobs:
     - id: resolve-release
       name: release::prepare_release
       run: |
-        options=()
-        if [[ "$INCLUDE_UNSIGNED_DOWNLOADS" == true ]]; then
-            options+=(--include-unsigned-downloads)
+        if [[ -n "$RELEASE_TAG" && -z "$QUALIFICATION_VERSION" ]]; then
+            options=(--tag "$RELEASE_TAG" --release-type "$PUBLISH_RELEASE_TYPE")
+            if [[ "$INCLUDE_UNSIGNED_DOWNLOADS" == true ]]; then
+                options+=(--include-unsigned-downloads)
+            fi
+            python3 script/product_release.py plan-copper-release "${options[@]}"
+        elif [[ -z "$RELEASE_TAG" && -n "$QUALIFICATION_VERSION" ]]; then
+            if [[ "$INCLUDE_UNSIGNED_DOWNLOADS" == true ]]; then
+                echo "Leave Include unsigned Windows and Linux downloads unchecked for qualification" >&2
+                exit 1
+            fi
+            python3 script/product_release.py qualify --product rust --version "$QUALIFICATION_VERSION" --commit "$GITHUB_SHA" --release-type "$PUBLISH_RELEASE_TYPE"
+        else
+            echo "Supply exactly one of tag or qualification_version" >&2
+            exit 1
         fi
-        python3 script/product_release.py plan-copper-release --tag "$RELEASE_TAG" --release-type "$PUBLISH_RELEASE_TYPE" "${options[@]}"
       env:
         RELEASE_TAG: ${{ inputs.tag }}
+        QUALIFICATION_VERSION: ${{ inputs.qualification_version }}
         PUBLISH_RELEASE_TYPE: ${{ inputs.release_type || 'invalid' }}
         INCLUDE_UNSIGNED_DOWNLOADS: ${{ inputs.include_unsigned_downloads }}
         RELEASE_GATES: ${{ toJSON(vars) }}
@@ -66,11 +78,12 @@ jobs:
       controller_sha: ${{ steps.resolve-release.outputs.controller_sha }}
       signed_platforms: ${{ steps.resolve-release.outputs.signed_platforms }}
       already_published: ${{ steps.resolve-release.outputs.already_published }}
+      qualification_only: ${{ steps.resolve-release.outputs.qualification_only }}
     timeout-minutes: 20
   create_release_tag:
     needs:
     - prepare_release
-    if: needs.prepare_release.outputs.already_published != 'true'
+    if: needs.prepare_release.outputs.qualification_only == 'false' && needs.prepare_release.outputs.already_published != 'true'
     runs-on: ubuntu-22.04
     permissions:
       actions: read
@@ -107,6 +120,7 @@ jobs:
     needs:
     - prepare_release
     - create_release_tag
+    if: '!cancelled() && needs.prepare_release.result == ''success'' && needs.prepare_release.outputs.already_published != ''true'' && (needs.create_release_tag.result == ''success'' || (needs.prepare_release.outputs.qualification_only == ''true'' && needs.create_release_tag.result == ''skipped''))'
     runs-on: ubuntu-22.04
     permissions:
       contents: read
@@ -230,6 +244,25 @@ jobs:
       with:
         clean: false
         ref: ${{ needs.prepare_release.outputs.commit_sha }}
+    - name: steps::free_linux_disk_space
+      if: matrix.platform == 'linux'
+      run: |
+        sudo swapoff -a
+        sudo rm -rf -- \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /usr/share/dotnet \
+            /usr/local/share/boost \
+            /opt/hostedtoolcache \
+            /usr/share/swift \
+            /opt/az \
+            /opt/microsoft \
+            /usr/share/miniconda \
+            /usr/local/share/powershell \
+            /usr/local/share/chromium
+        sudo rm -f -- /mnt/swapfile
+        df -h /
     - name: release::application_builds
       uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
       with:
@@ -285,6 +318,7 @@ jobs:
       env:
         ARTIFACT_SUFFIX: ${{ matrix.artifact_suffix }}
         ZED_PREGENERATED_LICENSES: '1'
+        CARGO_PROFILE_RELEASE_DEBUG: '0'
         CC: clang
         CXX: clang++
     - name: release::application_builds
@@ -797,7 +831,7 @@ jobs:
     needs:
     - prepare_release
     - product_builds
-    if: needs.product_builds.result == 'success'
+    if: needs.prepare_release.outputs.qualification_only == 'false' && needs.product_builds.result == 'success'
     runs-on: ubuntu-22.04
     permissions:
       actions: read
@@ -836,7 +870,7 @@ jobs:
         LINUX_SIGNING_KEY_FINGERPRINT: ${{ secrets.LINUX_SIGNING_KEY_FINGERPRINT }}
     timeout-minutes: 20
 concurrency:
-  group: product-release-${{ inputs.tag }}
+  group: release_copper-${{ inputs.qualification_version || inputs.release_type == 'stable' && inputs.tag || 'prerelease' }}
   cancel-in-progress: false
 defaults:
   run:
@@ -846,7 +880,7 @@ on:
     inputs:
       tag:
         description: Copper tag (for example, copper-v0.1.2-rc.1 or copper-v0.1.2)
-        required: true
+        required: false
         type: string
       release_type:
         description: Release type
@@ -860,3 +894,6 @@ on:
         description: Include unsigned Windows and Linux downloads
         type: boolean
         default: false
+      qualification_version:
+        description: Version for tagless qualification (for example, 0.1.2-rc.1 or 0.1.2)
+        type: string

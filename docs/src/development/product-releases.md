@@ -1,7 +1,7 @@
 # Product releases
 
-Use **Actions → Release Copper** to publish a stable release or prerelease for
-**Apple Silicon macOS**. A prerelease can also include unsigned Windows x86_64
+Use **Actions → Release Copper** or **Actions → Release Groovy** to publish a
+stable release or prerelease for **Apple Silicon macOS**. A prerelease can also include unsigned Windows x86_64
 and Linux x86_64 downloads for manual installation. The workflow creates the
 tag, builds and verifies the selected packages, and publishes them on GitHub.
 Required CI on `main` includes the release policy and signing contract tests.
@@ -13,7 +13,8 @@ Website refresh remains paused, including manual website dispatches.
 required CI, package identities and updater namespaces. Copper (`rust`) uses
 `copper-v<semver>`: `copper-v0.1.0` selects stable; `copper-v0.1.0-rc.1` selects
 preview and marks the draft as a prerelease. Unknown, ambiguous and malformed
-tags fail. Numeric version components must fit platform fields (0–65535).
+tags fail. Groovy (`jvm`) uses `groovy-v<semver>` with the same version rules.
+Numeric version components must fit platform fields (0–65535).
 Groovy and Forge remain planned and retain their independent release controls.
 [Groovy prerelease preparation](./groovy-prerelease.md) describes its
 standalone workflow and qualification modes.
@@ -55,14 +56,16 @@ notarization API key. Configure the following GitHub secrets:
 ## Prepare and publish
 
 1. Wait for required CI to pass on the `main` commit you want to release.
-2. On GitHub, open **Actions → Release Copper → Run workflow** and select
-   `main`.
-3. Enter a Copper tag and choose its release type. Use a tag such as
-   `copper-v0.1.2-rc.1` for **prerelease** or `copper-v0.1.2` for **stable**.
+2. On GitHub, open the product's release workflow under **Actions**, click
+   **Run workflow**, and select `main`.
+3. Enter the product's tag and choose its release type. **Prerelease** turns
+   `copper-v0.1.2` into `copper-v0.1.2-rc.1`. Enter the full tag for a later
+   candidate, such as `copper-v0.1.2-rc.2`. **Stable** uses the base tag as entered.
 4. For a prerelease, optionally select **Include unsigned Windows and Linux
    downloads**. The checkbox defaults to off. Stable releases require signed
    packages and reject this option.
-5. Click **Run workflow**. The workflow tags the dispatch commit and publishes
+5. Click **Run workflow**. The workflow creates the resolved tag on the dispatch
+   commit or reuses it if it already points to that commit. It publishes
    after every selected package passes platform smoke checks and every uploaded
    asset matches its verified SHA-256 checksum. The macOS DMG also passes
    signing and notarization checks. Open the run summary for the release link.
@@ -82,6 +85,18 @@ If a run fails after creating the tag, rerun the original workflow to keep its
 commit. Rerun failed jobs after an upload failure to reuse the verified packages.
 If the tag already has a matching verified published release, the workflow
 returns its link.
+
+## Qualify packages without a tag
+
+Open either release workflow and select the source ref you want to qualify.
+Leave the product tag empty and enter **Qualification version**. Choose
+**stable** with a version like `0.1.2` to qualify signed and notarized Apple
+Silicon macOS. Choose **prerelease** with a version like `0.1.2-rc.1` to also
+qualify unsigned Windows and Linux manual-install packages. Leave **Include
+unsigned Windows and Linux downloads** unchecked. It controls publication only.
+
+Download the qualification packages and verification receipts from the run's
+Actions artifacts. Qualification skips the tag and publication jobs.
 
 ## Safe retries and updater boundaries
 

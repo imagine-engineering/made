@@ -20,10 +20,10 @@ pub struct ReleaseVersionArgs {
     /// Print the catalog plan without resolving Git history (non-publishing validation only).
     #[arg(long)]
     plan_only: bool,
-    /// Full catalog release or explicitly limited Copper macOS preparation.
+    /// Full catalog release or explicitly limited macOS preparation.
     #[arg(long, value_enum, default_value = "full")]
     preparation_scope: PreparationScope,
-    /// Resolve the private Groovy qualification matrix from a planned catalog.
+    /// Resolve a non-publishing Groovy qualification matrix, including from a planned catalog.
     #[arg(long, requires = "plan_only")]
     groovy_qualification: bool,
 }
@@ -132,15 +132,14 @@ fn resolve_tag_plan(
     );
     let product = matches.first().context("missing product")?;
     ensure!(
-        preparation_scope == PreparationScope::Full || product.id == "rust",
-        "macos-only preparation is qualified only for Copper"
+        preparation_scope == PreparationScope::Full
+            || matches!(product.id.as_str(), "rust" | "jvm"),
+        "macos-only preparation is supported only for Copper and Groovy"
     );
     if groovy_qualification {
         ensure!(
-            product.id == "jvm"
-                && product.status == ProductStatus::Planned
-                && preparation_scope == PreparationScope::Full,
-            "qualification planning requires the planned Groovy product and all three targets"
+            product.id == "jvm",
+            "Groovy qualification requires a Groovy version"
         );
     } else {
         ensure!(
@@ -162,8 +161,8 @@ fn resolve_tag_plan(
     );
     let prerelease = !version.pre.is_empty();
     ensure!(
-        product.id != "jvm" || prerelease,
-        "Groovy release tags must identify a prerelease"
+        product.id != "jvm" || prerelease || preparation_scope == PreparationScope::MacosOnly,
+        "Groovy stable releases require the macOS-only scope"
     );
     let channel = if prerelease { "preview" } else { "stable" };
     let mut package_product = (*product).clone();
@@ -276,7 +275,7 @@ mod tests {
             resolve_tag_for_scope(&manifest, "copper-v0.1.0", PreparationScope::MacosOnly).is_err()
         );
         assert!(
-            resolve_tag_for_scope(&manifest, "jvm-v0.1.0", PreparationScope::MacosOnly).is_err()
+            resolve_tag_for_scope(&manifest, "groovy-v0.1.0", PreparationScope::MacosOnly).is_err()
         );
         assert!(resolve_tag(&manifest, "rust-v0.1.0").is_err());
         Ok(())
@@ -354,7 +353,8 @@ mod tests {
             "copper-v1.2.3-01",
             "copper-v1.2.3\n",
             "copper-v65536.0.0",
-            "jvm-v1.0.0",
+            "groovy-v1.0.0-rc.1",
+            "jvm-v1.0.0-rc.1",
             "game-v1.0.0",
         ] {
             assert!(resolve_tag(&manifest, tag).is_err(), "accepted {tag}");
@@ -375,7 +375,7 @@ mod tests {
             .context("Groovy")?;
         groovy.status = ProductStatus::Enabled;
         groovy.targets = rust_targets;
-        let decision = resolve_tag(&manifest, "jvm-v3.2.1-rc.1")?;
+        let decision = resolve_tag(&manifest, "groovy-v3.2.1-rc.1")?;
         assert_eq!(decision.product_id, "jvm");
         assert_eq!(decision.update_namespace, "jvm");
         assert!(
@@ -385,6 +385,20 @@ mod tests {
                 .iter()
                 .all(|row| row["product"] == "jvm")
         );
+        let macos_only =
+            resolve_tag_for_scope(&manifest, "groovy-v3.2.1-rc.1", PreparationScope::MacosOnly)?;
+        let rows = macos_only.matrix["include"].as_array().context("matrix")?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["target"], "aarch64-apple-darwin");
+        assert!(resolve_tag(&manifest, "groovy-v3.2.1").is_err());
+        let stable =
+            resolve_tag_for_scope(&manifest, "groovy-v3.2.1", PreparationScope::MacosOnly)?;
+        assert_eq!(stable.channel, "stable");
+        assert!(!stable.prerelease);
+        let rows = stable.matrix["include"].as_array().context("matrix")?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["display_name"], "Groovy");
+        assert_eq!(rows[0]["bundle_identifier"], "dev.ideflavors.jvm");
         assert_eq!(resolve_tag(&manifest, "copper-v0.1.0")?.product_id, "rust");
         Ok(())
     }

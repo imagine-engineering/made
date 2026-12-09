@@ -227,7 +227,7 @@ fn existing_annotated_and_lightweight_tags_require_main_ancestry() -> Result<()>
     for tag in [
         "copper-v9.0.0",
         "copper-v1.0.0",
-        "jvm-v1.0.0",
+        "groovy-v1.0.0",
         "unknown-v1.0.0",
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_xtask"))
@@ -323,14 +323,45 @@ fn groovy_dispatch_separates_qualification_from_release_writes() -> Result<()> {
     let inputs = &groovy["on"]["workflow_dispatch"]["inputs"];
     assert_eq!(inputs["tag"]["type"], "string");
     assert_eq!(inputs["qualification_version"]["type"], "string");
-    assert!(inputs["tag"]["required"].is_null());
+    assert_eq!(inputs["tag"]["required"], false);
     assert!(inputs["qualification_version"]["required"].is_null());
+    assert_eq!(inputs["release_type"]["type"], "choice");
+    assert_eq!(inputs["release_type"]["default"], "prerelease");
+    assert_eq!(
+        inputs["release_type"]["options"],
+        serde_json::json!(["prerelease", "stable"])
+    );
+    assert_eq!(inputs["include_unsigned_downloads"]["type"], "boolean");
+    assert_eq!(inputs["include_unsigned_downloads"]["default"], false);
+    assert!(
+        inputs["tag"]["description"]
+            .as_str()
+            .context("tag description")?
+            .contains("groovy-v0.1.2")
+    );
     assert!(!yaml.contains("release_prepare.yml"));
     assert!(!yaml.contains("create-copper-tag"));
     assert!(yaml.contains("create-groovy-tag"));
-    assert!(yaml.contains("plan-groovy-prerelease --tag"));
-    assert!(yaml.contains("contract-groovy --version"));
-    let jobs = &groovy["jobs"];
+    assert!(yaml.contains("plan-groovy-release \"${options[@]}\""));
+    assert!(yaml.contains("qualify --product jvm --version"));
+    assert!(yaml.contains("ZED_PRODUCT_GROOVY_RELEASE_PACKAGE"));
+    check_qualification_job_guards(&groovy)
+}
+
+#[test]
+fn copper_dispatch_separates_qualification_from_release_writes() -> Result<()> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows");
+    let yaml = fs::read_to_string(root.join("release_copper.yml"))?;
+    let copper: Value = serde_yaml::from_str(&yaml)?;
+    let inputs = &copper["on"]["workflow_dispatch"]["inputs"];
+    assert_eq!(inputs["tag"]["required"], false);
+    assert_eq!(inputs["qualification_version"]["type"], "string");
+    assert!(yaml.contains("qualify --product rust --version"));
+    check_qualification_job_guards(&copper)
+}
+
+fn check_qualification_job_guards(workflow: &Value) -> Result<()> {
+    let jobs = &workflow["jobs"];
     assert_eq!(
         jobs["prepare_release"]["outputs"]["qualification_only"],
         "${{ steps.resolve-release.outputs.qualification_only }}"
@@ -345,6 +376,22 @@ fn groovy_dispatch_separates_qualification_from_release_writes() -> Result<()> {
                 .as_str()
                 .context("write job guard")?
                 .contains("needs.prepare_release.outputs.qualification_only == 'false'")
+        );
+        let steps = jobs[write_job]["steps"]
+            .as_array()
+            .context("write job steps")?;
+        let env = &steps.last().context("verified write step")?["env"];
+        assert_eq!(
+            env["EXPECTED_TAG"],
+            "${{ needs.prepare_release.outputs.tag }}"
+        );
+        assert_eq!(
+            env["EXPECTED_RELEASE_TYPE"],
+            "${{ inputs.release_type || 'invalid' }}"
+        );
+        assert_eq!(
+            env["EXPECTED_UNSIGNED_DOWNLOADS"],
+            "${{ inputs.include_unsigned_downloads }}"
         );
     }
     assert!(
@@ -420,7 +467,7 @@ fn local_groovy_qualification_cannot_resolve_a_release_tag() -> Result<()> {
         .args([
             "release-version",
             "--tag",
-            "jvm-v0.1.0-rc.1",
+            "groovy-v0.1.0-rc.1",
             "--plan-only",
             "--groovy-qualification",
         ])
@@ -444,13 +491,18 @@ fn local_groovy_qualification_cannot_resolve_a_release_tag() -> Result<()> {
         .args([
             "release-version",
             "--tag",
-            "jvm-v0.1.0-rc.1",
+            "groovy-v0.1.0-rc.1",
             "--groovy-qualification",
         ])
         .output()?;
     assert!(!without_plan.status.success());
     let rejected = Command::new(xtask)
-        .args(["release-version", "--tag", "jvm-v0.1.0-rc.1", "--plan-only"])
+        .args([
+            "release-version",
+            "--tag",
+            "groovy-v0.1.0-rc.1",
+            "--plan-only",
+        ])
         .output()?;
     assert!(!rejected.status.success());
     assert!(String::from_utf8_lossy(&rejected.stderr).contains("not qualified for release"));
