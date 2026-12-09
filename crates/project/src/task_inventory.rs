@@ -8,6 +8,8 @@ use std::{
     sync::Arc,
 };
 
+#[cfg(feature = "jvm-tools")]
+use anyhow::Context as _;
 use anyhow::Result;
 use collections::{HashMap, HashSet, VecDeque};
 use dap::DapRegistry;
@@ -20,7 +22,6 @@ use language::{
     language_settings::LanguageSettings,
 };
 use lsp::{LanguageServerId, LanguageServerName};
-#[cfg(feature = "jvm-tools")]
 use path::PathStyle;
 use paths::{debug_task_file_name, task_file_name};
 #[cfg(feature = "jvm-tools")]
@@ -34,17 +35,71 @@ use text::{BufferId, Point, ToPoint};
 use util::{NumericPrefixWithSuffix, ResultExt as _, post_inc, rel_path::RelPath};
 use worktree::WorktreeId;
 
+#[cfg(feature = "jvm-tools")]
+use crate::jvm_project::jdtls_preference;
 use crate::{git_store::GitStore, task_store::TaskSettingsLocation, worktree_store::WorktreeStore};
 
 pub const GIT_COMMAND_TASK_TAG: &str = "git-command";
 
-#[cfg(feature = "jvm-tools")]
 pub(crate) fn jvm_build_entry_is_available(entry: &worktree::Entry) -> bool {
     entry.is_file()
         && !entry.is_ignored
         && !entry.is_private
         && !entry.is_external
         && !entry.is_fifo
+}
+
+#[derive(Clone, Copy)]
+pub enum JvmBuildTool {
+    Maven,
+    Gradle,
+}
+
+#[cfg(feature = "jvm-tools")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JvmProjectBuildAction {
+    Build,
+    Rebuild,
+}
+
+impl JvmBuildTool {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Maven => "Maven",
+            Self::Gradle => "Gradle",
+        }
+    }
+
+    fn wrapper(self, path_style: PathStyle) -> (&'static str, &'static str) {
+        match (self, path_style) {
+            (Self::Maven, PathStyle::Unix) => ("mvnw", "./mvnw"),
+            (Self::Maven, PathStyle::Windows) => ("mvnw.cmd", ".\\mvnw.cmd"),
+            (Self::Gradle, PathStyle::Unix) => ("gradlew", "./gradlew"),
+            (Self::Gradle, PathStyle::Windows) => ("gradlew.bat", ".\\gradlew.bat"),
+        }
+    }
+
+    pub fn wrapper_detected(self, worktree: &worktree::Worktree) -> Option<bool> {
+        let has_file = |name: &str| {
+            RelPath::from_unix_str(name)
+                .ok()
+                .and_then(|path| worktree.entry_for_path(path))
+                .is_some_and(jvm_build_entry_is_available)
+        };
+        let manifests: &[&str] = match self {
+            Self::Maven => &["pom.xml"],
+            Self::Gradle => &[
+                "settings.gradle",
+                "settings.gradle.kts",
+                "build.gradle",
+                "build.gradle.kts",
+            ],
+        };
+        manifests
+            .iter()
+            .any(|name| has_file(name))
+            .then(|| has_file(self.wrapper(worktree.path_style()).0))
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -88,9 +143,466 @@ struct AdmittedJvmOperation {
     worktree_entity: gpui::EntityId,
     root: Arc<std::path::Path>,
     root_entry: worktree::Entry,
-    wrapper: worktree::Entry,
+    wrapper: Option<worktree::Entry>,
     manifests: Vec<Option<worktree::Entry>>,
+    launch_inputs: Vec<(Arc<RelPath>, Option<worktree::Entry>)>,
     settings: serde_json::Value,
+    host_inputs: Vec<JvmHostInput>,
+    host_identity: Arc<std::sync::OnceLock<Vec<JvmHostInputIdentity>>>,
+}
+
+#[cfg(feature = "jvm-tools")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct JvmHostInput {
+    path: PathBuf,
+    directory: bool,
+    executable: bool,
+}
+
+#[cfg(feature = "jvm-tools")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct JvmHostInputIdentity {
+    canonical_path: PathBuf,
+    inode: u64,
+    file_version: Option<(fs::MTime, u64)>,
+}
+
+#[cfg(feature = "jvm-tools")]
+impl JvmHostInput {
+    async fn identity(&self, fs: &dyn fs::Fs) -> Result<JvmHostInputIdentity> {
+        use anyhow::Context as _;
+
+        let canonical_path = fs.canonicalize(&self.path).await?;
+        let metadata = fs
+            .metadata(&canonical_path)
+            .await?
+            .context("Missing host input")?;
+        anyhow::ensure!(
+            !metadata.is_symlink
+                && if self.directory {
+                    metadata.is_dir
+                } else {
+                    fs.is_file(&canonical_path).await
+                        && (!self.executable || metadata.is_executable)
+                },
+            "Invalid host input"
+        );
+        Ok(JvmHostInputIdentity {
+            canonical_path,
+            inode: metadata.inode,
+            file_version: (!self.directory).then_some((metadata.mtime, metadata.len)),
+        })
+    }
+}
+
+#[cfg(feature = "jvm-tools")]
+fn jvm_operation_settings(worktree_id: WorktreeId, cx: &App) -> Result<serde_json::Value> {
+    let location = settings::SettingsLocation {
+        worktree_id,
+        path: RelPath::empty(),
+    };
+    let project_settings = crate::project_settings::ProjectSettings::get(Some(location), cx);
+    project_settings.jvm_build_selection_intent(settings::SettingsStore::global(cx), location)?;
+    Ok(serde_json::to_value((
+        &project_settings.jvm_builds,
+        crate::lsp_store::language_server_settings_for(
+            location,
+            &LanguageServerName::new_static("jdtls"),
+            cx,
+        ),
+    ))?)
+}
+
+#[cfg(feature = "jvm-tools")]
+fn jdtls_task_path<'a>(
+    preferences: &'a serde_json::Value,
+    key: &str,
+    path_style: PathStyle,
+) -> Result<Option<&'a str>> {
+    let Some(value) = jdtls_preference(preferences, key) else {
+        return Ok(None);
+    };
+    if value.as_str() == Some("") {
+        return Ok(None);
+    }
+    value
+        .as_str()
+        .filter(|path| {
+            path.len() <= 4096
+                && path_style.is_absolute(path)
+                && std::path::Path::new(path).is_absolute()
+                && !path.chars().any(char::is_control)
+        })
+        .map(Some)
+        .ok_or_else(|| anyhow::anyhow!("Configure {key} as an absolute path on the project host"))
+}
+
+#[cfg(feature = "jvm-tools")]
+fn jdtls_task_preferences(worktree_id: WorktreeId, cx: &App) -> Option<&serde_json::Value> {
+    let location = settings::SettingsLocation {
+        worktree_id,
+        path: RelPath::empty(),
+    };
+    crate::lsp_store::language_server_settings_for(
+        location,
+        &LanguageServerName::new_static("jdtls"),
+        cx,
+    )
+    .and_then(|settings| settings.settings.as_ref())
+}
+
+#[cfg(feature = "jvm-tools")]
+#[derive(Clone, Copy)]
+pub enum MavenSettingsFile {
+    Global,
+    User,
+}
+
+#[cfg(feature = "jvm-tools")]
+impl MavenSettingsFile {
+    const fn preference_key(self) -> &'static str {
+        match self {
+            Self::Global => "java.configuration.maven.globalSettings",
+            Self::User => "java.configuration.maven.userSettings",
+        }
+    }
+
+    const fn flag(self) -> &'static str {
+        match self {
+            Self::Global => "--global-settings",
+            Self::User => "--settings",
+        }
+    }
+
+    pub fn configured_path(
+        self,
+        worktree_id: WorktreeId,
+        path_style: PathStyle,
+        cx: &App,
+    ) -> Result<Option<&str>> {
+        match jdtls_task_preferences(worktree_id, cx) {
+            Some(preferences) => jdtls_task_path(preferences, self.preference_key(), path_style),
+            None => Ok(None),
+        }
+    }
+
+    pub fn globally_configured_path(self, path_style: PathStyle, cx: &App) -> Result<Option<&str>> {
+        let preferences = crate::project_settings::ProjectSettings::get_global(cx)
+            .lsp
+            .get(&LanguageServerName::new_static("jdtls"))
+            .and_then(|settings| settings.settings.as_ref());
+        match preferences {
+            Some(preferences) => jdtls_task_path(preferences, self.preference_key(), path_style),
+            None => Ok(None),
+        }
+    }
+}
+
+#[cfg(feature = "jvm-tools")]
+fn apply_maven_task_settings(
+    plan: &mut crate::jvm_project::JvmBuildOperationPlan,
+    preferences: Option<&serde_json::Value>,
+    path_style: PathStyle,
+) -> Result<()> {
+    let Some(preferences) = preferences else {
+        return Ok(());
+    };
+    let mut arguments = Vec::new();
+    for file in [MavenSettingsFile::Global, MavenSettingsFile::User] {
+        if let Some(path) = jdtls_task_path(preferences, file.preference_key(), path_style)? {
+            arguments.extend([file.flag().to_owned(), path.to_owned()]);
+        }
+    }
+    plan.template.args.splice(1..1, arguments);
+    Ok(())
+}
+
+#[cfg(feature = "jvm-tools")]
+fn gradle_task_jvm_argument(preferences: &serde_json::Value) -> Result<Option<String>> {
+    let Some(value) = jdtls_preference(preferences, "java.import.gradle.jvmArguments") else {
+        return Ok(None);
+    };
+    let configured = value.as_array().ok_or_else(|| {
+        anyhow::anyhow!("Set java.import.gradle.jvmArguments to an array of JVM argument strings")
+    })?;
+    anyhow::ensure!(
+        configured.len() <= 32,
+        "Configure at most 32 Gradle JVM arguments for selected Tasks"
+    );
+    let mut property = String::from("-Dorg.gradle.jvmargs=");
+    for (index, value) in configured.iter().enumerate() {
+        let argument = value
+            .as_str()
+            .filter(|argument| {
+                !argument.is_empty()
+                    && argument.len() <= 4096
+                    && !argument.chars().any(char::is_control)
+            })
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Gradle JVM arguments must be nonempty strings without control characters"
+                )
+            })?;
+        if index > 0 {
+            property.push(' ');
+        }
+        // Gradle's ArgumentsSplitter concatenates adjacent quoted segments and treats backslashes literally.
+        property.push('"');
+        property.push_str(&argument.replace('"', "\"'\"'\""));
+        property.push('"');
+    }
+    Ok(Some(property))
+}
+
+#[cfg(feature = "jvm-tools")]
+fn apply_gradle_task_settings(
+    plan: &mut crate::jvm_project::JvmBuildOperationPlan,
+    preferences: &serde_json::Value,
+    path_style: PathStyle,
+    wrapper_properties_present: bool,
+) -> Result<()> {
+    let mut arguments = Vec::new();
+    let wrapper_enabled = jdtls_preference(preferences, "java.import.gradle.wrapper.enabled")
+        .map(|value| {
+            value.as_bool().ok_or_else(|| {
+                anyhow::anyhow!("Set java.import.gradle.wrapper.enabled to a boolean")
+            })
+        })
+        .transpose()?
+        .unwrap_or(true);
+    if !wrapper_enabled || !wrapper_properties_present {
+        if let Some(version) = jdtls_preference(preferences, "java.import.gradle.version") {
+            anyhow::ensure!(
+                version
+                    .as_str()
+                    .is_some_and(|version| version.trim().is_empty()),
+                "Selected offline Tasks require a project Gradle wrapper or configured installation; clear java.import.gradle.version before retrying"
+            );
+        }
+        if let Some(home) = jdtls_task_path(preferences, "java.import.gradle.home", path_style)? {
+            let executable = std::path::Path::new(home).join(if path_style.is_windows() {
+                "bin/gradle.bat"
+            } else {
+                "bin/gradle"
+            });
+            let executable = executable
+                .to_str()
+                .ok_or_else(|| anyhow::anyhow!("Use a Gradle installation with a Unicode path"))?;
+            // Task resolution still expands variables in the command and environment.
+            plan.template.command = executable.replace('$', "$$");
+            plan.uses_wrapper = false;
+        } else {
+            anyhow::ensure!(
+                wrapper_enabled,
+                "Configure java.import.gradle.home to use a local Gradle installation while the wrapper is disabled"
+            );
+        }
+    }
+    if let Some(home) = jdtls_task_path(preferences, "java.import.gradle.java.home", path_style)? {
+        plan.template
+            .env
+            .insert("JAVA_HOME".into(), home.replace('$', "$$"));
+        arguments.push(format!("-Dorg.gradle.java.home={home}"));
+    }
+    if let Some(home) = jdtls_task_path(preferences, "java.import.gradle.user.home", path_style)? {
+        arguments.extend(["--gradle-user-home".into(), home.into()]);
+    }
+    arguments.extend(gradle_task_jvm_argument(preferences)?);
+    if let Some(value) = jdtls_preference(preferences, "java.import.gradle.arguments") {
+        let configured = value.as_array().ok_or_else(|| {
+            anyhow::anyhow!(
+                "Set java.import.gradle.arguments to an array of strings for selected Gradle Tasks"
+            )
+        })?;
+        anyhow::ensure!(
+            configured.len() <= 32,
+            "Configure at most 32 Gradle arguments for selected Tasks"
+        );
+        let mut configured = configured.iter();
+        let mut worker_limit_set = false;
+        while let Some(value) = configured.next() {
+            let argument = value
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("Gradle Task arguments must be strings"))?;
+            match argument {
+                "--offline" => continue,
+                "--parallel" | "--no-parallel" => {
+                    arguments.push(argument.to_owned());
+                    continue;
+                }
+                _ => {}
+            }
+            let worker_limit = if argument == "--max-workers" {
+                Some(configured.next().and_then(|value| value.as_str()).context(
+                    "Set --max-workers to a positive integer in java.import.gradle.arguments",
+                )?)
+            } else {
+                argument.strip_prefix("--max-workers=")
+            };
+            if let Some(worker_limit) = worker_limit {
+                anyhow::ensure!(
+                    !worker_limit_set,
+                    "Configure --max-workers only once in java.import.gradle.arguments"
+                );
+                let workers = worker_limit
+                    .parse::<i32>()
+                    .ok()
+                    .filter(|value| *value > 0)
+                    .context(
+                        "Set --max-workers to a positive integer in java.import.gradle.arguments",
+                    )?;
+                arguments.push(format!("--max-workers={workers}"));
+                worker_limit_set = true;
+                continue;
+            }
+            let valid_project_property = argument
+                .strip_prefix("-P")
+                .and_then(|property| property.split_once('='))
+                .is_some_and(|(name, _)| {
+                    !name.is_empty()
+                        && name.bytes().all(|byte| {
+                            byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-')
+                        })
+                });
+            anyhow::ensure!(
+                valid_project_property
+                    && argument.len() <= 4096
+                    && !argument.chars().any(char::is_control),
+                "Selected Gradle Tasks accept -Pname=value, --offline, --parallel, --no-parallel and --max-workers in java.import.gradle.arguments"
+            );
+            arguments.push(argument.to_owned());
+        }
+    }
+    anyhow::ensure!(
+        plan.template
+            .args
+            .iter()
+            .chain(&arguments)
+            .map(String::len)
+            .sum::<usize>()
+            <= 64 * 1024,
+        "Selected Gradle Task arguments exceed the supported size"
+    );
+    plan.template.args.splice(1..1, arguments);
+    Ok(())
+}
+
+#[cfg(feature = "jvm-tools")]
+fn jvm_operation_plan(
+    receipt: &crate::jvm_project::JvmBuildOperationReceipt,
+    snapshot: &crate::jvm_project::JdtlsProjectSnapshot,
+    current: bool,
+    path_style: PathStyle,
+    worktree: &worktree::Snapshot,
+    cx: &App,
+) -> Result<(crate::jvm_project::JvmBuildOperationPlan, Vec<JvmHostInput>)> {
+    let mut plan = receipt.plan_with_maven_wrapper(snapshot, current, path_style, |path| {
+        worktree
+            .entry_for_path(path)
+            .is_some_and(jvm_build_entry_is_available)
+    })?;
+    let preferences = jdtls_task_preferences(receipt.worktree_id, cx);
+    let maven = matches!(plan.wrapper.path.file_name(), Some("mvnw" | "mvnw.cmd"));
+    if maven {
+        apply_maven_task_settings(&mut plan, preferences, path_style)?;
+    } else if let Some(preferences) = preferences {
+        let wrapper_properties =
+            plan.wrapper
+                .path
+                .parent()
+                .unwrap_or(RelPath::empty())
+                .join(RelPath::from_unix_str(
+                    "gradle/wrapper/gradle-wrapper.properties",
+                )?);
+        apply_gradle_task_settings(
+            &mut plan,
+            preferences,
+            path_style,
+            worktree.entry_for_path(&wrapper_properties).is_some(),
+        )?;
+    }
+    let mut host_inputs = Vec::new();
+    if let Some(preferences) = preferences {
+        let paths: &[(&str, Option<&str>)] = if maven {
+            &[
+                (MavenSettingsFile::Global.preference_key(), None),
+                (MavenSettingsFile::User.preference_key(), None),
+            ]
+        } else {
+            let (gradle, java) = if path_style.is_windows() {
+                ("bin/gradle.bat", "bin/java.exe")
+            } else {
+                ("bin/gradle", "bin/java")
+            };
+            &[
+                ("java.import.gradle.home", Some(gradle)),
+                ("java.import.gradle.java.home", Some(java)),
+                ("java.import.gradle.user.home", Some("")),
+            ]
+        };
+        for &(key, launcher) in paths {
+            if key == "java.import.gradle.home" && plan.uses_wrapper {
+                continue;
+            }
+            if let Some(path) = jdtls_task_path(preferences, key, path_style)? {
+                let path = PathBuf::from(path);
+                host_inputs.push(JvmHostInput {
+                    path: path.clone(),
+                    directory: launcher.is_some(),
+                    executable: false,
+                });
+                if let Some(launcher) = launcher.filter(|launcher| !launcher.is_empty()) {
+                    host_inputs.push(JvmHostInput {
+                        path: path.join(launcher),
+                        directory: false,
+                        executable: !path_style.is_windows(),
+                    });
+                }
+            }
+        }
+    }
+    Ok((plan, host_inputs))
+}
+
+#[cfg(feature = "jvm-tools")]
+fn jvm_operation_launch_inputs(
+    plan: &crate::jvm_project::JvmBuildOperationPlan,
+    snapshot: &worktree::Snapshot,
+) -> Result<Vec<(Arc<RelPath>, Option<worktree::Entry>)>> {
+    let wrapper = &plan.wrapper.path;
+    let names: &[&str] = match wrapper.file_name() {
+        Some("mvnw" | "mvnw.cmd") => &[
+            ".mvn/wrapper/maven-wrapper.properties",
+            ".mvn/wrapper/maven-wrapper.jar",
+            ".mvn/wrapper/MavenWrapperDownloader.java",
+            ".mvn/maven.config",
+            ".mvn/jvm.config",
+            ".mvn/extensions.xml",
+        ],
+        Some("gradlew" | "gradlew.bat") if plan.uses_wrapper => &[
+            "gradle/wrapper/gradle-wrapper.properties",
+            "gradle/wrapper/gradle-wrapper.jar",
+            "gradle.properties",
+            "gradle/gradle-daemon-jvm.properties",
+        ],
+        Some("gradlew" | "gradlew.bat") => {
+            &["gradle.properties", "gradle/gradle-daemon-jvm.properties"]
+        }
+        _ => anyhow::bail!("The selected build wrapper is unavailable; refresh the build metadata"),
+    };
+    let root = wrapper.parent().unwrap_or(RelPath::empty());
+    names
+        .iter()
+        .map(|name| {
+            let path: Arc<RelPath> = root.join(RelPath::from_unix_str(name)?).into();
+            let entry = snapshot.entry_for_path(&path);
+            anyhow::ensure!(
+                entry.is_none_or(jvm_build_entry_is_available),
+                "A build wrapper input is unavailable; restore the trusted wrapper files and refresh"
+            );
+            Ok((path, entry.cloned()))
+        })
+        .collect()
 }
 
 impl std::fmt::Debug for Inventory {
@@ -893,10 +1405,30 @@ impl Inventory {
         hooks: &HashSet<TaskHook>,
         worktree: WorktreeId,
     ) -> Vec<(TaskSourceKind, TaskTemplate)> {
-        self.worktree_templates_from_settings(worktree)
-            .chain(self.global_templates_from_settings())
+        self.saved_task_templates(worktree)
             .filter(|(_, template)| !template.hooks.is_disjoint(hooks))
             .collect()
+    }
+
+    pub fn saved_task_templates(
+        &self,
+        worktree: WorktreeId,
+    ) -> impl '_ + Iterator<Item = (TaskSourceKind, TaskTemplate)> {
+        self.worktree_templates_from_settings(worktree)
+            .chain(self.global_templates_from_settings())
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    pub fn saved_jvm_task_templates(
+        &self,
+        worktree_id: WorktreeId,
+        include_user_tasks: bool,
+    ) -> impl '_ + Iterator<Item = (TaskSourceKind, TaskTemplate)> {
+        self.saved_task_templates(worktree_id)
+            .filter(move |(source, _)| {
+                include_user_tasks
+                    || matches!(source, TaskSourceKind::Worktree { id, .. } if *id == worktree_id)
+            })
     }
 
     fn global_templates_from_settings(
@@ -931,6 +1463,18 @@ impl Inventory {
         worktree_id: WorktreeId,
         cx: &App,
     ) -> Vec<(TaskSourceKind, TaskTemplate)> {
+        self.jvm_build_templates(worktree_id, cx)
+            .into_iter()
+            .map(|(_, template)| (TaskSourceKind::groovy_jvm_build(worktree_id), template))
+            .collect()
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    fn jvm_build_templates(
+        &self,
+        worktree_id: WorktreeId,
+        cx: &App,
+    ) -> Vec<(JvmProjectBuildAction, TaskTemplate)> {
         let Some(worktree_store) = self.worktree_store.as_ref().and_then(WeakEntity::upgrade)
         else {
             return Vec::new();
@@ -939,53 +1483,42 @@ impl Inventory {
             return Vec::new();
         };
         let worktree = worktree.read(cx);
-        let has_file = |name: &str| {
-            RelPath::from_unix_str(name)
-                .ok()
-                .and_then(|path| worktree.entry_for_path(path))
-                .is_some_and(jvm_build_entry_is_available)
-        };
         let path_style = worktree.path_style();
-        let mut tasks = Vec::new();
-
-        let maven_wrapper = match path_style {
-            PathStyle::Unix => ("mvnw", "./mvnw"),
-            PathStyle::Windows => ("mvnw.cmd", ".\\mvnw.cmd"),
-        };
-        if has_file("pom.xml") && has_file(maven_wrapper.0) {
-            tasks.push(("Build Maven project", maven_wrapper.1, "package"));
-        }
-
-        let gradle_wrapper = match path_style {
-            PathStyle::Unix => ("gradlew", "./gradlew"),
-            PathStyle::Windows => ("gradlew.bat", ".\\gradlew.bat"),
-        };
-        if [
-            "settings.gradle",
-            "settings.gradle.kts",
-            "build.gradle",
-            "build.gradle.kts",
-        ]
-        .iter()
-        .any(|name| has_file(name))
-            && has_file(gradle_wrapper.0)
-        {
-            tasks.push(("Build Gradle project", gradle_wrapper.1, "build"));
-        }
-
-        tasks
+        let supports_rebuild =
+            worktree.is_local() || worktree_store.read(cx).is_direct_remote_host();
+        [JvmBuildTool::Maven, JvmBuildTool::Gradle]
             .into_iter()
-            .map(|(label, command, argument)| {
-                (
-                    TaskSourceKind::groovy_jvm_build(worktree_id),
-                    TaskTemplate {
-                        label: label.to_string(),
-                        command: command.to_string(),
-                        args: vec![argument.to_string()],
-                        cwd: Some("$ZED_WORKTREE_ROOT".to_string()),
-                        ..TaskTemplate::default()
-                    },
-                )
+            .filter(|tool| tool.wrapper_detected(worktree) == Some(true))
+            .flat_map(|tool| {
+                [JvmProjectBuildAction::Build, JvmProjectBuildAction::Rebuild]
+                    .into_iter()
+                    .filter(|action| *action == JvmProjectBuildAction::Build || supports_rebuild)
+                    .map(move |action| {
+                        let (label, args) = match (tool, action) {
+                            (JvmBuildTool::Maven, JvmProjectBuildAction::Build) => {
+                                ("Build Maven project", &["package"][..])
+                            }
+                            (JvmBuildTool::Gradle, JvmProjectBuildAction::Build) => {
+                                ("Build Gradle project", &["build"][..])
+                            }
+                            (JvmBuildTool::Maven, JvmProjectBuildAction::Rebuild) => {
+                                ("Rebuild Maven project", &["clean", "package"][..])
+                            }
+                            (JvmBuildTool::Gradle, JvmProjectBuildAction::Rebuild) => {
+                                ("Rebuild Gradle project", &["clean", "build"][..])
+                            }
+                        };
+                        (
+                            action,
+                            TaskTemplate {
+                                label: label.to_string(),
+                                command: tool.wrapper(path_style).1.to_string(),
+                                args: args.iter().map(|argument| argument.to_string()).collect(),
+                                cwd: Some("$ZED_WORKTREE_ROOT".to_string()),
+                                ..TaskTemplate::default()
+                            },
+                        )
+                    })
             })
             .collect()
     }
@@ -997,22 +1530,29 @@ impl Inventory {
         resolved_task: &ResolvedTask,
         cx: &App,
     ) -> bool {
-        let Some(worktree_store) = self.worktree_store.as_ref().and_then(WeakEntity::upgrade)
-        else {
-            return false;
-        };
-        let Some(worktree) = worktree_store.read(cx).worktree_for_id(worktree_id, cx) else {
-            return false;
-        };
+        self.groovy_jvm_build_action(worktree_id, resolved_task, cx)
+            .is_some()
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    pub fn groovy_jvm_build_action(
+        &self,
+        worktree_id: WorktreeId,
+        resolved_task: &ResolvedTask,
+        cx: &App,
+    ) -> Option<JvmProjectBuildAction> {
+        let worktree_store = self.worktree_store.as_ref()?.upgrade()?;
+        let worktree = worktree_store.read(cx).worktree_for_id(worktree_id, cx)?;
         let worktree_root = worktree.read(cx).abs_path();
-        self.jvm_build_tasks(worktree_id, cx)
-            .iter()
-            .any(|(_, task)| {
-                task == resolved_task.original_task()
+        self.jvm_build_templates(worktree_id, cx)
+            .into_iter()
+            .find_map(|(action, task)| {
+                (task == *resolved_task.original_task()
                     && resolved_task.resolved.command.as_deref() == Some(task.command.as_str())
                     && resolved_task.resolved.args == task.args
                     && resolved_task.resolved.cwd.as_deref() == Some(worktree_root.as_ref())
-                    && resolved_task.resolved.shell == task.shell
+                    && resolved_task.resolved.shell == task.shell)
+                    .then_some(action)
             })
     }
 
@@ -1051,25 +1591,37 @@ impl Inventory {
             worktree.is_local() && worktree.is_visible(),
             "Discovered build operations currently require a visible local project; remote execution is not qualified"
         );
-        let plan = receipt.plan(snapshot, current, worktree.path_style())?;
+        let worktree_snapshot = worktree.snapshot();
+        let (plan, host_inputs) = jvm_operation_plan(
+            &receipt,
+            snapshot,
+            current,
+            worktree.path_style(),
+            &worktree_snapshot,
+            cx,
+        )?;
         ensure!(
             worktree.abs_path().to_str().is_some(),
             "The build root needs a valid Unicode path; reopen it under a supported path"
         );
-        let root_entry = worktree
-            .snapshot()
+        let root_entry = worktree_snapshot
             .root_entry()
             .filter(|entry| entry.is_dir())
             .context("The selected build root is unavailable; reopen the project and refresh")?
             .clone();
-        let wrapper = worktree.snapshot().entry_for_path(&plan.wrapper.path)
-            .filter(|entry| jvm_build_entry_is_available(entry))
-            .context("The project wrapper is missing or unavailable; restore the trusted local wrapper and refresh")?.clone();
+        let wrapper = if plan.uses_wrapper {
+            Some(worktree_snapshot.entry_for_path(&plan.wrapper.path)
+                .filter(|entry| jvm_build_entry_is_available(entry))
+                .context("The project wrapper is missing or unavailable; restore the trusted local wrapper and refresh")?.clone())
+        } else {
+            None
+        };
         let manifests = plan
             .build_files
             .iter()
-            .map(|path| worktree.snapshot().entry_for_path(&path.path).cloned())
+            .map(|path| worktree_snapshot.entry_for_path(&path.path).cloned())
             .collect::<Vec<_>>();
+        let maven = matches!(plan.wrapper.path.file_name(), Some("mvnw" | "mvnw.cmd"));
         ensure!(
             manifests
                 .iter()
@@ -1077,27 +1629,26 @@ impl Inventory {
                 && manifests.iter().flatten().all(jvm_build_entry_is_available),
             "Build files are missing or unavailable; restore the trusted project files and refresh"
         );
-        let location = settings::SettingsLocation {
-            worktree_id: receipt.worktree_id,
-            path: RelPath::empty(),
-        };
-        let project_settings = crate::project_settings::ProjectSettings::get(Some(location), cx);
-        project_settings
-            .jvm_build_selection_intent(settings::SettingsStore::global(cx), location)?;
-        let settings = serde_json::to_value(&project_settings.jvm_builds)?;
+        ensure!(
+            !maven || manifests.iter().all(Option::is_some),
+            "A selected Maven reactor POM is missing; restore the project files and refresh"
+        );
+        let launch_inputs = jvm_operation_launch_inputs(&plan, &worktree_snapshot)?;
+        let settings = jvm_operation_settings(receipt.worktree_id, cx)?;
         let source = TaskSourceKind::groovy_jvm_operation(receipt.worktree_id);
         let binding = serde_json::to_vec(&(
             receipt.server_id.0,
             receipt.generation,
             receipt.module_root.path.as_unix_str(),
             &receipt.operations,
+            &receipt.maven_options,
             worktree.abs_path().as_ref(),
             format!("{:?}", worktree_entity.entity_id()),
             format!(
                 "{:?}",
                 (&root_entry.id, root_entry.inode, &root_entry.canonical_path)
             ),
-            format!("{:?}", (&wrapper, &manifests)),
+            format!("{:?}", (&wrapper, &manifests, &launch_inputs)),
             &settings,
         ))?;
         let id_base = format!("{}_{:x}", source.to_id_base(), Sha256::digest(binding));
@@ -1115,6 +1666,7 @@ impl Inventory {
         };
         let resolved = plan.template.resolve_task_with_literal_arguments(&id_base,&context)
             .context("Build operation arguments cannot be resolved safely; repair the project path and refresh")?;
+        let previous = self.jvm_operations.get(&resolved.id);
         let admitted = AdmittedJvmOperation {
             receipt,
             plan,
@@ -1124,17 +1676,65 @@ impl Inventory {
             root_entry,
             wrapper,
             manifests,
+            launch_inputs,
             settings,
+            host_inputs,
+            host_identity: previous
+                .map(|previous| previous.host_identity.clone())
+                .unwrap_or_default(),
         };
         ensure!(
-            self.jvm_operations
-                .get(&resolved.id)
-                .is_none_or(|existing| existing == &admitted),
+            previous.is_none_or(|existing| existing == &admitted),
             "Build operation identity conflicts with a held action; reopen the project and refresh"
         );
         self.prune_jvm_operations(Some(&resolved.id));
         self.jvm_operations.insert(resolved.id.clone(), admitted);
         Ok((source, resolved))
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    pub(crate) fn registered_jvm_operation(
+        &self,
+        id: &TaskId,
+        receipt: &crate::jvm_project::JvmBuildOperationReceipt,
+    ) -> Option<&ResolvedTask> {
+        self.jvm_operations
+            .get(id)
+            .filter(|admitted| &admitted.receipt == receipt)
+            .map(|admitted| &admitted.resolved)
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    pub fn verify_jvm_operation_host_inputs(&self, id: &TaskId, cx: &App) -> Task<Result<()>> {
+        let Some(admitted) = self.jvm_operations.get(id) else {
+            return Task::ready(Err(anyhow::anyhow!(
+                "Select the current JVM operation again"
+            )));
+        };
+        if admitted.host_inputs.is_empty() {
+            return Task::ready(Ok(()));
+        }
+        let Some(fs) = self
+            .worktree_store
+            .as_ref()
+            .and_then(WeakEntity::upgrade)
+            .and_then(|store| store.read(cx).fs())
+        else {
+            return Task::ready(Err(anyhow::anyhow!("The JVM build host is unavailable")));
+        };
+        let inputs = admitted.host_inputs.clone();
+        let expected = admitted.host_identity.clone();
+        cx.background_spawn(async move {
+            let identities = futures::future::try_join_all(inputs.iter().map(|input| input.identity(fs.as_ref())))
+                .await
+                .map_err(|_| anyhow::anyhow!("Configured JVM tools or settings are unavailable; check the project host settings and refresh"))?;
+            // All attempts for the same admitted Task share its first observed host identity.
+            anyhow::ensure!(
+                expected.get_or_init(|| identities.clone()) == &identities,
+                "Configured JVM tools or settings changed; refresh and select the operation again"
+            );
+            Ok(())
+        })
     }
 
     #[cfg(feature = "jvm-tools")]
@@ -1177,38 +1777,34 @@ impl Inventory {
         {
             return false;
         }
-        if !admitted
-            .receipt
-            .plan(snapshot, current, worktree.path_style())
-            .is_ok_and(|plan| plan == admitted.plan)
+        if !jvm_operation_plan(
+            &admitted.receipt,
+            snapshot,
+            current,
+            worktree.path_style(),
+            &worktree_snapshot,
+            cx,
+        )
+        .is_ok_and(|(plan, inputs)| plan == admitted.plan && inputs == admitted.host_inputs)
         {
             return false;
         }
-        let location = settings::SettingsLocation {
-            worktree_id,
-            path: RelPath::empty(),
-        };
-        let settings = crate::project_settings::ProjectSettings::get(Some(location), cx);
-        if settings
-            .jvm_build_selection_intent(settings::SettingsStore::global(cx), location)
-            .is_err()
-            || !serde_json::to_value(&settings.jvm_builds)
-                .is_ok_and(|value| value == admitted.settings)
-        {
+        if !jvm_operation_settings(worktree_id, cx).is_ok_and(|value| value == admitted.settings) {
             return false;
         }
-        worktree
-            .snapshot()
-            .entry_for_path(&admitted.plan.wrapper.path)
-            == Some(&admitted.wrapper)
+        (!admitted.plan.uses_wrapper
+            || worktree_snapshot.entry_for_path(&admitted.plan.wrapper.path)
+                == admitted.wrapper.as_ref())
             && admitted
                 .plan
                 .build_files
                 .iter()
                 .zip(&admitted.manifests)
-                .all(|(path, entry)| {
-                    worktree.snapshot().entry_for_path(&path.path) == entry.as_ref()
-                })
+                .all(|(path, entry)| worktree_snapshot.entry_for_path(&path.path) == entry.as_ref())
+            && admitted
+                .launch_inputs
+                .iter()
+                .all(|(path, entry)| worktree_snapshot.entry_for_path(path) == entry.as_ref())
     }
 
     /// Updates in-memory task metadata from the JSON string given.
@@ -1322,6 +1918,74 @@ impl Inventory {
         }
 
         Ok(())
+    }
+
+    /// Persists one named run configuration into the project or user task file
+    /// through the existing file-based owner: a saved task with the same label
+    /// is replaced in place, the other saved tasks are preserved, and the
+    /// merged content is admitted exactly like an edited tasks file. Returns
+    /// the complete JSON array for the caller to write back through the
+    /// existing task-file owner.
+    pub fn save_named_run_configuration(
+        &mut self,
+        location: TaskSettingsLocation<'_>,
+        template: TaskTemplate,
+    ) -> Result<String, InvalidSettingsError> {
+        let file_path = match &location {
+            TaskSettingsLocation::Global(path) => path.to_path_buf(),
+            TaskSettingsLocation::Worktree(location) => {
+                location.path.as_std_path().join(task_file_name())
+            }
+        };
+        let invalid = |message: String| InvalidSettingsError::Tasks {
+            path: file_path.clone(),
+            message,
+        };
+        let unknown_variables = template.unknown_variables();
+        if !unknown_variables.is_empty() {
+            let variables_list = unknown_variables
+                .iter()
+                .map(|variable| format!("${variable}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(invalid(format!(
+                "Task '{}' uses unknown variables: {}",
+                template.label, variables_list
+            )));
+        }
+        let label = template.label.clone();
+        let mut saved = match &location {
+            TaskSettingsLocation::Global(path) => self
+                .templates_from_settings
+                .global
+                .get(*path)
+                .cloned()
+                .unwrap_or_default(),
+            TaskSettingsLocation::Worktree(location) => self
+                .templates_from_settings
+                .worktree
+                .get(&location.worktree_id)
+                .and_then(|directories| directories.get(location.path))
+                .cloned()
+                .unwrap_or_default(),
+        }
+        .into_iter()
+        .map(|template| serde_json::to_value(&template))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| invalid(format!("Saved tasks could not be serialized: {error}")))?;
+        let new_entry = serde_json::to_value(&template)
+            .map_err(|error| invalid(format!("Task '{label}' could not be saved: {error}")))?;
+        match saved
+            .iter_mut()
+            .find(|entry| entry.get("label").and_then(serde_json::Value::as_str) == Some(&label))
+        {
+            Some(entry) => *entry = new_entry,
+            None => saved.push(new_entry),
+        }
+        let json = serde_json::to_string_pretty(&saved)
+            .map_err(|error| invalid(format!("Saved tasks could not be serialized: {error}")))?;
+        self.update_file_based_tasks(location, Some(&json))?;
+        Ok(json)
     }
 
     /// Updates in-memory task metadata from the JSON string given.
@@ -1608,6 +2272,174 @@ impl ContextProvider for ContextProviderWithTasks {
 mod tests {
     use super::*;
 
+    #[cfg(all(feature = "jvm-tools", unix))]
+    #[gpui::test]
+    async fn gradle_task_cache_identity_survives_writes_but_detects_alias_replacement(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let fs = fs::FakeFs::new(cx.executor());
+        fs.insert_tree("/host", serde_json::json!({"first": {}, "second": {}}))
+            .await;
+        let path = PathBuf::from("/host/cache");
+        fs.insert_symlink(&path, PathBuf::from("/host/first")).await;
+        let input = JvmHostInput {
+            path: path.clone(),
+            directory: true,
+            executable: false,
+        };
+        let initial = input.identity(fs.as_ref()).await.expect("cache input");
+        fs.insert_tree("/host/first", serde_json::json!({"cache-entry": "value"}))
+            .await;
+        assert_eq!(
+            input.identity(fs.as_ref()).await.expect("updated cache"),
+            initial
+        );
+        fs::Fs::remove_file(fs.as_ref(), &path, Default::default())
+            .await
+            .expect("remove owned alias");
+        fs.insert_symlink(&path, PathBuf::from("/host/second"))
+            .await;
+        assert_ne!(
+            input
+                .identity(fs.as_ref())
+                .await
+                .expect("replacement cache"),
+            initial
+        );
+    }
+
+    #[cfg(all(feature = "jvm-tools", unix))]
+    #[test]
+    fn gradle_task_uses_explicit_host_installation_java_and_cache() {
+        let mut plan = crate::jvm_project::JvmBuildOperationPlan {
+            template: TaskTemplate {
+                label: "Run Gradle".into(),
+                command: "$ZED_WORKTREE_ROOT/gradlew".into(),
+                args: vec!["--offline".into(), ":verify".into()],
+                ..Default::default()
+            },
+            wrapper: crate::ProjectPath {
+                worktree_id: WorktreeId::from_usize(1),
+                path: RelPath::from_unix_str("gradlew")
+                    .expect("wrapper path")
+                    .into(),
+            },
+            uses_wrapper: true,
+            build_files: Vec::new(),
+        };
+        let settings = serde_json::json!({
+            "java": {"import": {"gradle": {"java": {"home": "/host/unused JDK"}}}},
+            "java.import.gradle.home": "/host/Gradle $ZED_FILE $$ 8",
+            "java.import.gradle.java.home": "/host/Gradle ${ZED_FILE} JDK",
+            "java.import.gradle.user.home": "/host/gradle $ZED_FILE cache",
+            "java.import.gradle.arguments": ["--offline", "-Pflavor=dev $ZED_FILE", "--parallel", "--max-workers", "2", "-Pempty=", "--no-parallel", "-Pflavor=last value"],
+            "java.import.gradle.jvmArguments": ["-Xmx384m", "-Dprobe=space $ZED_FILE \"quote\" 'single' \\literal", "-Dempty="]
+        });
+        let mut wrapper_plan = plan.clone();
+        apply_gradle_task_settings(&mut wrapper_plan, &settings, PathStyle::Unix, true)
+            .expect("enabled wrapper takes priority over the configured installation");
+        assert!(wrapper_plan.uses_wrapper);
+        assert_eq!(wrapper_plan.template.command, plan.template.command);
+        for invalid in [
+            serde_json::json!({"java.import.gradle.wrapper.enabled": false}),
+            serde_json::json!({
+                "java.import.gradle.wrapper.enabled": false,
+                "java.import.gradle.version": "8.13",
+                "java.import.gradle.home": "/host/gradle"
+            }),
+            serde_json::json!({"java.import.gradle.wrapper.enabled": "false"}),
+        ] {
+            assert!(
+                apply_gradle_task_settings(&mut plan.clone(), &invalid, PathStyle::Unix, true)
+                    .is_err()
+            );
+        }
+        let mut explicitly_disabled = settings.clone();
+        explicitly_disabled["java.import.gradle.wrapper.enabled"] = false.into();
+        apply_gradle_task_settings(&mut plan, &explicitly_disabled, PathStyle::Unix, true)
+            .expect("host settings");
+        assert!(!plan.uses_wrapper);
+        let mut context = TaskContext::default();
+        context
+            .task_variables
+            .insert(VariableName::File, "/unrelated/buffer.java".into());
+        let task = plan
+            .template
+            .resolve_task_with_literal_arguments("gradle fixture", &context)
+            .expect("literal Gradle task");
+        assert_eq!(
+            task.resolved.command.as_deref(),
+            Some("/host/Gradle $ZED_FILE $$ 8/bin/gradle")
+        );
+        assert_eq!(
+            task.resolved.env.get("JAVA_HOME").map(String::as_str),
+            Some("/host/Gradle ${ZED_FILE} JDK")
+        );
+        assert_eq!(
+            task.resolved.args,
+            [
+                "--offline",
+                "-Dorg.gradle.java.home=/host/Gradle ${ZED_FILE} JDK",
+                "--gradle-user-home",
+                "/host/gradle $ZED_FILE cache",
+                r#"-Dorg.gradle.jvmargs="-Xmx384m" "-Dprobe=space $ZED_FILE "'"'"quote"'"'" 'single' \literal" "-Dempty=""#,
+                "-Pflavor=dev $ZED_FILE",
+                "--parallel",
+                "--max-workers=2",
+                "-Pempty=",
+                "--no-parallel",
+                "-Pflavor=last value",
+                ":verify",
+            ]
+        );
+        assert_eq!(task.resolved.literal_prefix_args, 12);
+        assert_eq!(
+            gradle_task_jvm_argument(&serde_json::json!({"java.import.gradle.jvmArguments": []}))
+                .expect("empty list is explicit")
+                .as_deref(),
+            Some("-Dorg.gradle.jvmargs=")
+        );
+        for invalid in [
+            serde_json::json!("-Xmx384m"),
+            serde_json::json!([""]),
+            serde_json::json!(["-Dline=\n"]),
+        ] {
+            assert!(
+                gradle_task_jvm_argument(
+                    &serde_json::json!({"java.import.gradle.jvmArguments": invalid})
+                )
+                .is_err()
+            );
+        }
+        for invalid in [
+            serde_json::json!(["--include-build", "/other"]),
+            serde_json::json!([":otherTask"]),
+            serde_json::json!(["-P=empty"]),
+            serde_json::json!(["-Pbad=\n"]),
+            serde_json::json!(["--max-workers"]),
+            serde_json::json!(["--max-workers", "--parallel"]),
+            serde_json::json!(["--max-workers", 2]),
+            serde_json::json!(["--max-workers=0"]),
+            serde_json::json!(["--max-workers=2147483648"]),
+            serde_json::json!(["--max-workers=2", "--max-workers", "3"]),
+            serde_json::json!(["--no-parallel=true"]),
+            serde_json::json!(["--", ":otherTask"]),
+            serde_json::json!("-Pname=value"),
+            serde_json::json!(vec!["-Pname=value"; 33]),
+        ] {
+            let mut plan = plan.clone();
+            assert!(
+                apply_gradle_task_settings(
+                    &mut plan,
+                    &serde_json::json!({"java":{"import":{"gradle":{"arguments": invalid}}}}),
+                    PathStyle::Unix,
+                    false,
+                )
+                .is_err()
+            );
+        }
+    }
+
     #[cfg(feature = "jvm-tools")]
     #[gpui::test]
     async fn jvm_operation_admission_binds_current_wrapper_history_and_literal_data(
@@ -1616,6 +2448,7 @@ mod tests {
         use crate::jvm_project::*;
         use fs::Fs as _;
         use gpui::BorrowAppContext as _;
+        use std::path::Path;
         cx.update(|cx| {
             let store = settings::SettingsStore::test(cx);
             cx.set_global(store);
@@ -1788,6 +2621,220 @@ mod tests {
                 cx
             ));
         });
+        cx.update(|cx| {
+            cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+                store.set_local_settings(
+                    worktree_id,
+                    settings::LocalSettingsPath::InWorktree(RelPath::empty_arc()),
+                    settings::LocalSettingsKind::Settings,
+                    Some(r#"{"lsp":{"jdtls":{"settings":{
+                        "java":{"configuration":{"maven":{"userSettings":"/fixture/ignored.xml","globalSettings":"/fixture/global settings.xml"}}},
+                        "java.configuration.maven.userSettings":"/fixture/user $ZED_FILE settings.xml"
+                    }}}}"#),
+                    cx,
+                )
+            })
+            .expect("set Maven provider settings");
+        });
+        inventory.read_with(cx, |inventory, cx| {
+            assert!(!inventory.jvm_operation_is_current(
+                worktree_id,
+                &resolved,
+                &snapshot,
+                true,
+                cx,
+            ));
+        });
+        let (_, updated_settings) = inventory
+            .update(cx, |inventory, cx| {
+                inventory.register_jvm_operation(receipt.clone(), &snapshot, true, cx)
+            })
+            .expect("admit under updated provider settings");
+        assert_ne!(resolved.id, updated_settings.id);
+        assert_eq!(
+            updated_settings.resolved.args,
+            [
+                "--offline",
+                "--global-settings",
+                "/fixture/global settings.xml",
+                "--settings",
+                "/fixture/user $ZED_FILE settings.xml",
+                "--file",
+                "application/pom.xml",
+                "verify",
+            ]
+        );
+        assert_eq!(updated_settings.resolved.literal_prefix_args, 8);
+        let worktree = project.read_with(cx, |project, cx| {
+            project
+                .worktree_for_id(worktree_id, cx)
+                .expect("operation worktree")
+        });
+        for (artifact_id, version, goal, profiles, expected_profiles) in [
+            (
+                "maven-help-plugin",
+                "3.5.2",
+                "effective-pom",
+                vec![("evidence-selected", false), ("evidence-other", true)],
+                Some("!evidence-selected,evidence-other"),
+            ),
+            (
+                "maven-dependency-plugin",
+                "3.10.0",
+                "resolve-sources",
+                vec![],
+                None,
+            ),
+            (
+                "maven-dependency-plugin",
+                "3.10.0",
+                "resolve",
+                vec![("artifact-javadocs", true)],
+                Some("artifact-javadocs"),
+            ),
+            (
+                "maven-dependency-plugin",
+                "3.10.0",
+                "go-offline",
+                vec![],
+                None,
+            ),
+        ] {
+            let mut goal_snapshot = snapshot.clone();
+            let model = goal_snapshot
+                .projects
+                .first_mut()
+                .and_then(|module| module.maven.as_mut())
+                .expect("fixture Maven model");
+            model
+                .profiles
+                .extend(profiles.iter().map(|(id, active)| ((*id).into(), !active)));
+            let group = "org.apache.maven.plugins";
+            model.plugins.push(MavenPlugin {
+                group_id: group.into(),
+                artifact_id: artifact_id.into(),
+                version: Some(version.into()),
+                managed_only: false,
+                goals_known: true,
+                goal_prefix: None,
+                goals: vec![MavenGoal {
+                    name: goal.into(),
+                    phase: None,
+                    description: None,
+                    parameters_known: false,
+                    parameters: Vec::new(),
+                }],
+            });
+            let mut operation = JvmBuildOperationReceipt::new(
+                &goal_snapshot,
+                true,
+                receipt.module_root.clone(),
+                vec![JvmBuildOperation::MavenGoal {
+                    group: group.into(),
+                    artifact: artifact_id.into(),
+                    version: version.into(),
+                    goal: goal.into(),
+                }],
+                PathStyle::Unix,
+            )
+            .expect("exact cached Maven goal");
+            operation.maven_options.profiles = profiles
+                .into_iter()
+                .map(|(id, active)| MavenOperationProfile {
+                    id: id.into(),
+                    active,
+                })
+                .collect();
+            worktree.read_with(cx, |worktree, cx| {
+                let (plan, _) = jvm_operation_plan(
+                    &operation,
+                    &goal_snapshot,
+                    true,
+                    PathStyle::Unix,
+                    &worktree.snapshot(),
+                    cx,
+                )
+                .expect("cached goal uses the ordinary offline Task plan");
+                let mut expected_arguments = vec![
+                    "--offline",
+                    "--global-settings",
+                    "/fixture/global settings.xml",
+                    "--settings",
+                    "/fixture/user $ZED_FILE settings.xml",
+                    "--file",
+                    "application/pom.xml",
+                ];
+                if let Some(selectors) = expected_profiles {
+                    expected_arguments.extend(["--activate-profiles", selectors]);
+                }
+                let coordinate = format!("{group}:{artifact_id}:{version}:{goal}");
+                expected_arguments.push(&coordinate);
+                assert_eq!(plan.template.args, expected_arguments);
+            });
+        }
+        let verify_host = |task: &ResolvedTask, cx: &mut gpui::TestAppContext| {
+            inventory.read_with(cx, |inventory, cx| {
+                inventory.verify_jvm_operation_host_inputs(&task.id, cx)
+            })
+        };
+        assert!(verify_host(&updated_settings, cx).await.is_err());
+        fs.insert_tree(
+            "/fixture",
+            serde_json::json!({
+                "global settings.xml": "<settings/>",
+                "user $ZED_FILE settings.xml": "<settings/>"
+            }),
+        )
+        .await;
+        verify_host(&updated_settings, cx)
+            .await
+            .expect("configured settings are present");
+        fs.insert_tree(
+            "/fixture",
+            serde_json::json!({"user $ZED_FILE settings.xml": "<settings><offline>true</offline></settings>"}),
+        )
+        .await;
+        let error = verify_host(&updated_settings, cx)
+            .await
+            .expect_err("settings at the same path changed");
+        assert!(error.to_string().contains("changed"));
+        assert!(!error.to_string().contains("/fixture"));
+        fs.insert_tree(
+            "/operation project/.mvn",
+            serde_json::json!({"wrapper":{"maven-wrapper.properties":"distributionUrl=first"}}),
+        )
+        .await;
+        cx.run_until_parked();
+        inventory.read_with(cx, |inventory, cx| {
+            assert!(!inventory.jvm_operation_is_current(
+                worktree_id,
+                &updated_settings,
+                &snapshot,
+                true,
+                cx,
+            ));
+        });
+        let (_, updated_input) = inventory
+            .update(cx, |inventory, cx| {
+                inventory.register_jvm_operation(receipt.clone(), &snapshot, true, cx)
+            })
+            .expect("admit under updated wrapper configuration");
+        assert_ne!(updated_settings.id, updated_input.id);
+        fs.insert_file(
+            "/operation project/.mvn/wrapper/maven-wrapper.properties",
+            b"distributionUrl=second".to_vec(),
+        )
+        .await;
+        cx.run_until_parked();
+        inventory.read_with(cx, |inventory, cx| {
+            assert!(!inventory.jvm_operation_is_current(
+                worktree_id,
+                &updated_input,
+                &snapshot,
+                true,
+                cx,
+            ));
+        });
         fs.insert_file(
             "/operation project/application/pom.xml",
             b"changed manifest".to_vec(),
@@ -1938,6 +2985,131 @@ mod tests {
                 assert!(inventory.jvm_operations.len() <= inventory.last_scheduled_tasks.len() + 1);
             });
         }
+
+        let mut nested_snapshot = snapshot.clone();
+        nested_snapshot.generation += 200;
+        let mut reactor = nested_snapshot.projects[0].clone();
+        reactor.module_root = path("reactor $ZED_FILE");
+        let reactor_model = reactor.maven.as_mut().expect("reactor model");
+        reactor_model.pom = path("reactor $ZED_FILE/pom.xml");
+        let nested_module = path("reactor $ZED_FILE/application");
+        reactor_model.modules = vec![nested_module.clone()];
+        nested_snapshot.projects[0].module_root = nested_module.clone();
+        nested_snapshot.projects[0]
+            .maven
+            .as_mut()
+            .expect("module model")
+            .pom = path("reactor $ZED_FILE/application/pom.xml");
+        nested_snapshot.projects.push(reactor);
+        fs.insert_tree(
+            "/operation project",
+            serde_json::json!({
+                "reactor $ZED_FILE": {"mvnw":"#!/bin/sh","pom.xml":"<project/>",
+                    "application":{"pom.xml":"<project/>"}}
+            }),
+        )
+        .await;
+        cx.run_until_parked();
+        let nested_receipt = JvmBuildOperationReceipt::new(
+            &nested_snapshot,
+            true,
+            nested_module,
+            receipt.operations,
+            PathStyle::Unix,
+        )
+        .expect("provider reactor receipt");
+        let (source, nested_task) = inventory
+            .update(cx, |inventory, cx| {
+                inventory.register_jvm_operation(nested_receipt.clone(), &nested_snapshot, true, cx)
+            })
+            .expect("nested wrapper admission");
+        assert_eq!(
+            nested_task.resolved.command.as_deref(),
+            Some("/operation project/reactor $ZED_FILE/mvnw")
+        );
+        assert_eq!(
+            nested_task.resolved.cwd.as_deref(),
+            Some(Path::new("/operation project/reactor $ZED_FILE"))
+        );
+        assert_eq!(
+            nested_task.resolved.args.last().map(String::as_str),
+            Some("verify")
+        );
+        assert!(
+            nested_task
+                .resolved
+                .args
+                .windows(2)
+                .any(|arguments| arguments == ["--file", "application/pom.xml"])
+        );
+        inventory.update(cx, |inventory, _| {
+            inventory.task_scheduled(source, nested_task.clone())
+        });
+        fs.remove_file(
+            Path::new("/operation project/reactor $ZED_FILE/mvnw"),
+            Default::default(),
+        )
+        .await
+        .expect("remove fixture wrapper");
+        cx.run_until_parked();
+        let (_, fallback) = inventory
+            .update(cx, |inventory, cx| {
+                assert!(!inventory.jvm_operation_is_current(
+                    worktree_id,
+                    &nested_task,
+                    &nested_snapshot,
+                    true,
+                    cx
+                ));
+                inventory.register_jvm_operation(nested_receipt.clone(), &nested_snapshot, true, cx)
+            })
+            .expect("existing worktree wrapper fallback");
+        assert_ne!(fallback.id, nested_task.id);
+        assert_eq!(
+            fallback.resolved.command.as_deref(),
+            Some("/operation project/mvnw")
+        );
+        assert!(
+            fallback
+                .resolved
+                .args
+                .windows(2)
+                .any(|arguments| arguments == ["--file", "reactor $ZED_FILE/application/pom.xml"])
+        );
+        fs.insert_file(
+            "/operation project/reactor $ZED_FILE/mvnw",
+            b"#!/bin/sh".to_vec(),
+        )
+        .await;
+        fs.remove_file(
+            Path::new("/operation project/reactor $ZED_FILE/pom.xml"),
+            Default::default(),
+        )
+        .await
+        .expect("remove fixture reactor POM");
+        cx.run_until_parked();
+        inventory.update(cx, |inventory, cx| {
+            assert!(
+                inventory
+                    .register_jvm_operation(nested_receipt.clone(), &nested_snapshot, true, cx)
+                    .is_err()
+            );
+        });
+        nested_snapshot.projects[1]
+            .maven
+            .as_mut()
+            .expect("reactor model")
+            .modules
+            .clear();
+        let (_, unrelated) = inventory
+            .update(cx, |inventory, cx| {
+                inventory.register_jvm_operation(nested_receipt, &nested_snapshot, true, cx)
+            })
+            .expect("an unrelated nested wrapper cannot shadow the worktree wrapper");
+        assert_eq!(
+            unrelated.resolved.command.as_deref(),
+            Some("/operation project/mvnw")
+        );
     }
 
     fn context_with_greeting(value: &str) -> TaskContext {

@@ -1,4 +1,5 @@
-use gpui::{AnyElement, App, IntoElement, RenderOnce, Role, SharedString, Window};
+use crate::execution_surfaces::short_attempt_label;
+use gpui::{AnyElement, App, IntoElement, RenderOnce, Role, Window};
 use sim_runtime::{
     AttemptId, AttemptPresentation, AttemptState, ExecutionControlCommandKind, ExecutionDataSource,
     ExecutionSnapshot, ExecutionSnapshotStatus, QueuedPrompt,
@@ -239,7 +240,7 @@ fn render_queued_row(
     cx: &mut App,
 ) -> AnyElement {
     let attempt_id = item.attempt_id;
-    let attempt_label = attempt_label(attempt_id);
+    let attempt_label = short_attempt_label(attempt_id);
     let select_handler = on_action.clone();
     let earlier_handler = on_action.clone();
     let later_handler = on_action.clone();
@@ -406,7 +407,7 @@ fn render_active_row(
     cx: &mut App,
 ) -> AnyElement {
     let attempt_id = attempt.attempt_id;
-    let attempt_label = attempt_label(attempt_id);
+    let attempt_label = short_attempt_label(attempt_id);
     let select_handler = on_action.clone();
     let interrupt_handler = on_action;
     let state_label = projected_state_name(attempt);
@@ -735,16 +736,6 @@ fn provider_state_name(state: &sim_runtime::ProviderAttemptState) -> &str {
         sim_runtime::ProviderAttemptState::Interrupted => "interrupted",
         sim_runtime::ProviderAttemptState::Unknown { raw_state } => raw_state,
     }
-}
-
-fn attempt_label(attempt_id: AttemptId) -> SharedString {
-    attempt_id
-        .0
-        .to_string()
-        .chars()
-        .take(8)
-        .collect::<String>()
-        .into()
 }
 
 fn dimensions(width: Option<u32>, height: Option<u32>) -> String {

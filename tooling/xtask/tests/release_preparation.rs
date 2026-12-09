@@ -295,10 +295,9 @@ fn only_release_jobs_have_release_write_permissions() -> Result<()> {
             path.display()
         );
         for (name, job) in workflow["jobs"].as_object().context("jobs")? {
-            if path
-                .file_name()
-                .is_some_and(|filename| filename == "release_copper.yml")
-                && matches!(name.as_str(), "upload_release" | "create_release_tag")
+            if path.file_name().is_some_and(|filename| {
+                filename == "release_copper.yml" || filename == "release_groovy.yml"
+            }) && matches!(name.as_str(), "upload_release" | "create_release_tag")
             {
                 assert_eq!(job["permissions"]["contents"], "write");
                 continue;
@@ -311,5 +310,167 @@ fn only_release_jobs_have_release_write_permissions() -> Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+#[test]
+fn groovy_dispatch_separates_qualification_from_release_writes() -> Result<()> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows");
+    let yaml = fs::read_to_string(root.join("release_groovy.yml"))?;
+    let groovy: Value = serde_yaml::from_str(&yaml)?;
+    assert_eq!(groovy["name"], "Release Groovy");
+    assert_eq!(groovy["on"].as_object().context("Groovy events")?.len(), 1);
+    let inputs = &groovy["on"]["workflow_dispatch"]["inputs"];
+    assert_eq!(inputs["tag"]["type"], "string");
+    assert_eq!(inputs["qualification_version"]["type"], "string");
+    assert!(inputs["tag"]["required"].is_null());
+    assert!(inputs["qualification_version"]["required"].is_null());
+    assert!(!yaml.contains("release_prepare.yml"));
+    assert!(!yaml.contains("create-copper-tag"));
+    assert!(yaml.contains("create-groovy-tag"));
+    assert!(yaml.contains("plan-groovy-prerelease --tag"));
+    assert!(yaml.contains("contract-groovy --version"));
+    let jobs = &groovy["jobs"];
+    assert_eq!(
+        jobs["prepare_release"]["outputs"]["qualification_only"],
+        "${{ steps.resolve-release.outputs.qualification_only }}"
+    );
+    assert_eq!(
+        jobs["prepare_release"]["outputs"]["commit_sha"],
+        "${{ steps.resolve-release.outputs.commit_sha }}"
+    );
+    for write_job in ["create_release_tag", "upload_release"] {
+        assert!(
+            jobs[write_job]["if"]
+                .as_str()
+                .context("write job guard")?
+                .contains("needs.prepare_release.outputs.qualification_only == 'false'")
+        );
+    }
+    assert!(
+        jobs["signing_preflight"]["if"]
+            .as_str()
+            .context("signing condition")?
+            .contains("needs.create_release_tag.result == 'skipped'")
+    );
+    assert_eq!(
+        jobs["upload_release"]["needs"],
+        serde_json::json!(["prepare_release", "product_builds"])
+    );
+    Ok(())
+}
+
+#[test]
+fn local_groovy_qualification_cannot_resolve_a_release_tag() -> Result<()> {
+    let xtask = env!("CARGO_BIN_EXE_xtask");
+    let version = "0.1.0-rc.1";
+    for (platform, target, signing, filename) in [
+        (
+            "macos",
+            "aarch64-apple-darwin",
+            "required",
+            "jvm-0.1.0-rc.1-macos-aarch64.dmg",
+        ),
+        (
+            "linux",
+            "x86_64-unknown-linux-gnu",
+            "off",
+            "jvm-0.1.0-rc.1-linux-x86_64-unsigned-manual-install.tar.gz",
+        ),
+        (
+            "windows",
+            "x86_64-pc-windows-msvc",
+            "off",
+            "jvm-0.1.0-rc.1-windows-x86_64-unsigned-manual-install.exe",
+        ),
+    ] {
+        let output = Command::new(xtask)
+            .env("RELEASE_VERSION", version)
+            .args([
+                "bundle",
+                "--product",
+                "jvm",
+                "--groovy-qualification",
+                "--channel",
+                "preview",
+                "--platform",
+                platform,
+                "--target",
+                target,
+                "--signing",
+                signing,
+                "--dry-run",
+            ])
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let plan: Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(plan["qualification_only"], true);
+        assert_eq!(plan["product_id"], "jvm");
+        assert_eq!(plan["bundle_identifier"], "dev.ideflavors.jvm.preview");
+        assert_eq!(plan["display_name"], "Groovy Preview");
+        assert_eq!(plan["update_namespace"], "jvm");
+        assert_eq!(plan["artifact_name"], filename);
+        assert_eq!(plan["signing"], signing);
+    }
+    let hosted = Command::new(xtask)
+        .args([
+            "release-version",
+            "--tag",
+            "jvm-v0.1.0-rc.1",
+            "--plan-only",
+            "--groovy-qualification",
+        ])
+        .output()?;
+    ensure!(
+        hosted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&hosted.stderr)
+    );
+    let hosted: Value = serde_json::from_slice(&hosted.stdout)?;
+    assert_eq!(hosted["product_id"], "jvm");
+    assert_eq!(hosted["release_gate_variable"], "GROOVY_RELEASE_ENABLED");
+    assert_eq!(
+        hosted["matrix"]["include"]
+            .as_array()
+            .context("matrix")?
+            .len(),
+        3
+    );
+    let without_plan = Command::new(xtask)
+        .args([
+            "release-version",
+            "--tag",
+            "jvm-v0.1.0-rc.1",
+            "--groovy-qualification",
+        ])
+        .output()?;
+    assert!(!without_plan.status.success());
+    let rejected = Command::new(xtask)
+        .args(["release-version", "--tag", "jvm-v0.1.0-rc.1", "--plan-only"])
+        .output()?;
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("not qualified for release"));
+    let rejected = Command::new(xtask)
+        .env("RELEASE_VERSION", version)
+        .args([
+            "bundle",
+            "--product",
+            "jvm",
+            "--groovy-qualification",
+            "--channel",
+            "preview",
+            "--platform",
+            "macos",
+            "--signing",
+            "off",
+            "--dry-run",
+        ])
+        .output()?;
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("require macOS signing"));
     Ok(())
 }

@@ -21,3 +21,24 @@ verify tracked static include inputs and absence of `.agents/` from Git's index.
 The CLI reconciliation filename/hash table binds the relocated `sim-cli-*`
 catalogs. Inventory counts, task IDs and parity completion states are retained;
 refreshing this table is not a new parity or live-service qualification.
+
+Run `python3 crates/sim_test_support/parity/validate_media.py` from a checkout
+with the pinned source fixtures. The report under `target/comfy-parity/`
+records which native media, node, runtime, and worker fixture checks ran. A
+`partial` report records those results while leaving full catalog coverage,
+visual application verification, and signed target codec qualification open.
+
+The sampler all-target suite checks the native compute closure against two
+live patch conformance receipts. Run these commands from the same checkout
+with the pinned ComfyUI sources:
+
+```sh
+cargo test --locked -p sim_model val_patch_001
+cargo test --locked -p sim_model --test patch_adapters
+cargo test --locked -p sim_sampler --all-targets
+```
+
+Both model commands write to this checkout's `target/comfy-parity/`, including
+when Cargo build products are directed elsewhere by `CARGO_TARGET_DIR`. The
+sampler suite checks the receipts against their current producers and the
+cataloged contract digests.

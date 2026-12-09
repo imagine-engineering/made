@@ -1,4 +1,5 @@
-use gpui::{AnyElement, App, IntoElement, RenderOnce, Role, SharedString, Window};
+use crate::execution_surfaces::short_attempt_label;
+use gpui::{AnyElement, App, IntoElement, RenderOnce, Role, Window};
 use sim_runtime::{
     AttemptId, AttemptPresentation, AttemptState, ExecutionControlCommandKind, ExecutionDataSource,
     ExecutionSnapshot, ExecutionSnapshotStatus,
@@ -200,7 +201,7 @@ fn render_history_row(
     cx: &mut App,
 ) -> AnyElement {
     let attempt_id = attempt.attempt_id;
-    let attempt_label = attempt_label(attempt_id);
+    let attempt_label = short_attempt_label(attempt_id);
     let state_label = projected_state_name(attempt);
     let select_handler = on_action.clone();
     let retry_handler = on_action.clone();
@@ -282,7 +283,7 @@ fn render_history_row(
                                     .text_color(cx.theme().colors().text_muted)
                                     .child(format!(
                                         "Retry of attempt {}",
-                                        self::attempt_label(prior_attempt_id)
+                                        short_attempt_label(prior_attempt_id)
                                     )),
                             )
                         }),
@@ -664,14 +665,4 @@ fn finished_label(attempt: &AttemptPresentation) -> String {
         || "finish time unavailable".to_owned(),
         |finished_at| finished_at.to_rfc3339(),
     )
-}
-
-fn attempt_label(attempt_id: AttemptId) -> SharedString {
-    attempt_id
-        .0
-        .to_string()
-        .chars()
-        .take(8)
-        .collect::<String>()
-        .into()
 }

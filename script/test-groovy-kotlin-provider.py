@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 
 import argparse
+import hashlib
 import ipaddress
 import json
 import os
+import platform
 import queue
+import re
 import shutil
 import signal
 import stat
@@ -13,13 +16,36 @@ import sys
 import tempfile
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import NamedTuple
 
 
 REPOSITORY = Path(__file__).resolve().parent.parent
 FIXTURES = REPOSITORY / "crates/project/test_data"
 PROBE_SOURCE = "package evidence\n\nfun useGreeting(): String = Greeting().message()\n"
+APPROVED_MACOS_ARM64_VERSION = "271.2085.0"
+APPROVED_MACOS_ARM64_SHA256 = "2d22388f58be6f4dfa7a8f18c1e231871164dcacc16e407559029d7232816b4a"
+
+
+@contextmanager
+def approved_standalone_server(archive):
+    with tempfile.TemporaryDirectory(prefix="groovy-kotlin-approved-") as temporary:
+        directory = Path(temporary)
+        archive_copy = directory / "approved.sit"
+        shutil.copyfile(archive, archive_copy)
+        digest = hashlib.sha256()
+        with archive_copy.open("rb") as contents:
+            for block in iter(lambda: contents.read(1024 * 1024), b""):
+                digest.update(block)
+        if digest.hexdigest() != APPROVED_MACOS_ARM64_SHA256:
+            raise ValueError("Kotlin LSP archive SHA-256 does not match the approved macOS ARM64 pin")
+        subprocess.run(["/usr/bin/unzip", "-q", str(archive_copy), "-d", str(directory)], check=True)
+        server = directory / f"kotlin-server-{APPROVED_MACOS_ARM64_VERSION}/bin/intellij-server"
+        if not server.is_file():
+            raise ValueError("The approved Kotlin LSP archive is missing its standalone launcher")
+        yield server
 
 
 @contextmanager
@@ -182,6 +208,7 @@ class KotlinClient:
             try:
                 self.request("shutdown", None, timeout=5)
                 self.notify("exit", None)
+                self.process.stdin.close()
                 self.process.wait(timeout=5)
             except (EOFError, TimeoutError, BrokenPipeError, RuntimeError, subprocess.TimeoutExpired):
                 pass
@@ -217,6 +244,44 @@ def isolated_gradle_daemon_process_ids(home):
     return process_ids
 
 
+class ResourceProcess(NamedTuple):
+    parent_id: int
+    group_id: int
+    resident_bytes: int
+    started: str
+    command: str
+
+
+GRADLE_DAEMON_ENTRYPOINT = "org.gradle.launcher.daemon.bootstrap.GradleDaemon 8.13"
+JAVA_PROCESS = re.compile(r"^(?:/.*?)?java\s+-")
+GRADLE_STARTUP_CONTEXT = re.compile(
+    r"^(?P<time>\S+) .*\[org\.gradle\.launcher\.daemon\.server\.Daemon\] "
+    r"start\(\) called on daemon - DefaultDaemonContext\[.*?"
+    r",daemonRegistryDir=(?P<registry>.*?),pid=(?P<pid>\d+),"
+)
+
+
+def gradle_daemon_owns_process(home, process_id, process):
+    if not JAVA_PROCESS.match(process.command) or not process.command.endswith(f" {GRADLE_DAEMON_ENTRYPOINT}"):
+        return False
+    log = home / "daemon/8.13" / f"daemon-{process_id}.out.log"
+    try:
+        with log.open("rb") as stream:
+            startup_lines = stream.read(64 * 1024).decode("utf-8", errors="replace").splitlines()
+    except FileNotFoundError:
+        return False
+    context = next((match for line in startup_lines if (match := GRADLE_STARTUP_CONTEXT.match(line))), None)
+    if (
+        context is None
+        or int(context["pid"]) != process_id
+        or Path(context["registry"]).resolve() != (home / "daemon").resolve()
+    ):
+        return False
+    # A PID registered by a previous run does not own a process launched later.
+    process_start = datetime.strptime(process.started, "%a %b %d %H:%M:%S %Y").replace(tzinfo=timezone.utc)
+    return process_start <= datetime.fromisoformat(context["time"])
+
+
 class KotlinResourceSampler:
     def __init__(self, process, gradle_home, interval=0.5, editor_process_id=None):
         self.process_id = process.pid
@@ -231,8 +296,12 @@ class KotlinResourceSampler:
         self.server_peak = 0
         self.gradle_peak = 0
         self.combined_peak = 0
+        self.combined_peak_processes = []
         self.process_count_peak = 0
         self.daemon_ids = set()
+        self.unverified_daemon_ids = set()
+        self.previous_owned = {}
+        self.reparented_ids = set()
         self.error = None
         self.stopped = threading.Event()
         self.sample()
@@ -241,48 +310,94 @@ class KotlinResourceSampler:
 
     def sample(self):
         output = subprocess.check_output(
-            ["/bin/ps", "-axo", "pid=,ppid=,pgid=,rss="], text=True, timeout=10
+            ["/bin/ps", "-ww", "-axo", "pid=,ppid=,pgid=,rss=,lstart=,command="],
+            env={**os.environ, "LC_ALL": "C", "TZ": "UTC0"},
+            text=True,
+            errors="replace",
+            timeout=10,
         )
         rows = {}
         for line in output.splitlines():
-            values = line.split()
-            if len(values) != 4:
+            values = line.split(maxsplit=9)
+            if len(values) not in (9, 10):
                 raise AssertionError("Process resource inventory has an unexpected shape")
-            process_id, parent_id, group_id, resident_kib = map(int, values)
+            process_id, parent_id, group_id, resident_kib = map(int, values[:4])
             if process_id <= 0 or min(parent_id, group_id, resident_kib) < 0:
                 raise AssertionError("Process resource inventory has invalid numeric values")
-            rows[process_id] = (parent_id, group_id, resident_kib * 1024)
+            rows[process_id] = ResourceProcess(
+                parent_id, group_id, resident_kib * 1024, " ".join(values[4:9]),
+                values[9].rstrip() if len(values) == 10 else "",
+            )
 
         def descendants(roots):
             owned = set(roots) & rows.keys()
             while True:
-                added = {process_id for process_id, row in rows.items() if row[0] in owned} - owned
+                added = {process_id for process_id, row in rows.items() if row.parent_id in owned} - owned
                 if not added:
                     return owned
                 owned.update(added)
 
-        server_ids = descendants(
-            {process_id for process_id, row in rows.items() if row[1] == self.process_id}
+        def owned_tree(owner, roots):
+            current = descendants(roots)
+            previous = self.previous_owned.get(owner, {})
+            # A worker started in its own session can survive its original
+            # parent. Keep it only while the observed process identity matches.
+            retained = {
+                process_id for process_id, identity in previous.items()
+                if (row := rows.get(process_id)) is not None
+                and (row.started, row.group_id) == identity
+            }
+            self.reparented_ids.update(retained - current)
+            owned = descendants(current | retained)
+            self.previous_owned[owner] = {
+                process_id: (rows[process_id].started, rows[process_id].group_id)
+                for process_id in owned
+            }
+            return owned
+
+        server_ids = owned_tree(
+            "server",
+            {process_id for process_id, row in rows.items() if row.group_id == self.process_id}
             | {self.process_id}
         )
         daemon_ids = set()
         if self.gradle_home is not None:
             # The probe creates a fresh isolated daemon registry; shared host caches
             # cannot safely establish ownership of a reparented Gradle daemon.
-            daemon_ids = isolated_gradle_daemon_process_ids(self.gradle_home) & rows.keys()
+            registered_ids = isolated_gradle_daemon_process_ids(self.gradle_home) & rows.keys()
+            daemon_ids = {
+                process_id for process_id in registered_ids
+                if gradle_daemon_owns_process(self.gradle_home, process_id, rows[process_id])
+            }
+            self.unverified_daemon_ids.update(registered_ids - daemon_ids)
         self.daemon_ids.update(daemon_ids)
-        gradle_ids = descendants(daemon_ids)
+        gradle_ids = owned_tree("gradle", daemon_ids)
         editor_ids = set()
         if self.editor_process_id is not None:
             if self.editor_process_id not in rows:
                 raise RuntimeError("The explicit editor process exited or is unavailable during sampling")
-            editor_ids = descendants({self.editor_process_id})
+            editor_ids = owned_tree("editor", {self.editor_process_id})
         combined_ids = server_ids | gradle_ids | editor_ids
-        self.editor_peak = max(self.editor_peak, sum(rows[pid][2] for pid in editor_ids))
+        self.editor_peak = max(self.editor_peak, sum(rows[pid].resident_bytes for pid in editor_ids))
         self.samples += 1
-        self.server_peak = max(self.server_peak, sum(rows[pid][2] for pid in server_ids))
-        self.gradle_peak = max(self.gradle_peak, sum(rows[pid][2] for pid in gradle_ids))
-        self.combined_peak = max(self.combined_peak, sum(rows[pid][2] for pid in combined_ids))
+        self.server_peak = max(self.server_peak, sum(rows[pid].resident_bytes for pid in server_ids))
+        self.gradle_peak = max(self.gradle_peak, sum(rows[pid].resident_bytes for pid in gradle_ids))
+        combined_resident_bytes = sum(rows[process_id].resident_bytes for process_id in combined_ids)
+        if combined_resident_bytes > self.combined_peak:
+            self.combined_peak = combined_resident_bytes
+            self.combined_peak_processes = [
+                {
+                    "processId": process_id,
+                    "parentProcessId": rows[process_id].parent_id,
+                    "residentBytes": rows[process_id].resident_bytes,
+                    "ownership": [
+                        owner for owner, members in (
+                            ("server", server_ids), ("gradle", gradle_ids), ("editor", editor_ids)
+                        ) if process_id in members
+                    ],
+                }
+                for process_id in sorted(combined_ids)
+            ]
         self.process_count_peak = max(self.process_count_peak, len(combined_ids))
 
     def run(self):
@@ -310,10 +425,13 @@ class KotlinResourceSampler:
             "sampledPeakServerGroupResidentBytes": self.server_peak,
             "sampledPeakIsolatedGradleResidentBytes": self.gradle_peak,
             "sampledPeakCombinedResidentBytes": self.combined_peak,
+            "processesAtSampledCombinedPeak": self.combined_peak_processes,
             "sampledPeakOwnedProcessCount": self.process_count_peak,
             "observedIsolatedGradleDaemonPids": sorted(self.daemon_ids),
-            "scope": "server process group/current descendants; isolated Gradle daemon trees; explicit editor/current descendants when supplied",
-            "limitations": "sampled sums of RSS can count shared pages more than once and miss between-sample peaks, detached untracked workers or PID reuse; unrelated/shared daemons are excluded; editor is excluded unless an explicit PID is supplied; caller must bind editor identity and every owned worker to the fixture; not whole-project physical memory or alpha acceptance",
+            "unverifiedIsolatedGradleRegistryPids": sorted(self.unverified_daemon_ids - self.daemon_ids),
+            "observedPreviouslyOwnedProcessesOutsideCurrentTree": sorted(self.reparented_ids),
+            "scope": "server process group and descendants; isolated Gradle daemon trees; explicit editor tree when supplied; previously observed descendants whose PID, start time and process group still match",
+            "limitations": "sampled sums of RSS can count shared pages more than once and miss between-sample peaks, workers detached before the first observation or PID reuse within the process clock resolution; unrelated/shared daemons are excluded; editor is excluded unless an explicit PID is supplied; caller must bind editor identity and every owned worker to the fixture; not whole-project physical memory or alpha acceptance",
         }
 
 
@@ -398,6 +516,48 @@ def replace_probe_document(client, uri, version, text):
             ],
         },
     )
+
+
+def check_edited_kotlin_navigation(client, source, probe, edited_target):
+    document = {"uri": probe.as_uri()}
+    text = probe.read_text()
+    client.notify("textDocument/didOpen", {
+        "textDocument": {**document, "languageId": "kotlin", "version": 1, "text": text},
+    })
+    line_number = 2
+    start = text.splitlines()[line_number].rindex("Greeting")
+    position = {"line": line_number, "character": start + 1}
+    request = {"textDocument": document, "position": position}
+    original_target = source.as_uri()
+    deadline = time.monotonic() + 5
+    while location_uri(client.request("textDocument/definition", request, timeout=5)) != original_target:
+        if time.monotonic() >= deadline:
+            raise AssertionError("Kotlin navigation before the valid edit did not reach Greeting.kt")
+        time.sleep(0.25)
+
+    client.notify(
+        "textDocument/didChange",
+        {
+            "textDocument": {**document, "version": 2},
+            "contentChanges": [{
+                "range": {
+                    "start": {"line": line_number, "character": start},
+                    "end": {"line": line_number, "character": start + len("Greeting")},
+                },
+                "text": edited_target.stem,
+            }],
+        },
+    )
+    response = client.request("textDocument/definition", request)
+    if isinstance(response, list) and len(response) > 1:
+        raise AssertionError("Kotlin navigation after a valid edit returned multiple locations")
+    target = location_uri(response)
+    if target == original_target:
+        raise AssertionError("Kotlin navigation after a valid edit returned the previous declaration")
+    if target != edited_target.as_uri():
+        detail = "no location" if target is None else "an unexpected declaration"
+        raise AssertionError(f"Kotlin navigation after a valid edit returned {detail}")
+    return edited_target.name
 
 
 def check_semantics(client, source, probe, extra_source=None):
@@ -873,8 +1033,13 @@ def probe(
     resource_editor_process_id=None,
     alternate_maven_repository=None,
     alternate_maven_denied_network=False,
+    require_edited_kotlin_navigation=False,
 ):
-    with probe_directory(retain_failed_state or cached_denied_network or expect_gradle_denied_network) as directory:
+    retain_failures = (
+        retain_failed_state or cached_denied_network or expect_gradle_denied_network
+        or require_edited_kotlin_navigation
+    )
+    with probe_directory(retain_failures) as directory:
         root = directory / fixture_name
         shutil.copytree(FIXTURES / f"groovy_jvm_{fixture_name}", root)
         if expect_denied_network:
@@ -893,6 +1058,15 @@ def probe(
             )
         probe_source = source.with_name("UseGreeting.kt")
         probe_source.write_text(PROBE_SOURCE)
+        edited_target = None
+        edit_probe_source = None
+        if require_edited_kotlin_navigation:
+            edited_target = source.with_name("EditedGreetingTarget.kt")
+            edited_target.write_text(
+                'package evidence\n\nclass EditedGreetingTarget { fun message(): String = "Edited destination" }\n'
+            )
+            edit_probe_source = source.with_name("EditedDefinitionProbe.kt")
+            edit_probe_source.write_text(PROBE_SOURCE.replace("useGreeting", "editedDefinitionProbe"))
         results = []
         for launch in range(restarts):
             gradle_home = None
@@ -1015,6 +1189,10 @@ def probe(
                     if require_java_to_kotlin_navigation:
                         check_java_to_kotlin_navigation(client, root, source)
                         semantics["javaToKotlinDefinition"] = "Greeting.kt"
+                if edit_probe_source is not None:
+                    semantics["editedKotlinDefinition"] = check_edited_kotlin_navigation(
+                        client, source, edit_probe_source, edited_target
+                    )
                 result = {
                     "launch": launch + 1,
                     "server": server_info,
@@ -1053,7 +1231,7 @@ def probe(
                     result["offlineWrapperInvocations"] = len(marker.read_text().splitlines())
                 results.append(result)
             except Exception:
-                if retain_failed_state or cached_denied_network or expect_gradle_denied_network:
+                if retain_failures:
                     client.stderr.seek(0, os.SEEK_END)
                     stderr_size = client.stderr.tell()
                     client.stderr.seek(max(0, stderr_size - 1_000_000))
@@ -1065,9 +1243,11 @@ def probe(
             finally:
                 try:
                     try:
+                        shutdown_started = time.monotonic()
                         client.close()
                         if results and results[-1]["launch"] == launch + 1:
                             results[-1]["serverExitCode"] = client.process.returncode
+                            results[-1]["serverShutdownSeconds"] = round(time.monotonic() - shutdown_started, 3)
                     finally:
                         if gradle_home is not None:
                             stop_cached_gradle_daemon(gradle_home, java_home)
@@ -1078,7 +1258,7 @@ def probe(
                         resources = sampler.finish()
                         if results and results[-1]["launch"] == launch + 1:
                             results[-1]["processResources"] = resources
-                        elif retain_failed_state or cached_denied_network or expect_gradle_denied_network:
+                        elif retain_failures:
                             (directory / "failed-process-resources.json").write_text(json.dumps(resources, indent=2) + "\n")
             if results:
                 peak = child_peak_resident_bytes()
@@ -1089,8 +1269,10 @@ def probe(
 
 def main():
     parser = argparse.ArgumentParser(description="Probe a pinned Kotlin server against Groovy fixtures")
-    parser.add_argument("--server", required=True, type=Path, help="Path to the standalone server executable")
-    parser.add_argument("--expected-version", required=True, help="Exact LSP serverInfo.version, such as ILS-263.4702.0")
+    launcher = parser.add_mutually_exclusive_group(required=True)
+    launcher.add_argument("--server", type=Path, help="Path to the standalone server executable")
+    launcher.add_argument("--approved-archive", type=Path, help="Verify the approved macOS ARM64 archive and run it from a temporary extraction")
+    parser.add_argument("--expected-version", help="Exact LSP serverInfo.version for an explicit --server")
     parser.add_argument("--server-kind", choices=("official", "alternate"), default="official")
     parser.add_argument(
         "--alternate-offline-restart",
@@ -1133,6 +1315,11 @@ def main():
         help="Fail unless a Java Greeting reference resolves to Kotlin source",
     )
     parser.add_argument(
+        "--require-edited-kotlin-navigation",
+        action="store_true",
+        help="Require the first definition request after an unsaved valid edit to reach the new declaration",
+    )
+    parser.add_argument(
         "--require-workspace-export",
         action="store_true",
         help="Verify bounded official-server module/SDK export without inferring build/test JDK roles",
@@ -1140,7 +1327,7 @@ def main():
     parser.add_argument(
         "--cached-denied-network",
         action="store_true",
-        help="Require successful official Gradle import with isolated cloned caches and denied external downloads (macOS)",
+        help="Use isolated cloned Gradle caches and deny external downloads on every launch (macOS)",
     )
     parser.add_argument(
         "--expect-gradle-denied-network",
@@ -1163,6 +1350,14 @@ def main():
         help="Include this explicitly identified editor and descendants in resource sums; does not certify a complete app workflow",
     )
     arguments = parser.parse_args()
+    if arguments.approved_archive is not None:
+        if arguments.expected_version is not None or arguments.server_kind != "official":
+            parser.error("--approved-archive uses the pinned official server version")
+        if sys.platform != "darwin" or platform.machine() != "arm64":
+            parser.error("the approved archive requires a native macOS ARM64 host")
+        arguments.expected_version = f"ILS-{APPROVED_MACOS_ARM64_VERSION}"
+    elif arguments.expected_version is None:
+        parser.error("--server requires --expected-version")
     if arguments.resource_editor_pid is not None and (
         not arguments.sample_process_resources or arguments.resource_editor_pid <= 0
     ):
@@ -1172,16 +1367,21 @@ def main():
     if (arguments.cached_denied_network or arguments.expect_gradle_denied_network) and (
         sys.platform != "darwin"
         or arguments.fixture != "gradle"
-        or arguments.server_kind != "official"
         or arguments.java_home is None
         or arguments.expect_denied_network
         or (arguments.cached_denied_network and arguments.expect_gradle_denied_network)
     ):
-        parser.error("Gradle denial requires macOS, official Gradle, an explicit build Java home and one cache mode")
+        parser.error("Gradle denial requires macOS, Gradle, an explicit build Java home and one cache mode")
+    if arguments.expect_gradle_denied_network and arguments.server_kind != "official":
+        parser.error("empty-cache Gradle denial requires the official server's import failure status")
     if arguments.require_workspace_export and (
         arguments.server_kind != "official" or arguments.expect_denied_network or arguments.expect_gradle_denied_network
     ):
         parser.error("workspace export requires a successful official-server import")
+    if arguments.require_edited_kotlin_navigation and (
+        arguments.expect_denied_network or arguments.expect_gradle_denied_network
+    ):
+        parser.error("edited Kotlin navigation requires a successfully imported fixture")
     if arguments.timeout < 1 or arguments.restarts < 1:
         parser.error("timeout and restarts must be positive")
     if not 0 <= arguments.extra_kotlin_sources <= 500:
@@ -1233,13 +1433,24 @@ def main():
         arguments.fixture != "maven" or arguments.restarts != 1 or os.uname().sysname != "Darwin"
     ):
         parser.error("denied-network mode requires macOS, Maven, and --restarts 1")
-    if not arguments.server.is_file():
+    if arguments.server is not None and not arguments.server.is_file():
         parser.error(f"Kotlin server is missing: {arguments.server}")
+    with ExitStack() as cleanup:
+        if arguments.approved_archive is not None:
+            try:
+                arguments.server = cleanup.enter_context(approved_standalone_server(arguments.approved_archive))
+            except (OSError, ValueError, subprocess.CalledProcessError) as error:
+                parser.error(str(error))
+        print_probe_result(arguments)
+
+
+def print_probe_result(arguments):
     print(
         json.dumps(
             {
                 "fixture": arguments.fixture,
                 "serverKind": arguments.server_kind,
+                **({"approvedArchiveSha256": APPROVED_MACOS_ARM64_SHA256} if arguments.approved_archive is not None else {}),
                 "deniedNetworkOnRestart": arguments.alternate_denied_network_restart,
                 "mavenRepositoryAligned": arguments.alternate_maven_repository is not None,
                 "mavenDeniedNetwork": arguments.alternate_maven_denied_network,
@@ -1269,6 +1480,7 @@ def main():
                     arguments.resource_editor_pid,
                     arguments.alternate_maven_repository,
                     arguments.alternate_maven_denied_network,
+                    arguments.require_edited_kotlin_navigation,
                 ),
             },
             indent=2,

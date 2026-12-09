@@ -3,8 +3,8 @@ use feature_flags::{
     RustNamedCargoPresetsExperimentalFeatureFlag, RustNativeProfilingExperimentalFeatureFlag,
 };
 
-use anyhow::{Result, anyhow, bail};
-use gpui::{Context, Window, actions};
+use anyhow::{Context as _, Result, anyhow, bail};
+use gpui::{Context, TaskExt as _, Window, actions};
 use project::{
     ProjectPath, TaskSourceKind, WorktreeId,
     rust_coverage_provider::{MAX_RUST_COVERAGE_ARTIFACT_BYTES, RUST_COVERAGE_PROVIDER_ID},
@@ -173,6 +173,8 @@ pub struct CargoActionRuntime {
     pub writable: bool,
     pub cargo_available: bool,
     pub host_capable: bool,
+    pub coverage_via_relay: bool,
+    pub native_profile_on_remote_linux: bool,
 }
 
 impl Default for CargoActionRuntime {
@@ -183,6 +185,8 @@ impl Default for CargoActionRuntime {
             writable: true,
             cargo_available: true,
             host_capable: true,
+            coverage_via_relay: false,
+            native_profile_on_remote_linux: false,
         }
     }
 }
@@ -204,7 +208,7 @@ pub fn cargo_action_availability(
         .map(|action| {
             let reason = action_inapplicable_reason(action, selection)
                 .map(str::to_string)
-                .or_else(|| runtime_denial_reason(runtime).map(str::to_string));
+                .or_else(|| runtime_denial_reason(action, runtime).map(str::to_string));
             let accessibility_label = reason
                 .as_ref()
                 .map(|reason| format!("{} unavailable: {reason}", action.label()))
@@ -228,7 +232,18 @@ pub fn cargo_action_availability_with_preset(
     if let Some(preset) = preset.filter(|preset| preset.native_profiler.is_some()) {
         for entry in &mut entries {
             if entry.action == CargoAction::Profile {
+                let label = if runtime.native_profile_on_remote_linux {
+                    "Native Profile (Linux)"
+                } else {
+                    preset.profile_action_label()
+                };
                 entry.reason = entry.reason.take().or_else(|| {
+                    if runtime.native_profile_on_remote_linux && preset.pre_launch_task.is_some() {
+                        return Some(
+                            "Remote native profiling presets cannot run a client pre-launch Task"
+                                .into(),
+                        );
+                    }
                     crate::cargo_profile::validate_native_profile_selection(selection, preset)
                         .err()
                         .map(|error| error.to_string())
@@ -237,19 +252,15 @@ pub fn cargo_action_availability_with_preset(
                 entry.accessibility_label = entry
                     .reason
                     .as_ref()
-                    .map(|reason| {
-                        format!("{} unavailable: {reason}", preset.profile_action_label())
-                    })
-                    .unwrap_or_else(|| {
-                        format!("{} selected Cargo item", preset.profile_action_label())
-                    });
+                    .map(|reason| format!("{label} unavailable: {reason}"))
+                    .unwrap_or_else(|| format!("{label} selected Cargo item"));
             }
         }
     }
     entries
 }
 
-fn runtime_denial_reason(runtime: CargoActionRuntime) -> Option<&'static str> {
+fn runtime_denial_reason(action: CargoAction, runtime: CargoActionRuntime) -> Option<&'static str> {
     if !runtime.trusted {
         Some("trust this worktree before running Cargo commands")
     } else if !runtime.connected {
@@ -258,7 +269,9 @@ fn runtime_denial_reason(runtime: CargoActionRuntime) -> Option<&'static str> {
         Some("multiplayer guests with read-only access cannot run Cargo commands")
     } else if !runtime.cargo_available {
         Some("Cargo is not available on the authoritative project host")
-    } else if !runtime.host_capable {
+    } else if !(runtime.host_capable
+        || action == CargoAction::RunWithCoverage && runtime.coverage_via_relay)
+    {
         Some("the authoritative project host does not support Tasks and DAP")
     } else {
         None
@@ -809,7 +822,24 @@ impl<'a, 'cx> WorkspaceCargoActionDispatcher<'a, 'cx> {
 
 impl CargoActionDispatcher for WorkspaceCargoActionDispatcher<'_, '_> {
     fn validate_plan(&mut self, plan: &CargoActionPlan) -> Result<()> {
-        plan.validate_experimental_access(self.cx)
+        plan.validate_experimental_access(self.cx)?;
+        if let CargoActionPlan::NativeProfile {
+            pre_launch_task, ..
+        } = plan
+        {
+            let project = self.workspace.project().read(self.cx);
+            if !project.is_local() {
+                anyhow::ensure!(
+                    project.is_direct_linux_profile_host(self.cx),
+                    "Remote native profiling requires a direct Linux project connection"
+                );
+                anyhow::ensure!(
+                    pre_launch_task.is_none(),
+                    "Remote native profiling presets cannot run a client pre-launch Task"
+                );
+            }
+        }
+        Ok(())
     }
     fn report_plan_error(&mut self, error: anyhow::Error) {
         self.workspace.show_toast(
@@ -840,13 +870,42 @@ impl CargoActionDispatcher for WorkspaceCargoActionDispatcher<'_, '_> {
                         )
                     })?;
                     crate::cargo_profile::validate_native_profile_selection(&selection, &preset)?;
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                    if project.read_with(cx, |project, cx| project.is_direct_linux_profile_host(cx)) {
+                        let request = project.read_with(cx, |project, cx| {
+                            let store = project.cargo_workspace_store().read(cx);
+                            let (snapshot, true) = store.cached_snapshot(cx)
+                                .context("Refresh Cargo metadata before native profiling")?
+                            else { anyhow::bail!("Refresh stale Cargo metadata before native profiling") };
+                            let (workspace, _, target) =
+                                crate::cargo_profile::native_profile_selected_target(&selection, snapshot)?;
+                            Ok::<_, anyhow::Error>(project::cargo_workspace_store::HostCargoProfileSelection {
+                                workspace,
+                                package_manifest: selection.package_manifest.clone()
+                                    .context("The selected Cargo package has no manifest")?,
+                                target_kind: target.kind,
+                                target_name: target.name,
+                                preset_id: preset.id.clone(),
+                            })
+                        })?;
+                        return workspace.update_in(cx, |workspace, window, cx| {
+                            anyhow::ensure!(
+                                workspace.project().entity_id() == project.entity_id(),
+                                "The native profiling Project changed while preparing the action"
+                            );
+                            workspace.schedule_remote_linux_cargo_profile(request, preset.presentation.save, window, cx)
+                        })?;
+                    }
                     let store = project.read_with(cx, |project, cx| {
-                    anyhow::ensure!(
-                        project.is_local() && !project.is_shared() && !project.is_disconnected(cx),
-                        "Selected native profiling requires an unshared connected local macOS host"
-                    );
-                    Ok(project.cargo_workspace_store().clone())
-                })?;
+                        anyhow::ensure!(
+                            cfg!(any(target_os = "macos", target_os = "linux"))
+                                && project.is_local()
+                                && !project.is_shared()
+                                && !project.is_disconnected(cx),
+                            "Selected native profiling requires an unshared connected local macOS or Linux host"
+                        );
+                        Ok(project.cargo_workspace_store().clone())
+                    })?;
                     let recipe = store.update(cx, |store, cx| {
                         let (snapshot, current) = store.cached_snapshot(cx).ok_or_else(|| {
                             anyhow!("Refresh Cargo metadata before native profiling")
@@ -859,7 +918,17 @@ impl CargoActionDispatcher for WorkspaceCargoActionDispatcher<'_, '_> {
                             crate::cargo_profile::native_profile_selected_target(
                                 &selection, snapshot,
                             )?;
-                        store.prepare_native_cargo_runtime_recipe(
+                        #[cfg(target_os = "linux")]
+                        let recipe = store.prepare_native_cargo_build_recipe(
+                            workspace,
+                            member,
+                            target,
+                            preset.profile.clone(),
+                            preset.environment.clone(),
+                            cx,
+                        );
+                        #[cfg(not(target_os = "linux"))]
+                        let recipe = store.prepare_native_cargo_runtime_recipe(
                             workspace,
                             member,
                             target,
@@ -867,7 +936,8 @@ impl CargoActionDispatcher for WorkspaceCargoActionDispatcher<'_, '_> {
                             preset.environment.clone(),
                             preset.trailing_args.clone(),
                             cx,
-                        )
+                        );
+                        recipe
                     })?;
                     let recipe = recipe.await?;
                     let mut template =
@@ -1029,6 +1099,190 @@ impl CargoActionDispatcher for WorkspaceCargoActionDispatcher<'_, '_> {
 struct CargoNativeProfileNotification;
 
 struct CargoCoverageNotification;
+
+struct NativeCargoCoverageNotification;
+
+pub(crate) fn run_native_cargo_coverage(
+    workspace: &mut Workspace,
+    selection: CargoActionSelection,
+    preset: Option<&CargoPreset>,
+    cx: &mut Context<Workspace>,
+) -> Result<()> {
+    use project::{
+        cargo_workspace::{CargoTargetKind, CargoWorkspaceKey},
+        cargo_workspace_store::CargoCoverageSelection,
+        source_coverage::SourceCoverageUnsupportedHost,
+        trusted_worktrees::{TrustedWorktrees, TrustedWorktreesEvent},
+    };
+    use std::{cell::Cell, rc::Rc};
+
+    let (target_kind, target_name) = match selection.target {
+        Some(CargoTargetSelector::Binary(name)) => (CargoTargetKind::Binary, name),
+        Some(CargoTargetSelector::Example(name)) => (CargoTargetKind::Example, name),
+        _ => bail!("Coverage requires a binary or example target"),
+    };
+    let root = selection
+        .workspace_manifest
+        .path
+        .parent()
+        .ok_or_else(|| anyhow!("The selected Cargo workspace has no project directory"))?;
+    let selection = CargoCoverageSelection {
+        workspace: CargoWorkspaceKey {
+            root: ProjectPath {
+                worktree_id: selection.workspace_manifest.worktree_id,
+                path: root.into_arc(),
+            },
+        },
+        package_manifest: selection
+            .package_manifest
+            .ok_or_else(|| anyhow!("The selected target has no Cargo package manifest"))?,
+        target_kind,
+        target_name,
+        preset_id: preset.map(|preset| preset.id.clone()),
+    };
+    let project = workspace.project().clone();
+    let (provider, coverage, worktrees) = project.read_with(cx, |project, cx| {
+        anyhow::ensure!(
+            project.is_remote() && !project.is_read_only(cx) && !project.is_disconnected(cx),
+            "Coverage requires a writable, connected project host"
+        );
+        let worktrees = project.worktree_store();
+        anyhow::ensure!(
+            !TrustedWorktrees::has_restricted_worktrees(&worktrees, cx),
+            "Trust the producing worktree before running coverage"
+        );
+        anyhow::Ok((
+            project.rust_coverage_provider_store().clone(),
+            project.source_coverage_store().clone(),
+            worktrees.downgrade(),
+        ))
+    })?;
+    let (token, capture) = provider.update(cx, |provider, cx| {
+        provider.start_native_cargo_coverage(selection, cx)
+    })?;
+    let (cancel, cancellation) = futures::channel::oneshot::channel();
+    let cancel = Rc::new(Cell::new(Some(cancel)));
+    let cancel = move |status| {
+        if let Some(cancel) = cancel.take()
+            && cancel.send(status).is_err()
+        {
+            log::debug!("Coverage Task was already finished");
+        }
+    };
+    let project_lifecycle = cx.subscribe(&project, {
+        let cancel = cancel.clone();
+        move |_, _, event, _| match event {
+            project::Event::Closed
+            | project::Event::DisconnectedFromHost
+            | project::Event::DisconnectedFromRemote { .. } => {
+                cancel(SourceCoverageStatus::Disconnected)
+            }
+            project::Event::WorktreeRemoved(_)
+            | project::Event::WorktreePathsChanged { .. }
+            | project::Event::RemoteIdChanged(_)
+            | project::Event::Reshared
+            | project::Event::HostReshared
+            | project::Event::UpstreamSessionChanged
+            | project::Event::Rejoined => cancel(SourceCoverageStatus::Stale),
+            _ => {}
+        }
+    });
+    let trust = TrustedWorktrees::try_get_global(cx).map(|trust| {
+        let cancel = cancel.clone();
+        cx.subscribe(&trust, move |_, _, event, _| {
+            if let TrustedWorktreesEvent::Restricted(store, _) = event
+                && *store == worktrees
+            {
+                cancel(SourceCoverageStatus::Restricted);
+            }
+        })
+    });
+    let feature = cx.observe_global::<feature_flags::FeatureFlagStore>({
+        let cancel = cancel.clone();
+        let uses_named_preset = preset.is_some();
+        move |_, cx| {
+            if !cx.has_flag::<RustCoverageExperimentalFeatureFlag>()
+                || uses_named_preset
+                    && !cx.has_flag::<RustNamedCargoPresetsExperimentalFeatureFlag>()
+            {
+                cancel(SourceCoverageStatus::Stale);
+            }
+        }
+    });
+    let toast = NotificationId::composite::<NativeCargoCoverageNotification>(
+        gpui::ElementId::Integer(token.generation()),
+    );
+    workspace.show_toast(
+        Toast::new(toast.clone(), "Running coverage on the project host")
+            .on_click("Cancel Coverage", move |_, _| {
+                cancel(SourceCoverageStatus::Cancelled)
+            }),
+        cx,
+    );
+    cx.spawn(async move |workspace, cx| {
+        let _subscriptions = (project_lifecycle, trust, feature);
+        let (status, message) = match futures::future::select(capture, cancellation).await {
+            futures::future::Either::Left((Ok(Some(snapshot)), _)) => (
+                None,
+                format!("Coverage loaded for {} file(s)", snapshot.files.len()),
+            ),
+            futures::future::Either::Left((Ok(None), _)) => (
+                Some(SourceCoverageStatus::Cancelled),
+                "Coverage Task cancelled".into(),
+            ),
+            futures::future::Either::Left((Err(error), _)) => {
+                if error.is::<SourceCoverageUnsupportedHost>() {
+                    (
+                        Some(SourceCoverageStatus::Mismatch),
+                        "This project host does not support Coverage Tasks".into(),
+                    )
+                } else if error.is::<SourceCoverageSourceChanged>() {
+                    (
+                        Some(SourceCoverageStatus::Stale),
+                        "Coverage Task expired. Run coverage again.".into(),
+                    )
+                } else {
+                    (
+                        Some(SourceCoverageStatus::Error),
+                        format!("Run with Coverage failed: {error}"),
+                    )
+                }
+            }
+            futures::future::Either::Right((status, capture)) => {
+                drop(capture);
+                let status = status.unwrap_or(SourceCoverageStatus::Cancelled);
+                let message = match status {
+                    SourceCoverageStatus::Cancelled => "Coverage Task cancelled",
+                    SourceCoverageStatus::Disconnected => "Coverage host disconnected",
+                    SourceCoverageStatus::Restricted => "Coverage worktree trust was revoked",
+                    _ => "Coverage Task expired. Run coverage again.",
+                };
+                (Some(status), message.into())
+            }
+        };
+        cx.update(|cx| {
+            if let Some(status) = status
+                && provider.read(cx).owns_run(token)
+            {
+                coverage.update(cx, |store, cx| {
+                    store.mark_provider_status(
+                        SourceCoverageProviderId(RUST_COVERAGE_PROVIDER_ID.into()),
+                        status,
+                        Some(message.clone()),
+                        cx,
+                    )
+                })?;
+                provider.update(cx, |provider, _| provider.cancel_run(token));
+            }
+            anyhow::Ok(())
+        })?;
+        workspace.update(cx, |workspace, cx| {
+            workspace.show_toast(Toast::new(toast, message).autohide(), cx);
+        })
+    })
+    .detach_and_log_err(cx);
+    Ok(())
+}
 
 fn cancel_coverage_run(
     provider: &gpui::Entity<project::rust_coverage_provider::RustCoverageProviderStore>,
@@ -1609,6 +1863,146 @@ mod tests {
         cx: &mut gpui::TestAppContext,
     ) {
         check_coverage_invocation_capture(CoverageInvocationReport::Valid, false, cx).await;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    #[ignore = "requires installed cargo-llvm-cov and an LLVM-enabled Rust toolchain"]
+    async fn cargo_coverage_action_publishes_authenticated_macos_task(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::{sync::Arc, time::Duration};
+
+        cx.executor().allow_parking();
+        let collector_path = std::env::var("COPPER_TEST_COVERAGE_PATH")
+            .expect("PATH containing Cargo and cargo-llvm-cov");
+        let toolchain = std::env::var("COPPER_TEST_COVERAGE_TOOLCHAIN")
+            .expect("installed Rust toolchain with llvm-tools");
+        let fixture = tempfile::tempdir_in("/private/tmp").expect("private Cargo workspace");
+        let root = fixture.path();
+        std::fs::create_dir_all(root.join("src/bin")).expect("fixture source directory");
+        std::fs::create_dir(root.join("target")).expect("logical report directory");
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"coverage-workload\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+        )
+        .expect("fixture Cargo manifest");
+        std::fs::write(
+            root.join("Cargo.lock"),
+            "version = 4\n\n[[package]]\nname = \"coverage-workload\"\nversion = \"0.0.0\"\n",
+        )
+        .expect("fixture Cargo lock");
+        std::fs::write(
+            root.join("src/bin/fixture.rs"),
+            include_str!(
+                "../../project/test_data/rust_test_provider/physical-workspace/src/bin/fixture.rs"
+            ),
+        )
+        .expect("designated workload");
+        std::fs::write(root.join(".gitignore"), "/target/\n").expect("exclude Cargo output");
+
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+            terminal_view::init(cx);
+            project::task_store::set_experimental_feature_for_test(
+                "rust-coverage-experimental",
+                true,
+                cx,
+            );
+            crate::init(cx);
+        });
+        let project =
+            project::Project::test(Arc::new(fs::RealFs::new(None, cx.executor())), [root], cx)
+                .await;
+        let coverage = project.read_with(cx, |project, _| project.source_coverage_store().clone());
+        let (container, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace = container.read_with(cx, |container, _| container.workspace().clone());
+        let terminal_panel = terminal_view::terminal_panel::TerminalPanel::load(
+            workspace.downgrade(),
+            cx.update(|window, cx| window.to_async(cx)),
+        )
+        .await
+        .expect("production Terminal provider");
+        let mut template = TaskTemplate {
+            label: "Coverage workload".into(),
+            command: "cargo".into(),
+            experimental_policy_version: task::EXPERIMENTAL_TASK_POLICY_VERSION,
+            args: vec![
+                format!("+{toolchain}"),
+                "run".into(),
+                "--bin".into(),
+                "fixture".into(),
+            ],
+            env: [
+                ("PATH".into(), collector_path),
+                ("CARGO_NET_OFFLINE".into(), "true".into()),
+            ]
+            .into_iter()
+            .collect(),
+            save: SaveStrategy::None,
+            ..Default::default()
+        };
+        project::rust_coverage_provider::compile_coverage_task_template(&mut template)
+            .expect("generated Cargo Coverage recipe");
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_panel(terminal_panel, window, cx);
+            WorkspaceCargoActionDispatcher::new(workspace, window, cx).schedule_coverage_task(
+                TaskSourceKind::Language {
+                    name: "Cargo".into(),
+                },
+                template,
+                TaskContext {
+                    cwd: Some(root.to_path_buf()),
+                    ..Default::default()
+                },
+                false,
+            );
+        });
+
+        let timeout = cx.background_executor.timer(Duration::from_secs(30));
+        let report = async {
+            loop {
+                if let Some(snapshot) = coverage.read_with(cx, |coverage, _| {
+                    coverage
+                        .selected_snapshot()
+                        .filter(|snapshot| snapshot.status != SourceCoverageStatus::Loading)
+                        .cloned()
+                }) {
+                    break snapshot;
+                }
+                cx.background_executor
+                    .timer(Duration::from_millis(10))
+                    .await;
+            }
+        };
+        let futures::future::Either::Left((report, _)) =
+            futures::future::select(Box::pin(report), timeout).await
+        else {
+            panic!("the chosen Cargo Coverage Task never published a final result");
+        };
+        assert_eq!(report.status, SourceCoverageStatus::Current, "{report:?}");
+        let [file] = report.files.as_slice() else {
+            panic!("expected exactly one covered source");
+        };
+        assert_eq!(file.path.path.as_unix_str(), "src/bin/fixture.rs");
+        assert_eq!((file.covered_lines, file.uncovered_lines), (3, 0));
+        assert!(
+            !std::fs::read_dir(root.join("target"))
+                .expect("logical output root")
+                .any(|entry| {
+                    entry
+                        .expect("Cargo output entry")
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("zed-coverage-")
+                }),
+            "authenticated completion must use the private report reservation"
+        );
     }
 
     #[gpui::test]
@@ -3976,6 +4370,29 @@ mod tests {
                     .is_some_and(|entry| entry.accessibility_label.contains(expected_reason))
             );
         }
+
+        let relay = CargoActionRuntime {
+            host_capable: false,
+            coverage_via_relay: true,
+            ..Default::default()
+        };
+        let enabled = cargo_action_availability(&selection(Target(Binary)), relay)
+            .into_iter()
+            .filter(|entry| entry.enabled)
+            .map(|entry| entry.action)
+            .collect::<Vec<_>>();
+        assert_eq!(enabled, [CargoAction::RunWithCoverage]);
+        assert!(
+            cargo_action_availability(
+                &selection(Target(Binary)),
+                CargoActionRuntime {
+                    writable: false,
+                    ..relay
+                }
+            )
+            .iter()
+            .all(|entry| !entry.enabled)
+        );
     }
 
     #[gpui::test]
@@ -4093,16 +4510,18 @@ mod tests {
                                 completion: None,
                                 native_terminal: None,
                                 pending_launch: None,
+                                check_before_spawn: None,
                             }
                         }
                     };
                     let terminal = match project
                         .update(cx, |project, cx| {
-                            project.create_terminal_task_with_pending_launch(
+                            project.create_terminal_task_with_preflight(
                                 prepared.launch,
                                 handle,
                                 prepared.native_terminal,
                                 prepared.pending_launch,
+                                prepared.check_before_spawn,
                                 cx,
                             )
                         })
@@ -4846,7 +5265,10 @@ mod tests {
         assert!(action.enabled);
         assert_eq!(
             action.accessibility_label,
-            "Native Profile (macOS) selected Cargo item"
+            format!(
+                "{} selected Cargo item",
+                crate::CargoPreset::NATIVE_PROFILE_ACTION_LABEL
+            )
         );
         for unsupported in [CargoActionTargetKind::Test, CargoActionTargetKind::Bench] {
             selected.node_kind = CargoActionNodeKind::Target(unsupported);
@@ -4861,11 +5283,10 @@ mod tests {
                 .find(|entry| entry.action == CargoAction::Profile)
                 .expect("Profile denial");
             assert!(!action.enabled);
-            assert!(
-                action
-                    .accessibility_label
-                    .contains("Native Profile (macOS) unavailable")
-            );
+            assert!(action.accessibility_label.starts_with(&format!(
+                "{} unavailable",
+                crate::CargoPreset::NATIVE_PROFILE_ACTION_LABEL
+            )));
             assert!(
                 action
                     .reason

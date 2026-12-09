@@ -6,6 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use semver::Version;
 use sysinfo::{Pid, ProcessRefreshKind, RefreshKind, System};
 
 use language::language_settings::{EditPredictionProvider, all_language_settings};
@@ -17,8 +18,10 @@ use gpui::{Action as _, Anchor, App, Entity, Subscription, Task, TaskExt, WeakEn
 use language::{BinaryStatus, BufferId, ServerHealth};
 use lsp::{LanguageServerId, LanguageServerName, LanguageServerSelector};
 use project::{
-    LspStore, LspStoreEvent, Worktree, lsp_store::log_store::GlobalLogStore,
-    project_settings::ProjectSettings, trusted_worktrees::TrustedWorktrees,
+    LspStore, LspStoreEvent, Worktree,
+    lsp_store::{kotlin_lsp_expiry, kotlin_lsp_version, log_store::GlobalLogStore},
+    project_settings::ProjectSettings,
+    trusted_worktrees::TrustedWorktrees,
 };
 use settings::{Settings as _, SettingsStore};
 use ui::{
@@ -278,6 +281,10 @@ impl LanguageServerState {
                     .collect::<HashMap<_, _>>()
             })
             .unwrap_or_default();
+
+        if !is_restricted {
+            menu = self.add_kotlin_release_check(menu, cx);
+        }
 
         let process_memory_cache = self.process_memory_cache.clone();
 
@@ -673,6 +680,174 @@ impl LanguageServerState {
         }
         menu
     }
+
+    fn kotlin_lsp_installation(&self, cx: &App) -> Option<KotlinLspInstallation> {
+        let preferred = LanguageServerName::new_static("kotlin-lsp");
+        let expiry = self
+            .language_servers
+            .binary_statuses
+            .get(&preferred)
+            .and_then(|status| {
+                let BinaryStatus::Failed { error } = &status.status else {
+                    return None;
+                };
+                kotlin_lsp_expiry(error)
+            });
+        let (running, on_remote_host) = self
+            .lsp_store
+            .read_with(cx, |store, _| {
+                store.supports_kotlin_lsp_release_check().then(|| {
+                    let running = store
+                        .language_server_statuses()
+                        .rev()
+                        .find_map(|(_, status)| {
+                            (status.name == preferred)
+                                .then_some(status.server_readable_version.as_deref())
+                        });
+                    (
+                        running.map(|version| version.and_then(kotlin_lsp_version)),
+                        store.as_remote().is_some(),
+                    )
+                })
+            })
+            .ok()
+            .flatten()?;
+        Some(KotlinLspInstallation {
+            expired: running.is_none() && expiry.is_some(),
+            version: running.or(expiry)?,
+            on_remote_host,
+        })
+    }
+
+    fn add_kotlin_release_check(
+        &self,
+        mut menu: ContextMenu,
+        cx: &mut Context<Self>,
+    ) -> ContextMenu {
+        let Some(installation) = self.kotlin_lsp_installation(cx) else {
+            return menu;
+        };
+        if installation.expired {
+            menu = menu.header("Kotlin LSP expired");
+        }
+        let lsp_store = self.lsp_store.clone();
+        let state = cx.weak_entity();
+        menu.entry("Check for Kotlin LSP Update", None, move |window, cx| {
+            let release = lsp_store.update(cx, |store, cx| store.check_kotlin_lsp_release(cx));
+            let state = state.clone();
+            window
+                .to_async(cx)
+                .spawn(async move |cx| {
+                    let release = match release {
+                        Ok(Ok(task)) => task.await,
+                        Ok(Err(error)) | Err(error) => Err(error),
+                    };
+                    let Some((response, release_url)) = cx.update(|window, cx| {
+                        let installation = state
+                            .read_with(cx, |state, cx| state.kotlin_lsp_installation(cx))
+                            .ok()
+                            .flatten()?;
+                        let (details, release_url) = installation.release_details(release);
+                        let actions: &[&str] = if release_url.is_some() {
+                            &["Open Kotlin LSP release", "Close"]
+                        } else {
+                            &["Close"]
+                        };
+                        let level = if installation.expired {
+                            gpui::PromptLevel::Warning
+                        } else {
+                            gpui::PromptLevel::Info
+                        };
+                        let response =
+                            window.prompt(level, "Kotlin LSP Release", Some(&details), actions, cx);
+                        Some((response, release_url))
+                    })?
+                    else {
+                        return anyhow::Ok(());
+                    };
+                    if response.await? == 0
+                        && let Some(url) = release_url
+                    {
+                        cx.update(|_, cx| cx.open_url(&url))?;
+                    }
+                    anyhow::Ok(())
+                })
+                .detach_and_log_err(cx);
+        })
+    }
+}
+
+struct KotlinLspInstallation {
+    version: Option<Version>,
+    expired: bool,
+    on_remote_host: bool,
+}
+
+impl KotlinLspInstallation {
+    fn release_details(
+        &self,
+        release: anyhow::Result<Option<Version>>,
+    ) -> (String, Option<String>) {
+        let expiry = if self.expired {
+            "Kotlin support could not start because the installed EAP build expired.\n\n"
+        } else {
+            ""
+        };
+        let installed = self
+            .version
+            .as_ref()
+            .map_or_else(|| "Unknown".to_owned(), ToString::to_string);
+        let (available, outcome, release_url) = match release {
+            Ok(Some(available))
+                if self
+                    .version
+                    .as_ref()
+                    .is_none_or(|version| available > *version) =>
+            {
+                let url = format!(
+                    "https://github.com/Kotlin/kotlin-lsp/releases/tag/kotlin-lsp/v{available}"
+                );
+                (available.to_string(), String::new(), Some(url))
+            }
+            Ok(Some(available)) => (
+                available.to_string(),
+                "No newer standalone release is listed for this project host.".into(),
+                None,
+            ),
+            Ok(None) => (
+                "Unavailable".into(),
+                "The latest release lists no standalone archive for this project host.".into(),
+                None,
+            ),
+            Err(error) => ("Unavailable".into(), error.to_string(), None),
+        };
+        let mut details =
+            format!("{expiry}Installed version: {installed}\nAvailable version: {available}");
+        if !outcome.is_empty() {
+            details.push_str("\n\n");
+            details.push_str(&outcome);
+        }
+        if release_url.is_some() {
+            let location = if self.on_remote_host {
+                "For SSH, WSL, and containers, install the standalone server on the project host."
+            } else {
+                "Install the standalone server on this computer."
+            };
+            details.push_str("\n\n");
+            details.push_str(location);
+            details.push_str(" Set or update lsp.kotlin-lsp.binary.path to the new executable, then restart the language server.");
+        } else if self.expired {
+            let location = if self.on_remote_host {
+                "For SSH, WSL, and containers, use a compatible server installed on the project host."
+            } else {
+                "Use a compatible server installed on this computer."
+            };
+            details.push_str("\n\n");
+            details.push_str(location);
+            details.push_str(" Update lsp.kotlin-lsp.binary.path if you have a compatible standalone server, then restart it. You can also explicitly select kotlin-language-server in Kotlin language settings.");
+        }
+        (details, release_url)
+    }
 }
 
 impl LanguageServers {
@@ -910,7 +1085,9 @@ impl LspButton {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.lsp_menu.is_none() {
+        let kotlin_notice = matches!(e, LspStoreEvent::LanguageServerUpdate { name: Some(name), .. } if name == &LanguageServerName::new_static("kotlin-lsp"))
+            && ProjectSettings::get_global(cx).global_lsp_settings.button;
+        if self.lsp_menu.is_none() && !kotlin_notice {
             return;
         };
         let mut updated = false;
@@ -1015,7 +1192,7 @@ impl LspButton {
         };
 
         if updated {
-            self.refresh_lsp_menu(false, window, cx);
+            self.refresh_lsp_menu(kotlin_notice, window, cx);
         }
     }
 
@@ -1430,6 +1607,62 @@ impl Render for LspButton {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kotlin_release_dialog_only_prompts_to_install_an_available_update() {
+        let installed = KotlinLspInstallation {
+            version: kotlin_lsp_version("271.2085.0"),
+            expired: false,
+            on_remote_host: false,
+        };
+        for available in ["271.2085.0", "263.4702.0"] {
+            let (details, link) = installed.release_details(Ok(kotlin_lsp_version(available)));
+            assert!(details.contains("Installed version: 271.2085.0"));
+            assert!(details.contains(&format!("Available version: {available}")));
+            assert!(details.contains("No newer standalone release"));
+            assert!(!details.contains("binary.path"));
+            assert_eq!(link, None);
+        }
+
+        let (details, link) = installed.release_details(Ok(None));
+        assert!(details.contains("no standalone archive for this project host"));
+        assert!(!details.contains("binary.path"));
+        assert_eq!(link, None);
+
+        let (details, link) = installed.release_details(Err(anyhow::anyhow!("Network denied")));
+        assert!(details.contains("Available version: Unavailable"));
+        assert!(details.contains("Network denied"));
+        assert!(!details.contains("binary.path"));
+        assert_eq!(link, None);
+    }
+
+    #[test]
+    fn kotlin_release_dialog_keeps_expired_host_recovery_available() {
+        let expired = KotlinLspInstallation {
+            version: kotlin_lsp_version("263.4702.0"),
+            expired: true,
+            on_remote_host: true,
+        };
+        let (details, link) = expired.release_details(Ok(kotlin_lsp_version("271.2085.0")));
+        assert!(details.contains("installed EAP build expired"));
+        assert!(details.contains("Installed version: 263.4702.0"));
+        assert!(details.contains("Available version: 271.2085.0"));
+        assert!(details.contains(
+            "For SSH, WSL, and containers, install the standalone server on the project host."
+        ));
+        assert!(details.contains("lsp.kotlin-lsp.binary.path"));
+        assert_eq!(
+            link.as_deref(),
+            Some("https://github.com/Kotlin/kotlin-lsp/releases/tag/kotlin-lsp/v271.2085.0"),
+        );
+
+        let (details, link) = expired.release_details(Ok(None));
+        assert!(details.contains("installed EAP build expired"));
+        assert!(details.contains("compatible server installed on the project host"));
+        assert!(details.contains("if you have a compatible standalone server"));
+        assert!(details.contains("explicitly select kotlin-language-server"));
+        assert_eq!(link, None);
+    }
 
     fn server_id(n: usize) -> LanguageServerId {
         LanguageServerId(n)

@@ -1945,6 +1945,8 @@ pub enum NativeApiHostError {
     },
     #[error("native WebSocket host rejected the request: {0}")]
     WebSocket(String),
+    #[error("native WebSocket host is shutting down")]
+    WebSocketShutdown,
     #[error("native API host state is unavailable")]
     StateUnavailable,
     #[error("a native API mutation requires an idempotency key or durable operation identity")]
@@ -2038,7 +2040,10 @@ impl NativeApiHostError {
     }
 
     fn from_websocket(error: WebSocketContractError) -> Self {
-        Self::WebSocket(error.to_string())
+        match error {
+            WebSocketContractError::Shutdown => Self::WebSocketShutdown,
+            error => Self::WebSocket(error.to_string()),
+        }
     }
 
     fn into_http_response(self) -> HttpResponse {
@@ -2046,7 +2051,7 @@ impl NativeApiHostError {
         let (status, code) = match &self {
             Self::Security { status, code, .. } => (*status, *code),
             Self::Http { status, code, .. } => (*status, code.as_str()),
-            Self::WebSocket(_) => (400, "websocket_request_rejected"),
+            Self::WebSocket(_) | Self::WebSocketShutdown => (400, "websocket_request_rejected"),
             Self::StateUnavailable | Self::Persistence(_) => (503, "host_state_unavailable"),
             Self::Runtime(_) => (503, "native_runtime_unavailable"),
             Self::MutationIdentityRequired => (428, "mutation_identity_required"),
@@ -2254,9 +2259,8 @@ pub(crate) mod tests {
         }
     }
 
-    #[derive(Default)]
     struct FailOnceAfterPreparedSnapshotStore {
-        snapshot: Mutex<Option<security::IdempotencySnapshot>>,
+        backing: security::ArtifactIdempotencySnapshotStore,
         saves: AtomicUsize,
     }
 
@@ -2264,14 +2268,7 @@ pub(crate) mod tests {
         fn load(
             &self,
         ) -> Result<Option<security::IdempotencySnapshot>, security::ApiSecurityError> {
-            self.snapshot
-                .lock()
-                .map(|snapshot| snapshot.clone())
-                .map_err(|_| {
-                    security::ApiSecurityError::Persistence(
-                        "injected snapshot state is unavailable".into(),
-                    )
-                })
+            self.backing.load()
         }
 
         fn save(
@@ -2283,14 +2280,7 @@ pub(crate) mod tests {
                     "injected post-side-effect persistence failure".into(),
                 ));
             }
-            self.snapshot
-                .lock()
-                .map(|mut stored| *stored = Some(snapshot.clone()))
-                .map_err(|_| {
-                    security::ApiSecurityError::Persistence(
-                        "injected snapshot state is unavailable".into(),
-                    )
-                })
+            self.backing.save(snapshot)
         }
     }
 
@@ -3098,7 +3088,11 @@ pub(crate) mod tests {
         ));
 
         let interrupted_presentation = test_presentation(profile_id)?;
-        let interrupted_store = Arc::new(FailOnceAfterPreparedSnapshotStore::default());
+        let interrupted_snapshot = directory.join("real-prompt-interrupted-terminal.json");
+        let interrupted_store = Arc::new(FailOnceAfterPreparedSnapshotStore {
+            backing: artifact_idempotency_store(&interrupted_snapshot)?,
+            saves: AtomicUsize::new(0),
+        });
         let interrupted_request = recovery_prompt_request(
             Some("real-prompt-interrupted-terminal"),
             "00000000-0000-0000-0000-000000002602",
@@ -3106,7 +3100,7 @@ pub(crate) mod tests {
         let interrupted_host = runtime_recovery_host(
             profile_id,
             interrupted_presentation.clone(),
-            interrupted_store.clone(),
+            interrupted_store,
         )?;
         let interrupted_result =
             interrupted_host.route_http(interrupted_request.clone(), context(101));
@@ -3115,7 +3109,7 @@ pub(crate) mod tests {
         let recovered_host = runtime_recovery_host(
             profile_id,
             interrupted_presentation.clone(),
-            interrupted_store,
+            Arc::new(artifact_idempotency_store(&interrupted_snapshot)?),
         )?;
         let recovered_response = recovered_host.route_http(interrupted_request, context(102))?;
         let recovered_state = canonical_runtime_state(&interrupted_presentation, profile_id)?;
@@ -3284,12 +3278,231 @@ pub(crate) mod tests {
             }),
         ));
 
+        outcomes.extend(real_control_recovery_cases(directory, profile_id)?);
+
         let checks = outcomes.iter().map(|outcome| outcome.passed).collect();
         let artifacts = outcomes
             .into_iter()
             .map(|outcome| outcome.artifact)
             .collect();
         Ok((artifacts, checks))
+    }
+
+    fn seed_recovery_attempt(
+        host: &NativeApiHost<NativeRuntimeHttpServices>,
+        presentation: &sim_runtime::SharedExecutionPresentationService,
+        profile_id: sim_runtime::ProfileId,
+        prompt_id: &str,
+        state: sim_runtime::AttemptState,
+        now: u64,
+    ) -> Result<(), Box<dyn Error>> {
+        use sim_runtime::{AttemptEventKind, AttemptState, ExecutionActuatorEventInput};
+
+        let response = host.route_http(recovery_prompt_request(None, prompt_id), context(now))?;
+        assert_eq!(response.status, 200, "seed recovery prompt: {prompt_id}");
+        let body = body_json(&response).ok_or("recovery prompt response was not JSON")?;
+        let prompt_id = serde_json::from_value(body["prompt_id"].clone())?;
+        let attempt_id = serde_json::from_value(body["attempt_id"].clone())?;
+        let kinds = match state {
+            AttemptState::Queued => return Ok(()),
+            AttemptState::Running => vec![AttemptEventKind::Started],
+            AttemptState::Succeeded => {
+                vec![AttemptEventKind::Started, AttemptEventKind::Succeeded]
+            }
+            _ => return Err(format!("unsupported recovery seed state {state:?}").into()),
+        };
+        let at = sim_runtime::AttemptRecord::queued(profile_id, prompt_id, attempt_id).created_at;
+        let events = kinds
+            .into_iter()
+            .map(|kind| ExecutionActuatorEventInput {
+                node_id: None,
+                kind,
+                data: None,
+                at,
+            })
+            .collect::<Vec<_>>();
+        smol::block_on(
+            presentation
+                .apply_actuator_event_batch_durable(profile_id, prompt_id, attempt_id, &events),
+        )?;
+        Ok(())
+    }
+
+    fn real_control_recovery_cases(
+        directory: &Path,
+        profile_id: sim_runtime::ProfileId,
+    ) -> Result<Vec<RecoveryOutcome>, Box<dyn Error>> {
+        use sim_runtime::AttemptState::{Cancelled, Cancelling, Queued, Running, Succeeded};
+
+        let target = "00000000-0000-0000-0000-000000002606";
+        let other_target = "00000000-0000-0000-0000-000000002607";
+        let newer = "00000000-0000-0000-0000-000000002608";
+        let job_path = format!("/api/jobs/{target}/cancel");
+        let target_prompt = sim_runtime::PromptId(target.parse()?);
+        let target_ids = [target_prompt];
+        let batch_target_ids = [target_prompt, sim_runtime::PromptId(other_target.parse()?)];
+        let cases = [
+            (
+                "queue-clear",
+                "/queue",
+                json!({"clear": true}),
+                Queued,
+                Some(Cancelled),
+            ),
+            (
+                "queue-delete",
+                "/queue",
+                json!({"delete": [target]}),
+                Queued,
+                Some(Cancelled),
+            ),
+            (
+                "history-clear",
+                "/history",
+                json!({"clear": true}),
+                Succeeded,
+                None,
+            ),
+            (
+                "history-delete",
+                "/history",
+                json!({"delete": [target]}),
+                Succeeded,
+                None,
+            ),
+            (
+                "interrupt-prompt",
+                "/interrupt",
+                json!({"prompt_id": target}),
+                Running,
+                Some(Cancelling),
+            ),
+            (
+                "interrupt-all",
+                "/interrupt",
+                json!({}),
+                Running,
+                Some(Cancelling),
+            ),
+            (
+                "cancel-job",
+                job_path.as_str(),
+                json!({}),
+                Queued,
+                Some(Cancelled),
+            ),
+            (
+                "cancel-job-batch",
+                "/api/jobs/cancel",
+                json!({"job_ids": [target, other_target]}),
+                Queued,
+                Some(Cancelled),
+            ),
+        ];
+        let mut outcomes = Vec::with_capacity(cases.len());
+        for (identifier, path, request_body, initial_state, expected_state) in cases {
+            let presentation = test_presentation(profile_id)?;
+            let seed_store = Arc::new(artifact_idempotency_store(
+                &directory.join(format!("{identifier}-seed.json")),
+            )?);
+            let seed_host = runtime_recovery_host(profile_id, presentation.clone(), seed_store)?;
+            let target_prompts = if identifier == "cancel-job-batch" {
+                batch_target_ids.as_slice()
+            } else {
+                target_ids.as_slice()
+            };
+            for prompt_id in target_prompts {
+                seed_recovery_attempt(
+                    &seed_host,
+                    &presentation,
+                    profile_id,
+                    &prompt_id.0.to_string(),
+                    initial_state,
+                    200,
+                )?;
+            }
+            let before = presentation.snapshot(profile_id)?;
+            let interrupted_snapshot = directory.join(format!("{identifier}-interrupted.json"));
+            let store = Arc::new(FailOnceAfterPreparedSnapshotStore {
+                backing: artifact_idempotency_store(&interrupted_snapshot)?,
+                saves: AtomicUsize::new(0),
+            });
+            let host = runtime_recovery_host(profile_id, presentation.clone(), store)?;
+            let request = HttpRequest::new(sim_types::HttpMethod::Post, path)
+                .with_header("content-type", "application/json")
+                .with_header("idempotency-key", identifier)
+                .with_body(serde_json::to_vec(&request_body)?);
+            let lost_response = matches!(
+                host.route_http(request.clone(), context(202)),
+                Err(NativeApiHostError::Persistence(_))
+            );
+            let applied = presentation.snapshot(profile_id)?;
+            let target_states = target_prompts
+                .iter()
+                .map(|prompt_id| {
+                    applied
+                        .attempts
+                        .iter()
+                        .find(|attempt| attempt.prompt_id == *prompt_id)
+                        .map(|attempt| attempt.state)
+                })
+                .collect::<Vec<_>>();
+            let receipt_count = applied
+                .recent_command_results
+                .len()
+                .saturating_sub(before.recent_command_results.len());
+            drop(host);
+
+            seed_recovery_attempt(
+                &seed_host,
+                &presentation,
+                profile_id,
+                newer,
+                initial_state,
+                203,
+            )?;
+            let before_retry = presentation.snapshot(profile_id)?;
+            let restarted = runtime_recovery_host(
+                profile_id,
+                presentation.clone(),
+                Arc::new(artifact_idempotency_store(&interrupted_snapshot)?),
+            )?;
+            let response = restarted.route_http(request, context(204))?;
+            let canonical_state_preserved = presentation.snapshot(profile_id)? == before_retry;
+            let response_body = body_json(&response);
+            let response_matches = match identifier {
+                "interrupt-all" => {
+                    response.status == 409
+                        && response_body
+                            .and_then(|body| body.pointer("/error/code"))
+                            .and_then(Value::as_str)
+                            == Some("ambiguous_mutation_reconciliation_required")
+                }
+                "cancel-job" | "cancel-job-batch" => {
+                    response.status == 200 && response_body == Some(&json!({"cancelled": true}))
+                }
+                _ => response.status == 200 && matches!(response.body, HttpBody::Empty),
+            };
+            outcomes.push(recovery_outcome(
+                identifier,
+                lost_response
+                    && target_states.iter().all(|state| *state == expected_state)
+                    && receipt_count == target_prompts.len()
+                    && response_matches
+                    && canonical_state_preserved,
+                receipt_count,
+                json!({
+                    "route": path,
+                    "first_response_lost": lost_response,
+                    "target_states": target_states,
+                    "expected_target_state": expected_state,
+                    "restart_status": response.status,
+                    "response_matches": response_matches,
+                    "canonical_state_preserved": canonical_state_preserved,
+                }),
+            ));
+        }
+        Ok(outcomes)
     }
 
     #[test]
@@ -3320,7 +3533,7 @@ pub(crate) mod tests {
         let artifact = json!({
             "schema_version": 2,
             "validation_id": "VAL-RECOVERY-004",
-            "fixture": "inject native idempotency persistence loss around real canonical prompt submission and restart reconciliation",
+            "fixture": "inject native idempotency persistence loss around real canonical execution mutations and restart reconciliation",
             "environment": {
                 "backend": "native-rust-services",
                 "os": std::env::consts::OS,
@@ -3328,6 +3541,7 @@ pub(crate) mod tests {
             },
             "fixture_digests": {
                 "backend_http_routes_fnv1a64": format!("{:016x}", fnv1a64(include_bytes!("../../../crates/sim_test_support/parity/catalogs/backend-http-routes.csv"))),
+                "native_host_scenario_source_fnv1a64": format!("{:016x}", fnv1a64(include_bytes!("sim_api.rs"))),
             },
             "summary": {"passed": passed, "failed": failed, "skipped": 0},
             "canonical_host_cases": canonical_host_cases,

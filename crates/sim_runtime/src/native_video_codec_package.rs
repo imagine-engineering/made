@@ -14,7 +14,8 @@ use crate::{
     GeneralVideoCodecPackageVerificationKey, NativeFfiContract, NativeFfiRegistry,
     NativeGeneralVideoCodecPackageSettings,
     native_ffi_elf::{
-        NativeElfDynamicContract, NativeElfInspectionError, inspect_elf64_dynamic_contract,
+        NativeElfDynamicContract, NativeElfDynamicLayout, NativeElfInspectionError,
+        inspect_elf64_dynamic_contract,
     },
     native_video_codec_abi::{
         general_video_codec_library_contracts, general_video_codec_symbol_version_namespace,
@@ -51,7 +52,9 @@ const FFMPEG_7_1_ARCHIVE_SHA256: &str =
 const FFMPEG_7_1_SIGNATURE_SHA256: &str =
     "9bd1689dce76b109034dcc4765a406e84e8799a2fd857b000c0a4d9744b70617";
 const FFMPEG_7_1_SIGNING_KEY_FINGERPRINT: &str = "FCF986EA15E6E293A5644F10B4322F04D67658D8";
-const REVIEWED_SYSTEM_SONAMES: [&str; 5] = [
+const REVIEWED_SYSTEM_SONAMES: [&str; 6] = [
+    // Loading libc into a new namespace also loads its GNU interpreter.
+    "ld-linux-x86-64.so.2",
     "libc.so.6",
     "libdl.so.2",
     "libm.so.6",
@@ -398,6 +401,15 @@ impl CertifiedGeneralVideoCodecDependencyClosure {
                     .iter()
                     .map(|(identity, contract)| (identity.clone(), contract.needed().clone())),
             )
+            .collect()
+    }
+
+    pub(crate) fn dynamic_layouts(&self) -> BTreeMap<String, NativeElfDynamicLayout> {
+        self.inspected
+            .primary_contracts
+            .iter()
+            .chain(&self.inspected.dependency_contracts)
+            .map(|(identity, contract)| (identity.clone(), contract.layout))
             .collect()
     }
 

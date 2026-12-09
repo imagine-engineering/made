@@ -1,5 +1,6 @@
 use gpui::{
-    AnyElement, App, FocusHandle, IntoElement, KeyDownEvent, MouseButton, RenderOnce, Role, Window,
+    AnyElement, App, FocusHandle, IntoElement, KeyDownEvent, MouseButton, RenderOnce, Role,
+    SharedString, Window,
 };
 use serde::{Deserialize, Serialize};
 use sim_runtime::{
@@ -2438,8 +2439,12 @@ pub(crate) fn state_label(state: AttemptState) -> &'static str {
     }
 }
 
-fn short_attempt_label(attempt_id: AttemptId) -> String {
-    attempt_id.0.to_string().chars().take(8).collect()
+pub(crate) fn short_attempt_label(attempt_id: AttemptId) -> SharedString {
+    // The presentation owner allocates consecutive UUID values, so retries differ at the end.
+    let bits = attempt_id.0.as_u128();
+    let prefix = bits >> 96;
+    let suffix = bits & u128::from(u32::MAX);
+    format!("{prefix:08x}…{suffix:08x}").into()
 }
 
 #[cfg(test)]
@@ -2447,6 +2452,15 @@ mod tests {
     use super::*;
     use gpui::{Keystroke, Modifiers};
     use uuid::Uuid;
+
+    #[test]
+    fn adjacent_attempts_have_distinct_labels() {
+        let original = AttemptId(Uuid::from_u128(0xb4e4594e_b2aa_456d_be9c_3bc5c45e3fe2));
+        let retry = AttemptId(Uuid::from_u128(0xb4e4594e_b2aa_456d_be9c_3bc5c45e3fe3));
+
+        assert_eq!(short_attempt_label(original).as_ref(), "b4e4594e…c45e3fe2");
+        assert_eq!(short_attempt_label(retry).as_ref(), "b4e4594e…c45e3fe3");
+    }
 
     #[test]
     fn search_editor_appends_deletes_and_clears_without_shortcuts() {

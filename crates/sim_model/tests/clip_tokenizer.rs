@@ -1,3 +1,6 @@
+#[path = "support/clip_receipt.rs"]
+mod clip_receipt;
+
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sim_model::clip::{
@@ -18,40 +21,36 @@ use sim_model::{
     parse_prompt_weights,
 };
 use sim_tensor::CancellationToken;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs,
-    path::Path,
-};
+use std::{collections::BTreeMap, fs, path::Path};
 
 const TOKENIZER_IMPLEMENTATION_CLOSURE: [(&str, &str); 7] = [
     (
         "crates/sim_model/src/clip.rs",
-        "c94607fd822d04d9f3ecfbb3c90628d237c3fd70025858d641fe193506d02a1c",
+        "ce7883ddecf2d82ad11da3d6a658b6aa6c9be421be3d3665337b1868797179ec",
     ),
     (
         "crates/sim_model/src/clip_tokenizer.rs",
-        "a112a4fc8f8fe12463dd9c21eab4b10d631ab62a23552e99467ba32bdd1f418c",
+        "bd16365f2da02d36c9e52ee547f6e3c9ab6bdb8555fb6e4c9aacd57762459866",
     ),
     (
         "crates/sim_model/src/formats.rs",
-        "d3759e9348a00df970f77ba26036e47843d54ede8bc04a7606a2af22d86fba3f",
+        "38d7a9124e34afeb8b4751b3612619a488c2266253ac6546b85c0f58c4f95824",
     ),
     (
         "crates/sim_model/src/model_store.rs",
-        "94dcbaa44d4b0fdd76a63876a52b3aac2d015271faab9d3f6965d9cf1c89d743",
+        "6e672058e0fd7c987b5dccf90fce59b0b58d5954f60a8944b3f7107d08982b06",
     ),
     (
         "crates/sim_model/src/slices/native_diffusion.rs",
-        "d372f05ff5b2da3c79d095c8ac1a91dc561187b0b009cc548329a6a58bdde0aa",
+        "5f3ccbc4247a249f5ee2772cff0c6f52879956c3c0ee32a9853521c98d63e487",
     ),
     (
         "crates/sim_runtime/src/native_execution_controller.rs",
-        "5328af6fa842afe7042189ffb242d0c7b8aa8bb88780c63669577984777bea5f",
+        "d15b5ed459b7443bb97181b7f01f821c72eee77669b0a1b87aa3f605663b4ab7",
     ),
     (
         "crates/sim_test_support/src/native_diffusion_fixture.rs",
-        "7b1a51af4135f6bb05a6a92d97e8711e4955a87d20616c103d2a2b128cfec203",
+        "1c63c63dee2c110df541138ff04ed312f755f8ac49c2bb3238d329c9555ff4e0",
     ),
 ];
 
@@ -146,9 +145,9 @@ fn execute_clip_execution_catalog_contract(symbol: &str) -> Result<(), Box<dyn s
             )?;
             assert_eq!(
                 selection.tokenizer(),
-                "sim.text_encoders.wan.WanT5Tokenizer"
+                "comfy.text_encoders.wan.WanT5Tokenizer"
             );
-            assert_eq!(selection.clip_model(), "sim.text_encoders.wan.te");
+            assert_eq!(selection.clip_model(), "comfy.text_encoders.wan.te");
         }
         "TEModel" => {
             assert_eq!(TextEncoderModel::ALL.len(), 35);
@@ -198,8 +197,11 @@ fn execute_clip_execution_catalog_contract(symbol: &str) -> Result<(), Box<dyn s
             let t5xxl = t5xxl_execution_probe()?;
             let selected =
                 select_clip_architecture(ClipType::Flux, &[clip.clone(), t5xxl.clone()])?;
-            assert_eq!(selected.tokenizer(), "sim.text_encoders.flux.FluxTokenizer");
-            assert_eq!(selected.clip_model(), "sim.text_encoders.flux.flux_clip");
+            assert_eq!(
+                selected.tokenizer(),
+                "comfy.text_encoders.flux.FluxTokenizer"
+            );
+            assert_eq!(selected.clip_model(), "comfy.text_encoders.flux.flux_clip");
             let reversed = select_clip_architecture(ClipType::Flux, &[t5xxl, clip.clone()])?;
             assert_ne!(selected.digest(), reversed.digest());
             assert!(matches!(
@@ -424,7 +426,7 @@ fn qwen_artifacts(profile: &str) -> Result<(String, String, String), Box<dyn std
         .parent()
         .and_then(Path::parent)
         .ok_or("workspace root is unavailable")?
-        .join("projects/comfy/ComfyUI/sim/text_encoders")
+        .join("projects/comfy/ComfyUI/comfy/text_encoders")
         .join(profile);
     Ok((
         fs::read_to_string(root.join("tokenizer_config.json"))?,
@@ -1916,7 +1918,7 @@ fn source_row_closure_is_exact_unique_and_backed_by_valid_and_invalid_fixtures()
     )?;
     verify_tokenizer_implementation_closure(workspace)?;
     validate_fallible_allocation_atomicity_and_workspace_absence()?;
-    let source_path = "projects/comfy/ComfyUI/sim/sd1_clip.py";
+    let source_path = "projects/comfy/ComfyUI/comfy/sd1_clip.py";
     let source = fs::read(workspace.join(source_path))?;
     let mut matched = Vec::new();
     for line in catalog.lines().skip(1) {
@@ -2420,35 +2422,19 @@ fn val_clip_001_tokenizer_rows_execute_and_publish_partial_ledger()
         CLIP_EXECUTION_SOURCE_ROWS.len()
     );
 
-    let producer_path = "crates/sim_model/tests/clip_tokenizer.rs";
-    let producer_sha256 = format!(
-        "{:x}",
-        Sha256::digest(fs::read(workspace.join(producer_path))?)
-    );
-    let task_implementations = TOKENIZER_IMPLEMENTATION_CLOSURE
-        .iter()
-        .map(|(path, _)| {
-            Ok(json!({
-                "path": path,
-                "sha256": format!("{:x}", Sha256::digest(fs::read(workspace.join(path))?)),
-            }))
-        })
-        .collect::<Result<Vec<_>, std::io::Error>>()?;
+    let implementation_paths = TOKENIZER_IMPLEMENTATION_CLOSURE.map(|(path, _)| path);
+    let task_implementations =
+        clip_receipt::implementation_digests(workspace, &implementation_paths)?;
     let tokenizer_task_implementations = task_implementations
         .iter()
         .filter(|implementation| {
-            implementation
-                .get("path")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|path| {
-                    matches!(
-                        path,
-                        "crates/sim_model/src/clip.rs"
-                            | "crates/sim_model/src/clip_tokenizer.rs"
-                            | "crates/sim_model/src/formats.rs"
-                            | "crates/sim_model/src/model_store.rs"
-                    )
-                })
+            matches!(
+                implementation.path.as_str(),
+                "crates/sim_model/src/clip.rs"
+                    | "crates/sim_model/src/clip_tokenizer.rs"
+                    | "crates/sim_model/src/formats.rs"
+                    | "crates/sim_model/src/model_store.rs"
+            )
         })
         .cloned()
         .collect::<Vec<_>>();
@@ -2510,135 +2496,9 @@ fn val_clip_001_tokenizer_rows_execute_and_publish_partial_ledger()
             }),
         ),
     ]);
-    let artifact_directory = workspace.join("target/sim-parity");
-    let artifact_path = artifact_directory.join("val-clip-001.json");
-    let previous_artifact = if artifact_path.exists() {
-        Some(serde_json::from_slice::<Value>(&fs::read(&artifact_path)?)?)
-    } else {
-        None
-    };
-    let mut artifact = json!({
-        "schema_version": 1,
-        "validation_id": "VAL-CLIP-001",
-        "overall_status": "partial",
-        "environment": {
-            "os": std::env::consts::OS,
-            "arch": std::env::consts::ARCH,
-            "backend": "sim_tensor::CpuBackend",
-            "device": "cpu",
-            "dtype": "f32",
-        },
-        "summary": {
-            "passed": 0,
-            "failed": 0,
-            "skipped": 0,
-        },
-        "implementation": {
-            "path": producer_path,
-            "sha256": producer_sha256,
-        },
-        "task_results": task_results,
-        "contracts": contracts,
-        "remaining_tasks": [
-            "comfy-parity-clip-execution-foundation",
-            "comfy-parity-clip-text-transformer-foundation",
-            "comfy-parity-clip-vision-foundation",
-            "comfy-parity-clip-text-encoder-breadth",
-            "comfy-parity-clip-owner-consolidation"
-        ],
-    });
-    if let Some(previous_artifact) = previous_artifact {
-        let current_results = artifact
-            .get_mut("task_results")
-            .and_then(Value::as_object_mut)
-            .ok_or("VAL-CLIP-001 task results are missing")?;
-        if let Some(previous_results) = previous_artifact
-            .get("task_results")
-            .and_then(Value::as_object)
-        {
-            for (task, result) in previous_results {
-                if task != CONTRACT_TASK && task != EXECUTION_TASK && task != OWNER_RESULT_TASK {
-                    current_results.insert(task.clone(), result.clone());
-                }
-            }
-        }
-        let current_contracts = artifact
-            .get_mut("contracts")
-            .and_then(Value::as_array_mut)
-            .ok_or("VAL-CLIP-001 contracts are missing")?;
-        if let Some(previous_contracts) =
-            previous_artifact.get("contracts").and_then(Value::as_array)
-        {
-            let mut contract_ids = current_contracts
-                .iter()
-                .filter_map(|contract| {
-                    contract
-                        .get("contract_id")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                })
-                .collect::<BTreeSet<_>>();
-            for contract in previous_contracts {
-                let task = contract.get("task_id").and_then(Value::as_str);
-                if task != Some(CONTRACT_TASK)
-                    && task != Some(EXECUTION_TASK)
-                    && task != Some(OWNER_RESULT_TASK)
-                {
-                    let contract_id = contract
-                        .get("contract_id")
-                        .and_then(Value::as_str)
-                        .ok_or("VAL-CLIP-001 prior contract has no contract ID")?;
-                    if !contract_ids.insert(contract_id.to_owned()) {
-                        let current = current_contracts
-                            .iter()
-                            .find(|current| {
-                                current.get("contract_id").and_then(Value::as_str)
-                                    == Some(contract_id)
-                            })
-                            .ok_or("VAL-CLIP-001 duplicate contract is unavailable")?;
-                        assert_eq!(
-                            current, contract,
-                            "conflicting prior contract {contract_id}"
-                        );
-                        continue;
-                    }
-                    current_contracts.push(contract.clone());
-                }
-            }
-        }
-    }
-    let completed_tasks = artifact
-        .get("task_results")
-        .and_then(Value::as_object)
-        .ok_or("VAL-CLIP-001 task results are missing")?
-        .keys()
-        .cloned()
-        .collect::<BTreeSet<_>>();
-    artifact
-        .get_mut("remaining_tasks")
-        .and_then(Value::as_array_mut)
-        .ok_or("VAL-CLIP-001 remaining tasks are missing")?
-        .retain(|task| {
-            task.as_str()
-                .is_none_or(|task| !completed_tasks.contains(task))
-        });
-    let passed = artifact
-        .get("task_results")
-        .and_then(Value::as_object)
-        .ok_or("VAL-CLIP-001 task results are missing")?
-        .values()
-        .try_fold(0_u64, |total, result| {
-            total
-                .checked_add(
-                    result
-                        .get("passed")
-                        .and_then(Value::as_u64)
-                        .ok_or("VAL-CLIP-001 task result has no passed count")?,
-                )
-                .ok_or("VAL-CLIP-001 passed count overflowed")
-        })?;
-    artifact["summary"] = json!({"passed": passed, "failed": 0, "skipped": 0});
-    fs::create_dir_all(&artifact_directory)?;
-    fs::write(&artifact_path, serde_json::to_vec_pretty(&artifact)?)?;
-    Ok(())
+    clip_receipt::update(
+        workspace,
+        "crates/sim_model/tests/clip_tokenizer.rs",
+        |evidence| evidence.record(task_results, contracts),
+    )
 }

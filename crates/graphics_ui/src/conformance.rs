@@ -1177,6 +1177,612 @@ fn at_graphite_sort_malformed_inputs_and_operation_changes_preserve_commit() {
 }
 
 #[gpui::test]
+fn at_gra_node_085_native_reciprocal_preserves_typed_outputs_and_invalid_drafts(
+    cx: &mut TestAppContext,
+) {
+    use workspace::item::Item as _;
+
+    init(cx);
+    let (item, cx) = cx.add_window_view(GraphicsWorkspaceItem::new);
+    let (value, value_y) = item.read_with(cx, |item, _| {
+        (item.augend_editor.clone(), item.augend_y_editor.clone())
+    });
+    for (selector, input, input_y, expected) in [
+        ("GRAPHITE-MODE-RECIPROCAL-SCALAR", "-4", "", "-0.25"),
+        (
+            "GRAPHITE-MODE-RECIPROCAL-VECTOR",
+            "0",
+            "-8",
+            "[0.0, -0.125]",
+        ),
+        (
+            "GRAPHITE-MODE-RECIPROCAL-LIST",
+            "2, -4, 0",
+            "",
+            "[0.5, -0.25, 0.0]",
+        ),
+        (
+            "GRAPHITE-MODE-RECIPROCAL-VECTOR-LIST",
+            "2, 0",
+            "-4, 8",
+            "[[0.5, -0.25], [0.0, 0.125]]",
+        ),
+    ] {
+        let button = cx.debug_bounds(selector).expect("admitted Reciprocal mode");
+        cx.simulate_click(button.center(), gpui::Modifiers::default());
+        value.update_in(cx, |editor, window, cx| editor.set_text(input, window, cx));
+        value_y.update_in(cx, |editor, window, cx| {
+            editor.set_text(input_y, window, cx)
+        });
+        cx.run_until_parked();
+        item.read_with(cx, |item, cx| {
+            let session = item.session.read(cx);
+            assert!(
+                session.diagnostic().is_none(),
+                "{selector}: {:?}",
+                session.diagnostic()
+            );
+            assert_eq!(session.result_text(), expected, "{selector}");
+            assert_eq!(item.tab_content_text(0, cx), "Graphite Reciprocal");
+        });
+    }
+    let revision = item.read_with(cx, |item, cx| item.session.read(cx).revision());
+    value_y.update_in(cx, |editor, window, cx| editor.set_text("-4", window, cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("GRAPHITE-INPUT-ERROR").is_some());
+    item.read_with(cx, |item, cx| {
+        let session = item.session.read(cx);
+        assert_eq!(session.revision(), revision);
+        assert_eq!(session.result_text(), "[[0.5, -0.25], [0.0, 0.125]]");
+    });
+    value_y.update_in(cx, |editor, window, cx| editor.set_text("0, 4", window, cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("GRAPHITE-INPUT-ERROR").is_none());
+    assert!(
+        cx.debug_bounds("GRAPHITE-RESULT-[[0.5, 0.0], [0.0, 0.25]]")
+            .is_some()
+    );
+}
+
+#[gpui::test]
+fn at_gra_node_101_103_113_native_rounding_exposes_all_modes_and_recovers(cx: &mut TestAppContext) {
+    use workspace::item::Item as _;
+
+    init(cx);
+    let (item, cx) = cx.add_window_view(GraphicsWorkspaceItem::new);
+    let (value, value_y) = item.read_with(cx, |item, _| {
+        (item.augend_editor.clone(), item.augend_y_editor.clone())
+    });
+    for (label, selectors, negative, positive) in [
+        (
+            "Ceiling",
+            [
+                "GRAPHITE-MODE-CEILING-SCALAR",
+                "GRAPHITE-MODE-CEILING-VECTOR",
+                "GRAPHITE-MODE-CEILING-LIST",
+                "GRAPHITE-MODE-CEILING-VECTOR-LIST",
+            ],
+            -1.,
+            2.,
+        ),
+        (
+            "Floor",
+            [
+                "GRAPHITE-MODE-FLOOR-SCALAR",
+                "GRAPHITE-MODE-FLOOR-VECTOR",
+                "GRAPHITE-MODE-FLOOR-LIST",
+                "GRAPHITE-MODE-FLOOR-VECTOR-LIST",
+            ],
+            -2.,
+            1.,
+        ),
+        (
+            "Round",
+            [
+                "GRAPHITE-MODE-ROUND-SCALAR",
+                "GRAPHITE-MODE-ROUND-VECTOR",
+                "GRAPHITE-MODE-ROUND-LIST",
+                "GRAPHITE-MODE-ROUND-VECTOR-LIST",
+            ],
+            -2.,
+            2.,
+        ),
+    ] {
+        let title = format!("Graphite {label}");
+        for (selector, (values, expected)) in selectors.into_iter().zip([
+            (["-1.5", ""], format!("{negative}")),
+            (["-1.5", "1.5"], format!("{:?}", [negative, positive])),
+            (
+                ["-1.5, 1.5, 1.5", ""],
+                format!("{:?}", [negative, positive, positive]),
+            ),
+            (
+                ["-1.5, 1.5", "1.5, -1.5"],
+                format!("{:?}", [[negative, positive], [positive, negative]]),
+            ),
+        ]) {
+            let button = cx.debug_bounds(selector).expect("original rounding mode");
+            cx.simulate_click(button.center(), gpui::Modifiers::default());
+            for (editor, input) in [&value, &value_y].into_iter().zip(values) {
+                editor.update_in(cx, |editor, window, cx| editor.set_text(input, window, cx));
+            }
+            cx.run_until_parked();
+            item.read_with(cx, |item, cx| {
+                let session = item.session.read(cx);
+                assert!(
+                    session.diagnostic().is_none(),
+                    "{selector}: {:?}",
+                    session.diagnostic()
+                );
+                assert_eq!(session.result_text(), expected, "{selector}");
+                assert_eq!(item.tab_content_text(0, cx).as_ref(), title);
+            });
+        }
+    }
+    let revision = item.read_with(cx, |item, cx| item.session.read(cx).revision());
+    value_y.update_in(cx, |editor, window, cx| editor.set_text("1.5", window, cx));
+    cx.run_until_parked();
+    item.read_with(cx, |item, cx| {
+        let session = item.session.read(cx);
+        assert!(session.diagnostic().is_some());
+        assert_eq!(session.revision(), revision);
+        assert_eq!(session.result_text(), "[[-2.0, 2.0], [2.0, -2.0]]");
+    });
+    value_y.update_in(cx, |editor, window, cx| {
+        editor.set_text("0, 4.5", window, cx)
+    });
+    cx.run_until_parked();
+    item.read_with(cx, |item, cx| {
+        let session = item.session.read(cx);
+        assert!(session.diagnostic().is_none());
+        assert_eq!(session.result_text(), "[[-2.0, 0.0], [2.0, 5.0]]");
+    });
+}
+
+#[gpui::test]
+fn at_gra_node_099_114_native_absolute_value_and_sign_expose_all_source_modes(
+    cx: &mut TestAppContext,
+) {
+    use workspace::item::Item as _;
+
+    init(cx);
+    let (item, cx) = cx.add_window_view(GraphicsWorkspaceItem::new);
+    let (value, value_y) = item.read_with(cx, |item, _| {
+        (item.augend_editor.clone(), item.augend_y_editor.clone())
+    });
+    for (selector, inputs, expected, title) in [
+        (
+            "GRAPHITE-MODE-ABSOLUTE-VALUE-SCALAR",
+            ["-1.5", ""],
+            "1.5",
+            "Graphite Absolute Value",
+        ),
+        (
+            "GRAPHITE-MODE-ABSOLUTE-VALUE-INTEGER",
+            ["-9007199254740993", ""],
+            "9007199254740993",
+            "Graphite Absolute Value",
+        ),
+        (
+            "GRAPHITE-MODE-ABSOLUTE-VALUE-VECTOR",
+            ["-1.5", "2.5"],
+            "[1.5, 2.5]",
+            "Graphite Absolute Value",
+        ),
+        (
+            "GRAPHITE-MODE-ABSOLUTE-VALUE-LIST",
+            ["-1.5, 2.5, -1.5", ""],
+            "[1.5, 2.5, 1.5]",
+            "Graphite Absolute Value",
+        ),
+        (
+            "GRAPHITE-MODE-ABSOLUTE-VALUE-VECTOR-LIST",
+            ["-1.5, 2.5", "2.5, -1.5"],
+            "[[1.5, 2.5], [2.5, 1.5]]",
+            "Graphite Absolute Value",
+        ),
+        (
+            "GRAPHITE-MODE-SIGN-SCALAR",
+            ["-0", ""],
+            "0",
+            "Graphite Sign",
+        ),
+        (
+            "GRAPHITE-MODE-SIGN-VECTOR",
+            ["-5", "3"],
+            "[-1.0, 1.0]",
+            "Graphite Sign",
+        ),
+        (
+            "GRAPHITE-MODE-SIGN-LIST",
+            ["-5, 0, 3", ""],
+            "[-1.0, 0.0, 1.0]",
+            "Graphite Sign",
+        ),
+        (
+            "GRAPHITE-MODE-SIGN-VECTOR-LIST",
+            ["-5, 3", "3, -5"],
+            "[[-1.0, 1.0], [1.0, -1.0]]",
+            "Graphite Sign",
+        ),
+        (
+            "GRAPHITE-MODE-ABSOLUTE-VALUE-INTEGER-LIST",
+            ["-9007199254740993, 0, -3", ""],
+            "[9007199254740993, 0, 3]",
+            "Graphite Absolute Value",
+        ),
+    ] {
+        let button = cx.debug_bounds(selector).expect("admitted typed mode");
+        cx.simulate_click(button.center(), gpui::Modifiers::default());
+        for (editor, input) in [&value, &value_y].into_iter().zip(inputs) {
+            editor.update_in(cx, |editor, window, cx| editor.set_text(input, window, cx));
+        }
+        cx.run_until_parked();
+        item.read_with(cx, |item, cx| {
+            let session = item.session.read(cx);
+            assert!(
+                session.diagnostic().is_none(),
+                "{selector}: {:?}",
+                session.diagnostic()
+            );
+            assert_eq!(session.result_text(), expected, "{selector}");
+            assert_eq!(item.tab_content_text(0, cx).as_ref(), title);
+        });
+    }
+
+    let revision = item.read_with(cx, |item, cx| item.session.read(cx).revision());
+    value.update_in(cx, |editor, window, cx| {
+        editor.set_text("1.5, 0, -3", window, cx)
+    });
+    cx.run_until_parked();
+    item.read_with(cx, |item, cx| {
+        let session = item.session.read(cx);
+        assert!(session.diagnostic().is_some());
+        assert_eq!(session.revision(), revision);
+        assert_eq!(session.result_text(), "[9007199254740993, 0, 3]");
+    });
+    value.update_in(cx, |editor, window, cx| editor.set_text("", window, cx));
+    cx.run_until_parked();
+    item.read_with(cx, |item, cx| {
+        let session = item.session.read(cx);
+        assert!(session.diagnostic().is_none());
+        assert_eq!(session.result_text(), "[]");
+    });
+}
+
+#[gpui::test]
+fn at_gra_node_078_native_divide_matches_each_typed_mode_and_recovers(cx: &mut TestAppContext) {
+    use workspace::item::Item as _;
+
+    init(cx);
+    let (item, cx) = cx.add_window_view(GraphicsWorkspaceItem::new);
+    let editors = item.read_with(cx, |item, _| {
+        [
+            item.augend_editor.clone(),
+            item.augend_y_editor.clone(),
+            item.addend_editor.clone(),
+            item.addend_y_editor.clone(),
+        ]
+    });
+    for (selector, inputs, expected) in [
+        ("GRAPHITE-MODE-DIVIDE-SCALAR", ["-9", "", "3", ""], "-3"),
+        (
+            "GRAPHITE-MODE-DIVIDE-LISTS",
+            ["10, 1, 6", "", "2, 0", ""],
+            "[5.0, 0.0, 0.0]",
+        ),
+        ("GRAPHITE-MODE-DIVIDE-INTEGER", ["-7", "", "2", ""], "-3"),
+        (
+            "GRAPHITE-MODE-DIVIDE-VECTOR",
+            ["6", "7", "2", "0"],
+            "[3.0, 0.0]",
+        ),
+        (
+            "GRAPHITE-MODE-DIVIDE-SCALAR-VECTOR",
+            ["6", "", "0", "-3"],
+            "[0.0, -2.0]",
+        ),
+        (
+            "GRAPHITE-MODE-DIVIDE-VECTOR-SCALAR",
+            ["6", "-8", "2", ""],
+            "[3.0, -4.0]",
+        ),
+        (
+            "GRAPHITE-MODE-DIVIDE-INTEGER-LISTS",
+            ["8, -9223372036854775808, -9", "", "-1, -1, 2", ""],
+            "[-8, 0, -4]",
+        ),
+        (
+            "GRAPHITE-MODE-DIVIDE-VECTOR-LISTS",
+            ["6", "-8", "2, 3", "0, -4"],
+            "[[3.0, 0.0], [2.0, 2.0]]",
+        ),
+        (
+            "GRAPHITE-MODE-DIVIDE-SCALAR-VECTOR-LISTS",
+            ["6", "", "0, 2", "-3, 6"],
+            "[[0.0, -2.0], [3.0, 1.0]]",
+        ),
+        (
+            "GRAPHITE-MODE-DIVIDE-VECTOR-SCALAR-LISTS",
+            ["6", "-8", "2, 0", ""],
+            "[[3.0, -4.0], [0.0, 0.0]]",
+        ),
+    ] {
+        let button = cx.debug_bounds(selector).expect("admitted Divide mode");
+        cx.simulate_click(button.center(), gpui::Modifiers::default());
+        for (editor, input) in editors.iter().zip(inputs) {
+            editor.update_in(cx, |editor, window, cx| editor.set_text(input, window, cx));
+        }
+        cx.run_until_parked();
+        item.read_with(cx, |item, cx| {
+            let session = item.session.read(cx);
+            assert!(
+                session.diagnostic().is_none(),
+                "{selector}: {:?}",
+                session.diagnostic()
+            );
+            assert_eq!(session.result_text(), expected, "{selector}");
+            assert_eq!(item.tab_content_text(0, cx), "Graphite Divide");
+        });
+        assert!(cx.debug_bounds("GRAPHITE-RESULT").is_some());
+    }
+    let revision = item.read_with(cx, |item, cx| item.session.read(cx).revision());
+    let denominator = editors.get(2).expect("denominator editor");
+    denominator.update_in(cx, |editor, window, cx| {
+        editor.set_text("invalid", window, cx)
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("GRAPHITE-INPUT-ERROR").is_some());
+    item.read_with(cx, |item, cx| {
+        let session = item.session.read(cx);
+        assert_eq!(session.revision(), revision);
+        assert_eq!(session.result_text(), "[[3.0, -4.0], [0.0, 0.0]]");
+    });
+    denominator.update_in(cx, |editor, window, cx| editor.set_text("0, 2", window, cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("GRAPHITE-INPUT-ERROR").is_none());
+    assert!(
+        cx.debug_bounds("GRAPHITE-RESULT-[[0.0, 0.0], [3.0, -4.0]]")
+            .is_some()
+    );
+}
+
+#[gpui::test]
+fn at_gra_node_086_native_root_matches_each_typed_mode_and_recovers(cx: &mut TestAppContext) {
+    use workspace::item::Item as _;
+
+    init(cx);
+    let (item, cx) = cx.add_window_view(GraphicsWorkspaceItem::new);
+    let editors = item.read_with(cx, |item, _| {
+        [
+            item.augend_editor.clone(),
+            item.augend_y_editor.clone(),
+            item.addend_editor.clone(),
+            item.addend_y_editor.clone(),
+        ]
+    });
+    for (selector, inputs, expected) in [
+        ("GRAPHITE-MODE-ROOT-SCALAR", ["-64", "", "3", ""], "-4"),
+        (
+            "GRAPHITE-MODE-ROOT-LISTS",
+            ["81, -64, 64", "", "2, 3", ""],
+            "[9.0, -4.0, 4.0]",
+        ),
+        (
+            "GRAPHITE-MODE-ROOT-VECTOR",
+            ["81", "-64", "2", "3"],
+            "[9.0, -4.0]",
+        ),
+        (
+            "GRAPHITE-MODE-ROOT-SCALAR-VECTOR",
+            ["64", "", "2", "3"],
+            "[8.0, 4.0]",
+        ),
+        (
+            "GRAPHITE-MODE-ROOT-VECTOR-SCALAR",
+            ["81", "64", "2", ""],
+            "[9.0, 8.0]",
+        ),
+        (
+            "GRAPHITE-MODE-ROOT-VECTOR-LISTS",
+            ["81", "-64", "2, 0", "3, 3"],
+            "[[9.0, -4.0], [0.0, -4.0]]",
+        ),
+        (
+            "GRAPHITE-MODE-ROOT-SCALAR-VECTOR-LISTS",
+            ["64, 81", "", "2", "0"],
+            "[[8.0, 0.0], [9.0, 0.0]]",
+        ),
+        (
+            "GRAPHITE-MODE-ROOT-VECTOR-SCALAR-LISTS",
+            ["64", "81", "2, 0", ""],
+            "[[8.0, 9.0], [0.0, 0.0]]",
+        ),
+    ] {
+        let button = cx.debug_bounds(selector).expect("admitted Root mode");
+        cx.simulate_click(button.center(), gpui::Modifiers::default());
+        for (editor, input) in editors.iter().zip(inputs) {
+            editor.update_in(cx, |editor, window, cx| editor.set_text(input, window, cx));
+        }
+        cx.run_until_parked();
+        item.read_with(cx, |item, cx| {
+            let session = item.session.read(cx);
+            assert!(
+                session.diagnostic().is_none(),
+                "{selector}: {:?}",
+                session.diagnostic()
+            );
+            assert_eq!(session.result_text(), expected, "{selector}");
+            assert_eq!(item.tab_content_text(0, cx), "Graphite Root");
+        });
+        assert!(cx.debug_bounds("GRAPHITE-RESULT").is_some());
+    }
+    let revision = item.read_with(cx, |item, cx| item.session.read(cx).revision());
+    let degree = editors.get(2).expect("degree editor");
+    degree.update_in(cx, |editor, window, cx| {
+        editor.set_text("invalid", window, cx)
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("GRAPHITE-INPUT-ERROR").is_some());
+    item.read_with(cx, |item, cx| {
+        let session = item.session.read(cx);
+        assert_eq!(session.revision(), revision);
+        assert_eq!(session.result_text(), "[[8.0, 9.0], [0.0, 0.0]]");
+    });
+    degree.update_in(cx, |editor, window, cx| editor.set_text("0, 2", window, cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("GRAPHITE-INPUT-ERROR").is_none());
+    assert!(
+        cx.debug_bounds("GRAPHITE-RESULT-[[0.0, 0.0], [8.0, 9.0]]")
+            .is_some()
+    );
+}
+
+#[gpui::test]
+fn at_gra_node_087_subtract_modes_accept_native_edits_and_recover(cx: &mut TestAppContext) {
+    use workspace::item::Item as _;
+
+    init(cx);
+    let (item, cx) = cx.add_window_view(GraphicsWorkspaceItem::new);
+    let scalar = cx
+        .debug_bounds("GRAPHITE-MODE-SUBTRACT-SCALAR")
+        .expect("scalar Subtract is selectable");
+    cx.simulate_click(scalar.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("GRAPHITE-RESULT--1").is_some());
+    let (minuend, subtrahend) = item.read_with(cx, |item, cx| {
+        assert_eq!(item.tab_content_text(0, cx), "Graphite Subtract");
+        (item.augend_editor.clone(), item.addend_editor.clone())
+    });
+
+    let lists = cx
+        .debug_bounds("GRAPHITE-MODE-SUBTRACT-LISTS")
+        .expect("list Subtract is selectable");
+    cx.simulate_click(lists.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    minuend.update_in(cx, |editor, window, cx| {
+        editor.set_text("2, -3, 7", window, cx)
+    });
+    subtrahend.update_in(cx, |editor, window, cx| editor.set_text("5, 1", window, cx));
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("GRAPHITE-RESULT-[-3.0, -4.0, 6.0]")
+            .is_some()
+    );
+    let revision = item.read_with(cx, |item, cx| item.session.read(cx).revision());
+
+    subtrahend.update_in(cx, |editor, window, cx| {
+        editor.set_text("invalid", window, cx)
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("GRAPHITE-INPUT-ERROR").is_some());
+    assert!(
+        cx.debug_bounds("GRAPHITE-RESULT-[-3.0, -4.0, 6.0]")
+            .is_some()
+    );
+    assert_eq!(
+        item.read_with(cx, |item, cx| item.session.read(cx).revision()),
+        revision
+    );
+
+    subtrahend.update_in(cx, |editor, window, cx| editor.set_text("-1", window, cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("GRAPHITE-INPUT-ERROR").is_none());
+    assert!(
+        cx.debug_bounds("GRAPHITE-RESULT-[3.0, -2.0, 8.0]")
+            .is_some()
+    );
+    assert_eq!(
+        item.read_with(cx, |item, cx| item.session.read(cx).revision()),
+        revision + 1
+    );
+}
+
+#[gpui::test]
+fn at_gra_node_087_native_subtract_selects_integer_and_vector_pairs(cx: &mut TestAppContext) {
+    init(cx);
+    let (item, cx) = cx.add_window_view(GraphicsWorkspaceItem::new);
+    let editors = item.read_with(cx, |item, _| {
+        [
+            item.augend_editor.clone(),
+            item.augend_y_editor.clone(),
+            item.addend_editor.clone(),
+            item.addend_y_editor.clone(),
+        ]
+    });
+
+    for (selector, inputs, expected, result_selector) in [
+        (
+            "GRAPHITE-MODE-SUBTRACT-INTEGER",
+            ["9007199254740993", "", "2", ""],
+            "9007199254740991",
+            "GRAPHITE-RESULT-9007199254740991",
+        ),
+        (
+            "GRAPHITE-MODE-SUBTRACT-VECTOR",
+            ["1", "-2", "3", "5"],
+            "[-2.0, -7.0]",
+            "GRAPHITE-RESULT-[-2.0, -7.0]",
+        ),
+        (
+            "GRAPHITE-MODE-SUBTRACT-SCALAR-VECTOR",
+            ["2", "", "3", "-5"],
+            "[-1.0, 7.0]",
+            "GRAPHITE-RESULT-[-1.0, 7.0]",
+        ),
+        (
+            "GRAPHITE-MODE-SUBTRACT-VECTOR-SCALAR",
+            ["3", "-5", "2", ""],
+            "[1.0, -7.0]",
+            "GRAPHITE-RESULT-[1.0, -7.0]",
+        ),
+        (
+            "GRAPHITE-MODE-SUBTRACT-INTEGER-LISTS",
+            ["9007199254740993, -3", "", "2", ""],
+            "[9007199254740991, -5]",
+            "GRAPHITE-RESULT-[9007199254740991, -5]",
+        ),
+        (
+            "GRAPHITE-MODE-SUBTRACT-VECTOR-LISTS",
+            ["1, 4", "-2, 1", "3", "5"],
+            "[[-2.0, -7.0], [1.0, -4.0]]",
+            "GRAPHITE-RESULT-[[-2.0, -7.0], [1.0, -4.0]]",
+        ),
+        (
+            "GRAPHITE-MODE-SUBTRACT-SCALAR-VECTOR-LISTS",
+            ["2", "", "3, -1", "-5, 0"],
+            "[[-1.0, 7.0], [3.0, 2.0]]",
+            "GRAPHITE-RESULT-[[-1.0, 7.0], [3.0, 2.0]]",
+        ),
+        (
+            "GRAPHITE-MODE-SUBTRACT-VECTOR-SCALAR-LISTS",
+            ["3", "-5", "2, -1", ""],
+            "[[1.0, -7.0], [4.0, -4.0]]",
+            "GRAPHITE-RESULT-[[1.0, -7.0], [4.0, -4.0]]",
+        ),
+    ] {
+        let button = cx
+            .debug_bounds(selector)
+            .expect("admitted typed Subtract option");
+        cx.simulate_click(button.center(), gpui::Modifiers::default());
+        for (editor, input) in editors.iter().zip(inputs) {
+            editor.update_in(cx, |editor, window, cx| editor.set_text(input, window, cx));
+        }
+        cx.run_until_parked();
+        item.read_with(cx, |item, cx| {
+            let session = item.session.read(cx);
+            assert!(
+                session.diagnostic().is_none(),
+                "{selector}: {:?}",
+                session.diagnostic()
+            );
+            assert_eq!(session.result_text(), expected, "{selector}");
+        });
+        assert!(cx.debug_bounds(result_selector).is_some());
+    }
+}
+
+#[gpui::test]
 fn at_graphite_multiply_native_edit_renders_all_twelve_source_pairs(cx: &mut TestAppContext) {
     init(cx);
     let (item, cx) = cx.add_window_view(GraphicsWorkspaceItem::new);
@@ -7124,6 +7730,95 @@ mod black_and_white_workspace_controls {
         assert_eq!(
             prepared.source_revision(),
             "28ed22824fae8828756f6f4163db62f3585f21e0"
+        );
+    }
+
+    #[gpui::test]
+    async fn at_gra_node_163_workspace_extracts_the_selected_image_channel(
+        cx: &mut TestAppContext,
+    ) {
+        use graphics_core::resources::CpuImageChannel;
+
+        let (native, window) = native_image(cx).await;
+        let original = native.session.read_with(window, |session, _| {
+            session
+                .resource_state()
+                .committed()
+                .expect("authenticated original")
+                .clone()
+        });
+        let record = native
+            .fixture
+            .assets
+            .lock()
+            .expect("asset service")
+            .record(&native.png.asset_identity)
+            .expect("image producer");
+        let verify = |window: &mut VisualTestContext,
+                      channel,
+                      sample: fn(&graphite_core_types::Color) -> f32| {
+            native.session.read_with(window, |session, _| {
+                assert!(session.result_is_fresh());
+                assert_eq!(
+                    session.operation(),
+                    Some(CpuImageEdit::ExtractChannel(channel))
+                );
+                assert!(Arc::ptr_eq(
+                    session
+                        .resource_state()
+                        .committed()
+                        .expect("same source permission"),
+                    &original,
+                ));
+                let result = session.result().expect("native result");
+                assert_eq!(result.input_identity(), original.identity());
+                assert_eq!(
+                    result.descriptor().transform,
+                    original.descriptor().transform
+                );
+                for (actual, original) in result.image().data.iter().zip(&original.image().data) {
+                    let component = sample(original);
+                    assert_eq!(
+                        [actual.r(), actual.g(), actual.b(), actual.a()],
+                        [component, component, component, 1.],
+                    );
+                }
+            });
+            assert!(window.debug_bounds("GRAPHITE-IMPORTED-RESULT").is_some());
+        };
+        click(window, "GRAPHITE-IMAGE-EXTRACT-CHANNEL");
+        verify(window, CpuImageChannel::Red, graphite_core_types::Color::r);
+        for (selector, channel, sample) in [
+            (
+                "GRAPHITE-IMAGE-CHANNEL-GREEN",
+                CpuImageChannel::Green,
+                graphite_core_types::Color::g as fn(&graphite_core_types::Color) -> f32,
+            ),
+            (
+                "GRAPHITE-IMAGE-CHANNEL-BLUE",
+                CpuImageChannel::Blue,
+                graphite_core_types::Color::b,
+            ),
+            (
+                "GRAPHITE-IMAGE-CHANNEL-ALPHA",
+                CpuImageChannel::Alpha,
+                graphite_core_types::Color::a,
+            ),
+        ] {
+            click(window, selector);
+            verify(window, channel, sample);
+        }
+        window.dispatch_action(crate::ShowOriginalImage);
+        window.run_until_parked();
+        assert!(window.debug_bounds("GRAPHITE-IMPORTED-ORIGINAL").is_some());
+        assert_eq!(
+            native
+                .fixture
+                .assets
+                .lock()
+                .expect("asset service")
+                .record(&native.png.asset_identity),
+            Some(record),
         );
     }
 
@@ -15325,6 +16020,195 @@ pub(crate) mod artboard_workspace_controls {
         }
 
         #[gpui::test]
+        async fn at_gra_hist_003_004_native_artboard_history_routes_keys_and_edit_menu(
+            cx: &mut TestAppContext,
+        ) {
+            let (item, _workspace, window) = native_artboard(cx, parameters(), PIXEL_BYTES).await;
+            let session = item.read_with(window, |item, _| item.session().clone());
+            let initial = session.read_with(window, |session, _| session.document().edit_state());
+            click(window, "GRAPHITE-ARTBOARD-CLIP");
+            let edited = session.read_with(window, |session, _| session.document().edit_state());
+            assert_ne!(edited, initial);
+
+            let width = item.read_with(window, |item, _| item.artboard_editors[2].clone());
+            let committed_text = width.read_with(window, |editor, cx| editor.text(cx));
+            window.update(|window, cx| width.focus_handle(cx).focus(window, cx));
+            window.simulate_keystrokes("end 9");
+            assert_ne!(
+                width.read_with(window, |editor, cx| editor.text(cx)),
+                committed_text
+            );
+            window.simulate_keystrokes("ctrl-z");
+            assert_eq!(
+                width.read_with(window, |editor, cx| editor.text(cx)),
+                committed_text
+            );
+            assert_eq!(
+                session.read_with(window, |session, _| session.revision()),
+                1
+            );
+
+            window.update(|window, cx| item.focus_handle(cx).focus(window, cx));
+            for (key, expected, revision) in [("ctrl-z", initial, 2), ("ctrl-shift-z", edited, 3)] {
+                window.simulate_keystrokes(key);
+                window.run_until_parked();
+                session.read_with(window, |session, _| {
+                    assert_eq!(session.document().edit_state(), expected);
+                    assert_eq!(session.revision(), revision);
+                });
+            }
+            window.dispatch_action(editor::actions::Undo);
+            window.run_until_parked();
+            session.read_with(window, |session, _| {
+                assert_eq!(session.document().edit_state(), initial);
+                assert_eq!(session.revision(), 4);
+            });
+            window.dispatch_action(editor::actions::Redo);
+            window.run_until_parked();
+            session.read_with(window, |session, _| {
+                assert_eq!(session.document().edit_state(), edited);
+                assert_eq!(session.revision(), 5);
+            });
+
+            window.update(|_, cx| {
+                for asset in ["keymaps/default-macos.json", "keymaps/default-windows.json"] {
+                    let bindings =
+                        settings::KeymapFile::load_asset_allow_partial_failure(asset, cx)
+                            .expect("actual platform keymap");
+                    cx.bind_keys(bindings);
+                }
+            });
+            window.simulate_keystrokes("cmd-z");
+            window.run_until_parked();
+            session.read_with(window, |session, _| {
+                assert_eq!(session.document().edit_state(), initial);
+                assert_eq!(session.revision(), 6);
+            });
+            window.simulate_keystrokes("ctrl-y");
+            window.run_until_parked();
+            session.read_with(window, |session, _| {
+                assert_eq!(session.document().edit_state(), edited);
+                assert_eq!(session.revision(), 7);
+            });
+        }
+
+        #[gpui::test]
+        async fn at_gra_hist_003_004_native_artboard_history_moves_one_committed_interaction(
+            cx: &mut TestAppContext,
+        ) {
+            use crate::session::ArtboardHistoryDirection::{Redo, Undo};
+
+            let (item, workspace, _binding, fixture, png, window) = gesture_workspace(cx).await;
+            let session = item.read_with(window, |item, _| item.session().clone());
+            let (initial, original_network) = session.read_with(window, |session, _| {
+                (
+                    session.document().edit_state(),
+                    session.document().network().clone(),
+                )
+            });
+            let split = item
+                .update_in(window, |item, window, cx| {
+                    item.clone_on_split(None, window, cx)
+                })
+                .await
+                .expect("shared Artboard view");
+            workspace.update_in(window, |workspace, window, cx| {
+                workspace.add_item_to_active_pane(Box::new(split.clone()), None, true, window, cx)
+            });
+            paint(window);
+            click(window, "GRAPHITE-ARTBOARD-BEGIN-EDITS");
+            edit(&split, window, 2, "28");
+            commit(window);
+            edit(&split, window, 4, "0,0,1,1");
+            commit(window);
+            edit(&split, window, 9, "18");
+            commit(window);
+            click(window, "GRAPHITE-ARTBOARD-CLIP");
+            assert!(matches!(
+                session.update(window, |session, cx| session.move_history(Undo, 0, cx)),
+                Err(ArtboardSessionError::GestureAlreadyActive)
+            ));
+            assert_eq!(
+                session.read_with(window, |session, _| session.document().edit_state()),
+                initial
+            );
+            click(window, "GRAPHITE-ARTBOARD-APPLY-EDITS");
+            let edited = session.read_with(window, |session, _| session.document().edit_state());
+            assert_ne!(edited, initial);
+            assert!(matches!(
+                session.update(window, |session, cx| session.move_history(Undo, 0, cx)),
+                Err(ArtboardSessionError::Document(
+                    CpuSvgDocumentError::StaleRevision
+                ))
+            ));
+            let configuration = session.update(window, |session, cx| {
+                let mut configuration = session.configuration();
+                configuration.pointer.x += 15.;
+                assert!(
+                    session
+                        .apply(session.revision(), session.parameters(), configuration, cx)
+                        .expect("update evaluation context")
+                );
+                configuration
+            });
+            let pending = session
+                .update(window, |session, cx| {
+                    session.request_preview(PIXEL_BYTES, cx)
+                })
+                .expect("revision-qualified preview");
+            begin_click(window, "GRAPHITE-ARTBOARD-UNDO");
+            assert!(pending.await.is_err());
+            window.run_until_parked();
+            paint(window);
+            session.read_with(window, |session, _| {
+                assert_eq!(session.revision(), 3);
+                assert_eq!(session.configuration(), configuration);
+                assert_eq!(session.document().edit_state(), initial);
+                assert_eq!(session.document().network(), &original_network);
+                assert!(!session.can_move_history(Undo));
+                assert!(session.can_move_history(Redo));
+            });
+            assert_eq!(
+                item.read_with(window, |item, cx| item.artboard_editors[2]
+                    .read(cx)
+                    .text(cx)),
+                "31"
+            );
+            assert_eq!(
+                split.read_with(window, |item, cx| item.artboard_editors[9]
+                    .read(cx)
+                    .text(cx)),
+                "2"
+            );
+            click(window, "GRAPHITE-ARTBOARD-REDO");
+            session.read_with(window, |session, _| {
+                assert_eq!(session.revision(), 4);
+                assert_eq!(session.document().edit_state(), edited);
+                assert_eq!(session.configuration(), configuration);
+            });
+            assert_eq!(
+                item.read_with(window, |item, cx| item.artboard_editors[2]
+                    .read(cx)
+                    .text(cx)),
+                "28"
+            );
+            assert_eq!(
+                split.read_with(window, |item, cx| item.artboard_editors[9]
+                    .read(cx)
+                    .text(cx)),
+                "18"
+            );
+            click(window, "GRAPHITE-ARTBOARD-UNDO");
+            click(window, "GRAPHITE-ARTBOARD-CLIP");
+            session.read_with(window, |session, _| {
+                assert_eq!(session.revision(), 6);
+                assert!(session.can_move_history(Undo));
+                assert!(!session.can_move_history(Redo));
+            });
+            unchanged_input(&fixture, &png);
+        }
+
+        #[gpui::test]
         async fn at_r05_1_native_apply_staged_properties_commits_once_and_updates_shared_views(
             cx: &mut TestAppContext,
         ) {
@@ -16776,4 +17660,37 @@ pub(crate) mod artboard_workspace_controls {
             }
         }
     }
+}
+
+#[gpui::test]
+#[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+async fn at_r12_3_native_path_preserves_topology_through_cancel_cut_and_paste(
+    cx: &mut TestAppContext,
+) {
+    crate::document_file::tests::verify_shared_native_path_topology(cx).await;
+}
+
+#[gpui::test]
+async fn at_r15_3_native_gradient_preserves_typed_appearance_and_nested_rendering(
+    cx: &mut TestAppContext,
+) {
+    crate::document_file::tests::verify_shared_native_gradient_appearance(cx).await;
+}
+
+#[gpui::test]
+#[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+async fn at_r13_13_native_shape_aliases_keep_all_ten_generators_editable(cx: &mut TestAppContext) {
+    crate::document_file::tests::verify_shared_native_shapes(cx).await;
+}
+
+#[gpui::test]
+#[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+async fn at_gra_text_001_2_create_editable_canvas_text(cx: &mut gpui::TestAppContext) {
+    crate::document_file::tests::verify_create_canvas_text(cx, false).await;
+}
+
+#[gpui::test]
+#[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+async fn at_gra_text_002_2_edit_the_addressed_canvas_text(cx: &mut gpui::TestAppContext) {
+    crate::document_file::tests::verify_create_canvas_text(cx, true).await;
 }

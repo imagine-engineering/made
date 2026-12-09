@@ -27,6 +27,463 @@ use util::path;
 
 use crate::init_test;
 
+#[cfg(all(feature = "jvm-tools", unix))]
+#[gpui::test]
+#[ignore = "requires the verified expired Kotlin standalone in a renamed directory with external networking denied"]
+async fn kotlin_expiry_reports_installed_version_from_a_renamed_package(cx: &mut TestAppContext) {
+    use language::{BinaryStatus, Language, LanguageConfig, LanguageMatcher};
+    use project::trusted_worktrees::{self, PathTrust, TrustedWorktrees};
+    use std::path::PathBuf;
+
+    init_test(cx);
+    cx.executor().allow_parking();
+    cx.update(|cx| trusted_worktrees::init(HashMap::default(), cx));
+    let launcher = PathBuf::from(
+        std::env::var_os("GROOVY_EXPIRED_KOTLIN_LAUNCHER")
+            .expect("verified expired Kotlin test launcher"),
+    );
+    assert!(launcher.is_absolute() && launcher.is_file());
+    assert_eq!(
+        launcher
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::file_name),
+        Some(std::ffi::OsStr::new("installed-kotlin"))
+    );
+    let state = tempfile::tempdir().expect("isolated Kotlin test state");
+    let root = state.path().join("project");
+    std::fs::create_dir(&root).expect("create fixture worktree");
+    let root = root.canonicalize().expect("canonical Kotlin worktree");
+    let source = root.join("Greeting.kt");
+    std::fs::write(&source, "class Greeting\n").expect("write Kotlin fixture");
+    let java_options = [
+        ("user.home", "home"),
+        ("idea.config.path", "config"),
+        ("idea.system.path", "system"),
+        ("idea.plugins.path", "plugins"),
+        ("idea.log.path", "log"),
+    ]
+    .map(|(name, dir)| format!("-D{name}={}", state.path().join(dir).display()))
+    .join(" ");
+    let settings = json!({
+        "languages": {"Kotlin": {"language_servers": ["kotlin-lsp"]}},
+        "lsp": {"kotlin-lsp": {"binary": {
+            "path": launcher,
+            "arguments": ["--stdio"],
+            "env": {"JAVA_TOOL_OPTIONS": java_options}
+        }}}
+    });
+    cx.update(|cx| {
+        cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+            store
+                .set_user_settings(&settings.to_string(), cx)
+                .expect("configure the existing binary override");
+        });
+    });
+    let project = Project::test_with_worktree_trust(
+        Arc::new(fs::RealFs::new(None, cx.executor())),
+        [root.as_path()],
+        cx,
+    )
+    .await;
+    let worktrees = project.read_with(cx, |project, _| project.worktree_store());
+    let worktree_id = worktrees.read_with(cx, |store, cx| {
+        store
+            .worktrees()
+            .next()
+            .expect("fixture worktree")
+            .read(cx)
+            .id()
+    });
+    cx.update(|cx| {
+        let trusted = TrustedWorktrees::try_get_global(cx).expect("fixture trust store");
+        trusted.update(cx, |trusted, cx| {
+            trusted.trust(
+                &worktrees,
+                [PathTrust::Worktree(worktree_id)].into_iter().collect(),
+                cx,
+            );
+        });
+    });
+    let languages = project.read_with(cx, |project, _| project.languages().clone());
+    languages.add(Arc::new(Language::new(
+        LanguageConfig {
+            name: "Kotlin".into(),
+            matcher: LanguageMatcher {
+                path_suffixes: vec!["kt".into()],
+                ..Default::default()
+            }
+            .into(),
+            ..Default::default()
+        },
+        None,
+    )));
+    languages.register_fake_lsp_adapter(
+        "Kotlin",
+        FakeLspAdapter {
+            name: "kotlin-lsp",
+            ..Default::default()
+        },
+    );
+    let mut statuses = languages.language_server_binary_statuses();
+    let _buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(&source, cx)
+        })
+        .await
+        .expect("open Kotlin fixture");
+    let failure = async {
+        while let Some((name, status)) = statuses.next().await {
+            if name == LanguageServerName::new_static("kotlin-lsp")
+                && let BinaryStatus::Failed { error } = status
+            {
+                return error;
+            }
+        }
+        panic!("Kotlin startup status stream ended");
+    };
+    let deadline = cx.background_executor.timer(Duration::from_secs(60));
+    futures::pin_mut!(failure);
+    let error = match futures::future::select(failure, deadline).await {
+        futures::future::Either::Left((error, _)) => error,
+        futures::future::Either::Right(_) => panic!("expired Kotlin startup status timed out"),
+    };
+    assert!(error.contains("this EAP build is time-limited"), "{error}");
+    assert!(error.contains("lsp.kotlin-lsp.binary.path"), "{error}");
+    assert_eq!(
+        kotlin_lsp_expiry(&error)
+            .flatten()
+            .map(|version| version.to_string())
+            .as_deref(),
+        Some("263.4702.0"),
+        "{error}"
+    );
+}
+
+#[cfg(feature = "jvm-tools")]
+#[gpui::test]
+async fn pinned_kotlin_definition_refreshes_only_the_current_edited_document(
+    cx: &mut TestAppContext,
+) {
+    use language::{Language, LanguageConfig, LanguageMatcher};
+
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/kotlin-definition"),
+        json!({"UseGreeting.kt": "fun useGreeting() = Greeting()\n", "Greeting.kt": "class Greeting\n"}),
+    )
+    .await;
+    let project = Project::test(fs, [path!("/kotlin-definition").as_ref()], cx).await;
+    let languages = project.read_with(cx, |project, _| project.languages().clone());
+    languages.add(Arc::new(Language::new(
+        LanguageConfig {
+            name: "Kotlin".into(),
+            matcher: LanguageMatcher {
+                path_suffixes: vec!["kt".into()],
+                ..Default::default()
+            }
+            .into(),
+            ..Default::default()
+        },
+        None,
+    )));
+    let capabilities = lsp::ServerCapabilities {
+        definition_provider: Some(lsp::OneOf::Left(true)),
+        semantic_tokens_provider: Some(
+            lsp::SemanticTokensServerCapabilities::SemanticTokensOptions(
+                lsp::SemanticTokensOptions {
+                    range: Some(true),
+                    legend: lsp::SemanticTokensLegend {
+                        token_types: Vec::new(),
+                        token_modifiers: Vec::new(),
+                    },
+                    work_done_progress_options: Default::default(),
+                    full: None,
+                },
+            ),
+        ),
+        ..Default::default()
+    };
+    let mut servers = languages.register_fake_lsp(
+        "Kotlin",
+        FakeLspAdapter {
+            name: "kotlin-language-server",
+            capabilities: capabilities.clone(),
+            initializer: Some(Box::new(move |server| {
+                let capabilities = capabilities.clone();
+                server.set_request_handler::<lsp::request::Initialize, _, _>(move |_, _| {
+                    let capabilities = capabilities.clone();
+                    async move {
+                        Ok(lsp::InitializeResult {
+                            capabilities,
+                            server_info: Some(lsp::ServerInfo {
+                                name: "Kotlin Language Server".into(),
+                                version: Some("1.3.13".into()),
+                            }),
+                        })
+                    }
+                });
+            })),
+            ..Default::default()
+        },
+    );
+    let (buffer, _handle) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/kotlin-definition/UseGreeting.kt"), cx)
+        })
+        .await
+        .expect("open Kotlin fixture");
+    let server = servers.next().await.expect("pinned Kotlin server");
+    cx.run_until_parked();
+    let messages = Arc::new(Mutex::new(Vec::new()));
+    let held_refresh = Arc::new(Mutex::new(
+        None::<futures::channel::oneshot::Receiver<bool>>,
+    ));
+    let _refresh_requests = server
+        .set_request_handler::<lsp::request::SemanticTokensRangeRequest, _, _>({
+            let messages = messages.clone();
+            let held_refresh = held_refresh.clone();
+            move |params, _| {
+                assert!(
+                    params
+                        .text_document
+                        .uri
+                        .as_str()
+                        .ends_with("/UseGreeting.kt"),
+                    "refresh should address the edited Kotlin document"
+                );
+                messages.lock().push("refresh");
+                let held_refresh = held_refresh.lock().take();
+                async move {
+                    if let Some(held_refresh) = held_refresh
+                        && !held_refresh.await?
+                    {
+                        return Ok(None);
+                    }
+                    Ok(Some(lsp::SemanticTokensRangeResult::Tokens(
+                        lsp::SemanticTokens {
+                            result_id: None,
+                            data: Vec::new(),
+                        },
+                    )))
+                }
+            }
+        });
+    let _definition_requests = server.set_request_handler::<lsp::request::GotoDefinition, _, _>({
+        let messages = messages.clone();
+        move |_, _| {
+            messages.lock().push("definition");
+            async move { Ok(None) }
+        }
+    });
+    let define = |cx: &mut TestAppContext| {
+        project.update(cx, |project, cx| project.definitions(&buffer, 21, cx))
+    };
+    define(cx).await.expect("unedited navigation");
+    assert_eq!(*messages.lock(), ["definition"]);
+
+    buffer.update(cx, |buffer, cx| buffer.edit([(0..0, " ")], None, cx));
+    define(cx).await.expect("edited navigation");
+    define(cx).await.expect("repeated navigation");
+    assert_eq!(
+        *messages.lock(),
+        ["definition", "refresh", "definition", "definition"]
+    );
+
+    buffer.update(cx, |buffer, cx| buffer.edit([(0..0, " ")], None, cx));
+    let (release, pending) = futures::channel::oneshot::channel();
+    *held_refresh.lock() = Some(pending);
+    let superseded = define(cx);
+    cx.run_until_parked();
+    assert_eq!(messages.lock().last(), Some(&"refresh"));
+    buffer.update(cx, |buffer, cx| buffer.edit([(0..0, " ")], None, cx));
+    release.send(true).expect("release superseded refresh");
+    assert!(
+        superseded
+            .await
+            .expect("superseded navigation")
+            .expect("response")
+            .is_empty()
+    );
+    assert_eq!(messages.lock().last(), Some(&"refresh"));
+
+    define(cx)
+        .await
+        .expect("current navigation after another edit");
+    assert_eq!(
+        *messages.lock(),
+        [
+            "definition",
+            "refresh",
+            "definition",
+            "definition",
+            "refresh",
+            "refresh",
+            "definition"
+        ]
+    );
+
+    buffer.update(cx, |buffer, cx| buffer.edit([(0..0, " ")], None, cx));
+    let (release, pending) = futures::channel::oneshot::channel();
+    *held_refresh.lock() = Some(pending);
+    let rejected = define(cx);
+    cx.run_until_parked();
+    release.send(false).expect("release failed refresh");
+    assert!(
+        rejected
+            .await
+            .expect("navigation with unconfirmed analysis")
+            .expect("response")
+            .is_empty()
+    );
+    assert_eq!(messages.lock().last(), Some(&"refresh"));
+    define(cx).await.expect("retry on the same edited version");
+    assert!(
+        messages
+            .lock()
+            .ends_with(&["refresh", "refresh", "definition"])
+    );
+}
+
+#[cfg(feature = "jvm-tools")]
+#[gpui::test]
+#[ignore = "requires the installed Kotlin grammar at GROOVY_KOTLIN_GRAMMAR"]
+async fn pinned_kotlin_fallback_keeps_symbol_highlights_at_class_boundaries(
+    cx: &mut TestAppContext,
+) {
+    use language::{LanguageConfig, LanguageMatcher, LoadedLanguage, PointUtf16};
+
+    init_test(cx);
+    let grammar = std::env::var_os("GROOVY_KOTLIN_GRAMMAR").expect("pinned Kotlin grammar path");
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/kotlin"),
+        json!({"Greeting.kt": "package evidence\n\nclass Greeting {\n    fun message(): String = \"ready\"\n}\n"}),
+    )
+    .await;
+    let project = Project::test(fs, [path!("/kotlin").as_ref()], cx).await;
+    let languages = project.read_with(cx, |project, _| project.languages().clone());
+    languages.register_wasm_grammars(vec![("kotlin".into(), grammar.into())]);
+    let config = LanguageConfig {
+        name: "Kotlin".into(),
+        grammar: Some("kotlin".into()),
+        matcher: LanguageMatcher {
+            path_suffixes: vec!["kt".into()],
+            ..Default::default()
+        }
+        .into(),
+        ..Default::default()
+    };
+    languages.register_language(
+        config.name.clone(),
+        config.grammar.clone(),
+        config.matcher.clone(),
+        false,
+        None,
+        Arc::new(move || {
+            Ok(LoadedLanguage {
+                config: config.clone(),
+                queries: Default::default(),
+                context_provider: None,
+                toolchain_provider: None,
+                manifest_name: None,
+            })
+        }),
+    );
+    let capabilities = lsp::ServerCapabilities {
+        document_highlight_provider: Some(lsp::OneOf::Left(true)),
+        ..Default::default()
+    };
+    let mut servers = languages.register_fake_lsp(
+        "Kotlin",
+        FakeLspAdapter {
+            name: "kotlin-language-server",
+            capabilities: capabilities.clone(),
+            initializer: Some(Box::new(move |server| {
+                let capabilities = capabilities.clone();
+                server.set_request_handler::<lsp::request::Initialize, _, _>(move |_, _| {
+                    let capabilities = capabilities.clone();
+                    async move {
+                        Ok(lsp::InitializeResult {
+                            capabilities,
+                            server_info: Some(lsp::ServerInfo {
+                                name: "Kotlin Language Server".into(),
+                                version: Some("1.3.13".into()),
+                            }),
+                        })
+                    }
+                });
+            })),
+            ..Default::default()
+        },
+    );
+    let (buffer, _handle) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/kotlin/Greeting.kt"), cx)
+        })
+        .await
+        .expect("open Kotlin fixture");
+    let server = servers.next().await.expect("Kotlin fallback server");
+    cx.run_until_parked();
+    assert!(
+        buffer.read_with(cx, |buffer, _| buffer
+            .snapshot()
+            .syntax_layer_at(0)
+            .is_some()),
+        "the pinned Kotlin grammar must parse the fixture"
+    );
+    let positions = Arc::new(Mutex::new(Vec::new()));
+    let _requests = server.set_request_handler::<lsp::request::DocumentHighlightRequest, _, _>({
+        let positions = positions.clone();
+        move |params, _| {
+            let positions = positions.clone();
+            async move {
+                let position = params.text_document_position_params.position;
+                positions.lock().push(position);
+                let range = if position == lsp::Position::new(2, 13) {
+                    lsp::Range::new(lsp::Position::new(2, 6), lsp::Position::new(2, 14))
+                } else if position == lsp::Position::new(3, 9) {
+                    lsp::Range::new(lsp::Position::new(3, 8), lsp::Position::new(3, 15))
+                } else {
+                    anyhow::bail!("unsupported fallback highlight position {position:?}");
+                };
+                Ok(Some(vec![lsp::DocumentHighlight {
+                    range,
+                    kind: Some(lsp::DocumentHighlightKind::READ),
+                }]))
+            }
+        }
+    });
+    for (requested, expected_highlights) in [
+        ((2, 14), 1),
+        ((2, 13), 1),
+        ((3, 9), 1),
+        ((2, 2), 0),
+        ((2, 5), 0),
+        ((2, 15), 0),
+        ((2, 16), 0),
+        ((3, 2), 0),
+        ((4, 0), 0),
+    ] {
+        let highlights = project
+            .update(cx, |project, cx| {
+                project.document_highlights(&buffer, PointUtf16::new(requested.0, requested.1), cx)
+            })
+            .await
+            .expect("document highlights");
+        assert_eq!(highlights.len(), expected_highlights, "{requested:?}");
+    }
+    assert_eq!(
+        *positions.lock(),
+        [
+            lsp::Position::new(2, 13),
+            lsp::Position::new(2, 13),
+            lsp::Position::new(3, 9),
+        ]
+    );
+}
+
 #[gpui::test]
 async fn lsp_response_ranges_are_normalized_before_anchoring(cx: &mut TestAppContext) {
     use language::{PointUtf16, ToPointUtf16 as _};
@@ -617,18 +1074,12 @@ async fn jdtls_saved_import_controls_follow_shared_startup_restart_and_configura
     )
     .await;
     cx.run_until_parked();
-    let configuration = maven_controlled
-        .try_receive_notification::<lsp::notification::DidChangeConfiguration>()
-        .await
-        .expect("dynamic settings publish configuration on the current server")
-        .settings;
-    assert_eq!(
-        configuration.pointer("/java/import/maven/enabled"),
-        Some(&json!(false))
-    );
-    assert_eq!(
-        configuration.pointer("/java/import/gradle/enabled"),
-        Some(&json!(true))
+    assert!(
+        maven_controlled
+            .try_receive_notification::<lsp::notification::DidChangeConfiguration>()
+            .now_or_never()
+            .is_none(),
+        "the fake adapter's effective configuration is unchanged"
     );
     assert_eq!(initialized_options.lock().len(), 1);
     assert!(
@@ -678,7 +1129,11 @@ async fn jdtls_saved_import_controls_follow_shared_startup_restart_and_configura
             .zip([(false, true), (true, false), (true, true)])
     {
         let options = options.as_ref().expect("initialization options");
-        assert!(options.get("projectConfigurations").is_none());
+        if maven && gradle {
+            assert!(options.get("projectConfigurations").is_none());
+        } else {
+            assert_eq!(options.get("projectConfigurations"), Some(&json!([])));
+        }
         assert_eq!(options["bundles"], json!(["fixture-bundle"]));
         assert_eq!(
             options.pointer("/settings/java/import/maven/enabled"),
@@ -2745,6 +3200,138 @@ async fn kotlin_early_import_success_refreshes_after_server_registration(cx: &mu
 
 #[cfg(feature = "jvm-tools")]
 #[gpui::test]
+async fn kotlin_fallback_reports_compiler_and_heap_failures(cx: &mut TestAppContext) {
+    use language::{Language, LanguageConfig, LanguageMatcher};
+    use rpc::proto;
+
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/kotlin-memory"),
+        json!({ "Main.kt": "fun main() {}" }),
+    )
+    .await;
+    let project = Project::test(fs, [path!("/kotlin-memory").as_ref()], cx).await;
+    let languages = project.read_with(cx, |project, _| project.languages().clone());
+    languages.add(Arc::new(Language::new(
+        LanguageConfig {
+            name: "Kotlin".into(),
+            matcher: LanguageMatcher {
+                path_suffixes: vec!["kt".into()],
+                ..Default::default()
+            }
+            .into(),
+            ..Default::default()
+        },
+        None,
+    )));
+    let mut fake_servers = languages.register_fake_lsp(
+        "Kotlin",
+        FakeLspAdapter {
+            name: "kotlin-language-server",
+            ..Default::default()
+        },
+    );
+    let (_buffer, _handle) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/kotlin-memory/Main.kt"), cx)
+        })
+        .await
+        .expect("open Kotlin source");
+    let mut server = fake_servers.next().await.expect("Kotlin fallback");
+    let server_id = server.server.server_id();
+    let lsp_store = project.read_with(cx, |project, _| project.lsp_store());
+    let health_events = Arc::new(Mutex::new(Vec::new()));
+    cx.update({
+        let health_events = health_events.clone();
+        |cx| {
+            cx.subscribe(&lsp_store, move |_, event, _| {
+                if let LspStoreEvent::LanguageServerUpdate {
+                    language_server_id,
+                    message: proto::update_language_server::Variant::StatusUpdate(update),
+                    ..
+                } = event
+                    && *language_server_id == server_id
+                    && let Some(proto::status_update::Status::Health(health)) = &update.status
+                {
+                    health_events
+                        .lock()
+                        .push((*health, update.message.clone().unwrap_or_default()));
+                }
+            })
+            .detach();
+        }
+    });
+
+    let opened = server
+        .receive_notification::<lsp::notification::DidOpenTextDocument>()
+        .await;
+    assert_eq!(
+        opened.text_document.uri,
+        Uri::from_file_path(path!("/kotlin-memory/Main.kt")).expect("Kotlin fixture URI")
+    );
+
+    server
+        .write_stderr("Indexing fixture java.lang.OutOfMemoryError.kt\n")
+        .await
+        .expect("send an unrelated stderr line");
+    cx.run_until_parked();
+    assert!(health_events.lock().is_empty());
+
+    let compiler_error = "async2    Internal error: java.lang.NullPointerException: null cannot be cast to non-null type V of org.jetbrains.kotlin.util.slicedMap.OpenAddressLinearProbingHashTable";
+    for message in [
+        "async2    Internal error: java.lang.NullPointerException: /private/host/path",
+        "\tat org.jetbrains.kotlin.util.slicedMap.OpenAddressLinearProbingHashTable.forEach(OpenAddressLinearProbingHashTable.kt:123)",
+        compiler_error,
+        "Caused by: java.lang.NullPointerException: null cannot be cast to non-null type V of org.jetbrains.kotlin.util.slicedMap.OpenAddressLinearProbingHashTable",
+    ] {
+        server.notify::<lsp::notification::LogMessage>(lsp::LogMessageParams {
+            typ: lsp::MessageType::ERROR,
+            message: message.into(),
+        });
+    }
+    cx.run_until_parked();
+    let compiler_health = (
+        proto::ServerHealth::Error as i32,
+        "Kotlin fallback analysis failed. Restart the server for this project, view its logs, or select another Kotlin server.".to_string(),
+    );
+    assert_eq!(
+        &*health_events.lock(),
+        std::slice::from_ref(&compiler_health)
+    );
+
+    server
+        .write_stderr(
+            "Exception: java.lang.OutOfMemoryError thrown from the UncaughtExceptionHandler in thread \"async2\" at /private/host/path\n\
+             Exception in thread \"client\" java.lang.OutOfMemoryError: Java heap space at /private/host/path\n",
+        )
+        .await
+        .expect("send fallback memory errors on stderr");
+    cx.run_until_parked();
+    server.notify::<lsp::notification::LogMessage>(lsp::LogMessageParams {
+        typ: lsp::MessageType::ERROR,
+        message: "KotlinFrontEndException at /private/host/path".into(),
+    });
+    server.notify::<lsp::notification::LogMessage>(lsp::LogMessageParams {
+        typ: lsp::MessageType::ERROR,
+        message: compiler_error.into(),
+    });
+    cx.run_until_parked();
+
+    assert_eq!(
+        *health_events.lock(),
+        [
+            compiler_health,
+            (
+                proto::ServerHealth::Error as i32,
+                "Kotlin fallback ran out of memory. Review its JVM memory settings on the project host, then restart it or select another Kotlin server.".to_string(),
+            ),
+        ]
+    );
+}
+
+#[cfg(feature = "jvm-tools")]
+#[gpui::test]
 async fn jdtls_import_failure_logs_reach_shared_health_without_host_paths(cx: &mut TestAppContext) {
     use language::{Language, LanguageConfig, LanguageMatcher};
     use rpc::proto;
@@ -2795,7 +3382,7 @@ async fn jdtls_import_failure_logs_reach_shared_health_without_host_paths(cx: &m
         })
         .await
         .expect("open Java source");
-    let fake_server = fake_servers.next().await.expect("JDTLS provider");
+    let mut fake_server = fake_servers.next().await.expect("JDTLS provider");
     let lsp_store = project.read_with(cx, |project, _| project.lsp_store());
     let health_events = Arc::new(Mutex::new(Vec::<(i32, String)>::new()));
     let server_logs = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -2822,6 +3409,15 @@ async fn jdtls_import_failure_logs_reach_shared_health_without_host_paths(cx: &m
             .detach();
         }
     });
+
+    // The fake handle is published before the client installs its LSP handlers.
+    let opened = fake_server
+        .receive_notification::<lsp::notification::DidOpenTextDocument>()
+        .await;
+    assert_eq!(
+        opened.text_document.uri,
+        Uri::from_file_path(path!("/jdtls-offline/Main.java")).expect("Java fixture URI")
+    );
 
     fake_server.notify::<JdtlsLog>(json!({
         "type": 1,

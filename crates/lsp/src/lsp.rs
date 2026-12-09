@@ -34,7 +34,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Weak,
-        atomic::{AtomicI32, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicI32, Ordering::SeqCst},
     },
     task::Poll,
     time::{Duration, Instant},
@@ -56,6 +56,7 @@ pub const DEFAULT_LSP_REQUEST_TIMEOUT: Duration =
 
 /// The shutdown timeout for LSP servers (including Prettier/Copilot).
 const SERVER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+const SERVER_EXIT_GRACE_PERIOD: Duration = Duration::from_secs(1);
 
 pub fn workspace_folder_for_uri(uri: Uri) -> WorkspaceFolder {
     let name = uri
@@ -139,6 +140,7 @@ pub struct LanguageServer {
     #[allow(clippy::type_complexity)]
     io_tasks: Mutex<Option<(Task<Option<()>>, Task<Option<()>>)>>,
     output_done_rx: Mutex<Option<barrier::Receiver>>,
+    shutdown_acknowledged: Arc<AtomicBool>,
     server: Arc<Mutex<Option<Child>>>,
     workspace_folders: Option<Arc<Mutex<BTreeSet<Uri>>>>,
     root_uri: Uri,
@@ -525,6 +527,7 @@ impl LanguageServer {
             Arc::new(Mutex::new(Some(HashMap::<_, ResponseHandler>::default())));
         let pending_respond_tasks = PendingRespondTasks::default();
         let io_handlers = Arc::new(Mutex::new(HashMap::default()));
+        let shutdown_acknowledged = Arc::new(AtomicBool::new(false));
 
         let stdout_input_task = cx.spawn({
             let unhandled_notification_wrapper = {
@@ -555,14 +558,21 @@ impl LanguageServer {
             let response_handlers = response_handlers.clone();
             let io_handlers = io_handlers.clone();
             let pending_respond_tasks = pending_respond_tasks.clone();
+            let shutdown_acknowledged = shutdown_acknowledged.clone();
             async move |cx| {
-                Self::handle_incoming_messages(
+                let input_handler = input_handler::LspStdoutHandler::new(
                     stdout,
+                    response_handlers.clone(),
+                    io_handlers,
+                    shutdown_acknowledged,
+                    cx.background_executor().clone(),
+                );
+                Self::handle_incoming_messages(
+                    input_handler,
                     unhandled_notification_wrapper,
                     notification_handlers,
                     response_handlers,
                     pending_respond_tasks,
-                    io_handlers,
                     cx,
                 )
                 .log_err()
@@ -622,6 +632,7 @@ impl LanguageServer {
             executor: cx.background_executor().clone(),
             io_tasks: Mutex::new(Some((input_task, output_task))),
             output_done_rx: Mutex::new(Some(output_done_rx)),
+            shutdown_acknowledged,
             server: Arc::new(Mutex::new(server)),
             workspace_folders,
             root_uri,
@@ -633,32 +644,20 @@ impl LanguageServer {
         self.code_action_kinds.clone()
     }
 
-    async fn handle_incoming_messages<Stdout>(
-        stdout: Stdout,
+    async fn handle_incoming_messages(
+        mut input_handler: input_handler::LspStdoutHandler,
         on_unhandled_notification: impl AsyncFn(NotificationOrRequest) + 'static + Send,
         notification_handlers: Arc<Mutex<HashMap<&'static str, NotificationHandler>>>,
         response_handlers: Arc<Mutex<Option<HashMap<RequestId, ResponseHandler>>>>,
         pending_respond_tasks: PendingRespondTasks,
-        io_handlers: Arc<Mutex<HashMap<i32, IoHandler>>>,
         cx: &mut AsyncApp,
-    ) -> anyhow::Result<()>
-    where
-        Stdout: AsyncRead + Unpin + Send + 'static,
-    {
-        let stdout = BufReader::new(stdout);
+    ) -> anyhow::Result<()> {
         let _clear_response_handlers = gpui_util::defer({
             let response_handlers = response_handlers.clone();
             move || {
                 response_handlers.lock().take();
             }
         });
-        let mut input_handler = input_handler::LspStdoutHandler::new(
-            stdout,
-            response_handlers,
-            io_handlers,
-            cx.background_executor().clone(),
-        );
-
         while let Some(msg) = input_handler.incoming_messages.next().await {
             if msg.method == <notification::Cancel as notification::Notification>::METHOD {
                 if let Some(params) = msg.params {
@@ -770,6 +769,8 @@ impl LanguageServer {
             stdin.write_all(message.as_bytes()).await?;
             stdin.flush().await?;
         }
+        // Some servers wait for EOF after receiving `exit`.
+        drop(stdin);
         drop(output_done_tx);
         Ok(())
     }
@@ -1114,6 +1115,7 @@ impl LanguageServer {
         let next_id = AtomicI32::new(self.next_id.load(SeqCst));
         let outbound_tx = self.outbound_tx.clone();
         let executor = self.executor.clone();
+        let shutdown_acknowledged = self.shutdown_acknowledged.clone();
         let mut output_done = self.output_done_rx.lock().take().unwrap();
         let shutdown_request = Self::request_internal::<request::Shutdown>(
             &next_id,
@@ -1131,38 +1133,57 @@ impl LanguageServer {
         Some(async move {
             log::debug!("language server shutdown started");
 
-            select! {
+            let acknowledged = select! {
                 request_result = shutdown_request.fuse() => {
                     match request_result {
                         ConnectionResult::Timeout => {
                             log::warn!("timeout waiting for language server {name} (id {server_id}) to shutdown");
+                            false
                         },
                         ConnectionResult::ConnectionReset => {
                             log::warn!("language server {name} (id {server_id}) closed the shutdown request connection");
+                            false
                         },
                         ConnectionResult::Result(Err(e)) => {
                             log::error!("Shutdown request failure, server {name} (id {server_id}): {e:#}");
+                            false
                         },
-                        ConnectionResult::Result(Ok(())) => {}
+                        ConnectionResult::Result(Ok(())) => true
                     }
                 }
 
                 _ = timer => {
                     log::info!("timeout waiting for language server {name} (id {server_id}) to shutdown");
+                    false
                 },
-            }
+            };
 
+            shutdown_acknowledged.store(acknowledged, SeqCst);
             response_handlers.lock().take();
             Self::notify_internal::<notification::Exit>(&outbound_tx, ()).log_err();
             outbound_tx.close();
             // A server that has stopped reading can also stall the final flush.
-            select! {
-                _ = output_done.recv().fuse() => {}
+            let drained = select! {
+                _ = output_done.recv().fuse() => true,
                 _ = executor.timer(SERVER_SHUTDOWN_TIMEOUT).fuse() => {
                     log::warn!("timeout flushing language server {name} (id {server_id}) output");
+                    false
+                }
+            };
+            let child = server.lock().take();
+            if let Some(mut child) = child
+                && acknowledged
+                && drained
+            {
+                select! {
+                    status = child.status().fuse() => {
+                        status.log_err();
+                    }
+                    _ = executor.timer(SERVER_EXIT_GRACE_PERIOD).fuse() => {
+                        log::warn!("language server {name} (id {server_id}) did not exit after shutdown");
+                    }
                 }
             }
-            server.lock().take().map(|mut child| child.kill());
             drop(tasks);
             log::debug!("language server shutdown finished");
             Some(())
@@ -1839,6 +1860,7 @@ pub struct FakeLanguageServer {
     pub binary: LanguageServerBinary,
     pub server: Arc<LanguageServer>,
     notifications_rx: async_channel::Receiver<(String, String)>,
+    stderr: Arc<futures::lock::Mutex<async_pipe::PipeWriter>>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1853,6 +1875,7 @@ impl FakeLanguageServer {
     ) -> (LanguageServer, FakeLanguageServer) {
         let (stdin_writer, stdin_reader) = async_pipe::pipe();
         let (stdout_writer, stdout_reader) = async_pipe::pipe();
+        let (stderr_writer, stderr_reader) = async_pipe::pipe();
         let (notifications_tx, notifications_rx) = async_channel::unbounded();
 
         let server_name = LanguageServerName(name.clone().into());
@@ -1864,7 +1887,7 @@ impl FakeLanguageServer {
             server_name.clone(),
             stdin_writer,
             stdout_reader,
-            None::<async_pipe::PipeReader>,
+            Some(stderr_reader),
             Arc::new(Mutex::new(None)),
             None,
             None,
@@ -1905,6 +1928,7 @@ impl FakeLanguageServer {
                 server
             }),
             notifications_rx,
+            stderr: Arc::new(futures::lock::Mutex::new(stderr_writer)),
         };
         fake.set_request_handler::<request::Initialize, _, _>({
             let capabilities = capabilities;
@@ -1927,6 +1951,10 @@ impl FakeLanguageServer {
 
         (server, fake)
     }
+    pub async fn write_stderr(&self, output: &str) -> std::io::Result<()> {
+        self.stderr.lock().await.write_all(output.as_bytes()).await
+    }
+
     #[cfg(target_os = "windows")]
     fn root_path() -> Uri {
         Uri::from_file_path("C:/").unwrap()
@@ -2204,6 +2232,62 @@ mod tests {
 
         cx.executor().advance_clock(SERVER_SHUTDOWN_TIMEOUT);
         assert_eq!(futures::poll!(shutdown.as_mut()), Poll::Ready(Some(())));
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn test_shutdown_waits_for_server_cleanup_after_stdin_eof(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let fixture = util::test::TempTree::new(json!({}));
+        let marker = fixture.path().join("closed");
+        let server = LanguageServer::new(
+            Arc::new(Mutex::new(None)),
+            LanguageServerId(0),
+            "stdin-eof-test".into(),
+            LanguageServerBinary {
+                path: "/bin/sh".into(),
+                arguments: vec![
+                    "-c".into(),
+                    r#"
+                        set -eu
+                        read_frame() {
+                            IFS= read -r header
+                            IFS= read -r separator
+                            length="${header#Content-Length: }"
+                            /bin/dd bs=1 count="${length%?}" 2>/dev/null
+                        }
+                        case "$(read_frame)" in
+                            *'"method":"shutdown"'*) ;;
+                            *) exit 1 ;;
+                        esac
+                        reply='{"jsonrpc":"2.0","id":0,"result":null}'
+                        printf 'Content-Length: %s\r\n\r\n%s' "${#reply}" "$reply"
+                        case "$(read_frame)" in
+                            *'"method":"exit"'*) ;;
+                            *) exit 1 ;;
+                        esac
+                        /bin/cat >/dev/null
+                        /bin/sleep 0.05
+                        printf 'finished' > "$1"
+                    "#
+                    .into(),
+                    "stdin-eof-test".into(),
+                    marker.as_os_str().to_owned(),
+                ],
+                env: None,
+            },
+            fixture.path(),
+            None,
+            None,
+            &mut cx.to_async(),
+        )
+        .expect("start a server that exits after stdin closes");
+
+        assert_eq!(server.shutdown().expect("shutdown starts").await, Some(()));
+        assert_eq!(
+            std::fs::read_to_string(marker).expect("server finished cleanup after EOF"),
+            "finished",
+        );
     }
 
     #[gpui::test]

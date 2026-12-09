@@ -991,6 +991,8 @@ fn project_png_canonical_removal_rejects_versions_sources_and_catalog_before_mov
         assert!(matches!(
             fixture.committer.prepare_removal(
                 identity,
+                u64::try_from(before.len())?,
+                None,
                 &fixture.authorization,
                 &CancellationToken::default()
             ),
@@ -1023,6 +1025,8 @@ fn project_png_canonical_removal_rejects_versions_sources_and_catalog_before_mov
     let ordinary = publish(&mut fixture, encoded_png(0.75)?)?;
     let removal = fixture.committer.prepare_removal(
         &ordinary.operation().identity,
+        ordinary.operation().byte_size,
+        Some(&ordinary.operation().sha256),
         &fixture.authorization,
         &CancellationToken::default(),
     )?;

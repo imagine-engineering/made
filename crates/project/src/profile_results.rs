@@ -59,6 +59,24 @@ pub enum ProfileHost {
     Windows,
 }
 
+impl ProfileHost {
+    pub fn local_import_host() -> Option<Self> {
+        match std::env::consts::OS {
+            "macos" => Some(Self::MacOs),
+            "linux" => Some(Self::Linux),
+            _ => None,
+        }
+    }
+
+    fn code_id_length(self) -> Option<usize> {
+        match self {
+            Self::MacOs => Some(32),
+            Self::Linux => Some(40),
+            Self::Windows => None,
+        }
+    }
+}
+
 fn array(value: &Value) -> Result<&Vec<Value>> {
     value.as_array().context("Profile column is not an array")
 }
@@ -308,6 +326,16 @@ impl TaskHelperIdentity {
     }
     pub(crate) fn fingerprint(&self) -> [u8; 32] {
         self.fingerprint
+    }
+
+    #[cfg(feature = "rust-coverage")]
+    pub(crate) fn retained_file(&self) -> Result<std::fs::File> {
+        let retained = self
+            .retained_file
+            .as_ref()
+            .context("Coverage Task helper has no retained executable")?;
+        retained.revalidate()?;
+        Ok(retained.file.try_clone()?)
     }
 }
 
@@ -618,8 +646,8 @@ pub async fn load_samply_profile_with_byte_limit(
     #[cfg(any(test, feature = "test-support"))]
     SAMPLY_PROFILE_LOAD_CALLS.fetch_add(1, Ordering::Relaxed);
     ensure!(
-        host == ProfileHost::MacOs,
-        "Native profiling requires a macOS host"
+        host.code_id_length().is_some(),
+        "Native profile import requires a macOS or Linux host"
     );
     cancelled(cancel)?;
     let profile = inputs[0]
@@ -710,10 +738,9 @@ pub fn parse_samply_profile(
     cancel: &AtomicBool,
     mut source: impl FnMut(&str, u32) -> Option<ProjectPath>,
 ) -> Result<ProfileResults> {
-    ensure!(
-        host == ProfileHost::MacOs,
-        "Native profiling is supported only on macOS"
-    );
+    let code_id_length = host
+        .code_id_length()
+        .context("Native profile import requires a macOS or Linux host")?;
     ensure!(
         profile.len() <= MAX_PROFILE_BYTES && symbols.len() <= MAX_SYMBOL_BYTES,
         "Profile input exceeds the byte limit"
@@ -769,11 +796,11 @@ pub fn parse_samply_profile(
         );
         let debug_id = identity(text(field(library, "debug_id")?)?);
         ensure!(
-            key.len() == 32
+            key.len() == code_id_length
                 && debug_id.len() == 32
                 && key.chars().all(|c| c.is_ascii_hexdigit())
                 && debug_id.chars().all(|c| c.is_ascii_hexdigit()),
-            "Unsupported macOS library identity"
+            "Unsupported profile library identity"
         );
         ensure!(
             libraries.iter().any(|profile_library| {
@@ -937,11 +964,16 @@ pub fn parse_samply_profile(
             let function = integer(function)?;
             let fallback = string_at(strings, at(names, function)?)?;
             let resource = at(function_resources, function)?;
-            let address = integer(at(addresses, index)?)?;
+            let address = at(addresses, index)?;
             let mut library_identity = None;
             let resolved = if resource.as_i64().is_some_and(|value| value < 0) {
+                // Samply emits both sentinels for frames without a library address.
+                if (resource.as_i64(), address.as_i64()) != (Some(-1), Some(-1)) {
+                    integer(address)?;
+                }
                 None
             } else {
+                let address = integer(address)?;
                 let library = at(resource_libraries, integer(resource)?)?;
                 if library.is_null() {
                     None
@@ -949,11 +981,16 @@ pub fn parse_samply_profile(
                     let library_index = integer(library)?;
                     library_identity = Some(library_index);
                     let library = at(libraries, library_index)?;
-                    let key = identity(text(field(library, "codeId")?)?);
-                    symbol_maps
-                        .get(&key)
-                        .and_then(|symbols| symbols.get(&address))
-                        .cloned()
+                    let code_id = field(library, "codeId")?;
+                    if code_id.is_null() {
+                        None
+                    } else {
+                        let key = identity(text(code_id)?);
+                        symbol_maps
+                            .get(&key)
+                            .and_then(|symbols| symbols.get(&address))
+                            .cloned()
+                    }
                 }
             };
             let frame = resolved.unwrap_or_else(|| ProfileFrame {
@@ -1144,10 +1181,6 @@ mod tests {
         cancel: &AtomicBool,
         resolve_source: impl FnMut(&Path, u32) -> Option<ProjectPath>,
     ) -> Result<ProfileResults> {
-        ensure!(
-            host == ProfileHost::MacOs,
-            "Native profiling requires a macOS host"
-        );
         let mut inputs = Vec::new();
         for (path, error) in paths.into_iter().zip([
             "Cannot open the selected profile file",
@@ -1530,13 +1563,19 @@ mod tests {
             root_inode: 0,
             file_inode: 0,
         };
-        for host in [ProfileHost::Linux, ProfileHost::Windows] {
-            let error =
-                load_samply_profile(fs.as_ref(), [&missing_input; 2], host, &cancel, |_, _| None)
-                    .await
-                    .expect_err("unsupported authoritative host");
-            assert_eq!(error.to_string(), "Native profiling requires a macOS host");
-        }
+        let error = load_samply_profile(
+            fs.as_ref(),
+            [&missing_input; 2],
+            ProfileHost::Windows,
+            &cancel,
+            |_, _| None,
+        )
+        .await
+        .expect_err("unsupported authoritative host");
+        assert_eq!(
+            error.to_string(),
+            "Native profile import requires a macOS or Linux host"
+        );
         let error = load_test_samply_profile(
             fs.as_ref(),
             [Path::new("/secret/missing"); 2],
@@ -1742,6 +1781,133 @@ mod tests {
             )
             .expect("repeat parse")
         );
+    }
+
+    #[test]
+    fn profile_results_linux_elf_requires_the_matching_symbol_library() {
+        let mut profile: Value = serde_json::from_slice(PROFILE).expect("profile fixture");
+        let mut symbols: Value = serde_json::from_slice(SYMBOLS).expect("symbols fixture");
+        for (libraries, field) in [
+            (&mut profile["libs"], "codeId"),
+            (&mut symbols["data"], "code_id"),
+        ] {
+            for library in libraries.as_array_mut().expect("libraries") {
+                let code_id = library[field].as_str().expect("fixture code ID");
+                library[field] = Value::from(format!("{}12345678", identity(code_id)));
+            }
+        }
+        let profile = serde_json::to_vec(&profile).expect("serialized profile");
+        let cancel = AtomicBool::new(false);
+        let parse = |symbols: &Value, host| {
+            parse_samply_profile(
+                &profile,
+                &serde_json::to_vec(symbols).expect("serialized symbols"),
+                host,
+                &cancel,
+                |_, _| None,
+            )
+        };
+        let result = parse(&symbols, ProfileHost::Linux).expect("matching ELF sidecar");
+        assert_eq!(result.total_samples, 30);
+        assert!(
+            result
+                .frames
+                .iter()
+                .any(|frame| frame.label == "workload::leaf" && frame.resolved)
+        );
+        assert!(result.frames.iter().all(|frame| frame.source.is_none()));
+
+        assert_eq!(
+            parse(&symbols, ProfileHost::MacOs)
+                .expect_err("an ELF build ID does not match the macOS format")
+                .to_string(),
+            "Unsupported profile library identity",
+        );
+        for (field, replacement) in [
+            ("code_id", "0".repeat(40)),
+            ("debug_id", "0".repeat(32)),
+            ("debug_name", "other-module".to_owned()),
+        ] {
+            let mut mismatched_symbols = symbols.clone();
+            mismatched_symbols["data"][0][field] = replacement.into();
+            assert_eq!(
+                parse(&mismatched_symbols, ProfileHost::Linux)
+                    .expect_err("an ELF sidecar must match every identity field")
+                    .to_string(),
+                "Symbol library identity does not match the profile",
+            );
+        }
+    }
+
+    #[test]
+    fn profile_results_preserves_frames_without_a_library_address() {
+        let mut profile: Value = serde_json::from_slice(PROFILE).expect("profile fixture");
+        profile["threads"][0]["stringArray"][1] = "0x12345678".into();
+        let parse = |address: i64, resource: i64| {
+            let mut profile = profile.clone();
+            let thread = &mut profile["threads"][0];
+            thread["frameTable"]["address"][0] = address.into();
+            thread["funcTable"]["resource"][0] = resource.into();
+            parse_samply_profile(
+                &serde_json::to_vec(&profile).expect("serialized profile"),
+                SYMBOLS,
+                ProfileHost::MacOs,
+                &AtomicBool::new(false),
+                |_, _| None,
+            )
+        };
+        let result = parse(-1, -1).expect("addressless Samply frame");
+        assert_eq!(result.total_samples, 30);
+        assert_eq!(result.unresolved_frames, 1);
+        let root = &result.nodes[result.roots[0]];
+        assert_eq!(root.inclusive_samples, 30);
+        let unresolved = &result.frames[root.frame];
+        assert_eq!(unresolved.label, "0x12345678");
+        assert!(!unresolved.resolved);
+        assert!(unresolved.source.is_none());
+        assert!(
+            result
+                .frames
+                .iter()
+                .any(|frame| frame.label == "workload::leaf" && frame.resolved)
+        );
+
+        for (address, resource) in [(-2, -1), (-1, 0), (-1, -2)] {
+            assert!(parse(address, resource).is_err());
+        }
+    }
+
+    #[test]
+    fn profile_results_preserves_frames_from_a_library_without_a_code_id() {
+        let mut profile: Value = serde_json::from_slice(PROFILE).expect("profile fixture");
+        let mut symbols: Value = serde_json::from_slice(SYMBOLS).expect("symbols fixture");
+        let code_id = profile["libs"][0]["codeId"].take();
+        symbols["data"]
+            .as_array_mut()
+            .expect("symbol libraries")
+            .retain(|library| library["code_id"] != code_id);
+        let parse = |profile: &Value, symbols: &Value| {
+            parse_samply_profile(
+                &serde_json::to_vec(profile).expect("serialized profile"),
+                &serde_json::to_vec(symbols).expect("serialized symbols"),
+                ProfileHost::MacOs,
+                &AtomicBool::new(false),
+                |_, _| None,
+            )
+        };
+        let result = parse(&profile, &symbols).expect("unidentified sampled library");
+        assert_eq!(result.total_samples, 30);
+        assert_eq!(result.unresolved_frames, 1);
+        assert!(
+            result
+                .frames
+                .iter()
+                .any(|frame| frame.label == "workload::leaf" && frame.resolved)
+        );
+        let original_symbols = serde_json::from_slice(SYMBOLS).expect("symbols fixture");
+        assert!(parse(&profile, &original_symbols).is_err());
+        profile["libs"][0]["codeId"] = 0.into();
+        assert!(parse(&profile, &symbols).is_err());
     }
 
     #[test]

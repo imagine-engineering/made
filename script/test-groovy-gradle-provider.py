@@ -160,7 +160,7 @@ public final class EnumDeclarationProbe {
 }
 """.replace("AT_LIMIT", ",".join(f"V{index}" for index in range(128)))
        .replace("OVER_LIMIT", ",".join(f"V{index}" for index in range(129))))
-    commands = [[str(arguments.java_home.resolve() / "bin/javac"), "--release", "17", "-Xlint:all", "-Werror",
+    commands = [[str(arguments.java_home.resolve() / "bin/javac"), "--release", "17", "-Xlint:all", "-Werror", "-proc:none",
                  "-classpath", classpath, "-d", str(evidence), str(source)],
                 [str(arguments.java_home.resolve() / "bin/java"), "-Xmx256m", "-classpath", str(evidence) + os.pathsep + classpath,
                  "EnumDeclarationProbe"]]
@@ -315,7 +315,7 @@ public final class GeneratedSourceDeclarationProbe {
     }
 }
 """)
-    subprocess.run([str(arguments.java_home.resolve() / "bin/javac"), "--release", "17", "-Xlint:all", "-Werror",
+    subprocess.run([str(arguments.java_home.resolve() / "bin/javac"), "--release", "17", "-Xlint:all", "-Werror", "-proc:none",
                     "-classpath", classpath, "-d", str(evidence), str(source)], check=True)
     checks = []
     identities = []
@@ -1236,11 +1236,11 @@ def probe_import_selection(arguments):
                 raise RuntimeError("Cannot load existing unlink qualification fixture")
             qualifiers = importlib.util.module_from_spec(specification)
             specification.loader.exec_module(qualifiers)
-            if arguments.guarded_unlink_only or arguments.closed_modules_only:
+            if arguments.guarded_unlink_only or arguments.closed_modules_only or arguments.cached_topology_only:
                 if arguments.fresh_closed_modules_only:
                     fixture_bundle, fixture_source = fresh_gradle_fixture_bundle(arguments, directory, qualifiers)
                 else:
-                    fixture_bundle, fixture_source = qualifiers.unlink_fixture_bundle(arguments, directory, workspace_states=arguments.closed_modules_only, ownership_modes=arguments.provider_module_states_only)
+                    fixture_bundle, fixture_source = qualifiers.unlink_fixture_bundle(arguments, directory, workspace_states=arguments.closed_modules_only, ownership_modes=arguments.provider_module_states_only, cached_topology_mode=arguments.cached_topology_only)
                 receipt["testOnlyFixtureSha256"] = hashlib.sha256(fixture_bundle.read_bytes()).hexdigest()
                 receipt["testOnlyFixtureSourceSha256"] = hashlib.sha256(fixture_source.read_bytes()).hexdigest()
                 shutil.copy2(fixture_source, evidence / fixture_source.name)
@@ -1393,6 +1393,8 @@ tasks.named('jar') {
             for module in [primary, unrelated, primary / "included", primary / "application", primary / "library"]:
                 with (module / "build.gradle").open("a") as build:
                     build.write("\ntasks.register('unrequestedCompositeDefault') { doLast { file('unrequested-composite-default.marker').text = 'ran' } }\ndefaultTasks 'unrequestedCompositeDefault'\n")
+                    if arguments.cached_topology_only:
+                        build.write("file('cached-topology-configuration.marker').append('configured\\n')\n")
         originals = {path.relative_to(root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
                      for path in root.rglob("*") if path.is_file()}
         receipt["fixture_sha256"] = originals
@@ -1562,6 +1564,204 @@ tasks.named('jar') {
                 stage + ": complete independent v1 namespace with Java/non-Java and unrelated ownership",
                 stage + ": current cached identities and resource metadata unchanged before/after model; no default task",
             ])
+
+        def cached_composite_topology(client, journey, stage, require_warm=True, held=None):
+            from urllib.parse import unquote, urlparse
+
+            def metadata():
+                # Buildship rewrites its own .settings/org.eclipse.buildship.core.prefs
+                # whenever a build runs, recording the last offline invocation. That file is
+                # SDK-owned bookkeeping, not fixture-owned metadata, so byte stability is
+                # asserted separately through buildship_prefs_contract().
+                return {path: hashlib.sha256(path.read_bytes()).hexdigest()
+                        for path in root.rglob("*") if path.is_file()
+                        and path.name != "org.eclipse.buildship.core.prefs"
+                        and (path.name in {".project", ".classpath"} or ".settings" in path.parts)}
+
+            def buildship_prefs_contract():
+                contract = {}
+                for path in sorted(root.rglob("org.eclipse.buildship.core.prefs")):
+                    settings = {}
+                    for line in path.read_text(errors="replace").splitlines():
+                        if "=" in line:
+                            key, value = line.split("=", 1)
+                            settings[key] = value
+                    contract[str(path.relative_to(root))] = {
+                        "auto.sync": settings.get("auto.sync"),
+                        "connection.project.dir": settings.get("connection.project.dir"),
+                    }
+                return contract
+
+            membership_before = qualifiers.imported_resource_membership(client, root)
+            metadata_before = metadata()
+            prefs_before = buildship_prefs_contract()
+            markers = sorted(root.rglob("cached-topology-configuration.marker"))
+            marker_contents = {path: path.read_bytes() for path in markers}
+            request = {
+                "command": "groovy.fixture.unlink.cachedGradleTopology",
+                "arguments": [{"rootUri": primary.as_uri(), "childUri": (primary / "application").as_uri()}],
+            }
+            if held is not None:
+                request["arguments"][0]["hold"] = True
+                gate = root.parent
+                started, release, finished = (gate / ("cached-topology-" + event) for event in
+                                               ["started", "release", "finished"])
+                request_id = client.next_id
+                client.next_id += 1
+                client.send({"jsonrpc": "2.0", "id": request_id,
+                             "method": "workspace/executeCommand", "params": request})
+                try:
+                    deadline = time.monotonic() + 15
+                    while not started.exists() and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    if not started.exists():
+                        raise AssertionError("Cached SDK read did not reach the cancellation gate")
+                    if held == "cancel":
+                        client.notify("$/cancelRequest", {"id": request_id})
+                        expected_error = "cancel"
+                    else:
+                        repaired = client.request("workspace/executeCommand", {
+                            "command": "groovy.gradle.importSelected",
+                            "arguments": [{"rootUri": primary.as_uri(), "offline": True}],
+                        }, timeout=30)
+                        if repaired.get("selectedImportPhaseComplete") is not True:
+                            raise AssertionError("Concurrent fixture refresh did not finish")
+                        release.write_text("release")
+                        expected_error = "cached participant model changed"
+                    try:
+                        client.receive_response(request_id, "held cached topology", timeout=15)
+                    except RuntimeError as failure:
+                        if expected_error not in str(failure).lower():
+                            raise
+                        journey.setdefault("heldTopologyResponses", {})[held] = str(failure)
+                    else:
+                        raise AssertionError("Held SDK cache observation returned stale success")
+                finally:
+                    release.write_text("release")
+                    deadline = time.monotonic() + 5
+                    while started.exists() and not finished.exists() and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    if started.exists() and not finished.exists():
+                        raise AssertionError("Cancelled SDK cache observation did not release its gate")
+                    for marker in [started, release, finished]:
+                        marker.unlink(missing_ok=True)
+            else:
+                response = client.request("workspace/executeCommand", request, timeout=30)
+                journey.setdefault("cachedTopology", []).append({"stage": stage, "reply": response})
+                if set(response) != {"topologyKnown", "unusedModelMissing", "connectionRootUri", "projects", "persistedResources"}:
+                    raise AssertionError("Unexpected SDK cache observation")
+                if response["unusedModelMissing"] is not True or response["connectionRootUri"].rstrip("/") != primary.as_uri():
+                    raise AssertionError("SDK cache observation changed the connection or loaded an unused model")
+                persisted = response["persistedResources"]
+                current_directories = {Path(unquote(urlparse(uri).path)).resolve(strict=True)
+                                       for uri in membership_before.values()}
+                primary_directories = {path for path in current_directories if path.is_relative_to(primary)}
+                if (not isinstance(persisted, dict) or len(persisted) > 128
+                        or any(set(record) != {"present", "subprojectPaths"} or type(record["present"]) is not bool
+                               or not isinstance(record["subprojectPaths"], list)
+                               or not record["present"] and record["subprojectPaths"]
+                               for record in persisted.values())):
+                    raise AssertionError("Buildship per-resource persisted facts are invalid")
+                persisted_by_directory = {Path(unquote(urlparse(uri).path)).resolve(strict=True): record
+                                          for uri, record in persisted.items()}
+                expected_persistence = {
+                    path: {"present": True, "subprojectPaths": ["application", "library"] if path == primary else []}
+                    for path in primary_directories
+                }
+                if len(persisted_by_directory) != len(persisted) or persisted_by_directory != expected_persistence:
+                    raise AssertionError("Buildship persisted resource model differs from the observed fixture contract")
+                receipt["checks"].append(stage + ": exact Buildship persisted resource paths")
+            if held == "replacement":
+                prefs_after = buildship_prefs_contract()
+                if (qualifiers.imported_resource_membership(client, root) != membership_before
+                        or metadata() != metadata_before
+                        or prefs_after != prefs_before
+                        or list(root.rglob("unrequested-composite-default.marker"))):
+                    membership_after = qualifiers.imported_resource_membership(client, root)
+                    metadata_after = metadata()
+                    changed_metadata = sorted(set(metadata_before) ^ set(metadata_after)) + sorted(
+                        path for path in metadata_after if path in metadata_before and metadata_after[path] != metadata_before[path])
+                    raise AssertionError(
+                        "Concurrent fixture refresh changed resource metadata or ran a default task"
+                        + f" (membership changed: {membership_after != membership_before};"
+                        + f" metadata entries changed: {changed_metadata[:4]};"
+                        + f" buildship prefs contract changed: {prefs_after != prefs_before};"
+                        + f" default-task markers: {list(root.rglob('unrequested-composite-default.marker'))[:2]})"
+                    )
+                preserve_sources(stage + ": replaced cache cannot publish the held read")
+                return
+            if (not markers or qualifiers.imported_resource_membership(client, root) != membership_before
+                    or metadata() != metadata_before
+                    or buildship_prefs_contract() != prefs_before
+                    or sorted(root.rglob("cached-topology-configuration.marker")) != markers
+                    or any(path.read_bytes() != content for path, content in marker_contents.items())
+                    or list(root.rglob("unrequested-composite-default.marker"))):
+                raise AssertionError("Cached SDK read changed resources, configured a build or ran its default task")
+            preserve_sources(stage + ": cache read preserves resource and source metadata without running Gradle")
+            if held == "cancel":
+                return
+
+            def provider_cached_topology(cache_known):
+                request = {"rootUri": primary.as_uri(), "cachedOnly": True}
+                v1 = client.request("workspace/executeCommand", {"command": "groovy.gradle.importedBuildRoots",
+                    "arguments": [request]}, timeout=60)
+                v2 = client.request("workspace/executeCommand", {"command": "groovy.gradle.importedBuildRoots.v2",
+                    "arguments": [request]}, timeout=60)
+                if (set(v1) != {"version", "rootUri", "projects", "cachedOnly", "readOnly", "partial", "fullSynchronizationKnown"}
+                        or v1["version"] != 1 or v1["rootUri"] != primary.as_uri() + "/"
+                        or v1["cachedOnly"] is not True or v1["readOnly"] is not True
+                        or v1["fullSynchronizationKnown"] is not False):
+                    raise AssertionError("Cached v1 build-root envelope differs from the qualified wire contract")
+                if (set(v2) != {"version", "rootUri", "projects", "cachedOnly", "readOnly", "partial", "fullSynchronizationKnown", "topologies"}
+                        or v2["version"] != 2 or v2["rootUri"] != v1["rootUri"]
+                        or v2["projects"] != v1["projects"] or v2["cachedOnly"] is not True or v2["readOnly"] is not True
+                        or v2["fullSynchronizationKnown"] is not False
+                        or v2["partial"] is not (not cache_known)
+                        or not isinstance(v2["topologies"], list) or len(v2["topologies"]) != 1):
+                    raise AssertionError("Cached composite topology envelope differs from the qualified wire contract")
+                topology = v2["topologies"][0]
+                if set(topology) != {"connectionRootUri", "topologyKnown", "projects"}:
+                    raise AssertionError("Cached topology record envelope differs")
+                if topology["connectionRootUri"] != primary.as_uri() + "/":
+                    raise AssertionError("Cached topology connection root differs from the initialized build connection")
+                if topology["topologyKnown"] is not cache_known:
+                    raise AssertionError("Cached topology availability differs from the observed Buildship cache")
+                if cache_known:
+                    provider_rows = {(Path(unquote(urlparse(row["projectUri"]).path)),
+                                      Path(unquote(urlparse(row["buildRootUri"]).path)), row["projectPath"])
+                                     for row in topology["projects"]}
+                    if provider_rows != expected:
+                        raise AssertionError("Provider cached topology differs from the composite fixture cache"
+                            + f" (provider rows: {sorted((str(a), str(b), c) for a, b, c in provider_rows)};"
+                            + f" expected rows: {sorted((str(a), str(b), c) for a, b, c in expected)})")
+                elif topology["projects"] != []:
+                    raise AssertionError("Unknown cache must not invent topology projects")
+                if (qualifiers.imported_resource_membership(client, root) != membership_before
+                        or metadata() != metadata_before
+                        or sorted(root.rglob("cached-topology-configuration.marker")) != markers
+                        or any(path.read_bytes() != content for path, content in marker_contents.items())
+                        or list(root.rglob("unrequested-composite-default.marker"))):
+                    raise AssertionError("Provider cached topology read changed resources, configured a build or ran a default task")
+                receipt["checks"].append(stage + ": provider cached composite topology " +
+                                         ("matches the composite cache" if cache_known else "is an honest miss with imported projects intact"))
+
+            if response["topologyKnown"] is False and response["projects"] == []:
+                receipt["checks"].append(stage + ": cache miss remains unknown and existing resources remain intact")
+                provider_cached_topology(False)
+                if require_warm:
+                    raise AssertionError(stage + ": Buildship cache has no EclipseProject model")
+                return False
+            actual = {(Path(unquote(urlparse(row["projectUri"]).path)),
+                       Path(unquote(urlparse(row["buildRootUri"]).path)), row["projectPath"])
+                      for row in response["projects"]}
+            expected = {(primary, primary, ":"), (primary / "application", primary, ":application"),
+                        (primary / "library", primary, ":library"),
+                        (primary / "included", primary / "included", ":")}
+            if response["topologyKnown"] is not True or actual != expected or len(response["projects"]) != len(expected):
+                raise AssertionError(stage + ": cached participant topology differs from the composite fixture")
+            provider_cached_topology(True)
+            receipt["checks"].append(stage + ": exact cached participant topology and independent unused model miss")
+            return True
 
         graph_baseline = None
 
@@ -2598,10 +2798,43 @@ tasks.named('jar') {
                     required = {"groovy.gradle.importedBuildRoots", "groovy.gradle.importedProjects", "groovy.gradle.projectDetails.v4"}
                     if not required.issubset(commands):
                         raise AssertionError("Composite cached ownership and fenced model commands unavailable")
+                    after_unlink = None
+                    if arguments.cached_topology_only:
+                        if not required_restart:
+                            cached_composite_topology(client, journey, label + ": held cancellation", held="cancel")
+                            cached_composite_topology(client, journey, label + ": held cache replacement", held="replacement")
+                        was_warm = cached_composite_topology(client, journey, label + ": before resource mutation",
+                                                            require_warm=not required_restart)
+                        def after_unlink():
+                            cached_composite_topology(client, journey, label + ": grouping resources absent",
+                                                      require_warm=was_warm)
                     composite_cached_ownership(client, journey, label + ": before resource mutation")
                     qualifiers.qualify_imported_resources(client, root, primary, "gradle", expected,
-                        {"primary", "primary/included"}, membership, journey, receipt)
+                        {"primary", "primary/included"}, membership, journey, receipt, after_unlink=after_unlink)
                     composite_cached_ownership(client, journey, label + ": after resource repair")
+                    if arguments.cached_topology_only:
+                        cached_composite_topology(client, journey, label + ": after resource repair")
+                        if not was_warm and not required_restart:
+                            raise AssertionError(label + ": warm Buildship topology lost without a restart")
+                        if not was_warm:
+                            # The pinned Buildship keeps the Tooling API model cache in an
+                            # in-memory Guava cache with no persistence layer, so a
+                            # same-profile restart legitimately observes an honest miss:
+                            # the imported resources stay retained, and the explicit
+                            # repair above re-warms the topology, which this stage's
+                            # require_warm=True read just proved.
+                            receipt["checks"].append(label + ": same-profile restart cache-only read is an honest miss; imported resources retained; explicit repair re-warms the topology")
+                        cached_request = {"rootUri": primary.as_uri(), "cachedOnly": True}
+                        for request, case in [
+                                ({**cached_request, "cachedOnly": False}, "noncached composite topology read"),
+                                ({**cached_request, "extra": "private-canary"}, "unknown composite topology key"),
+                                ({"rootUri": primary.as_uri()}, "missing composite cached-only authority"),
+                                ({**cached_request, "rootUri": "https://example.invalid/private-canary"}, "composite nonfile root"),
+                                ({**cached_request, "rootUri": primary.parent.as_uri()}, "composite foreign uninitialized root"),
+                                ({**cached_request, "rootUri": "x" * 4097}, "composite root URI budget")]:
+                            expect_failure(client, {"command": "groovy.gradle.importedBuildRoots.v2", "arguments": [request]},
+                                "Gradle imported project identities unavailable", str(root))
+                            receipt["checks"].append(label + ": composite topology read refuses " + case)
                 if guarded_actions:
                     def phase(root_uri=primary.as_uri(), offline=True):
                         return {"command": "groovy.gradle.importSelected",
@@ -3019,7 +3252,7 @@ tasks.named('jar') {
                 return
             if arguments.resource_membership_only:
                 run("resources", all_data, all_members)
-                run("resources-restart", all_data, all_members)
+                run("resources-restart", all_data, all_members, required_restart=arguments.cached_topology_only)
                 return
             if arguments.guarded_phase_only:
                 run("guarded-phase", all_data, set(), guarded_actions=True)
@@ -3082,6 +3315,8 @@ def probe_startup_controls(arguments):
         "Required modules, ignore patterns, orphan handling, Tasks/Tests/Debug remain unqualified",
     ]}
     modules = {}
+    plain_metadata = (arguments.single_provider_configurations_only or arguments.single_provider_replay_only
+                      or arguments.workspace_scoped_root_only)
     for name, script in [("inputs", "build-groovy-gradle-provider.py"),
                          ("resources", "test-groovy-maven-model-provider.py")]:
         specification = importlib.util.spec_from_file_location(name, REPOSITORY / "script" / script)
@@ -3100,6 +3335,8 @@ def probe_startup_controls(arguments):
         if digest != expected:
             raise AssertionError("Pinned startup provider artifact differs")
         receipt["pinned_input_sha256"][artifact.name] = digest
+    use_fixture_ipv4 = not arguments.workspace_scoped_live_tool_settings_dual_stack
+    receipt["fixtureIPv4Only"] = use_fixture_ipv4
     with tempfile.TemporaryDirectory(prefix="groovy-mixed-startup-") as directory:
         workspace = Path(directory).resolve()
         fixture_bundle = None
@@ -3136,7 +3373,7 @@ def probe_startup_controls(arguments):
         if arguments.startup_configurations_only or arguments.workspace_scoped_import_only:
             build_file = gradle / "build.gradle"
             build_file.write_text(build_file.read_text() + "tasks.register('unrequestedRootDefault') { doLast { file('unrequested-root-task.marker').text = 'ran' } }\ndefaultTasks 'unrequestedRootDefault'\n")
-        if arguments.single_provider_configurations_only or arguments.workspace_scoped_root_only:
+        if plain_metadata:
             plain = root / "plain"
             (plain / "src/evidence").mkdir(parents=True)
             (plain / "src/evidence/Plain.java").write_text("package evidence; public class Plain {}\n")
@@ -3150,6 +3387,16 @@ def probe_startup_controls(arguments):
                 '<classpathentry kind="con" path="org.eclipse.jdt.launching.JRE_CONTAINER"/>'
                 '<classpathentry kind="output" path="bin"/></classpath>\n'
             )
+        if arguments.single_provider_replay_only:
+            for folder, package in [("loose", "evidence"), ("loose-later", "later")]:
+                loose = root / folder / "src" / package
+                loose.mkdir(parents=True)
+                (loose / "Loose.java").write_text(
+                    f"package {package}; public class Loose {{ String use() {{ return Helper.message(); }} }}\n"
+                )
+                (loose / "Helper.java").write_text(
+                    f'package {package}; public class Helper {{ static String message() {{ return "ok"; }} }}\n'
+                )
         if arguments.workspace_scoped_details_only:
             with (gradle / "build.gradle").open("a") as build:
                 build.write("\nclass ScopedOptionProbe extends DefaultTask { @org.gradle.api.tasks.options.Option(option='scope-mode', description='Mode') void setMode(String value) {} }\ntasks.register('scopedOptionProbe', ScopedOptionProbe)\n")
@@ -3169,13 +3416,16 @@ def probe_startup_controls(arguments):
         home.mkdir()
         configured_gradle_home = arguments.gradle_home.resolve()
         configured_gradle_java_home = arguments.gradle_java_home.resolve()
+        configured_gradle_user_home = home
         if arguments.workspace_scoped_details_only:
             # Settings notifications also schedule unrelated SDK synchronization jobs.
             # Remove only owned aliases to isolate backend missing-tool failures.
             configured_gradle_home = workspace / "scoped-model-gradle-home"
             configured_gradle_java_home = workspace / "scoped-model-java-home"
+            configured_gradle_user_home = workspace / "scoped-model-gradle-user-home"
             configured_gradle_home.symlink_to(arguments.gradle_home.resolve(), target_is_directory=True)
             configured_gradle_java_home.symlink_to(arguments.gradle_java_home.resolve(), target_is_directory=True)
+            configured_gradle_user_home.symlink_to(home, target_is_directory=True)
             receipt["scopedDetailsToolFaultIsolation"] = "owned aliases outside initialized fixtures; real SDK targets unchanged"
         settings = {"java": {
             "autobuild": {"enabled": False},
@@ -3183,7 +3433,7 @@ def probe_startup_controls(arguments):
             "import": {"maven": {"offline": {"enabled": True}}, "gradle": {
                 "offline": {"enabled": True}, "wrapper": {"enabled": False}, "version": None,
                 "home": str(configured_gradle_home), "java": {"home": str(configured_gradle_java_home)},
-                "user": {"home": str(home)}, "arguments": ["--offline"],
+                "user": {"home": str(configured_gradle_user_home)}, "arguments": ["--offline"],
             }},
         }}
         maven_java = {"maven/application", "maven/library"}
@@ -3195,7 +3445,7 @@ def probe_startup_controls(arguments):
         def preserve_sources(label):
             for relative, digest in originals.items():
                 path = root / relative
-                if (arguments.single_provider_configurations_only or arguments.workspace_scoped_root_only) and relative in {"plain/.project", "plain/.classpath"}:
+                if plain_metadata and relative in {"plain/.project", "plain/.classpath"}:
                     import re
                     import xml.etree.ElementTree as xml
 
@@ -3299,7 +3549,166 @@ def probe_startup_controls(arguments):
             journey["states"].append({"label": label, "expectedJava": sorted(expected_java) if expected_java is not None else None, "expectedResources": sorted(expected_resources) if expected_resources is not None else None, "samples": samples})
             raise AssertionError("Mixed startup membership differs: " + label)
 
-        def run(label, data, enabled, expected_java, expected_resources, repair=False, reuse_fixture=None, folders=None, linked_actions=False, identity_reads=False, ownership_actions=False, metadata_exclusion=False, metadata_actions=False, root_actions=False, configurations=None):
+        def replay_default(client, label, journey, name, enabled, java, resources):
+            build = root / name
+            scope = root if root.as_uri() in journey["initializedFolderUris"] else build
+            if name == "maven":
+                candidates = [build / relative for relative in ["pom.xml", "application/pom.xml", "library/pom.xml"]]
+                candidate_field = "candidatePomUris"
+                root_field = "rootPomUris"
+                expected_root = candidates[0]
+            else:
+                candidates = [build / relative for relative in ["settings.gradle", "build.gradle", "application/build.gradle", "library/build.gradle"]]
+                candidate_field = "candidateBuildFileUris"
+                root_field = "buildRootUris"
+                expected_root = build
+            request = {"command": f"groovy.{name}.defaultImportRoots.v2", "arguments": [{
+                "rootUri": scope.as_uri(), candidate_field: [path.as_uri() for path in candidates], "cachedOnly": True,
+            }]}
+            facts = client.request("workspace/executeCommand", request, timeout=60)
+            journey["commands"].append({"request": request, "reply": facts})
+            expected_roots = {expected_root.as_uri()}
+            if name == "maven":
+                retained = {path.as_uri() for path in candidates if path.parent.relative_to(root).as_posix() in resources}
+                if set(facts.get("retainedPomUris", [])) != retained:
+                    raise AssertionError("Replay importer facts disagree with current retained Maven ownership")
+                expected_roots.update(retained)
+            if (facts.get("version") != 2 or facts.get("rootUri") != scope.as_uri() + "/"
+                    or facts.get("importEnabled") is not enabled
+                    or facts.get("cachedOnly") is not True or facts.get("readOnly") is not True
+                    or facts.get("partial") is not False or facts.get("fullSynchronizationKnown") is not False
+                    or {uri.rstrip("/") for uri in facts[root_field]} != expected_roots):
+                raise AssertionError("Replay importer facts differ from the expected effective flag and roots")
+            receipt["checks"].append(label + ": observed exact cached roots and effective importer state")
+            if enabled:
+                if name == "maven":
+                    imported_poms = set(facts["retainedPomUris"])
+                    for pom_uri in sorted(facts["rootPomUris"], key=lambda uri: (uri.count("/"), uri)):
+                        if pom_uri in imported_poms:
+                            continue
+                        request = {"command": "groovy.maven.importReactor", "arguments": [{
+                            "rootUri": root.as_uri(), "pomUri": pom_uri,
+                            "excludedProjectUris": [], "offline": True,
+                        }]}
+                        reply = client.request("workspace/executeCommand", request, timeout=100)
+                        journey["commands"].append({"request": request, "reply": reply})
+                        expected = {"version": 1, "rootUri": root.as_uri() + "/", "reactorPomUri": pom_uri,
+                                    "excludedProjectUris": [], "selectedImportPhaseComplete": True,
+                                    "fullSynchronizationKnown": False}
+                        if ({key: value for key, value in reply.items() if key != "importedPomUris"} != expected
+                                or set(reply.get("importedPomUris", [])) != {path.as_uri() for path in candidates}):
+                            raise AssertionError("Maven startup reactor returned unexpected membership or scope")
+                        imported_poms.update(reply["importedPomUris"])
+                else:
+                    request = {"command": "groovy.gradle.importSelected.v2", "arguments": [{
+                        "workspaceRootUri": root.as_uri(), "buildRootUri": build.as_uri(), "offline": True,
+                    }]}
+                    reply = client.request("workspace/executeCommand", request, timeout=100)
+                    journey["commands"].append({"request": request, "reply": reply})
+                    if reply != {"version": 2, "workspaceRootUri": root.as_uri() + "/",
+                                 "buildRootUri": build.as_uri() + "/", "selectedImportPhaseComplete": True,
+                                 "fullSynchronizationKnown": False}:
+                        raise AssertionError("Scoped Gradle startup import returned unexpected authority")
+                java |= maven_java if name == "maven" else gradle_java
+                resources |= maven_resources if name == "maven" else gradle_resources
+            await_membership(client, java, resources, journey, label + ": replay preserves exact unrelated membership")
+
+        def open_loose_java(client, source):
+            client.notify("textDocument/didOpen", {"textDocument": {
+                "uri": source.as_uri(), "languageId": "java", "version": 1, "text": source.read_text(),
+            }})
+
+        def loose_java_definition_request(source):
+            return {"textDocument": {"uri": source.as_uri()},
+                    "position": {"line": 0, "character": source.read_text().index("Helper") + 2}}
+
+        def qualify_loose_java(client, journey, label, source=None):
+            if source is None:
+                source = root / "loose/src/evidence/Loose.java"
+                open_loose_java(client, source)
+            helper = source.with_name("Helper.java")
+            request = loose_java_definition_request(source)
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                definitions = client.request("textDocument/definition", request, timeout=15)
+                locations = definitions if isinstance(definitions, list) else [definitions] if definitions else []
+                journey.setdefault("looseJavaDefinitions", []).append(locations)
+                if any(location.get("uri", location.get("targetUri")) == helper.as_uri() for location in locations):
+                    receipt["checks"].append(label + ": loose Java resolves a second source without Eclipse metadata")
+                    return
+                time.sleep(0.25)
+            raise AssertionError("Loose Java could not resolve the other source after startup")
+
+        def qualify_loose_source_path(client, journey, data, java, resources):
+            from urllib.parse import unquote, urlparse
+
+            source = root / "loose/src/evidence/Loose.java"
+            command = "groovy.java.addLooseSource"
+            for invalid in [source.with_suffix(".txt").as_uri(), (root.parent / "Foreign.java").as_uri()]:
+                expect_failure(client, {"command": command, "arguments": [{
+                    "rootUri": root.as_uri(), "sourceUri": invalid,
+                }]}, "Loose Java source setup failed", str(root))
+            for folder, package in [("loose", "evidence"), ("loose-later", "later")]:
+                source_root = root / folder / "src"
+                source = source_root / package / "Loose.java"
+                open_loose_java(client, source)
+                before = client.request("textDocument/definition", loose_java_definition_request(source), timeout=15)
+                if before and folder == "loose":
+                    raise AssertionError("Expected the first loose document to start without a sibling binding")
+                if before and any(
+                    definition.get("uri", definition.get("targetUri")) == source.with_name("Helper.java").as_uri()
+                    for definition in before
+                ):
+                    raise AssertionError("Expected the later source to need registration")
+                receipt["checks"].append(journey["label"] + ": " + folder + " starts without its sibling binding")
+                reply = client.request("workspace/executeCommand", {"command": command, "arguments": [{
+                    "rootUri": root.as_uri(), "sourceUri": source.as_uri(),
+                }]}, timeout=30)
+                if reply != {"version": 1, "sourceRoots": [source_root.as_uri() + "/"]}:
+                    raise AssertionError("Could not add exactly the requested loose source path")
+                if folder == "loose-later":
+                    client.notify("textDocument/didClose", {"textDocument": {"uri": source.as_uri()}})
+                    client.notify("textDocument/didOpen", {"textDocument": {
+                        "uri": source.as_uri(), "languageId": "java", "version": 2, "text": source.read_text(),
+                    }})
+                qualify_loose_java(client, journey, journey["label"] + ": " + folder, source)
+                if folder == "loose-later":
+                    client.notify("textDocument/didClose", {"textDocument": {"uri": source.as_uri()}})
+            invisible = []
+            for arguments, expected in [
+                ([], java),
+                ([json.dumps({"includeNonJava": True})], resources),
+            ]:
+                reply = client.request("workspace/executeCommand", {
+                    "command": "java.project.getAll", "arguments": arguments,
+                }, timeout=30)
+                members, private = set(), set()
+                default_project = (data / "jdt.ls-java-project").resolve()
+                if (not isinstance(reply, list) or len(reply) > 128
+                        or not all(isinstance(uri, str) for uri in reply) or len(set(reply)) != len(reply)):
+                    raise AssertionError("Invalid or duplicate project identities")
+                for uri in reply:
+                    parsed = urlparse(uri)
+                    if parsed.scheme != "file" or parsed.netloc or parsed.query or parsed.fragment:
+                        raise AssertionError("Unexpected project URI")
+                    path = Path(unquote(parsed.path)).resolve(strict=True)
+                    if path.is_dir() and path.is_relative_to(root):
+                        members.add(path.relative_to(root).as_posix())
+                    elif path.is_dir() and path.parent == data.resolve() and path.name.startswith(root.name + "_"):
+                        private.add(path.name)
+                    elif path == default_project and path.is_dir():
+                        # Opening an unmanaged document can also materialize the SDK's default project.
+                        continue
+                    else:
+                        raise AssertionError("Unexpected project outside the fixture and JDTLS data")
+                if members != expected or len(private) != 1:
+                    raise AssertionError("Loose source path changed imported project membership")
+                invisible.append(private)
+            if invisible[0] != invisible[1]:
+                raise AssertionError("JDTLS enumerated different invisible project identities")
+            receipt["checks"].append(journey["label"] + ": source path preserves imported ownership")
+
+        def run(label, data, enabled, expected_java, expected_resources, repair=False, reuse_fixture=None, folders=None, linked_actions=False, identity_reads=False, ownership_actions=False, metadata_exclusion=False, metadata_actions=False, root_actions=False, configurations=None, replay_provider=None):
             nonlocal root, maven, gradle
             scoped_policy_cold = arguments.workspace_scoped_policy_only and label.endswith("restart")
             if arguments.workspace_scoped_root_only and label.endswith("restart"):
@@ -3330,7 +3739,8 @@ def probe_startup_controls(arguments):
                 options["projectConfigurations"] = [path.as_uri() for path in configurations]
                 journey["explicitProjectConfigurations"] = options["projectConfigurations"]
             client = client_class()(arguments.launcher.resolve(), arguments.java_home.resolve(), root, data,
-                                    deny_external_network=True, gradle_user_home=home)
+                                    deny_external_network=True, gradle_user_home=home,
+                                    fixture_ipv4_only=use_fixture_ipv4)
             try:
                 initialized = client.request("initialize", {
                     "processId": os.getpid(), "rootUri": root.as_uri(),
@@ -3347,6 +3757,47 @@ def probe_startup_controls(arguments):
                 receipt["checks"].append(label + ": advertised guarded provider commands")
                 client.notify("initialized", {})
                 await_membership(client, expected_java, expected_resources, journey, label + ": stable startup membership")
+                if replay_provider is not None:
+                    plain = root / "plain/.project"
+                    def plain_import(scope, files):
+                        return {"command": "groovy.java.importPlainProjects", "arguments": [{
+                            "rootUri": scope.as_uri(), "descriptionUris": [file.as_uri() for file in files],
+                        }]}
+
+                    for scope, files in [(root / "plain", [plain, plain]), (root / "plain", [maven / "application/.project"])]:
+                        expect_failure(client, plain_import(scope, files), "Plain Java startup import failed", str(root))
+                        receipt["checks"].append(label + ": rejects duplicate or foreign descriptions")
+                    for scope, files in [(maven, sorted(maven.rglob(".project"))),
+                                         (gradle, sorted(gradle.rglob(".project"))), (root / "plain", [plain])]:
+                        request = plain_import(scope, files)
+                        reply = client.request("workspace/executeCommand", request, timeout=60)
+                        journey["commands"].append({"request": request, "reply": reply})
+                        expected = [scope.as_uri() + "/"] if scope == plain.parent and "plain" not in expected_java else []
+                        if reply != {"version": 1, "rootUri": scope.as_uri() + "/", "importedProjectUris": expected}:
+                            raise AssertionError("Guarded Java replay admitted unexpected metadata")
+                        receipt["checks"].append(label + ": exact plain Java import receipt")
+                    java = expected_java | {"plain"}
+                    resources = expected_resources | {"plain"}
+                    await_membership(client, java, resources, journey, label + ": exact plain Java replay")
+                    replay_default(client, label, journey, replay_provider, enabled.get(replay_provider, True), java, resources)
+                    if label.startswith("replay-fresh-disabled-"):
+                        configuration["java"]["import"][replay_provider].pop("enabled")
+                        client.notify("workspace/didChangeConfiguration", {"settings": configuration})
+                        replay_default(client, label + ": after live settings removal", journey,
+                                       replay_provider, False, java, resources)
+                    if label.startswith("replay-loose-"):
+                        if label.startswith("replay-loose-source-path-"):
+                            provider_java, provider_resources = (
+                                (maven_java, maven_resources) if replay_provider == "maven"
+                                else (gradle_java, gradle_resources)
+                            )
+                            qualify_loose_source_path(client, journey, data,
+                                                      java | provider_java, resources | provider_resources)
+                        else:
+                            qualify_loose_java(client, journey, label)
+                        client.notify("textDocument/didClose", {"textDocument": {
+                            "uri": (root / "loose/src/evidence/Loose.java").as_uri(),
+                        }})
                 if arguments.workspace_scoped_import_only and label.startswith("scoped-import-audit"):
                     if "groovy.gradle.importSelected.v2" not in commands:
                         raise AssertionError("Scoped Gradle import command is unavailable")
@@ -3357,7 +3808,8 @@ def probe_startup_controls(arguments):
                             "arguments": [{"rootUri": root.as_uri()}],
                         }, timeout=30)
                         if set(value) != {"workspaceRootUris", "gradleArguments", "gradleJvmArguments", "offline",
-                                          "wrapperEnabled", "gradleHome", "gradleJavaHome", "gradleVersion"}:
+                                          "wrapperEnabled", "gradleHome", "gradleJavaHome", "gradleUserHome",
+                                          "gradleVersion"}:
                             raise AssertionError("Scoped import host oracle schema differs")
                         if sorted(uri.rstrip("/") for uri in value["workspaceRootUris"]) != sorted([root.as_uri(), maven.as_uri()]):
                             raise AssertionError("Nested build became an initialized root or lost workspace authority")
@@ -3466,14 +3918,16 @@ def probe_startup_controls(arguments):
                     if arguments.cached_build_associations_only:
                         read_cached_associations("before initial import")
 
-                    def apply_configuration(value, expected_arguments):
+                    def apply_configuration(value, expected_arguments, **expected_preferences):
                         client.notify("workspace/didChangeConfiguration", {"settings": value})
+                        expected_preferences["gradleArguments"] = expected_arguments
                         deadline = time.monotonic() + 30
                         while time.monotonic() < deadline:
-                            if host_state()["gradleArguments"] == expected_arguments:
-                                return
+                            observed = host_state()
+                            if all(observed[key] == expected for key, expected in expected_preferences.items()):
+                                return observed
                             time.sleep(0.05)
-                        raise AssertionError("Scoped host-settings oracle did not observe configuration replacement")
+                        raise AssertionError("Scoped host-settings oracle did not observe " + ", ".join(expected_preferences))
 
                     detached_build = gradle.with_name("scoped-detached-gradle")
 
@@ -4223,7 +4677,7 @@ def probe_startup_controls(arguments):
                         baseline_witness = {"membership": sorted(members),
                             "metadata": {path.relative_to(root).as_posix(): digest for path,digest in metadata.items()},
                             "host": original_host, "defaultTaskMarker": False}
-                        def query_scoped_details(stage):
+                        def query_scoped_details(stage, reference=baseline_witness):
                             before = details_witness()
                             value = client.request("workspace/executeCommand", request, timeout=150)
                             after = details_witness()
@@ -4254,7 +4708,7 @@ def probe_startup_controls(arguments):
                                 source = next(source for source in json.loads(record["detailsJson"])["sourceSets"] if source["name"] == "main")
                                 if not any(model_path(uri) == gradle / name / "src/main/java" for uri in source["roots"]) or source["generatednessKnown"]:
                                     raise AssertionError("Nested source roots missing or generatedness invented")
-                            if after != baseline_witness:
+                            if after != reference:
                                 raise AssertionError("Scoped model changes membership/Eclipse metadata/host authority or runs default tasks")
                             journey["commands"].append({"stage":stage,"request":request,"reply":value})
                             receipt["checks"].append(label + ": " + stage + " nested tasks/options/sources, stable membership and unknown full synchronization")
@@ -4262,6 +4716,72 @@ def probe_startup_controls(arguments):
                         baseline = query_scoped_details("explicit scoped nested details")
                         if query_scoped_details("stable scoped nested details") != baseline:
                             raise AssertionError("Repeated nested details changed stable model identities")
+                        if arguments.workspace_scoped_live_tool_settings_only and label.endswith("fresh"):
+                            def observe_tool_change(probe, stage, reference):
+                                observed = details_witness()
+                                probe["observations"].append({
+                                    "stage": stage,
+                                    "state": observed,
+                                    "metadataChanges": {
+                                        path: {"before": reference["metadata"].get(path),
+                                               "after": observed["metadata"].get(path)}
+                                        for path in sorted(reference["metadata"].keys() | observed["metadata"].keys())
+                                        if reference["metadata"].get(path) != observed["metadata"].get(path)
+                                    },
+                                    "hostChanges": {
+                                        key: {"before": previous, "after": observed["host"][key]}
+                                        for key, previous in reference["host"].items() if observed["host"][key] != previous
+                                    },
+                                })
+                                return observed
+
+                            for setting, field in [("java", "gradleJavaHome"), ("distribution", "gradleHome")]:
+                                reference = details_witness()
+                                missing = workspace / f"unavailable-gradle-{setting}"
+                                if missing.exists() or missing.is_symlink():
+                                    raise AssertionError("Missing configured tool path must be absent")
+                                changed = json.loads(json.dumps(configuration))
+                                gradle_settings = changed["java"]["import"]["gradle"]
+                                if setting == "java":
+                                    gradle_settings["java"]["home"] = str(missing)
+                                else:
+                                    gradle_settings["home"] = str(missing)
+                                probe = {"setting": field, "baseline": reference, "observations": []}
+                                journey.setdefault("liveScopedToolSettings", []).append(probe)
+                                criteria = gradle / "gradle/gradle-daemon-jvm.properties"
+                                if setting == "java":
+                                    criteria.parent.mkdir(exist_ok=True)
+                                    with criteria.open("x") as file:
+                                        file.write("toolchainVersion=17\n")
+                                try:
+                                    apply_configuration(changed, reference["host"]["gradleArguments"], **{field: str(missing)})
+                                    revoked = observe_tool_change(probe, "revoked", reference)
+                                    expected_host = {**reference["host"], field: str(missing)}
+                                    if revoked["host"] != expected_host:
+                                        raise AssertionError("Live Gradle notification changed unrelated host preferences")
+                                    probe["error"] = expect_failure(client, request, "Scoped Gradle model discovery failed", str(workspace))
+                                    probe["importError"] = expect_failure(client, {
+                                        "command": "groovy.gradle.importSelected.v2", "arguments": [selection],
+                                    }, "Selected Gradle import failed", str(workspace))
+                                    refused = observe_tool_change(probe, "refused", reference)
+                                    if (refused["host"] != expected_host
+                                            or refused["membership"] != reference["membership"]
+                                            or refused["defaultTaskMarker"]):
+                                        raise AssertionError("Live Gradle refusal changed authority, membership or ran default tasks")
+                                    receipt["checks"].append(label + ": live " + field + " revocation refuses model discovery and guarded import")
+                                finally:
+                                    if setting == "java":
+                                        criteria.unlink()
+                                    apply_configuration(configuration, reference["host"]["gradleArguments"], **{field: reference["host"][field]})
+                                    restored = observe_tool_change(probe, "restored", reference)
+                                try:
+                                    recovered = query_scoped_details("recovery after live " + field + " revocation", restored)
+                                finally:
+                                    after = observe_tool_change(probe, "after recovery query", reference)
+                                probe["sameModel"] = recovered == baseline
+                                if not probe["sameModel"] or after != reference:
+                                    raise AssertionError("Live Gradle settings recovery did not restore the model and workspace witness; inspect liveScopedToolSettings")
+                                receipt["checks"].append(label + ": live " + field + " recovery restores model and workspace witnesses")
                         expect_failure(client, {"command":"groovy.gradle.projectDetails","arguments":[{"rootUri":gradle.as_uri(),"offline":True}]}, "root must match an initialized project folder")
                         receipt["checks"].append(label + ": legacy nested details authority remains exact")
                         if label.endswith("fresh"):
@@ -4317,8 +4837,12 @@ def probe_startup_controls(arguments):
                         if label.endswith("fresh"):
                             build_input = gradle / "build.gradle"
                             original = build_input.read_bytes()
-                            categories = ["input","settings","build","workspace","cancel","timeout"]
-                            if arguments.workspace_scoped_module_details_only:
+                            if arguments.workspace_scoped_live_tool_settings_only:
+                                categories = ["java-home-restored", "java-home-replaced", "gradle-home-replaced",
+                                              "gradle-user-home-replaced", "daemon-criteria-added"]
+                            else:
+                                categories = ["input","settings","build","workspace","cancel","timeout"]
+                            if arguments.workspace_scoped_module_details_only and not arguments.workspace_scoped_live_tool_settings_only:
                                 categories.extend(["module-edit","module-add","module-remove","module-directory"])
                             for category in categories:
                                 module_input = gradle / "library/build.gradle"
@@ -4329,6 +4853,12 @@ def probe_startup_controls(arguments):
                                 import queue
                                 waiting_file = gradle / "scoped-model-started"
                                 release_file = gradle / "scoped-model-release"
+                                criteria = gradle / "gradle/gradle-daemon-jvm.properties"
+                                criteria_added = False
+                                java_alias_replaced = False
+                                gradle_alias_replaced = False
+                                user_home_alias_replaced = False
+                                replacement_distribution = None
                                 detached = None
                                 destination = None
                                 try:
@@ -4372,6 +4902,67 @@ def probe_startup_controls(arguments):
                                         changed["java"]["import"]["gradle"]["arguments"] = changed_args
                                         # The configuration gate prevents a model reply while the existing serial client observes settings.
                                         apply_configuration(changed, changed_args)
+                                    elif category == "java-home-restored":
+                                        changed = json.loads(json.dumps(configuration))
+                                        missing = workspace / "unavailable-gradle-java-while-held"
+                                        if missing.exists() or missing.is_symlink():
+                                            raise AssertionError("Held Java-home path must be absent")
+                                        changed["java"]["import"]["gradle"]["java"]["home"] = str(missing)
+                                        revoked = apply_configuration(changed, original_host["gradleArguments"],
+                                                                      gradleJavaHome=str(missing))
+                                        restored = apply_configuration(configuration, original_host["gradleArguments"],
+                                                                       gradleJavaHome=original_host["gradleJavaHome"])
+                                        journey["heldJavaHomePreferences"] = {"before": original_host, "revoked": revoked,
+                                                                             "restored": restored}
+                                        if (revoked != {**original_host, "gradleJavaHome": str(missing)}
+                                                or restored != original_host):
+                                            raise AssertionError("Held Java-home change did not restore exact host preferences")
+                                    elif category == "daemon-criteria-added":
+                                        criteria.parent.mkdir(exist_ok=True)
+                                        with criteria.open("x") as file:
+                                            criteria_added = True
+                                            file.write("toolchainVersion=17\n")
+                                    elif category == "java-home-replaced":
+                                        original_jdk = arguments.gradle_java_home.resolve()
+                                        replacement_jdk = arguments.java_home.resolve()
+                                        if (replacement_jdk == original_jdk or not (replacement_jdk / "bin/java").is_file()
+                                                or configured_gradle_java_home.parent != workspace
+                                                or not configured_gradle_java_home.is_symlink()
+                                                or configured_gradle_java_home.readlink() != original_jdk):
+                                            raise AssertionError("Held Java-home replacement requires its owned alias and two distinct JDKs")
+                                        configured_gradle_java_home.unlink()
+                                        java_alias_replaced = True
+                                        configured_gradle_java_home.symlink_to(replacement_jdk, target_is_directory=True)
+                                        if host_state() != original_host:
+                                            raise AssertionError("Replacing an owned Java-home alias must leave configured settings unchanged")
+                                    elif category == "gradle-home-replaced":
+                                        original_distribution = arguments.gradle_home.resolve()
+                                        replacement_distribution = workspace / "replacement-scoped-model-gradle-home"
+                                        if (configured_gradle_home.parent != workspace
+                                                or not configured_gradle_home.is_symlink()
+                                                or configured_gradle_home.readlink() != original_distribution):
+                                            raise AssertionError("Held Gradle-home replacement requires its owned alias")
+                                        replacement_distribution.mkdir()
+                                        for entry in original_distribution.iterdir():
+                                            (replacement_distribution / entry.name).symlink_to(
+                                                entry, target_is_directory=entry.is_dir())
+                                        configured_gradle_home.unlink()
+                                        gradle_alias_replaced = True
+                                        configured_gradle_home.symlink_to(replacement_distribution, target_is_directory=True)
+                                        if host_state() != original_host:
+                                            raise AssertionError("Replacing an owned Gradle-home alias must leave configured settings unchanged")
+                                    elif category == "gradle-user-home-replaced":
+                                        replacement_user_home = workspace / "replacement-scoped-model-gradle-user-home"
+                                        replacement_user_home.mkdir(exist_ok=True)
+                                        if (configured_gradle_user_home.parent != workspace
+                                                or not configured_gradle_user_home.is_symlink()
+                                                or configured_gradle_user_home.readlink() != home):
+                                            raise AssertionError("Held Gradle cache replacement requires its owned alias")
+                                        configured_gradle_user_home.unlink()
+                                        user_home_alias_replaced = True
+                                        configured_gradle_user_home.symlink_to(replacement_user_home, target_is_directory=True)
+                                        if host_state() != original_host:
+                                            raise AssertionError("Replacing an owned cache alias must leave host settings unchanged")
                                     elif category == "module-edit":
                                         module_input.write_bytes(module_original + b"\n// changed during model\n")
                                     elif category == "module-add":
@@ -4404,6 +4995,8 @@ def probe_startup_controls(arguments):
                                             or category == "timeout" and "timed out" not in message
                                             or category == "cancel" and "cancel" not in message):
                                         raise AssertionError("Scoped model error loses category or exposes private cause")
+                                    if arguments.workspace_scoped_live_tool_settings_only and "cancelled or authority changed" not in message:
+                                        raise AssertionError("A stale model must fail with a changed-authority error")
                                     journey.setdefault("heldScopedDetails",[]).append({"category":category,"error":message,"response":response})
                                     receipt["checks"].append(label + ": held scoped details " + category + " refuses stale success and sanitizes failure")
                                 finally:
@@ -4411,6 +5004,19 @@ def probe_startup_controls(arguments):
                                         shutil.rmtree(destination)
                                         detached.rename(destination)
                                     build_input.write_bytes(original)
+                                    if criteria_added:
+                                        criteria.unlink()
+                                    if java_alias_replaced:
+                                        configured_gradle_java_home.unlink(missing_ok=True)
+                                        configured_gradle_java_home.symlink_to(arguments.gradle_java_home.resolve(), target_is_directory=True)
+                                    if gradle_alias_replaced:
+                                        configured_gradle_home.unlink(missing_ok=True)
+                                        configured_gradle_home.symlink_to(arguments.gradle_home.resolve(), target_is_directory=True)
+                                    if user_home_alias_replaced:
+                                        configured_gradle_user_home.unlink(missing_ok=True)
+                                        configured_gradle_user_home.symlink_to(home, target_is_directory=True)
+                                    if replacement_distribution is not None:
+                                        shutil.rmtree(replacement_distribution)
                                     if category in {"module-edit","module-remove"}:
                                         module_input.write_bytes(module_original)
                                     if category == "module-add" and module_alternate.exists():
@@ -4998,6 +5604,39 @@ def probe_startup_controls(arguments):
                 arguments.receipt.write_text(json.dumps(receipt, indent=2) + "\n")
 
         try:
+            if arguments.single_provider_replay_only:
+                folders = ["", "maven", "gradle", "plain", "loose"]
+                seed = workspace / "replay-seed-profile"
+                run("replay-seed", seed, {"maven": False, "gradle": False}, set(), set(),
+                    configurations=[], repair=True, folders=folders)
+                retained = fixtures_by_profile[seed]
+                for name, java, resources in [("maven", maven_java, maven_resources),
+                                              ("gradle", gradle_java, gradle_resources)]:
+                    data = workspace / ("replay-" + name + "-profile")
+                    run("replay-enabled-" + name, data, {"maven": name == "maven", "gradle": name == "gradle"},
+                        set(), set(), configurations=[], reuse_fixture=retained, folders=folders, replay_provider=name)
+                    run("replay-retained-disabled-" + name, data, {"maven": False, "gradle": False},
+                        java | {"plain"}, resources | {"plain"}, configurations=[], reuse_fixture=retained,
+                        folders=folders, replay_provider=name)
+                    disabled_profile = workspace / ("disabled-" + name + "-profile")
+                    run("replay-fresh-disabled-" + name, disabled_profile,
+                        {"maven": False, "gradle": False}, set(), set(), configurations=[], reuse_fixture=retained,
+                        folders=folders, replay_provider=name)
+                    controlled = "maven" if name == "gradle" else "gradle"
+                    run("replay-restarted-after-removal-" + name, disabled_profile, {controlled: False},
+                        {"plain"}, {"plain"}, configurations=[], reuse_fixture=retained,
+                        folders=folders, replay_provider=name)
+                    run("replay-loose-" + name, workspace / ("loose-" + name + "-profile"),
+                        {"maven": False, "gradle": False}, set(), set(), configurations=[], reuse_fixture=retained,
+                        folders=folders[1:], replay_provider=name)
+                    run("replay-loose-shared-parent-" + name, workspace / ("loose-shared-parent-" + name + "-profile"),
+                        {controlled: False}, set(), set(), configurations=[], reuse_fixture=retained,
+                        folders=["loose", *folders[:-1]], replay_provider=name)
+                    run("replay-loose-source-path-" + name, workspace / ("loose-source-path-" + name + "-profile"),
+                        {controlled: False}, set(), set(), configurations=[], reuse_fixture=retained,
+                        folders=folders[:-1], replay_provider=name)
+                receipt["limits"].append("Headless replay with known Eclipse descriptions and an initialized worktree root. Mounted editor discovery, installed-combination behavior and physical platforms have separate evidence.")
+                return
             if arguments.workspace_scoped_import_only:
                 seed = workspace / "scoped-import-seed-profile"
                 run("scoped-import-seed", seed, {"maven": False, "gradle": False}, set(), set(),
@@ -5130,7 +5769,14 @@ def probe_startup_controls(arguments):
             receipt["limits"].append("Existing Eclipse metadata may be admitted by the Eclipse importer even with both build importers disabled; last journey is observation, not exclusion acceptance")
         finally:
             environment = dict(os.environ, JAVA_HOME=str(arguments.gradle_java_home.resolve()), GRADLE_USER_HOME=str(home))
-            stopped = subprocess.run([str(arguments.gradle_home.resolve() / "bin/gradle"), "--offline", "--stop", "--gradle-user-home", str(home)],
+            command = [str(arguments.gradle_home.resolve() / "bin/gradle"), "--offline", "--stop", "--gradle-user-home", str(home)]
+            if arguments.workspace_scoped_live_tool_settings_only:
+                command = ["/usr/bin/sandbox-exec", "-p", jdtls_probe().GRADLE_DENIED_NETWORK_PROFILE, *command]
+                if use_fixture_ipv4:
+                    environment["JAVA_TOOL_OPTIONS"] = (
+                        environment.get("JAVA_TOOL_OPTIONS", "") + " -Djava.net.preferIPv4Stack=true"
+                    ).strip()
+            stopped = subprocess.run(command,
                                      cwd=root, env=environment, capture_output=True, text=True)
             (evidence / "owned-gradle-stop.log").write_text(stopped.stdout + stopped.stderr)
             receipt["owned_worker_stop_exit"] = stopped.returncode
@@ -5138,6 +5784,340 @@ def probe_startup_controls(arguments):
             if stopped.returncode:
                 raise RuntimeError("Isolated owned Gradle worker shutdown failed")
     print(json.dumps(receipt, indent=2))
+
+
+def probe_default_import_enablement(arguments):
+    from urllib.parse import unquote, urlparse
+
+    provider = arguments.provider.resolve()
+    if hashlib.sha256(provider.read_bytes()).hexdigest() != arguments.sha256:
+        raise AssertionError("Provider binary differs from the source build")
+    specification = importlib.util.spec_from_file_location(
+        "groovy_import_state_fixture", REPOSITORY / "script/test-groovy-maven-model-provider.py"
+    )
+    if specification is None or specification.loader is None:
+        raise RuntimeError("Cannot load the existing default-root fixture owner")
+    fixture = importlib.util.module_from_spec(specification)
+    specification.loader.exec_module(fixture)
+    evidence = arguments.receipt.parent
+    evidence.mkdir(parents=True, exist_ok=True)
+    receipt = {"provider_sha256": arguments.sha256, "checks": [], "journeys": [], "limits": [
+        "Headless provider-root/import-state contract only; not product startup, remote, native or release qualification",
+        "Static full-root cases and dynamic empty-root cases are separate; dynamic settings can legitimately schedule SDK work",
+        "No Tasks, tests, Debug, dependency resolution or Gradle worker is requested",
+    ]}
+
+    with tempfile.TemporaryDirectory(prefix="groovy-import-enablement-") as directory:
+        workspace = Path(directory).resolve()
+        full = workspace / "full-projects"
+        empty = workspace / "empty-projects"
+        empty.mkdir()
+        pom = full / "maven/aggregate/pom.xml"
+        pom.parent.mkdir(parents=True)
+        pom.write_text('<project><modelVersion>4.0.0</modelVersion><groupId>dev.made.fixture</groupId>'
+                       '<artifactId>import-state</artifactId><version>1</version><packaging>pom</packaging></project>\n')
+        script = full / "gradle/aggregate/build.gradle"
+        script.parent.mkdir(parents=True)
+        script.write_text("new File(rootDir, 'forbidden-import').text='executed'\nthrow new GradleException('must not execute')\n")
+        sentinel = full / "gradle/aggregate/build/generated/Sentinel.java"
+        sentinel.parent.mkdir(parents=True)
+        sentinel.write_text("class Sentinel {}\n")
+        originals = {path: path.read_bytes() for path in [pom, script, sentinel]}
+        receipt["sourceSha256"] = {str(path.relative_to(workspace)): hashlib.sha256(data).hexdigest()
+                                   for path, data in originals.items()}
+        repository = workspace / "repository"
+        shutil.copytree(arguments.maven_repository.resolve(), repository, copy_function=shutil.copy2,
+                        ignore=shutil.ignore_patterns("*.lock"))
+        from xml.sax.saxutils import escape
+        settings_file = workspace / "settings.xml"
+        settings_file.write_text('<settings><offline>true</offline><localRepository>'
+                                 + escape(str(repository)) + '</localRepository></settings>')
+        settings_hash = hashlib.sha256(settings_file.read_bytes()).hexdigest()
+        home = workspace / "owned-gradle-home"
+        home.mkdir()
+        bundle_directory = workspace / "fixture-bundle"
+        bundle_directory.mkdir()
+        try:
+            bundle, source = fixture.unlink_fixture_bundle(arguments, bundle_directory,
+                                                           default_root_modes=True, import_state_modes=True)
+        except subprocess.CalledProcessError as failure:
+            (evidence / "UnlinkFixtureHandler.java").write_bytes((bundle_directory / "UnlinkFixtureHandler.java").read_bytes())
+            (evidence / "fixture-compilation.log").write_bytes((failure.stdout or b"") + (failure.stderr or b""))
+            receipt.update(status="fixture_compile_failed", fixtureCompileExitCode=failure.returncode)
+            arguments.receipt.write_text(json.dumps(receipt, indent=2) + "\n")
+            raise
+        (evidence / "UnlinkFixtureHandler.java").write_bytes(source.read_bytes())
+        receipt["fixtureBundleSha256"] = hashlib.sha256(bundle.read_bytes()).hexdigest()
+        base_settings = {"java": {
+            "autobuild": {"enabled": False},
+            "configuration": {"maven": {"userSettings": str(settings_file)}, "updateBuildConfiguration": "disabled"},
+            "import": {"maven": {"offline": {"enabled": True}}, "gradle": {
+                "offline": {"enabled": True}, "wrapper": {"enabled": False},
+                "home": str(arguments.gradle_home.resolve()),
+                "java": {"home": str(arguments.gradle_java_home.resolve())},
+                "user": {"home": str(home)}, "arguments": ["--offline"],
+            }},
+        }}
+
+        def configuration(maven, gradle):
+            value = json.loads(json.dumps(base_settings))
+            value["java"]["import"]["maven"]["enabled"] = maven
+            value["java"]["import"]["gradle"]["enabled"] = gradle
+            return value
+
+        def parameters(provider_name, project_root, candidates=None):
+            if candidates is None:
+                candidates = ([pom] if provider_name == "maven" else [script]) if project_root == full else []
+            field = "candidatePomUris" if provider_name == "maven" else "candidateBuildFileUris"
+            return {"rootUri": project_root.as_uri(), field: [path.as_uri() for path in candidates], "cachedOnly": True}
+
+        def check_sources():
+            if any(not path.is_file() or path.read_bytes() != data for path, data in originals.items()):
+                raise AssertionError("Import-state discovery changed source or generated inputs")
+            if hashlib.sha256(settings_file.read_bytes()).hexdigest() != settings_hash:
+                raise AssertionError("Import-state discovery changed host settings")
+            if any(workspace.rglob("forbidden-import")) or any(home.iterdir()):
+                raise AssertionError("Import-state discovery executed a script or initialized owned Gradle workers/caches")
+
+        def run(label, project_root, data, settings, expected, dynamic=False):
+            journey = {"label": label, "emptyRoot": project_root == empty, "reads": [], "passed": False}
+            receipt["journeys"].append(journey)
+            client = client_class()(arguments.launcher.resolve(), arguments.java_home.resolve(), project_root, data,
+                                    deny_external_network=True, gradle_user_home=home)
+
+            def execute(name, request):
+                return client.request("workspace/executeCommand", {"command": name, "arguments": [request]}, timeout=60)
+
+            def state(provider_name, enabled, stage, candidates=None):
+                command = "groovy." + provider_name + ".defaultImportRoots"
+                oracle_name = "defaultRootsOracle" if provider_name == "maven" else "gradleDefaultRootsOracle"
+                oracle_field = "automaticMavenImportEnabled" if provider_name == "maven" else "automaticGradleImportEnabled"
+                request = parameters(provider_name, project_root, candidates)
+                deadline = time.monotonic() + 15
+                while True:
+                    oracle = execute("groovy.fixture.unlink." + oracle_name, {"rootUri": project_root.as_uri()})
+                    if oracle.get(oracle_field) is enabled:
+                        break
+                    journey.setdefault("settingTransitions", []).append({"stage": stage, "provider": provider_name, "oracle": oracle})
+                    if time.monotonic() >= deadline:
+                        raise AssertionError("Actual SDK importer setting did not reach the requested value")
+                    time.sleep(0.05)
+                legacy = execute(command, request)
+                response = execute(command + ".v2", request)
+                journey["reads"].append({"stage": stage, "provider": provider_name,
+                                          "request": request, "oracle": oracle, "legacy": legacy, "response": response})
+                expected_response = {**legacy, "version": 2, "importEnabled": enabled}
+                if (response != expected_response or type(response.get("version")) is not int
+                        or type(response.get("importEnabled")) is not bool):
+                    raise AssertionError("V2 importer state or legacy root projection differs")
+                if (type(legacy.get("version")) is not int or legacy["version"] != 1
+                        or legacy.get("cachedOnly") is not True or legacy.get("readOnly") is not True
+                        or legacy.get("partial") is not False or legacy.get("fullSynchronizationKnown") is not False
+                        or legacy.get("rootUri") != project_root.as_uri() + "/"):
+                    raise AssertionError("Legacy default-root envelope differs or overclaims")
+                required = {"version", "rootUri", "cachedOnly", "readOnly", "partial", "fullSynchronizationKnown"}
+                candidate_paths = [Path(unquote(urlparse(uri).path)) for uri in request[
+                    "candidatePomUris" if provider_name == "maven" else "candidateBuildFileUris"]]
+                oracle_directories = {Path(unquote(urlparse(uri).path)) for uri in oracle["directories"]}
+                if provider_name == "maven":
+                    required |= {"rootPomUris", "retainedPomUris"}
+                    if (legacy.get("retainedPomUris") != [] or set(legacy.get("rootPomUris", []))
+                            != {path.as_uri() for path in candidate_paths if path.parent in oracle_directories}):
+                        raise AssertionError("Maven roots differ from the independent scanner without imported resources")
+                else:
+                    required.add("buildRootUris")
+                    if {uri.rstrip("/") for uri in legacy.get("buildRootUris", [])} != {
+                            path.parent.as_uri() for path in candidate_paths if path.parent in oracle_directories}:
+                        raise AssertionError("Gradle roots differ from the independent scanner without imported resources")
+                if set(legacy) != required:
+                    raise AssertionError("Default-root response fields differ")
+                if fixture.imported_resource_membership(client, project_root):
+                    raise AssertionError("Read-only importer-state qualification imported a project")
+                check_sources()
+                receipt["checks"].append(label + ": " + stage + " " + provider_name + " exact v1/v2/SDK state without import")
+                return response
+
+            def notify_and_check(value, flags, stage):
+                client.notify("workspace/didChangeConfiguration", {"settings": value})
+                for provider_name, enabled in zip(["maven", "gradle"], flags):
+                    state(provider_name, enabled, stage)
+
+            def held(provider_name, control):
+                notify_and_check(configuration(False, False), (False, False), "before held " + control)
+                paths = {name: project_root.parent / ("import-state-" + provider_name + "-" + name)
+                         for name in ["started", "release", "finished"]}
+                for path in paths.values():
+                    path.unlink(missing_ok=True)
+                candidate = project_root / "held" / ("pom.xml" if provider_name == "maven" else "build.gradle")
+                if control == "input":
+                    candidate.parent.mkdir(exist_ok=True)
+                    candidate.write_text("<project/>" if provider_name == "maven" else "must not execute")
+                selected = [candidate] if control == "input" else []
+                request_id = client.next_id
+                client.next_id += 1
+                client.send({"jsonrpc": "2.0", "id": request_id, "method": "workspace/executeCommand", "params": {
+                    "command": "groovy.fixture.unlink.heldDefaultImportState", "arguments": [{
+                        "rootUri": project_root.as_uri(), "provider": provider_name,
+                        "parameters": parameters(provider_name, project_root, selected),
+                    }],
+                }})
+                observation = {"provider": provider_name, "control": control, "requestId": request_id}
+                journey.setdefault("held", []).append(observation)
+                try:
+                    deadline = time.monotonic() + 10
+                    while not paths["started"].exists() and time.monotonic() < deadline:
+                        if client.process.poll() is not None:
+                            raise AssertionError("SDK exited before the held default-root read")
+                        time.sleep(0.02)
+                    if not paths["started"].exists():
+                        try:
+                            observation["responseBeforeGate"] = client.receive_response(request_id, "default-root gate", timeout=1)
+                        except (RuntimeError, TimeoutError, EOFError) as failure:
+                            observation["errorBeforeGate"] = str(failure)
+                        raise AssertionError("Actual production default-root monitor did not reach the fixture gate")
+                    if control == "settings":
+                        flags = (True, False) if provider_name == "maven" else (False, True)
+                        client.notify("workspace/didChangeConfiguration", {"settings": configuration(*flags)})
+                        oracle_name = "defaultRootsOracle" if provider_name == "maven" else "gradleDefaultRootsOracle"
+                        field = "automaticMavenImportEnabled" if provider_name == "maven" else "automaticGradleImportEnabled"
+                        deadline = time.monotonic() + 10
+                        while True:
+                            oracle = execute("groovy.fixture.unlink." + oracle_name, {"rootUri": project_root.as_uri()})
+                            observation["appliedSettingOracle"] = oracle
+                            if oracle.get(field) is True:
+                                break
+                            if time.monotonic() >= deadline:
+                                raise AssertionError("Real settings notification did not apply during the held read")
+                            time.sleep(0.05)
+                    elif control == "cancel":
+                        client.notify("$/cancelRequest", {"id": request_id})
+                    else:
+                        candidate.unlink()
+                    paths["release"].write_text("release\n")
+                    try:
+                        response = client.receive_response(request_id, "held default-root read", timeout=60)
+                    except RuntimeError as failure:
+                        message = str(failure)
+                        observation["error"] = message
+                        rpc_cancelled = control == "cancel" and "'code': -32800" in message and "cancel" in message.lower()
+                        if (("default-root import settings" not in message and not rpc_cancelled) or str(workspace) in message
+                                or "private-canary" in message or control == "cancel" and "cancel" not in message.lower()
+                                or control == "settings" and "changed" not in message.lower()):
+                            raise AssertionError("Held default-root failure is not causal and sanitized") from failure
+                    else:
+                        observation["unexpectedResponse"] = response
+                        raise AssertionError("Held stale/cancelled/missing-input root read succeeded")
+                finally:
+                    paths["release"].write_text("release\n")
+                    if control == "input":
+                        candidate.write_text("<project/>" if provider_name == "maven" else "must not execute")
+                    deadline = time.monotonic() + 5
+                    while not paths["finished"].exists() and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    if not paths["finished"].exists():
+                        raise AssertionError("Owned default-root monitor did not release")
+                if control == "input":
+                    state(provider_name, False, "repaired missing input", [candidate])
+                    candidate.unlink()
+                    candidate.parent.rmdir()
+                notify_and_check(configuration(False, False), (False, False), "recovery after held " + control)
+                receipt["checks"].append(label + ": held " + provider_name + " " + control + " refused and recovered")
+
+            try:
+                initialized = client.request("initialize", {"processId": os.getpid(), "rootUri": project_root.as_uri(),
+                    "workspaceFolders": [{"uri": project_root.as_uri(), "name": project_root.name}],
+                    "capabilities": {"workspace": {"workspaceFolders": True, "configuration": True}},
+                    "initializationOptions": {"bundles": [str(provider), str(bundle)], "settings": settings,
+                                              "projectConfigurations": [], "workspaceFolders": [project_root.as_uri()]}}, timeout=90)
+                commands = initialized["capabilities"]["executeCommandProvider"]["commands"]
+                if not {"groovy.maven.defaultImportRoots.v2", "groovy.gradle.defaultImportRoots.v2",
+                        "groovy.fixture.unlink.heldDefaultImportState"}.issubset(commands):
+                    raise AssertionError("Effective import-state commands are unavailable")
+                client.notify("initialized", {})
+                for provider_name, enabled in zip(["maven", "gradle"], expected):
+                    state(provider_name, enabled, "initial current flags")
+                if project_root == full and expected == (False, False):
+                    for provider_name in ["maven", "gradle"]:
+                        request = parameters(provider_name, project_root)
+                        field = "candidatePomUris" if provider_name == "maven" else "candidateBuildFileUris"
+                        for invalid in [{**request, "cachedOnly": False}, {**request, "extra": "private-canary"},
+                                        {key: value for key, value in request.items() if key != "cachedOnly"},
+                                        {**request, field: request[field] * 2},
+                                        {**request, field: ["https://example.invalid/private-canary"]},
+                                        {**request, "rootUri": workspace.as_uri()}]:
+                            try:
+                                execute("groovy." + provider_name + ".defaultImportRoots.v2", invalid)
+                            except RuntimeError as failure:
+                                message = str(failure)
+                                journey.setdefault("invalid", []).append({"provider": provider_name, "request": invalid, "error": message})
+                                if "default-root import settings" not in message or str(workspace) in message or "private-canary" in message:
+                                    raise AssertionError("Invalid import-state query leaked authority or input") from failure
+                            else:
+                                raise AssertionError("Invalid import-state request was accepted")
+                        state(provider_name, False, "recovery after invalid requests")
+                if dynamic:
+                    for flags in [(True, True), (False, True), (True, False), (False, False)]:
+                        notify_and_check(configuration(*flags), flags, "nested notification " + str(flags))
+                    for enabled in [True, False]:
+                        value = configuration(False, False)
+                        for provider_name in ["maven", "gradle"]:
+                            value["java"]["import"][provider_name].pop("enabled")
+                            value["java.import." + provider_name + ".enabled"] = enabled
+                        notify_and_check(value, (enabled, enabled), "dotted notification " + str(enabled))
+                    value = configuration(False, False)
+                    for provider_name in ["maven", "gradle"]:
+                        value["java"]["import"][provider_name].pop("enabled")
+                    # JDTLS applies configuration notifications as patches. An absent
+                    # key retains the existing value until a client explicitly resets it.
+                    notify_and_check(value, (False, False), "omitted flags preserve SDK preferences")
+                    notify_and_check(configuration(True, True), (True, True), "explicit reset restores importer flags")
+                    for provider_name in ["maven", "gradle"]:
+                        for control in ["settings", "cancel", "input"]:
+                            held(provider_name, control)
+                journey["passed"] = True
+            finally:
+                logs = evidence / label
+                logs.mkdir(exist_ok=True)
+                client.stderr.seek(0)
+                (logs / "stderr-before-shutdown.log").write_bytes(client.stderr.read())
+                try:
+                    client.notify("workspace/didChangeConfiguration", {"settings": configuration(False, False)})
+                except (EOFError, BrokenPipeError, OSError) as failure:
+                    journey["settingsRestoreError"] = str(failure)
+                client.close()
+                journey["serverExitCode"] = client.process.returncode
+                provider_log = data / ".metadata/.log"
+                if provider_log.is_file():
+                    shutil.copy2(provider_log, logs / "jdtls.log")
+                arguments.receipt.write_text(json.dumps(receipt, indent=2) + "\n")
+            if journey["serverExitCode"] != 0 or "settingsRestoreError" in journey:
+                raise AssertionError("Isolated import-state server/settings cleanup failed")
+
+        try:
+            for maven, gradle in [(False, False), (True, False), (False, True), (True, True)]:
+                data = workspace / ("profile-" + str(maven) + "-" + str(gradle))
+                for restart in [False, True]:
+                    run("flags-" + str(maven) + "-" + str(gradle) + ("-restart" if restart else "-fresh"),
+                        full, data, configuration(maven, gradle), (maven, gradle))
+            for restart in [False, True]:
+                run("dynamic" + ("-restart" if restart else "-fresh"), empty, workspace / "dynamic-profile",
+                    configuration(False, False), (False, False), dynamic=True)
+            run("fresh-defaults", empty, workspace / "default-profile", base_settings, (True, True))
+            check_sources()
+            receipt["status"] = "passed"
+        finally:
+            if any(home.iterdir()):
+                receipt["unexpectedGradleHomeEntries"] = sorted(path.name for path in home.iterdir())[:128]
+                environment = dict(os.environ, JAVA_HOME=str(arguments.gradle_java_home.resolve()), GRADLE_USER_HOME=str(home))
+                environment["JAVA_TOOL_OPTIONS"] = (environment.get("JAVA_TOOL_OPTIONS", "") + " -Djava.net.preferIPv4Stack=true").strip()
+                stopped = subprocess.run([str(arguments.gradle_home.resolve() / "bin/gradle"), "--offline", "--stop",
+                                          "--gradle-user-home", str(home)], env=environment, capture_output=True, text=True)
+                (evidence / "unexpected-owned-gradle-stop.log").write_text(stopped.stdout + stopped.stderr)
+                receipt["unexpectedOwnedWorkerStopExit"] = stopped.returncode
+                if stopped.returncode:
+                    raise RuntimeError("Unexpected owned Gradle worker cleanup failed")
+            arguments.receipt.write_text(json.dumps(receipt, indent=2) + "\n")
+    print(json.dumps({"checks": len(receipt["checks"]), "journeys": len(receipt["journeys"]), "status": receipt["status"]}))
 
 
 def probe_default_roots(arguments):
@@ -5524,6 +6504,10 @@ if __name__ == "__main__":
     for name in ["launcher", "java-home", "gradle-java-home", "gradle-home", "provider", "gradle-user-home", "receipt"]:
         parser.add_argument(f"--{name}", type=Path, required=True)
     parser.add_argument("--sha256", required=True)
+    parser.add_argument("--default-import-state-only", action="store_true",
+                        help="Qualify actual cached Maven/Gradle import enablement without executing builds")
+    parser.add_argument("--cached-topology-only", action="store_true",
+                        help="Observe Buildship's cache during the composite resource fixture")
     parser.add_argument("--default-roots-only", action="store_true",
                         help="Qualify read-only default-root candidates against the pinned SDK detector without Gradle builds")
     parser.add_argument("--generated-source-declarations-only", action="store_true",
@@ -5569,10 +6553,16 @@ if __name__ == "__main__":
                         help="Qualify explicit empty startup configurations against retained SDK metadata and cached repair")
     parser.add_argument("--single-provider-configurations-only", action="store_true",
                         help="Qualify explicit uncontrolled-provider and plain Java configuration lists; requires startup configuration mode")
+    parser.add_argument("--single-provider-replay-only", action="store_true",
+                        help="Qualify post-initialize replay of a known plain Java project and provider defaults")
     parser.add_argument("--workspace-scoped-module-details-only", action="store_true",
                         help="Qualify v4 registered-module descriptor/directory freshness; requires scoped details mode")
     parser.add_argument("--workspace-scoped-details-only", action="store_true",
                         help="Qualify scoped nested detail model through existing cached policy fixtures")
+    parser.add_argument("--workspace-scoped-live-tool-settings-only", action="store_true",
+                        help="Check live Gradle tool-home revocation and recovery; requires scoped details mode")
+    parser.add_argument("--workspace-scoped-live-tool-settings-dual-stack", action="store_true",
+                        help="Run live settings checks with the JVM's default network stack")
     parser.add_argument("--workspace-scoped-reselection-only", action="store_true",
                         help="Qualify independent nonempty Gradle selection transitions; requires cached empty-selection mode")
     parser.add_argument("--workspace-scoped-empty-selection-only", action="store_true",
@@ -5598,11 +6588,22 @@ if __name__ == "__main__":
     parser.add_argument("--provider-root-state-only", action="store_true",
                         help="Qualify retained production root mutation with a Java Gradle root")
     arguments = parser.parse_args()
-    if arguments.default_roots_only and any(value is True for name, value in vars(arguments).items() if name not in {"default_roots_only", "cached_build_associations_only"}):
+    if arguments.cached_topology_only and not arguments.resource_membership_only:
+        parser.error("--cached-topology-only requires --resource-membership-only")
+    if arguments.default_import_state_only and (not arguments.default_roots_only or arguments.cached_build_associations_only or arguments.maven_repository is None):
+        parser.error("--default-import-state-only requires --default-roots-only --maven-repository without --cached-build-associations-only")
+
+    if arguments.default_roots_only and any(value is True for name, value in vars(arguments).items() if name not in {"default_roots_only", "cached_build_associations_only", "default_import_state_only"}):
         parser.error("--default-roots-only requires no other specialized mode")
 
     if arguments.workspace_scoped_module_details_only and not arguments.workspace_scoped_details_only:
         parser.error("--workspace-scoped-module-details-only requires --workspace-scoped-details-only")
+
+    if arguments.workspace_scoped_live_tool_settings_only and not arguments.workspace_scoped_details_only:
+        parser.error("--workspace-scoped-live-tool-settings-only requires --workspace-scoped-details-only")
+
+    if arguments.workspace_scoped_live_tool_settings_dual_stack and not arguments.workspace_scoped_live_tool_settings_only:
+        parser.error("--workspace-scoped-live-tool-settings-dual-stack requires --workspace-scoped-live-tool-settings-only")
 
     if arguments.workspace_scoped_details_only and not (arguments.workspace_scoped_policy_only and arguments.cached_build_associations_only):
         parser.error("--workspace-scoped-details-only requires --workspace-scoped-policy-only --cached-build-associations-only")
@@ -5630,11 +6631,14 @@ if __name__ == "__main__":
 
     if arguments.workspace_scoped_import_only and (not arguments.startup_selection_only or any(
             value is True for name, value in vars(arguments).items()
-            if name not in {"workspace_scoped_import_only", "workspace_scoped_root_only", "workspace_scoped_module_only", "workspace_scoped_policy_only", "workspace_scoped_default_policy_only", "cached_build_associations_only", "workspace_scoped_empty_selection_only", "workspace_scoped_reselection_only", "workspace_scoped_details_only", "workspace_scoped_module_details_only", "startup_selection_only"})):
+            if name not in {"workspace_scoped_import_only", "workspace_scoped_root_only", "workspace_scoped_module_only", "workspace_scoped_policy_only", "workspace_scoped_default_policy_only", "cached_build_associations_only", "workspace_scoped_empty_selection_only", "workspace_scoped_reselection_only", "workspace_scoped_details_only", "workspace_scoped_module_details_only", "workspace_scoped_live_tool_settings_only", "workspace_scoped_live_tool_settings_dual_stack", "startup_selection_only"})):
         parser.error("--workspace-scoped-import-only requires --startup-selection-only without other specialized modes")
 
     if arguments.single_provider_configurations_only and not arguments.startup_configurations_only:
         parser.error("--single-provider-configurations-only requires --startup-configurations-only")
+    if arguments.single_provider_replay_only and (not arguments.startup_configurations_only
+                                                or arguments.single_provider_configurations_only):
+        parser.error("--single-provider-replay-only requires --startup-configurations-only and its own fixture run")
 
     if arguments.startup_configurations_only and (not arguments.startup_selection_only or any([
             arguments.root_state_only, arguments.startup_metadata_only, arguments.linked_root_phase_only,
@@ -5713,7 +6717,9 @@ if __name__ == "__main__":
         parser.error("--guarded-phase-only requires --import-selection-only without --mutation-failures-only")
     if arguments.mutation_failures_only and not arguments.import_selection_only:
         parser.error("--mutation-failures-only requires --import-selection-only")
-    if arguments.default_roots_only:
+    if arguments.default_import_state_only:
+        probe_default_import_enablement(arguments)
+    elif arguments.default_roots_only:
         probe_default_roots(arguments)
     elif arguments.generated_source_declarations_only:
         probe_generated_source_declarations(arguments)

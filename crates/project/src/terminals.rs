@@ -18,8 +18,11 @@ use std::{
 use task::{
     Shell, ShellBuilder, ShellKind, SpawnInTerminal, StructuredTaskHandle, StructuredTerminalId,
 };
+#[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+pub use terminal::NativeProfileTaskDestination;
+pub use terminal::Terminal;
 use terminal::{
-    TaskState, TaskStatus, Terminal, TerminalBuilder, insert_zed_terminal_env,
+    TaskState, TaskStatus, TerminalBuilder, insert_zed_terminal_env,
     terminal_settings::TerminalSettings,
 };
 use util::{
@@ -32,12 +35,31 @@ pub struct Terminals {
     pub(crate) local_handles: Vec<WeakEntity<terminal::Terminal>>,
 }
 
+pub type TaskTerminalCheck = Box<dyn FnOnce(&mut gpui::AsyncApp) -> Task<Result<()>>>;
+
+#[cfg(all(
+    target_os = "linux",
+    feature = "cargo-workspace",
+    feature = "rust-coverage"
+))]
+pub struct LinuxNativeCargoTask<Output> {
+    pub terminal: Entity<Terminal>,
+    pub completion: Task<Result<Output>>,
+}
+
 pub struct PreparedNativeTerminalLaunch {
     _private: (),
     #[cfg(all(target_os = "macos", feature = "cargo-workspace"))]
     project_id: gpui::EntityId,
     #[cfg(all(target_os = "macos", feature = "cargo-workspace"))]
-    admission: crate::profile_results_store::NativeTerminalTaskAdmission,
+    admission: MacOsNativeTerminalAdmission,
+}
+
+#[cfg(all(target_os = "macos", feature = "cargo-workspace"))]
+enum MacOsNativeTerminalAdmission {
+    Cargo(Box<crate::profile_results_store::NativeTerminalTaskAdmission>),
+    #[cfg(feature = "rust-coverage")]
+    Coverage(Box<crate::task_store::PreparedMacOsCoverageTerminal>),
 }
 
 impl PreparedNativeTerminalLaunch {
@@ -49,14 +71,36 @@ impl PreparedNativeTerminalLaunch {
         Self {
             _private: (),
             project_id,
-            admission,
+            admission: MacOsNativeTerminalAdmission::Cargo(Box::new(admission)),
+        }
+    }
+
+    #[cfg(all(
+        target_os = "macos",
+        feature = "cargo-workspace",
+        feature = "rust-coverage"
+    ))]
+    pub(crate) fn from_coverage(
+        project_id: gpui::EntityId,
+        admission: crate::task_store::PreparedMacOsCoverageTerminal,
+    ) -> Self {
+        Self {
+            _private: (),
+            project_id,
+            admission: MacOsNativeTerminalAdmission::Coverage(Box::new(admission)),
         }
     }
 
     pub fn validate_launch(&self, launch: &SpawnInTerminal) -> Result<()> {
         #[cfg(all(target_os = "macos", feature = "cargo-workspace"))]
         {
-            self.admission.validate_launch(launch)
+            match &self.admission {
+                MacOsNativeTerminalAdmission::Cargo(admission) => admission.validate_launch(launch),
+                #[cfg(feature = "rust-coverage")]
+                MacOsNativeTerminalAdmission::Coverage(admission) => {
+                    admission.validate_launch(launch)
+                }
+            }
         }
         #[cfg(not(all(target_os = "macos", feature = "cargo-workspace")))]
         {
@@ -205,11 +249,17 @@ impl Project {
         cx: &mut Context<Self>,
     ) -> Result<Task<Result<NativeTaskEnvironmentRecipe>>> {
         anyhow::ensure!(
-            cfg!(target_os = "macos")
-                && self.is_local()
+            cfg!(any(
+                target_os = "macos",
+                all(
+                    target_os = "linux",
+                    feature = "cargo-workspace",
+                    feature = "rust-coverage"
+                )
+            )) && self.is_local()
                 && !self.is_shared()
                 && !self.isolated_recipe_test,
-            "Checked native Task environments require a local macOS project"
+            "Checked native Task environments require a supported local project"
         );
         anyhow::ensure!(
             directory.is_absolute()
@@ -372,6 +422,289 @@ impl Project {
         pending_launch: Option<crate::task_store::PendingExperimentalTaskLaunch>,
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Terminal>>> {
+        self.create_terminal_task_with_preflight(
+            spawn_task,
+            structured_task,
+            native,
+            pending_launch,
+            None,
+            cx,
+        )
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        feature = "cargo-workspace",
+        feature = "rust-coverage"
+    ))]
+    pub fn start_selected_linux_native_cargo_build_task(
+        &mut self,
+        run_id: uuid::Uuid,
+        spawn_task: SpawnInTerminal,
+        structured_task: Option<StructuredTaskHandle>,
+        report_limit: usize,
+        cx: &mut Context<Self>,
+    ) -> Result<
+        Task<Result<LinuxNativeCargoTask<crate::cargo_workspace_store::LinuxNativeCargoWorkload>>>,
+    > {
+        let pending = crate::task_store::PendingExperimentalTaskLaunch::new(&spawn_task, cx)?;
+        let store = self.cargo_workspace_store().clone();
+        Ok(cx.spawn(async move |project, cx| {
+            let project = project.upgrade().ok_or_else(|| {
+                anyhow::anyhow!("Native Cargo Project disappeared before admission")
+            })?;
+            let build = store
+                .update(cx, |store, cx| {
+                    store.prepare_linux_native_cargo_build(
+                        project.clone(),
+                        run_id,
+                        spawn_task.clone(),
+                        cx,
+                    )
+                })?
+                .await
+                .map_err(|error| error.context("Preparing the reviewed Linux Cargo build"))?;
+            let (builder, observation) = project.update(cx, |project, cx| {
+                project.validate_linux_native_cargo_stage(
+                    &spawn_task,
+                    structured_task.as_ref(),
+                    cx,
+                )?;
+                if let Some(pending) = &pending {
+                    pending.check(&spawn_task, cx)?;
+                }
+                TerminalBuilder::new_with_native_cargo_build_task(
+                    spawn_task,
+                    structured_task.clone(),
+                    build.invocation().clone(),
+                    report_limit,
+                    cx.entity_id().as_u64(),
+                    cx,
+                )
+            })?;
+            let builder = builder.await?;
+            let terminal = project.update(cx, |project, cx| {
+                project.register_task_terminal(builder, structured_task, cx)
+            });
+            let completion = store
+                .update(cx, |store, cx| {
+                    store.finish_linux_native_cargo_build(build, observation, cx)
+                })
+                .map_err(|error| {
+                    error.context("Attaching the authenticated Linux Cargo completion")
+                })?;
+            drop(pending);
+            Ok(LinuxNativeCargoTask {
+                terminal,
+                completion,
+            })
+        }))
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        feature = "cargo-workspace",
+        feature = "rust-coverage"
+    ))]
+    fn validate_linux_native_cargo_stage(
+        &self,
+        launch: &SpawnInTerminal,
+        structured_task: Option<&StructuredTaskHandle>,
+        cx: &App,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.is_local()
+                && !self.is_shared()
+                && !self.is_disconnected(cx)
+                && !crate::trusted_worktrees::TrustedWorktrees::has_restricted_worktrees(
+                    &self.worktree_store(),
+                    cx,
+                ),
+            "Native Cargo profiling requires a trusted local Project"
+        );
+        anyhow::ensure!(
+            !structured_task.is_some_and(|handle| handle.state().is_terminal()),
+            "Native Cargo Task was cancelled before launch"
+        );
+        crate::task_store::validate_experimental_task_requirements(launch, cx)
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        feature = "cargo-workspace",
+        feature = "rust-coverage"
+    ))]
+    pub fn start_selected_linux_native_cargo_runtime_task(
+        &mut self,
+        workload: crate::cargo_workspace_store::LinuxNativeCargoWorkload,
+        installed_runner: PathBuf,
+        workload_arguments: Vec<String>,
+        structured_task: Option<StructuredTaskHandle>,
+        cx: &mut Context<Self>,
+    ) -> Result<
+        Task<Result<LinuxNativeCargoTask<crate::cargo_workspace_store::LinuxNativeCargoRuntime>>>,
+    > {
+        use crate::cargo_workspace_store::LinuxNativeCargoRuntime;
+
+        let launch = workload.stage_launch("Prepare the selected Cargo workload");
+        self.validate_linux_native_cargo_stage(&launch, structured_task.as_ref(), cx)?;
+        let store = self.cargo_workspace_store().clone();
+        let filesystem = self.fs.clone();
+        Ok(cx.spawn(async move |project, cx| {
+            let workload = store
+                .update(cx, |store, cx| {
+                    store.renew_linux_native_cargo_workload(workload, cx)
+                })?
+                .await?;
+            let (workload, invocation, runner) = cx
+                .background_spawn({
+                    let filesystem = filesystem.clone();
+                    async move {
+                        let (invocation, runner) = workload
+                            .runtime_invocation(
+                                filesystem.as_ref(),
+                                installed_runner,
+                                workload_arguments,
+                            )
+                            .await?;
+                        Ok::<_, anyhow::Error>((workload, invocation, runner))
+                    }
+                })
+                .await?;
+            let (builder, observation) = project.update(cx, |project, cx| {
+                project.validate_linux_native_cargo_stage(&launch, structured_task.as_ref(), cx)?;
+                TerminalBuilder::new_with_native_cargo_runtime_task(
+                    launch,
+                    structured_task.clone(),
+                    invocation,
+                    cx.entity_id().as_u64(),
+                    cx,
+                )
+            })??;
+            let builder = builder.await?;
+            project.update(cx, |project, cx| {
+                let terminal = project.register_task_terminal(builder, structured_task, cx);
+                let completion = cx.spawn(async move |_, cx| {
+                    let terminal::LinuxNativeTaskOutcome::Completed(status, Some(observed)) =
+                        observation.finish().await?
+                    else {
+                        anyhow::bail!(
+                            "The selected Cargo preparation did not return its runtime environment"
+                        );
+                    };
+                    anyhow::ensure!(status.success(), "The selected Cargo preparation failed");
+                    let workload = store
+                        .update(cx, |store, cx| {
+                            store.renew_linux_native_cargo_workload(workload, cx)
+                        })?
+                        .await?;
+                    let runner = cx
+                        .background_spawn(async move {
+                            runner.revalidate(filesystem.as_ref()).await?;
+                            Ok::<_, anyhow::Error>(runner)
+                        })
+                        .await?;
+                    Ok(LinuxNativeCargoRuntime {
+                        workload,
+                        runner,
+                        observed,
+                    })
+                });
+                LinuxNativeCargoTask {
+                    terminal,
+                    completion,
+                }
+            })
+        }))
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        feature = "cargo-workspace",
+        feature = "rust-coverage"
+    ))]
+    pub fn start_selected_linux_native_cargo_profile_task(
+        &mut self,
+        mut runtime: crate::cargo_workspace_store::LinuxNativeCargoRuntime,
+        collector: PathBuf,
+        structured_task: Option<StructuredTaskHandle>,
+        cx: &mut Context<Self>,
+    ) -> Result<Task<Result<LinuxNativeCargoTask<terminal::SealedNativeProfileTask>>>> {
+        let launch = runtime
+            .workload
+            .stage_launch("Capture the selected Cargo profile");
+        self.validate_linux_native_cargo_stage(&launch, structured_task.as_ref(), cx)?;
+        let store = self.cargo_workspace_store().clone();
+        let filesystem = self.fs.clone();
+        let executor = cx.background_executor().clone();
+        Ok(cx.spawn(async move |project, cx| {
+            runtime.workload = store
+                .update(cx, |store, cx| {
+                    store.renew_linux_native_cargo_workload(runtime.workload, cx)
+                })?
+                .await?;
+            let (runtime, invocation, report, collector_image) = cx
+                .background_spawn({
+                    let filesystem = filesystem.clone();
+                    async move {
+                        let report = terminal::NativeProfileTaskReservation::new()?;
+                        let (invocation, collector_image) = runtime
+                            .profile_invocation(filesystem.as_ref(), collector, &report, &executor)
+                            .await?;
+                        Ok::<_, anyhow::Error>((runtime, invocation, report, collector_image))
+                    }
+                })
+                .await?;
+            let (builder, observation) = project.update(cx, |project, cx| {
+                project.validate_linux_native_cargo_stage(&launch, structured_task.as_ref(), cx)?;
+                TerminalBuilder::new_with_native_cargo_profile_task(
+                    launch,
+                    structured_task.clone(),
+                    invocation,
+                    report,
+                    cx.entity_id().as_u64(),
+                    cx,
+                )
+            })??;
+            let builder = builder.await?;
+            project.update(cx, |project, cx| {
+                let terminal = project.register_task_terminal(builder, structured_task, cx);
+                let completion = cx.spawn(async move |_, cx| {
+                    let terminal::LinuxNativeTaskOutcome::Completed(status, Some(profile)) =
+                        observation.finish().await?
+                    else {
+                        anyhow::bail!("Native Linux profiling did not return a sealed recording");
+                    };
+                    anyhow::ensure!(status.success(), "Native Linux profiling failed");
+                    store
+                        .update(cx, |store, cx| {
+                            store.renew_linux_native_cargo_workload(runtime.workload, cx)
+                        })?
+                        .await?;
+                    cx.background_spawn(async move {
+                        collector_image.revalidate(filesystem.as_ref()).await?;
+                        runtime.runner.revalidate(filesystem.as_ref()).await
+                    })
+                    .await?;
+                    Ok(profile)
+                });
+                LinuxNativeCargoTask {
+                    terminal,
+                    completion,
+                }
+            })
+        }))
+    }
+
+    pub fn create_terminal_task_with_preflight(
+        &mut self,
+        spawn_task: SpawnInTerminal,
+        structured_task: Option<StructuredTaskHandle>,
+        native: Option<PreparedNativeTerminalLaunch>,
+        pending_launch: Option<crate::task_store::PendingExperimentalTaskLaunch>,
+        check_before_spawn: Option<TaskTerminalCheck>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Entity<Terminal>>> {
         let pending_launch = match pending_launch {
             Some(pending_launch) => {
                 if let Err(error) = pending_launch.check(&spawn_task, cx) {
@@ -400,9 +733,15 @@ impl Project {
                 spawn_task,
                 structured_task,
                 pending_launch,
+                check_before_spawn,
                 cx,
             );
         };
+        if check_before_spawn.is_some() {
+            return Task::ready(Err(anyhow::anyhow!(
+                "A direct native Task cannot use a separate terminal check"
+            )));
+        }
         #[cfg(all(target_os = "macos", feature = "cargo-workspace"))]
         {
             let initial = || -> Result<()> {
@@ -421,11 +760,25 @@ impl Project {
             if let Err(error) = initial() {
                 return Task::ready(Err(error));
             }
+            let project_id = native.project_id;
+            let admission = match native.admission {
+                MacOsNativeTerminalAdmission::Cargo(admission) => *admission,
+                #[cfg(feature = "rust-coverage")]
+                MacOsNativeTerminalAdmission::Coverage(admission) => {
+                    return self.launch_local_macos_coverage_terminal(
+                        *admission,
+                        spawn_task,
+                        structured_task,
+                        pending_launch,
+                        cx,
+                    );
+                }
+            };
             cx.spawn(async move |project, cx| {
                 let original_project = project
                     .upgrade()
                     .context("Native terminal Project disappeared")?;
-                let renewal = native.admission.renew_for_terminal(
+                let renewal = admission.renew_for_terminal(
                     original_project.clone(),
                     spawn_task.clone(),
                     cx,
@@ -450,7 +803,7 @@ impl Project {
                         anyhow::ensure!(
                             project.is_local()
                                 && !project.is_shared()
-                                && native.project_id == cx.entity_id(),
+                                && project_id == cx.entity_id(),
                             "Native terminal Project route changed before direct launch"
                         );
                         anyhow::ensure!(
@@ -537,6 +890,7 @@ impl Project {
         spawn_task: SpawnInTerminal,
         structured_task: Option<StructuredTaskHandle>,
         pending_launch: Option<crate::task_store::PendingExperimentalTaskLaunch>,
+        check_before_spawn: Option<TaskTerminalCheck>,
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Terminal>>> {
         if let Err(error) =
@@ -558,7 +912,18 @@ impl Project {
                 "The structured Task was cancelled before environment or terminal preparation"
             )));
         }
-        let is_via_remote = self.remote_client.is_some();
+        let remote_session = match self.remote_connection_state(cx) {
+            Some(remote::ConnectionState::Connected) => {
+                Some(self.environment.read(cx).remote_session_generation())
+            }
+            Some(_) => {
+                return Task::ready(Err(anyhow::anyhow!(
+                    "Reconnect to the project host before running this Task"
+                )));
+            }
+            None => None,
+        };
+        let is_via_remote = remote_session.is_some();
 
         if spawn_task.windows_direct_program && (!cfg!(windows) || is_via_remote) {
             return Task::ready(Err(anyhow::anyhow!(
@@ -705,9 +1070,28 @@ impl Project {
                     .await?;
             }
 
+            if let Some(check) = check_before_spawn {
+                anyhow::ensure!(
+                    !structured_task
+                        .as_ref()
+                        .is_some_and(|handle| handle.state().is_terminal()),
+                    "The structured Task was cancelled before terminal creation"
+                );
+                check(cx).await?;
+            }
             let preparation_handle = structured_task.clone();
-            let builder = project
-                .update(cx, move |_, cx| {
+            let (builder, cancellation) = project
+                .update(cx, move |project, cx| {
+                    anyhow::ensure!(
+                        project.remote_client == remote_client
+                            && remote_session.is_none_or(|generation| {
+                                project.remote_connection_state(cx)
+                                    == Some(remote::ConnectionState::Connected)
+                                    && project.environment.read(cx).remote_session_generation()
+                                        == generation
+                            }),
+                        "The remote connection changed while preparing this Task. Run it again once connected."
+                    );
                     crate::task_store::validate_experimental_task_requirements(&spawn_task, cx)?;
                     if let Some(pending_launch) = pending_launch.as_ref() {
                         pending_launch.check(&spawn_task, cx)?;
@@ -727,7 +1111,8 @@ impl Project {
                         )
                     };
 
-                    let (shell, env) = {
+                    let managed_task = spawn_task.command.is_some();
+                    let (shell, env, cancellation) = {
                         let requires_shell_activation =
                             !activation_script.is_empty() && !spawn_task.windows_direct_program;
                         let to_run = requires_shell_activation.then(|| format_to_run(&spawn_task));
@@ -751,6 +1136,7 @@ impl Project {
                                         env,
                                         path,
                                         remote_client,
+                                        managed_task,
                                         cx,
                                     )?
                                 }
@@ -762,6 +1148,7 @@ impl Project {
                                     env,
                                     path,
                                     remote_client,
+                                    managed_task,
                                     cx,
                                 )?,
                             },
@@ -782,6 +1169,7 @@ impl Project {
                                             title_override: None,
                                         },
                                         env,
+                                        None,
                                     )
                                 }
                                 _ => (
@@ -795,12 +1183,13 @@ impl Project {
                                         Shell::System
                                     },
                                     env,
+                                    None,
                                 ),
                             },
                         }
                     };
                     drop(pending_launch);
-                    anyhow::Ok(TerminalBuilder::new(
+                    anyhow::Ok((TerminalBuilder::new(
                         local_path.map(|path| path.to_path_buf()),
                         task_state,
                         shell,
@@ -816,16 +1205,16 @@ impl Project {
                         cx,
                         activation_script,
                         path_style,
-                    ))
-                })??
-                .await?;
+                    ), cancellation))
+                })??;
+            let builder = builder.await?.with_remote_task_cancellation(cancellation);
             project.update(cx, move |this, cx| {
                 this.register_task_terminal(builder, structured_task, cx)
             })
         })
     }
 
-    fn register_task_terminal(
+    pub(crate) fn register_task_terminal(
         &mut self,
         builder: TerminalBuilder,
         structured_task: Option<StructuredTaskHandle>,
@@ -995,7 +1384,9 @@ impl Project {
                     let (shell, env) = {
                         match remote_client {
                             Some(remote_client) => {
-                                create_remote_shell(None, env, path, remote_client, cx)?
+                                let (shell, env, _) =
+                                    create_remote_shell(None, env, path, remote_client, false, cx)?;
+                                (shell, env)
                             }
                             None => (settings.shell, env),
                         }
@@ -1337,7 +1728,7 @@ impl Project {
     }
 }
 
-fn merge_native_task_environment(
+pub(crate) fn merge_native_task_environment(
     mut directory_environment: HashMap<String, String>,
     terminal_environment: &HashMap<String, String>,
     task_environment: &HashMap<String, String>,
@@ -1374,8 +1765,13 @@ fn create_remote_shell(
     mut env: HashMap<String, String>,
     working_directory: Option<Arc<Path>>,
     remote_client: Entity<RemoteClient>,
+    managed_task: bool,
     cx: &mut App,
-) -> Result<(Shell, HashMap<String, String>)> {
+) -> Result<(
+    Shell,
+    HashMap<String, String>,
+    Option<util::command::Command>,
+)> {
     let isolated_recipe_test = matches!(remote_client.read(cx).connection_options(), remote::RemoteConnectionOptions::Docker(options) if options.isolated_recipe_test.is_some());
     if !isolated_recipe_test {
         insert_zed_terminal_env(&mut env, &release_channel::AppVersion::global(cx));
@@ -1386,14 +1782,31 @@ fn create_remote_shell(
         None => (None, &Vec::new()),
     };
 
-    let command = remote_client.read(cx).build_command(
-        program,
-        args.as_slice(),
-        &env,
-        working_directory.map(|path| path.display().to_string()),
-        None,
-        Interactive::Yes,
-    )?;
+    let working_directory = working_directory.map(|path| path.display().to_string());
+    let remote = remote_client.read(cx);
+    let managed = if managed_task && let Some(program) = program.as_deref() {
+        remote.build_managed_task_command(program, args, &env, working_directory.clone())?
+    } else {
+        None
+    };
+    let (command, cancellation) = match managed {
+        Some(managed) => {
+            let mut cancel = util::command::new_command(managed.cancel.program);
+            cancel.args(managed.cancel.args).envs(managed.cancel.env);
+            (managed.launch, Some(cancel))
+        }
+        None => (
+            remote.build_command(
+                program,
+                args,
+                &env,
+                working_directory,
+                None,
+                Interactive::Yes,
+            )?,
+            None,
+        ),
+    };
 
     log::debug!("Connecting to a remote server: {:?}", command.program);
     let host = remote_client.read(cx).connection_options().display_name();
@@ -1405,6 +1818,7 @@ fn create_remote_shell(
             title_override: Some(format!("{} — Terminal", host)),
         },
         command.env,
+        cancellation,
     ))
 }
 
@@ -1852,6 +2266,169 @@ mod tests {
     #[cfg(all(target_os = "macos", feature = "test-support"))]
     use gpui::BorrowAppContext as _;
     use pretty_assertions::assert_eq;
+
+    #[gpui::test]
+    async fn remote_task_rejects_environment_from_an_earlier_connection(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use futures::channel::oneshot;
+        use remote::{ConnectionState, RemoteClientEvent};
+
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            release_channel::init(semver::Version::new(0, 0, 0), cx);
+            cx.set_global(terminal::HeadlessTerminal(true));
+        });
+        let fs = crate::FakeFs::new(cx.executor());
+        let project = Project::test(fs, std::iter::empty::<&Path>(), cx).await;
+        let server_cx = &mut cx.new_app();
+        let (options, server, connection_guard) = RemoteClient::fake_server(cx, server_cx);
+        let server_context = server_cx.new(|_| ());
+        server.add_request_handler::<rpc::proto::Ping, _, _, _>(
+            server_context.downgrade(),
+            |_, _, _| async { Ok(rpc::proto::Ack {}) },
+        );
+        drop(connection_guard);
+        let remote_client = RemoteClient::connect_mock(options, cx).await;
+        let directory = PathBuf::from(util::path!("/remote-task"));
+        let (entered, waiting) = oneshot::channel();
+        let (release, held_environment) = oneshot::channel();
+        let pending = project.update(cx, |project, cx| {
+            project.remote_client = Some(remote_client.clone());
+            let shell = remote_client.read(cx).shell().expect("remote shell");
+            project.environment.update(cx, |environment, cx| {
+                let held = cx.spawn(async move |_, _| {
+                    entered.send(()).expect("Task is awaiting the environment");
+                    held_environment.await.expect("held environment reply")
+                });
+                environment.cache_remote_directory_environment_for_test(
+                    Shell::Program(shell),
+                    Arc::from(directory.as_path()),
+                    held,
+                );
+            });
+            project.create_terminal_task(
+                SpawnInTerminal {
+                    command: Some("printf".into()),
+                    args: vec!["remote task fixture".into()],
+                    cwd: Some(directory.clone()),
+                    ..Default::default()
+                },
+                cx,
+            )
+        });
+        waiting.await.expect("preparation is waiting for its host");
+        project.update(cx, |project, cx| {
+            for state in [ConnectionState::Reconnecting, ConnectionState::Connected] {
+                project.on_remote_client_event(
+                    remote_client.clone(),
+                    &RemoteClientEvent::ConnectionStateChanged(state),
+                    cx,
+                );
+            }
+        });
+        release
+            .send(Some(
+                [("JAVA_HOME".to_owned(), "/previous-session/jdk".to_owned())]
+                    .into_iter()
+                    .collect(),
+            ))
+            .expect("complete the earlier environment request");
+
+        let result = pending.await;
+        assert!(
+            result.as_ref().is_err_and(|error| error
+                .to_string()
+                .contains("remote connection changed while preparing this Task")),
+            "a Task must reject an environment from an earlier remote connection: {result:?}"
+        );
+        let current_environment = project.update(cx, |project, cx| {
+            let shell = remote_client
+                .read(cx)
+                .shell()
+                .expect("current remote shell");
+            project.resolve_directory_environment(
+                &shell,
+                Some(Arc::from(directory.as_path())),
+                Some(remote_client.clone()),
+                cx,
+            )
+        });
+        assert_eq!(current_environment.await, Some(HashMap::default()));
+
+        for cancelled in [false, true] {
+            let guarded_directory = PathBuf::from(util::path!("/remote-task-renewal"));
+            let (environment_started, waiting_for_environment) = oneshot::channel();
+            let (release_environment, held_environment) = oneshot::channel();
+            let (check_started, mut waiting_for_check) = oneshot::channel();
+            let task = SpawnInTerminal {
+                command: Some("printf".into()),
+                cwd: Some(guarded_directory.clone()),
+                ..Default::default()
+            };
+            let handle = StructuredTaskHandle::new(task.id.clone());
+            let pending = project.update(cx, |project, cx| {
+                let shell = remote_client.read(cx).shell().expect("remote shell");
+                project.environment.update(cx, |environment, cx| {
+                    let held = cx.spawn(async move |_, _| {
+                        environment_started
+                            .send(())
+                            .expect("Task requested host environment");
+                        held_environment.await.expect("release host environment")
+                    });
+                    environment.cache_remote_directory_environment_for_test(
+                        Shell::Program(shell),
+                        Arc::from(guarded_directory.as_path()),
+                        held,
+                    );
+                });
+                project.create_terminal_task_with_preflight(
+                    task,
+                    Some(handle.clone()),
+                    None,
+                    None,
+                    Some(Box::new(move |_| {
+                        check_started.send(()).expect("observe the late check");
+                        Task::ready(Err(anyhow::anyhow!("held host authorization expired")))
+                    })),
+                    cx,
+                )
+            });
+            waiting_for_environment
+                .await
+                .expect("wait for host environment");
+            assert!(
+                waiting_for_check
+                    .try_recv()
+                    .expect("late check still pending")
+                    .is_none()
+            );
+            if cancelled {
+                cx.update(|cx| assert!(handle.cancel(cx)));
+            }
+            release_environment
+                .send(Some(HashMap::default()))
+                .expect("release Task environment");
+            let error = pending.await.err().expect("the remote Task did not spawn");
+            if cancelled {
+                assert!(waiting_for_check.await.is_err());
+                assert_eq!(
+                    error.to_string(),
+                    "The structured Task was cancelled before terminal creation"
+                );
+                assert!(matches!(
+                    handle.state(),
+                    task::StructuredTaskState::Cancelled { .. }
+                ));
+            } else {
+                waiting_for_check
+                    .await
+                    .expect("final check runs after environment");
+                assert_eq!(error.to_string(), "held host authorization expired");
+            }
+        }
+    }
 
     #[test]
     fn terminal_task_working_directory_keeps_explicit_host_paths() {

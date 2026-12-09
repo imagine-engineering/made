@@ -609,15 +609,9 @@ impl RunningMode {
         <R::DapRequest as dap::requests::Request>::Response: 'static,
         <R::DapRequest as dap::requests::Request>::Arguments: 'static + Send,
     {
-        let request = Arc::new(request);
-
-        let request_clone = request.clone();
         let connection = self.client.clone();
-        self.executor.spawn(async move {
-            let args = request_clone.to_dap();
-            let response = connection.request::<R::DapRequest>(args).await?;
-            request.response_from_dap(response)
-        })
+        self.executor
+            .spawn(async move { request.send(&connection).await })
     }
 }
 
@@ -854,6 +848,9 @@ pub enum SessionEvent {
     Threads,
     InvalidateInlineValue,
     CapabilitiesLoaded,
+    DebuggeeTerminated {
+        natural: bool,
+    },
     RunInTerminal {
         request: RunInTerminalRequestArguments,
         sender: mpsc::Sender<Result<dap::RunInTerminalResponse>>,
@@ -1694,6 +1691,7 @@ impl Session {
                     thread_id,
                     start_frame: None,
                     levels: None,
+                    recover_java_frames: self.recovers_java_stack_frames(),
                 }
                 .into(),
             );
@@ -1762,7 +1760,13 @@ impl Session {
             Events::Exited(_event) => {
                 self.clear_active_debug_line(cx);
             }
-            Events::Terminated(_) => {
+            Events::Terminated(event) => {
+                let requests_restart = event
+                    .and_then(|event| event.restart)
+                    .is_some_and(|restart| restart != serde_json::Value::Bool(false));
+                cx.emit(SessionEvent::DebuggeeTerminated {
+                    natural: self.is_started() && !self.is_session_terminated && !requests_restart,
+                });
                 self.shutdown(cx).detach();
             }
             Events::Thread(event) => {
@@ -2723,6 +2727,7 @@ impl Session {
                     thread_id: thread_id.0,
                     start_frame: None,
                     levels: None,
+                    recover_java_frames: self.recovers_java_stack_frames(),
                 },
                 move |this, stack_frames, cx| {
                     let entry =
@@ -3108,6 +3113,10 @@ impl Session {
             return false;
         };
         local_mode.binary.request_args.request == StartDebuggingRequestArgumentsRequest::Attach
+    }
+
+    fn recovers_java_stack_frames(&self) -> bool {
+        cfg!(feature = "jvm-tools") && self.adapter.0.as_ref() == "Java" && self.is_attached()
     }
 
     pub fn disconnect_client(&mut self, cx: &mut Context<Self>) {

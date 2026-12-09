@@ -28,6 +28,12 @@ The class and method are deliberately unambiguous. The fixture does not justify
 inferring an invocable method from arbitrary display names or parameterized
 cases.
 
+Build the default reactor before opening it for mixed-language Java editing.
+The library's Eclipse compiler preference preserves Maven-compiled Kotlin
+classes during JDTLS builds. The application's explicit binary classpath entry
+lets JDTLS resolve those classes alongside the Maven project reference. It
+points to the reactor's current output, which the offline build refreshes.
+
 With `-Dmaven.repo.local` pointing at an empty directory, the same `-o`
 command fails before compilation and names the missing
 `maven-resources-plugin:3.4.0`. This verifies an incomplete-cache failure of
@@ -87,3 +93,86 @@ Only rootUri and pomUri are replaced with stable synthetic test URIs; component,
 occurrence, edge and cut-cycle facts are unchanged. Decoder tests qualify the
 Rust boundary, not a new provider/native/remote/release journey. The original
 source-bound evidence remains in the immutable occurrence archive.
+
+## Mounted dependency diagram and analyzer
+
+Use a disposable copy of the cached Maven repository under
+`$fixture/maven-home/repository`. From the repository root, run
+`python3 crates/project/test_data/groovy_jvm_maven/prepare-diagram-fixture.py "$fixture"`.
+The generator adds five cached POMs and six empty fixture JARs. The Java module
+can import with its artifacts present even though one transitive descriptor is
+absent. Two branches request different versions of `shared`. Resolver retains
+both occurrences and mediates to the first version.
+
+Set `GROOVY_MAVEN_GRAPH_ROOT` to `$fixture/graph-project`,
+`GROOVY_MAVEN_GRAPH_SETTINGS` to `$fixture/settings.xml`, and set
+`GROOVY_JDTLS_LAUNCHER`, `GROOVY_LSP_JAVA_HOME`, and
+`GROOVY_MAVEN_MODEL_JAR` to the pinned JDTLS launcher, provider JDK, and
+verified Groovy provider bundle. Build the `tasks_ui` library tests offline and
+run the test binary in an environment that allows loopback and denies external
+network access.
+
+```sh
+cargo test --locked --offline -p tasks_ui --features jvm-workflow-test-support --lib --no-run
+<tasks_ui-test-binary> --ignored --exact --nocapture \
+  test_explorer::jvm_workflow::cached_maven_graph_reaches_mounted_dependency_analyzer
+```
+
+The mounted test exercises cached collection, diagram and analyzer navigation,
+and conflict and unresolved filters against the real provider response.
+
+## Mounted Effective POM Task
+
+Use a disposable copy of the cached Maven home under `$fixture/maven-home`.
+Keep the existing fixture's compiler plugin cache and the pinned wrapper
+distribution, and include Maven Help Plugin 3.5.2 and its dependencies.
+Run `python3 crates/project/test_data/groovy_jvm_maven/prepare-effective-pom-fixture.py "$fixture"`
+to create the Java project and its offline settings.
+
+Set `GROOVY_EFFECTIVE_POM_ROOT` to `$fixture/effective-pom-project` and
+`GROOVY_EFFECTIVE_POM_SETTINGS` to `$fixture/settings with spaces.xml`. Use
+the same pinned JDTLS inputs as the mounted diagram test. Set
+`MAVEN_USER_HOME` to `$fixture/maven-home` and set `JAVA_HOME` to the pinned
+build JDK. Use the same offline test build and loopback-only sandbox.
+
+```sh
+<tasks_ui-test-binary> --ignored --exact --nocapture \
+  test_explorer::jvm_workflow::cached_effective_pom_runs_from_maven_view_through_tasks
+```
+
+The test selects the provider-reported goal in the Maven view and waits for
+the real Task terminal to exit. The generated effective POM must contain the
+settings-selected value in its top-level project properties.
+
+With a fresh copy of the same fixture, run
+`test_explorer::jvm_workflow::cached_maven_help_goals_run_in_queue_order_with_task_options`
+using the same test binary and flags. The queue test sets a profile override
+through **Task options**, removes and re-adds the last goal, then checks the
+ordered Maven process and the overridden effective model.
+
+## Mounted Maven source archive check
+
+Prepare two disposable Maven homes with the same warm Maven Dependency Plugin
+3.10.0 cache, pinned wrapper distribution, and Commons Lang 3.17.0 binary
+and sources. Omit only `commons-lang3-3.17.0-sources.jar` from the second
+copy. In each fixture root, run the same preparation script with
+`--source-archives`. Set `GROOVY_MAVEN_SOURCE_ROOT` to
+`$fixture/source-archive-project` and `GROOVY_MAVEN_SOURCE_SETTINGS` to
+`$fixture/settings with spaces.xml`. Set `MAVEN_USER_HOME` to the matching
+`$fixture/maven-home` and use the same pinned JDKs, JDTLS and loopback-only
+sandbox as above.
+
+Run the following tests separately with the populated and source-omitted
+fixtures, respectively.
+
+```sh
+<tasks_ui-test-binary> --ignored --exact --nocapture \
+  test_explorer::jvm_workflow::cached_maven_sources_are_reported_in_task_terminal
+<tasks_ui-test-binary> --ignored --exact --nocapture \
+  test_explorer::jvm_workflow::missing_maven_sources_are_reported_in_successful_task
+```
+
+Both tests select the provider-reported `resolve-sources` goal and verify
+the exact offline Task command. Maven can exit successfully in both cases.
+The populated fixture must list the `sources` classifier under resolved
+artifacts. The omitted fixture must report no resolved artifacts.

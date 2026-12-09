@@ -779,6 +779,14 @@ message StatusUpdate {
     ServerBinaryStatus binary = 2;
     ServerHealth health = 3;
   }
+  optional KotlinWorkspaceImportPhase kotlin_workspace_import = 4;
+  optional bool jdtls_build_import_blocked = 5;
+}
+
+enum KotlinWorkspaceImportPhase {
+  KOTLIN_WORKSPACE_IMPORT_STARTED = 0;
+  KOTLIN_WORKSPACE_IMPORT_FAILED = 1;
+  KOTLIN_WORKSPACE_IMPORT_SUCCEEDED = 2;
 }
 
 enum ServerHealth {
@@ -1199,6 +1207,48 @@ message GetJdtlsProjectSnapshot {
   uint64 request_id = 4;
 }
 
+message SynchronizeRemoteGradleMetadata {
+  uint64 project_id = 1;
+  uint32 protocol_version = 2;
+  uint64 session_generation = 3;
+  uint64 worktree_id = 4;
+}
+
+message ReimportRemoteGradleProjects {
+  uint64 project_id = 1;
+  uint32 protocol_version = 2;
+  uint64 session_generation = 3;
+  uint64 worktree_id = 4;
+  optional uint64 request_id = 5;
+}
+
+message ReimportRemoteMavenProjects {
+  uint64 project_id = 1;
+  uint32 protocol_version = 2;
+  uint64 session_generation = 3;
+  uint64 worktree_id = 4;
+  optional uint64 request_id = 5;
+}
+
+message CancelRemoteJvmBuildReimport {
+  uint64 project_id = 1;
+  uint64 session_generation = 2;
+  uint64 worktree_id = 3;
+  uint64 request_id = 4;
+}
+
+message CancelRemoteJvmBuildReimportResponse {
+  bool cancelled = 1;
+}
+
+message CheckKotlinLspRelease {
+  uint64 project_id = 1;
+}
+
+message KotlinLspReleaseResponse {
+  optional string version = 1;
+}
+
 message JdtlsProjectSnapshotResponse {
   uint32 protocol_version = 1;
   uint64 request_id = 2;
@@ -1207,6 +1257,7 @@ message JdtlsProjectSnapshotResponse {
   repeated JdtlsProjectInfo projects = 5;
   bool partial = 6;
   JdtlsMavenSelectionFacts maven_selection = 7;
+  optional uint64 host_operation_generation = 8;
 }
 
 message JdtlsMavenSelectionFacts {
@@ -1386,6 +1437,7 @@ message JvmProjectConsumersResponse {
   uint32 protocol_version = 1;
   uint64 generation = 2;
   repeated ProjectPath accepted_roots = 3;
+  bool supports_reimport_cancellation = 4;
 }
 
 message KotlinWorkspaceSnapshotResponse {

@@ -2,6 +2,10 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use ring::signature::{Ed25519KeyPair, KeyPair as _};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use sim_runtime::{
+    general_video_codec_dependency_contract_signing_payload,
+    general_video_codec_package_signing_payload,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -10,8 +14,6 @@ use std::{
 
 const FIXTURE_SIGNER: &str = "sim.fixture.general-video";
 const FIXTURE_SEED_HEX: &str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
-const PACKAGE_DOMAIN: &[u8] = b"zed-sim-general-video-codec-package-v1\0";
-const DEPENDENCY_DOMAIN: &[u8] = b"zed-sim-general-video-codec-dependency-contract-v1\0";
 const ARCHIVE_SHA256: &str = "40973d44970dbc83ef302b0609f2e74982be2d85916dd2ee7472d30678a7abe6";
 const SIGNATURE_SHA256: &str = "9bd1689dce76b109034dcc4765a406e84e8799a2fd857b000c0a4d9744b70617";
 const SIGNING_FINGERPRINT: &str = "FCF986EA15E6E293A5644F10B4322F04D67658D8";
@@ -134,12 +136,23 @@ struct SignatureReceipt {
 }
 
 fn main() -> Result<()> {
-    let check = std::env::args()
-        .skip(1)
-        .any(|argument| argument == "--check");
-    let fixture = build_fixture()?;
-    let root =
+    let mut check = false;
+    let mut root =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/video/codec-package-bootstrap");
+    let mut arguments = std::env::args_os().skip(1);
+    while let Some(argument) = arguments.next() {
+        if argument == "--check" {
+            check = true;
+        } else if argument == "--output" {
+            root = arguments
+                .next()
+                .context("--output requires a directory")?
+                .into();
+        } else {
+            bail!("unrecognized argument {argument:?}");
+        }
+    }
+    let fixture = build_fixture()?;
     if check {
         check_fixture(&root, &fixture)
     } else {
@@ -184,7 +197,7 @@ fn build_fixture() -> Result<BTreeMap<String, Vec<u8>>> {
     ];
     let mut dependencies = Vec::new();
     for (identity, filename, soname, abi_version) in dependency_specs {
-        let bytes = elf_fixture(62, &[], &["libc.so.6"], soname, "ZED_FIXTURE_1")?;
+        let bytes = elf_fixture(62, &[], &["libc.so.6"], soname, "ZED_FIXTURE_1", true)?;
         let digest = sha256(&bytes);
         files.insert(filename.to_owned(), bytes);
         dependencies.push(Dependency {
@@ -217,6 +230,7 @@ fn build_fixture() -> Result<BTreeMap<String, Vec<u8>>> {
             &needed_refs,
             &soname,
             &contract.symbol_version_namespace,
+            identity != "avfilter",
         )?;
         let digest = sha256(&bytes);
         files.insert(filename.clone(), bytes);
@@ -257,6 +271,7 @@ fn build_fixture() -> Result<BTreeMap<String, Vec<u8>>> {
             ("libx264".to_owned(), "x264".to_owned()),
         ]),
         reviewed_system_sonames: [
+            "ld-linux-x86-64.so.2",
             "libc.so.6",
             "libdl.so.2",
             "libm.so.6",
@@ -270,9 +285,10 @@ fn build_fixture() -> Result<BTreeMap<String, Vec<u8>>> {
     let key_pair = fixture_key_pair()?;
     let dependency_receipt = sign_receipt(
         &key_pair,
-        DEPENDENCY_DOMAIN,
-        FIXTURE_SIGNER,
-        &dependency_bytes,
+        &general_video_codec_dependency_contract_signing_payload(
+            FIXTURE_SIGNER,
+            &dependency_bytes,
+        )?,
     )?;
     files.insert(
         "dependency-contract-v1.json".to_owned(),
@@ -355,7 +371,10 @@ fn build_fixture() -> Result<BTreeMap<String, Vec<u8>>> {
         let package_bytes = canonical_json(&package)?;
         files.insert("package-manifest.json".to_owned(), package_bytes);
         let coverage = coverage_bytes(&files)?;
-        let receipt = sign_receipt(&key_pair, PACKAGE_DOMAIN, FIXTURE_SIGNER, &coverage)?;
+        let receipt = sign_receipt(
+            &key_pair,
+            &general_video_codec_package_signing_payload(FIXTURE_SIGNER, &coverage)?,
+        )?;
         let metadata_bytes = u64::try_from(coverage.len())?
             .checked_add(u64::try_from(receipt.len())?)
             .and_then(|total| {
@@ -436,37 +455,12 @@ fn fixture_key_pair() -> Result<Ed25519KeyPair> {
     Ok(pair)
 }
 
-fn sign_receipt(
-    key_pair: &Ed25519KeyPair,
-    domain: &[u8],
-    signer: &str,
-    payload: &[u8],
-) -> Result<Vec<u8>> {
-    let signing_payload = signing_payload(domain, signer, payload)?;
+fn sign_receipt(key_pair: &Ed25519KeyPair, payload: &[u8]) -> Result<Vec<u8>> {
     canonical_json(&SignatureReceipt {
         schema_version: 1,
         algorithm: "ed25519",
-        signature: encode_hex(key_pair.sign(&signing_payload).as_ref()),
+        signature: encode_hex(key_pair.sign(payload).as_ref()),
     })
-}
-
-fn signing_payload(domain: &[u8], signer: &str, payload: &[u8]) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    bytes.try_reserve_exact(
-        domain
-            .len()
-            .checked_add(8)
-            .and_then(|length| length.checked_add(signer.len()))
-            .and_then(|length| length.checked_add(8))
-            .and_then(|length| length.checked_add(payload.len()))
-            .ok_or_else(|| anyhow!("signing payload length overflowed"))?,
-    )?;
-    bytes.extend_from_slice(domain);
-    bytes.extend_from_slice(&u64::try_from(signer.len())?.to_be_bytes());
-    bytes.extend_from_slice(signer.as_bytes());
-    bytes.extend_from_slice(&u64::try_from(payload.len())?.to_be_bytes());
-    bytes.extend_from_slice(payload);
-    Ok(bytes)
 }
 
 fn coverage_bytes(files: &BTreeMap<String, Vec<u8>>) -> Result<Vec<u8>> {
@@ -515,12 +509,21 @@ fn hex_nibble(value: u8) -> Result<u8> {
     }
 }
 
+fn elf_hash(name: &str) -> u32 {
+    name.bytes().fold(0, |hash, byte| {
+        let hash = (hash << 4) + u32::from(byte);
+        let high_bits = hash & 0xf000_0000;
+        (hash ^ (high_bits >> 24)) & !high_bits
+    })
+}
+
 fn elf_fixture(
     machine: u16,
     symbols: &[String],
     needed: &[&str],
     soname: &str,
     version_namespace: &str,
+    writable_dynamic: bool,
 ) -> Result<Vec<u8>> {
     let mut strings = vec![0_u8];
     let mut names = Vec::new();
@@ -544,8 +547,9 @@ fn elf_fixture(
 
     let program_offset = 64_usize;
     let program_entry_size = 56_usize;
-    let program_count = 2_usize;
-    let string_offset = 192_usize;
+    let program_count = 4_usize;
+    let page_size = 0x1000;
+    let string_offset = align(program_offset + program_entry_size * program_count, 16)?;
     let symbol_offset = align(string_offset + strings.len(), 8)?;
     let symbol_count = symbols
         .len()
@@ -575,7 +579,7 @@ fn elf_fixture(
         .len()
         .checked_mul(16)
         .ok_or_else(|| anyhow!("code table overflowed"))?;
-    let dynamic_offset = align(code_offset + code_size, 8)?;
+    let dynamic_offset = align(code_offset + code_size, page_size)?;
     let dynamic_entries = 10_usize
         .checked_add(needed_offsets.len())
         .ok_or_else(|| anyhow!("dynamic table overflowed"))?;
@@ -604,12 +608,24 @@ fn elf_fixture(
     let file_length = u64::try_from(bytes.len())?;
     write_u32(&mut bytes, program_offset, 1)?;
     write_u32(&mut bytes, program_offset + 4, 5)?;
-    write_u64(&mut bytes, program_offset + 32, file_length)?;
-    write_u64(&mut bytes, program_offset + 40, file_length)?;
-    write_u64(&mut bytes, program_offset + 48, 0x1000)?;
-    let dynamic_program = program_offset + program_entry_size;
+    let executable_size = u64::try_from(dynamic_offset)?;
+    write_u64(&mut bytes, program_offset + 32, executable_size)?;
+    write_u64(&mut bytes, program_offset + 40, executable_size)?;
+    write_u64(&mut bytes, program_offset + 48, u64::try_from(page_size)?)?;
+    let data_program = program_offset + program_entry_size;
+    let data_size = file_length - executable_size;
+    let dynamic_flags = if writable_dynamic { 6 } else { 4 };
+    write_u32(&mut bytes, data_program, 1)?;
+    write_u32(&mut bytes, data_program + 4, dynamic_flags)?;
+    write_u64(&mut bytes, data_program + 8, executable_size)?;
+    write_u64(&mut bytes, data_program + 16, executable_size)?;
+    write_u64(&mut bytes, data_program + 32, data_size)?;
+    write_u64(&mut bytes, data_program + 40, data_size)?;
+    write_u64(&mut bytes, data_program + 48, u64::try_from(page_size)?)?;
+    // Using both permissions exercises relocated and relative dynamic pointers.
+    let dynamic_program = data_program + program_entry_size;
     write_u32(&mut bytes, dynamic_program, 2)?;
-    write_u32(&mut bytes, dynamic_program + 4, 4)?;
+    write_u32(&mut bytes, dynamic_program + 4, dynamic_flags)?;
     write_u64(
         &mut bytes,
         dynamic_program + 8,
@@ -631,6 +647,11 @@ fn elf_fixture(
         u64::try_from(dynamic_size)?,
     )?;
     write_u64(&mut bytes, dynamic_program + 48, 8)?;
+    // glibc assumes an executable stack when PT_GNU_STACK is absent.
+    let stack_program = dynamic_program + program_entry_size;
+    write_u32(&mut bytes, stack_program, 0x6474_e551)?;
+    write_u32(&mut bytes, stack_program + 4, 6)?;
+    write_u64(&mut bytes, stack_program + 48, 16)?;
     bytes[string_offset..string_offset + strings.len()].copy_from_slice(&strings);
 
     for (index, (name_offset, symbol)) in names.iter().zip(symbols).enumerate() {
@@ -653,6 +674,7 @@ fn elf_fixture(
     write_u16(&mut bytes, version_definition_offset + 2, 1)?;
     write_u16(&mut bytes, version_definition_offset + 4, 1)?;
     write_u16(&mut bytes, version_definition_offset + 6, 1)?;
+    write_u32(&mut bytes, version_definition_offset + 8, elf_hash(soname))?;
     write_u32(&mut bytes, version_definition_offset + 12, 20)?;
     write_u32(&mut bytes, version_definition_offset + 16, 28)?;
     write_u32(
@@ -664,6 +686,11 @@ fn elf_fixture(
     write_u16(&mut bytes, callable_definition, 1)?;
     write_u16(&mut bytes, callable_definition + 4, 2)?;
     write_u16(&mut bytes, callable_definition + 6, 1)?;
+    write_u32(
+        &mut bytes,
+        callable_definition + 8,
+        elf_hash(version_namespace),
+    )?;
     write_u32(&mut bytes, callable_definition + 12, 20)?;
     write_u32(&mut bytes, callable_definition + 20, version_name_offset)?;
 
@@ -822,7 +849,8 @@ fn function_code(symbol: &str) -> Vec<u8> {
         symbol,
         "avcodec_find_encoder_by_name" | "avcodec_find_decoder"
     ) {
-        return vec![0xb8, 1, 0, 0, 0, 0xc3];
+        // Admission proves the descriptor address belongs to this library.
+        return vec![0x48, 0x8d, 0x05, 1, 0, 0, 0, 0xc3, 0];
     }
     vec![0x31, 0xc0, 0xc3]
 }

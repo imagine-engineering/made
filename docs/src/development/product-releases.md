@@ -15,6 +15,8 @@ required CI, package identities and updater namespaces. Copper (`rust`) uses
 preview and marks the draft as a prerelease. Unknown, ambiguous and malformed
 tags fail. Numeric version components must fit platform fields (0–65535).
 Groovy and Forge remain planned and retain their independent release controls.
+[Groovy prerelease preparation](./groovy-prerelease.md) describes its
+standalone workflow and qualification modes.
 Copper has no repository-variable enablement gate or replacement switch.
 
 Before signing, the workflow verifies the dispatch commit, main ancestry,

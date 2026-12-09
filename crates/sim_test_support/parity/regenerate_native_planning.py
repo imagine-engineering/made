@@ -19,17 +19,17 @@ PLUGIN_WIT_LINES = (
 
 
 DECISIONS = [
-    (1, "Use a native Rust production boundary", "Production execution lives in Zed-owned Rust crates and Zed-owned Rust workers. ComfyUI is permitted only in development test support and is mechanically absent from release dependency graphs and runtime paths. The existing macOS, Linux, and Windows bundle owners build, place, and sign or strip the canonical `comfy-worker` binary beside the Zed executable; `sim_runtime::WorkerLaunchConfig` is the sole packaged-worker path resolver, and desktop and CLI consumers request that checked sibling configuration without retaining filename-dependent path-resolution logic, path search, downloader, browser, external-server, Python, Node, or alternate-worker fallback. A versioned CLI report may expose the platform filename as boundary data, but it owns no location, validation, or launch policy."),
+    (1, "Use a native Rust production boundary", "Production execution lives in Zed-owned Rust crates and Zed-owned Rust workers. ComfyUI is permitted only in development test support and is mechanically absent from release dependency graphs and runtime paths. The existing macOS, Linux, and Windows bundle owners build, place, and sign or strip the canonical `sim-worker` binary beside the Zed executable; `sim_runtime::WorkerLaunchConfig` is the sole packaged-worker path resolver, and desktop and CLI consumers request that checked sibling configuration without retaining filename-dependent path-resolution logic, path search, downloader, browser, external-server, Python, Node, or alternate-worker fallback. A versioned CLI report may expose the platform filename as boundary data, but it owns no location, validation, or launch policy."),
     (2, "Negotiate a versioned native runtime profile", "A runtime profile records content roots, backend and device policy, memory policy, plugin set and grants, API-host policy, provider scope, and compatibility versions. It does not contain a ComfyUI execution endpoint."),
     (3, "Isolate lossless protocol and document types", "Workflow, prompt, HTTP, WebSocket, CLI, plugin, and private-worker types preserve unknown fields where safe. sim_runtime::WorkflowFormatDocument is the sole raw workflow parse, lossless-byte retention, format classification, recursive validation, and migration-provenance owner; the editable GraphDocument and template, plugin-mapping, execution, storage, and wire representations are checked projections that never repeat document validation or mutate the source implicitly. The workflow owner retains exact original bytes, exact string or numeric identifiers, unknown JSON values, and the locations of Python non-finite tokens. Typed adapters keep wire compatibility separate from runtime entities; the superseded sim_types WorkflowDocument parser is removed."),
     (4, "Replace ConnectionManager with RuntimeSupervisor", "RuntimeSupervisor owns worker process identities, device groups, private protocol health, and registry versions only. NativeApiServer and NativeHeadlessService own native API lifecycle; RuntimeSupervisor has no API-host or model-index readiness marker. ExecutionPresentationService plus ExecutionQueue are the pure canonical reducer for queue/history state and invariants, while ExecutionPresentationOwner is the sole serialized production mutation and persistence coordinator around that reducer. NativeExecutionController prepares an inert bounded actuator activation, the owner durably commits the resulting profile projection, and only then may the controller activate worker work; a failed prepare or persistence write leaves the live reducer and worker unchanged. The controller leases acknowledged work from the same owner and applies typed worker results through its durable canonical event allocator. Neither supervisor nor controller owns a second prompt queue. GPUI and API event bridges verify and project already-applied events instead of reducing them again. <!-- impl: crates/sim_runtime/src/execution_presentation.rs#ExecutionPresentationOwner -->"),
     (5, "Model mutable operations as journaled state machines", "Backend, model, plugin, registry, codec, update, download, and worker lifecycle operations use prepare, progress, commit, cancel, fail, and recover states with durable operation IDs. ExecutionPresentationService produces the bounded versioned prompt/attempt recovery projection containing exact queued plans and ordering, the next-attempt cursor, completed request identities, recent command receipts, source revision, and retained retry plans. ExecutionPresentationOwner stages every production command, acknowledgement, reconciliation, status change, and actuator event under one mutation gate; it persists the full projection before swapping live state, signals cancellation, or committing a prepared actuator activation. ComfyRuntimeDb validates and atomically replaces the profile envelope and all attempt envelopes through one savepoint, rejects stale or conflicting same-revision projections, and permits only an otherwise-identical monotonic source-revision advance. GPUI, API, controller, and headless restart paths clone the same `SharedExecutionPresentationService` owner handle, and UI bootstrap plus CLI restore the full envelope through that owner rather than loading attempts alone. OutputCommitter owns prepared and committed output-transaction state and retains bounded opaque projection metadata in each durable receipt; the native controller maps that metadata into canonical output events while holding the execution mutation lease across validation, publication, asset registration, and durable projection. A committed receipt whose projection write failed is reconciled exactly once on restart. RecoveryJournal stores only immutable attempt-scoped facts derived from genuine checked OutputCommitReceipt values. Restart restores queued work once, interrupts running or cancelling attempts without implicit retry, rolls back every uncommitted transaction through OutputCommitter, and preserves terminal history without duplicating prompt or commit ownership. <!-- impl: crates/sim_runtime/src/execution_presentation.rs#ExecutionPresentationOwner --> <!-- impl: crates/sim_runtime/src/persistence.rs#ComfyRuntimeDb --> <!-- impl: crates/sim_runtime/src/output_committer.rs#OutputCommitter --> <!-- impl: crates/sim_runtime/src/recovery.rs#RecoveryJournal -->"),
     (6, "Use a lossless workflow document with explicit adapters", "WorkflowFormatDocument is the authoritative immutable source document and retains legacy and current JSON, unknown nodes and fields, widgets, links, metadata, plugin mappings, and storage provenance. GraphDocument is its editable domain projection and owns graph mutation semantics, not a second raw parser or schema validator. Import gives templates priority, then workflow, API prompt, and A1111 parameters without executing; graph-to-prompt conversion wraps array literals, removes or resolves disabled nodes, applies virtual projections, and keeps exact textual IDs. Template instantiation records provenance, requirements, missing nodes, and a new document identity. A typed execution projection never destructively rewrites on open. Production project-item registration occurs after the editor claimant so canonical workflow suffixes reach GraphWorkspaceItem; single-file worktrees use the resolved filename when their relative path is empty. Malformed claimed workflows retain their original bytes and document identity in the canonical read-only graph diagnostic rather than opening as an ordinary editor. <!-- impl: crates/sim_ui/src/sim_ui.rs#register_native_workflow_project_item -->"),
-    (7, "Make graph mutations serializable commands", "The graph workspace item applies typed commands for nodes, links, widgets, selection, groups, layout, subgraphs, clipboard, undo, and redo. Commands own focus and accessibility consequences and are separately serializable from prompts."),
+    (7, "Make graph mutations serializable commands", "The graph workspace item applies typed commands for nodes, links, widgets, selection, groups, layout, subgraphs, clipboard, undo, and redo. Commands own focus and accessibility consequences and are separately serializable from prompts. Native execution resolves declarative subgraph boundaries into leaf-node connections with colon-delimited instance paths. Exposed widget values and typed boundary links follow those instance paths. The workflow embedded in the prompt metadata retains the original subgraph definitions and edit state."),
     (8, "Make compiled and signed manifests authoritative", "`sim_nodes::NodeRegistry` is the sole owner of bounded parsing, identity/feature collision validation, and immutable projection for the registered and inactive built-in node catalogs. Its process-local OnceLock retains the checked immutable schema projection and typed initialization result. Each built_in call clones independent registered and inactive catalog maps, retaining exact validation while avoiding repeated catalog parsing and hashing. <!-- impl: crates/sim_nodes/src/registry_generator.rs#NodeRegistry::built_in --> A signature-verified `sim_plugin_sdk::PluginNode` is the corresponding component-node metadata authority. `sim_model::ModelRegistry` is the sole owner for the backend-model catalog, typed source fields, and ambiguous read-side lookup candidates. `ObjectInfoRegistry` and `EarlySliceRegistry` are checked projections from `NodeRegistry`; they do not reconstruct or validate a second contract. None of these read-side registries decides executable identity, accepts mutable plugin registration, loads models, or dispatches code. `sim_runtime::NativeNodeRegistry` is the sole executable node binding and dispatch owner; its `RuntimeNodePresentation` is an atomic checked projection of exact signed component display/category/output-port metadata beside the executable descriptor, never a second metadata source. Runtime descriptors and API object-info are focused adapters from the applicable canonical catalog or signed manifest plus its exact compiled implementation binding; they may not invent metadata or validation. Only a compiled native implementation registered there or a signature-verified plugin projection from the Task 21 sealed adapter may become executable. Built-ins remain present when a namespaced plugin declares the same node identifier, and failed multi-node verified registration is atomic. Source object-info is a conformance wire format, never a production authority."),
-    (9, "Represent execution attempts independently", "Prompt, attempt, worker, queue, history, cache, and output identities are distinct. The attempt reducer accepts only legal state transitions and strictly increasing native event sequences, rejects every event after a terminal state, and represents retry with a new attempt ID plus an explicit source-attempt reference so stale progress and late cancellation cannot mutate newer attempts. `AttemptEvent.sequence` is the sole canonical execution sequence; WebSocket delivery and reconnect sequence values are bounded wire projections and never become execution-state owners."),
-    (10, "Serve HTTP and WebSocket compatibility natively", "A profile-scoped Rust compatibility host projects native commands, state, assets, queue, history, and event-bus transitions onto every cataloged HTTP and WebSocket contract. `NativeRuntimeHttpServices` is a focused adapter for the enabled prompt, queue, history, interrupt, jobs, health, system-statistics, object-info, model, and typed asset-root families; it uses the shared execution owner and an injected sealed native-API asset-read grant rather than owning state or constructing a plugin-broker grant; every later-owned family is advertised as an explicit unavailable capability before dispatch. `NativeRuntimeApiHost` installs that adapter, publishes queue status after acknowledged mutations, projects the same `ExecutionEventBus` into execution presentation and client-scoped WebSocket delivery, and rebuilds bounded reconnect status, active execution, progress, output, and terminal history from the shared presentation state. `NativeApiServer` alone owns the bounded TCP listener and its independent connection limit, constructs an actual rustls server stream whenever TLS is required, applies tungstenite frame/message limits before complete-message allocation, rejects ambiguous HTTP framing and security headers, preserves the encoded path until `NativeHttpRouter` decodes captured parameters exactly once, decodes query components through the same canonical decoder, and coordinates shutdown without an external server. After emitting a WebSocket close frame, the transport retains the connection until the peer acknowledges the close, reaches a bounded read timeout, or performs a recognized post-close teardown; concurrent ping/data frames cannot make a clean native shutdown surface as a connection reset. `ApiSecurityGate` alone decides exact-origin CORS, bearer authentication and authorization, bounded request/concurrency/rate policy, authenticated-principal-bound plugin identity/digest/capability grants through the injected profile `PermissionPolicy`, reverse-proxy policy, remote TLS policy, and preflight admission before dispatch. `security::IdempotencyLedger` is the sole mutation-transition owner; `ArtifactIdempotencySnapshotStore` delegates containment and atomic private replacement to `ArtifactRoot`, while `NativeApiHost` coordinates dispatch and canonical `ExecutionPresentationOwner` command-receipt reconciliation. Durable idempotency and operation records use SHA-256 namespaces over profile, authenticated principal, plugin identity, canonical operation, and request content; preparation is persisted before side effects, ambiguous or interrupted records cannot be evicted, terminal responses replay, and lost responses require reconciliation. `NativeWebSocketEventBus::ClientSession` is the sole live authenticated-session owner; WebSocket sessions reject duplicate live identities, namespace requested client IDs by authenticated principal, target source-compatible execution/preview/output/error events only to the initiating client, retain interruption broadcasts, bound active sequence/session state without evicting unresolved attempts, and retain visible bridge diagnostics without stopping later event delivery. GPUI never calls this host internally and the host never proxies to ComfyUI. <!-- impl: crates/sim_api/src/sim_api.rs#NativeRuntimeApiHost --> <!-- impl: crates/sim_api/src/services.rs#NativeRuntimeHttpServices --> <!-- impl: crates/sim_api/src/transport.rs#NativeApiServer --> <!-- impl: crates/sim_api/src/http.rs#NativeHttpRouter --> <!-- impl: crates/sim_api/src/websocket.rs#NativeWebSocketEventBus --> <!-- impl: crates/sim_api/src/security.rs#ApiSecurityGate -->"),
-    (11, "Make native artifact namespaces authoritative", "ArtifactRoot and ArtifactIndex own path containment, checked parent creation, every-component link rejection, stable canonical-path root identity, capability-relative private reads/writes/removals/moves and durable directory synchronization through a readable handle reopened relative to the admitted directory (Linux O_PATH capability handles cannot be fsynced), enumeration, selected-root refresh, digests, availability transitions, verified handles, bounded private-state replacement, and the base restart snapshot for typed input, output, temporary, model, plugin, cache, and snapshot namespaces. Every root is revalidated when admitted to an index and before a capability parent is opened, and snapshots restore only through independently configured trusted roots; direct root/index domain deserialization cannot bypass that boundary. AssetRoots maps profile namespaces and multiple configured model roots to those canonical roots; AssetService applies the one runtime authorization decision and adds mutations, safe views, metadata, tags, and persisted enrichment over one injected profile-scoped handle without a second path validator, scanner, digest index, availability state, or physical file-operation owner. ModelStore receives that exact read-side index for each authorized parse/map/cache operation. OutputCommitter alone decides and journals prepare/final publication for the same AssetIdentity, delegates physical contained publication to ArtifactRoot, persists its journal through ArtifactRoot, registers the shared AssetService in the publication rollback hook before any reference is visible, and may enumerate only final-directory filenames to reserve the Comfy-compatible collision counter without storing an asset record, digest, or availability state. Verified final moves publish an already-opened, sealed, rehashed destination-side handle with reject-only semantics by default. A sealed cataloged output policy may authorize exact-name replacement or countered publication only for a source contract that requires it; OutputCommitter must journal the destination backup, every paired artifact, rollback, and restart reconciliation before any replacement is visible, and a node leaf cannot request arbitrary replacement. Unix replacement otherwise fails closed and remains separate from ArtifactRoot's canonical atomic byte-write replacement. Temporary and output roots are authoritative single-writer namespaces, detected source-name replacement returns PartialMove unless the sealed output policy authorizes and journals that exact transition, and the design makes no unsupported POSIX conditional-unlink or hostile same-UID cleanup claim. HTTP and plugin paths are checked DTO projections of those services. The native PNG chooser delegates regular-file admission and bounded reads to the canonical Fs confined reader. Its profile-bound NativeImageImportService validates original PNG bytes through sim_media, receives fixed Input-write and Output/Temporary-read authorizations from PermissionPolicy, and delegates import collisions, identities, digests, and verified output reads to AssetService. Rebinding the profile revokes pending asset requests. The properties panel changes only the exact canonical LoadImage image widget through GraphCommand::SetWidget after document, node, content-revision, and service-generation checks; cancellation or a stale completion cannot mutate another graph. OutputView decodes PNG preview and selected ready saved-output bytes off the foreground thread with explicit limits and attempt/reference/generation checks. A retained preparation failure offers Retry Image through the same canonical reader and decoder; the rendered source identity and attempt scope must still match, and retry cancels old preparation before starting a fresh request. Inline inspection neither authorizes external navigation nor implements the later specialized media viewers. <!-- impl: crates/sim_ui/src/image_import.rs#NativeImageImportService --> <!-- impl: crates/sim_model/src/artifact_index.rs#ArtifactIndex --> <!-- impl: crates/sim_runtime/src/assets.rs#AssetService --> <!-- impl: crates/sim_runtime/src/output_committer.rs#OutputCommitter -->"),
+    (9, "Represent execution attempts independently", "Prompt, attempt, worker, queue, history, cache, and output identities are distinct. The attempt reducer accepts only legal state transitions and strictly increasing native event sequences, rejects every event after a terminal state, and represents retry with a new attempt ID plus an explicit source-attempt reference so stale progress and late cancellation cannot mutate newer attempts. `AttemptEvent.sequence` is the sole canonical execution sequence; WebSocket delivery and reconnect sequence values are bounded wire projections and never become execution-state owners. Compact attempt labels in the native queue, history, output, and details use one formatter with both ends of the UUID so consecutive retries are distinguishable. Selection and clipboard actions use the complete attempt ID."),
+    (10, "Serve HTTP and WebSocket compatibility natively", "A profile-scoped Rust compatibility host projects native commands, state, assets, queue, history, and event-bus transitions onto every cataloged HTTP and WebSocket contract. `NativeRuntimeHttpServices` is a focused adapter for the enabled prompt, queue, history, interrupt, jobs, health, system-statistics, object-info, model, and typed asset-root families; it uses the shared execution owner and an injected sealed native-API asset-read grant rather than owning state or constructing a plugin-broker grant; every later-owned family is advertised as an explicit unavailable capability before dispatch. `NativeRuntimeApiHost` installs that adapter, publishes queue status after acknowledged mutations, projects the same `ExecutionEventBus` into execution presentation and client-scoped WebSocket delivery, and rebuilds bounded reconnect status, active execution, progress, output, and terminal history from the shared presentation state. `NativeApiServer` alone owns the bounded TCP listener and its independent connection limit, constructs an actual rustls server stream whenever TLS is required, applies tungstenite frame/message limits before complete-message allocation, rejects ambiguous HTTP framing and security headers, preserves the encoded path until `NativeHttpRouter` decodes captured parameters exactly once, decodes query components through the same canonical decoder, and coordinates shutdown without an external server. After emitting a WebSocket close frame, the transport retains the connection until the peer acknowledges the close, reaches a bounded read timeout, or performs a recognized post-close teardown; concurrent ping/data frames cannot make a clean native shutdown surface as a connection reset. `ApiSecurityGate` alone decides exact-origin CORS, bearer authentication and authorization, bounded request/concurrency/rate policy, authenticated-principal-bound plugin identity/digest/capability grants through the injected profile `PermissionPolicy`, reverse-proxy policy, remote TLS policy, and preflight admission before dispatch. `security::IdempotencyLedger` is the sole mutation-transition owner; `ArtifactIdempotencySnapshotStore` delegates containment and atomic private replacement to `ArtifactRoot`, while `NativeApiHost` coordinates dispatch and canonical `ExecutionPresentationOwner` command-receipt reconciliation. Durable idempotency and operation records use SHA-256 namespaces over profile, authenticated principal, plugin identity, canonical operation, and request content; preparation is persisted before side effects, ambiguous or interrupted records cannot be evicted, terminal responses replay, and lost responses require reconciliation. Acceptance injects a failure when persisting the response for prompt, queue, history, interrupt, and job cancellation requests through the canonical host. Retrying preserves newer attempts. A profile-wide interruption returns a conflict when a newer running attempt prevents exact reconciliation. `NativeWebSocketEventBus::ClientSession` is the sole live authenticated-session owner; WebSocket sessions reject duplicate live identities, namespace requested client IDs by authenticated principal, target source-compatible execution/preview/output/error events only to the initiating client, retain interruption broadcasts, bound active sequence/session state without evicting unresolved attempts, and retain visible bridge diagnostics without stopping later event delivery. GPUI never calls this host internally and the host never proxies to ComfyUI. <!-- impl: crates/sim_api/src/sim_api.rs#NativeRuntimeApiHost --> <!-- impl: crates/sim_api/src/services.rs#NativeRuntimeHttpServices --> <!-- impl: crates/sim_api/src/transport.rs#NativeApiServer --> <!-- impl: crates/sim_api/src/http.rs#NativeHttpRouter --> <!-- impl: crates/sim_api/src/websocket.rs#NativeWebSocketEventBus --> <!-- impl: crates/sim_api/src/security.rs#ApiSecurityGate -->"),
+    (11, "Make native artifact namespaces authoritative", "ArtifactRoot and ArtifactIndex own path containment, checked parent creation, every-component link rejection, stable canonical-path root identity, capability-relative private reads/writes/removals/moves and durable directory synchronization through a readable handle reopened relative to the admitted directory (Linux O_PATH capability handles cannot be fsynced), enumeration, selected-root refresh, digests, availability transitions, verified handles, bounded private-state replacement, and the base restart snapshot for typed input, output, temporary, model, plugin, cache, and snapshot namespaces. Every root is revalidated when admitted to an index and before a capability parent is opened, and snapshots restore only through independently configured trusted roots; direct root/index domain deserialization cannot bypass that boundary. AssetRoots maps profile namespaces and multiple configured model roots to those canonical roots; AssetService applies the one runtime authorization decision and adds mutations, safe views, metadata, tags, and persisted enrichment over one injected profile-scoped handle without a second path validator, scanner, digest index, availability state, or physical file-operation owner. ModelStore receives that exact read-side index for each authorized parse/map/cache operation. OutputCommitter alone decides and journals prepare/final publication for the same AssetIdentity, delegates physical contained publication to ArtifactRoot, persists its journal through ArtifactRoot, registers the shared AssetService in the publication rollback hook before any reference is visible, and may enumerate only final-directory filenames to reserve the Comfy-compatible collision counter without storing an asset record, digest, or availability state. Verified final moves publish an already-opened, sealed, rehashed destination-side handle with reject-only semantics by default. A sealed cataloged output policy may authorize exact-name replacement or countered publication only for a source contract that requires it; OutputCommitter must journal the destination backup, every paired artifact, rollback, and restart reconciliation before any replacement is visible, and a node leaf cannot request arbitrary replacement. Unix replacement otherwise fails closed and remains separate from ArtifactRoot's canonical atomic byte-write replacement. Temporary and output roots are authoritative single-writer namespaces, detected source-name replacement returns PartialMove unless the sealed output policy authorizes and journals that exact transition, and the design makes no unsupported POSIX conditional-unlink or hostile same-UID cleanup claim. HTTP and plugin paths are checked DTO projections of those services. The native PNG chooser delegates regular-file admission and bounded reads to the canonical Fs confined reader. Its profile-bound NativeImageImportService validates original PNG bytes through sim_media, receives fixed Input-write and Output/Temporary-read authorizations from PermissionPolicy, and delegates import collisions, identities, digests, and verified output reads to AssetService. Rebinding the profile revokes pending asset requests. The properties panel changes only the exact canonical LoadImage image widget through GraphCommand::SetWidget after document, node, content-revision, and service-generation checks; cancellation or a stale completion cannot mutate another graph. OutputView decodes PNG preview and selected ready saved-output bytes off the foreground thread with explicit limits and attempt/reference/generation checks. A retained preparation failure offers Retry Image through the same canonical reader and decoder; the rendered source identity and attempt scope must still match, and retry cancels old preparation before starting a fresh request. Inline inspection neither authorizes external navigation nor implements the later specialized media viewers. <!-- impl: crates/sim_ui/src/image_import.rs#NativeImageImportService --> <!-- impl: crates/sim_model/src/artifact_index.rs#ArtifactIndex --> <!-- impl: crates/sim_runtime/src/assets.rs#AssetService --> <!-- impl: crates/sim_runtime/src/output_committer.rs#OutputCommitter -->\n\nAt native execution startup, the presentation owner reconciles existing output rows with the output committer's verified missing or corrupt receipts. This retains the attempt and its output identity while making recovery available. Recovery verifies the original content digest when the output records one, and it preserves intentionally removed outputs. The Output tab reports pending Recover and Remove actions and displays their durable results for the selected attempt, including the runtime failure code and message when an operation fails. Staging a ready file for removal requires its current byte length and any recorded digest to match the selected output. Inspect verifies the selected output's recorded digest against the same authorized asset read before decoding, so refreshing the asset index cannot substitute changed bytes for a saved image. When a saved image has a digest and its file has changed since indexing, AssetService refreshes that namespace and the reader retries once with the same durable digest."),
     (12, "Replace Python and JavaScript extensions with Rust/WASM", "Curated native plugins use a versioned Rust source trait. Third-party plugins use a dedicated WASM Component Model host with WIT as the stable binary ABI, explicit ports, capability grants, resource bounds, and deterministic legacy mappings. `sim_plugin_host::LegacyMappingResolver` is the sole legacy plugin-identity registry and precedence owner. It accepts only signature-authorized manifest candidates, bounds lossless legacy workflow payloads, and projects exact typed port aliases plus explicit old-widget, input rename/fixed-value, and output-index translations from the signed manifest sidecar. The additive sidecar fields do not change the existing WIT 1.0 `legacy-mapping` identity record. `sim_plugin_sdk::UiContribution` is the sole signed frontend-contribution declaration, `ComponentHost` and `ExtensionStore` retain verification and lifecycle ownership, and Zed exposes only a live read-only installed-plugin adapter to `sim_ui`. The generated 59-row frontend disposition ledger classifies every hook as declarative Rust/WASM, legacy identifier mapping, lossless placeholder, or named defer; unknown surfaces, malformed schemas, and every member of an ambiguous duplicate-identity set retain exact bounded payloads in accessible placeholders. Neither the adapter nor GPUI projection grants capabilities, dispatches actions, owns settings, persists extension state, or executes JavaScript, DOM, LiteGraph, browser, Python, or source-runtime code. An unresolved node remains a lossless placeholder until an explicit rewrite is accepted. The resolver never imports Python or creates a plugin/provider execution path."),
     (13, "Keep accounts and providers behind explicit adapters", "Authentication, secrets, cloud, paid APIs, tasks, costs, and entitlements remain provider-scoped and disabled without approved contracts. ProviderPolicy is the sole provider endpoint, profile, subject, and credential-scope authorization owner; a protocol actuator receives only its sealed AuthorizedProviderRequest and may perform transport-syntax conversion but cannot repeat URL-security or authorization decisions. Provider plugins cannot inherit ambient filesystem, network, model, or secret authority. OpenRouter paid requests begin disabled: every run requires explicit user approval of a request-bound USD cost estimate and a positive completion-token bound. The estimate includes every known applicable input, completion, media, request, and tool charge across all permitted retry attempts and rejects unpriceable cases. The approval UI labels the figure an estimate, states that actual charges may exceed it, and never calls it a maximum. An optional profile ceiling may reject an estimate above its value; a configured OpenRouter key or account budget is a separate spending backstop, never a per-request guarantee. No dollar default or live paid call is inferred from offline conformance."),
     (14, "Snapshot before owned updates and verify before commit", "Application, backend, codec, model, compatibility-registry, and plugin updates are staged, integrity-checked, quiesced, verified, and atomically committed or rolled back from a documented snapshot boundary."),
@@ -47,7 +47,7 @@ DECISIONS = [
     (26, "Specify operations, autograd, and RNG exactly", "The 600-row source-usage inventory is a discovery ledger, not an implementation signature table: 511 callable candidates, 7 imported non-tensor call dispositions, 67 namespace/value references, 15 type references, and every receiver-unverified candidate must first be resolved or explicitly reclassified. Generated `native-tensor-operation-contracts.csv`, per-row source-fingerprinted fixtures, and `operation_contracts.rs` records are an immutable discovery baseline keyed by stable operation/overload ID and record canonical target, call style, observed parameters/outputs, normative rules, call sites, fixture, reference semantic, exact later owner task, exact expected resolution module, and release-closure state. An imported non-tensor disposition retains its stable discovery ID and owner partition but is non-executable, cannot receive a compiled tensor resolution, and records the imported canonical receiver so the source feature may reuse its true native owner without a fake tensor kernel. Every namespace/value/type reference target is represented by a closed category-specific Rust enum and `TypedReferenceContract` has private construction; unknown or forged targets cannot enter the facade. Unavailable dynamic or unpinned external semantics remain honest blocked callable baselines rather than generic dispatch facades. Each exact later executable operation leaf exclusively writes a paired typed `src/operation_resolutions/*.rs` slice containing the full concrete `ResolvedOperationContract`, its declared owner, baseline overload/fixture digest, distinct concrete overload, and a safe repository-relative evidence-fixture path plus digest; a reference-only or imported-disposition leaf must not declare or compile such a slice. The evidence path must resolve under the leaf's disjoint `sim_test_support/fixtures/tensor_operations/<module>/` directory, and its digest must differ from the unresolved discovery fixture. One crate-private validator shared by the build script and tensor table parses bounded strict parameter/output/evidence JSON, rejects placeholder semantics, validates the generator-owned owner-to-module mapping, rejects symlinks in every path component, canonicalizes the exact module root, hashes the physical fixture, and compares every identity/signature/semantic field. The build script emits Cargo rerun dependencies plus a private seal only after that validation; production catalog lookup consumes the sealed compiled record and never requires the repository fixture tree. The build-generated compiled registry accepts a transition only from its matching blocked callable baseline and rejects duplicates, unknown/non-callable/reference/external-disposition IDs, wrong owners or modules, empty or placeholder semantics, unsafe or missing evidence, reused discovery digests, or baseline/evidence mismatch; it never mutates or rewrites the discovery ledger. The effective catalog projection and `OperationContractId::cataloged` accept a callable only after exactly one build-sealed compiled resolution exists. Task 7 permits zero compiled resolutions while proving all blockers are non-dispatchable and owned; the later compute integration closure requires every one of 511 baseline blockers to have exactly one compiled resolution, every one of 7 external dispositions to remain non-dispatchable, and verifies every cited concrete evidence fixture during compilation. Executable evidence from Task 67 onward additionally carries a versioned source profile and nonempty typed, bounded observations for representative inputs, outputs, errors, aliases, derivatives, and cancellation precedence; the canonical strict parser rejects prose-only replacement, unknown fields, empty observation sets, and malformed source fingerprints while schema-compatible earlier evidence may omit the extension until reopened. `Tensor` alone owns stable logical `TensorId` values and a shared `MutationLineage`: handle clones, views, detach, data aliases, and copy-on-write storage replacement retain the required identity and lineage, while true copies and factory outputs receive new checked state; physical `StorageId` values never key autograd. `AutogradTape` alone owns logical leaf binding, saved witnesses, retained or terminal reverse traversal, cancellation, and release. `CheckpointRecord` alone owns checkpoint saved tensors, mutation witnesses, output descriptors, needs-grad state, validation, and release. `GradientStore` alone publishes, replaces, exposes, and zeros caller-visible leaf gradients; operation and checkpoint adapters cannot retain a second tape, checkpoint state store, mutation counter, or gradient map. Versioned RNG profiles implement source-compatible MT19937 CPU state and Philox4x32-10 device counters; streams are addressed by workflow, attempt, node, output, phase, batch, and retry identity, and retries reuse or advance only according to the cataloged phase contract. <!-- impl: crates/sim_tensor/src/operation_contracts.rs#ResolvedOperationContract -->"),
     (27, "Use certified native backend adapters", "`cpu` is always available and implements reference semantics in Rust. Cargo features isolate `cuda`, `rocm`, `metal`, `directml`, `xpu`, `npu`, `mlu`, and `corex` behind local adapter crates. `Cargo.toml [workspace.dependencies]` is the sole third-party version and workspace-feature owner; each adapter manifest is only a target-gated consumer, and the exact package/version/source/target/feature/reason projection is checked by `validate_backend_dependencies.py` against Cargo.lock and `catalogs/native-backend-dependencies.json`. `sim_tensor::DeviceId` is the sole device identity and source-device parser owner, `sim_types` owns typed-unavailable and binding-status boundary facts, and `sim_tensor::TensorBackend` plus `BackendCapabilityMatrix` remain the sole semantic execution and capability/property owners; each `sim_backend_*` crate is only the focused vendor ABI, loader, unsafe-call, and package adapter. Each adapter's versioned `AbiManifest`, symbol/layout records, and loader errors are serialization and unsafe-boundary DTOs only: they map explicitly to `NativeFfiContract` and `NativeBackendBindingStatus`, never own certificate, device, capability, or availability state, and receive one separate authoritative-ownership concern so identically named DTOs across vendor crates cannot become competing generic services. The pinned public CoreX source delegates its IXRT headers to an external SDK and supplies neither reviewed IXRT 0.8 nor IXBLAS declarations. Until lawfully supplied headers, exact signatures, layouts, and normalized digests are independently reviewed, `sim_backend_corex` owns only a zero-symbol provenance and structural-package observation boundary: runtime loading is absent, every certificate projection is rejected, and binding remains unconditionally `Unbound`; the full CoreX ABI and semantic tasks remain pending. Existing Zed and GPUI Windows library-loading and DirectX rendering call sites retain their platform/UI ownership and are not a DirectML compute adapter; DirectML reuses the canonical workspace `windows` binding while owning only its D3D12/DXGI/COM/WinTrust ABI boundary. The concrete backend table fixes binding strategy, ABI floor, targets, libraries, discovery, packaging, licensing, signing, and unavailable behavior. One serialized vendor-dependency task owns all eight adapter dependency sections, any workspace dependency addition, a machine-readable dependency ledger, the sole post-foundation Cargo.lock update, and the aggregate `VAL-DEVICE-001` binding/capability artifact. The aggregate validator executes with every adapter feature enabled, records CPU readiness and every typed-unavailable adapter without skipped rows, and leaves ABI, implementation, and hardware closure to their declared tasks. Parallel backend-foundation leaves may then own only disjoint build logic, checked ABI declarations/symbol/layout manifests, unsafe wrappers, and package metadata; they are forbidden from changing Cargo manifests or Cargo.lock. Every concrete backend leaf must add its feature-gated production module edge through the existing `sim_tensor/build.rs` generated-root include and a top-level Cargo integration-test harness for its nested backend test; a backend source file that is only present on disk is not implementation evidence. Concrete backend kernel leaves depend both on their ABI foundation where applicable and on the stabilized Task 44 TensorBackend, operation-selection, attention, activation, normalization, linear, convolution, device-identity, capability/property, tensor-view, execution-mode, and memory-accounting adapter owners; feature scoping permits those leaves to proceed in parallel only after that shared semantic boundary is complete. Missing targets, libraries, symbols, signatures, versions, or licenses return typed unavailable errors. A future WGPU adapter is outside this baseline and may advertise only WGPU."),
     (28, "Plan and account for device memory", "`sim_worker::MemoryPlanner` and `AttemptMemoryController` are the sole attempt reservation, pressure-replan, reduced-workspace-retry, fence, and terminal-OOM policy owners. `MemoryPlacementInventory` is a checked planning-metadata adapter only: it never allocates tensor or model storage. `sim_tensor::BackendWorkspaceAuthority` is the sole non-serializable backend-bound workspace-authorization issuer for every exact certified backend; compatibility names may only alias that implementation and state. Each exact `TensorBackend` remains the sole actual allocation and capacity-accounting owner for its `DeviceId`. `sim_model::ModelStore` remains the sole verified lazy-mmap and parsed-model cache owner, and `sim_types::CancellationToken` remains the sole cooperative cancellation owner. `NativeRuntimeProfile::memory_policy` is the persisted user choice; Zed and `NativeExecutionControllerConfig` carry it without resolution into the path-free `NativeImageWorkerPlan`, and worker preflight alone resolves its effective mode and inserts that exact configuration into the execution cache token. Worker preflight consumes only the canonical backend memory snapshot, so rejected preflight cannot reserve storage or dispatch the graph. All reservations use checked bytes and are tagged as weights, patches, activations, workspaces, staging, previews, cache, codecs, or outputs. A plan reserves immutable weights first, mandatory workspaces second, attempt activations third, and a ten-percent or 256 MiB safety margin, whichever is larger. Topology durable baselines represent allocator-owned bytes observed before policy-local resources and count once toward capacity; losing a device revokes both its uncommitted policy resources and its observed baseline from the effective snapshot. Pressure reclaim is transactional and evicts transient previews, decoded media, unpinned cache entries, offloadable activations, then inactive model pages in LRU order; pinned/in-flight/fenced storage is never evicted. Layer/group offload may target verified mmap pages, pinned host staging, or pageable host memory. Preferred multi-device placement uses peer copy when certified and otherwise exposes pinned or pageable host staging; every transfer reports exact bytes, and host-staging routes fail before placement when their canonical host budget is insufficient. One pressure re-plan plus one reduced-workspace retry is allowed only when each attempt lowers the committed byte target; otherwise OOM becomes terminal. A preflight OOM completes the accepted attempt with an actionable non-cancelled failure while the worker remains healthy; it never becomes a process restart. Cancellation waits on named fences, discards late values, and must converge accounting to the durable baseline within the validation budget. <!-- impl: crates/sim_worker/src/memory_modes.rs#AttemptMemoryController --> <!-- impl: crates/sim_tensor/src/operation.rs#BackendWorkspaceAuthority --> <!-- impl: crates/sim_model/src/model_store.rs#ModelStore -->"),
-    (29, "Isolate compute in a private Rust worker", "The supervisor spawns a separately packaged `comfy-worker` Rust binary with inherited stdin/stdout and stderr-only sanitized logs. IPC protocol version 3 is a little-endian u32 length prefix plus `postcard` payload, with a 16 MiB frame cap and a 4 MiB cap on every encoded application event so previews cannot bypass their bound. `Hello`, `HelloAck`, `Ready`, `Execute`, `Cancel`, opaque `Event`, typed `Lifecycle`, bounded `OutputProposal`, `Heartbeat`, `Shutdown`, `Fatal`, registry-deployment acknowledgement, and bounded typed registry-deployment rejection messages carry profile, worker, request, attempt, sequence, registry, and canonical capability identities. `sim_types::WorkerLifecycleEvent` is the sole lifecycle-acknowledgement wire owner; the worker maps session transitions into it, RuntimeSupervisor binds each acknowledgement to the originating request kind, and application controllers decode only `Event` payloads in their own versioned schema. Malformed application bytes can never be accepted as lifecycle state. Both sides reject identity drift, stale scopes, gaps, duplicate sequences, raw host paths, typed roots, and transitive serialized path-bearing plans. A candidate plugin registry is signature- and authorization-verified and every component is compiled before the worker atomically swaps both source and compiled registry state or acknowledges it. Verification and compilation failures return a bounded typed rejection, discard only the candidate, preserve the prior committed generation, and leave the process able to execute that generation; no acknowledgement or fatal exit can precede verification. Execute carries only bounded host-read input bytes keyed by logical asset identity; output proposals carry bounded opaque content plus checked native-image metadata. JSON-valued UI results cross postcard only through a bounded native-image wire DTO containing encoded JSON bytes; checked adapters map it to and from canonical `ExecutionReport::ui_outputs`, and the DTO owns no execution state or validation policy. `ComponentLimits` remains the sole memory, table, instance, fuel, epoch, value, port, and capability-limit owner: the prepared worker invocation serializes that canonical value, the worker validates it before use, and its compiled-registry cache is keyed by exact limit equality so private-worker and in-process execution cannot diverge through a worker-local default. Failed worker execution retains the typed failure class and carries only a non-empty, control-filtered, 4,096-character maximum trap diagnostic; the host maps it back to the canonical plugin error without inventing or discarding the cause. The worker may produce bytes, hashes, metadata, and logical output identities but never stages, renames, or commits a host file. RuntimeSupervisor owns typed process/protocol health, bounded sanitized stderr retention, and stored reader/log/monitor tasks; it delegates prompt state to ExecutionPresentationService and final publication to OutputCommitter. Heartbeats run every two seconds; three misses mark the worker lost; graceful shutdown gets five seconds before process-tree termination. A compatible lost or degraded worker is eligible for at most one automatic replacement after a 250 ms backoff, after which recovery is explicitly terminal rather than a restart loop. Platform process ownership uses Zed's process abstraction and Windows Job Objects/process groups plus worker stdin-EOF convergence so parent death cannot leave an executing orphan."),
+    (29, "Isolate compute in a private Rust worker", "The supervisor spawns a separately packaged `sim-worker` Rust binary with inherited stdin/stdout and stderr-only sanitized logs. IPC protocol version 3 is a little-endian u32 length prefix plus `postcard` payload, with a 16 MiB frame cap and a 4 MiB cap on every encoded application event so previews cannot bypass their bound. `Hello`, `HelloAck`, `Ready`, `Execute`, `Cancel`, opaque `Event`, typed `Lifecycle`, bounded `OutputProposal`, `Heartbeat`, `Shutdown`, `Fatal`, registry-deployment acknowledgement, and bounded typed registry-deployment rejection messages carry profile, worker, request, attempt, sequence, registry, and canonical capability identities. `sim_types::WorkerLifecycleEvent` is the sole lifecycle-acknowledgement wire owner; the worker maps session transitions into it, RuntimeSupervisor binds each acknowledgement to the originating request kind, and application controllers decode only `Event` payloads in their own versioned schema. Malformed application bytes can never be accepted as lifecycle state. Both sides reject identity drift, stale scopes, gaps, duplicate sequences, raw host paths, typed roots, and transitive serialized path-bearing plans. A candidate plugin registry is signature- and authorization-verified and every component is compiled before the worker atomically swaps both source and compiled registry state or acknowledges it. Verification and compilation failures return a bounded typed rejection, discard only the candidate, preserve the prior committed generation, and leave the process able to execute that generation; no acknowledgement or fatal exit can precede verification. Execute carries only bounded host-read input bytes keyed by logical asset identity. The native image command stores graph metadata as JSON and input assets as raw bytes in a versioned postcard payload. This lets the asset byte allowance fit within the existing worker frame with space for graph metadata. Output proposals carry bounded opaque content and checked native-image metadata. JSON-valued UI results cross postcard only through a bounded native-image wire DTO containing encoded JSON bytes; checked adapters map it to and from canonical `ExecutionReport::ui_outputs`, and the DTO owns no execution state or validation policy. `ComponentLimits` remains the sole memory, table, instance, fuel, epoch, value, port, and capability-limit owner: the prepared worker invocation serializes that canonical value, the worker validates it before use, and its compiled-registry cache is keyed by exact limit equality so private-worker and in-process execution cannot diverge through a worker-local default. Failed worker execution retains the typed failure class and carries only a non-empty, control-filtered, 4,096-character maximum trap diagnostic; the host maps it back to the canonical plugin error without inventing or discarding the cause. The worker may produce bytes, hashes, metadata, and logical output identities but never stages, renames, or commits a host file. RuntimeSupervisor owns typed process/protocol health, bounded sanitized stderr retention, and stored reader/log/monitor tasks; it delegates prompt state to ExecutionPresentationService and final publication to OutputCommitter. Heartbeats run every two seconds; three misses mark the worker lost; graceful shutdown gets five seconds before process-tree termination. A compatible lost or degraded worker is eligible for at most one automatic replacement after a 250 ms backoff, after which recovery is explicitly terminal rather than a restart loop. Platform process ownership uses Zed's process abstraction and Windows Job Objects/process groups plus worker stdin-EOF convergence so parent death cannot leave an executing orphan."),
     (30, "Build one safe ArtifactIndex with focused asset and model adapters", "ArtifactRoot and ArtifactIndex are the sole owners of canonical contained roots, relative-path and every-component symlink validation, exact-file approved imports, capability-relative private reads/writes/removals/moves and durable directory synchronization through a readable handle reopened relative to the admitted directory (Linux O_PATH capability handles cannot be fsynced), enumeration, SHA-256/size/mtime identity, deterministic added/modified/missing/restored transitions, retained missing records, verified handles, and bounded restart snapshots bound to independently configured trusted roots. Contained publication copies from a stable verified source handle into an owner-created destination temp, verifies expected digest, size, and identity immediately around the atomic publication primitive, and fails closed for root, ancestor, parent, source-name, source-inode, destination-name, and temporary-name replacement without deleting an unrelated replacement. AssetRoots maps profile-scoped namespaces to canonical ArtifactRoots; AssetService wraps the shared ArtifactIndex with authorization, mutation, view, content-type, metadata, and tag behavior and persists only enrichment plus the canonical index snapshot. ModelStore is a parser, mapping, and cache adapter that receives the canonical read-side ArtifactIndex for each operation; it owns no index clone, second root, scanner, path validator, digest or availability state, mutable refresh, persistence snapshot, or physical file-operation owner. Parsing, lazy reads, and read-only private mappings consume ArtifactIndex-verified handles so path replacement cannot combine metadata, digests, or tensor bytes from different files; loaded-model handles remain store-scoped and are rejected after their source identity changes. ModelStore exposes immutable file slices and keeps resident-byte accounting, cache entries, and operation history bounded. Native parsers enforce configurable defaults of 16 MiB manifest/config size, depth 64, one million tensors, 64 GiB per tensor, checked aggregate bytes, 64 KiB names, and no archive links or duplicate canonical paths. Safetensors validates exact contiguous ranges; GGUF v2/v3 uses exact current GGML block layouts and excludes alignment padding; JSON, the safe extra-model-paths YAML subset, SentencePiece wire data, and tiktoken ranks are bounded. The weights-only PyTorch reader accepts raw restricted pickle and stored ZIP/ZIP64 archives, primitive scalars/collections, persistent storage references, ordered dictionaries, exact tensor and parameter wrappers, and cataloged quantized rebuilds. GLOBAL/STACK_GLOBAL/REDUCE/BUILD targets use an explicit allowlist; code-loading, import, extension, executable object-construction, unknown opcode/target, nesting, and memo-clone amplification are rejected before unbounded allocation. Parser limits, the exact allowlist, and the derived eight-times-manifest decoded-allocation ceiling are versioned fixtures; unsupported compression and unavailable mappings return typed errors. ModelStore alone issues opaque store-scoped VerifiedSentencePieceVocabulary and VerifiedEmbeddingArchivePayload values after reopening the exact ArtifactIndex-verified file; formats owns the one restricted stored-ZIP fallback parser and canonical storage-dtype normalization, while tokenizer adapters can only project those values and cannot accept caller rows, raw archives, fabricated handles, or mixed-store payloads."),
     (31, "Describe every model family and patch graph", "`CatalogModelDescriptor` losslessly preserves every model-ledger row, source status, and all candidates for ambiguous source identifiers without claiming execution. `sim_model::model_family` is the sole stable family identity, source-ordered registration, checked parsed-fact admission and storage-dtype normalization, UNet-prefix and consecutive-block selection, key-derived prefixed-native, standalone-native, and Diffusers layout admission, layout-to-state-plan selection, native/diffusers configuration normalization, explicit registered-only or base-fallback policy, configuration/profile selection, typed tokenizer/CLIP-target selection boundary, scored resolution and ambiguity rejection, descriptor, transactional multi-component state-dictionary mapping, checked build, shape-reduced forward-program, checkpoint, dtype/device, and family-memory owner. `ModelParsedFacts` and its tensor/format fact members are bounded DTOs at that boundary; they do not parse, cache, index, persist, or load tensor payloads. Tokenizer and CLIP candidates contain checked qualified native target identifiers plus bounded typed data-only configuration facts; raw Python expressions, calls, unpacking, or executable source text are rejected at the production boundary. Its checked transformation plans recursively revalidate every deserialized selector bound, predicate, source key, and dimension expression before admission, reject current-selected-tensor dimensions in operations without a selected-tensor evaluation context, and provide bounded key predicates and rewrites, move/drop/repeatable-copy/route, typed original-or-staged references, per-selected-tensor checked dimension expressions, selector-driven branching with per-output post-transforms, split, narrow, concat/assembly, transpose, permute, reshape, expand, conditional canonical tensor operations, constant/arange generation, checked add/multiply/exact-divide dimension expressions, explicit unmatched-key disposition, exact required-component schema coverage plus a schema for every plan-targeted optional component, optional-component absent/present semantics, declared component and required-key closure, cancellation, and atomic commit. Architecture rows select only immutable checked signatures and static or metadata-keyed plan data; they cannot install arbitrary callbacks, own family matching, or repeat tensor mechanics. `ModelStore::family_probe` is the sole focused adapter from an existing store-scoped `LoadedModel`: it projects immutable cached tensor and format metadata into `ModelParsedFacts`, delegates admission and every selector to `model_family`, and performs no artifact read, reparse, second cache, family match, normalization, state transformation, build, execution, or publication. Its typed probe errors are adapter DTOs rather than a competing validation domain. The development-only AST generator records an exact source-fingerprinted 94-row projection in source ordinal order without importing or executing ComfyUI. `PatchGraph` is the sole ordered typed patch-payload validation, base binding, target slicing and padding, copy-on-write application, rollback, and cache-digest owner for DenseDiff, Set, LoRA, LoHa, LoKr, OFT, GLoRA, BOFT, DORA, nested, model-as-LoRA, merge, and quantized replacement semantics; `sim_model::patches` is a key-map/parser adapter only. `sim_model::conditioning` alone owns immutable conditioning values, masks, regions, preparation, concatenation compatibility, window inputs, and conditioning identities. `sim_model::clip` alone owns bounded weighted token batches, CLIP execution plans, native tokenizer/text-encoder execution, encodings, and their cache identities while importing model-family target selection and ModelStore artifacts. `sim_model::vae` alone owns VAE descriptors, execution/tile plans, encode/decode execution, and cache identities while importing canonical latent transforms. `sim_model::controlnet` alone owns immutable control/adapter chains, hint preparation, strengths, result slots, merge order, and identities. A focused `sim_sampler::guidance` adapter alone composes canonical conditioning with SamplingProfile and sampler transactions for CFG and hook order; it cannot own conditioning validation, sigma/time equations, sampler state, tensor math, workspace, trace, callback publication, or cancellation. The generated source-fingerprinted conditioning-contract catalog is the exact closure ledger for these domains; backend-model rows are not accepted as a substitute inventory. `sim_model::latent_format` remains the sole latent identity, geometry, transform, empty-construction, preview, cancellation, and typed-error owner. Focused multi-row architecture adapters may own only shared immutable source-derived configuration normalization; `sim_model::cogvideox_family` is the one CogVideoX layout, shape/configuration, patch-default, and 1.0/1.5 latent-profile adapter, while the I2V, Inpaint, and T2V rows retain only channel-specific identity, detection, plans, and programs. Generated `src/families/*.rs` and `src/latent_formats/*.rs` modules contain immutable definitions and focused selectors only. `sim_model/build.rs` emits the one sorted compile-time registry/test manifest; a distinct post-row closure rejects an empty, partial, duplicated, skipped, or provenance-incomplete 94-family result, so foundation validation cannot pass vacuously. CLIP admission derives the execution target from both base and scheduled retained tensors. If all optional encoders are absent, source zero-conditioning composition admits f32 on the requested backend and stream through the same capability and memory owner; it does not require a fabricated weight tensor (Requirements 7.1, 34.4, 35.4, 36.1; Task 600 validation repair)."),
     (32, "Use a demand-driven native DAG executor", "`NativeNode` exposes a static descriptor plus a cancellable `execute(NodeContext, InputSet) -> NodeFuture<OutputSet>`; inputs and outputs are keyed by explicit port IDs. `PromptCompiler` validates exact string identifiers, ports, widgets, links, values, hidden inputs, lazy dependencies, list/cardinality rules, blockers, cycles, and output reachability before producing an immutable plan that preserves unknown prompt and node fields. Hidden prompt and extra-PNG-info inputs are injected from the immutable API prompt and submission metadata rather than trusting user widgets. Source-declared structured V3 inputs retain their flat dotted prompt keys: `PromptCompiler` admits only active schema-owned dotted fields and compiles each nested link as an ordinary `InputBinding`, then `ExecutionEngine` resolves and lazily demands those bindings before assembling one checked `NativeStructuredValue`. Arbitrary nested JSON arrays are never interpreted as links, real handles remain typed values, and raw flat bindings remain the dependency, cache, persistence, and recovery identity. The compiler records a static non-lazy demand closure, while execution resolves lazy inputs only when the node requests them. Nodes declare `Pure`, `ReadsArtifact`, `WritesArtifact`, `Provider`, or `ExclusiveDevice` effect class; the scheduler maps lists deterministically with repeat-last broadcast semantics, expands compiled subgraphs into bounded namespaced child scopes, and owns structural cancellation per execution. Cache keys use canonical CBOR-equivalent field ordering over implementation/version, demanded input hashes, artifact/patch digests, backend/dtype, plugin digest/API, RNG phase, configuration, registry generation, and compatibility token. API routes submit canonical commands to this executor and never publish effects themselves. Effects prepare first and OutputCommitter alone commits one durable atomic publication batch only after successful execution; failure, cancellation, journal-write failure, or restart rolls back every prepared or partially published effect and exposes no partial output set. <!-- impl: crates/sim_runtime/src/prompt_compiler.rs#PromptCompiler --> <!-- impl: crates/sim_runtime/src/executor.rs#ExecutionEngine --> <!-- impl: crates/sim_runtime/src/output_committer.rs#OutputCommitter -->"),
@@ -97,8 +97,8 @@ DECISIONS = [
         "blindly duplicates an external mutation."
         " Provider media cardinality treats the frame dimension of canonical sim:video@1 tensors as one encoded stream; canonical image tensors retain one upload item per batch image. <!-- impl: crates/sim_plugin_host/src/sim_plugin_host.rs#media_batch_count -->"
     ),
-    (41, "Assign one authoritative owner to foundational behavior", "Every state transition, persistence record, security decision, path check, index mutation, queue ordering rule, cancellation signal, and final output commit has exactly one authoritative production owner recorded in the generated ownership catalog. The canonical owners are sim_types::CancellationToken for cooperative cancellation state; sim_types::normalize_json_non_finite for Python-token compatibility normalization; sim_runtime::WorkflowFormatDocument for raw workflow parsing, lossless retention, validation, and migration provenance; sim_media::MetadataDocument for generic embedded-metadata carrier parsing and writes; GraphCommandEngine for graph mutation, atomic history, and editable workspace projection; ExecutionPresentationService plus ExecutionQueue for the pure profile prompt/attempt reducer, attempt identity, queue invariants, canonical event sequencing, output recovery/removal eligibility and projection state, and attempt cancellation-token identity, with ExecutionPresentationOwner as the sole production mutation gate, durable projection coordinator, prepared-actuator commit boundary, restart hydrator, and output-operation projection transaction coordinator, while ExecutionUiModel owns only GPUI active-profile selection, diagnostics, notification batching, bounded event subscriptions, stored cancellable operation tasks, and checked operation dispatch over the same shared owner; SettingsStore for native runtime-profile configuration persistence, precedence, selection, and observation with NativeRuntimeSettings and Zed initialization as checked read-only adapters; ComfyRuntimeDb only for the atomically replaced, canonically validated execution profile-and-attempt projection and one inactive legacy-migration result per immutable identity; workspace::SerializableItem, SerializableItemRegistry, and WorkspaceDb for desktop topology, restoration dispatch, and row transactions, with GraphWorkspaceItem and ComfyWorkflowDb as focused compact-schema adapters; WorkflowSaveCoordinator for workflow/provider byte authority, journal bounds, and save/conflict/recovery transitions, while GraphWorkspaceItem only orchestrates project::Project and fs::Fs file effects and must keep its persisted engine and save journal equivalent; sim_model::ArtifactRoot and ArtifactIndex for protected roots, canonical-path root identities, path validation, scanning, digests, availability transitions, verified/private reads, private replacement, and the base index snapshot; sim_model::formats and restricted_pickle for model archive and executable-content validation; AssetRoots and one injected profile-scoped AssetService handle only for profile/namespace mapping, the sole bounded `zed-asset` reference conversion, authorization, mutation, verified reads, views, metadata, tags, enrichment, and access to that same index, with raw root and resolution methods crate-private or explicitly test-support-only so normal production dependencies cannot retrieve paths; ModelStore only for model parsing/mapping/cache when AssetService supplies that validated index; `AssetService::load_image_vae_with_context` is the focused production image-VAE adapter that reuses `load_model`, derives architecture selection and `VaeDescriptor` from the private canonical artifact record, and delegates admission to `sim_model::vae_image` without exposing or cloning the index; one shared OutputCommitter for final filesystem publication, durable receipt projection metadata, prepared output-removal staging, rollback, restart reconciliation, and its journal, with shared AssetService index registration and ExecutionPresentationOwner durable projection inside the same removal/publication sagas; RecoveryJournal only for immutable attempt-scoped facts derived from OutputCommitReceipt and never for prompt phases or independent transaction validation; RuntimeSupervisor for the worker process/protocol boundary; sim_runtime::PermissionPolicy for Comfy profile/subject authorization and the exhaustive `CapabilityKind` boundary conversion; PluginTrustPolicy for canonical plugin signing-payload verification; ProviderPolicy for profile-scoped provider request authorization while credentials_provider::CredentialsProvider alone stores secret bytes; NativeFfiRegistry for certified native-library contracts; ExternalNavigationPolicy for Comfy-originated navigation authorization, with GPUI panels acting only after a successful policy decision tied to a user gesture; sim_plugin_sdk for versioned ABI DTOs; extension_host::ComponentRuntime for the Comfy no-WASI Wasmtime Component Model engine/cache/epoch configuration and raw component byte compilation; extension_host's existing generic WASI editor-extension engine, extension_cli's standalone development engine, and language's tree-sitter engine remain justified non-Comfy owners and are never used by Comfy invocation; extension_host::ExtensionStore plus `InstalledComponent::checked` for installed component inventory, lifecycle, identifier containment, and in-memory pair bounds; extension_host::CapabilityGranter remains the existing editor-extension manifest/grant checker for process execution, downloads, and npm installation and is never consulted by Comfy execution; ComponentHostRouter is the focused profile-switching lifecycle adapter and retains only an immutable path-free replay snapshot supplied by ExtensionStore, never a lifecycle validator or persistence owner; and sim_plugin_host owns only typed WIT linking and preinstantiation, no-WASI invocation ceilings, handles, leasing, proposal buffers, and revocation over sealed PermissionPolicy/PluginTrustPolicy grants, with AssetPluginCapabilityServices delegating to the shared AssetService, CapabilityServiceContext as bounded call context, InstalledComponentBinding as a checked identity/provenance mapping, ComponentState as a derived revocable snapshot, and none as a second lifecycle or capability-service owner; NativeNodeRegistry for actual executable node instances and their implementation namespace/version, while NodeRegistry owns catalog metadata and API/runtime projections may only join descriptors to present executable entries; ApiSecurityGate for transport authentication/CORS/TLS/rate and preflight admission; security::IdempotencyLedger for API mutation transitions with ArtifactRoot-backed snapshot persistence and ExecutionPresentationOwner receipts for reconciliation; NativeApiServer for the native compatibility listener; NativeHttpRouter for HTTP matching/projection; NativeWebSocketEventBus for authenticated session and delivery state; http::decode_uri_component for one-pass request-target decoding; and BackendCapabilityMatrix for backend support. SafeVirtualPath, plugin root/path strings, `WorkerOutputProposal`/its private wire representation, `NativeImageOutputProposal`, other worker plan/result DTOs, and WorkerLifecycle are bounded wire/session representations with checked mappings to canonical domain types and no path, queue, persistence, security, or publication authority. NativeImageProposalCoordinator, plugin OutputProposalBuffer, and PluginOutputProposal may stage invocation-local proposals only; `NativeImageOutputProposal::from_worker_proposal` maps once to canonical OutputProposal, while PluginOutputPublicationAdapter performs one checked attempt-scoped DTO conversion into OutputCommitter; neither owns commit, security decision, or recovery state. Each native vendor adapter is a focused ABI boundary beneath NativeFfiRegistry, NativeBackendBindingStatus, and BackendCapabilityMatrix: sim_backend_xpu and sim_backend_cuda alone own their reviewed declarations, retained certified-image loading, unsafe calls, opaque resources, and structural packages; sim_backend_corex owns only the verified public-source provenance record, discovery observations, typed missing-evidence state, and zero-symbol structural package until the separate `.agents/local/corex-enablement/` specification admits and validates reviewed IXRT/IXBLAS declarations. Same-named vendor manifest, discovery, certificate-projection, and error DTOs are explicitly separate boundary representations and never second trust, binding, capability, persistence, or transaction owners. Historical duplicate tables are migration inputs or quarantine only, never active owners. Boundary DTOs and focused adapters may remain only with checked mappings to these owners. Production code may not self-grant, repeat validation or commit rules, send roots or host paths over worker IPC, accept caller-supplied verification booleans, retain an unconsumed canonical snapshot, or retain an unconsumed parallel service. <!-- impl: crates/sim_test_support/tests/ownership_consolidation.rs#val_ownership_001 -->"),
-    (42, "Make the Comfy product boundary compile-time opt-in", "The `zed` package owns the product feature boundary. Its default feature set is empty, every direct `comfy_*` dependency is optional, and the `comfy` feature enables the complete CPU integration. Accelerator features imply `comfy` before enabling the matching runtime backend. Ordinary `test-support` remains independent; `comfy-test-support` is the explicit test-only composition for Comfy product tests. `#[cfg(feature = \"comfy\")]` removes the complete CLI, initialization, settings-observer, menu, panel, action, keymap, and worker-launch paths from non-Comfy compilation rather than replacing them with inert stubs. Comfy-neutral extension lifecycle code validates one safe path component locally or through a neutral path owner and cannot depend on a model crate. Packaging scripts share one explicit opt-in switch. Their default command lines build only Zed and ordinary companion binaries and never copy, strip, sign, install, or reference `comfy-worker` or Comfy assets. The opt-in branch adds the `zed/comfy` feature, the selected backend features, the corresponding worker features, and the existing worker packaging steps. Platform workflows remain default-Comfy-free unless they explicitly set that switch. Workspace membership and lockfile entries remain development inventory only and do not confer product inclusion. A deterministic boundary test inspects Cargo metadata/tree output, cfg-gated source surfaces, and packaging dry-run plans for both modes; it fails if the default `zed` normal graph contains a package whose name starts with `comfy_`.")
+    (41, "Assign one authoritative owner to foundational behavior", "Every state transition, persistence record, security decision, path check, index mutation, queue ordering rule, cancellation signal, and final output commit has exactly one authoritative production owner recorded in the generated ownership catalog. The canonical owners are sim_types::CancellationToken for cooperative cancellation state; sim_types::normalize_json_non_finite for Python-token compatibility normalization; sim_runtime::WorkflowFormatDocument for raw workflow parsing, lossless retention, validation, and migration provenance; sim_media::MetadataDocument for generic embedded-metadata carrier parsing and writes; GraphCommandEngine for graph mutation, atomic history, and editable workspace projection; ExecutionPresentationService plus ExecutionQueue for the pure profile prompt/attempt reducer, attempt identity, queue invariants, canonical event sequencing, output recovery/removal eligibility and projection state, and attempt cancellation-token identity, with ExecutionPresentationOwner as the sole production mutation gate, durable projection coordinator, prepared-actuator commit boundary, restart hydrator, and output-operation projection transaction coordinator, while ExecutionUiModel owns only GPUI active-profile selection, diagnostics, notification batching, bounded event subscriptions, stored cancellable operation tasks, and checked operation dispatch over the same shared owner; SettingsStore for native runtime-profile configuration persistence, precedence, selection, and observation with NativeRuntimeSettings and Zed initialization as checked read-only adapters; ComfyRuntimeDb only for the atomically replaced, canonically validated execution profile-and-attempt projection and one inactive legacy-migration result per immutable identity; workspace::SerializableItem, SerializableItemRegistry, and WorkspaceDb for desktop topology, restoration dispatch, and row transactions, with GraphWorkspaceItem and ComfyWorkflowDb as focused compact-schema adapters; WorkflowSaveCoordinator for workflow/provider byte authority, journal bounds, and save/conflict/recovery transitions, while GraphWorkspaceItem only orchestrates project::Project and fs::Fs file effects and must keep its persisted engine and save journal equivalent; sim_model::ArtifactRoot and ArtifactIndex for protected roots, canonical-path root identities, path validation, scanning, digests, availability transitions, verified/private reads, private replacement, and the base index snapshot; sim_model::formats and restricted_pickle for model archive and executable-content validation; AssetRoots and one injected profile-scoped AssetService handle only for profile/namespace mapping, the sole bounded `zed-asset` reference conversion, authorization, mutation, verified reads, views, metadata, tags, enrichment, and access to that same index, with raw root and resolution methods crate-private or explicitly test-support-only so normal production dependencies cannot retrieve paths; ModelStore only for model parsing/mapping/cache when AssetService supplies that validated index; `AssetService::load_image_vae_with_context` is the focused production image-VAE adapter that reuses `load_model`, derives architecture selection and `VaeDescriptor` from the private canonical artifact record, and delegates admission to `sim_model::vae_image` without exposing or cloning the index; one shared OutputCommitter for final filesystem publication, durable receipt projection metadata, prepared output-removal staging, rollback, restart reconciliation, and its journal, with shared AssetService index registration and ExecutionPresentationOwner durable projection inside the same removal/publication sagas; RecoveryJournal only for immutable attempt-scoped facts derived from OutputCommitReceipt and never for prompt phases or independent transaction validation; RuntimeSupervisor for the worker process/protocol boundary; sim_runtime::PermissionPolicy for Comfy profile/subject authorization and the exhaustive `CapabilityKind` boundary conversion; PluginTrustPolicy for canonical plugin signing-payload verification; ProviderPolicy for profile-scoped provider request authorization while credentials_provider::CredentialsProvider alone stores secret bytes; NativeFfiRegistry for certified native-library contracts; ExternalNavigationPolicy for Comfy-originated navigation authorization, with GPUI panels acting only after a successful policy decision tied to a user gesture; sim_plugin_sdk for versioned ABI DTOs; extension_host::ComponentRuntime for the Comfy no-WASI Wasmtime Component Model engine/cache/epoch configuration and raw component byte compilation; extension_host's existing generic WASI editor-extension engine, extension_cli's standalone development engine, and language's tree-sitter engine remain justified non-Comfy owners and are never used by Comfy invocation; extension_host::ExtensionStore plus `InstalledComponent::checked` for installed component inventory, lifecycle, identifier containment, and in-memory pair bounds; extension_host::CapabilityGranter remains the existing editor-extension manifest/grant checker for process execution, downloads, and npm installation and is never consulted by Comfy execution; ComponentHostRouter is the focused profile-switching lifecycle adapter and retains only an immutable path-free replay snapshot supplied by ExtensionStore, never a lifecycle validator or persistence owner; and sim_plugin_host owns only typed WIT linking and preinstantiation, no-WASI invocation ceilings, handles, leasing, proposal buffers, and revocation over sealed PermissionPolicy/PluginTrustPolicy grants, with AssetPluginCapabilityServices delegating to the shared AssetService, CapabilityServiceContext as bounded call context, InstalledComponentBinding as a checked identity/provenance mapping, ComponentState as a derived revocable snapshot, and none as a second lifecycle or capability-service owner; NativeNodeRegistry for actual executable node instances and their implementation namespace/version, while NodeRegistry owns catalog metadata and API/runtime projections may only join descriptors to present executable entries; ApiSecurityGate for transport authentication/CORS/TLS/rate and preflight admission; security::IdempotencyLedger for API mutation transitions with ArtifactRoot-backed snapshot persistence and ExecutionPresentationOwner receipts for reconciliation; NativeApiServer for the native compatibility listener; NativeHttpRouter for HTTP matching/projection; NativeWebSocketEventBus for authenticated session and delivery state; http::decode_uri_component for one-pass request-target decoding; and BackendCapabilityMatrix for backend support. SafeVirtualPath, plugin root/path strings, `WorkerOutputProposal`/its private wire representation, `NativeImageOutputProposal`, other worker plan/result DTOs, and WorkerLifecycle are bounded wire/session representations with checked mappings to canonical domain types and no path, queue, persistence, security, or publication authority. NativeImageProposalCoordinator, plugin OutputProposalBuffer, and PluginOutputProposal may stage invocation-local proposals only; `NativeImageOutputProposal::from_worker_proposal` maps once to canonical OutputProposal, while PluginOutputPublicationAdapter performs one checked attempt-scoped DTO conversion into OutputCommitter; neither owns commit, security decision, or recovery state. Each native vendor adapter is a focused ABI boundary beneath NativeFfiRegistry, NativeBackendBindingStatus, and BackendCapabilityMatrix: sim_backend_xpu and sim_backend_cuda alone own their reviewed declarations, retained certified-image loading, unsafe calls, opaque resources, and structural packages; sim_backend_corex owns only the verified public-source provenance record, discovery observations, typed missing-evidence state, and zero-symbol structural package until the separate `.agents/specs/comfy-corex-enablement/` specification admits and validates reviewed IXRT/IXBLAS declarations. Same-named vendor manifest, discovery, certificate-projection, and error DTOs are explicitly separate boundary representations and never second trust, binding, capability, persistence, or transaction owners. Historical duplicate tables are migration inputs or quarantine only, never active owners. Boundary DTOs and focused adapters may remain only with checked mappings to these owners. Production code may not self-grant, repeat validation or commit rules, send roots or host paths over worker IPC, accept caller-supplied verification booleans, retain an unconsumed canonical snapshot, or retain an unconsumed parallel service. <!-- impl: crates/sim_test_support/tests/ownership_consolidation.rs#val_ownership_001 -->"),
+    (42, "Make the Sim product boundary compile-time opt-in", "The `zed` package owns the product feature boundary and keeps `agentic-tools` enabled by default. The `sim` feature enables native CPU execution through optional dependencies. The accelerator features enable `sim` and the matching runtime backend. Ordinary `test-support` remains independent, and `sim-test-support` composes the explicit Sim and test features. The Sim CLI, initialization, settings observer, application menus, panels, keymap, and worker launch are gated on `sim`. ExtensionHost applies its own neutral component-identifier validation. The macOS and Linux package scripts use `--sim`, and the Windows script uses `-Sim`, to build and install the `sim-worker` companion and select the appropriate backends. Default package plans omit the worker and Sim assets. Workspace membership and lockfile entries remain development inventory. `script/check-sim-feature-boundary` resolves the default, no-default, ordinary test-support, Copper, and explicit Sim dependency graphs and checks the package plans.")
 ]
 
 _D33_LMS_COEFFICIENT_SENTENCE = (
@@ -311,7 +311,7 @@ _D27_COREX_FUTURE_SENTENCE = (
     "`sim_backend_corex` owns only a zero-symbol provenance and structural-package observation boundary: runtime "
     "loading is absent, every certificate projection is rejected, and binding remains unconditionally `Unbound`. "
     "All work requiring proprietary IXRT/IXBLAS headers, CoreX libraries, signing material, or CoreX hardware is "
-    "owned by the separate future `.agents/local/corex-enablement/` specification and is not an executable "
+    "owned by the separate future `.agents/specs/comfy-corex-enablement/` specification and is not an executable "
     "completion dependency of this pack."
 )
 if sum(text.count(_D27_BASELINE_SENTENCE) for _, _, text in DECISIONS) != 1:
@@ -466,7 +466,7 @@ The remaining audited shared owners follow the same boundary: `lumina_zimage_fam
 `sim_model::NativeModule` and `NativeOperationSet` are the sole model-operator lifecycle owners for unloaded construction, exact parameter-shape admission, atomic dense or quantized load, transactional prefetch visibility, monotonic cast generations, one-shot leases, and mixed-precision module selection. Quantized values remain owned by `sim_model::quantization`; model files and caching remain owned by `ModelStore`; cast and kernel mechanics remain in `sim_tensor`. The source VBAR path maps to transactional native prefetch and does not introduce a transport, allocator, cache, memory manager, or second model store.""",
     34: """The pinned `sd15-tiny-v1` foundation has three focused implementation boundaries. `sim_tensor::generated_native_diffusion` owns only checked CPU f32 tensor kernels over canonical `Tensor`/`CpuBackend`; it defines no tensor, allocator, cancellation state, or memory policy. `sim_model::generated_native_diffusion` owns SD15 source-shape detection, full SD1 byte-BPE tokenization, the reduced-equation CLIP/UNet/VAE/latent slice, and topology-derived weight contracts; model bytes enter only through `ModelStore::read_tensors`, attention enters only through `sim_model::attention`, and reduced-artifact admission is compiled only behind the `test-support` feature and constructed by `sim_test_support::NativeDiffusionFixture`. `sim_sampler::generated_native_diffusion` owns only normal-scheduler construction, Euler stepping, and normal-noise mapping over canonical `RngStream`; it accepts a model denoiser callback and owns no model, RNG state, tensor allocation, queue, cache, persistence, or transaction. The checked fixture generator is development-only and cannot become a production dependency. Fixture validation requires exact catalog membership, live SHA-256 agreement for every pinned source-provenance entry, byte-stable regeneration, and typed rejection of malformed key and shape contracts.
 
-The pinned diffusion vertical slice is a focused adapter over existing Zed execution ownership. `NativeNodeRegistry` binds the five diffusion adapters plus the already canonical `SaveImage` node, `ExecutionEngine` remains the sole dependency scheduling, cache-key, cancellation, event, and effect-transition owner, and `NativeImageExecutor` supplies only attempt-local typed handles and the diffusion registry/configuration token. The worker reuses `WorkerSession`, `AttemptMemoryController`, canonical `sim_types::CancellationToken`, and the existing native execution job path; it does not create a second queue, cache, runtime, process host, allocator, persistence layer, or transaction manager. `NativeDiffusionProvider` is an admission adapter into `ModelStore` and `Sd15TinyModel`, not a model-loading or cache owner; the only reduced-artifact implementation lives in `sim_test_support` and is passed to the fixture worker binary, while production `comfy-worker` has no reduced-fixture provider. `SaveImage` prepares the existing opaque output proposal and host-side `OutputCommitter` alone validates, publishes, registers, persists, and recovers it. Descriptor validation is shared with the native image slice, and GPUI compiles and queues through the existing `ExecutionUiModel`/`ExecutionPresentationService` path. Boundary handles, worker events, and GPUI plan requests are serialization or presentation DTOs that map explicitly to these canonical domain owners and own no validation, persistence, security check, or commit transition.""",
+The pinned diffusion vertical slice is a focused adapter over existing Zed execution ownership. `NativeNodeRegistry` binds the five diffusion adapters plus the already canonical `SaveImage` node, `ExecutionEngine` remains the sole dependency scheduling, cache-key, cancellation, event, and effect-transition owner, and `NativeImageExecutor` supplies only attempt-local typed handles and the diffusion registry/configuration token. The worker reuses `WorkerSession`, `AttemptMemoryController`, canonical `sim_types::CancellationToken`, and the existing native execution job path; it does not create a second queue, cache, runtime, process host, allocator, persistence layer, or transaction manager. `NativeDiffusionProvider` is an admission adapter into `ModelStore` and `Sd15TinyModel`, not a model-loading or cache owner; the only reduced-artifact implementation lives in `sim_test_support` and is passed to the fixture worker binary, while production `sim-worker` has no reduced-fixture provider. `SaveImage` prepares the existing opaque output proposal and host-side `OutputCommitter` alone validates, publishes, registers, persists, and recovers it. Descriptor validation is shared with the native image slice, and GPUI compiles and queues through the existing `ExecutionUiModel`/`ExecutionPresentationService` path. Boundary handles, worker events, and GPUI plan requests are serialization or presentation DTOs that map explicitly to these canonical domain owners and own no validation, persistence, security check, or commit transition.""",
     41: """Workspace ownership follows the same one-owner rule. `MemoryPlanner` and `AttemptMemoryController` alone decide the attempt workspace byte ceiling and advance the bounded retry state; one non-cloneable backend-neutral `BackendWorkspaceAuthority` implementation alone checks and seals that byte count for its exact backend, with any CPU compatibility name only an alias; `WorkerSession` makes the sole production issuance call after preflight; `ExecutionContext::scratch` only carries the backend-bound immutable authority; the exact `TensorBackend` alone admits, accounts, allocates, and releases unique RAII workspace leases through its existing tracker; and operation wrappers only compute checked requirements and request those leases. A backend cannot mint authority. Authorization is neither serializable nor constructible from a caller-provided byte count. Boundary workspace DTOs map explicitly to the planned byte count and may not validate capacity, mint authority, create a lease, persist accounting, or commit a retry transition.
 
 Temporary host buffers are distinguished from returned domain values, persistent optimizer/model/RNG state, Tensor storage, parser-owned bounded results, and output-effect bytes. Each temporary is charged for its exact simultaneously live checked `element_count * size_of::<T>()`; adapters may retain distinct DTOs for ABI or serialization stability only when their checked mapping delegates authority and state transitions to these owners. Native image and diffusion nodes receive the same NodeContext authority, and no lower tensor/model/sampler/media adapter may replace it with an unbound zero context or reauthorize itself.
@@ -496,7 +496,7 @@ LegacyInstallationMigrationResult and its import DTO are bounded read-only bound
 
 Ownership is enforced at the public API boundary as well as by definition counts: canonical internals cannot expose mutable guards, raw index handles, partial persistence mutations, or direct lifecycle implementations that bypass the owner. `ComponentHostRouter` is the sole Comfy `ComponentLifecycleAdapter` implementation. A worker failure `cancelled` bit is an untrusted bounded observation and must map through the active attempt's canonical token and durable termination intent before a terminal transition. `SubgraphBlueprintLibrary` and its GPUI catalog are focused, refreshed AssetService projections and own no index, security decision, path check, or persistence transaction. `GraphContextActionBinding` is the sealed graph-context feature identity, and `GraphWorkspaceItem::dispatch_context_action` is the only context availability, stale-invocation, input, confirmation, and action-transition entry point; shell and rendered-menu adapters must call it rather than repeating those transitions.
 
-The production component path is one closed chain: ExtensionStore validates and bounds the installed manifest/component pair, ComponentHost verifies the signed manifest and seals a path-free generation, ComponentHostRouter retains that immutable replay snapshot, and PrivateWorkerPluginExecutor serially transfers the deployment and invocation to RuntimeSupervisor. The outer framed worker envelope remains Postcard; invocation and result payload DTOs use independently bounded JSON because the versioned plugin value union uses tagged serialization that Postcard cannot represent. WorkerCapabilityBridge maps only bounded `PluginServiceWireRequest`/`PluginServiceWireResponse` bytes and holds no service, authorization, path, persistence, or commit state. `PluginCapabilityBroker` is the sole invocation-scoped service coordinator: it checks sealed PermissionPolicy capabilities, delegates exact provider decisions to ProviderPolicy, reaches the shared AssetService/ArtifactIndex and ModelStore, obtains narrowly scoped secret bytes through the credentials actuator, reads SystemClock, and leases RngTransaction state that commits only after invocation success. The Zed provider and credential bridges are effect adapters over the existing HttpClient and `zed_credentials_provider`; they cannot authorize requests or persist a parallel secret inventory. Worker loss aborts the active broker session, discards uncommitted RNG state, resets the actor, and causes the next invocation to launch a fresh worker and redeploy the latest verified generation. Plugins and workers may return proposals only; PluginOutputPublicationAdapter maps them into the sole OutputCommitter, which alone publishes, journals, rolls back, and reconciles final outputs. <!-- impl: crates/sim_plugin_host/src/private_worker.rs#PrivateWorkerPluginExecutor --> <!-- impl: crates/sim_runtime/src/plugin_services.rs#PluginCapabilityBroker --> <!-- impl: crates/sim_worker/src/plugin_runtime.rs#WorkerCapabilityBridge --> <!-- impl: crates/zed/src/comfy_plugin_services.rs#private_worker_boundary -->
+The production component path is one closed chain: ExtensionStore validates and bounds the installed manifest/component pair, ComponentHost verifies the signed manifest and seals a path-free generation, ComponentHostRouter retains that immutable replay snapshot, and PrivateWorkerPluginExecutor serially transfers the deployment and invocation to RuntimeSupervisor. The outer framed worker envelope remains Postcard; invocation and result payload DTOs use independently bounded JSON because the versioned plugin value union uses tagged serialization that Postcard cannot represent. WorkerCapabilityBridge maps only bounded `PluginServiceWireRequest`/`PluginServiceWireResponse` bytes and holds no service, authorization, path, persistence, or commit state. `PluginCapabilityBroker` is the sole invocation-scoped service coordinator: it checks sealed PermissionPolicy capabilities, delegates exact provider decisions to ProviderPolicy, reaches the shared AssetService/ArtifactIndex and ModelStore, obtains narrowly scoped secret bytes through the credentials actuator, reads SystemClock, and leases RngTransaction state that commits only after invocation success. The Zed provider and credential bridges are effect adapters over the existing HttpClient and `zed_credentials_provider`; they cannot authorize requests or persist a parallel secret inventory. Worker loss aborts the active broker session, discards uncommitted RNG state, resets the actor, and causes the next invocation to launch a fresh worker and redeploy the latest verified generation. Plugins and workers may return proposals only; PluginOutputPublicationAdapter maps them into the sole OutputCommitter, which alone publishes, journals, rolls back, and reconciles final outputs. <!-- impl: crates/sim_plugin_host/src/private_worker.rs#PrivateWorkerPluginExecutor --> <!-- impl: crates/sim_runtime/src/plugin_services.rs#PluginCapabilityBroker --> <!-- impl: crates/sim_worker/src/plugin_runtime.rs#WorkerCapabilityBridge --> <!-- impl: crates/zed/src/sim_plugin_services.rs#private_worker_boundary -->
 
 One `NativeNodeRegistry` snapshot derived from that ComponentHost generation is consumed rather than reconstructed at each boundary. GPUI retains it through ComponentHostRouter and places the same deployment on native-worker startup; `NativeRuntimeApiHost::with_registry` passes it into `NativeRuntimeHttpServices`; and the headless factory consumes that API host without creating a second registry. For signed component nodes, `RuntimeNodePresentation` is populated atomically from the exact verified `PluginNode` display name, category, and ordered output-port names beside its executable descriptor. API compatibility projection enumerates every comprehensive executable, provider-required, and unavailable binding. Built-ins join the canonical `NodeRegistry`/`ObjectInfoRegistry`, whose checked `source_file` projection supplies the exact compatibility `python_module` (`nodes`, `comfy_extras.<stem>`, or `comfy_api_nodes.<stem>`); inactive rows retain that defining-source provenance plus their explicit reason without implying Python execution or registration. Signed plugins absent from the built-in catalog use their checked implementation namespace. Missing built-in metadata or presentation, a plugin without a signed namespace, or an accidentally unbound executable entry fails closed, and the API never invents component metadata or source identity. Explicit `conformance_in_process` mode remains development/test-only and never becomes a production fallback. <!-- impl: crates/zed/src/zed.rs#initialize_native_comfy_components --> <!-- impl: crates/sim_runtime/src/executor.rs#NativeNodeRegistry --> <!-- impl: crates/sim_plugin_host/src/registry_adapter.rs#registry_with_installed_plugins --> <!-- impl: crates/sim_api/src/sim_api.rs#NativeRuntimeApiHost --> <!-- impl: crates/sim_api/src/services.rs#project_component_node -->
 
@@ -585,7 +585,7 @@ The pre-breadth ownership audit fixes these reuse and separation decisions as no
 
 The numeric, kernel, and model-operator ownership closure assigns `sim_tensor::DType`/`dtypes`/`promotion`, `sim_model::quantization`, canonical attention mechanics in `sim_tensor::generated_accelerated_attention_kernel_01`, attention policy in `sim_model::attention`, functional activation/normalization mechanics in `sim_tensor::generated_activation_normalization_functional_01`, Tensor casting plus linear/convolution mechanics in `sim_tensor::generated_sim_operator_indirection_01`, generalized contraction and matrix-factorization mechanics in `sim_tensor::generated_linear_algebra_01`, BMM source-boundary and SVD mechanics in `sim_tensor::generated_linear_algebra_02`, Task 76 cosine/embedding/fold-unfold/GLU/one-hot/softplus source mechanics in `sim_tensor::generated_neural_network_functional_01`, Task 77 rank-generic average-pool/PReLU/smooth-L1 equations in `sim_tensor::generated_neural_network_module_01`, Task 78 Huber scaling/sequence-major attention layout/replication traversal in `sim_tensor::generated_neural_network_module_02`, Task 79 deterministic max selection/ReLU6 capping in `sim_tensor::generated_neural_network_module_03`, Task 80 MSELoss/Dropout mask application in `sim_tensor::generated_neural_network_module_04`, `RngStream`/`RngTransaction` for all Dropout entropy and checkpoint advancement, resize coordinates and transpose interpolation in the canonical backend resize owner, and checked module lifecycle plus operation selection in `sim_model::NativeModule`/`NativeOperationSet` as non-overlapping authoritative owners. Tasks 77-80 store buffers, children, parameters, training state, running statistics, generations, and transactional sequential, attention-projection, or RNG-aware publication only in `NativeModule`; their pooling, convolution, normalization, activation, linear, embedding, attention, identity, sigmoid, tanh, and Upsample source facades import established tensor owners. Linear-algebra part two imports part-one norm, read-only transpose, and symmetric eigensolver behavior but cannot duplicate their validation, traversal, cancellation, workspace, or publication semantics. Neural-network functional linear, attention, sigmoid, index-select, and pixel-rearrangement facades import their established canonical owners without repeating validation or mechanics. Module source facades select inputs, apply their explicitly assigned local equations, or construct modules only: they do not own cast traversal, padding/index equations, normalization math, RNG generation/checkpoints, capability state, parameter persistence, or transactions. Worker/plugin dtype values are boundary mappings, model-format parsing and ModelStore do not quantize or own module transitions, native-diffusion wrappers own no copied normalization/linear/convolution equations, source VBAR maps to native transactional prefetch without a new subsystem, and attention workspace bounds never become an allocator or planner.
 
-Task 44 is the stabilized shared semantic boundary for concrete vendor kernel leaves. It extends the canonical Tensor view owner for checked read-only dtype reinterpretation, keeps inference state in `GradientMode`, keeps library certification in `BackendCapabilityMatrix`, delegates NPU source keys to the worker's `MemoryAccountingSnapshot`, and performs functional AdamW as an all-list staging transaction over caller-owned optimizer state. Concrete CUDA, ROCm, Metal, DirectML, XPU, NPU, and MLU kernels in this pack depend on that boundary and may not reintroduce any of those services or validations. CoreX has no kernel leaf in this pack: its compiled zero-symbol adapter remains canonically `Unbound`, and any future kernel must consume this same boundary only through `.agents/local/corex-enablement/` after its proprietary ABI gates pass.
+Task 44 is the stabilized shared semantic boundary for concrete vendor kernel leaves. It extends the canonical Tensor view owner for checked read-only dtype reinterpretation, keeps inference state in `GradientMode`, keeps library certification in `BackendCapabilityMatrix`, delegates NPU source keys to the worker's `MemoryAccountingSnapshot`, and performs functional AdamW as an all-list staging transaction over caller-owned optimizer state. Concrete CUDA, ROCm, Metal, DirectML, XPU, NPU, and MLU kernels in this pack depend on that boundary and may not reintroduce any of those services or validations. CoreX has no kernel leaf in this pack: its compiled zero-symbol adapter remains canonically `Unbound`, and any future kernel must consume this same boundary only through `.agents/specs/comfy-corex-enablement/` after its proprietary ABI gates pass.
 
 Task 45 extends only focused compatibility adapters. `TensorWrite` remains the sole mutation lease and receives add/clamp results only after complete staging; `Tensor` remains the host-address and storage-bound owner; canonical convolution mechanics remain in `generated_sim_operator_indirection_01`; scalar Sigmoid dispatch remains in `CpuBackend`; `GradientMode` remains the sole no-grad state; and `MemoryTopology` plus `MemoryAccountingSnapshot` remain the configured-device and current-memory fact owners. The observed `torch.save` adapter owns bounded deterministic PyTorch archive content generation only. It accepts a serialization-specific tree with canonical Tensor leaves and returns bytes; it never accepts a path, creates a directory, publishes an artifact, journals, or commits. `OutputCommitter` remains the sole final publication owner, and the later training-dataset node must map its canonical node values into this archive boundary and then into a checked output proposal.
 
@@ -818,7 +818,7 @@ The NPU certified-session composition harness preserves the same boundary. The `
 
 DECISION_APPENDICES[41] += """
 
-Every enabled non-CPU vendor uses the same explicit production chain: one backend-specific Ed25519 package-verification key and strict contract DTO in `sim_runtime` map once into canonical `NativeFfiContract` rows; the sole `NativeFfiRegistry` certifies exact retained images; the focused `sim_backend_*` crate consumes only those certificates and owns unsafe calls and opaque resources; `sim_tensor` maps the safe session into the sole semantic matrix, properties, storage, workspace, accounting, resource, event, and cancellation owners; and `WorkerBackendSession` alone retains the paired backend and workspace authority for readiness and execution. MLU, DirectML, NPU, XPU, and CUDA each have separate signed-contract-provisioning and production-integration tasks serialized across their shared runtime, worker, settings, Zed, GPUI, packaging, and specification files. CoreX is deliberately outside that enabled chain in this pack: it has no verification key, registry contract, retained image, loader, semantic session, or worker selection, and every projection remains typed `Unbound`; the future `.agents/local/corex-enablement/` pack may add those focused adapters only after its proprietary gates pass. A hardware certification task is observation evidence only and cannot substitute for this production chain; conversely, production integration cannot fabricate a hardware certification result."""
+Every enabled non-CPU vendor uses the same explicit production chain: one backend-specific Ed25519 package-verification key and strict contract DTO in `sim_runtime` map once into canonical `NativeFfiContract` rows; the sole `NativeFfiRegistry` certifies exact retained images; the focused `sim_backend_*` crate consumes only those certificates and owns unsafe calls and opaque resources; `sim_tensor` maps the safe session into the sole semantic matrix, properties, storage, workspace, accounting, resource, event, and cancellation owners; and `WorkerBackendSession` alone retains the paired backend and workspace authority for readiness and execution. MLU, DirectML, NPU, XPU, and CUDA each have separate signed-contract-provisioning and production-integration tasks serialized across their shared runtime, worker, settings, Zed, GPUI, packaging, and specification files. CoreX is deliberately outside that enabled chain in this pack: it has no verification key, registry contract, retained image, loader, semantic session, or worker selection, and every projection remains typed `Unbound`; the future `.agents/specs/comfy-corex-enablement/` pack may add those focused adapters only after its proprietary gates pass. A hardware certification task is observation evidence only and cannot substitute for this production chain; conversely, production integration cannot fabricate a hardware certification result."""
 
 DECISION_APPENDICES[41] += """
 
@@ -883,10 +883,10 @@ Decoder-LLM text execution has one source-specific graph owner. `sim_model::clip
 
 DECISION_APPENDICES[39] = DECISION_APPENDICES.get(39, "") + """
 
-Implementation closure and release certification are distinct gates. This pack certifies CPU and Apple Metal as its baseline: CPU closes through deterministic native conformance plus fail-closed trust-anchor verification of any supplied signed attestation, while Metal retains its already observed signed hardware certificate. Creating or refreshing the signed CPU attestation requires external lab signing material and is not an executable implementation task. Live hardware observations for optional accelerators remain named external release-certification gates and cannot block `--require-complete`, promote an unavailable row, or be marked complete without the exact target evidence. Proprietary CoreX ABI, library, signing, integration, and hardware work is transferred to `.agents/local/corex-enablement/`; this pack closes CoreX only as the compiled zero-symbol adapter whose sole observable state is canonical typed `Unbound`."""
+Implementation closure and release certification are distinct gates. This pack certifies CPU and Apple Metal as its baseline: CPU closes through deterministic native conformance plus fail-closed trust-anchor verification of any supplied signed attestation, while Metal retains its already observed signed hardware certificate. Creating or refreshing the signed CPU attestation requires external lab signing material and is not an executable implementation task. Live hardware observations for optional accelerators remain named external release-certification gates and cannot block `--require-complete`, promote an unavailable row, or be marked complete without the exact target evidence. Proprietary CoreX ABI, library, signing, integration, and hardware work is transferred to `.agents/specs/comfy-corex-enablement/`; this pack closes CoreX only as the compiled zero-symbol adapter whose sole observable state is canonical typed `Unbound`."""
 
 _D41_COREX_FUTURE_REFERENCE = (
-    "until the separate `.agents/local/corex-enablement/` specification admits and "
+    "until the separate `.agents/specs/comfy-corex-enablement/` specification admits and "
     "validates reviewed IXRT/IXBLAS declarations"
 )
 if sum(text.count(_D41_COREX_FUTURE_REFERENCE) for _, _, text in DECISIONS) != 1:
@@ -971,7 +971,7 @@ VALIDATIONS = {
     "VAL-RECOVERY-001": ("Database and settings crash recovery", "failure injection", "Write-ahead and migration failpoints", "Terminate at every persistence phase and verify atomicity, backup, repair, unknown-field retention, and visible state."),
     "VAL-RECOVERY-002": ("Workflow save and external-change conflicts", "failure injection", "Dirty files and provider revisions", "Race save/autosave/external writes/crash and verify compare, reload, keep, save-copy, and no silent overwrite."),
     "VAL-RECOVERY-003": ("Native worker crash", "failure injection", "Kill worker at every node, tensor, model, sampler, preview, and output phase under the deterministic CPU backend and every compiled signed accelerator selection", "Verify GPUI survives, attempt interrupts, handles revoke, partial outputs do not commit, bounded restart applies, retry is explicit, and every accelerator replacement repeats package verification, host observation, registry certification, session construction, and readiness without retaining stale resources or falling back to CPU."),
-    "VAL-RECOVERY-004": ("Ambiguous native API mutation", "failure injection/protocol", "Drop persistence/response completion around enabled canonical native mutations and probe unavailable mutation families", "Reconcile enabled mutations from canonical command receipts before retry, prove no duplicate prompt, and prove unavailable output-upload, userdata-delete, and payment routes fail before canonical side effects without synthetic substitutes."),
+    "VAL-RECOVERY-004": ("Ambiguous native API mutation", "failure injection/protocol", "Drop persistence/response completion around enabled canonical native mutations and probe unavailable mutation families", "Inject response-persistence loss for prompt, queue clear or delete, history clear or delete, interrupt, and single-job or batch cancellation. Reconcile from canonical command receipts before retry and prove newer attempts are preserved. Verify the typed conflict for a profile-wide interrupt when newer work prevents exact reconciliation. Prove unavailable output-upload, userdata-delete, and payment routes fail before canonical side effects."),
     "VAL-RECOVERY-005": ("Filesystem and asset recovery", "failure injection/architecture", "Missing/renamed/permission-denied/corrupt inputs and outputs plus the entire-repository root, index, and output-publication ownership surface", "Preserve references, update the canonical ArtifactIndex, reject unsafe paths once through ArtifactRoot, offer verified recovery, avoid partial commits, and prove AssetService is only an enrichment adapter while OutputCommitter alone performs final publication."),
     "VAL-RECOVERY-006": ("Settings and locale external changes", "failure injection", "Concurrent file/DB/policy changes", "Verify precedence, conflict presentation, watcher coalescing, valid-state preservation, and restart convergence."),
     "VAL-RECOVERY-007": ("Native download and update journal", "failure injection", "Model/plugin/backend/codec/registry update stages", "Cancel or crash at every stage, then resume, discard, repair, roll back, and verify integrity without claiming false readiness."),
@@ -1015,7 +1015,7 @@ VALIDATIONS = {
     "VAL-DOCS-001": ("Documentation evidence reconciliation", "catalog", "docs, embedded-docs, navigation, redirects, localization, node docs, OpenAPI, and tooling catalogs", "Verify file closure and deltas, require executable corroboration for stronger evidence, retain documented-only claims, and reproduce recorded link/test/translation results."),
     "VAL-CLI-001": ("comfy-cli contract reconciliation", "CLI", "Every command, flag, schema, event, error, config, format, lifecycle, test, and source row", "Compare native/migration/defer mapping, help/schema output, invalid input, offline, cancellation, interrupted operation, and source-file closure without running Python in production."),
     "VAL-NODE-CLOSURE-001": ("Native node implementation closure", "node/catalog", "All local and API-node rows plus generated native descriptors", "Reconcile implementation/provider/placeholder status and per-node schema/behavior results with zero unexplained rows; fail any representative-only equivalence claim."),
-    "VAL-COMFY-BUILD-001": ("Opt-in Comfy product boundary", "build/package", "The default and Comfy-enabled Zed feature, dependency, runtime-surface, asset, and macOS/Linux/Windows package graphs", "Build and test default Zed without Comfy, build CPU and selected accelerator Comfy modes, prove the default normal dependency tree contains no comfy_* package, verify Comfy CLI/UI/runtime/settings surfaces are cfg-absent, and compare default versus explicit-Comfy package plans with deterministic zero-failure evidence."),
+    "VAL-COMFY-BUILD-001": ("Opt-in Sim product boundary", "build/package", "The default and Sim-enabled Zed feature, dependency, runtime-surface, asset, and macOS/Linux/Windows package graphs", "Compile the default and explicit Sim modes, preserve the existing agentic-tools default, and verify the ordinary and test-support dependency graphs omit Sim. Exercise the enabled Sim defaults and compare default and opt-in package plans. Record Windows and accelerator hardware qualification on their respective hosts."),
 }
 
 
@@ -1563,7 +1563,7 @@ def base_tasks() -> list[dict[str, object]]:
                 "crates/sim_sampler/Cargo.toml", "crates/sim_sampler/build.rs", "crates/sim_sampler/src/sim_sampler.rs",
                 "crates/sim_nodes/Cargo.toml", "crates/sim_nodes/build.rs", "crates/sim_nodes/src/sim_nodes.rs",
                 "crates/sim_runtime/Cargo.toml", "crates/sim_runtime/src/sim_runtime.rs",
-                "crates/sim_worker/Cargo.toml", "crates/sim_worker/src/sim_worker.rs", "crates/sim_worker/src/comfy_worker_main.rs",
+                "crates/sim_worker/Cargo.toml", "crates/sim_worker/src/sim_worker.rs", "crates/sim_worker/src/sim_worker_main.rs",
                 "crates/sim_plugin_sdk/Cargo.toml", "crates/sim_plugin_sdk/src/sim_plugin_sdk.rs",
                 "crates/sim_plugin_host/Cargo.toml", "crates/sim_plugin_host/src/sim_plugin_host.rs",
                 "crates/sim_api/Cargo.toml", "crates/sim_api/src/sim_api.rs",
@@ -1658,15 +1658,15 @@ def base_tasks() -> list[dict[str, object]]:
                 "crates/sim_test_support/parity/catalogs/authoritative-ownership.csv",
                 "crates/sim_test_support/parity/design.md", "crates/sim_test_support/parity/tasks.md",
                 "crates/sim_test_support/parity/traceability.md", "crates/sim_test_support/parity/validation.md",
-                "target/comfy-parity/val-runtime-persistence-001.json",
-                "target/comfy-parity/val-runtime-settings-001.json",
-                "target/comfy-parity/val-runtime-trust-001.json",
-                "target/comfy-parity/val-domain-001.json",
+                "target/sim-parity/val-runtime-persistence-001.json",
+                "target/sim-parity/val-runtime-settings-001.json",
+                "target/sim-parity/val-runtime-trust-001.json",
+                "target/sim-parity/val-domain-001.json",
                 "target/comfy-parity/val-ownership-001.json",
             ],
             "The registered default and merged profile layers map to one typed active profile; invalid active values fail visibly while unknown nonactive values remain lossless. Every historical DB prefix migrates deterministically: any unexpected nonempty profile, workspace, generic-mapping, or unversioned-attempt store is retained in explicit quarantine, while active storage contains only validated typed attempts and inactive legacy migration evidence. Restart, profile isolation, recursive secret removal, nested unknown-field retention, and reject-before-overwrite cases pass twice with byte-stable named artifacts; production contains no second workspace/profile/mapping owner. Full settings/flags/localization UI, watcher conflict, and persistence failure-injection closure remains assigned to the later settings-localization and GPUI-persistence tasks.",
             "comfy-parity-protocol-foundation",
-            cargo_features={"sim_ui": "test-support", "zed": "test-support"},
+            cargo_features={"sim_ui": "test-support", "zed": "sim-test-support"},
             validation_packages=["sim_runtime", "settings_content", "settings", "sim_ui", "zed"],
             criterion_ids=["2.3", "2.4", "2.5", "21.2", "21.6", "22.2", "24.4", "28.3", "29.2", "29.4", "29.5", "30.2", "30.3", "30.6", "33.5", "39.2"],
         ),
@@ -1694,7 +1694,7 @@ def base_tasks() -> list[dict[str, object]]:
                 "crates/sim_test_support/parity/regenerate_native_planning.py",
                 "crates/sim_test_support/parity/design.md", "crates/sim_test_support/parity/tasks.md",
                 "crates/sim_test_support/parity/traceability.md", "crates/sim_test_support/parity/validation.md",
-                "target/comfy-parity/val-runtime-trust-001.json",
+                "target/sim-parity/val-runtime-trust-001.json",
             ],
             "The byte-stable VAL-RUNTIME-TRUST-001 artifact passes with exact requested-capability sealing, real signature verification, closed/profile-scoped providers, redacted non-serializable secrets, safe exposure/navigation, registry-issued FFI evidence, canonical ArtifactRoot path checks, and canonical model archive/pickle ownership. Runtime contains no TypedRoot, secure-path module, duplicate pickle allowlist, caller verification boolean, or full-grant escalation. Production-consumer and ABI/wire integration remains explicitly executable in the immediately dependent authoritative-domain and later focused consolidation tasks, not falsely claimed by this foundation leaf.",
             "comfy-parity-settings-persistence-foundation",
@@ -1762,7 +1762,7 @@ def base_tasks() -> list[dict[str, object]]:
                 "crates/sim_worker/src/supervisor.rs",
                 "target/comfy-parity/val-tensor-001.json",
                 "target/comfy-parity/val-autograd-001.json",
-                "target/comfy-parity/val-rng-001.json",
+                "target/sim-parity/val-rng-001.json",
             ],
             "Every one of 600 rows has a byte-stable per-row provenance fixture, canonical target, call syntax, parameter/output evidence, reference semantic, imported non-tensor disposition, or explicit blocker, exact later resolution-owner task, exact expected resolution module, rules, and fixture digest. The 82 reference rows map to closed category-specific domain contracts with no public arbitrary-target constructor; the 7 imported non-tensor rows retain stable IDs as non-dispatchable dispositions and cannot receive compiled tensor resolutions. Every one of 511 callable rows remains non-dispatchable until a strict parsed resolution and physical evidence fixture pass the shared build validator and receive a private compiled seal; cross-leaf ownership, placeholder semantics, missing or mismatched evidence, and symlinked paths fail closed, and production lookup never depends on the repository fixture tree. No foundation artifact claims release closure while any blocker remains. The canonical TensorDescriptor is the only descriptor-validation owner; checked SDK/host/runtime adapters preserve it without a second validation or lifecycle owner. `val_tensor_001`, `val_autograd_001`, and `val_rng_001` each pass twice and emit byte-stable zero-failure/zero-unexplained-skip artifacts that truthfully name residual release gates. The locked metadata and all affected crate checks/tests/clippy pass; Task 2 foundation validation is rerun after the authorized manifest/lock change.",
             "comfy-parity-test-support",
@@ -1777,7 +1777,7 @@ def base_tasks() -> list[dict[str, object]]:
             locked=True,
         ),
         task("comfy-parity-native-cpu-backend", "Implement the minimal deterministic native CPU reference backend", [7, 34, 35], [25, 26, 27, 28], ["VAL-TENSOR-001", "VAL-AUTOGRAD-001", "VAL-RNG-001", "VAL-MEMORY-001"], "Implement 16-byte-aligned Rust storage with physical-capacity accounting, allocation/copy/fences, scalar/elementwise/index/resize primitives, MT19937/Philox foundations, structural cancellation, and only the kernels needed by the image slice. Tensor and image helpers share one injected CPU backend and memory budget; later operation leaves complete breadth.", ["projects/comfy/ComfyUI/nodes.py", "projects/comfy/ComfyUI/comfy/utils.py", "crates/sim_tensor/src/sim_tensor.rs", "crates/sim_tensor/src/operation.rs", "crates/sim_tensor/src/rng.rs", "crates/sim_tensor/src/image_ops.rs", "crates/sim_test_support/fixtures/tensor_operations/image_resize_foundation.json", "crates/sim_test_support/fixtures/tensor_operations/memory_foundation.json"], ["crates/sim_test_support/parity/regenerate_native_planning.py", "crates/sim_test_support/parity/design.md", "crates/sim_tensor/src/cpu_backend.rs", "crates/sim_tensor/src/operation.rs", "crates/sim_tensor/src/image_ops.rs", "crates/sim_tensor/src/sim_tensor.rs", "crates/sim_tensor/tests/cpu_conformance.rs", "crates/sim_test_support/fixtures/tensor_operations/memory_foundation.json", "crates/sim_runtime/src/native_execution_controller.rs", "crates/sim_worker/src/supervisor.rs", "crates/sim_worker/src/sim_worker.rs", "target/comfy-parity/val-memory-001.json"], "Minimal CPU storage/view/dtype/RNG/image-kernel fixtures pass deterministically with exact physical-byte accounting, a shared backend budget, bounded constant-space fences, cancellation before publication, source-oracle resize semantics, and no panic or unsafe framework fallback; every advertised signature executes and unsupported operations return typed capability errors.", "comfy-parity-tensor-core"),
-        task("comfy-parity-native-worker", "Implement the private Rust compute worker and supervisor", [3, 5, 26, 29, 33, 35, 38], [4, 5, 9, 18, 21, 23, 29, 41], ["VAL-E2E-002", "VAL-RECOVERY-003", "VAL-RECOVERY-008", "VAL-RECOVERY-009"], "Implement the separately packaged `comfy-worker` binary, supervisor, little-endian length-prefixed postcard protocol, 16 MiB/4 MiB limits, identity/sequence checks, atomic verified/compiled registry replacement with bounded typed rejection, two-second heartbeat, three-miss loss rule, five-second shutdown deadline, one bounded automatic replacement, stderr-only logs, process-group/Job-Object orphan containment, canonical cancellation/capability mappings, and bounded output proposals from D29 using only the manifest and locked dependencies established by Task 2.", ["crates/sim_types/src/worker_protocol.rs", "crates/sim_types/src/cancellation.rs", "crates/sim_tensor/src/cpu_backend.rs", "crates/workspace", "crates/zed/src/zed.rs", "crates/sim_worker/Cargo.toml", "Cargo.lock"], ["crates/sim_test_support/parity/regenerate_native_planning.py", "crates/sim_test_support/parity/design.md", "crates/sim_types/src/worker_protocol.rs", "crates/sim_worker/src/sim_worker.rs", "crates/sim_worker/src/comfy_worker_main.rs", "crates/sim_worker/src/supervisor.rs", "crates/sim_worker/src/memory_planner.rs", "crates/sim_worker/tests/ipc_framing.rs", "crates/sim_runtime/src/runtime_supervisor.rs", "crates/sim_runtime/src/native_execution_controller.rs", "crates/sim_runtime/src/output_committer.rs", "crates/sim_runtime/src/sim_runtime.rs", "crates/sim_test_support/src/bin/sim_test_worker_fixture.rs", "crates/sim_test_support/tests/native_foundation.rs", "crates/sim_test_support/tests/native_image_e2e.rs", "crates/sim_test_support/tests/native_image_recovery.rs", "crates/sim_test_support/tests/native_worker_resilience.rs", "target/comfy-parity/val-e2e-002.json", "target/comfy-parity/val-recovery-003.json", "target/comfy-parity/val-recovery-008.json", "target/comfy-parity/val-recovery-009.json"], "Handshake/version/capability, frame bounds, registry candidate verification/compilation before acknowledgement, nonfatal rejection with prior compiled-generation execution, start/ready/heartbeat/cancel/stop/kill/orphan/protocol-skew/OOM, and bounded-recovery tests converge under `--locked`; GPUI survives faults; recursive encoded-payload tests prove no pointer, host path, typed root, final commit operation, or plugin handle crosses IPC; the task does not edit any Cargo manifest or lockfile.", "comfy-parity-native-cpu-backend", locked=True),
+        task("comfy-parity-native-worker", "Implement the private Rust compute worker and supervisor", [3, 5, 26, 29, 33, 35, 38], [4, 5, 9, 18, 21, 23, 29, 41], ["VAL-E2E-002", "VAL-RECOVERY-003", "VAL-RECOVERY-008", "VAL-RECOVERY-009"], "Implement the separately packaged `sim-worker` binary, supervisor, little-endian length-prefixed postcard protocol, 16 MiB/4 MiB limits, identity/sequence checks, atomic verified/compiled registry replacement with bounded typed rejection, two-second heartbeat, three-miss loss rule, five-second shutdown deadline, one bounded automatic replacement, stderr-only logs, process-group/Job-Object orphan containment, canonical cancellation/capability mappings, and bounded output proposals from D29 using only the manifest and locked dependencies established by Task 2.", ["crates/sim_types/src/worker_protocol.rs", "crates/sim_types/src/cancellation.rs", "crates/sim_tensor/src/cpu_backend.rs", "crates/workspace", "crates/zed/src/zed.rs", "crates/sim_worker/Cargo.toml", "Cargo.lock"], ["crates/sim_test_support/parity/regenerate_native_planning.py", "crates/sim_test_support/parity/design.md", "crates/sim_types/src/worker_protocol.rs", "crates/sim_worker/src/sim_worker.rs", "crates/sim_worker/src/sim_worker_main.rs", "crates/sim_worker/src/supervisor.rs", "crates/sim_worker/src/memory_planner.rs", "crates/sim_worker/tests/ipc_framing.rs", "crates/sim_runtime/src/runtime_supervisor.rs", "crates/sim_runtime/src/native_execution_controller.rs", "crates/sim_runtime/src/output_committer.rs", "crates/sim_runtime/src/sim_runtime.rs", "crates/sim_test_support/src/bin/sim_test_worker_fixture.rs", "crates/sim_test_support/tests/native_foundation.rs", "crates/sim_test_support/tests/native_image_e2e.rs", "crates/sim_test_support/tests/native_image_recovery.rs", "crates/sim_test_support/tests/native_worker_resilience.rs", "target/comfy-parity/val-e2e-002.json", "target/comfy-parity/val-recovery-003.json", "target/comfy-parity/val-recovery-008.json", "target/comfy-parity/val-recovery-009.json"], "Handshake/version/capability, frame bounds, registry candidate verification/compilation before acknowledgement, nonfatal rejection with prior compiled-generation execution, start/ready/heartbeat/cancel/stop/kill/orphan/protocol-skew/OOM, and bounded-recovery tests converge under `--locked`; GPUI survives faults; recursive encoded-payload tests prove no pointer, host path, typed root, final commit operation, or plugin handle crosses IPC; the task does not edit any Cargo manifest or lockfile.", "comfy-parity-native-cpu-backend", locked=True),
         task("comfy-parity-model-formats", "Implement the native artifact index and safe model format parsers", [7, 11, 28, 35, 36], [11, 17, 28, 30, 41], ["VAL-MODEL-FORMAT-001", "VAL-RECOVERY-005", "VAL-DOMAIN-008"], "Implement ArtifactRoot/ArtifactIndex as the canonical contained-root, path-validation, scan, digest, availability-transition, verified-handle, and trusted base-snapshot owner plus ModelStore as a read-side parser/mapping/cache adapter that receives the canonical index; implement bounded native safetensors, weights-only PyTorch, GGUF, config, tokenizer, and cataloged format parsers with D30 limits and an explicit opcode/GLOBAL/REDUCE/BUILD allowlist.", ["crates/sim_test_support/parity/catalogs/backend-formats.csv", "crates/sim_test_support/parity/catalogs/backend-models.csv", "crates/sim_test_support/parity/catalogs/authoritative-ownership.csv", "projects/comfy/ComfyUI/comfy/utils.py"], ["crates/sim_model/src/artifact_index.rs", "crates/sim_model/src/formats.rs", "crates/sim_model/src/restricted_pickle.rs", "crates/sim_model/src/parser_limits.rs", "crates/sim_model/src/model_store.rs", "crates/sim_model/src/sim_model.rs", "crates/sim_model/tests/restricted_pickle_allowlist.rs"], "Valid/sharded/mmap and every allowlisted rebuild fixture match; nested links, archive links, duplicates, depth/count/size/overflow, hostile/truncated, unknown opcode/target, and executable pickle fail before unsafe allocation; trusted-root restart plus watch/cancel/OOM is deterministic; parsing/read/mmap use verified same-file handles; ModelStore owns no index clone, second root, path validator, scanner, mutable refresh, digest/availability state, or snapshot.", "comfy-parity-native-worker"),
         task(
             "comfy-parity-rust-wasm-extensions",
@@ -1799,8 +1799,8 @@ def base_tasks() -> list[dict[str, object]]:
                 "crates/sim_plugin_host/tests/fixtures/list_ports_component", "crates/sim_plugin_host/tests/fixtures/hang_component",
                 "crates/sim_plugin_host/tests/fixtures/hang_component_source",
                 "crates/sim_test_support/tests/plugin_e2e.rs",
-                "target/comfy-parity/val-plugin-001.json", "target/comfy-parity/val-e2e-003.json",
-                "target/comfy-parity/val-runtime-trust-001.json",
+                "target/sim-parity/val-plugin-001.json", "target/comfy-parity/val-e2e-003.json",
+                "target/sim-parity/val-runtime-trust-001.json",
             ],
             "The generated type registry covers every cataloged built-in socket exactly once and rejects ID, alias, publisher-namespace, representation, and schema collisions. Compiled Rust and WIT fixtures project the same typed manifest, canonical type IDs, typed scalar defaults, and every port field. Required, absent/present optional, empty/non-empty list, and singular scalar/tensor/artifact/model ports round-trip with exact read/take ownership and finish-presence validation. ABI capability/cancellation types map exactly to sealed domain types. Allowed and denied conformance-resource calls for filesystem, network/provider, secret, clock, random, model, output proposal, sanitized log, declarative UI, and routes pass bounds, quotas, cancellation, rollback, and handle-revocation tests; the host never self-grants or publishes a final file. Successful no-WASI create/invoke/drop/finish plus version/signature/mapping/placeholder/trap/fuel-hang/workflow-preservation cases pass from reproducible checked-in Rust guests without Python or JavaScript execution. Evidence names Task 21 service/lifecycle injection and Task 23 proposal-to-OutputCommitter mapping as production activation gates rather than claiming those owners here.",
             "comfy-parity-model-formats",
@@ -1837,10 +1837,10 @@ def base_tasks() -> list[dict[str, object]]:
                 "crates/sim_model/src/registry_generator.rs",
                 "crates/sim_model/src/sim_model.rs",
                 "crates/sim_model/tests/numeric_formats.rs",
-                "crates/sim_test_support/fixtures/numeric_formats/comfy_numeric_formats_v1.json",
-                "target/comfy-parity/val-node-registry-001.json",
-                "target/comfy-parity/val-model-registry-001.json",
-                "target/comfy-parity/val-numeric-formats-001.json",
+                "crates/sim_test_support/fixtures/numeric_formats/sim_numeric_formats_v1.json",
+                "target/sim-parity/val-node-registry-001.json",
+                "target/sim-parity/val-model-registry-001.json",
+                "target/sim-parity/val-numeric-formats-001.json",
             ],
             "Every one of 789 registered nodes, 12 inactive nodes, 211 model rows, and 94 model-family inventory rows parses into one lossless bounded descriptor/status and round-trips deterministically; malformed, oversized, duplicate identity/feature, and ambiguous lookup cases fail or remain explicit. Generated descriptor IDs and exact five-image/six-diffusion memberships are deterministic read-side projections. Catalog-status changes also rebind the checked numeric fixture's source digest so the dependent validation cannot silently retain stale catalog evidence. The crates expose no mutable unverified plugin-registration or executable-dispatch decision, and no catalog row becomes executable merely by presence. VAL-NODE-REGISTRY-001, VAL-MODEL-REGISTRY-001, and VAL-NUMERIC-FORMATS-001 pass twice with byte-stable zero-failure/zero-skip artifacts. Full per-node schema/behavior closure and model-family forward closure remain assigned to their later executable leaves and terminal integration tasks.",
             "comfy-parity-rust-wasm-extensions",
@@ -1938,9 +1938,9 @@ def base_tasks() -> list[dict[str, object]]:
                 "crates/sim_media/src/sim_media.rs",
                 "crates/sim_test_support/tests/filesystem_asset_recovery.rs",
                 "crates/sim_test_support/tests/native_foundation.rs",
-                "target/comfy-parity/val-domain-008.json",
+                "target/sim-parity/val-domain-008.json",
                 "target/comfy-parity/val-recovery-005.json",
-                "target/comfy-parity/val-metadata-001.json",
+                "target/sim-parity/val-metadata-001.json",
                 "crates/sim_test_support/parity/regenerate_native_planning.py",
                 "crates/sim_test_support/parity/ownership-policy.json",
                 "crates/sim_test_support/parity/catalogs/authoritative-ownership.csv",
@@ -2234,7 +2234,7 @@ def base_tasks() -> list[dict[str, object]]:
                 "crates/sim_worker/Cargo.toml",
                 "crates/sim_worker/src/sim_worker.rs",
                 "crates/sim_worker/src/supervisor.rs",
-                "crates/sim_worker/src/comfy_worker_main.rs",
+                "crates/sim_worker/src/sim_worker_main.rs",
                 "crates/sim_worker/tests/ipc_framing.rs",
                 "crates/sim_ui/Cargo.toml",
                 "crates/sim_ui/src/sim_ui.rs",
@@ -2299,8 +2299,8 @@ def base_tasks() -> list[dict[str, object]]:
                 "crates/sim_backend_corex",
                 "crates/sim_ui/src/execution_model.rs",
                 "crates/sim_ui/src/execution_panel.rs",
-                "crates/zed/src/comfy_cli.rs",
-                "crates/zed/src/comfy_plugin_services.rs",
+                "crates/zed/src/sim_cli.rs",
+                "crates/zed/src/sim_plugin_services.rs",
                 "crates/zed/src/zed.rs",
             ],
             [
@@ -2346,11 +2346,11 @@ def base_tasks() -> list[dict[str, object]]:
                 "crates/sim_api/src/sim_api.rs",
                 "crates/sim_ui/src/execution_model.rs",
                 "crates/sim_ui/src/execution_panel.rs",
-                "crates/zed/src/comfy_cli.rs",
-                "crates/zed/src/comfy_plugin_services.rs",
+                "crates/zed/src/sim_cli.rs",
+                "crates/zed/src/sim_plugin_services.rs",
                 "crates/zed/src/zed.rs",
-                "target/comfy-parity/val-plugin-001.json",
-                "target/comfy-parity/val-runtime-trust-001.json",
+                "target/sim-parity/val-plugin-001.json",
+                "target/sim-parity/val-runtime-trust-001.json",
                 "target/comfy-parity/val-ownership-domain-001.json",
                 "crates/sim_test_support/src/bin/sim_native_image_worker_fixture.rs",
                 "crates/sim_test_support/src/bin/sim_test_worker_fixture.rs",
@@ -2469,7 +2469,7 @@ def base_tasks() -> list[dict[str, object]]:
                 "crates/sim_api/src/headless.rs",
                 "crates/sim_plugin_host/src/capabilities.rs",
                 "crates/sim_ui/src/execution_model.rs",
-                "crates/zed/src/comfy_cli.rs",
+                "crates/zed/src/sim_cli.rs",
                 "crates/workspace",
                 "crates/db",
                 "crates/sim_test_support/parity/catalogs/authoritative-ownership.csv",
@@ -2492,7 +2492,7 @@ def base_tasks() -> list[dict[str, object]]:
                 "crates/sim_plugin_host/src/component_host.rs",
                 "crates/sim_ui/Cargo.toml",
                 "crates/sim_ui/src/execution_model.rs",
-                "crates/zed/src/comfy_cli.rs",
+                "crates/zed/src/sim_cli.rs",
                 "crates/zed/src/zed.rs",
                 "crates/sim_worker/tests/ipc_framing.rs",
                 "crates/sim_worker/Cargo.toml",
@@ -2550,7 +2550,7 @@ def base_tasks() -> list[dict[str, object]]:
                 "crates/sim_api/src/headless.rs",
                 "crates/sim_api/src/http.rs",
                 "crates/zed/src/zed.rs",
-                "crates/zed/src/comfy_cli.rs",
+                "crates/zed/src/sim_cli.rs",
                 "crates/sim_test_support/tests/support/native_controller.rs",
                 "crates/sim_test_support/tests/native_image_recovery.rs",
                 "crates/sim_test_support/tests/plugin_e2e.rs",
@@ -2578,7 +2578,7 @@ def base_tasks() -> list[dict[str, object]]:
                 "crates/sim_api/src/headless.rs",
                 "crates/sim_api/src/http.rs",
                 "crates/zed/src/zed.rs",
-                "crates/zed/src/comfy_cli.rs",
+                "crates/zed/src/sim_cli.rs",
                 "crates/sim_test_support/tests/ownership_consolidation.rs",
                 "crates/sim_test_support/tests/support/native_controller.rs",
                 "crates/sim_test_support/tests/native_image_recovery.rs",
@@ -2624,7 +2624,7 @@ def base_tasks() -> list[dict[str, object]]:
                 "crates/sim_ui/src/context_menu.rs",
                 "crates/sim_ui/src/context_menu_tests.rs",
                 "crates/sim_ui/src/workflow_item.rs",
-                "crates/zed/src/comfy_cli.rs",
+                "crates/zed/src/sim_cli.rs",
                 "crates/sim_test_support/tests/ownership_consolidation.rs",
                 "crates/sim_test_support/tests/native_image_recovery.rs",
             ],
@@ -2657,7 +2657,7 @@ def base_tasks() -> list[dict[str, object]]:
                 "crates/sim_ui/src/context_menu_tests.rs",
                 "crates/sim_ui/src/graph_commands.rs",
                 "crates/sim_ui/src/workflow_item.rs",
-                "crates/zed/src/comfy_cli.rs",
+                "crates/zed/src/sim_cli.rs",
                 "crates/sim_test_support/tests/ownership_consolidation.rs",
                 "crates/sim_test_support/Cargo.toml",
                 "crates/sim_worker/Cargo.toml",
@@ -2784,7 +2784,7 @@ def base_tasks() -> list[dict[str, object]]:
                 "crates/sim_runtime/src/execution_presentation.rs",
                 "crates/sim_runtime/src/permissions.rs",
                 "crates/sim_runtime/src/runtime_supervisor.rs",
-                "crates/zed/src/comfy_cli.rs",
+                "crates/zed/src/sim_cli.rs",
                 "crates/sim_test_support/tests/ownership_consolidation.rs",
                 "crates/sim_test_support/tests/plugin_e2e.rs",
                 "crates/sim_test_support/parity/regenerate_native_planning.py",
@@ -2862,7 +2862,7 @@ def base_tasks() -> list[dict[str, object]]:
                 "crates/sim_plugin_host/src/registry_adapter.rs",
                 "crates/sim_worker/src/plugin_runtime.rs",
                 "crates/sim_worker/src/sim_worker.rs",
-                "crates/sim_worker/src/comfy_worker_main.rs",
+                "crates/sim_worker/src/sim_worker_main.rs",
                 "crates/sim_worker/src/supervisor.rs",
                 "crates/sim_test_support/src/bin/comfy_plugin_worker_fixture.rs",
                 "crates/sim_types/src/worker_protocol.rs",
@@ -2883,13 +2883,13 @@ def base_tasks() -> list[dict[str, object]]:
                 "crates/sim_ui/Cargo.toml",
                 "crates/sim_worker/Cargo.toml",
                 "crates/sim_test_support/Cargo.toml",
-                "crates/zed/src/comfy_plugin_services.rs",
+                "crates/zed/src/sim_plugin_services.rs",
                 "crates/zed/src/zed.rs",
                 "target/comfy-parity/val-ownership-001.json",
                 "target/comfy-parity/val-ownership-domain-001.json",
                 "target/comfy-parity/val-worker-plugin-001.json",
-                "target/comfy-parity/val-runtime-settings-001.json",
-                "target/comfy-parity/val-runtime-trust-001.json",
+                "target/sim-parity/val-runtime-settings-001.json",
+                "target/sim-parity/val-runtime-trust-001.json",
                 "crates/sim_test_support/parity/regenerate_native_planning.py",
                 "crates/sim_test_support/parity/design.md",
                 "crates/sim_test_support/parity/tasks.md",
@@ -2923,7 +2923,7 @@ def base_tasks() -> list[dict[str, object]]:
                 "crates/sim_test_support/parity/tasks.md",
                 "crates/sim_test_support/parity/traceability.md",
                 "crates/sim_test_support/parity/validation.md",
-                "crates/zed/src/comfy_cli.rs",
+                "crates/zed/src/sim_cli.rs",
                 "crates/zed/src/main.rs",
                 "crates/sim_api/src/headless.rs",
                 "crates/sim_api/src/sim_api.rs",
@@ -2946,7 +2946,7 @@ def base_tasks() -> list[dict[str, object]]:
                 "crates/sim_runtime/src/settings.rs",
                 "crates/sim_runtime/src/persistence.rs",
                 "crates/sim_api",
-                "crates/zed/src/comfy_cli.rs",
+                "crates/zed/src/sim_cli.rs",
                 "crates/sim_test_support/parity/ownership-policy.json",
                 "crates/sim_test_support/parity/catalogs/authoritative-ownership.csv",
             ],
@@ -3046,7 +3046,7 @@ def base_tasks() -> list[dict[str, object]]:
                 "crates/sim_test_support/parity/traceability.md",
                 "crates/sim_test_support/parity/validation.md",
                 "target/comfy-parity/val-e2e-003.json",
-                "target/comfy-parity/val-plugin-001.json",
+                "target/sim-parity/val-plugin-001.json",
                 "target/comfy-parity/val-ownership-001.json",
             ],
             "A whole-repository definition and production-call-site scan finds exactly one legacy plugin mapping registry: LegacyMappingResolver. Workflow pins, explicit user choices, signed registry entries, and installed projections all reject undeclared aliases and preserve deterministic precedence/provenance. Every legacy payload is bounded before resolution and remains byte-exact until explicit acceptance. The signature-covered manifest sidecar carries bounded old-widget order, arbitrary input rename, typed fixed-value, and output-index translation descriptors, while the existing WIT 1.0 component projection remains unchanged and backward compatible. Signed PluginPort fields and those descriptors produce exact translations with type, direction, cardinality, presence, serialization, lazy, source-widget position, and source/target output indices. Provider-node mappings expose only canonical PermissionPolicy-parsed scopes and retain no authorization, credential, network, cancellation, persistence, or execution behavior; ProviderPolicy and PluginCapabilityBroker remain authoritative. Ambiguity and absence remain lossless placeholders. VAL-E2E-003 reconciles the compatibility disposition for every catalog identity and documented Python extension contract; native execution closure remains assigned to the disjoint node-family leaves and final VAL-NODE-CLOSURE-001 registry task. Focused Rust and WIT fixtures, provider denial/cancellation/error cases, ownership scans, formatting, and clippy pass; no `python_legacy`, provider registry, Python import, process, network fallback, or production source-runtime path exists.",
@@ -3097,7 +3097,7 @@ def base_tasks() -> list[dict[str, object]]:
                 "crates/sim_test_support/parity/traceability.md",
                 "crates/sim_test_support/parity/validation.md",
                 "target/comfy-parity/val-e2e-003.json",
-                "target/comfy-parity/val-plugin-001.json",
+                "target/sim-parity/val-plugin-001.json",
                 "target/comfy-parity/val-gpui-015.json",
                 "target/comfy-parity/val-ownership-001.json",
             ],
@@ -3111,7 +3111,7 @@ def base_tasks() -> list[dict[str, object]]:
             [2, 3, 12, 33, 42],
             [1, 12, 29, 37, 39],
             ["VAL-E2E-001", "VAL-NATIVE-BOUNDARY-001"],
-            "Close the packaged native boundary by extending the existing macOS, Linux, and Windows bundle owners with the signed/stripped sibling comfy-worker binary, then run an isolated negative release test that rejects every ComfyUI, Python, Node, browser, public-protocol, and external-server fallback while the native image slice remains available.",
+            "Close the packaged native boundary by extending the existing macOS, Linux, and Windows bundle owners with the signed/stripped sibling sim-worker binary, then run an isolated negative release test that rejects every ComfyUI, Python, Node, browser, public-protocol, and external-server fallback while the native image slice remains available.",
             [
                 "crates/sim_test_support/tests/no_external_sim.rs",
                 "crates/sim_test_support/tests/no_python_engine.rs",
@@ -3122,7 +3122,7 @@ def base_tasks() -> list[dict[str, object]]:
                 "crates/sim_runtime/src/runtime_supervisor.rs",
                 "crates/sim_worker/src/sim_worker.rs",
                 "crates/zed/src/zed.rs",
-                "crates/zed/src/comfy_cli.rs",
+                "crates/zed/src/sim_cli.rs",
                 "crates/sim_ui/src/shell.rs",
                 "assets/settings/default.json",
                 "script/bundle-mac",
@@ -3138,7 +3138,7 @@ def base_tasks() -> list[dict[str, object]]:
                 "crates/zed/resources/windows/zed.iss",
                 "crates/sim_runtime/src/runtime_supervisor.rs",
                 "crates/zed/src/zed.rs",
-                "crates/zed/src/comfy_cli.rs",
+                "crates/zed/src/sim_cli.rs",
                 "crates/sim_test_support/tests/native_release_boundary.rs",
                 "crates/sim_test_support/parity/ownership-policy.json",
                 "crates/sim_test_support/parity/catalogs/authoritative-ownership.csv",
@@ -3262,7 +3262,7 @@ def model_tasks() -> tuple[list[dict[str, object]], dict[str, list[str]], str, l
                 "crates/sim_model/src/attention.rs",
                 "crates/sim_model/src/sim_model.rs",
                 "crates/sim_model/tests/numeric_formats.rs",
-                "crates/sim_test_support/fixtures/numeric_formats/comfy_numeric_formats_v1.json",
+                "crates/sim_test_support/fixtures/numeric_formats/sim_numeric_formats_v1.json",
                 "crates/sim_worker/tests/memory_conformance.rs",
                 "crates/sim_test_support/parity/ownership-policy.json",
                 "crates/sim_test_support/parity/catalogs/authoritative-ownership.csv",
@@ -3277,8 +3277,8 @@ def model_tasks() -> tuple[list[dict[str, object]], dict[str, list[str]], str, l
                 "crates/sim_test_support/parity/traceability.md",
                 "crates/sim_test_support/parity/validation.md",
                 "target/comfy-parity/val-tensor-001.json",
-                "target/comfy-parity/val-model-format-001.json",
-                "target/comfy-parity/val-numeric-formats-001.json",
+                "target/sim-parity/val-model-format-001.json",
+                "target/sim-parity/val-numeric-formats-001.json",
                 "target/comfy-parity/val-cancel-001.json",
                 "target/comfy-parity/val-memory-001.json",
                 "target/comfy-parity/val-ownership-001.json",
@@ -3323,7 +3323,7 @@ def model_tasks() -> tuple[list[dict[str, object]], dict[str, list[str]], str, l
                 "crates/sim_test_support/parity/catalogs/authoritative-ownership.csv",
                 "crates/sim_test_support/parity/design.md", "crates/sim_test_support/parity/tasks.md",
                 "crates/sim_test_support/parity/traceability.md", "crates/sim_test_support/parity/validation.md",
-                "target/comfy-parity/val-model-family-001.json", "target/comfy-parity/val-sampler-001.json",
+                "target/sim-parity/val-model-family-001.json", "target/comfy-parity/val-sampler-001.json",
                 "target/comfy-parity/val-scheduler-001.json", "target/comfy-parity/val-latent-001.json",
             ],
             "The checked fixture directory contains exactly every file named by native-diffusion-fixture.json, every pinned source-provenance digest matches the live oracle source, and development-only fixture regeneration is byte-stable; its source-shape projection makes the production detector select only COMFY-MODEL-0117, while the reduced artifact is accepted only by the test-support provider and cannot bypass production detector tests; the complete key manifest matches topology/prefix rules; tokenizer RLE expands to 77 IDs; CLIP conditioning, exact normal sigmas, RNG/noise, every Euler denoiser/latent checkpoint, VAE f32 pixels, invalid keys/shapes, cancellation, and OOM behavior match source-oracle records.",
@@ -3353,7 +3353,7 @@ def model_tasks() -> tuple[list[dict[str, object]], dict[str, list[str]], str, l
             ["VAL-DEVICE-001", "VAL-NATIVE-BOUNDARY-001", "VAL-OWNERSHIP-001"],
             "In one serialized workspace mutation, finalize all eight adapter dependency lists, the matching optional `sim_runtime` backend features, and the disjoint worker/test-support/host forwarding matrix before any ABI foundation runs. Reuse the root workspace as the sole third-party version/feature owner, `sim_types` as the device/binding domain owner, `sim_tensor` as the semantic backend/capability owner, and `sim_runtime::NativeFfiRegistry` as the sole certificate issuer; keep each `sim_backend_*` crate a focused vendor adapter rather than a parallel generic subsystem. The private worker alone combines `sim_runtime/<backend>` with `sim_tensor/<backend>`, test support selects only tensor conformance, and host Zed selects only runtime/profile presentation. Common adapters use the workspace `anyhow`, `serde`, `serde_json`, and `thiserror`; Linux C-ABI loaders and the runtime retained-descriptor adapters use workspace `libc`; Metal uses workspace `metal` 0.33 and `objc` 0.2; DirectML extends the existing workspace `windows` 0.61 entry and requests only the D3D12, DXGI, library-loader, COM, WinTrust signature, and foundation features required by D27. No adapter uses bindgen or downloads an SDK at user build time. Regenerate Cargo.lock once and write a machine-readable package/dependency/target/feature/ownership/reason ledger; subsequent tasks may not change dependency sections, feature forwarding, or Cargo.lock.",
             ["crates/sim_test_support/parity/design.md", "crates/sim_test_support/parity/catalogs/authoritative-ownership.csv", "crates/sim_test_support/parity/ownership-policy.json", "Cargo.toml", "Cargo.lock", "crates/sim_test_support/Cargo.toml", "crates/sim_test_support/tests/native_foundation.rs", "crates/sim_types/src/sim_types.rs", "crates/sim_tensor/Cargo.toml", "crates/sim_tensor/src/operation.rs", "crates/sim_runtime/Cargo.toml", "crates/sim_runtime/src/sim_runtime.rs", "crates/sim_runtime/src/trust.rs", "crates/sim_worker/Cargo.toml", "crates/gpui_windows/src", "crates/zed/Cargo.toml", "crates/zed/src/main.rs", "crates/sim_backend_cuda/Cargo.toml", "crates/sim_backend_cuda/src/sim_backend_cuda.rs", "crates/sim_backend_rocm/Cargo.toml", "crates/sim_backend_rocm/src/sim_backend_rocm.rs", "crates/sim_backend_metal/Cargo.toml", "crates/sim_backend_metal/src/sim_backend_metal.rs", "crates/sim_backend_directml/Cargo.toml", "crates/sim_backend_directml/src/sim_backend_directml.rs", "crates/sim_backend_xpu/Cargo.toml", "crates/sim_backend_xpu/src/sim_backend_xpu.rs", "crates/sim_backend_npu/Cargo.toml", "crates/sim_backend_npu/src/sim_backend_npu.rs", "crates/sim_backend_mlu/Cargo.toml", "crates/sim_backend_mlu/src/sim_backend_mlu.rs", "crates/sim_backend_corex/Cargo.toml", "crates/sim_backend_corex/src/sim_backend_corex.rs"],
-            ["Cargo.toml", "Cargo.lock", "crates/sim_runtime/Cargo.toml", "crates/sim_tensor/Cargo.toml", "crates/sim_worker/Cargo.toml", "crates/sim_test_support/Cargo.toml", "crates/zed/Cargo.toml", "crates/sim_runtime/src/sim_runtime.rs", "crates/sim_backend_cuda/Cargo.toml", "crates/sim_backend_rocm/Cargo.toml", "crates/sim_backend_metal/Cargo.toml", "crates/sim_backend_directml/Cargo.toml", "crates/sim_backend_xpu/Cargo.toml", "crates/sim_backend_npu/Cargo.toml", "crates/sim_backend_mlu/Cargo.toml", "crates/sim_backend_corex/Cargo.toml", "crates/sim_tensor/src/operation.rs", "crates/sim_test_support/tests/native_foundation.rs", "crates/sim_test_support/tests/native_release_boundary.rs", "crates/sim_test_support/parity/catalogs/native-backend-dependencies.json", "crates/sim_test_support/parity/validate_backend_dependencies.py", "crates/sim_test_support/parity/ownership-policy.json", "crates/sim_test_support/parity/catalogs/authoritative-ownership.csv", "crates/sim_test_support/parity/regenerate_native_planning.py", "crates/sim_test_support/parity/design.md", "crates/sim_test_support/parity/tasks.md", "crates/sim_test_support/parity/traceability.md", "crates/sim_test_support/parity/validation.md", "target/comfy-parity/val-device-001.json", "target/comfy-parity/val-foundation-001.json", "target/comfy-parity/val-native-boundary-001.json", "target/comfy-parity/val-ownership-001.json"],
+            ["Cargo.toml", "Cargo.lock", "crates/sim_runtime/Cargo.toml", "crates/sim_tensor/Cargo.toml", "crates/sim_worker/Cargo.toml", "crates/sim_test_support/Cargo.toml", "crates/zed/Cargo.toml", "crates/sim_runtime/src/sim_runtime.rs", "crates/sim_backend_cuda/Cargo.toml", "crates/sim_backend_rocm/Cargo.toml", "crates/sim_backend_metal/Cargo.toml", "crates/sim_backend_directml/Cargo.toml", "crates/sim_backend_xpu/Cargo.toml", "crates/sim_backend_npu/Cargo.toml", "crates/sim_backend_mlu/Cargo.toml", "crates/sim_backend_corex/Cargo.toml", "crates/sim_tensor/src/operation.rs", "crates/sim_test_support/tests/native_foundation.rs", "crates/sim_test_support/tests/native_release_boundary.rs", "crates/sim_test_support/parity/catalogs/native-backend-dependencies.json", "crates/sim_test_support/parity/validate_backend_dependencies.py", "crates/sim_test_support/parity/ownership-policy.json", "crates/sim_test_support/parity/catalogs/authoritative-ownership.csv", "crates/sim_test_support/parity/regenerate_native_planning.py", "crates/sim_test_support/parity/design.md", "crates/sim_test_support/parity/tasks.md", "crates/sim_test_support/parity/traceability.md", "crates/sim_test_support/parity/validation.md", "target/sim-parity/val-device-001.json", "target/comfy-parity/val-foundation-001.json", "target/comfy-parity/val-native-boundary-001.json", "target/comfy-parity/val-ownership-001.json"],
             "The dependency ledger names every package/version/source/target/feature/ownership/reason, explicitly maps workspace version, device domain, semantic capability, canonical native-FFI certification, focused ABI, and platform-loader non-owner boundaries, and its durable validator exactly matches all eight adapter manifests, all eight disjoint optional `sim_runtime` feature/dependency pairs, all eight exact worker/test-support/Zed forwarding triples, every adapter Rust/TOML source policy, the workspace owner, and Cargo.lock; the repository-wide definition and call-site audit proves the adapter boundary reuses canonical Zed/sim_types/sim_tensor/runtime owners and leaves GPUI platform loaders outside compute ownership; the native foundation test consumes the same ledger, owner mappings, and lock digest rather than retaining the superseded no-vendor-dependency assumption; `cargo metadata --locked`, every adapter unavailable-stub crate, every `sim_tensor --features <backend>` check, every `sim_runtime --features <backend>` check, and every predeclared worker/host feature check pass without changing Cargo.lock; an all-feature `val_device_001` executes the canonical binding/capability path for CPU and all eight adapters, records zero skipped cases, and writes the aggregate device artifact; the validator proves no adapter source uses bindgen or a user-build SDK download and no later task is authorized to write a Cargo manifest, feature forwarding, or lockfile.",
             "comfy-parity-native-diffusion-e2e",
             locked=True,
@@ -3574,8 +3574,8 @@ def model_tasks() -> tuple[list[dict[str, object]], dict[str, list[str]], str, l
                     "crates/sim_test_support/parity/tasks.md",
                     "crates/sim_test_support/parity/traceability.md",
                     "crates/sim_test_support/parity/validation.md",
-                    "target/comfy-parity/val-model-family-001.json",
-                    "target/comfy-parity/val-numeric-formats-001.json",
+                    "target/sim-parity/val-model-family-001.json",
+                    "target/sim-parity/val-numeric-formats-001.json",
                     "target/comfy-parity/val-ownership-001.json",
                 ])
                 validations.extend([
@@ -3616,8 +3616,8 @@ def model_tasks() -> tuple[list[dict[str, object]], dict[str, list[str]], str, l
                     "crates/sim_test_support/parity/tasks.md",
                     "crates/sim_test_support/parity/traceability.md",
                     "crates/sim_test_support/parity/validation.md",
-                    "target/comfy-parity/val-model-family-001.json",
-                    "target/comfy-parity/val-numeric-formats-001.json",
+                    "target/sim-parity/val-model-family-001.json",
+                    "target/sim-parity/val-numeric-formats-001.json",
                     "target/comfy-parity/val-ownership-001.json",
                 ])
                 validations.extend([
@@ -3657,7 +3657,7 @@ def model_tasks() -> tuple[list[dict[str, object]], dict[str, list[str]], str, l
                     "crates/sim_test_support/parity/tasks.md",
                     "crates/sim_test_support/parity/traceability.md",
                     "crates/sim_test_support/parity/validation.md",
-                    "target/comfy-parity/val-numeric-formats-001.json",
+                    "target/sim-parity/val-numeric-formats-001.json",
                     "target/comfy-parity/val-ownership-001.json",
                 ])
                 validations.extend(["VAL-NUMERIC-FORMATS-001", "VAL-OWNERSHIP-001"])
@@ -3780,10 +3780,10 @@ def model_tasks() -> tuple[list[dict[str, object]], dict[str, list[str]], str, l
                     "crates/sim_test_support/parity/traceability.md",
                     "crates/sim_test_support/parity/validation.md",
                     "target/comfy-parity/val-autograd-001.json",
-                    "target/comfy-parity/val-rng-001.json",
+                    "target/sim-parity/val-rng-001.json",
                     "target/comfy-parity/val-memory-001.json",
-                    "target/comfy-parity/val-model-family-001.json",
-                    "target/comfy-parity/val-domain-004.json",
+                    "target/sim-parity/val-model-family-001.json",
+                    "target/sim-parity/val-domain-004.json",
                     "target/comfy-parity/val-ownership-001.json",
                 ])
                 validations.extend([
@@ -3829,7 +3829,7 @@ def model_tasks() -> tuple[list[dict[str, object]], dict[str, list[str]], str, l
                     "crates/sim_test_support/parity/traceability.md",
                     "crates/sim_test_support/parity/validation.md",
                     "target/comfy-parity/val-autograd-001.json",
-                    "target/comfy-parity/val-numeric-formats-001.json",
+                    "target/sim-parity/val-numeric-formats-001.json",
                     "target/comfy-parity/val-ownership-001.json",
                 ])
                 validations.extend([
@@ -3874,7 +3874,7 @@ def model_tasks() -> tuple[list[dict[str, object]], dict[str, list[str]], str, l
                     "crates/sim_test_support/parity/traceability.md",
                     "crates/sim_test_support/parity/validation.md",
                     "target/comfy-parity/val-autograd-001.json",
-                    "target/comfy-parity/val-numeric-formats-001.json",
+                    "target/sim-parity/val-numeric-formats-001.json",
                     "target/comfy-parity/val-ownership-001.json",
                 ])
                 validations.extend([
@@ -3922,7 +3922,7 @@ def model_tasks() -> tuple[list[dict[str, object]], dict[str, list[str]], str, l
                     "crates/sim_test_support/parity/traceability.md",
                     "crates/sim_test_support/parity/validation.md",
                     "target/comfy-parity/val-autograd-001.json",
-                    "target/comfy-parity/val-numeric-formats-001.json",
+                    "target/sim-parity/val-numeric-formats-001.json",
                     "target/comfy-parity/val-ownership-001.json",
                 ])
                 validations.extend([
@@ -3965,7 +3965,7 @@ def model_tasks() -> tuple[list[dict[str, object]], dict[str, list[str]], str, l
                     "crates/sim_test_support/parity/validation.md",
                     "target/comfy-parity/val-autograd-001.json",
                     "target/comfy-parity/val-cancel-001.json",
-                    "target/comfy-parity/val-model-family-001.json",
+                    "target/sim-parity/val-model-family-001.json",
                     "target/comfy-parity/val-ownership-001.json",
                 ])
                 validations.extend([
@@ -4007,7 +4007,7 @@ def model_tasks() -> tuple[list[dict[str, object]], dict[str, list[str]], str, l
                     "crates/sim_test_support/parity/validation.md",
                     "target/comfy-parity/val-autograd-001.json",
                     "target/comfy-parity/val-cancel-001.json",
-                    "target/comfy-parity/val-model-format-001.json",
+                    "target/sim-parity/val-model-format-001.json",
                     "target/comfy-parity/val-ownership-001.json",
                 ])
                 validations.extend([
@@ -4053,7 +4053,7 @@ def model_tasks() -> tuple[list[dict[str, object]], dict[str, list[str]], str, l
                     "crates/sim_test_support/parity/validation.md",
                     "target/comfy-parity/val-autograd-001.json",
                     "target/comfy-parity/val-cancel-001.json",
-                    "target/comfy-parity/val-device-001.json",
+                    "target/sim-parity/val-device-001.json",
                     "target/comfy-parity/val-memory-001.json",
                     "target/comfy-parity/val-ownership-001.json",
                 ])
@@ -4098,7 +4098,7 @@ def model_tasks() -> tuple[list[dict[str, object]], dict[str, list[str]], str, l
                     "crates/sim_test_support/parity/validation.md",
                     "target/comfy-parity/val-autograd-001.json",
                     "target/comfy-parity/val-cancel-001.json",
-                    "target/comfy-parity/val-device-001.json",
+                    "target/sim-parity/val-device-001.json",
                     "target/comfy-parity/val-memory-001.json",
                     "target/comfy-parity/val-ownership-001.json",
                 ])
@@ -4143,7 +4143,7 @@ def model_tasks() -> tuple[list[dict[str, object]], dict[str, list[str]], str, l
                     "crates/sim_test_support/parity/validation.md",
                     "target/comfy-parity/val-autograd-001.json",
                     "target/comfy-parity/val-cancel-001.json",
-                    "target/comfy-parity/val-device-001.json",
+                    "target/sim-parity/val-device-001.json",
                     "target/comfy-parity/val-ownership-001.json",
                 ])
                 validations.extend([
@@ -4285,9 +4285,9 @@ def model_tasks() -> tuple[list[dict[str, object]], dict[str, list[str]], str, l
                     "crates/sim_test_support/parity/validation.md",
                     "target/comfy-parity/val-autograd-001.json",
                     "target/comfy-parity/val-cancel-001.json",
-                    "target/comfy-parity/val-device-001.json",
+                    "target/sim-parity/val-device-001.json",
                     "target/comfy-parity/val-memory-001.json",
-                    "target/comfy-parity/val-numeric-formats-001.json",
+                    "target/sim-parity/val-numeric-formats-001.json",
                     "target/comfy-parity/val-ownership-001.json",
                 ])
                 validations.extend([
@@ -4341,12 +4341,12 @@ def model_tasks() -> tuple[list[dict[str, object]], dict[str, list[str]], str, l
                     "crates/sim_test_support/parity/validation.md",
                     "target/comfy-parity/val-autograd-001.json",
                     "target/comfy-parity/val-cancel-001.json",
-                    "target/comfy-parity/val-device-001.json",
+                    "target/sim-parity/val-device-001.json",
                     "target/comfy-parity/val-memory-001.json",
-                    "target/comfy-parity/val-model-format-001.json",
-                    "target/comfy-parity/val-numeric-formats-001.json",
+                    "target/sim-parity/val-model-format-001.json",
+                    "target/sim-parity/val-numeric-formats-001.json",
                     "target/comfy-parity/val-ownership-001.json",
-                    "target/comfy-parity/val-runtime-trust-001.json",
+                    "target/sim-parity/val-runtime-trust-001.json",
                 ])
                 validations.extend([
                     "VAL-CANCEL-001",
@@ -4403,9 +4403,9 @@ def model_tasks() -> tuple[list[dict[str, object]], dict[str, list[str]], str, l
                     "crates/sim_test_support/parity/validation.md",
                     "target/comfy-parity/val-autograd-001.json",
                     "target/comfy-parity/val-cancel-001.json",
-                    "target/comfy-parity/val-device-001.json",
+                    "target/sim-parity/val-device-001.json",
                     "target/comfy-parity/val-memory-001.json",
-                    "target/comfy-parity/val-numeric-formats-001.json",
+                    "target/sim-parity/val-numeric-formats-001.json",
                     "target/comfy-parity/val-ownership-001.json",
                 ])
                 validations.extend([
@@ -4460,7 +4460,7 @@ def model_tasks() -> tuple[list[dict[str, object]], dict[str, list[str]], str, l
                     "crates/sim_test_support/parity/validation.md",
                     "target/comfy-parity/val-autograd-001.json",
                     "target/comfy-parity/val-cancel-001.json",
-                    "target/comfy-parity/val-device-001.json",
+                    "target/sim-parity/val-device-001.json",
                     "target/comfy-parity/val-native-boundary-001.json",
                     "target/comfy-parity/val-ownership-001.json",
                 ])
@@ -4512,7 +4512,7 @@ def model_tasks() -> tuple[list[dict[str, object]], dict[str, list[str]], str, l
                     "crates/sim_test_support/parity/validation.md",
                     "target/comfy-parity/val-autograd-001.json",
                     "target/comfy-parity/val-cancel-001.json",
-                    "target/comfy-parity/val-device-001.json",
+                    "target/sim-parity/val-device-001.json",
                     "target/comfy-parity/val-memory-001.json",
                     "target/comfy-parity/val-ownership-001.json",
                 ])
@@ -4572,8 +4572,8 @@ def model_tasks() -> tuple[list[dict[str, object]], dict[str, list[str]], str, l
                     "crates/sim_test_support/parity/validation.md",
                     "target/comfy-parity/val-autograd-001.json",
                     "target/comfy-parity/val-cancel-001.json",
-                    "target/comfy-parity/val-device-001.json",
-                    "target/comfy-parity/val-numeric-formats-001.json",
+                    "target/sim-parity/val-device-001.json",
+                    "target/sim-parity/val-numeric-formats-001.json",
                     "target/comfy-parity/val-ownership-001.json",
                 ])
                 validations.extend([
@@ -4663,7 +4663,7 @@ def model_tasks() -> tuple[list[dict[str, object]], dict[str, list[str]], str, l
                     "crates/sim_test_support/parity/validation.md",
                     "target/comfy-parity/val-autograd-001.json",
                     "target/comfy-parity/val-cancel-001.json",
-                    "target/comfy-parity/val-device-001.json",
+                    "target/sim-parity/val-device-001.json",
                     "target/comfy-parity/val-memory-001.json",
                     "target/comfy-parity/val-ownership-001.json",
                 ])
@@ -4790,7 +4790,7 @@ def model_tasks() -> tuple[list[dict[str, object]], dict[str, list[str]], str, l
                     "crates/sim_test_support/parity/validation.md",
                     "target/comfy-parity/val-autograd-001.json",
                     "target/comfy-parity/val-cancel-001.json",
-                    "target/comfy-parity/val-model-family-001.json",
+                    "target/sim-parity/val-model-family-001.json",
                     "target/comfy-parity/val-ownership-001.json",
                 ])
                 validations.extend([
@@ -5185,7 +5185,7 @@ def model_tasks() -> tuple[list[dict[str, object]], dict[str, list[str]], str, l
                     "crates/sim_test_support/parity/traceability.md",
                     "crates/sim_test_support/parity/validation.md",
                     "target/comfy-parity/val-autograd-001.json",
-                    "target/comfy-parity/val-rng-001.json",
+                    "target/sim-parity/val-rng-001.json",
                     "target/comfy-parity/val-cancel-001.json",
                     "target/comfy-parity/val-ownership-001.json",
                 ])
@@ -5227,7 +5227,7 @@ def model_tasks() -> tuple[list[dict[str, object]], dict[str, list[str]], str, l
                     "target/comfy-parity/val-autograd-001.json",
                     "target/comfy-parity/val-cancel-001.json",
                     "target/comfy-parity/val-ownership-001.json",
-                    "target/comfy-parity/val-rng-001.json",
+                    "target/sim-parity/val-rng-001.json",
                 ])
                 validations.extend(["VAL-CANCEL-001", "VAL-OWNERSHIP-001", "VAL-RNG-001"])
                 requirements.extend([37, 41])
@@ -5265,7 +5265,7 @@ def model_tasks() -> tuple[list[dict[str, object]], dict[str, list[str]], str, l
                     "target/comfy-parity/val-autograd-001.json",
                     "target/comfy-parity/val-cancel-001.json",
                     "target/comfy-parity/val-ownership-001.json",
-                    "target/comfy-parity/val-rng-001.json",
+                    "target/sim-parity/val-rng-001.json",
                 ])
                 validations.extend(["VAL-CANCEL-001", "VAL-OWNERSHIP-001", "VAL-RNG-001"])
                 requirements.extend([37, 41])
@@ -5557,6 +5557,8 @@ def model_tasks() -> tuple[list[dict[str, object]], dict[str, list[str]], str, l
                     "crates/sim_test_support/parity/tasks.md",
                     "crates/sim_test_support/parity/traceability.md",
                     "crates/sim_test_support/parity/validation.md",
+                    "crates/sim_tensor/tests/breadth_closure.rs",
+                    "crates/sim_tensor/tests/support/executed_task_receipt.rs",
                     "target/comfy-parity/val-autograd-spectral-transform-01.json",
                     "target/comfy-parity/val-tensor-spectral-transform-01.json",
                 ])
@@ -5595,6 +5597,8 @@ def model_tasks() -> tuple[list[dict[str, object]], dict[str, list[str]], str, l
                     "crates/sim_test_support/parity/tasks.md",
                     "crates/sim_test_support/parity/traceability.md",
                     "crates/sim_test_support/parity/validation.md",
+                    "crates/sim_tensor/tests/breadth_closure.rs",
+                    "crates/sim_tensor/tests/support/executed_task_receipt.rs",
                     "target/comfy-parity/val-autograd-storage-dtype-device-01.json",
                     "target/comfy-parity/val-tensor-storage-dtype-device-01.json",
                 ])
@@ -5982,7 +5986,7 @@ def model_tasks() -> tuple[list[dict[str, object]], dict[str, list[str]], str, l
             "crates/sim_test_support/parity/tasks.md",
             "crates/sim_test_support/parity/traceability.md",
             "crates/sim_test_support/parity/validation.md",
-            "target/comfy-parity/val-model-family-foundation-001.json",
+            "target/sim-parity/val-model-family-foundation-001.json",
         ],
         "Repository-wide scans record exactly one ModelFamily registration/resolution/profile/tokenizer-target/state-plan/state-transaction/build/forward/memory owner and one PatchGraph validation/order/digest owner. The checked development projection contains exactly the 94 pinned source classes as the ordered ordinal sequence 0 through 93 with normalized input and per-method source digests and is byte-stable under generation and self-test without importing ComfyUI. Foundation tests are deliberately non-aggregate and non-vacuous: synthetic registrations prove stable serialization, source order, scored detection and ambiguous ties, immutable selector-output revalidation, typed tokenizer/CLIP-target selection with raw Python expressions rejected and checked native target/configuration facts retained, source bounds, recursive encoded-plan revalidation that rejects oversized or inverted selector bounds, invalid source keys, and overdeep dimension expressions, checked add/multiply/exact-divide dimensions including current matched tensors, every key-selection/rewrite/move/drop/repeatable-copy/route primitive, original and staged references, selector-driven split and branch pipelines with per-output post-transforms, explicit unmatched disposition, split/narrow/concat/assembly coverage, transpose/permute/reshape/expand/conditional/constant/arange delegation, exact required-component schema coverage, rejection of plan-targeted unschematized optional components, optional components absent and present, declared component and required-key closure, atomic multi-component rollback, exact key mapping, missing/partial/extra/misrouted keys in every component, checked native programs and checkpoints, patch order and copy-on-write rollback, cache identity, dtype/device matrices, checked memory arithmetic, cancellation, OOM, and typed errors. Pinned-shape contracts cover fused-QKV per-tensor splitting and PixelDiT-style reshape/branch/slice/reshape. The filtered foundation artifact owner executes these semantic cases, independently reads and newline-normalizes the three exact allowlisted pinned inputs, computes and compares their SHA-256 values with the catalog, and only then writes zero-failure/zero-skip evidence; copied catalog digest strings alone are not evidence. The build owner may expose zero row modules at this foundation but cannot claim `VAL-MODEL-FAMILY-001`; the dependent breadth closure alone proves exact 94-row source/module/fixture execution. The SD15 slice and every future row map explicitly into these owners without retaining competing constants or mechanics; focused model/tensor/ownership suites, formatting, clippy, and strict regeneration pass.",
         [
@@ -6022,7 +6026,7 @@ def model_tasks() -> tuple[list[dict[str, object]], dict[str, list[str]], str, l
             "crates/sim_model/src/sim_model.rs",
             "crates/sim_model/tests/model_detection.rs",
             "crates/sim_test_support/fixtures/model_detection",
-            "target/comfy-parity/val-model-detection-001.json",
+            "target/sim-parity/val-model-detection-001.json",
         ],
         "Fixtures for safetensors, restricted PyTorch, GGUF, native-prefix, diffusers, malformed, partial, unknown-dtype, overflow, no-match, base-fallback, ambiguous, and cancellation cases construct their probes only from the existing parsed-model cache and compare exact normalized configuration facts and typed outcomes. Repository-wide definition and call-site scans prove ModelStore alone parses and caches artifacts, ArtifactIndex alone verifies paths and bytes, ModelStore::family_probe alone projects parsed metadata facts, and model_family alone owns normalized configuration selectors, registrations, resolution, transformation, build, memory, and execution. Rejected detection performs no file read, tensor allocation, cache mutation, state mapping, build, or publication; focused model-format, detection, cancellation, and ownership validations pass twice with a byte-stable zero-failure/zero-skip artifact, plus formatting, clippy, and strict regeneration.",
         model_family_foundation_task_id,
@@ -6172,8 +6176,21 @@ def model_tasks() -> tuple[list[dict[str, object]], dict[str, list[str]], str, l
         name = row["name"]
         suffix = row["feature_id"].casefold()
         module = rust_slug(name)
+        model_number = suffix.removeprefix("comfy-model-")
+        rust_module = f"{module}_sim_model_{model_number}"
         if kind == "model family":
             identifier = f"comfy-parity-native-model-family-{slug(name)}-{suffix}"
+            family_paths = []
+            for directory in ("src", "tests"):
+                family_directory = Path(f"crates/sim_model/{directory}/families")
+                candidates = sorted(
+                    (REPOSITORY_ROOT / family_directory).glob(f"*_sim_model_{model_number}.rs")
+                )
+                if len(candidates) != 1:
+                    raise ValueError(
+                        f"{identifier} must map to one {directory} family module, got {candidates}"
+                    )
+                family_paths.append((family_directory / candidates[0].name).as_posix())
             if row["feature_id"] in {"COMFY-MODEL-0066", "COMFY-MODEL-0067"}:
                 layout_evidence = "prefixed and standalone source-native detector evidence with explicit unsupported-Diffusers rejection (the pinned generic Flux converter does not preserve Chroma-specific distilled-guidance, NeRF, or sentinel state)"
             elif row["feature_id"] == "COMFY-MODEL-0083":
@@ -6275,7 +6292,7 @@ def model_tasks() -> tuple[list[dict[str, object]], dict[str, list[str]], str, l
             if row["feature_id"] in {"COMFY-MODEL-0096", "COMFY-MODEL-0097", "COMFY-MODEL-0098", "COMFY-MODEL-0099", "COMFY-MODEL-0100", "COMFY-MODEL-0101", "COMFY-MODEL-0102", "COMFY-MODEL-0103", "COMFY-MODEL-0104", "COMFY-MODEL-0105", "COMFY-MODEL-0106", "COMFY-MODEL-0107", "COMFY-MODEL-0108", "COMFY-MODEL-0109", "COMFY-MODEL-0110", "COMFY-MODEL-0111", "COMFY-MODEL-0112", "COMFY-MODEL-0113", "COMFY-MODEL-0114", "COMFY-MODEL-0153", "COMFY-MODEL-0154"}:
                 model_family_requirements.append(32)
                 model_family_design.extend([19, 20])
-            tasks.append(task(identifier, f"Implement native model family: {name}", model_family_requirements, model_family_design, ["VAL-MODEL-FAMILY-ROW-001", "VAL-MODEL-DETECTION-001", "VAL-MODEL-FORMAT-001", "VAL-MEMORY-001", "VAL-OWNERSHIP-001"], f"Implement only model-family row {row['feature_id']} as an immutable source-ordered registration and focused configuration/profile, transactional state-dictionary plan, and architecture-program selector over the authoritative ModelStore::family_probe adapter, sim_model::model_family, sim_model::patch_graph, and canonical tensor owners. Bind its exact source projection and provenance; {layout_evidence}; descriptor and latent identity; component routing, key transforms, generated values, and unmatched-key policy; shape-reduced native architecture; deterministic tiny oracle fixture and named forward plus conditioning checkpoints; memory constants or checked dynamic formula; and dtype/device matrix.", model_family_reads, [f"crates/sim_model/src/families/{module}_{suffix.replace('-', '_')}.rs", f"crates/sim_model/tests/families/{module}_{suffix.replace('-', '_')}.rs", f"crates/sim_test_support/fixtures/models/{slug(name)}-{suffix}"], "The one assigned family passes source-exact key-derived model-layout detection and normalized configuration, profile selection, descriptor and transactional multi-component state mapping, named forward and conditioning checkpoints, invalid/partial/ambiguous keys, misleading metadata, patch order, cancellation, OOM, and supported dtype/device fixtures without claiming another family or the aggregate closure. Provenance binds the pinned source and projection digests. Ownership tests prove the row and fixture delegate all validation, tensor mechanics, transaction commit, execution traversal, patching, memory arithmetic, parsing/cache, serialization, and cancellation state to the canonical owners.", sorted(set(model_family_dependencies))))
+            tasks.append(task(identifier, f"Implement native model family: {name}", model_family_requirements, model_family_design, ["VAL-MODEL-FAMILY-ROW-001", "VAL-MODEL-DETECTION-001", "VAL-MODEL-FORMAT-001", "VAL-MEMORY-001", "VAL-OWNERSHIP-001"], f"Implement only model-family row {row['feature_id']} as an immutable source-ordered registration and focused configuration/profile, transactional state-dictionary plan, and architecture-program selector over the authoritative ModelStore::family_probe adapter, sim_model::model_family, sim_model::patch_graph, and canonical tensor owners. Bind its exact source projection and provenance; {layout_evidence}; descriptor and latent identity; component routing, key transforms, generated values, and unmatched-key policy; shape-reduced native architecture; deterministic tiny oracle fixture and named forward plus conditioning checkpoints; memory constants or checked dynamic formula; and dtype/device matrix.", model_family_reads, [*family_paths, f"crates/sim_test_support/fixtures/models/{slug(name)}-{suffix}"], "The one assigned family passes source-exact key-derived model-layout detection and normalized configuration, profile selection, descriptor and transactional multi-component state mapping, named forward and conditioning checkpoints, invalid/partial/ambiguous keys, misleading metadata, patch order, cancellation, OOM, and supported dtype/device fixtures without claiming another family or the aggregate closure. Provenance binds the pinned source and projection digests. Ownership tests prove the row and fixture delegate all validation, tensor mechanics, transaction commit, execution traversal, patching, memory arithmetic, parsing/cache, serialization, and cancellation state to the canonical owners.", sorted(set(model_family_dependencies))))
             breadth_dependencies.append(identifier)
             model_family_tasks.append(identifier)
             special[row["feature_id"]].append(identifier)
@@ -6779,14 +6796,14 @@ def model_tasks() -> tuple[list[dict[str, object]], dict[str, list[str]], str, l
                     "comfy-parity-integrate-device-intel-xpu-comfy-model-0021"
                 )
             implementation_writes = [
-                f"crates/sim_tensor/src/backends/{module}_{suffix.replace('-', '_')}.rs",
-                f"crates/sim_tensor/tests/backends/{module}_{suffix.replace('-', '_')}.rs",
-                f"crates/sim_tensor/tests/{module}_{suffix.replace('-', '_')}.rs",
+                f"crates/sim_tensor/src/backends/{rust_module}.rs",
+                f"crates/sim_tensor/tests/backends/{rust_module}.rs",
+                f"crates/sim_tensor/tests/{rust_module}.rs",
             ]
             if device_feature not in {"rocm", "metal"}:
                 implementation_writes.insert(
                     1,
-                    f"crates/sim_tensor/src/ops/backend_{module}_{suffix.replace('-', '_')}.rs",
+                    f"crates/sim_tensor/src/ops/backend_{rust_module}.rs",
                 )
             if device_feature == "cpu":
                 implementation_writes.extend([
@@ -7003,7 +7020,7 @@ def model_tasks() -> tuple[list[dict[str, object]], dict[str, list[str]], str, l
                         "crates/sim_worker/src/supervisor.rs",
                         "crates/sim_worker/src/memory_modes.rs",
                         "crates/zed/src/zed.rs",
-                        "crates/zed/src/comfy_cli.rs",
+                        "crates/zed/src/sim_cli.rs",
                         "crates/sim_ui/src/execution_surfaces.rs",
                         "script/bundle-mac",
                         "script/bundle-linux",
@@ -7022,10 +7039,10 @@ def model_tasks() -> tuple[list[dict[str, object]], dict[str, list[str]], str, l
                         "crates/sim_types/src/worker_protocol.rs",
                         "crates/sim_worker/src/sim_worker.rs",
                         "crates/sim_worker/src/supervisor.rs",
-                        "crates/sim_worker/src/comfy_worker_main.rs",
+                        "crates/sim_worker/src/sim_worker_main.rs",
                         "crates/sim_worker/tests/ipc_framing.rs",
                         "crates/zed/src/zed.rs",
-                        "crates/zed/src/comfy_cli.rs",
+                        "crates/zed/src/sim_cli.rs",
                         "crates/sim_ui/src/execution_surfaces.rs",
                         "crates/sim_ui/src/execution_tests.rs",
                         "crates/sim_test_support/tests/native_controller_e2e.rs",
@@ -7156,7 +7173,7 @@ def model_tasks() -> tuple[list[dict[str, object]], dict[str, list[str]], str, l
                         "crates/sim_worker/src/supervisor.rs",
                         "crates/sim_worker/src/memory_modes.rs",
                         "crates/zed/src/zed.rs",
-                        "crates/zed/src/comfy_cli.rs",
+                        "crates/zed/src/sim_cli.rs",
                         "crates/sim_ui/src/execution_surfaces.rs",
                         "crates/sim_ui/src/execution_model.rs",
                         "script/bundle-mac",
@@ -7176,10 +7193,10 @@ def model_tasks() -> tuple[list[dict[str, object]], dict[str, list[str]], str, l
                         "crates/sim_types/src/worker_protocol.rs",
                         "crates/sim_worker/src/sim_worker.rs",
                         "crates/sim_worker/src/supervisor.rs",
-                        "crates/sim_worker/src/comfy_worker_main.rs",
+                        "crates/sim_worker/src/sim_worker_main.rs",
                         "crates/sim_worker/tests/ipc_framing.rs",
                         "crates/zed/src/zed.rs",
-                        "crates/zed/src/comfy_cli.rs",
+                        "crates/zed/src/sim_cli.rs",
                         "crates/sim_ui/src/execution_surfaces.rs",
                         "crates/sim_ui/src/execution_model.rs",
                         "crates/sim_ui/src/execution_tests.rs",
@@ -7369,12 +7386,12 @@ def model_tasks() -> tuple[list[dict[str, object]], dict[str, list[str]], str, l
                             else []
                         ),
                         f"crates/sim_runtime/src/native_ffi_{device_feature}.rs",
-                        f"crates/sim_tensor/src/backends/{module}_{suffix.replace('-', '_')}.rs",
+                        f"crates/sim_tensor/src/backends/{rust_module}.rs",
                         "crates/sim_runtime/src/runtime_supervisor.rs",
                         "crates/sim_worker/src/sim_worker.rs",
                         "crates/sim_worker/src/supervisor.rs",
                         "crates/zed/src/zed.rs",
-                        "crates/zed/src/comfy_cli.rs",
+                        "crates/zed/src/sim_cli.rs",
                         "crates/sim_ui/src/execution_surfaces.rs",
                     ],
                     [
@@ -7394,14 +7411,14 @@ def model_tasks() -> tuple[list[dict[str, object]], dict[str, list[str]], str, l
                         "crates/sim_runtime/src/runtime_supervisor.rs",
                         "crates/sim_tensor/src/sim_tensor.rs",
                         "crates/sim_tensor/src/operation.rs",
-                        f"crates/sim_tensor/src/backends/{module}_{suffix.replace('-', '_')}.rs",
+                        f"crates/sim_tensor/src/backends/{rust_module}.rs",
                         "crates/sim_types/src/worker_protocol.rs",
                         "crates/sim_worker/src/sim_worker.rs",
                         "crates/sim_worker/src/supervisor.rs",
-                        "crates/sim_worker/src/comfy_worker_main.rs",
+                        "crates/sim_worker/src/sim_worker_main.rs",
                         "crates/sim_worker/tests/ipc_framing.rs",
                         "crates/zed/src/zed.rs",
-                        "crates/zed/src/comfy_cli.rs",
+                        "crates/zed/src/sim_cli.rs",
                         "crates/sim_ui/src/execution_surfaces.rs",
                         "crates/sim_ui/src/execution_tests.rs",
                         "crates/sim_test_support/tests/native_controller_e2e.rs",
@@ -7452,14 +7469,14 @@ def model_tasks() -> tuple[list[dict[str, object]], dict[str, list[str]], str, l
                 last_vendor_trust_task = trust_provisioning
                 last_vendor_integration_task = production_integration
             certification_reads = [
-                f"crates/sim_tensor/src/backends/{module}_{suffix.replace('-', '_')}.rs",
+                f"crates/sim_tensor/src/backends/{rust_module}.rs",
                 "crates/sim_test_support/src/device_certification.rs",
                 "crates/sim_test_support/parity/catalogs/native-tensor-operation-contracts.csv",
             ]
             if foundation is not None:
                 certification_reads.append(f"crates/sim_test_support/parity/catalogs/native-backend-abi/{device_feature}.json")
             certification_writes = [
-                f"crates/sim_test_support/tests/device_{module}_{suffix.replace('-', '_')}.rs",
+                f"crates/sim_test_support/tests/device_{rust_module}.rs",
                 f"crates/sim_test_support/parity/catalogs/native-device-certification/{slug(name)}-{suffix}.json",
             ]
             certification_dependencies = [production_integration]
@@ -7596,8 +7613,8 @@ def model_tasks() -> tuple[list[dict[str, object]], dict[str, list[str]], str, l
                 "crates/sim_tensor/src/sim_tensor.rs",
             ]
             sampler_writes = [
-                f"crates/sim_sampler/src/algorithms/{module}_{suffix.replace('-', '_')}.rs",
-                f"crates/sim_sampler/tests/algorithms/{module}_{suffix.replace('-', '_')}.rs",
+                f"crates/sim_sampler/src/algorithms/{rust_module}.rs",
+                f"crates/sim_sampler/tests/algorithms/{rust_module}.rs",
                 f"crates/sim_test_support/fixtures/samplers/{module}_{suffix.replace('-', '_')}",
             ]
             sampler_outcome = f"Implement only sampler `{name}` with its exact equations, RNG phases, callbacks, boundaries, progress, cancellation, and errors as an immutable definition and algorithm-specific equation adapter over the authoritative sampling foundation."
@@ -7777,7 +7794,7 @@ def model_tasks() -> tuple[list[dict[str, object]], dict[str, list[str]], str, l
             special[row["feature_id"]].append(identifier)
         elif kind == "scheduler":
             identifier = f"comfy-parity-native-scheduler-{slug(name)}-{suffix}"
-            tasks.append(task(identifier, f"Implement native scheduler: {name}", [7, 34, 37], [26, 33, 39], ["VAL-SCHEDULER-001", "VAL-RNG-001", "VAL-SAMPLING-FOUNDATION-001"], f"Implement only scheduler `{name}` with exact sigma equations as an immutable definition and algorithm-specific adapter over the authoritative scheduler request, slicing, source-order, default, and sampling-profile owners.", ["crates/sim_test_support/parity/catalogs/backend-models.csv", "projects/comfy/ComfyUI/comfy/samplers.py", "projects/comfy/ComfyUI/comfy/k_diffusion/sampling.py", "crates/sim_sampler/src/scheduler.rs", "crates/sim_sampler/src/sampling_profile.rs"], [f"crates/sim_sampler/src/schedulers/{module}_{suffix.replace('-', '_')}.rs", f"crates/sim_sampler/tests/schedulers/{module}_{suffix.replace('-', '_')}.rs", f"crates/sim_test_support/fixtures/schedulers/{module}_{suffix.replace('-', '_')}"], "The assigned scheduler's complete sigma arrays and invalid/boundary behavior match fixtures exactly where source output is exact, and every source file used by its provenance fixture is declared in Reads, while the row owns no shared validation, slicing, workspace allocation, registry, persistence, security, or commit behavior.", [tensor_semantic_foundation_task_id, sampler_foundation_task_id]))
+            tasks.append(task(identifier, f"Implement native scheduler: {name}", [7, 34, 37], [26, 33, 39], ["VAL-SCHEDULER-001", "VAL-RNG-001", "VAL-SAMPLING-FOUNDATION-001"], f"Implement only scheduler `{name}` with exact sigma equations as an immutable definition and algorithm-specific adapter over the authoritative scheduler request, slicing, source-order, default, and sampling-profile owners.", ["crates/sim_test_support/parity/catalogs/backend-models.csv", "projects/comfy/ComfyUI/comfy/samplers.py", "projects/comfy/ComfyUI/comfy/k_diffusion/sampling.py", "crates/sim_sampler/src/scheduler.rs", "crates/sim_sampler/src/sampling_profile.rs"], [f"crates/sim_sampler/src/schedulers/{rust_module}.rs", f"crates/sim_sampler/tests/schedulers/{rust_module}.rs", f"crates/sim_test_support/fixtures/schedulers/{module}_{suffix.replace('-', '_')}"], "The assigned scheduler's complete sigma arrays and invalid/boundary behavior match fixtures exactly where source output is exact, and every source file used by its provenance fixture is declared in Reads, while the row owns no shared validation, slicing, workspace allocation, registry, persistence, security, or commit behavior.", [tensor_semantic_foundation_task_id, sampler_foundation_task_id]))
             breadth_dependencies.append(identifier)
             special[row["feature_id"]].append(identifier)
         elif kind == "latent format":
@@ -7789,8 +7806,8 @@ def model_tasks() -> tuple[list[dict[str, object]], dict[str, list[str]], str, l
                 "crates/sim_model/src/latent_format.rs",
             ]
             latent_writes = [
-                f"crates/sim_model/src/latent_formats/{module}_{suffix.replace('-', '_')}.rs",
-                f"crates/sim_model/tests/latent_formats/{module}_{suffix.replace('-', '_')}.rs",
+                f"crates/sim_model/src/latent_formats/{rust_module}.rs",
+                f"crates/sim_model/tests/latent_formats/{rust_module}.rs",
             ]
             latent_outcome = f"Implement only latent-format row {row['feature_id']} as an immutable definition and focused selector over the authoritative sim_model::latent_format owner, with exact channels, scale/shift, spatial/temporal rules, empty latent construction, preview mapping, and errors."
             latent_done = "The assigned format passes shapes, scaling, batching, dtype/device, preview, invalid input, cancellation, and serialization fixtures; ownership tests prove the row adapter delegates all validation, allocation, serialization, and transforms to the canonical owner."
@@ -7901,7 +7918,7 @@ def model_tasks() -> tuple[list[dict[str, object]], dict[str, list[str]], str, l
             "crates/sim_model/tests/model_families.rs",
             "crates/sim_model/tests/breadth_closure.rs",
             "crates/sim_test_support/parity/catalogs/native-model-family-closure.json",
-            "target/comfy-parity/val-model-family-001.json",
+            "target/sim-parity/val-model-family-001.json",
         ],
         "The aggregate artifact records exactly 94 passed, zero failed, and zero skipped family identities, with exact one-to-one equality across backend-models.csv, the source projection, generated registrations, compiled production modules, compiled row tests, and fixture directories. Duplicate, orphaned, missing, dead, substituted, or provenance-incomplete rows fail before artifact publication. Every actual row test executes through the canonical parsed-model detection, family, state-transaction, tensor, patch, memory, and cancellation owners. The aggregate artifact is byte-stable across two runs; complete model/tensor/support/ownership suites, formatting, clippy, and strict regeneration pass. No empty or partial registry can satisfy this task.",
         [model_detection_foundation_task_id, *model_family_tasks],
@@ -7986,7 +8003,7 @@ def model_tasks() -> tuple[list[dict[str, object]], dict[str, list[str]], str, l
         [7, 31, 35, 39, 41],
         [17, 25, 27, 29, 39, 41],
         ["VAL-DEVICE-001", "VAL-NATIVE-BOUNDARY-001", "VAL-OWNERSHIP-001"],
-        "After the disjoint fail-closed CoreX structural foundation and complete XPU and CUDA ABI/package foundations exist, perform the mandatory whole-repository duplication and ownership audit. Record CoreX as the sole provenance and structural-package observation owner with runtime loading prohibited until the separate `.agents/local/corex-enablement/` specification admits reviewed declarations; record one focused ABI, loader, unsafe-call, and package owner for XPU and CUDA; explicitly classify vendor-specific manifest and discovery DTOs; map retained-image, symbol-table, loader-error, binding, capability, and trust projections to the canonical runtime, types, and tensor owners; and prove no adapter, installed SDK, package receipt, filesystem path, feature flag, or local signature observation can self-certify availability.",
+        "After the disjoint fail-closed CoreX structural foundation and complete XPU and CUDA ABI/package foundations exist, perform the mandatory whole-repository duplication and ownership audit. Record CoreX as the sole provenance and structural-package observation owner with runtime loading prohibited until the separate `.agents/specs/comfy-corex-enablement/` specification admits reviewed declarations; record one focused ABI, loader, unsafe-call, and package owner for XPU and CUDA; explicitly classify vendor-specific manifest and discovery DTOs; map retained-image, symbol-table, loader-error, binding, capability, and trust projections to the canonical runtime, types, and tensor owners; and prove no adapter, installed SDK, package receipt, filesystem path, feature flag, or local signature observation can self-certify availability.",
         [
             "crates/sim_backend_corex",
             "crates/sim_backend_xpu",
@@ -8008,7 +8025,7 @@ def model_tasks() -> tuple[list[dict[str, object]], dict[str, list[str]], str, l
             "crates/sim_test_support/parity/traceability.md",
             "crates/sim_test_support/parity/validation.md",
         ],
-        "The repository contains one NativeFfiRegistry and one NativeBackendBindingStatus definition; CoreX has one non-overlapping provenance/structural-package concern that contains no symbols, layouts, callable table, or runtime loader and remains unconditionally Unbound; XPU and CUDA each have one non-overlapping focused ABI/loader/package concern; every same-named boundary DTO is explicitly classified; retained handles and callable tables are non-cloneable and certificate-lifetime-bound; raw handles and function pointers remain private; all production consumers use the focused wrapper; package scripts are structural assemblers only; and adapters remain Unbound until canonical registry certification is mapped. Whole-repository definition/call-site scans, adapter semantics, package tamper tests, ownership validation twice, formatting, clippy, and strict regeneration pass while proprietary CoreX enablement remains pending only in `.agents/local/corex-enablement/`.",
+        "The repository contains one NativeFfiRegistry and one NativeBackendBindingStatus definition; CoreX has one non-overlapping provenance/structural-package concern that contains no symbols, layouts, callable table, or runtime loader and remains unconditionally Unbound; XPU and CUDA each have one non-overlapping focused ABI/loader/package concern; every same-named boundary DTO is explicitly classified; retained handles and callable tables are non-cloneable and certificate-lifetime-bound; raw handles and function pointers remain private; all production consumers use the focused wrapper; package scripts are structural assemblers only; and adapters remain Unbound until canonical registry certification is mapped. Whole-repository definition/call-site scans, adapter semantics, package tamper tests, ownership validation twice, formatting, clippy, and strict regeneration pass while proprietary CoreX enablement remains pending only in `.agents/specs/comfy-corex-enablement/`.",
         [
             corex_provenance_blocker_task_id,
             xpu_foundation,
@@ -8030,7 +8047,7 @@ def model_tasks() -> tuple[list[dict[str, object]], dict[str, list[str]], str, l
         [7, 31, 35, 39, 41],
         [17, 25, 27, 29, 39, 41],
         ["VAL-DEVICE-001", "VAL-NATIVE-BOUNDARY-001", "VAL-OWNERSHIP-001"],
-        "Record the independently verified CoreX provenance blocker without inventing proprietary IXRT 0.8 or IXBLAS declarations. Replace the one-line feature stub with a strict structural manifest, ordered discovery observations, signer-bound package-root projection, typed unavailable state, and structural package assembler that contain zero vendor symbols, layouts, runtime payloads, kernels, loader calls, or availability claims. Preserve the exact missing-evidence ledger so a lawfully supplied SDK can be admitted only by the separate future `.agents/local/corex-enablement/` specification.",
+        "Record the independently verified CoreX provenance blocker without inventing proprietary IXRT 0.8 or IXBLAS declarations. Replace the one-line feature stub with a strict structural manifest, ordered discovery observations, signer-bound package-root projection, typed unavailable state, and structural package assembler that contain zero vendor symbols, layouts, runtime payloads, kernels, loader calls, or availability claims. Preserve the exact missing-evidence ledger so a lawfully supplied SDK can be admitted only by the separate future `.agents/specs/comfy-corex-enablement/` specification.",
         [
             "crates/sim_test_support/parity/catalogs/backend-models.csv",
             "Cargo.lock",
@@ -8404,7 +8421,7 @@ def model_tasks() -> tuple[list[dict[str, object]], dict[str, list[str]], str, l
             ["VAL-VAE-001", "VAL-LATENT-001", "VAL-TENSOR-001", "VAL-CANCEL-001", "VAL-MEMORY-001", "VAL-OWNERSHIP-001"],
             "Implement actual per-input-tile VAE execution with the source direct-assignment branch when a pass fits one tile, feather accumulation and normalized stitching only for multi-tile passes, source-exact three-pass 2D behavior, 1D reshape, causal 3D index formulas, channel padding/cropping, batch sizing, and bounded caller-owned workspace. A tiled path may never compute the full output first or authorize its own retry.",
             ["projects/comfy/ComfyUI/comfy/sd.py", "projects/comfy/ComfyUI/comfy/utils.py", "crates/sim_test_support/parity/catalogs/backend-conditioning-contracts.csv", "crates/sim_model/src/vae.rs", "crates/sim_model/src/vae_architecture.rs", "crates/sim_model/src/latent_format.rs", "crates/sim_tensor/src/sim_tensor.rs"],
-            ["crates/sim_test_support/parity/catalogs/authoritative-ownership.csv", "crates/sim_test_support/parity/catalogs/backend-conditioning-contracts.csv", "crates/sim_test_support/parity/design.md", "crates/sim_test_support/parity/generate_conditioning_catalog.py", "crates/sim_test_support/parity/ownership-policy.json", "crates/sim_test_support/parity/regenerate_native_planning.py", "crates/sim_test_support/parity/test_generate_conditioning_catalog.py", "crates/sim_model/src/sim_model.rs", "crates/sim_model/src/vae_tiling.rs", "crates/sim_model/src/vae.rs", "crates/sim_model/tests/vae_architecture.rs", "crates/sim_model/tests/vae_tiling.rs", "crates/sim_test_support/tests/ownership_consolidation.rs", "target/comfy-parity/val-ownership-001.json", "target/comfy-parity/val-vae-001.json"],
+            ["crates/sim_test_support/parity/catalogs/authoritative-ownership.csv", "crates/sim_test_support/parity/catalogs/backend-conditioning-contracts.csv", "crates/sim_test_support/parity/design.md", "crates/sim_test_support/parity/generate_conditioning_catalog.py", "crates/sim_test_support/parity/ownership-policy.json", "crates/sim_test_support/parity/regenerate_native_planning.py", "crates/sim_test_support/parity/test_generate_conditioning_catalog.py", "crates/sim_model/src/sim_model.rs", "crates/sim_model/src/vae_tiling.rs", "crates/sim_model/src/vae.rs", "crates/sim_model/tests/vae_architecture.rs", "crates/sim_model/tests/vae_tiling.rs", "crates/sim_model/tests/support/vae_tiling_ownership.rs", "crates/sim_test_support/tests/ownership_consolidation.rs", "target/comfy-parity/val-ownership-001.json", "target/comfy-parity/val-vae-001.json", "target/comfy-parity/val-vae-tiling-execution.json"],
             "Exact source-digest-bound 1D/2D/3D oracle fixtures prove true bounded tile execution, the one-tile direct-assignment path under its exact workspace ceiling, overlap/feather normalization, causal index formulas, tiled/non-tiled equivalence, underauthorization, cancellation at every tile, no partial publication, external retry compatibility, exact workspace convergence, and repository-wide single ownership.",
             vae_loader_task_id,
             registered_source_edits=["sim_model"],
@@ -8656,7 +8673,7 @@ def model_tasks() -> tuple[list[dict[str, object]], dict[str, list[str]], str, l
             ["VAL-AUTOGRAD-001", "VAL-CANCEL-001", "VAL-DEVICE-001", "VAL-DOMAIN-004", "VAL-GPUI-005", "VAL-MEMORY-001", "VAL-MODEL-FAMILY-001", "VAL-MODEL-FORMAT-001", "VAL-NATIVE-BOUNDARY-001", "VAL-NATIVE-E2E-001", "VAL-NATIVE-E2E-002", "VAL-NUMERIC-FORMATS-001", "VAL-OWNERSHIP-001", "VAL-RECOVERY-003", "VAL-RECOVERY-008", "VAL-RNG-001", "VAL-RUNTIME-TRUST-001", "VAL-SAMPLER-001", "VAL-TENSOR-001"],
             "Perform the independent final definition, call-site, allocation, traceability, and artifact-consistency audit after every workspace migration leaf; establish one non-cloneable BackendWorkspaceAuthority implementation paired with each exact backend and one shared tracker as the sole scratch issuer, with CPU compatibility names only aliases; remove every superseded constructor, zero-scratch production path, and backend-local authorizer; and reopen every historical task whose prior evidence no longer proves the normative behavior.",
             ["crates", "crates/sim_test_support/parity", "target/comfy-parity"],
-            ["crates/sim_tensor/src", "crates/sim_tensor/tests", "crates/sim_model/src", "crates/sim_model/tests", "crates/sim_sampler/src/algorithms/native_diffusion.rs", "crates/sim_media/src/png.rs", "crates/sim_runtime/src/executor.rs", "crates/sim_runtime/src/native_execution_controller.rs", "crates/sim_runtime/tests", "crates/sim_worker/src", "crates/sim_worker/tests", "crates/sim_test_support/src/native_diffusion_fixture.rs", "crates/sim_test_support/src/bin/generate_native_diffusion_fixture.rs", "crates/sim_test_support/tests", "crates/sim_test_support/parity/regenerate_native_planning.py", "crates/sim_test_support/parity/generate_ownership_catalog.py", "crates/sim_test_support/parity/ownership-policy.json", "crates/sim_test_support/parity/catalogs/authoritative-ownership.csv", "crates/sim_test_support/parity/design.md", "crates/sim_test_support/parity/tasks.md", "crates/sim_test_support/parity/traceability.md", "crates/sim_test_support/parity/validation.md", "crates/sim_test_support/parity/audit/artifact-consistency-audit.md", "crates/sim_test_support/parity/audit/independent-coverage-audit.md", "crates/sim_test_support/parity/audit/implementation-readiness-audit.md", "target/comfy-parity/val-autograd-001.json", "target/comfy-parity/val-cancel-001.json", "target/comfy-parity/val-device-001.json", "target/comfy-parity/val-domain-004.json", "target/comfy-parity/val-gpui-005.json", "target/comfy-parity/val-memory-001.json", "target/comfy-parity/val-model-family-001.json", "target/comfy-parity/val-model-format-001.json", "target/comfy-parity/val-native-boundary-001.json", "target/comfy-parity/val-native-e2e-001.json", "target/comfy-parity/val-native-e2e-002.json", "target/comfy-parity/val-numeric-formats-001.json", "target/comfy-parity/val-ownership-001.json", "target/comfy-parity/val-recovery-003.json", "target/comfy-parity/val-recovery-008.json", "target/comfy-parity/val-rng-001.json", "target/comfy-parity/val-runtime-trust-001.json", "target/comfy-parity/val-sampler-001.json", "target/comfy-parity/val-tensor-001.json"],
+            ["crates/sim_tensor/src", "crates/sim_tensor/tests", "crates/sim_model/src", "crates/sim_model/tests", "crates/sim_sampler/src/algorithms/native_diffusion.rs", "crates/sim_media/src/png.rs", "crates/sim_runtime/src/executor.rs", "crates/sim_runtime/src/native_execution_controller.rs", "crates/sim_runtime/tests", "crates/sim_worker/src", "crates/sim_worker/tests", "crates/sim_test_support/src/native_diffusion_fixture.rs", "crates/sim_test_support/src/bin/generate_native_diffusion_fixture.rs", "crates/sim_test_support/tests", "crates/sim_test_support/parity/regenerate_native_planning.py", "crates/sim_test_support/parity/generate_ownership_catalog.py", "crates/sim_test_support/parity/ownership-policy.json", "crates/sim_test_support/parity/catalogs/authoritative-ownership.csv", "crates/sim_test_support/parity/design.md", "crates/sim_test_support/parity/tasks.md", "crates/sim_test_support/parity/traceability.md", "crates/sim_test_support/parity/validation.md", "crates/sim_test_support/parity/audit/artifact-consistency-audit.md", "crates/sim_test_support/parity/audit/independent-coverage-audit.md", "crates/sim_test_support/parity/audit/implementation-readiness-audit.md", "target/comfy-parity/val-autograd-001.json", "target/comfy-parity/val-cancel-001.json", "target/sim-parity/val-device-001.json", "target/sim-parity/val-domain-004.json", "target/comfy-parity/val-gpui-005.json", "target/comfy-parity/val-memory-001.json", "target/sim-parity/val-model-family-001.json", "target/sim-parity/val-model-format-001.json", "target/comfy-parity/val-native-boundary-001.json", "target/comfy-parity/val-native-e2e-001.json", "target/comfy-parity/val-native-e2e-002.json", "target/sim-parity/val-numeric-formats-001.json", "target/comfy-parity/val-ownership-001.json", "target/comfy-parity/val-recovery-003.json", "target/comfy-parity/val-recovery-008.json", "target/sim-parity/val-rng-001.json", "target/sim-parity/val-runtime-trust-001.json", "target/comfy-parity/val-sampler-001.json", "target/comfy-parity/val-tensor-001.json"],
             "Whole-repository scans find zero production zero-scratch constructors, zero old cancellation-only compatibility entry points or allocation branches, zero caller-forgeable or backend-local authorization, zero legacy workspace contexts, zero unmapped data-sized temporary allocations, and exactly one planner, backend-neutral sealed authorization implementation, per-backend allocator/tracker, cancellation, and reduced-workspace retry owner. BackendWorkspaceAuthority is non-cloneable, performs the only ceiling check and ScratchReservation bind, and only WorkerSession invokes it in production after preflight; compatibility aliases own no state. Every generated operation signature and adapter maps explicitly to canonical domain state; all affected task validations, both deterministic native E2Es twice, formatting, full clippy, ownership twice, strict regeneration, refreshed audit reports, and artifact digests pass with fresh evidence.",
             [workspace_elementwise_01_11_task_id, workspace_elementwise_12_23_task_id, workspace_external_adapters_task_id, workspace_native_diffusion_task_id, workspace_pending_math_task_id],
             registered_source_edits=["sim_tensor", "sim_model", "sim_sampler", "sim_media", "sim_runtime", "sim_worker", "sim_test_support", "sim_ui"],
@@ -9135,7 +9152,7 @@ def native_latent_bundle_foundation_task(dependency: str) -> dict[str, object]:
             "crates/sim_test_support/fixtures/tensor_operations/value_or_constant_contract_06",
             "crates/sim_test_support/fixtures/samplers",
             "crates/sim_test_support/fixtures/schedulers",
-            "crates/sim_test_support/fixtures/numeric_formats/comfy_numeric_formats_v1.json",
+            "crates/sim_test_support/fixtures/numeric_formats/sim_numeric_formats_v1.json",
             "crates/sim_test_support/tests/native_conditioning_integration.rs",
             "crates/sim_test_support/tests/ownership_consolidation.rs",
             "crates/sim_test_support/parity/ownership-policy.json",
@@ -11233,7 +11250,7 @@ def native_node_provider_invocation_foundation_task(dependency: str) -> dict[str
         [8, 12, 13, 17, 18, 20, 21, 22, 29, 32, 34, 35, 39, 40, 41],
         ["VAL-NODE-001", "VAL-NODE-REGISTRY-001", "VAL-DOMAIN-004", "VAL-PLUGIN-HOST-001", "VAL-E2E-003", "VAL-WORKER-PLUGIN-001", "VAL-RUNTIME-TRUST-001", "VAL-NATIVE-API-001", "VAL-CANCEL-001", "VAL-NATIVE-E2E-001", "VAL-OWNERSHIP-001"],
         "Adapt provider-required generated bindings through a versioned verified Rust/WASM provider ABI so an admitted signed complete binding set can materialize canonical native payloads under explicit provider, secret, upload, cost, and cancellation grants while offline, disabled, denied, stale, or absent providers preserve descriptors and make zero request.",
-        ["crates/sim_test_support/parity/catalogs/backend-nodes.csv", "crates/sim_test_support/parity/catalogs/backend-node-contracts.json", "crates/sim_nodes/src/execution.rs", "crates/sim_nodes/src/stored_payload.rs", "crates/sim_nodes/src/registry_generator.rs", "crates/sim_plugin_sdk/src/sim_plugin_sdk.rs", "crates/sim_plugin_sdk/src/type_ids.rs", "crates/sim_plugin_sdk/wit/sim-plugin.wit", "crates/sim_plugin_sdk/schema/plugin-manifest-v1.schema.json", "crates/sim_plugin_host", "crates/sim_runtime/src/trust.rs", "crates/sim_runtime/src/permissions.rs", "crates/sim_runtime/src/plugin_services.rs", "crates/sim_runtime/src/executor.rs", "crates/sim_runtime/src/runtime_supervisor.rs", "crates/sim_runtime/src/prompt_compiler.rs", "crates/sim_worker", "crates/sim_api/src/services.rs", "crates/sim_api/src/http.rs", "crates/sim_api/src/security.rs", "crates/zed/src/comfy_plugin_services.rs"],
+        ["crates/sim_test_support/parity/catalogs/backend-nodes.csv", "crates/sim_test_support/parity/catalogs/backend-node-contracts.json", "crates/sim_nodes/src/execution.rs", "crates/sim_nodes/src/stored_payload.rs", "crates/sim_nodes/src/registry_generator.rs", "crates/sim_plugin_sdk/src/sim_plugin_sdk.rs", "crates/sim_plugin_sdk/src/type_ids.rs", "crates/sim_plugin_sdk/wit/sim-plugin.wit", "crates/sim_plugin_sdk/schema/plugin-manifest-v1.schema.json", "crates/sim_plugin_host", "crates/sim_runtime/src/trust.rs", "crates/sim_runtime/src/permissions.rs", "crates/sim_runtime/src/plugin_services.rs", "crates/sim_runtime/src/executor.rs", "crates/sim_runtime/src/runtime_supervisor.rs", "crates/sim_runtime/src/prompt_compiler.rs", "crates/sim_worker", "crates/sim_api/src/services.rs", "crates/sim_api/src/http.rs", "crates/sim_api/src/security.rs", "crates/zed/src/sim_plugin_services.rs"],
         [
             "Cargo.lock",
             "crates/sim_test_support/parity/catalogs/authoritative-ownership.csv",
@@ -11285,9 +11302,9 @@ def native_node_provider_invocation_foundation_task(dependency: str) -> dict[str
             "crates/sim_ui/src/execution_model.rs",
             "crates/sim_ui/src/execution_tests.rs",
             "crates/sim_ui/src/properties_panel_tests.rs",
-            "crates/zed/src/comfy_plugin_services.rs",
+            "crates/zed/src/sim_plugin_services.rs",
             "crates/zed/src/zed.rs",
-            "crates/zed/src/comfy_cli.rs",
+            "crates/zed/src/sim_cli.rs",
             "crates/sim_test_support/tests/support/native_controller.rs",
             "crates/sim_test_support/tests/native_diffusion_e2e.rs",
             "crates/sim_test_support/tests/plugin_e2e.rs",
@@ -11978,9 +11995,9 @@ def provider_component_foundation_tasks(
             "crates/sim_plugin_host/src/component_host.rs",
             "crates/sim_ui/src/execution_model.rs",
             "crates/sim_ui/src/sim_ui.rs",
-            "crates/zed/src/comfy_plugin_services.rs",
+            "crates/zed/src/sim_plugin_services.rs",
             "crates/zed/src/zed.rs",
-            "crates/zed/src/comfy_cli.rs",
+            "crates/zed/src/sim_cli.rs",
             "crates/sim_test_support/parity/generate_ownership_catalog.py",
             "crates/sim_test_support/parity/ownership-policy.json",
             "crates/sim_test_support/parity/catalogs/authoritative-ownership.csv",
@@ -11990,7 +12007,7 @@ def provider_component_foundation_tasks(
             "crates/sim_runtime/src/native_execution_controller.rs",
             "crates/sim_plugin_host/src/private_worker.rs",
             "crates/sim_ui/src/execution_model.rs",
-            "crates/zed/src/comfy_plugin_services.rs",
+            "crates/zed/src/sim_plugin_services.rs",
             "crates/zed/src/zed.rs",
             "crates/sim_test_support/parity/ownership-policy.json",
             "crates/sim_test_support/parity/catalogs/authoritative-ownership.csv",
@@ -12023,9 +12040,9 @@ def provider_component_foundation_tasks(
             "crates/sim_runtime/src/trust.rs",
             "crates/sim_runtime/src/native_execution_controller.rs",
             "crates/sim_ui/src/execution_model.rs",
-            "crates/zed/src/comfy_plugin_services.rs",
+            "crates/zed/src/sim_plugin_services.rs",
             "crates/zed/src/zed.rs",
-            "crates/zed/src/comfy_cli.rs",
+            "crates/zed/src/sim_cli.rs",
             "crates/sim_test_support/src/bin/sim_test_worker_fixture.rs",
             "crates/sim_test_support/tests/provider_worker_stream_bridge.rs",
             "crates/sim_test_support/tests/native_controller_e2e.rs",
@@ -12087,8 +12104,8 @@ def provider_component_foundation_tasks(
             "crates/sim_runtime/src/plugin_services.rs",
             "crates/sim_plugin_host/src/private_worker.rs",
             "crates/sim_plugin_host/src/component_host.rs",
-            "crates/zed/src/comfy_plugin_services.rs",
-            "crates/zed/src/comfy_cli.rs",
+            "crates/zed/src/sim_plugin_services.rs",
+            "crates/zed/src/sim_cli.rs",
             "crates/zed/Cargo.toml",
             "crates/sim_api/src/headless.rs",
             "crates/extension_host/src/extension_host.rs",
@@ -12117,8 +12134,8 @@ def provider_component_foundation_tasks(
             "Cargo.lock",
             "crates/sim_test_support/parity/catalogs/native-backend-dependencies.json",
             "crates/sim_test_support/parity/validate_backend_dependencies.py",
-            "crates/zed/src/comfy_plugin_services.rs",
-            "crates/zed/src/comfy_cli.rs",
+            "crates/zed/src/sim_plugin_services.rs",
+            "crates/zed/src/sim_cli.rs",
             "crates/zed/src/zed.rs",
             "crates/sim_api/src/services.rs",
             "crates/sim_api/src/headless.rs",
@@ -12233,11 +12250,11 @@ def native_partner_provider_components_foundation_task(dependency: str) -> dict[
 def comfy_opt_in_build_boundary_task(dependency: str) -> dict[str, object]:
     return task(
         "comfy-parity-opt-in-product-build-boundary",
-        "Make the Comfy product integration compile-time opt-in",
+        "Make the Sim product integration compile-time opt-in",
         [45],
         [42],
         ["VAL-COMFY-BUILD-001", "VAL-NATIVE-BOUNDARY-001", "VAL-OWNERSHIP-001"],
-        "Exclude Comfy from Zed's default compile, link, runtime, test-support, asset, and package graphs while retaining the complete CPU and explicitly selected accelerator integration behind one compile-time feature and one explicit packaging option.",
+        "Exclude Sim from Zed's default compile, link, runtime, test-support, asset, and package graphs while retaining the complete CPU and explicitly selected accelerator integration behind one compile-time feature and one explicit packaging option.",
         [
             "Cargo.toml",
             "crates/zed/Cargo.toml",
@@ -12266,7 +12283,7 @@ def comfy_opt_in_build_boundary_task(dependency: str) -> dict[str, object]:
             "crates/extension_host/src/extension_store_test.rs",
             "assets/settings/default.json",
             "assets/settings/default-sim.json",
-            "script/check-comfy-feature-boundary",
+            "script/check-sim-feature-boundary",
             "script/bundle-mac",
             "script/bundle-linux",
             "script/bundle-windows.ps1",
@@ -12283,7 +12300,7 @@ def comfy_opt_in_build_boundary_task(dependency: str) -> dict[str, object]:
             "crates/sim_test_support/parity/tasks.md",
             "crates/sim_test_support/parity/traceability.md",
         ],
-        "The zed package has an empty default feature set and zero normal comfy_* dependencies unless `comfy` is selected. CPU Comfy and accelerator features retain existing behavior, ordinary test-support remains Comfy-free, and cfg gates remove every CLI, initialization, settings observer, panel, menu, action, keymap, worker, and Comfy asset surface from the default product. ExtensionHost validates component identifiers without a Comfy dependency. Default macOS, Linux, and Windows package plans omit the worker and Comfy assets, while an explicit Comfy package option preserves the existing worker/backend plan. Both modes pass focused build, test, dependency-tree, lint, and packaging smoke validation.",
+        "The zed package preserves its agentic-tools default and has zero normal sim_* dependencies unless `sim` is selected. CPU Sim and its explicitly selected accelerator backends retain existing behavior. Ordinary test-support remains Sim-free. The default product omits the Sim CLI, startup, settings observer, panel, menu, actions, keymap, worker, and assets. ExtensionHost validates component identifiers without a Sim dependency. Default macOS, Linux, and Windows package plans omit the worker and Sim assets, while the explicit Sim package option preserves the existing worker/backend plan. Both modes pass focused build, test, dependency-tree, lint, and packaging smoke validation.",
         [dependency],
         locked=True,
         criterion_ids=["45.1", "45.2", "45.3", "45.4", "45.5", "45.6"],
@@ -15160,7 +15177,7 @@ def native_backend_dependency_ledger_current_lock_repair_task(
             "crates/sim_test_support/parity/tasks.md",
             "crates/sim_test_support/tests/provider_component_conformance.rs",
         ],
-        "The ledger's full Cargo.lock SHA-256 equals the checked-in lockfile after the latest serialized upstream workspace dependency update. The canonical validator authorizes only the exact manifest and lockfile Write sets of the completed provider worker-stream protocol, the Zed and collaboration all-target baseline correction's collab_ui manifest, and the serial visual decode then image-output codec integration leaves, while rejecting every unscoped later dependency writer. Every canonical Comfy backend adapter package, version, source, target, feature, rationale, and typed-unavailable disposition remains unchanged, no Cargo manifest or lockfile is written by this repair, and the exact native-foundation dependency and packaged native-boundary tests pass with locked resolution. The Beeble alpha-video conformance test validates recorded cases and pinned provenance without reading the source tree; source hash verification remains in the development oracle.",
+        "The ledger's full Cargo.lock SHA-256 equals the checked-in lockfile after the latest serialized upstream workspace dependency update. The canonical validator enforces exact approved manifest and lockfile Write sets, including the provider worker-stream protocol, the Zed and collaboration all-target baseline correction's collab_ui manifest, and the serial visual decode then image-output codec integration leaves. It rejects any unscoped later dependency writer. It verifies workspace libc and limits the runtime's cap-fs-ext and cap-std file identity declarations to Windows. Every canonical Sim backend adapter package, version, source, target, feature, rationale, and typed-unavailable disposition remains unchanged. The ledger refresh leaves the root Cargo.lock and all manifests untouched, and the exact native-foundation dependency and packaged native-boundary tests pass with locked resolution. The Beeble alpha-video conformance test validates recorded cases and pinned provenance without reading the source tree; source hash verification remains in the development oracle.",
         dependency,
         locked=True,
         feature_scoped=True,
@@ -15264,7 +15281,7 @@ def native_video_execution_precursor_tasks(
             "crates/sim_nodes/src/execution.rs",
             "crates/sim_tensor/src/cpu_backend.rs",
             "crates/sim_tensor/src/operation.rs",
-            "crates/sim_worker/src/comfy_worker_main.rs",
+            "crates/sim_worker/src/sim_worker_main.rs",
             "crates/sim_worker/src/sim_worker.rs",
             "crates/sim_worker/src/memory_modes.rs",
             "crates/sim_worker/src/memory_planner.rs",
@@ -15299,7 +15316,7 @@ def native_video_execution_precursor_tasks(
             "crates/sim_runtime/src/trust.rs",
             "crates/sim_model/src/artifact_index.rs",
             "crates/settings_content/src/settings_content.rs",
-            "crates/sim_worker/src/comfy_worker_main.rs",
+            "crates/sim_worker/src/sim_worker_main.rs",
             "crates/sim_worker/src/sim_worker.rs",
             "crates/sim_worker/src/memory_modes.rs",
             "crates/sim_test_support/src/bin/generate_video_codec_package_bootstrap_fixture.rs",
@@ -18334,7 +18351,7 @@ def node_tasks(
                     "crates/sim_sampler/tests/algorithms/sa_solver_sim_model_0197.rs",
                     "crates/sim_test_support/fixtures/samplers",
                     "crates/sim_test_support/fixtures/schedulers",
-                    "crates/sim_test_support/fixtures/numeric_formats/comfy_numeric_formats_v1.json",
+                    "crates/sim_test_support/fixtures/numeric_formats/sim_numeric_formats_v1.json",
                     "crates/sim_test_support/parity/catalogs/backend-models.csv",
                     "crates/sim_test_support/parity/catalogs/native-model-family-closure.json",
                     "crates/sim_test_support/parity/catalogs/native-compute-closure.json",
@@ -19361,7 +19378,7 @@ def patch_remediation_tasks() -> list[dict[str, object]]:
                 "crates/sim_test_support/tests/native_diffusion_foundation.rs",
                 "crates/sim_test_support/tests/native_diffusion_e2e.rs",
                 "crates/sim_test_support/tests/ownership_consolidation.rs",
-                "crates/sim_worker/src/comfy_worker_main.rs",
+                "crates/sim_worker/src/sim_worker_main.rs",
             ],
             [
                 "crates/sim_test_support/parity/ownership-policy.json",
@@ -20895,8 +20912,8 @@ def all_tasks() -> tuple[list[dict[str, object]], dict[str, list[str]]]:
                         "target/comfy-parity/val-autograd-shape-layout-transform-02.json",
                         "target/comfy-parity/val-tensor-shape-layout-transform-02.json",
                         "target/comfy-parity/val-latent-001.json",
-                        "target/comfy-parity/val-model-family-001.json",
-                        "target/comfy-parity/val-model-format-001.json",
+                        "target/sim-parity/val-model-family-001.json",
+                        "target/sim-parity/val-model-format-001.json",
                         "target/comfy-parity/val-sampling-foundation-001.json",
                     ]
                 )
@@ -20972,13 +20989,13 @@ def all_tasks() -> tuple[list[dict[str, object]], dict[str, list[str]]]:
                         "crates/sim_test_support/fixtures/samplers",
                         "crates/sim_test_support/fixtures/schedulers",
                         "target/comfy-parity/val-autograd-001.json",
-                        "target/comfy-parity/val-device-001.json",
+                        "target/sim-parity/val-device-001.json",
                         "target/comfy-parity/val-latent-001.json",
-                        "target/comfy-parity/val-model-family-001.json",
+                        "target/sim-parity/val-model-family-001.json",
                         "target/comfy-parity/val-ownership-001.json",
                         "target/comfy-parity/val-patch-001.json",
                         "target/comfy-parity/val-patch-adapter-001.json",
-                        "target/comfy-parity/val-rng-001.json",
+                        "target/sim-parity/val-rng-001.json",
                         "target/comfy-parity/val-sampler-001.json",
                         "target/comfy-parity/val-scheduler-001.json",
                         "target/comfy-parity/val-tensor-001.json",
@@ -21341,7 +21358,7 @@ def write_design(criteria: dict[int, list[str]]) -> None:
         "5. Previews cross IPC as bounded encoded payloads. Final effects use prepare/commit transactions; cancellation, worker loss, OOM, plugin fault, or application crash before commit cannot create a successful output/history record.",
         "6. GPUI reducers update visible panels and graph overlays. Public HTTP/WebSocket clients receive a projection of the same state, not a second executor.",
         "",
-        "`zed comfy` is a focused adapter over these owners, not a second runtime, queue, asset index, persistence layer, capability model, or transaction service. Its `NativeExecutionPlan` sends discovery, redacted environment presence, and selected native-profile reporting through side-effect-free local projections; help is generated from the checked catalogs; and supported automation uses `NativeHeadlessService` plus `NativeRuntimeApiHost`. The CLI never exposes environment values and never applies source engine configuration. A catalog-native path whose canonical service belongs to a later executable task returns a fail-closed response naming that exact task; it may not fall through to an unowned unavailable facade, silently ignore a behavior-changing parameter, or map to an unrelated endpoint. The headless adapter therefore represents only native, migration, and task-owned deferred mappings/results; no public generic unavailable mapping or CLI operation is constructable. Source architecture conflicts and source-deferred network/account operations retain explicit migration/defer dispositions, and no disposition may launch a Python, ComfyUI, Node, or browser process. <!-- impl: crates/zed/src/comfy_cli.rs#NativeExecutionPlan -->",
+        "`zed comfy` is a focused adapter over these owners, not a second runtime, queue, asset index, persistence layer, capability model, or transaction service. Its `NativeExecutionPlan` sends discovery, redacted environment presence, and selected native-profile reporting through side-effect-free local projections; help is generated from the checked catalogs; and supported automation uses `NativeHeadlessService` plus `NativeRuntimeApiHost`. The CLI never exposes environment values and never applies source engine configuration. A catalog-native path whose canonical service belongs to a later executable task returns a fail-closed response naming that exact task; it may not fall through to an unowned unavailable facade, silently ignore a behavior-changing parameter, or map to an unrelated endpoint. The headless adapter therefore represents only native, migration, and task-owned deferred mappings/results; no public generic unavailable mapping or CLI operation is constructable. Source architecture conflicts and source-deferred network/account operations retain explicit migration/defer dispositions, and no disposition may launch a Python, ComfyUI, Node, or browser process. <!-- impl: crates/zed/src/sim_cli.rs#NativeExecutionPlan -->",
         "",
         "## Persistence, failure, and recovery",
         "",
@@ -21367,7 +21384,7 @@ def write_design(criteria: dict[int, list[str]]) -> None:
         rendered_body = normalize_generated_spec_text(
             (body if appendix is None else f"{body}\n\n{appendix}").replace(
                 "Task 127",
-                "the future `.agents/local/corex-enablement/` ABI-foundation task",
+                "the future `.agents/specs/comfy-corex-enablement/` ABI-foundation task",
             )
         )
         lines.extend([f"### D{number}: {title}", "", rendered_body, ""])
@@ -21408,7 +21425,7 @@ def write_design(criteria: dict[int, list[str]]) -> None:
         "| Intel / `xpu` | `sim_backend_xpu`; checked Level Zero and oneDNN C declarations; runtime symbol loading | Level Zero 1.11 / oneDNN 3.5; Linux and Windows x86_64 | `SIM_XPU_ROOT`, `ONEAPI_ROOT`, signed roots, system loader; approved oneDNN payload/notices |",
         "| Huawei / `npu` | `sim_backend_npu`; checked AscendCL C declarations; runtime symbol loading | CANN 8.0.RC3; Linux x86_64/aarch64 | `SIM_ASCEND_ROOT`, `ASCEND_HOME_PATH`, signed roots; no runtime redistribution without license approval |",
         "| Cambricon / `mlu` | `sim_backend_mlu`; checked CNRT/CNNL C declarations; runtime symbol loading | Neuware 1.20 ABI profile; Linux x86_64/aarch64 | `SIM_MLU_ROOT`, `NEUWARE_HOME`, signed roots; no runtime redistribution without license approval |",
-        "| Iluvatar / `corex` | `sim_backend_corex`; compiled zero-symbol provenance/structural adapter only | Linux x86_64; canonical typed `Unbound` on every host | No runtime loading, IXRT/IXBLAS declarations, or availability claim in this pack; proprietary enablement is owned by `.agents/local/corex-enablement/` |",
+        "| Iluvatar / `corex` | `sim_backend_corex`; compiled zero-symbol provenance/structural adapter only | Linux x86_64; canonical typed `Unbound` on every host | No runtime loading, IXRT/IXBLAS declarations, or availability claim in this pack; proprietary enablement is owned by `.agents/specs/comfy-corex-enablement/` |",
         "",
         "The serialized dependency task must pass `cargo metadata --locked` and all feature-stub checks without changing Cargo.lock; all later tasks read its dependency ledger. Each backend foundation checks the proposed floor against an authorized SDK/header digest and writes required symbol/signature/struct-layout data to `catalogs/native-backend-abi/<feature>.json`. An unverifiable floor leaves the conditional feature unavailable and blocked. Unsafe code is confined to its adapter crate and requires unsafe/FFI review, license record, and package signature.",
         "",
@@ -21664,7 +21681,11 @@ def task_validation_commands(item: dict[str, object]) -> str:
             "cargo test --locked -p sim_runtime --lib general_video_demux_decode",
             "cargo test --locked -p sim_media --lib general_video_demux_decode",
             "cargo test --locked -p sim_test_support --test video_general_demux_decode",
-            "env COMFY_CERTIFIED_FFMPEG_7_1_PACKAGE_ROOT=/path/to/certified-package cargo test --locked -p sim_test_support --features hardware-certification --test video_general_demux_decode certified_ffmpeg_7_1_goldens_match -- --ignored --exact --nocapture",
+            "cargo test --locked -p sim_test_support --features hardware-certification --test video_general_demux_decode -- --ignored --list "
+            "| grep -Fx 'certified_ffmpeg_7_1_goldens_match: test' "
+            "&& env COMFY_CERTIFIED_FFMPEG_7_1_PACKAGE_ROOT=/path/to/certified-package "
+            "cargo test --locked -p sim_test_support --features hardware-certification --test video_general_demux_decode "
+            "certified_ffmpeg_7_1_goldens_match -- --ignored --exact --nocapture",
             "cargo test --locked -p sim_test_support --test ownership_consolidation val_ownership_task563_video_demux_decode_001 -- --exact",
             "cargo check --locked -p sim_runtime -p sim_media -p sim_test_support",
             "cargo test --locked -p sim_runtime --all-targets",
@@ -21698,7 +21719,7 @@ def task_validation_commands(item: dict[str, object]) -> str:
         commands = [
             "cargo fmt --all -- --check",
             "env PYTHONDONTWRITEBYTECODE=1 python3 crates/sim_test_support/parity/test_regenerate_native_planning.py -v",
-            "cargo check --locked -p extension_host -p zed -p sim_api -p sim_test_support",
+            "cargo check --locked -p extension_host -p zed -p sim_api -p sim_test_support --features zed/sim",
             "cargo test --locked -p extension_host component_inventory_candidate -- --nocapture",
             "cargo test --locked -p extension_host --all-targets",
             "cargo test --locked -p sim_test_support --test provider_worker_stream_bridge -- --list",
@@ -21769,7 +21790,7 @@ def task_validation_commands(item: dict[str, object]) -> str:
             "CARGO_INCREMENTAL=0 cargo test --locked -p sim_model --test restricted_pickle_allowlist val_model_format_001 -- --exact",
             "CARGO_INCREMENTAL=0 cargo test --locked -p sim_model --test latent_formats val_latent_001_all_formats_emit_complete_artifact -- --exact",
             "CARGO_INCREMENTAL=0 cargo test --locked -p sim_sampler --test sampling_foundation val_sampling_foundation_001 -- --exact",
-            "CARGO_INCREMENTAL=0 cargo test --locked -p sim_model --test model_families every_generated_model_family_fixture_executes_the_canonical_harness -- --exact",
+            "CARGO_INCREMENTAL=0 cargo test --locked -p sim_model --test model_families val_model_family_001_every_generated_model_family_fixture_executes_the_canonical_harness -- --exact",
             "CARGO_INCREMENTAL=0 cargo test --locked -p sim_test_support --test cancellation_ownership val_cancel_001_canonical_cancellation_ownership -- --exact",
             "CARGO_INCREMENTAL=0 cargo test --locked -p sim_test_support --test ownership_consolidation val_ownership_001 -- --exact",
             "CARGO_INCREMENTAL=0 cargo test --locked -p sim_test_support --test ownership_consolidation val_ownership_001 -- --exact",
@@ -21966,23 +21987,21 @@ def task_validation_commands(item: dict[str, object]) -> str:
             "python3 crates/sim_test_support/parity/regenerate_all.py --check-twice",
         ]
     elif identifier.startswith("comfy-parity-native-model-family-"):
-        family_sources = [
+        family_tests = [
             Path(str(path)).stem
             for path in item["writes"]
-            if str(path).startswith("crates/sim_model/src/families/")
+            if str(path).startswith("crates/sim_model/tests/families/")
             and str(path).endswith(".rs")
         ]
-        if len(family_sources) != 1:
+        if len(family_tests) != 1:
             raise ValueError(
-                f"model-family task {identifier} must own one family source module"
+                f"model-family task {identifier} must own one family test module"
             )
-        generated_family_module = {
-            "pixartalpha_comfy_model_0110": "pixart_alpha_comfy_model_0110",
-        }.get(family_sources[0], family_sources[0])
+        (family_test,) = family_tests
         commands = [
             "cargo fmt --all -- --check",
             "cargo check --locked -p sim_model -p sim_test_support",
-            f"CARGO_INCREMENTAL=0 cargo test --locked -p sim_model --test model_families generated_{generated_family_module}",
+            f"CARGO_INCREMENTAL=0 cargo test --locked -p sim_model --test model_families generated_{family_test}",
             "CARGO_INCREMENTAL=0 cargo test --locked -p sim_worker --test memory_conformance val_memory_001",
             "CARGO_INCREMENTAL=0 cargo test --locked -p sim_test_support --test ownership_consolidation val_ownership_001",
             "CARGO_INCREMENTAL=0 cargo test --locked -p sim_model --all-targets",
@@ -22169,7 +22188,7 @@ def task_validation_commands(item: dict[str, object]) -> str:
             "CARGO_INCREMENTAL=0 cargo test --locked -p sim_test_support --test autograd_breadth",
             "CARGO_INCREMENTAL=0 cargo test --locked -p sim_tensor val_rng_001",
             "CARGO_INCREMENTAL=0 cargo test --locked -p sim_tensor --all-features val_device_001",
-            "CARGO_INCREMENTAL=0 cargo test --locked -p sim_model --test model_families every_generated_model_family_fixture_executes_the_canonical_harness -- --exact",
+            "CARGO_INCREMENTAL=0 cargo test --locked -p sim_model --test model_families val_model_family_001_every_generated_model_family_fixture_executes_the_canonical_harness -- --exact",
             "CARGO_INCREMENTAL=0 cargo test --locked -p sim_model --test latent_formats val_latent_001_all_formats_emit_complete_artifact -- --exact",
             "CARGO_INCREMENTAL=0 cargo test --locked -p sim_model --lib patch_graph::tests::val_patch_001_catalog_manifest_is_exact_digest_bound_and_executable -- --exact",
             "CARGO_INCREMENTAL=0 cargo test --locked -p sim_model --test patch_adapters val_patch_adapter_001_exact_catalog_manifest_and_artifact_are_current -- --exact",
@@ -22977,13 +22996,19 @@ def task_validation_commands(item: dict[str, object]) -> str:
             feature = cargo_features.get(package)
             feature_argument = f" --features {feature}" if feature else ""
             commands.append(f"cargo check{locked} -p {package}{feature_argument}")
-            test_support = " --features test-support" if package in {"zed", "sim_ui"} and not feature else ""
-            commands.append(f"cargo test{locked} -p {package}{feature_argument}{test_support} --all-targets")
+            test_feature = feature or {"sim_ui": "test-support", "zed": "sim-test-support"}.get(package)
+            test_argument = f" --features {test_feature}" if test_feature else ""
+            commands.append(f"cargo test{locked} -p {package}{test_argument} --all-targets")
             commands.append(f"./script/clippy -p {package}{feature_argument}")
     elif packages:
-        commands = [f"cargo check{locked} -p {' -p '.join(packages)}"]
+        # The baseline repair also validates the ordinary Sim-free Zed build.
+        sim_enabled = identifier != "comfy-parity-zed-all-target-baseline-assertion-correction"
+        zed_feature = "sim-test-support" if sim_enabled else "test-support"
+        check_features = " --features zed/sim" if sim_enabled and "zed" in packages else ""
+        commands = [f"cargo check{locked} -p {' -p '.join(packages)}{check_features}"]
         for package in packages:
-            features = " --features test-support" if package in {"zed", "sim_ui"} else ""
+            feature = {"sim_ui": "test-support", "zed": zed_feature}.get(package)
+            features = f" --features {feature}" if feature else ""
             commands.append(f"cargo test{locked} -p {package}{features} --all-targets")
         commands.append(f"./script/clippy -p {' -p '.join(packages)}")
     else:
@@ -23194,7 +23219,7 @@ def task_validation_commands(item: dict[str, object]) -> str:
             "PYTHONDONTWRITEBYTECODE=1 python3 crates/sim_test_support/fixtures/models/conditioning-auxiliary-resource-foundation/generate_oracle.py --check",
             "cargo test --locked -p sim_nodes native_model_resource_service -- --nocapture",
             "cargo test --locked -p sim_runtime native_model_resource_service -- --nocapture",
-            "cargo test --locked -p sim_test_support --test native_node_family_e2e native_model_resource_service_loads_style_photomaker_and_gligen -- --exact --nocapture",
+            "cargo test --locked -p sim_test_support --test native_node_family_e2e native_model_resource_service_recipe_matrix -- --exact --nocapture",
             "cargo test --locked -p sim_test_support --test native_worker_resilience val_recovery_005 -- --exact --nocapture",
             "cargo test --locked -p sim_test_support --test ownership_consolidation val_ownership_task400_native_model_resource_service_001 -- --exact --nocapture",
             "cargo test --locked -p sim_test_support --test ownership_consolidation val_ownership_001 -- --exact --nocapture",
@@ -23262,7 +23287,7 @@ def task_validation_commands(item: dict[str, object]) -> str:
     if identifier == "comfy-parity-native-video-codec-package-bootstrap-foundation":
         commands.extend([
             "cargo fmt --all -- --check",
-            "cargo run --locked -p sim_test_support --bin generate_video_codec_package_bootstrap_fixture -- --check",
+            "cargo test --locked -p sim_test_support --test video_codec_package_bootstrap signed_general_video_package_certifies_and_relocates_stably -- --exact",
             "cargo test --locked -p sim_model artifact_root_cancellable_private_capture -- --nocapture",
             "cargo test --locked -p sim_runtime native_ffi_elf::tests::elf_inspection_rejects_invalid_elf64_header_contract --lib -- --exact --nocapture",
             "cargo test --locked -p sim_runtime general_video_codec_package_bootstrap --lib -- --nocapture",
@@ -23302,10 +23327,10 @@ def task_validation_commands(item: dict[str, object]) -> str:
             "cargo test --locked -p sim_runtime native_provider_worker_bridge_attachment -- --nocapture",
             "cargo test --locked -p sim_plugin_host private_worker_provider_bridge_attachment -- --nocapture",
             "cargo test --locked -p sim_ui --features test-support native_provider_worker_bridge_registration -- --nocapture",
-            "cargo test --locked -p zed --features test-support provider_worker_bridge_bootstrap -- --nocapture",
+            "cargo test --locked -p zed --features sim-test-support provider_worker_bridge_bootstrap -- --nocapture",
             "cargo test --locked -p sim_test_support --test ownership_consolidation val_ownership_task412_provider_runtime_stream_progress_001 -- --exact --nocapture",
-            "cargo check --locked -p sim_runtime -p sim_plugin_host -p sim_ui -p zed",
-            "cargo test --locked -p sim_runtime -p sim_plugin_host -p sim_ui -p zed --all-targets",
+            "cargo check --locked -p sim_runtime -p sim_plugin_host -p sim_ui -p zed --features zed/sim",
+            "cargo test --locked -p sim_runtime -p sim_plugin_host -p sim_ui -p zed --features zed/sim-test-support --all-targets",
             "./script/clippy -p sim_runtime -p sim_plugin_host -p sim_ui -p zed",
             "PYTHONDONTWRITEBYTECODE=1 python3 crates/sim_test_support/parity/test_regenerate_native_planning.py",
             "python3 crates/sim_test_support/parity/regenerate_all.py --check-twice",
@@ -23452,21 +23477,22 @@ def task_validation_commands(item: dict[str, object]) -> str:
     if identifier == "comfy-parity-opt-in-product-build-boundary":
         commands = [
             "cargo fmt --all -- --check",
+            "cargo check --locked -p zed",
             "cargo check --locked -p zed --no-default-features",
             "cargo test --locked -p zed --no-default-features",
             "cargo check --locked -p zed --features sim",
-            "cargo test --locked -p zed --features sim,sim-test-support sim_build_boundary -- --nocapture",
+            "cargo test --locked -p zed --features sim-test-support sim_build_boundary -- --nocapture",
             "./script/clippy -p zed -p extension_host",
             "PYTHONDONTWRITEBYTECODE=1 python3 crates/sim_test_support/parity/validate_backend_dependencies.py",
             "cargo test --locked -p sim_test_support --test native_release_boundary val_native_boundary_001_packaged_release -- --exact --nocapture",
             "cargo test --locked -p sim_test_support --test ownership_consolidation val_ownership_001 -- --exact --nocapture",
-            "./script/check-comfy-feature-boundary",
+            "./script/check-sim-feature-boundary",
             "./script/bundle-mac --dry-run",
-            "./script/bundle-mac --comfy --dry-run",
+            "./script/bundle-mac --sim --dry-run",
             "./script/bundle-linux --dry-run",
-            "./script/bundle-linux --comfy --dry-run",
+            "./script/bundle-linux --sim --dry-run",
             "pwsh -File script/bundle-windows.ps1 -DryRun",
-            "pwsh -File script/bundle-windows.ps1 -Comfy -DryRun",
+            "pwsh -File script/bundle-windows.ps1 -Sim -DryRun",
             "PYTHONDONTWRITEBYTECODE=1 python3 crates/sim_test_support/parity/test_regenerate_native_planning.py",
             "python3 crates/sim_test_support/parity/regenerate_all.py --check-twice",
             "python3 .agents/skills/coding/scripts/validate_spec.py crates/sim_test_support/parity --require-complete",
@@ -24161,7 +24187,7 @@ def task_validation_commands(item: dict[str, object]) -> str:
             "python3 crates/sim_test_support/fixtures/providers/beeble/verify_source_alpha_video.py",
             "python3 crates/sim_test_support/fixtures/video/codec-component-audio-plan/verify_source_audio_plan.py",
             "cargo test --locked -p sim_test_support --test provider_component_conformance beeble_alpha",
-            "cargo test --locked -p sim_sampler -p sim_nodes -p sim_test_support --test provider_component_conformance beeble_alpha::beeble_video_frame_limit_applies_without_custom_alpha -- --exact",
+            "cargo test --locked -p sim_test_support --test provider_component_conformance beeble_alpha::beeble_video_frame_limit_applies_without_custom_alpha -- --exact",
             "cargo test --locked -p sim_worker --lib plugin_runtime",
             "cargo test --locked -p sim_runtime --lib native_video_codec_",
             "./script/clippy -p sim_runtime -p sim_media --locked",
@@ -24238,7 +24264,7 @@ def existing_task_annotations() -> dict[str, dict[str, str | bool]]:
             )
         evidence = evidence.replace(
             "Task 127",
-            "the future `.agents/local/corex-enablement/` ABI-foundation task",
+            "the future `.agents/specs/comfy-corex-enablement/` ABI-foundation task",
         )
         if (
             identifier_match.group(1)
@@ -24740,7 +24766,7 @@ def write_tasks(tasks: list[dict[str, object]], criteria: dict[int, list[str]]) 
         "",
         "Repository validation uses `./script/clippy`, never `cargo clippy`. Task-specific tests supplement, not replace, the strict spec and closure gates.",
         "",
-        "CPU and Apple Metal are the certified baseline backends. Signed CPU attestation creation/refresh and live observations for optional accelerators are external release-certification gates, not executable task checkboxes. CoreX implementation beyond the compiled fail-closed typed-Unbound structural adapter is owned by `.agents/local/corex-enablement/`.",
+        "CPU and Apple Metal are the certified baseline backends. Signed CPU attestation creation/refresh and live observations for optional accelerators are external release-certification gates, not executable task checkboxes. CoreX implementation beyond the compiled fail-closed typed-Unbound structural adapter is owned by `.agents/specs/comfy-corex-enablement/`.",
         "",
         "Evidence retained beneath an unchecked task is historical pre-reopen evidence only. It does not satisfy completion after a normative design, ownership, implementation, or validation change; the task must receive fresh post-change evidence before its checkbox may be restored.",
         "",
@@ -24814,10 +24840,17 @@ def write_tasks(tasks: list[dict[str, object]], criteria: dict[int, list[str]]) 
 def validation_runner(identifier: str) -> str:
     if identifier == "VAL-CATALOG-001":
         return "python3 crates/sim_test_support/parity/regenerate_all.py --check-twice"
+    if identifier == "VAL-COMFY-BUILD-001":
+        return "; ".join([
+            "./script/check-sim-feature-boundary",
+            "cargo check --locked -p zed",
+            "cargo check --locked -p zed --features sim",
+            "cargo test --locked -p zed --features sim-test-support sim_build_boundary",
+        ])
     if identifier == "VAL-DOCS-001":
         return "python3 crates/sim_test_support/parity/generate_documentation_catalogs.py"
     if identifier == "VAL-CLI-001":
-        return "cargo test -p zed --features test-support sim_cli_contract"
+        return "cargo test -p zed --features sim-test-support sim_cli_contract"
     if identifier == "VAL-FOUNDATION-001":
         return "cargo test -p sim_test_support val_foundation_001"
     if identifier == "VAL-PROTOCOL-001":
@@ -24835,7 +24868,7 @@ def validation_runner(identifier: str) -> str:
     if identifier == "VAL-MODEL-REGISTRY-001":
         return "cargo test -p sim_model val_model_registry_001"
     if identifier == "VAL-GPUI-013":
-        return "cargo test -p zed --features test-support val_gpui_013"
+        return "cargo test -p zed --features sim-test-support val_gpui_013"
     if identifier.startswith("VAL-GPUI-") or identifier == "VAL-DESKTOP-001":
         return f"cargo test -p sim_ui --features test-support {identifier.casefold().replace('-', '_')}"
     if identifier in {"VAL-HTTP-001", "VAL-WS-001", "VAL-NATIVE-API-001", "VAL-RECOVERY-004"}:
@@ -24891,7 +24924,7 @@ def validation_runner(identifier: str) -> str:
     if identifier == "VAL-WORKER-PLUGIN-001":
         return "CARGO_INCREMENTAL=0 cargo test -p sim_test_support --test plugin_e2e val_worker_plugin_001 -- --nocapture"
     if identifier == "VAL-MEDIA-001":
-        return "cargo test -p sim_media val_media_001"
+        return "python3 crates/sim_test_support/parity/validate_media.py"
     if identifier == "VAL-METADATA-001":
         return "cargo test -p sim_media val_metadata_001"
     if identifier == "VAL-RECOVERY-002":
@@ -24941,16 +24974,44 @@ def write_validation() -> None:
         "",
         "## Certification scope and external release gates",
         "",
-        "Implementation completion requires deterministic CPU conformance, strict verification of any supplied CPU attestation, the retained signed Apple Metal baseline evidence, and fail-closed unavailable-path validation for every compiled optional adapter. Creating or refreshing the signed CPU attestation requires the approved external PKCS#8 key and is not an implementation task. Live certification for ROCm, DirectML, XPU, NPU, MLU, CUDA, and multi-device modes remains an external release gate that may be claimed only on the exact hardware and driver environment. CoreX ABI, semantic, production-integration, signing, and hardware work is transferred to `.agents/local/corex-enablement/`; this pack validates only its compiled zero-symbol structural adapter and canonical typed `Unbound` state. An absent gate is never represented as a pass and does not weaken production fail-closed behavior.",
+        "Implementation completion requires deterministic CPU conformance, strict verification of any supplied CPU attestation, the retained signed Apple Metal baseline evidence, and fail-closed unavailable-path validation for every compiled optional adapter. Creating or refreshing the signed CPU attestation requires the approved external PKCS#8 key and is not an implementation task. Live certification for ROCm, DirectML, XPU, NPU, MLU, CUDA, and multi-device modes remains an external release gate that may be claimed only on the exact hardware and driver environment. CoreX ABI, semantic, production-integration, signing, and hardware work is transferred to `.agents/specs/comfy-corex-enablement/`; this pack validates only its compiled zero-symbol structural adapter and canonical typed `Unbound` state. An absent gate is never represented as a pass and does not weaken production fail-closed behavior.",
         "",
         "## Scenarios",
         "",
     ]
+    sim_artifact_ids = {
+        "VAL-DEVICE-001",
+        "VAL-DOMAIN-001",
+        "VAL-DOMAIN-002",
+        "VAL-DOMAIN-004",
+        "VAL-DOMAIN-008",
+        "VAL-HTTP-001",
+        "VAL-METADATA-001",
+        "VAL-MODEL-DETECTION-001",
+        "VAL-MODEL-FAMILY-001",
+        "VAL-MODEL-FAMILY-FOUNDATION-001",
+        "VAL-MODEL-FORMAT-001",
+        "VAL-MODEL-REGISTRY-001",
+        "VAL-NATIVE-API-001",
+        "VAL-NODE-001",
+        "VAL-NODE-002",
+        "VAL-NODE-REGISTRY-001",
+        "VAL-NUMERIC-FORMATS-001",
+        "VAL-PLUGIN-001",
+        "VAL-RECOVERY-002",
+        "VAL-RECOVERY-004",
+        "VAL-RNG-001",
+        "VAL-RUNTIME-PERSISTENCE-001",
+        "VAL-RUNTIME-SETTINGS-001",
+        "VAL-RUNTIME-TRUST-001",
+        "VAL-WS-001",
+    }
     for identifier, (title, layer, fixture, procedure) in VALIDATIONS.items():
-        pass_artifact = f"exit status 0 plus `target/comfy-parity/{identifier.casefold()}.json` containing fixture digests, environment/backend identity, per-case results, and no unexplained skipped row."
+        directory = "sim-parity" if identifier in sim_artifact_ids else "comfy-parity"
+        pass_artifact = f"exit status 0 plus `target/{directory}/{identifier.casefold()}.json` containing fixture digests, environment/backend identity, per-case results, and no unexplained skipped row."
         if identifier in {"VAL-CLIP-001", "VAL-PATCH-001", "VAL-VAE-001", "VAL-CONTROLNET-001", "VAL-CONDITIONING-001"}:
             pass_artifact = (
-                f"exit status 0 plus `target/comfy-parity/{identifier.casefold()}.json` "
+                f"exit status 0 plus `target/{directory}/{identifier.casefold()}.json` "
                 "using schema version 1 with validation and environment identity, truthful "
                 "partial or passed overall status, aggregate summary, current sole-producer "
                 "path and SHA-256, current per-task implementation paths and SHA-256 values, "
@@ -24959,6 +25020,24 @@ def write_validation() -> None:
                 "Every claimed task result has zero failures and skips; partial artifacts claim "
                 "only their exact passed rows."
             )
+        if identifier == "VAL-CLIP-001":
+            pass_artifact = pass_artifact.replace(
+                "and unique exact contract records",
+                "a current test-source path and SHA-256 for every task result, "
+                "and unique exact contract records",
+            )
+        if identifier == "VAL-VAE-001":
+            pass_artifact += (
+                " Each published execution result requires a runtime case. The optional "
+                "`catalog_checks` field carries source and fixture observations for outstanding tasks."
+            )
+        if identifier == "VAL-COMFY-BUILD-001":
+            pass_artifact = (
+                "exit status 0 from both build profiles and the focused Sim defaults test, "
+                "plus `target/sim-feature-boundary/feature-boundary.json` for dependency and "
+                "package-plan evidence. Windows runtime and live accelerator evidence require "
+                "their native hosts."
+            )
         if identifier == "VAL-CATALOG-001":
             pass_artifact = (
                 "exit status 0 from the exact runner after the source-snapshot manifest "
@@ -24966,8 +25045,19 @@ def write_validation() -> None:
                 "The checked-in generated outputs and command result are the evidence; this "
                 "command-only gate emits no separate target JSON artifact."
             )
+        if identifier == "VAL-MEDIA-001":
+            pass_artifact = (
+                "`target/comfy-parity/val-media-001.json` (under `CARGO_TARGET_DIR` when set) "
+                "contains the native environment, fixture digests, scoped suite counts, and exact required cases. "
+                "An empty, failed, or skipped required suite fails the runner. "
+                "A successful run emits `partial` evidence for the executed suites. "
+                "Full acceptance still requires source-linked coverage of the complete media catalog, "
+                "visual verification of the application output and previews, and target release codec receipts."
+            )
         if identifier == "VAL-DEVICE-001":
             pass_artifact += " The Apple Metal baseline retains its signed artifact under `catalogs/native-device-certification/`; a supplied CPU artifact must verify cryptographically but may remain explicitly stale as an external release gate; optional accelerator artifacts are accepted only as external target-lab evidence."
+        if identifier == "VAL-RECOVERY-005":
+            pass_artifact += " The output-committer subset writes its separate record under `target/sim-parity/val-recovery-005.json`."
         if identifier == "VAL-MODEL-FAMILY-ROW-001":
             pass_artifact = "exit status 0 plus one deterministic artifact per executed fixture under `target/comfy-parity/val-model-family-row-001/`, each containing exact source/fixture/provenance digests, environment/backend identity, per-case results, and zero failures or skips."
         if identifier == "VAL-NODE-002":
@@ -25201,7 +25291,7 @@ def write_mapping(
         },
         "scope_transfers": {
             "corex_enablement": {
-                "destination_spec": ".agents/local/corex-enablement",
+                "destination_spec": ".agents/specs/comfy-corex-enablement",
                 "moved_task_ids": sorted(MOVED_COREX_ENABLEMENT_TASK_IDS),
                 "retained_task_id": "comfy-parity-corex-provenance-blocked-structural-foundation",
                 "retained_state": "compiled zero-symbol adapter; canonical typed Unbound; no runtime loader or certificate projection",

@@ -2,11 +2,12 @@ use gpui::{
     AnyElement, App, FocusHandle, IntoElement, MouseButton, Pixels, Point, Role, ScrollStrategy,
     Task, UniformListScrollHandle, Window, actions, div, px, uniform_list,
 };
+use itertools::Itertools as _;
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
 };
-use ui::{Disclosure, Icon, IconName, IconSize, prelude::*};
+use ui::{Disclosure, Icon, IconName, IconSize, Tooltip, prelude::*};
 
 actions!(
     language_tool_tree,
@@ -96,6 +97,7 @@ pub struct LanguageToolRow {
 
 pub enum LanguageToolTreeScrollHandle {
     Uniform(UniformListScrollHandle),
+    Compact(UniformListScrollHandle),
     Wrapped(gpui::ListState),
 }
 
@@ -105,20 +107,101 @@ impl From<UniformListScrollHandle> for LanguageToolTreeScrollHandle {
     }
 }
 
+fn inline_row_text(row: &LanguageToolRow, cx: &App) -> impl IntoElement {
+    h_flex()
+        .flex_1()
+        .min_w_0()
+        .gap_1()
+        .child(
+            div()
+                .max_w_full()
+                .flex_shrink_0()
+                .truncate()
+                .line_clamp(1)
+                .child(row.label.clone()),
+        )
+        .when_some(row.secondary_label.clone(), |text, secondary| {
+            let preview = if secondary.contains(['\n', '\r']) {
+                secondary.split_whitespace().join(" ")
+            } else {
+                secondary.clone()
+            };
+            text.child(
+                div()
+                    .id("language-tool-row-detail")
+                    .debug_selector(|| format!("{}:detail", row.id.0))
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(cx.theme().colors().text_muted)
+                    .tooltip(Tooltip::text(secondary))
+                    .child(preview),
+            )
+        })
+}
+
+type RenderRowEnd = Box<dyn Fn(&LanguageToolRow) -> Option<AnyElement>>;
+type PreserveLabelEnd = Box<dyn Fn(&LanguageToolRow) -> bool>;
+
+#[derive(Default)]
+pub struct LanguageToolTreeOptions {
+    status_message: Option<String>,
+    row_end: Option<RenderRowEnd>,
+    indent_limit: Option<Pixels>,
+    preserve_label_end: Option<PreserveLabelEnd>,
+}
+
+impl LanguageToolTreeOptions {
+    pub fn with_row_end(
+        indent_limit: impl Into<Option<Pixels>>,
+        render: impl Fn(&LanguageToolRow) -> Option<AnyElement> + 'static,
+    ) -> Self {
+        Self {
+            row_end: Some(Box::new(render)),
+            indent_limit: indent_limit.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn preserve_compact_label_end(
+        mut self,
+        preserve: impl Fn(&LanguageToolRow) -> bool + 'static,
+    ) -> Self {
+        self.preserve_label_end = Some(Box::new(preserve));
+        self
+    }
+}
+
+impl From<Option<String>> for LanguageToolTreeOptions {
+    fn from(status_message: Option<String>) -> Self {
+        Self {
+            status_message,
+            ..Self::default()
+        }
+    }
+}
+
 pub fn language_tool_tree(
     rows: Arc<Vec<VisibleLanguageToolRow>>,
     selected: Option<LanguageToolNodeId>,
-    status_message: Option<String>,
+    options: impl Into<LanguageToolTreeOptions>,
     scroll_handle: impl Into<LanguageToolTreeScrollHandle>,
     on_click: impl Fn(LanguageToolNodeId, usize, &mut Window, &mut App) + 'static,
     on_toggle: impl Fn(LanguageToolNodeId, &mut Window, &mut App) + 'static,
     on_context_menu: impl Fn(LanguageToolNodeId, Point<Pixels>, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    let LanguageToolTreeOptions {
+        status_message,
+        row_end,
+        indent_limit,
+        preserve_label_end,
+    } = options.into();
     let on_click = Arc::new(on_click);
     let on_toggle = Arc::new(on_toggle);
     let on_context_menu = Arc::new(on_context_menu);
     let handle = scroll_handle.into();
     let wrapped = matches!(handle, LanguageToolTreeScrollHandle::Wrapped(_));
+    let compact = matches!(handle, LanguageToolTreeScrollHandle::Compact(_));
     let render_row = Arc::new(move |row: &VisibleLanguageToolRow, cx: &mut App| {
         let click_id = row.id.clone();
         let toggle_id = row.id.clone();
@@ -127,7 +210,22 @@ pub fn language_tool_tree(
         let on_toggle = on_toggle.clone();
         let on_context_menu = on_context_menu.clone();
         let is_selected = selected.as_ref() == Some(&row.id);
-        let text = if wrapped {
+        let indent = px((row.level.saturating_sub(1) * 16) as f32);
+        let indent = indent_limit.map_or(indent, |limit| indent.min(limit));
+        let text = if compact {
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .when(
+                    preserve_label_end
+                        .as_ref()
+                        .is_some_and(|preserve| preserve(row)),
+                    |text| text.text_ellipsis_start(),
+                )
+                .child(row.label.clone())
+                .into_any_element()
+        } else if wrapped {
             v_flex()
                 .flex_1()
                 .min_w_0()
@@ -142,20 +240,25 @@ pub fn language_tool_tree(
                 })
                 .into_any_element()
         } else {
-            h_flex()
-                .gap_1()
-                .child(row.label.clone())
-                .when_some(row.secondary_label.clone(), |text, secondary| {
-                    text.child(
-                        div()
-                            .text_color(cx.theme().colors().text_muted)
-                            .child(secondary),
-                    )
-                })
-                .into_any_element()
+            inline_row_text(row, cx).into_any_element()
         };
+        let disclosure = h_flex().w_7().flex_shrink_0().justify_center();
+        let disclosure = disclosure.when(row.is_branch, |slot| {
+            slot.child(
+                Disclosure::new(
+                    format!("language-tool-disclosure:{}", row.id.0),
+                    row.is_expanded,
+                )
+                .shape(ui::IconButtonShape::Square)
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_toggle(toggle_id.clone(), window, cx);
+                }),
+            )
+        });
         div()
             .id(row.id.0.clone())
+            .debug_selector(|| row.id.0.clone())
             .role(Role::TreeItem)
             .aria_label(row.accessibility_label.clone())
             .aria_level(row.level)
@@ -163,36 +266,32 @@ pub fn language_tool_tree(
             .when(row.is_branch, |element| {
                 element.aria_expanded(row.is_expanded)
             })
-            .pl(px((row.level.saturating_sub(1) * 16) as f32))
+            .pl(indent)
             .flex()
             .gap_1()
             .w_full()
             .min_w_0()
             .cursor_pointer()
             .when(wrapped, |row| row.min_h_7().py_2().items_start())
-            .when(!wrapped, |row| row.h_7().items_center())
+            .when(!wrapped && !compact, |row| row.h_7().items_center())
+            .when(compact, |element| {
+                element
+                    .h_6()
+                    .items_center()
+                    .text_ui_sm(cx)
+                    .tooltip(Tooltip::text(row.accessibility_label.clone()))
+            })
             .when(is_selected, |element| {
                 element
                     .aria_active_descendant()
                     .bg(cx.theme().colors().element_selected)
             })
-            .child(if row.is_branch {
-                Disclosure::new(
-                    format!("language-tool-disclosure:{}", row.id.0),
-                    row.is_expanded,
-                )
-                .on_click(move |_, window, cx| {
-                    cx.stop_propagation();
-                    on_toggle(toggle_id.clone(), window, cx);
-                })
-                .into_any_element()
-            } else {
-                div().w_4().flex_shrink_0().into_any_element()
-            })
+            .child(disclosure)
             .when_some(row.icon, |element, icon| {
                 element.child(Icon::new(icon).size(IconSize::Small))
             })
             .child(text)
+            .children(row_end.as_ref().and_then(|render| render(row)))
             .on_click(move |event, window, cx| {
                 on_click(click_id.clone(), event.click_count(), window, cx)
             })
@@ -202,7 +301,8 @@ pub fn language_tool_tree(
             .into_any_element()
     });
     let tree = match handle {
-        LanguageToolTreeScrollHandle::Uniform(handle) => uniform_list(
+        LanguageToolTreeScrollHandle::Uniform(handle)
+        | LanguageToolTreeScrollHandle::Compact(handle) => uniform_list(
             "language-tool-tree-rows",
             rows.len(),
             move |range, _, cx| {
@@ -243,6 +343,7 @@ pub fn language_tool_tree(
         .child(
             div()
                 .id("language-tool-tree")
+                .debug_selector(|| "language-tool-tree".into())
                 .role(Role::Tree)
                 .flex_1()
                 .min_h_0()
@@ -365,6 +466,10 @@ impl LanguageToolTreeHost {
 
     pub fn selected(&self) -> Option<&LanguageToolNodeId> {
         self.selected.as_ref()
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selected = None;
     }
 
     pub fn expanded(&self) -> &HashSet<LanguageToolNodeId> {
@@ -514,6 +619,36 @@ impl LanguageToolTreeHost {
         if self.visible_indices.contains_key(&id) {
             self.selected = Some(id);
         }
+    }
+
+    pub fn expand_and_select(&mut self, id: LanguageToolNodeId) -> bool {
+        fn find_ancestors(
+            rows: &[LanguageToolNode],
+            id: &LanguageToolNodeId,
+            ancestors: &mut Vec<LanguageToolNodeId>,
+        ) -> bool {
+            for row in rows {
+                if &row.id == id {
+                    return true;
+                }
+                ancestors.push(row.id.clone());
+                if find_ancestors(&row.children, id, ancestors) {
+                    return true;
+                }
+                ancestors.pop();
+            }
+            false
+        }
+
+        if !self.visible_indices.contains_key(&id) {
+            let mut ancestors = Vec::new();
+            if !find_ancestors(&self.snapshot.roots, &id, &mut ancestors) {
+                return false;
+            }
+            self.expand_nodes(ancestors);
+        }
+        self.select(id.clone());
+        self.selected() == Some(&id)
     }
 
     pub fn select_previous(&mut self) {

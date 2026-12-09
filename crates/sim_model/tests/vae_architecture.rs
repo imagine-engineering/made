@@ -17,9 +17,12 @@ use sim_types::CancellationToken;
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
-    fs,
+    fs::{self, OpenOptions},
     path::{Path, PathBuf},
 };
+
+#[path = "support/vae_tiling_ownership.rs"]
+mod vae_tiling_ownership;
 
 const VAE_TILING_TASK: &str = "comfy-parity-vae-multidimensional-tiling";
 const VAE_EXECUTION_TASK: &str = "comfy-parity-vae-execution-foundation";
@@ -39,84 +42,84 @@ const VAE_TILING_CASE_IDS: [&str; 7] = [
 const VAE_TILING_CONTRACTS: [(&str, &str, &str, &str, &str); 12] = [
     (
         "conditioning-vae-tiling-sd-vae-encode-crop-pixels-d00009fc",
-        "projects/comfy/ComfyUI/sim/sd.py",
+        "projects/comfy/ComfyUI/comfy/sd.py",
         "vae_encode_crop_pixels",
         "9c378edbcaab01d00397cc0ef1cab7d37d25fca49c707a87cde451030ac6bf42",
         "5a646c870fff8bb6fbed6843bf1b847606a50ad723de6d78f7d2f951d332f434",
     ),
     (
         "conditioning-vae-tiling-sd-decode-tiled-5f71cd3a",
-        "projects/comfy/ComfyUI/sim/sd.py",
+        "projects/comfy/ComfyUI/comfy/sd.py",
         "decode_tiled_",
         "9c378edbcaab01d00397cc0ef1cab7d37d25fca49c707a87cde451030ac6bf42",
         "e03db6758f6451ad4ae8d6e07668f3e2bca571926c851f4aac8fec182d638cb1",
     ),
     (
         "conditioning-vae-tiling-sd-decode-tiled-1d-c55eeb16",
-        "projects/comfy/ComfyUI/sim/sd.py",
+        "projects/comfy/ComfyUI/comfy/sd.py",
         "decode_tiled_1d",
         "9c378edbcaab01d00397cc0ef1cab7d37d25fca49c707a87cde451030ac6bf42",
         "35ab8b0f9f5a21810c72e6ded4fc46147f7ac087d704a996ed6384c45b217f53",
     ),
     (
         "conditioning-vae-tiling-sd-decode-tiled-3d-b3a56a11",
-        "projects/comfy/ComfyUI/sim/sd.py",
+        "projects/comfy/ComfyUI/comfy/sd.py",
         "decode_tiled_3d",
         "9c378edbcaab01d00397cc0ef1cab7d37d25fca49c707a87cde451030ac6bf42",
         "53a82bb676bcf947460e2165a627533b9e85ee10fe07c5b8daa2081a5f639d26",
     ),
     (
         "conditioning-vae-tiling-sd-encode-tiled-c5f2e678",
-        "projects/comfy/ComfyUI/sim/sd.py",
+        "projects/comfy/ComfyUI/comfy/sd.py",
         "encode_tiled_",
         "9c378edbcaab01d00397cc0ef1cab7d37d25fca49c707a87cde451030ac6bf42",
         "12ac8a9bda28824ba5e20c549b23841fc3574d21e5b40550f4853f9bc97435c7",
     ),
     (
         "conditioning-vae-tiling-sd-encode-tiled-1d-ac90cc2f",
-        "projects/comfy/ComfyUI/sim/sd.py",
+        "projects/comfy/ComfyUI/comfy/sd.py",
         "encode_tiled_1d",
         "9c378edbcaab01d00397cc0ef1cab7d37d25fca49c707a87cde451030ac6bf42",
         "9975165d0ffc6a9b7bd468dd58dbdb9f00d74aa19ec79278bd0f4b634ba67c49",
     ),
     (
         "conditioning-vae-tiling-sd-encode-tiled-3d-c19b8274",
-        "projects/comfy/ComfyUI/sim/sd.py",
+        "projects/comfy/ComfyUI/comfy/sd.py",
         "encode_tiled_3d",
         "9c378edbcaab01d00397cc0ef1cab7d37d25fca49c707a87cde451030ac6bf42",
         "34c73a6e76cc33eee6635dfb8fe7efb188934dce3d1683d35c92f237719ea3c1",
     ),
     (
         "conditioning-vae-tiling-sd-decode-tiled-c68762db",
-        "projects/comfy/ComfyUI/sim/sd.py",
+        "projects/comfy/ComfyUI/comfy/sd.py",
         "decode_tiled",
         "9c378edbcaab01d00397cc0ef1cab7d37d25fca49c707a87cde451030ac6bf42",
         "adfd0ec4c73a37878efcb1713c66fd3afef9647a2a4fddb47c593f38c4bfdd1c",
     ),
     (
         "conditioning-vae-tiling-sd-encode-tiled-31fa96f6",
-        "projects/comfy/ComfyUI/sim/sd.py",
+        "projects/comfy/ComfyUI/comfy/sd.py",
         "encode_tiled",
         "9c378edbcaab01d00397cc0ef1cab7d37d25fca49c707a87cde451030ac6bf42",
         "c3774774c919c193e91c88177db0da0e2ee7caa59cdf0fab9e587a70603ef886",
     ),
     (
         "conditioning-vae-tiling-utils-get-tiled-scale-steps-42e237ba",
-        "projects/comfy/ComfyUI/sim/utils.py",
+        "projects/comfy/ComfyUI/comfy/utils.py",
         "get_tiled_scale_steps",
         "8b8805ca837e20c922a846854156d10e214654f69df96be90969522f9def2bdb",
         "baf721fd6df9b0367214e4f0e7783dddaba23c3a2627b597cf619e6190d08f33",
     ),
     (
         "conditioning-vae-tiling-utils-tiled-scale-multidim-7bf9ab2d",
-        "projects/comfy/ComfyUI/sim/utils.py",
+        "projects/comfy/ComfyUI/comfy/utils.py",
         "tiled_scale_multidim",
         "8b8805ca837e20c922a846854156d10e214654f69df96be90969522f9def2bdb",
         "7c25f6cdfb945974faf66d076d297d6b271eaa13bf7274ccf5439f8c777415a5",
     ),
     (
         "conditioning-vae-tiling-utils-tiled-scale-87bb6712",
-        "projects/comfy/ComfyUI/sim/utils.py",
+        "projects/comfy/ComfyUI/comfy/utils.py",
         "tiled_scale",
         "8b8805ca837e20c922a846854156d10e214654f69df96be90969522f9def2bdb",
         "bdff6f03f769db03a8bcec03f46b585c62676e0314043be3b1e26a50a1672e0e",
@@ -135,77 +138,77 @@ const VAE_IMAGE_CASE_IDS: [&str; 6] = [
 const VAE_IMAGE_CONTRACTS: [(&str, &str, &str, &str, &str); 11] = [
     (
         "conditioning-vae-architecture-sd-autoencodingengine-5bca3e44",
-        "projects/comfy/ComfyUI/sim/sd.py",
+        "projects/comfy/ComfyUI/comfy/sd.py",
         "VAE.__init__.AutoencodingEngine@L509",
         "9c378edbcaab01d00397cc0ef1cab7d37d25fca49c707a87cde451030ac6bf42",
         "ee292ffae46c5b07b350773eb077c86f5c45e5677306a56520087d2a6f51019e",
     ),
     (
-        "conditioning-vae-architecture-sd-sim-taesd-taesd-taesd-d0ccd20f",
-        "projects/comfy/ComfyUI/sim/sd.py",
-        "VAE.__init__.sim.taesd.taesd.TAESD@L517",
+        "conditioning-vae-architecture-sd-comfy-taesd-taesd-taesd-d0ccd20f",
+        "projects/comfy/ComfyUI/comfy/sd.py",
+        "VAE.__init__.comfy.taesd.taesd.TAESD@L517",
         "9c378edbcaab01d00397cc0ef1cab7d37d25fca49c707a87cde451030ac6bf42",
         "f372b326b0f9f23fe7e85ff586ab737e5dbfa1f8379d87e92a162df82cc70319",
     ),
     (
         "conditioning-vae-architecture-sd-stagea-1b767df0",
-        "projects/comfy/ComfyUI/sim/sd.py",
+        "projects/comfy/ComfyUI/comfy/sd.py",
         "VAE.__init__.StageA@L519",
         "9c378edbcaab01d00397cc0ef1cab7d37d25fca49c707a87cde451030ac6bf42",
         "0bc6b6672b343f0d20c0f201c9e7fd9cc6e8d36f60f41b332c689f3fcc06264b",
     ),
     (
         "conditioning-vae-architecture-sd-stagec-coder-94678b59",
-        "projects/comfy/ComfyUI/sim/sd.py",
+        "projects/comfy/ComfyUI/comfy/sd.py",
         "VAE.__init__.StageC_coder@L528",
         "9c378edbcaab01d00397cc0ef1cab7d37d25fca49c707a87cde451030ac6bf42",
         "6cc134881cfbd41ea2444db4b1c2bc5cf3e4ef6dfb731db2dafbe6b157617d0f",
     ),
     (
         "conditioning-vae-architecture-sd-stagec-coder-84281997",
-        "projects/comfy/ComfyUI/sim/sd.py",
+        "projects/comfy/ComfyUI/comfy/sd.py",
         "VAE.__init__.StageC_coder@L536",
         "9c378edbcaab01d00397cc0ef1cab7d37d25fca49c707a87cde451030ac6bf42",
         "6cc134881cfbd41ea2444db4b1c2bc5cf3e4ef6dfb731db2dafbe6b157617d0f",
     ),
     (
         "conditioning-vae-architecture-sd-stagec-coder-4801dafb",
-        "projects/comfy/ComfyUI/sim/sd.py",
+        "projects/comfy/ComfyUI/comfy/sd.py",
         "VAE.__init__.StageC_coder@L543",
         "9c378edbcaab01d00397cc0ef1cab7d37d25fca49c707a87cde451030ac6bf42",
         "6cc134881cfbd41ea2444db4b1c2bc5cf3e4ef6dfb731db2dafbe6b157617d0f",
     ),
     (
         "conditioning-vae-architecture-sd-autoencodingengine-b7150e80",
-        "projects/comfy/ComfyUI/sim/sd.py",
+        "projects/comfy/ComfyUI/comfy/sd.py",
         "VAE.__init__.AutoencodingEngine@L553",
         "9c378edbcaab01d00397cc0ef1cab7d37d25fca49c707a87cde451030ac6bf42",
         "285934d7853d85038ff808e00931088e5884562caef2371a4713329ec9ce726a",
     ),
     (
         "conditioning-vae-architecture-sd-autoencoderkl-69aa0015",
-        "projects/comfy/ComfyUI/sim/sd.py",
+        "projects/comfy/ComfyUI/comfy/sd.py",
         "VAE.__init__.AutoencoderKL@L604",
         "9c378edbcaab01d00397cc0ef1cab7d37d25fca49c707a87cde451030ac6bf42",
         "21406887c6bc9bdbf16927e9cefded6ee7922e74ab77168d3d03367db6a277b7",
     ),
     (
         "conditioning-vae-architecture-sd-autoencodingengine-9f13006f",
-        "projects/comfy/ComfyUI/sim/sd.py",
+        "projects/comfy/ComfyUI/comfy/sd.py",
         "VAE.__init__.AutoencodingEngine@L606",
         "9c378edbcaab01d00397cc0ef1cab7d37d25fca49c707a87cde451030ac6bf42",
         "a3dc5c7ad32dd296e28d928ce899db4f721fed582c5ac3510b4c32a2a81df9fe",
     ),
     (
-        "conditioning-vae-architecture-sd-sim-pixel-space-convert-pixelspaceconversionvae-3ec12255",
-        "projects/comfy/ComfyUI/sim/sd.py",
-        "VAE.__init__.sim.pixel_space_convert.PixelspaceConversionVAE@L800",
+        "conditioning-vae-architecture-sd-comfy-pixel-space-convert-pixelspaceconversionvae-3ec12255",
+        "projects/comfy/ComfyUI/comfy/sd.py",
+        "VAE.__init__.comfy.pixel_space_convert.PixelspaceConversionVAE@L800",
         "9c378edbcaab01d00397cc0ef1cab7d37d25fca49c707a87cde451030ac6bf42",
         "93486c85cabde1276f74faf289fd8fae6d2faad4a6cb13a64cb2ffe095210f9d",
     ),
     (
         "conditioning-vae-architecture-sd-autoencoderkl-61f06f31",
-        "projects/comfy/ComfyUI/sim/sd.py",
+        "projects/comfy/ComfyUI/comfy/sd.py",
         "VAE.__init__.AutoencoderKL@L917",
         "9c378edbcaab01d00397cc0ef1cab7d37d25fca49c707a87cde451030ac6bf42",
         "bcbb41f758eafe25453967016a8532dc4bed7081518abd54372ffcd5bf763efc",
@@ -761,21 +764,7 @@ fn val_vae_001_selector_rows() -> Result<(), Box<dyn Error>> {
         ),
         Err(VaeArchitectureError::NoMatch { unbound_row }) if unbound_row == VAE_UNBOUND_ROW_ID
     ));
-    let converted = registry.select(
-        &probe(
-            &[
-                (
-                    "decoder.up_blocks.0.resnets.0.norm1.weight",
-                    vec![128],
-                    "F32",
-                ),
-                ("decoder.conv_in.weight", vec![128, 4, 3, 3], "F32"),
-            ],
-            BTreeMap::new(),
-        )?,
-        &cancellation,
-    )?;
-    assert!(converted.trace().contains(&VAE_DIFFUSERS_ROW_ID));
+    check_source_loader_configuration_and_conversion(&registry, &cancellation)?;
 
     let workspace = workspace()?;
     let source = fs::read(workspace.join(VAE_SELECTOR_SOURCE_PATH))?;
@@ -794,7 +783,7 @@ fn val_vae_001_selector_rows() -> Result<(), Box<dyn Error>> {
         .filter(|fields| fields.get(8).is_some_and(|task| task == LOADER_TASK))
         .collect::<Vec<_>>();
     assert_eq!(vae_rows.len(), VAE_SELECTOR_ROW_COUNT);
-    let mut contract_evidence = Vec::with_capacity(VAE_SELECTOR_ROW_COUNT);
+    let mut contracts = Vec::with_capacity(VAE_SELECTOR_ROW_COUNT);
     for row in VAE_SELECTOR_CATALOG_ROWS {
         let fields = vae_rows
             .iter()
@@ -835,7 +824,7 @@ fn val_vae_001_selector_rows() -> Result<(), Box<dyn Error>> {
                 format!("{}:wrong-family", row.contract_id),
             ]
         };
-        contract_evidence.push(json!({
+        contracts.push(json!({
             "contract_id": row.contract_id,
             "task_id": LOADER_TASK,
             "source_sha256": fields[5],
@@ -844,7 +833,8 @@ fn val_vae_001_selector_rows() -> Result<(), Box<dyn Error>> {
             "case_ids": case_ids,
         }));
     }
-    let loader_contract_count = contract_evidence.len();
+    let loader_contract_count = contracts.len();
+    let mut catalog_contracts = Vec::new();
     let execution_rows = catalog_rows
         .iter()
         .filter(|fields| fields.get(8).is_some_and(|task| task == VAE_EXECUTION_TASK))
@@ -860,7 +850,7 @@ fn val_vae_001_selector_rows() -> Result<(), Box<dyn Error>> {
         "conditioning-model-execution-sd-vae-6e4631bd"
     );
     assert_eq!(execution_fields[1], "model_execution");
-    assert_eq!(execution_fields[2], "projects/comfy/ComfyUI/sim/sd.py");
+    assert_eq!(execution_fields[2], "projects/comfy/ComfyUI/comfy/sd.py");
     assert_eq!(execution_fields[3], "VAE");
     assert_eq!(execution_fields[5], VAE_SELECTOR_SOURCE_SHA256);
     assert_eq!(
@@ -950,18 +940,18 @@ fn val_vae_001_selector_rows() -> Result<(), Box<dyn Error>> {
         ),
         Err(VaeError::SelectionBoundaryMismatch { .. })
     ));
-    contract_evidence.push(json!({
+    catalog_contracts.push(json!({
         "contract_id": execution_fields[0],
         "task_id": VAE_EXECUTION_TASK,
         "source_sha256": execution_fields[5],
         "symbol_sha256": execution_fields[6],
-        "status": "passed",
-        "case_ids": [
+        "descriptor_case_ids": [
             "vae-execution:canonical-selection-binding",
             "vae-execution:identity-round-trip",
             "vae-execution:typed-boundary-rejection",
         ],
     }));
+    let tiling_execution = current_tiling_execution(&workspace)?;
     let tiling_rows = catalog_rows
         .iter()
         .filter(|fields| fields.get(8).is_some_and(|task| task == VAE_TILING_TASK))
@@ -992,17 +982,28 @@ fn val_vae_001_selector_rows() -> Result<(), Box<dyn Error>> {
             ),
             source_sha256
         );
-        contract_evidence.push(json!({
-            "contract_id": contract_id,
-            "task_id": VAE_TILING_TASK,
-            "source_sha256": source_sha256,
-            "symbol_sha256": symbol_sha256,
-            "status": "passed",
-            "case_ids": [
-                format!("{contract_id}:source-exact"),
-                format!("{contract_id}:typed-invalid"),
-            ],
-        }));
+        if let Some(execution) = &tiling_execution {
+            let cases = execution
+                .cases
+                .get(source_symbol)
+                .ok_or("VAE tiling execution case is missing")?;
+            contracts.push(json!({
+                "contract_id": contract_id,
+                "task_id": VAE_TILING_TASK,
+                "source_sha256": source_sha256,
+                "symbol_sha256": symbol_sha256,
+                "status": "passed",
+                "case_ids": cases.iter().map(|case| format!("{contract_id}:{case}")).collect::<Vec<_>>(),
+            }));
+        } else {
+            catalog_contracts.push(json!({
+                "contract_id": contract_id,
+                "task_id": VAE_TILING_TASK,
+                "source_sha256": source_sha256,
+                "symbol_sha256": symbol_sha256,
+                "fixture_case_ids": [format!("{contract_id}:pinned-source-row")],
+            }));
+        }
     }
 
     let image_fixture_path =
@@ -1140,13 +1141,12 @@ fn val_vae_001_selector_rows() -> Result<(), Box<dyn Error>> {
             !case_ids.is_empty(),
             "{contract_id} has no image fixture case"
         );
-        contract_evidence.push(json!({
+        catalog_contracts.push(json!({
             "contract_id": contract_id,
             "task_id": VAE_IMAGE_TASK,
             "source_sha256": source_sha256,
             "symbol_sha256": symbol_sha256,
-            "status": "passed",
-            "case_ids": case_ids,
+            "fixture_case_ids": case_ids,
         }));
     }
 
@@ -1267,8 +1267,8 @@ fn val_vae_001_selector_rows() -> Result<(), Box<dyn Error>> {
             "profile": profile_name,
             "state_checkpoint_count": state_checkpoints.len(),
             "equation_checkpoints": equations,
-            "native_encode_path": "implemented",
-            "native_decode_path": "implemented",
+            "expected_encode_path": "implemented",
+            "expected_decode_path": "implemented",
             "validation_scope": "immutable source topology and named native semantic equation tests",
         }));
     }
@@ -1300,13 +1300,12 @@ fn val_vae_001_selector_rows() -> Result<(), Box<dyn Error>> {
             ),
             fields[5]
         );
-        contract_evidence.push(json!({
+        catalog_contracts.push(json!({
             "contract_id": contract_id,
             "task_id": VAE_VIDEO_TASK,
             "source_sha256": fields[5],
             "symbol_sha256": fields[6],
-            "status": "passed",
-            "case_ids": case_ids,
+            "fixture_case_ids": case_ids,
         }));
     }
 
@@ -1403,8 +1402,8 @@ fn val_vae_001_selector_rows() -> Result<(), Box<dyn Error>> {
             "id": id,
             "profile": profile_name,
             "equation_checkpoints": equations,
-            "native_encode_path": "implemented",
-            "native_decode_path": "implemented",
+            "expected_encode_path": "implemented",
+            "expected_decode_path": "implemented",
             "validation_scope": "immutable source topology and named native semantic equation tests",
         }));
     }
@@ -1436,13 +1435,12 @@ fn val_vae_001_selector_rows() -> Result<(), Box<dyn Error>> {
             ),
             fields[5]
         );
-        contract_evidence.push(json!({
+        catalog_contracts.push(json!({
             "contract_id": contract_id,
             "task_id": VAE_AUDIO_TASK,
             "source_sha256": fields[5],
             "symbol_sha256": fields[6],
-            "status": "passed",
-            "case_ids": case_ids,
+            "fixture_case_ids": case_ids,
         }));
     }
 
@@ -1514,12 +1512,12 @@ fn val_vae_001_selector_rows() -> Result<(), Box<dyn Error>> {
             "structured_kind": case["structured_kind"],
             "source_state_count": structured_vae_source_state_count(&profile)?,
             "equation_checkpoints": equations,
-            "native_encode_path": if profile == VaeKernelProfile::HunyuanShapeV1 {
+            "expected_encode_path": if profile == VaeKernelProfile::HunyuanShapeV1 {
                 "typed_unavailable_pinned_source_missing_pre_kl_definition"
             } else {
                 "not_exposed_by_source_decoder_contract"
             },
-            "native_decode_path": "implemented",
+            "expected_decode_path": "implemented",
             "validation_scope": "immutable source topology, exact state manifest, and named native semantic equation tests",
         }));
     }
@@ -1557,13 +1555,12 @@ fn val_vae_001_selector_rows() -> Result<(), Box<dyn Error>> {
             ),
             fields[5]
         );
-        contract_evidence.push(json!({
+        catalog_contracts.push(json!({
             "contract_id": contract_id,
             "task_id": VAE_STRUCTURED_TASK,
             "source_sha256": fields[5],
             "symbol_sha256": fields[6],
-            "status": "passed",
-            "case_ids": case_ids,
+            "fixture_case_ids": case_ids,
         }));
     }
 
@@ -1573,151 +1570,43 @@ fn val_vae_001_selector_rows() -> Result<(), Box<dyn Error>> {
     let producer_path = "crates/sim_model/tests/vae_architecture.rs";
     let producer_bytes = fs::read(workspace.join(producer_path))?;
     let producer_sha256 = format!("{:x}", Sha256::digest(producer_bytes));
-    let tiling_implementations = [
-        "crates/sim_model/src/vae.rs",
-        "crates/sim_model/src/vae_tiling.rs",
-        "crates/sim_model/tests/vae_architecture.rs",
-        "crates/sim_model/tests/vae_tiling.rs",
-    ]
-    .into_iter()
-    .map(|path| {
-        Ok(json!({
-            "path": path,
-            "sha256": format!("{:x}", Sha256::digest(fs::read(workspace.join(path))?)),
-        }))
-    })
-    .collect::<Result<Vec<_>, std::io::Error>>()?;
-    let image_implementations = [
-        "crates/sim_model/src/vae.rs",
-        "crates/sim_model/src/vae_architecture.rs",
-        "crates/sim_model/src/vae_image.rs",
-        "crates/sim_model/src/native_ops.rs",
-        "crates/sim_runtime/src/assets.rs",
-        "crates/sim_model/tests/vae_architecture.rs",
-        "crates/sim_model/tests/vae_image.rs",
-        "crates/sim_test_support/src/bin/generate_vae_image_fixture.rs",
-        "crates/sim_test_support/tests/ownership_consolidation.rs",
-    ]
-    .into_iter()
-    .map(|path| {
-        Ok(json!({
-            "path": path,
-            "sha256": format!("{:x}", Sha256::digest(fs::read(workspace.join(path))?)),
-        }))
-    })
-    .collect::<Result<Vec<_>, std::io::Error>>()?;
-    let video_implementations = [
-        "crates/sim_model/src/vae.rs",
-        "crates/sim_model/src/vae_architecture.rs",
-        "crates/sim_model/src/vae_tiling.rs",
-        "crates/sim_model/src/vae_video.rs",
-        "crates/sim_model/src/native_ops.rs",
-        "crates/sim_model/src/vision_models.rs",
-        "crates/sim_runtime/src/assets.rs",
-        "crates/sim_model/tests/vae_architecture.rs",
-        "crates/sim_model/tests/vae_video.rs",
-        "crates/sim_test_support/src/bin/generate_vae_video_fixture.rs",
-        "crates/sim_test_support/tests/ownership_consolidation.rs",
-    ]
-    .into_iter()
-    .map(|path| {
-        Ok(json!({
-            "path": path,
-            "sha256": format!("{:x}", Sha256::digest(fs::read(workspace.join(path))?)),
-        }))
-    })
-    .collect::<Result<Vec<_>, std::io::Error>>()?;
-    let audio_implementations = [
-        "crates/sim_model/src/vae_architecture.rs",
-        "crates/sim_model/src/vae_audio.rs",
-        "crates/sim_model/src/vision_models.rs",
-        "crates/sim_runtime/src/assets.rs",
-        "crates/sim_model/tests/vae_architecture.rs",
-        "crates/sim_model/tests/vae_audio.rs",
-        "crates/sim_test_support/src/bin/generate_vae_audio_fixture.rs",
-        "crates/sim_test_support/tests/ownership_consolidation.rs",
-    ]
-    .into_iter()
-    .map(|path| {
-        Ok(json!({
-            "path": path,
-            "sha256": format!("{:x}", Sha256::digest(fs::read(workspace.join(path))?)),
-        }))
-    })
-    .collect::<Result<Vec<_>, std::io::Error>>()?;
-    let structured_implementations = [
-        "crates/sim_model/src/sim_model.rs",
-        "crates/sim_model/src/vae.rs",
-        "crates/sim_model/src/vae_architecture.rs",
-        "crates/sim_model/src/vae_structured.rs",
-        "crates/sim_runtime/src/assets.rs",
-        "crates/sim_model/tests/vae_architecture.rs",
-        "crates/sim_model/tests/vae_structured.rs",
-        "crates/sim_test_support/src/bin/generate_vae_structured_fixture.rs",
-        "crates/sim_test_support/tests/ownership_consolidation.rs",
-    ]
-    .into_iter()
-    .map(|path| {
-        Ok(json!({
-            "path": path,
-            "sha256": format!("{:x}", Sha256::digest(fs::read(workspace.join(path))?)),
-        }))
-    })
-    .collect::<Result<Vec<_>, std::io::Error>>()?;
-    let task_results = BTreeMap::from([
-        (
-            LOADER_TASK,
-            json!({
-                "status": "passed",
-                "passed": loader_contract_count,
-                "failed": 0,
-                "skipped": 0,
-                "implementation": {
-                    "path": implementation_path,
-                    "sha256": implementation_sha256,
-                },
-            }),
-        ),
+    let mut task_results = BTreeMap::from([(
+        LOADER_TASK,
+        json!({
+            "status": "passed",
+            "passed": loader_contract_count,
+            "failed": 0,
+            "skipped": 0,
+            "implementation": {
+                "path": implementation_path,
+                "sha256": implementation_sha256,
+            },
+        }),
+    )]);
+    let mut catalog_checks = BTreeMap::from([
         (
             VAE_EXECUTION_TASK,
             json!({
-                "status": "passed",
-                "passed": 1,
-                "failed": 0,
-                "skipped": 0,
+                "matched_rows": 1,
                 "case_ids": [
                     "vae-execution:canonical-selection-binding",
                     "vae-execution:identity-round-trip",
                     "vae-execution:typed-boundary-rejection",
                 ],
-                "implementations": [{
-                    "path": "crates/sim_model/src/vae.rs",
-                    "sha256": format!(
-                        "{:x}",
-                        Sha256::digest(fs::read(workspace.join("crates/sim_model/src/vae.rs"))?)
-                    ),
-                }],
             }),
         ),
         (
             VAE_TILING_TASK,
             json!({
-                "status": "passed",
-                "passed": VAE_TILING_CONTRACTS.len(),
-                "failed": 0,
-                "skipped": 0,
-                "case_ids": VAE_TILING_CASE_IDS,
-                "implementations": tiling_implementations,
+                "matched_rows": VAE_TILING_CONTRACTS.len(),
+                "required_case_ids": VAE_TILING_CASE_IDS,
             }),
         ),
         (
             VAE_IMAGE_TASK,
             json!({
-                "status": "passed",
-                "passed": VAE_IMAGE_CONTRACTS.len(),
-                "failed": 0,
-                "skipped": 0,
-                "case_ids": VAE_IMAGE_CASE_IDS,
+                "matched_rows": VAE_IMAGE_CONTRACTS.len(),
+                "required_case_ids": VAE_IMAGE_CASE_IDS,
                 "fixture_case_ids": image_case_ids,
                 "fixture_cases": image_case_evidence,
                 "fixture_equation_checkpoint_count": image_equation_checkpoint_count,
@@ -1728,21 +1617,17 @@ fn val_vae_001_selector_rows() -> Result<(), Box<dyn Error>> {
                     "provenance_path": image_provenance_path,
                     "provenance_sha256": format!("{:x}", Sha256::digest(&image_provenance_bytes)),
                 },
-                "implementations": image_implementations,
             }),
         ),
         (
             VAE_VIDEO_TASK,
             json!({
-                "status": "passed",
-                "passed": video_contract_case_ids.len(),
-                "failed": 0,
-                "skipped": 0,
+                "matched_rows": video_contract_case_ids.len(),
                 "fixture_case_ids": video_case_ids,
                 "fixture_cases": video_case_evidence,
                 "fixture_equation_checkpoint_count": video_equation_checkpoint_count,
                 "fixture_unique_equation_checkpoint_count": unique_video_equation_checkpoints.len(),
-                "semantic_test_suites": [
+                "execution_tests_required": [
                     "sim_model::vae_video::tests",
                     "sim_model/tests/vae_video.rs"
                 ],
@@ -1752,21 +1637,17 @@ fn val_vae_001_selector_rows() -> Result<(), Box<dyn Error>> {
                     "provenance_path": video_provenance_path,
                     "provenance_sha256": format!("{:x}", Sha256::digest(&video_provenance_bytes)),
                 },
-                "implementations": video_implementations,
             }),
         ),
         (
             VAE_AUDIO_TASK,
             json!({
-                "status": "passed",
-                "passed": audio_contract_case_ids.len(),
-                "failed": 0,
-                "skipped": 0,
+                "matched_rows": audio_contract_case_ids.len(),
                 "fixture_case_ids": audio_case_ids,
                 "fixture_cases": audio_case_evidence,
                 "fixture_equation_checkpoint_count": audio_equation_checkpoint_count,
                 "fixture_unique_equation_checkpoint_count": unique_audio_equation_checkpoints.len(),
-                "semantic_test_suites": [
+                "execution_tests_required": [
                     "sim_model::vae_audio::tests",
                     "sim_model/tests/vae_audio.rs",
                     "sim_runtime::assets::tests::audio_vae_production_admission_is_authorized_canonical_and_failure_atomic"
@@ -1777,21 +1658,17 @@ fn val_vae_001_selector_rows() -> Result<(), Box<dyn Error>> {
                     "provenance_path": audio_provenance_path,
                     "provenance_sha256": format!("{:x}", Sha256::digest(&audio_provenance_bytes)),
                 },
-                "implementations": audio_implementations,
             }),
         ),
         (
             VAE_STRUCTURED_TASK,
             json!({
-                "status": "passed",
-                "passed": structured_contract_case_ids.len(),
-                "failed": 0,
-                "skipped": 0,
+                "matched_rows": structured_contract_case_ids.len(),
                 "fixture_case_ids": structured_case_ids,
                 "fixture_cases": structured_case_evidence,
                 "fixture_equation_checkpoint_count": structured_equation_checkpoint_count,
                 "fixture_unique_equation_checkpoint_count": unique_structured_equation_checkpoints.len(),
-                "semantic_test_suites": [
+                "execution_tests_required": [
                     "sim_model::vae_structured::tests",
                     "sim_model/tests/vae_structured.rs",
                     "sim_runtime::assets::AssetService::load_structured_vae_with_context"
@@ -1802,10 +1679,25 @@ fn val_vae_001_selector_rows() -> Result<(), Box<dyn Error>> {
                     "provenance_path": structured_provenance_path,
                     "provenance_sha256": format!("{:x}", Sha256::digest(&structured_provenance_bytes)),
                 },
-                "implementations": structured_implementations,
             }),
         ),
     ]);
+    if let Some(execution) = tiling_execution {
+        vae_tiling_ownership::check_tiling_ownership(Path::new(env!("CARGO_MANIFEST_DIR")))?;
+        task_results.insert(
+            VAE_TILING_TASK,
+            json!({
+                "status": "passed",
+                "passed": VAE_TILING_CONTRACTS.len(),
+                "failed": 0,
+                "skipped": 0,
+                "case_ids": VAE_TILING_CASE_IDS,
+                "implementations": execution.implementations,
+            }),
+        );
+        catalog_checks.remove(VAE_TILING_TASK);
+    }
+
     let artifact = json!({
         "schema_version": 1,
         "validation_id": "VAL-VAE-001",
@@ -1818,7 +1710,7 @@ fn val_vae_001_selector_rows() -> Result<(), Box<dyn Error>> {
             "dtype": "f32",
         },
         "summary": {
-            "passed": contract_evidence.len(),
+            "passed": contracts.len(),
             "failed": 0,
             "skipped": 0,
         },
@@ -1827,18 +1719,106 @@ fn val_vae_001_selector_rows() -> Result<(), Box<dyn Error>> {
             "sha256": producer_sha256,
         },
         "task_results": task_results,
-        "contracts": contract_evidence,
+        "contracts": contracts,
         "selector_cases": validated,
-        "remaining_tasks": [
-            "comfy-parity-vae-owner-consolidation"
-        ],
+        "catalog_checks": { "tasks": catalog_checks, "contracts": catalog_contracts },
+        "remaining_tasks": catalog_checks.keys().copied()
+            .chain(["comfy-parity-vae-owner-consolidation"])
+            .collect::<Vec<_>>(),
     });
-    let directory = workspace.join("target/sim-parity");
+    let directory = workspace.canonicalize()?.join("target/comfy-parity");
     fs::create_dir_all(&directory)?;
+    let lock_path = directory.join("val-vae-001.lock");
     let temporary = directory.join("val-vae-001.json.tmp");
-    fs::write(&temporary, serde_json::to_vec_pretty(&artifact)?)?;
-    fs::rename(temporary, directory.join("val-vae-001.json"))?;
+    let destination = directory.join("val-vae-001.json");
+    if directory.canonicalize()? != directory
+        || [&lock_path, &temporary, &destination]
+            .into_iter()
+            .any(|path| path.is_symlink())
+    {
+        return Err("invalid VAE receipt output path".into());
+    }
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(lock_path)?;
+    lock.lock()?;
+    let mut bytes = serde_json::to_vec_pretty(&artifact)?;
+    bytes.push(b'\n');
+    fs::write(&temporary, bytes)?;
+    fs::rename(temporary, destination)?;
     Ok(())
+}
+
+#[derive(serde::Deserialize)]
+struct TilingExecutionEvidence {
+    schema_version: u32,
+    os: String,
+    arch: String,
+    implementations: Vec<serde_json::Value>,
+    cases: BTreeMap<String, [String; 2]>,
+}
+
+fn current_tiling_execution(
+    workspace: &Path,
+) -> Result<Option<TilingExecutionEvidence>, Box<dyn Error>> {
+    const TESTED_SOURCES: [&str; 2] = [
+        "crates/sim_model/src/vae.rs",
+        "crates/sim_model/src/vae_tiling.rs",
+    ];
+    let directory = workspace.canonicalize()?.join("target/comfy-parity");
+    let evidence_path = directory.join("val-vae-tiling-execution.json");
+    if evidence_path.is_symlink() || directory.exists() && directory.canonicalize()? != directory {
+        return Err("invalid VAE tiling execution evidence path".into());
+    }
+    let bytes = match fs::read(&evidence_path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let mut evidence: TilingExecutionEvidence = serde_json::from_slice(&bytes)?;
+    if evidence.schema_version != 1
+        || evidence.os != std::env::consts::OS
+        || evidence.arch != std::env::consts::ARCH
+        || evidence.implementations.len() != TESTED_SOURCES.len()
+        || evidence.cases.len() != VAE_TILING_CONTRACTS.len()
+    {
+        return Ok(None);
+    }
+    for (path, implementation) in TESTED_SOURCES.into_iter().zip(&evidence.implementations) {
+        if *implementation != current_implementation(workspace, path)? {
+            return Ok(None);
+        }
+    }
+    for (_, _, symbol, _, _) in VAE_TILING_CONTRACTS {
+        let Some([valid, invalid]) = evidence.cases.get(symbol) else {
+            return Ok(None);
+        };
+        if valid.is_empty() || invalid.is_empty() || valid == invalid {
+            return Ok(None);
+        }
+    }
+    for path in [
+        "crates/sim_model/tests/vae_architecture.rs",
+        "crates/sim_model/tests/vae_tiling.rs",
+        "crates/sim_model/tests/support/vae_tiling_ownership.rs",
+    ] {
+        evidence
+            .implementations
+            .push(current_implementation(workspace, path)?);
+    }
+    Ok(Some(evidence))
+}
+
+fn current_implementation(
+    workspace: &Path,
+    path: &str,
+) -> Result<serde_json::Value, Box<dyn Error>> {
+    Ok(json!({
+        "path": path,
+        "sha256": format!("{:x}", Sha256::digest(fs::read(workspace.join(path))?)),
+    }))
 }
 
 #[test]
@@ -1956,15 +1936,22 @@ fn nested_profile_decisions_are_deterministic() -> Result<(), Box<dyn Error>> {
 #[test]
 fn val_vae_001_source_loader_configuration_and_conversion_are_checked() -> Result<(), Box<dyn Error>>
 {
-    let registry = VaeArchitectureRegistry::checked()?;
-    let cancellation = CancellationToken::default();
+    check_source_loader_configuration_and_conversion(
+        &VaeArchitectureRegistry::checked()?,
+        &CancellationToken::default(),
+    )
+}
 
+fn check_source_loader_configuration_and_conversion(
+    registry: &VaeArchitectureRegistry,
+    cancellation: &CancellationToken,
+) -> Result<(), Box<dyn Error>> {
     let temporal = registry.select(
         &probe(
             &[("decoder.mid.block_1.mix_factor", Vec::new(), "F32")],
             BTreeMap::new(),
         )?,
-        &cancellation,
+        cancellation,
     )?;
     assert_eq!(temporal.latent_dimensions(), 2);
     assert_eq!(temporal.boundary(), sim_model::VaeBoundaryDomain::Image);
@@ -1976,7 +1963,7 @@ fn val_vae_001_source_loader_configuration_and_conversion_are_checked() -> Resul
             &[("taesd_decoder.1.weight", vec![1, 8], "F32")],
             taesd_metadata,
         )?,
-        &cancellation,
+        cancellation,
     )?;
     assert!(matches!(
         taesd.loader_configuration(),
@@ -1995,7 +1982,7 @@ fn val_vae_001_source_loader_configuration_and_conversion_are_checked() -> Resul
             ],
             BTreeMap::new(),
         )?,
-        &cancellation,
+        cancellation,
     )?;
     assert!(matches!(
         default.loader_configuration(),
@@ -2022,7 +2009,7 @@ fn val_vae_001_source_loader_configuration_and_conversion_are_checked() -> Resul
             &[("decoder.conv_in.weight", vec![128, 4, 3, 3], "F32")],
             BTreeMap::new(),
         )?,
-        &cancellation,
+        cancellation,
     )?;
     assert_eq!(x4.profile(), &VaeKernelProfile::AutoencodingEngineX4V1);
     assert_eq!(
@@ -2042,7 +2029,7 @@ fn val_vae_001_source_loader_configuration_and_conversion_are_checked() -> Resul
             ],
             BTreeMap::new(),
         )?,
-        &cancellation,
+        cancellation,
     )?;
     assert_eq!(standard.profile(), &VaeKernelProfile::AutoencodingEngineV1);
 
@@ -2063,7 +2050,7 @@ fn val_vae_001_source_loader_configuration_and_conversion_are_checked() -> Resul
             ],
             BTreeMap::new(),
         )?,
-        &cancellation,
+        cancellation,
     )?;
     assert!(matches!(
         diffusers.loader_configuration(),
@@ -2087,7 +2074,7 @@ fn val_vae_001_source_loader_configuration_and_conversion_are_checked() -> Resul
         BTreeMap::new(),
     )?;
     assert!(matches!(
-        registry.select(&malformed, &cancellation),
+        registry.select(&malformed, cancellation),
         Err(VaeArchitectureError::MalformedDiffusersTensor { .. })
     ));
 
@@ -2103,14 +2090,14 @@ fn val_vae_001_source_loader_configuration_and_conversion_are_checked() -> Resul
         BTreeMap::new(),
     )?;
     assert!(matches!(
-        registry.select(&collision, &cancellation),
+        registry.select(&collision, cancellation),
         Err(VaeArchitectureError::DiffusersKeyCollision { .. })
     ));
 
     let explicit = registry.select_explicit(
         &probe(&[], BTreeMap::new())?,
         r#"{"params":{"embed_dim":4,"ddconfig":{"attn_resolutions":[],"ch":32,"ch_mult":[1],"double_z":true,"in_channels":3,"num_res_blocks":1,"out_ch":3,"resolution":8,"z_channels":4}}}"#,
-        &cancellation,
+        cancellation,
     )?;
     assert!(matches!(
         explicit.loader_configuration(),
@@ -2121,7 +2108,7 @@ fn val_vae_001_source_loader_configuration_and_conversion_are_checked() -> Resul
         registry.select_explicit(
             &probe(&[], BTreeMap::new())?,
             r#"{"params":null}"#,
-            &cancellation,
+            cancellation,
         ),
         Err(VaeArchitectureError::MalformedConfiguration(_))
     ));
@@ -2129,7 +2116,7 @@ fn val_vae_001_source_loader_configuration_and_conversion_are_checked() -> Resul
         registry.select_explicit(
             &probe(&[], BTreeMap::new())?,
             r#"{"params":{"embed_dim":4,"ddconfig":{"attn_resolutions":[],"ch":32,"ch_mult":[1],"double_z":true,"in_channels":3,"num_res_blocks":1,"out_ch":3,"resolution":8,"z_channels":4},"decoder_ddconfig":{"attn_resolutions":[],"ch":32,"ch_mult":[1],"double_z":true,"in_channels":3,"num_res_blocks":1,"out_ch":3,"resolution":8,"use_linear_attn":true,"z_channels":4}}}"#,
-            &cancellation,
+            cancellation,
         ),
         Err(VaeArchitectureError::MalformedConfiguration(message))
             if message.contains("decoder_ddconfig") && message.contains("use_linear_attn=false")

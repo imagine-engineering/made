@@ -11,6 +11,15 @@ pub(crate) struct NativeElfDynamicContract {
     pub(crate) symbol_identities: BTreeMap<String, Vec<NativeElfSymbolIdentity>>,
     pub(crate) needed: BTreeSet<String>,
     pub(crate) soname: Option<String>,
+    pub(crate) layout: NativeElfDynamicLayout,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct NativeElfDynamicLayout {
+    pub(crate) dynamic_address: u64,
+    pub(crate) dynamic_size: usize,
+    pub(crate) string_address: u64,
+    pub(crate) string_size: usize,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -81,8 +90,9 @@ pub(crate) fn inspect_elf64_dynamic_contract(
     cancellation: &CancellationToken,
 ) -> Result<NativeElfDynamicContract, NativeElfInspectionError> {
     cancellation.check()?;
-    inspect_elf64_dynamic_contract_inner(bytes, expected_machine, cancellation)
-        .map_err(NativeElfInspectionError::Invalid)
+    let result = inspect_elf64_dynamic_contract_inner(bytes, expected_machine, cancellation);
+    cancellation.check()?;
+    result.map_err(NativeElfInspectionError::Invalid)
 }
 
 fn inspect_elf64_dynamic_contract_inner(
@@ -167,18 +177,13 @@ fn inspect_elf64_dynamic_contract_inner(
     {
         return Err("PT_DYNAMIC has an invalid bounded size".to_owned());
     }
-    if !programs
-        .iter()
-        .filter(|program| program.kind == 1)
-        .any(|program| {
-            contains_virtual_range(
-                *program,
-                dynamic_segment.virtual_address,
-                dynamic_segment.file_size,
-            )
-        })
+    if virtual_to_file_offset(
+        &programs,
+        dynamic_segment.virtual_address,
+        dynamic_segment.file_size,
+    )? != dynamic_segment.file_offset
     {
-        return Err("PT_DYNAMIC is not contained in a loadable segment".to_owned());
+        return Err("PT_DYNAMIC differs from its file-backed PT_LOAD range".to_owned());
     }
     let dynamic_table = checked_slice(
         bytes,
@@ -422,6 +427,12 @@ fn inspect_elf64_dynamic_contract_inner(
         symbol_identities,
         needed,
         soname,
+        layout: NativeElfDynamicLayout {
+            dynamic_address: dynamic_segment.virtual_address,
+            dynamic_size: dynamic_segment.file_size,
+            string_address,
+            string_size,
+        },
     })
 }
 
@@ -636,7 +647,26 @@ fn inspect_symbol_versions(
     Ok(Some(versions))
 }
 
+#[cfg(test)]
+thread_local! {
+    static ELF_CHECKS_BEFORE_CANCELLATION: std::cell::Cell<Option<usize>> = const {
+        std::cell::Cell::new(None)
+    };
+}
+
+#[cfg(test)]
+pub(crate) fn inject_cancellation_after_elf_checks(checks: usize) {
+    ELF_CHECKS_BEFORE_CANCELLATION.set(Some(checks));
+}
+
 fn check(cancellation: &CancellationToken) -> Result<(), String> {
+    #[cfg(test)]
+    if let Some(remaining) = ELF_CHECKS_BEFORE_CANCELLATION.get() {
+        ELF_CHECKS_BEFORE_CANCELLATION.set(remaining.checked_sub(1));
+        if remaining == 0 {
+            cancellation.cancel();
+        }
+    }
     cancellation.check().map_err(|error| error.to_string())
 }
 
@@ -667,7 +697,10 @@ fn virtual_to_file_offset(
     length: usize,
 ) -> Result<usize, String> {
     let mut resolved = None;
-    for program in programs.iter().filter(|program| program.kind == 1) {
+    for program in programs
+        .iter()
+        .filter(|program| program.kind == 1 && program.flags & 4 != 0)
+    {
         if !contains_virtual_range(*program, address, length) {
             continue;
         }
@@ -1157,6 +1190,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn elf_inspection_rejects_dynamic_table_mapped_to_different_file_bytes() {
+        let mut bytes = fixture(62, &BTreeSet::new(), &[], None, "libavcodec.so.61");
+        let cancellation = CancellationToken::default();
+        let layout = inspect_elf64_dynamic_contract(&bytes, 62, &cancellation)
+            .expect("synthetic ELF should be admitted")
+            .layout;
+        let dynamic_program_file_offset = 64 + 56 + 8;
+        write_u64(
+            &mut bytes,
+            dynamic_program_file_offset,
+            layout.dynamic_address + 16,
+        );
+        let error = inspect_elf64_dynamic_contract(&bytes, 62, &cancellation)
+            .expect_err("PT_DYNAMIC must identify the bytes used by the loader");
+        assert!(error.to_string().contains("file-backed PT_LOAD range"));
+    }
+
+    #[test]
     fn elf_inspection_rejects_duplicate_needed_entries() {
         let bytes = fixture(
             62,
@@ -1223,6 +1274,15 @@ pub(crate) mod tests {
         cancellation.cancel();
         assert!(matches!(
             inspect_elf64_dynamic_contract(&bytes, 183, &cancellation),
+            Err(NativeElfInspectionError::Cancelled(_))
+        ));
+
+        let valid_bytes = fixture(183, &BTreeSet::new(), &[], None, "libavutil.so.59");
+        let cancellation = CancellationToken::default();
+        assert!(inspect_elf64_dynamic_contract(&valid_bytes, 183, &cancellation).is_ok());
+        inject_cancellation_after_elf_checks(2);
+        assert!(matches!(
+            inspect_elf64_dynamic_contract(&valid_bytes, 183, &cancellation),
             Err(NativeElfInspectionError::Cancelled(_))
         ));
     }

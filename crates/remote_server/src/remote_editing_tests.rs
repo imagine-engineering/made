@@ -794,6 +794,1293 @@ mod jvm_tools_runtime_tests {
     }
 
     #[cfg(unix)]
+    fn register_jvm_navigation_languages(registry: &LanguageRegistry) {
+        for (language, suffix, name, grammar) in [
+            (
+                "Java",
+                "java",
+                "jdtls",
+                Some(tree_sitter_java::LANGUAGE.into()),
+            ),
+            ("Kotlin", "kt", "kotlin-lsp", None),
+        ] {
+            registry.add(Arc::new(Language::new(
+                LanguageConfig {
+                    name: language.into(),
+                    matcher: LanguageMatcher {
+                        path_suffixes: vec![suffix.into()],
+                        ..Default::default()
+                    }
+                    .into(),
+                    ..Default::default()
+                },
+                grammar,
+            )));
+            registry.register_fake_lsp_adapter(
+                language,
+                FakeLspAdapter {
+                    name,
+                    ..Default::default()
+                },
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    #[ignore = "requires the pinned launchers and a disposable offline-built Maven reactor"]
+    async fn connected_maven_java_definition_opens_host_kotlin_source(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        use language::PointUtf16;
+        use project::trusted_worktrees::{self, DbTrustedPaths};
+        use std::time::{Duration, Instant};
+
+        let fixture_path = |variable: &str| {
+            PathBuf::from(std::env::var_os(variable).expect(variable))
+                .canonicalize()
+                .expect(variable)
+        };
+        let root = fixture_path("GROOVY_MAVEN_NAVIGATION_FIXTURE");
+        let jdtls = fixture_path("GROOVY_JDTLS_LAUNCHER");
+        let java_home = fixture_path("GROOVY_LSP_JAVA_HOME");
+        let kotlin = fixture_path("GROOVY_KOTLIN_LSP");
+        let kotlin_java = fixture_path("GROOVY_KOTLIN_JAVA_HOME");
+        assert!(
+            root.join("library/target/classes/evidence/Greeting.class")
+                .is_file()
+        );
+        let state = tempfile::tempdir().expect("isolated provider state");
+        let settings = json!({"lsp": {
+            "jdtls": {
+                "binary": {"path": jdtls, "arguments": [
+                    format!("--java-executable={}/bin/java", java_home.display()),
+                    "-data", state.path().join("jdtls")],
+                    "env": {"JAVA_HOME": java_home}},
+                "initialization_options": {"extendedClientCapabilities": {"classFileContentsSupport": true}},
+                "settings": {"java": {"import": {"maven": {"enabled": true, "offline": {"enabled": true}}},
+                    "jdt": {"ls": {"kotlinSupport": {"enabled": true}}}}}
+            },
+            "kotlin-lsp": {
+                "binary": {"path": kotlin, "arguments": ["--stdio"], "env": {
+                    "JAVA_HOME": kotlin_java,
+                    "JAVA_TOOL_OPTIONS": format!("-Didea.system.path={0}/system -Didea.config.path={0}/config -Didea.log.path={0}/log", state.path().display()),
+                }}
+            }
+        }});
+        for context in [&mut *cx, &mut *server_cx] {
+            context.executor().allow_parking();
+            context.update(|cx| trusted_worktrees::init(DbTrustedPaths::default(), cx));
+        }
+        let fs = Arc::new(fs::RealFs::new(None, server_cx.executor()));
+        let (project, headless) = init_test(&fs, cx, server_cx).await;
+        for context in [&mut *cx, &mut *server_cx] {
+            context.update(|cx| {
+                cx.update_global::<SettingsStore, _>(|store, cx| {
+                    store
+                        .set_user_settings(&settings.to_string(), cx)
+                        .expect("pinned binary overrides");
+                });
+            });
+        }
+        let (host_languages, worktrees, host_store) = headless.read_with(server_cx, |host, _| {
+            (
+                host.languages.clone(),
+                host.worktree_store.clone(),
+                host.lsp_store.clone(),
+            )
+        });
+        server_cx.update(|cx| {
+            trusted_worktrees::track_worktree_trust(
+                worktrees,
+                None,
+                Some((
+                    headless.read(cx).session.clone(),
+                    client::ProjectId(proto::REMOTE_SERVER_PROJECT_ID),
+                )),
+                None,
+                cx,
+            );
+        });
+        let client_languages = project.read_with(cx, |project, _| project.languages().clone());
+        for registry in [&host_languages, &client_languages] {
+            register_jvm_navigation_languages(registry);
+        }
+        let (worktree, _) = project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree(&root, true, cx)
+            })
+            .await
+            .expect("connected worktree");
+        let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
+        let client = project.read_with(cx, |project, cx| {
+            project
+                .remote_client()
+                .expect("connected host")
+                .read(cx)
+                .proto_client()
+        });
+        client
+            .request(proto::TrustWorktrees {
+                project_id: proto::REMOTE_SERVER_PROJECT_ID,
+                trusted_paths: vec![proto::PathTrust {
+                    content: Some(proto::path_trust::Content::WorktreeId(
+                        worktree_id.to_proto(),
+                    )),
+                }],
+            })
+            .await
+            .expect("trust the disposable host worktree");
+        let kotlin_source = rel_path("library/src/main/kotlin/evidence/Greeting.kt");
+        let (_kotlin_buffer, _kotlin_handle) = project
+            .update(cx, |project, cx| {
+                project.open_buffer_with_lsp((worktree_id, kotlin_source), cx)
+            })
+            .await
+            .expect("open host Kotlin source");
+        let (java_buffer, _java_handle) = project
+            .update(cx, |project, cx| {
+                project.open_buffer_with_lsp(
+                    (
+                        worktree_id,
+                        rel_path("application/src/main/java/evidence/Main.java"),
+                    ),
+                    cx,
+                )
+            })
+            .await
+            .expect("open host Java source");
+        let deadline = Instant::now() + Duration::from_secs(90);
+        let mut refresh_at = Instant::now();
+        loop {
+            cx.run_until_parked();
+            server_cx.run_until_parked();
+            let ready = host_store.read_with(server_cx, |store, _| {
+                store
+                    .jdtls_project_snapshot(worktree_id)
+                    .is_some_and(|(snapshot, current)| {
+                        current
+                            && snapshot.projects.iter().any(|project| {
+                                project
+                                    .project_references
+                                    .iter()
+                                    .any(|reference| reference == "library")
+                            })
+                    })
+                    && store
+                        .kotlin_workspace_snapshot(worktree_id)
+                        .is_some_and(|(snapshot, current)| current && snapshot.projects.len() >= 2)
+            });
+            if ready {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the pinned host providers did not publish both Maven modules"
+            );
+            if Instant::now() >= refresh_at {
+                host_store.update(server_cx, |store, cx| {
+                    store.refresh_jdtls_project(worktree_id, cx);
+                    store.refresh_kotlin_workspace(worktree_id, cx);
+                });
+                refresh_at = Instant::now() + Duration::from_secs(5);
+            }
+            cx.background_executor
+                .timer(Duration::from_millis(100))
+                .await;
+        }
+        let client_store = project.read_with(cx, |project, _| project.lsp_store());
+        let links = client_store
+            .update(cx, |store, cx| {
+                store.definitions(&java_buffer, PointUtf16::new(6, 22), cx)
+            })
+            .await
+            .expect("host definition request")
+            .expect("host definition response");
+        let [link] = links.as_slice() else {
+            panic!(
+                "expected one Kotlin source destination, got {}",
+                links.len()
+            );
+        };
+        link.target.buffer.read_with(cx, |buffer, _| {
+            let file = project::File::from_dyn(buffer.file()).expect("host source file");
+            assert_eq!(file.path.as_ref(), kotlin_source);
+            assert!(
+                !file.is_local,
+                "the editor received a remote worktree buffer"
+            );
+        });
+        host_store.read_with(server_cx, |store, _| {
+            assert_eq!(store.language_server_statuses().count(), 2);
+            for (id, _) in store.language_server_statuses() {
+                assert!(
+                    store
+                        .language_server_for_id(id)
+                        .and_then(|server| server.process_id())
+                        .is_some()
+                );
+            }
+        });
+        client_store.read_with(cx, |store, _| {
+            assert!(store.as_local().is_none());
+            assert_eq!(store.language_server_statuses().count(), 2);
+            for (id, _) in store.language_server_statuses() {
+                assert!(store.language_server_for_id(id).is_none());
+            }
+        });
+    }
+
+    #[cfg(unix)]
+    async fn connect_docker_jvm_project(
+        container_variable: &str,
+        project_root: &Path,
+        installed_extensions: &[(&str, &str)],
+        cx: &mut TestAppContext,
+    ) -> (Entity<Project>, Entity<worktree::Worktree>) {
+        use project::trusted_worktrees::{self, DbTrustedPaths};
+        use remote::{
+            ConnectionIdentifier, DockerConnectionOptions, MockDelegate, RemoteArch,
+            RemoteConnectionOptions, RemoteOs,
+        };
+        let container_id = std::env::var(container_variable).expect(container_variable);
+        assert_eq!(container_id.len(), 64);
+        assert!(container_id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        cx.executor().allow_parking();
+        init_logger();
+        cx.update(|cx| {
+            release_channel::init(semver::Version::new(1, 16, 2), cx);
+            trusted_worktrees::init(DbTrustedPaths::default(), cx);
+        });
+        let options = RemoteConnectionOptions::Docker(DockerConnectionOptions {
+            name: "Groovy JVM qualification".into(),
+            container_id,
+            remote_user: "root".into(),
+            ..Default::default()
+        });
+        let delegate = Arc::new(MockDelegate);
+        let connection = remote::connect(options, delegate.clone(), &mut cx.to_async())
+            .await
+            .expect("connect to the disposable Docker host");
+        let (_cancel, cancellation) = futures::channel::oneshot::channel();
+        let remote = cx
+            .update(|cx| {
+                RemoteClient::new(
+                    ConnectionIdentifier::Workspace(-i64::from(std::process::id()) - 1),
+                    connection,
+                    cancellation,
+                    delegate,
+                    cx,
+                )
+            })
+            .await
+            .expect("start the native Docker transport")
+            .expect("Docker transport was not cancelled");
+        let platform = remote.read_with(cx, |remote, _| remote.remote_platform());
+        assert_eq!(platform.os, RemoteOs::Linux);
+        assert_eq!(platform.arch, RemoteArch::Aarch64);
+        let rpc = remote.read_with(cx, |remote, _| remote.proto_client());
+        let extensions = rpc
+            .request(proto::SyncExtensions {
+                extensions: installed_extensions
+                    .iter()
+                    .copied()
+                    .map(|(id, version)| proto::Extension {
+                        id: id.into(),
+                        version: version.into(),
+                        dev: false,
+                    })
+                    .collect(),
+            })
+            .await
+            .expect("load the fixture's cached provider extensions on the host");
+        assert!(extensions.missing_extensions.is_empty(), "{extensions:?}");
+        let project = build_project_with_worktree_trust(remote, true, cx);
+        let client_languages = project.read_with(cx, |project, _| project.languages().clone());
+        register_jvm_navigation_languages(&client_languages);
+        let (worktree, _) = project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree(project_root, true, cx)
+            })
+            .await
+            .expect("open the container's JVM worktree");
+        worktree
+            .update(cx, |worktree, _| worktree.wait_for_snapshot(1))
+            .await
+            .expect("receive the container's initial filesystem snapshot");
+        (project, worktree)
+    }
+
+    #[cfg(unix)]
+    fn trust_docker_jvm_worktree(
+        project: &Entity<Project>,
+        worktree_id: settings::WorktreeId,
+        cx: &mut TestAppContext,
+    ) {
+        use project::trusted_worktrees::{PathTrust, TrustedWorktrees};
+
+        let worktrees = project.read_with(cx, |project, _| project.worktree_store());
+        cx.read(|cx| TrustedWorktrees::try_get_global(cx).expect("worktree trust"))
+            .update(cx, |trusted, cx| {
+                trusted.trust(
+                    &worktrees,
+                    HashSet::from_iter([PathTrust::Worktree(worktree_id)]),
+                    cx,
+                );
+            });
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    #[ignore = "requires GROOVY_MAVEN_NAVIGATION_CONTAINER with pinned offline JVM providers and fixture"]
+    async fn docker_maven_java_definition_opens_host_kotlin_source(cx: &mut TestAppContext) {
+        verify_docker_java_definition_opens_host_kotlin_source(
+            "GROOVY_MAVEN_NAVIGATION_CONTAINER",
+            Path::new("/workspaces/maven"),
+            project::jvm_project::JdtlsImportedBuildKind::Maven,
+            language::PointUtf16::new(6, 22),
+            cx,
+        )
+        .await;
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    #[ignore = "requires GROOVY_GRADLE_NAVIGATION_CONTAINER with pinned offline JVM providers and fixture"]
+    async fn docker_gradle_java_definition_opens_host_kotlin_source(cx: &mut TestAppContext) {
+        verify_docker_java_definition_opens_host_kotlin_source(
+            "GROOVY_GRADLE_NAVIGATION_CONTAINER",
+            Path::new("/workspaces/gradle"),
+            project::jvm_project::JdtlsImportedBuildKind::Gradle,
+            language::PointUtf16::new(4, 33),
+            cx,
+        )
+        .await;
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    #[ignore = "requires GROOVY_MAVEN_FALLBACK_CONTAINER with the selected pinned Kotlin alternate and offline Maven fixture"]
+    async fn docker_maven_uses_selected_kotlin_fallback(cx: &mut TestAppContext) {
+        verify_docker_kotlin_fallback(
+            "GROOVY_MAVEN_FALLBACK_CONTAINER",
+            Path::new("/workspaces/maven"),
+            cx,
+        )
+        .await;
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    #[ignore = "requires GROOVY_GRADLE_FALLBACK_CONTAINER with the selected pinned Kotlin alternate and offline Gradle fixture"]
+    async fn docker_gradle_uses_selected_kotlin_fallback(cx: &mut TestAppContext) {
+        verify_docker_kotlin_fallback(
+            "GROOVY_GRADLE_FALLBACK_CONTAINER",
+            Path::new("/workspaces/gradle"),
+            cx,
+        )
+        .await;
+    }
+
+    #[cfg(unix)]
+    async fn verify_docker_kotlin_fallback(
+        container_variable: &str,
+        project_root: &Path,
+        cx: &mut TestAppContext,
+    ) {
+        use language::PointUtf16;
+        use lsp::LanguageServerSelector;
+        use std::time::{Duration, Instant};
+
+        const FALLBACK: &str = "kotlin-language-server";
+        let fallback = LanguageServerName::new_static(FALLBACK);
+        let (project, worktree) = connect_docker_jvm_project(
+            container_variable,
+            project_root,
+            &[("kotlin", "0.3.5")],
+            cx,
+        )
+        .await;
+        let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
+        let store = project.read_with(cx, |project, _| project.lsp_store());
+        let languages = project.read_with(cx, |project, _| project.languages().clone());
+        languages.register_fake_lsp_adapter(
+            "Kotlin",
+            FakeLspAdapter {
+                name: FALLBACK,
+                ..Default::default()
+            },
+        );
+        let greeting = rel_path("library/src/main/kotlin/evidence/Greeting.kt");
+        let probe_path = ProjectPath {
+            worktree_id,
+            path: rel_path("library/src/main/kotlin/evidence/UseGreeting.kt").into(),
+        };
+        let (probe, _probe_handle) = project
+            .update(cx, |project, cx| {
+                project.open_buffer_with_lsp(probe_path.clone(), cx)
+            })
+            .await
+            .expect("open the remote Kotlin probe");
+        cx.run_until_parked();
+        assert_eq!(
+            store.read_with(cx, |store, _| store.language_server_statuses().count()),
+            0,
+            "the project host must wait for trust before starting the selected server"
+        );
+        trust_docker_jvm_worktree(&project, worktree_id, cx);
+        store.update(cx, |store, cx| {
+            store
+                .set_default_jvm_project_languages_enabled(true, cx)
+                .expect("attach the host's configured JVM providers");
+        });
+        let (source, _source_handle) = project
+            .update(cx, |project, cx| {
+                project.open_buffer_with_lsp((worktree_id, greeting), cx)
+            })
+            .await
+            .expect("open the remote Kotlin declaration");
+        let mut previous = None;
+        for launch in 1..=2 {
+            let deadline = Instant::now() + Duration::from_secs(120);
+            let server_id = loop {
+                cx.run_until_parked();
+                let server = store.read_with(cx, |store, _| {
+                    assert!(store.as_local().is_none());
+                    let providers = store.language_server_statuses().collect::<Vec<_>>();
+                    assert!(providers.iter().all(|(_, status)| status.name == fallback));
+                    let [(id, _)] = providers.as_slice() else {
+                        return None;
+                    };
+                    assert!(store.language_server_for_id(*id).is_none());
+                    (Some(*id) != previous).then_some(*id)
+                });
+                if let Some(server_id) = server {
+                    let targets = store
+                        .update(cx, |store, cx| {
+                            store.definitions(&probe, PointUtf16::new(2, 29), cx)
+                        })
+                        .await
+                        .expect("connected definition request")
+                        .unwrap_or_default();
+                    if let [target] = targets.as_slice() {
+                        assert_eq!(target.target.buffer, source);
+                        target.target.buffer.read_with(cx, |buffer, _| {
+                            let file =
+                                project::File::from_dyn(buffer.file()).expect("remote source");
+                            assert_eq!(file.path.as_ref(), greeting);
+                            assert!(!file.is_local);
+                        });
+                        break server_id;
+                    }
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "fallback did not resolve Greeting.kt"
+                );
+                cx.background_executor
+                    .timer(Duration::from_millis(200))
+                    .await;
+            };
+
+            let options = store
+                .update(cx, |store, cx| {
+                    store.completions(
+                        &probe,
+                        PointUtf16::new(2, 39),
+                        CompletionContext {
+                            trigger_kind: CompletionTriggerKind::INVOKED,
+                            trigger_character: None,
+                        },
+                        cx,
+                    )
+                })
+                .await
+                .expect("connected completion request");
+            assert!(
+                options
+                    .into_iter()
+                    .flat_map(|response| response.completions)
+                    .any(
+                        |completion| matches!(&completion.source, project::CompletionSource::Lsp {
+                    server_id: provider, lsp_completion, ..
+                } if *provider == server_id && lsp_completion.label == "message()")
+                    )
+            );
+
+            for (from, to, errors_expected) in [
+                ("Greeting()", "MissingGreeting()", true),
+                ("MissingGreeting()", "Greeting()", false),
+            ] {
+                probe.update(cx, |buffer, cx| {
+                    let offset = buffer.text().rfind(from).expect("fixture constructor call");
+                    buffer.edit([(offset..offset + from.len(), to)], None, cx);
+                });
+                project
+                    .update(cx, |project, cx| project.save_buffer(probe.clone(), cx))
+                    .await
+                    .expect("save the changed remote Kotlin probe");
+                let deadline = Instant::now() + Duration::from_secs(45);
+                loop {
+                    cx.run_until_parked();
+                    let errors = project.read_with(cx, |project, cx| {
+                        project
+                            .diagnostic_summaries(false, cx)
+                            .find(|(path, id, _)| *path == probe_path && *id == server_id)
+                            .map_or(0, |(_, _, diagnostics)| diagnostics.error_count)
+                    });
+                    if (errors > 0) == errors_expected {
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "fallback diagnostic did not update"
+                    );
+                    cx.background_executor
+                        .timer(Duration::from_millis(200))
+                        .await;
+                }
+            }
+            eprintln!("Connected fallback launch {launch} passed with server {server_id}");
+            if launch == 1 {
+                previous = Some(server_id);
+                project.update(cx, |project, cx| {
+                    project.restart_language_servers_for_buffers(
+                        vec![probe.clone(), source.clone()],
+                        HashSet::from_iter([LanguageServerSelector::Name(fallback.clone())]),
+                        true,
+                        cx,
+                    );
+                });
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    async fn verify_docker_java_definition_opens_host_kotlin_source(
+        container_variable: &str,
+        project_root: &Path,
+        build_kind: project::jvm_project::JdtlsImportedBuildKind,
+        greeting_reference: language::PointUtf16,
+        cx: &mut TestAppContext,
+    ) {
+        use project::jvm_project::{JdtlsImportedBuildKind, KotlinBuildSystem};
+        use std::time::{Duration, Instant};
+
+        let kotlin_build_system = match build_kind {
+            JdtlsImportedBuildKind::Maven => KotlinBuildSystem::Maven,
+            JdtlsImportedBuildKind::Gradle => KotlinBuildSystem::Gradle,
+            JdtlsImportedBuildKind::Unknown => panic!("the fixture must use a known build system"),
+        };
+        let (project, worktree) = connect_docker_jvm_project(
+            container_variable,
+            project_root,
+            &[("java", "6.8.30"), ("kotlin", "0.3.5")],
+            cx,
+        )
+        .await;
+        let rpc = project.read_with(cx, |project, cx| {
+            project
+                .remote_client()
+                .expect("Docker client")
+                .read(cx)
+                .proto_client()
+        });
+        let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
+        let store = project.read_with(cx, |project, _| project.lsp_store());
+        let (java_mismatch, kotlin_mismatch) = futures::join!(
+            rpc.request(proto::GetJdtlsProjectSnapshot {
+                project_id: proto::REMOTE_SERVER_PROJECT_ID,
+                worktree_id: worktree_id.to_proto(),
+                protocol_version: u32::MAX,
+                request_id: 1,
+            }),
+            rpc.request(proto::GetKotlinWorkspaceSnapshot {
+                project_id: proto::REMOTE_SERVER_PROJECT_ID,
+                worktree_id: worktree_id.to_proto(),
+                protocol_version: u32::MAX,
+                request_id: 1,
+            }),
+        );
+        for (error, expected) in [
+            (
+                java_mismatch
+                    .expect_err("the Docker host must reject an incompatible Java snapshot"),
+                "Java project snapshot protocol mismatch",
+            ),
+            (
+                kotlin_mismatch
+                    .expect_err("the Docker host must reject an incompatible Kotlin snapshot"),
+                "Kotlin workspace snapshot protocol mismatch",
+            ),
+        ] {
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+        }
+        eprintln!("Docker host rejected incompatible Java and Kotlin JVM snapshots before trust");
+        let restricted = rpc
+            .request(proto::SetJvmProjectConsumers {
+                project_id: proto::REMOTE_SERVER_PROJECT_ID,
+                protocol_version: 1,
+                generation: 1,
+                roots: vec![ProjectPath::root_path(worktree_id).to_proto()],
+            })
+            .await
+            .expect_err("the container must reject JVM consumers before trust");
+        assert!(
+            format!("{restricted:#}").contains("Trust the current host project"),
+            "{restricted:#}"
+        );
+        assert_eq!(
+            store.read_with(cx, |store, _| store.language_server_statuses().count()),
+            0
+        );
+        trust_docker_jvm_worktree(&project, worktree_id, cx);
+        store.update(cx, |store, cx| {
+            store
+                .set_default_jvm_project_languages_enabled(true, cx)
+                .expect("select the trusted container's default JVM providers");
+        });
+        let kotlin_source = rel_path("library/src/main/kotlin/evidence/Greeting.kt");
+        let (_kotlin_buffer, _kotlin_handle) = project
+            .update(cx, |project, cx| {
+                project.open_buffer_with_lsp((worktree_id, kotlin_source), cx)
+            })
+            .await
+            .expect("open Kotlin source through the Docker connection");
+        let (java_buffer, _java_handle) = project
+            .update(cx, |project, cx| {
+                project.open_buffer_with_lsp(
+                    (
+                        worktree_id,
+                        rel_path("application/src/main/java/evidence/Main.java"),
+                    ),
+                    cx,
+                )
+            })
+            .await
+            .expect("open Java source through the Docker connection");
+        let deadline = Instant::now() + Duration::from_secs(90);
+        let mut refresh_at = Instant::now();
+        let mut navigate_at = Instant::now();
+        let links = loop {
+            cx.run_until_parked();
+            let ready = store.read_with(cx, |store, _| {
+                store
+                    .jdtls_project_snapshot(worktree_id)
+                    .is_some_and(|(snapshot, current)| {
+                        current
+                            && ["application", "library"].iter().all(|module| {
+                                snapshot.projects.iter().any(|project| {
+                                    project.module_root.path.as_ref() == rel_path(module)
+                                        && project.imported_build_kind == build_kind
+                                        && (*module != "application"
+                                            || project
+                                                .project_references
+                                                .iter()
+                                                .any(|reference| reference == "library"))
+                                })
+                            })
+                    })
+                    && store.kotlin_workspace_snapshot(worktree_id).is_some_and(
+                        |(snapshot, current)| {
+                            current
+                                && ["application", "library"].iter().all(|module| {
+                                    snapshot.projects.iter().any(|project| {
+                                        project.module_root.path.as_ref() == rel_path(module)
+                                            && project.build_system == kotlin_build_system
+                                    })
+                                })
+                        },
+                    )
+            });
+            if ready && Instant::now() >= navigate_at {
+                let links = store
+                    .update(cx, |store, cx| {
+                        store.definitions(&java_buffer, greeting_reference, cx)
+                    })
+                    .await
+                    .expect("container definition request")
+                    .expect("container definition response");
+                if !links.is_empty() {
+                    break links;
+                }
+                navigate_at = Instant::now() + Duration::from_secs(1);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "container providers did not resolve the Kotlin definition: {:?}",
+                store.read_with(cx, |store, _| (
+                    store
+                        .language_server_statuses()
+                        .map(|(_, status)| status.name.to_string())
+                        .collect::<Vec<_>>(),
+                    store
+                        .jdtls_project_snapshot(worktree_id)
+                        .map(|(snapshot, current)| (
+                            snapshot
+                                .projects
+                                .iter()
+                                .map(|project| (
+                                    project.module_root.path.clone(),
+                                    project.imported_build_kind,
+                                    project.project_references.clone(),
+                                ))
+                                .collect::<Vec<_>>(),
+                            current
+                        )),
+                    store
+                        .kotlin_workspace_snapshot(worktree_id)
+                        .map(|(snapshot, current)| (
+                            snapshot
+                                .projects
+                                .iter()
+                                .map(|project| (
+                                    project.module_root.path.clone(),
+                                    project.build_system,
+                                ))
+                                .collect::<Vec<_>>(),
+                            current,
+                        )),
+                    store.jdtls_project_query_failed(worktree_id),
+                    store.kotlin_workspace_query_failed(worktree_id),
+                ))
+            );
+            if !ready && Instant::now() >= refresh_at {
+                store.update(cx, |store, cx| {
+                    store.refresh_jdtls_project(worktree_id, cx);
+                    store.refresh_kotlin_workspace(worktree_id, cx);
+                });
+                refresh_at = Instant::now() + Duration::from_secs(5);
+            }
+            cx.background_executor
+                .timer(Duration::from_millis(100))
+                .await;
+        };
+        let [link] = links.as_slice() else {
+            panic!(
+                "expected one Kotlin source destination, got {}",
+                links.len()
+            );
+        };
+        link.target.buffer.read_with(cx, |buffer, _| {
+            let file = project::File::from_dyn(buffer.file()).expect("remote source file");
+            assert_eq!(file.path.as_ref(), kotlin_source);
+            assert!(!file.is_local);
+        });
+        store.read_with(cx, |store, _| {
+            assert!(store.as_local().is_none());
+            let providers = store.language_server_statuses().collect::<Vec<_>>();
+            assert_eq!(providers.len(), 2);
+            for (id, _) in providers {
+                assert!(store.language_server_for_id(id).is_none());
+            }
+        });
+        verify_docker_dependency_path_revocation(
+            container_variable,
+            project_root,
+            &project,
+            worktree_id,
+            cx,
+        )
+        .await;
+    }
+
+    #[cfg(unix)]
+    async fn verify_docker_dependency_path_revocation(
+        container_variable: &str,
+        project_root: &Path,
+        project: &Entity<Project>,
+        worktree_id: settings::WorktreeId,
+        cx: &mut TestAppContext,
+    ) {
+        use std::time::{Duration, Instant};
+
+        let container_id =
+            std::env::var(container_variable).expect("disposable navigation container");
+        let settings_path = project_root.join(".zed/settings.json");
+        let settings_path = settings_path.to_str().expect("UTF-8 fixture settings path");
+        let original_settings = util::command::new_command("docker")
+            .args(["exec", &container_id, "cat", settings_path])
+            .output()
+            .await
+            .expect("read the Docker fixture settings");
+        assert!(original_settings.status.success());
+        let original_settings =
+            String::from_utf8(original_settings.stdout).expect("Docker fixture settings are UTF-8");
+        let mut private_settings: serde_json::Value =
+            serde_json::from_str(&original_settings).expect("Docker fixture settings are JSON");
+        assert!(private_settings.get("private_files").is_none());
+        private_settings["private_files"] = serde_json::json!(["library"]);
+        let private_settings = private_settings.to_string();
+        let write_settings = |contents: &str| {
+            let mut command = util::command::new_command("docker");
+            command.args([
+                "exec",
+                &container_id,
+                "sh",
+                "-ec",
+                "printf '%s' \"$1\" > \"$2.groovy-test\"; mv \"$2.groovy-test\" \"$2\"",
+                "groovy-docker-privacy",
+                contents,
+                settings_path,
+            ]);
+            command
+        };
+
+        cx.update(|cx| {
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+            jvm_ui::init(cx);
+        });
+        let (window, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace = window.read_with(cx, |window, _| window.workspace().clone());
+        let async_cx = cx.update(|window, cx| window.to_async(cx));
+        let panel = jvm_ui::DependenciesPanel::load(workspace.downgrade(), async_cx)
+            .await
+            .expect("connected Docker Dependencies panel");
+        panel.update_in(cx, |panel, window, cx| {
+            panel.set_active(true, window, cx);
+        });
+        let client = project.read_with(cx, |project, cx| {
+            project
+                .remote_client()
+                .expect("Docker connection")
+                .read(cx)
+                .proto_client()
+        });
+        for library_visible in [true, false, true] {
+            if !library_visible {
+                let output = write_settings(&private_settings)
+                    .output()
+                    .await
+                    .expect("update host worktree privacy");
+                assert!(output.status.success(), "{:?}", output.stderr);
+            }
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let matched = loop {
+                cx.run_until_parked();
+                let matched =
+                    panel.read_with(cx, |panel, _| {
+                        let (status, rows, navigation) = panel.snapshot_for_test();
+                        let has_module = |provider: &str, name: &str| {
+                            rows.iter().any(|row| {
+                                row.accessibility_label.starts_with(provider)
+                                    && row.accessibility_label.contains(name)
+                            })
+                        };
+                        let has_library_path = navigation
+                            .values()
+                            .any(|target| target.path.starts_with(rel_path("library")));
+                        has_module("JDTLS module ", "application")
+                            && has_module("Kotlin LSP module ", "application")
+                            && has_module("JDTLS module ", "library") == library_visible
+                            && has_module("Kotlin LSP module ", "library") == library_visible
+                            && has_library_path == library_visible
+                            && (library_visible
+                                || matches!(
+                            status,
+                            language_tools::language_tool_tree::LanguageToolTreeStatus::Partial(_)
+                        ))
+                    });
+                if matched || Instant::now() >= deadline {
+                    break matched;
+                }
+                cx.background_executor
+                    .timer(Duration::from_millis(100))
+                    .await;
+            };
+            if !library_visible {
+                let (java, kotlin) = futures::join!(
+                    client.request(proto::GetJdtlsProjectSnapshot {
+                        project_id: proto::REMOTE_SERVER_PROJECT_ID,
+                        worktree_id: worktree_id.to_proto(),
+                        protocol_version: project::jvm_project::JDTLS_SNAPSHOT_PROTOCOL_VERSION,
+                        request_id: u64::MAX,
+                    }),
+                    client.request(proto::GetKotlinWorkspaceSnapshot {
+                        project_id: proto::REMOTE_SERVER_PROJECT_ID,
+                        worktree_id: worktree_id.to_proto(),
+                        protocol_version: 1,
+                        request_id: u64::MAX,
+                    })
+                );
+                let restored = write_settings(&original_settings)
+                    .output()
+                    .await
+                    .expect("restore the fixture's visible paths");
+                assert!(restored.status.success(), "{:?}", restored.stderr);
+                let java = java.expect("Java snapshot with library private");
+                let kotlin = kotlin.expect("Kotlin snapshot with library private");
+                let java_roots = java
+                    .projects
+                    .iter()
+                    .map(|project| project.module_root.as_str())
+                    .collect::<Vec<_>>();
+                let kotlin_roots = kotlin
+                    .projects
+                    .iter()
+                    .map(|project| project.module_root.as_str())
+                    .collect::<Vec<_>>();
+                eprintln!(
+                    "Docker worktree {} with library private: Java {java_roots:?}, Kotlin {kotlin_roots:?}; Dependencies matched {matched}",
+                    project_root.display(),
+                );
+                assert!(java.partial && kotlin.partial);
+                assert!(
+                    java_roots.contains(&"application") && kotlin_roots.contains(&"application")
+                );
+                assert!(!java_roots.contains(&"library") && !kotlin_roots.contains(&"library"));
+                assert!(java.projects.iter().all(|project| {
+                    !project
+                        .project_references
+                        .iter()
+                        .any(|reference| reference == "library")
+                }));
+            }
+            assert!(
+                matched,
+                "Docker Dependencies did not reflect library visibility {library_visible}"
+            );
+        }
+        eprintln!(
+            "Docker worktree {} restored both provider rows and the library navigation target without manual refresh",
+            project_root.display(),
+        );
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    #[ignore = "requires GROOVY_JAVA_DEBUG_CONTAINER with the pinned offline Maven and Java Debug fixture"]
+    async fn docker_maven_java_debug_stops_at_host_source(cx: &mut TestAppContext) {
+        docker_java_debug_stops_at_host_source(false, cx).await;
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    #[ignore = "requires GROOVY_JAVA_DEBUG_CONTAINER with the pinned offline Gradle and Java Debug fixture"]
+    async fn docker_gradle_java_debug_stops_at_host_source(cx: &mut TestAppContext) {
+        docker_java_debug_stops_at_host_source(true, cx).await;
+    }
+
+    #[cfg(unix)]
+    async fn docker_java_debug_stops_at_host_source(gradle: bool, cx: &mut TestAppContext) {
+        use project::{
+            debugger::{
+                breakpoint_store::{Breakpoint, BreakpointEditAction, BreakpointWithPosition},
+                session::{OutputToken, SessionQuirks, ThreadId, ThreadStatus},
+            },
+            jvm_project::JdtlsImportedBuildKind,
+        };
+        use std::time::{Duration, Instant};
+
+        let (build_tool, root, main_class, line, class_paths): (_, _, _, u32, &[_]) = if gradle {
+            (
+                "Gradle",
+                "/workspaces/gradle",
+                "Main",
+                5,
+                &[
+                    "/workspaces/gradle/application/build/classes/java/main",
+                    "/workspaces/gradle/library/build/classes/kotlin/main",
+                    "/qualification/state/kotlin-stdlib.jar",
+                ],
+            )
+        } else {
+            (
+                "Maven",
+                "/workspaces/maven",
+                "DebugMain",
+                7,
+                &["/workspaces/maven/application/target/classes"],
+            )
+        };
+        let (project, worktree) = connect_docker_jvm_project(
+            "GROOVY_JAVA_DEBUG_CONTAINER",
+            Path::new(root),
+            &[("java", "6.8.30")],
+            cx,
+        )
+        .await;
+        cx.update(dap::transport::use_real_transport_for_test);
+        let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
+        let source = format!("application/src/main/java/evidence/{main_class}.java");
+        let source = rel_path(&source);
+        let qualified_class = format!("evidence.{main_class}");
+        let main_method = format!("{main_class}.main");
+        let expected_output = if gradle {
+            "Hello from Kotlin generated"
+        } else {
+            "42"
+        };
+        let build_kind = if gradle {
+            JdtlsImportedBuildKind::Gradle
+        } else {
+            JdtlsImportedBuildKind::Maven
+        };
+        let source_path = ProjectPath {
+            worktree_id,
+            path: source.into(),
+        };
+        let definition = DebugTaskDefinition {
+            label: format!("Debug {build_tool} Java main").into(),
+            adapter: "Java".into(),
+            config: json!({
+                "request": "launch",
+                "mainClass": qualified_class,
+                "projectName": "application",
+                "classPaths": class_paths,
+                "cwd": root,
+                "stopOnEntry": false,
+                "console": "internalConsole",
+            }),
+            tcp_connection: None,
+        };
+        let rpc = project.read_with(cx, |project, cx| {
+            project
+                .remote_client()
+                .expect("Docker client")
+                .read(cx)
+                .proto_client()
+        });
+        let denied = rpc
+            .request(proto::GetDebugAdapterBinary {
+                project_id: proto::REMOTE_SERVER_PROJECT_ID,
+                session_id: 1,
+                worktree_id: worktree_id.to_proto(),
+                definition: Some(definition.to_proto()),
+            })
+            .await
+            .expect_err("the Docker project host must reject untrusted Java Debug");
+        assert!(
+            denied.to_string().contains("Trust the project"),
+            "{denied:#}"
+        );
+        trust_docker_jvm_worktree(&project, worktree_id, cx);
+
+        let (java_buffer, _java_handle) = project
+            .update(cx, |project, cx| {
+                project.open_buffer_with_lsp((worktree_id, source), cx)
+            })
+            .await
+            .expect("open the current Docker Java source");
+        let store = project.read_with(cx, |project, _| project.lsp_store());
+        let deadline = Instant::now() + Duration::from_secs(90);
+        loop {
+            cx.run_until_parked();
+            if store.read_with(cx, |store, _| {
+                store
+                    .jdtls_project_snapshot(worktree_id)
+                    .is_some_and(|(snapshot, current)| {
+                        current
+                            && snapshot.projects.iter().any(|project| {
+                                project.module_root.path.as_ref() == rel_path("application")
+                                    && project.membership.is_imported()
+                                    && project.imported_build_kind == build_kind
+                            })
+                    })
+            }) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "JDTLS did not import the Docker {build_tool} application"
+            );
+            store.update(cx, |store, cx| store.refresh_jdtls_project(worktree_id, cx));
+            cx.background_executor
+                .timer(Duration::from_millis(500))
+                .await;
+        }
+
+        project
+            .read_with(cx, |project, _| project.breakpoint_store())
+            .update(cx, |breakpoints, cx| {
+                let position = java_buffer
+                    .read(cx)
+                    .snapshot()
+                    .anchor_after(Point::new(line - 1, 0));
+                breakpoints.toggle_breakpoint(
+                    java_buffer.clone(),
+                    BreakpointWithPosition {
+                        position,
+                        bp: Breakpoint::new_standard(),
+                    },
+                    BreakpointEditAction::Toggle,
+                    cx,
+                );
+            });
+        let dap_store = project.read_with(cx, |project, _| project.dap_store());
+        let container = std::env::var("GROOVY_JAVA_DEBUG_CONTAINER").expect("Docker fixture ID");
+        assert_eq!(
+            docker_java_debug_processes(&container, &qualified_class).await,
+            (vec![], vec![])
+        );
+        for cancel in [true, false] {
+            let session = dap_store.update(cx, |store, cx| {
+                store.new_session(
+                    Some(definition.label.clone()),
+                    definition.adapter.clone(),
+                    task::SharedTaskContext::default(),
+                    None,
+                    SessionQuirks::default(),
+                    cx,
+                )
+            });
+            dap_store
+                .update(cx, |store, cx| {
+                    store.boot_session(session.clone(), definition.clone(), worktree.clone(), cx)
+                })
+                .await
+                .expect(
+                    "launch the installed Java adapter through Groovy's connected Debug session",
+                );
+            session.read_with(cx, |session, _| {
+                let client = session.adapter_client().expect("started Java Debug client");
+                assert!(client.binary().connection.is_none());
+                assert!(
+                    client
+                        .binary()
+                        .arguments
+                        .iter()
+                        .any(|argument| argument == "java-debug-relay")
+                );
+            });
+
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let thread = loop {
+                cx.run_until_parked();
+                let frame = session.update(cx, |session, cx| {
+                    if !session.any_stopped_thread() {
+                        return None;
+                    }
+                    let thread = session
+                        .threads(cx)
+                        .into_iter()
+                        .find(|(_, status)| *status == ThreadStatus::Stopped)?
+                        .0;
+                    let thread = ThreadId(thread.id);
+                    session
+                        .stack_frames(thread, cx)
+                        .ok()?
+                        .into_iter()
+                        .find_map(|frame| {
+                            let frame_path = frame.dap.source?.path?;
+                            let mapped = project.read(cx).find_project_path(frame_path, cx)?;
+                            (mapped == source_path
+                                && frame.dap.line == u64::from(line)
+                                && frame.dap.name.contains(&main_method))
+                            .then_some(thread)
+                        })
+                });
+                if let Some(thread) = frame {
+                    break thread;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "connected Java Debug did not stop at {source}:{line}"
+                );
+                cx.background_executor
+                    .timer(Duration::from_millis(100))
+                    .await;
+            };
+            let (debuggees, relays) =
+                docker_java_debug_processes(&container, &qualified_class).await;
+            let [debuggee] = debuggees.as_slice() else {
+                panic!("expected one paused host debuggee: {debuggees:?}");
+            };
+            let [relay] = relays.as_slice() else {
+                panic!("expected one active host relay: {relays:?}");
+            };
+            eprintln!(
+                "Connected Docker Debug stopped at {root}/{source}:{line} with debuggee {debuggee} and relay {relay}"
+            );
+
+            if cancel {
+                let session_id = session.read_with(cx, |session, _| session.session_id());
+                dap_store
+                    .update(cx, |store, cx| store.shutdown_session(session_id, cx))
+                    .await
+                    .expect("stop the paused Java Debug session");
+                assert!(
+                    dap_store.read_with(cx, |store, _| store.session_by_id(session_id).is_none())
+                );
+            } else {
+                session.update(cx, |session, cx| session.continue_thread(thread, cx));
+            }
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                cx.run_until_parked();
+                let (debuggees, relays) =
+                    docker_java_debug_processes(&container, &qualified_class).await;
+                if session.read_with(cx, |session, _| session.is_terminated())
+                    && debuggees.is_empty()
+                    && relays.is_empty()
+                {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "connected Debug did not finish after cancel={cancel}; debuggees {debuggees:?}, relays {relays:?}"
+                );
+                cx.background_executor
+                    .timer(Duration::from_millis(100))
+                    .await;
+            }
+            eprintln!(
+                "Connected Docker Debug removed host debuggee {debuggee} and relay {relay}; cancel={cancel}"
+            );
+            if !cancel {
+                session.read_with(cx, |session, _| {
+                    let (events, _) = session.output(OutputToken(0));
+                    let stdout = events
+                        .filter(|event| event.category == Some(dap::OutputEventCategory::Stdout))
+                        .map(|event| event.output.as_str())
+                        .collect::<String>();
+                    assert_eq!(stdout.trim(), expected_output);
+                });
+                eprintln!("Connected Docker Debug continued to stdout: {expected_output}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    async fn docker_java_debug_processes(
+        container: &str,
+        main_class: &str,
+    ) -> (Vec<u32>, Vec<u32>) {
+        let output = util::command::new_command("docker")
+            .args(["top", container, "-eo", "pid,args"])
+            .output()
+            .await
+            .expect("observe the disposable Docker Debug processes");
+        assert!(output.status.success(), "{:?}", output.stderr);
+        let mut debuggees = Vec::new();
+        let mut relays = Vec::new();
+        for line in std::str::from_utf8(&output.stdout)
+            .expect("Docker process list")
+            .lines()
+            .skip(1)
+        {
+            let (pid, command) = line
+                .trim_start()
+                .split_once(char::is_whitespace)
+                .expect("Docker process columns");
+            if command.split_whitespace().last() == Some(main_class) {
+                debuggees.push(pid.parse().expect("Java debuggee PID"));
+            }
+            if command
+                .split_whitespace()
+                .any(|part| part == "java-debug-relay")
+            {
+                relays.push(pid.parse().expect("Java Debug relay PID"));
+            }
+        }
+        (debuggees, relays)
+    }
+
+    #[cfg(unix)]
     async fn connected_jvm_process_obeys_host_trust(
         name: &'static str,
         cx: &mut TestAppContext,
@@ -2287,6 +3574,17 @@ mod jvm_tools_runtime_tests {
             cx: &mut TestAppContext,
             server_cx: &mut TestAppContext,
         ) -> Self {
+            Self::new_with_http_client(maven, scoped, Arc::new(BlockedHttpClient), cx, server_cx)
+                .await
+        }
+
+        async fn new_with_http_client(
+            maven: bool,
+            scoped: bool,
+            http_client: Arc<dyn http_client::HttpClient>,
+            cx: &mut TestAppContext,
+            server_cx: &mut TestAppContext,
+        ) -> Self {
             cx.update(|cx| {
                 let settings = SettingsStore::test(cx);
                 cx.set_global(settings);
@@ -2324,9 +3622,13 @@ mod jvm_tools_runtime_tests {
             if maven {
                 tree["pom.xml"] = "<project/>".into();
                 tree["application"]["pom.xml"] = "<project/>".into();
+                tree["mvnw"] = "fixture wrapper".into();
+                tree["mvnw.cmd"] = "fixture wrapper".into();
             } else {
                 tree["settings.gradle.kts"] = "include(\":application\")".into();
                 tree["application"]["build.gradle.kts"] = "plugins { kotlin(\"jvm\") }".into();
+                tree["gradlew"] = "fixture wrapper".into();
+                tree["gradlew.bat"] = "fixture wrapper".into();
             }
             fs.insert_tree(root_path, tree).await;
             let transport = server_cx.new(|_| crate::NativeProjectTransport::default());
@@ -2354,7 +3656,7 @@ mod jvm_tools_runtime_tests {
             let java_servers = languages.register_fake_lsp("Java", FakeLspAdapter {
                 name:"jdtls",
                 capabilities:lsp::ServerCapabilities {execute_command_provider:Some(lsp::ExecuteCommandOptions {
-                    commands:vec!["java.project.getAll".into(),"java.project.getSettings".into(),"groovy.maven.importedProjects".into(),"groovy.gradle.importedProjects".into()], ..Default::default()
+                    commands:vec!["java.project.getAll".into(),"java.project.getSettings".into(),"groovy.maven.importedProjects".into(),"groovy.gradle.importedProjects".into(),"groovy.maven.projectDetails".into(),"groovy.gradle.projectDetails".into()], ..Default::default()
                 }), ..Default::default()},
                 initializer:Some(Box::new(move |server| {
                     let root_uri = root_uri.clone(); let module_uri = module_uri.clone(); let source_path = source_path.clone();
@@ -2368,6 +3670,25 @@ mod jvm_tools_runtime_tests {
                                 assert_eq!(argument["rootUri"], root_uri); assert_eq!(argument["cachedOnly"], true);
                                 let selected = (params.command == "groovy.maven.importedProjects") == maven;
                                 Ok(Some(json!({"version":1,"rootUri":root_uri,"projects":if selected {vec![json!({"projectUri":module_uri,"javaNature":true})]} else {Vec::new()},"partial":false,"fullSynchronizationKnown":false})))
+                            }
+                            "groovy.maven.projectDetails" if maven => Ok(Some(json!({
+                                "version":1,"rootUri":root_uri,"cachedOnly":true,
+                                "reactorOrderKnown":false,"unavailablePomUris":[],
+                                "lifecycles":[{"id":"default","phases":["compile","verify"]}],
+                                "projects":[{"pomUri":format!("{module_uri}pom.xml"),"groupId":"fixture","artifactId":"application","version":"1","packaging":"jar","moduleUris":[],"profiles":{},"inheritedProfileDefinitionsKnown":false,"plugins":[]}]
+                            }))),
+                            "groovy.gradle.projectDetails" if !maven => {
+                                let details = json!({"javaSourceSetsKnown":false,"sourceSets":[],"tasks":[
+                                    {"path":":application:check","optionsComplete":true,"options":[
+                                        {"name":"probe","description":"Fixture Boolean property","declaredType":"org.gradle.api.provider.Property<java.lang.Boolean>"}]},
+                                    {"path":":application:assemble","optionsComplete":false,"options":[]}]});
+                                Ok(Some(json!({
+                                    "version":2,"rootUri":root_uri,"sourceSetsKnown":false,
+                                    "projects":[{"buildRootUri":root_uri,"moduleUri":module_uri,"projectPath":":application","name":"application",
+                                        "tasks":[{"path":":application:check","name":"check","group":null,"description":null,"optionsKnown":false},
+                                                 {"path":":application:assemble","name":"assemble","group":null,"description":null,"optionsKnown":false}],
+                                        "detailsJson": details.to_string()}]
+                                })))
                             }
                             _ => anyhow::bail!("Unexpected mounted fixture provider command"),
                         }}
@@ -2386,7 +3707,7 @@ mod jvm_tools_runtime_tests {
                     crate::HeadlessAppState {
                         session,
                         fs: fs.clone(),
-                        http_client: Arc::new(BlockedHttpClient),
+                        http_client,
                         node_runtime: NodeRuntime::unavailable(),
                         languages,
                         extension_host_proxy: Arc::new(ExtensionHostProxy::new()),
@@ -2649,6 +3970,350 @@ mod jvm_tools_runtime_tests {
                 recovered_kotlin.server.server_id()
             );
             self.assert_client_has_no_provider(cx);
+        }
+    }
+
+    #[gpui::test]
+    async fn remote_kotlin_release_check_obeys_the_project_host_network_policy(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let fixture = GroovyRemoteWorkspaceFixture::new(true, true, cx, server_cx).await;
+        let store = fixture
+            .project
+            .read_with(cx, |project, _| project.lsp_store());
+        assert!(
+            store
+                .update(cx, |store, cx| store.check_kotlin_lsp_release(cx))
+                .is_err()
+        );
+        fixture.trust(cx, server_cx);
+        let error = store
+            .update(cx, |store, cx| store.check_kotlin_lsp_release(cx))
+            .expect("trusted direct release check")
+            .await
+            .expect_err("the fixture host forbids HTTP");
+        assert!(
+            error
+                .to_string()
+                .contains("Could not reach the official Kotlin LSP release from the project host"),
+            "{error:#}"
+        );
+    }
+
+    #[gpui::test]
+    async fn remote_kotlin_release_check_returns_only_the_hosts_standalone_archive(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let extension = match std::env::consts::OS {
+            "macos" => "sit",
+            "linux" => "tar.gz",
+            "windows" => "win.zip",
+            _ => return,
+        };
+        let (host_suffix, other_suffix) = match std::env::consts::ARCH {
+            "aarch64" => ("-aarch64", ""),
+            "x86_64" => ("", "-aarch64"),
+            _ => return,
+        };
+        let requests = Arc::new(AtomicUsize::new(0));
+        let host_http = FakeHttpClient::create({
+            let requests = requests.clone();
+            move |request| {
+                assert_ne!(request.uri().host(), Some("download.jetbrains.com"));
+                let response = if request.uri()
+                    == "https://api.github.com/repos/Kotlin/kotlin-lsp/releases/latest"
+                {
+                    assert_eq!(request.method(), http_client::Method::GET);
+                    let suffix = match requests.fetch_add(1, Ordering::SeqCst) {
+                        0 => other_suffix,
+                        1 => host_suffix,
+                        _ => panic!("extra Kotlin release metadata request"),
+                    };
+                    let archive = format!(
+                        "https://download.jetbrains.com/language-server/kotlin-server/271.2085.0/kotlin-server-271.2085.0{suffix}.{extension}"
+                    );
+                    let body = json!({
+                        "tag_name": "kotlin-lsp/v271.2085.0",
+                        "body": format!("**Standalone Kotlin LSP Archive**\n* [Download]({archive}) | [SHA-256]({archive}.sha256)"),
+                    });
+                    http_client::Response::builder().body(body.to_string().into())
+                } else {
+                    http_client::Response::builder()
+                        .status(404)
+                        .body(Default::default())
+                };
+                async move { Ok(response?) }
+            }
+        });
+        let mut fixture = GroovyRemoteWorkspaceFixture::new_with_http_client(
+            true, true, host_http, cx, server_cx,
+        )
+        .await;
+        let store = fixture
+            .project
+            .read_with(cx, |project, _| project.lsp_store());
+        store.read_with(cx, |store, _| {
+            assert!(store.supports_kotlin_lsp_release_check())
+        });
+        assert!(
+            store
+                .update(cx, |store, cx| store.check_kotlin_lsp_release(cx))
+                .is_err()
+        );
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+        fixture.trust(cx, server_cx);
+        for expected in [None, Some(semver::Version::new(271, 2085, 0))] {
+            let release = store
+                .update(cx, |store, cx| store.check_kotlin_lsp_release(cx))
+                .expect("trusted direct host release check")
+                .await
+                .expect("host release metadata response");
+            assert_eq!(release, expected);
+        }
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        fixture.assert_client_has_no_provider(cx);
+    }
+
+    #[gpui::test]
+    async fn remote_jvm_workspace_runs_ordered_tasks_only_with_a_current_host_plan(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        use futures::channel::oneshot;
+        use project::jvm_project::{
+            GradleOperationOption, JvmBuildOperation, JvmBuildOperationReceipt,
+        };
+
+        struct TaskTerminal {
+            pending: async_channel::Sender<(
+                task::SpawnInTerminal,
+                oneshot::Sender<()>,
+                oneshot::Receiver<bool>,
+            )>,
+        }
+
+        impl workspace::TerminalProvider for TaskTerminal {
+            fn spawn(
+                &self,
+                _: task::SpawnInTerminal,
+                _: &mut gpui::Window,
+                _: &mut gpui::App,
+            ) -> gpui::Task<Option<anyhow::Result<std::process::ExitStatus>>> {
+                panic!("Remote JVM operations must use checked terminal preparation")
+            }
+
+            fn spawn_prepared(
+                &self,
+                task: task::SpawnInTerminal,
+                handle: Option<StructuredTaskHandle>,
+                prepare: workspace::TaskLaunchPreparation,
+                window: &mut gpui::Window,
+                cx: &mut gpui::App,
+            ) -> gpui::Task<Option<anyhow::Result<std::process::ExitStatus>>> {
+                let pending = self.pending.clone();
+                window.to_async(cx).spawn(async move |cx| {
+                    assert!(
+                        handle.is_some(),
+                        "remote build uses a cancellable Task handle"
+                    );
+                    let prepared = prepare(task.clone(), cx).await.expect("prepared Task");
+                    prepared
+                        .validate_task_identity(&task)
+                        .expect("preserve the host plan");
+                    let check = prepared.check_before_spawn.expect("live host renewal");
+                    let (release, held) = oneshot::channel();
+                    let (complete, outcome) = oneshot::channel();
+                    pending
+                        .send((task, release, outcome))
+                        .await
+                        .expect("observe scheduled Task");
+                    held.await.expect("complete fixture preparation");
+                    let result = check(cx).await;
+                    complete
+                        .send(result.is_ok())
+                        .expect("observe validation result");
+                    Some(result.map(|()| std::process::ExitStatus::default()))
+                })
+            }
+        }
+
+        for maven in [true, false] {
+            let fixture = GroovyRemoteWorkspaceFixture::new(maven, true, cx, server_cx).await;
+            fixture.trust(cx, server_cx);
+            let client_store = fixture
+                .project
+                .read_with(cx, |project, _| project.lsp_store());
+            client_store
+                .update(cx, |store, cx| {
+                    store.set_default_jvm_project_languages_enabled(true, cx)
+                })
+                .expect("request direct host ownership");
+            cx.condition(&client_store, |store, _| {
+                store.remote_jvm_consumer_roots() == std::slice::from_ref(&fixture.root)
+            })
+            .await;
+            let worktree_id = fixture.root.worktree_id;
+            let host_store = fixture
+                .headless
+                .read_with(server_cx, |host, _| host.lsp_store.clone());
+            server_cx
+                .condition(&host_store, |store, _| {
+                    store
+                        .jdtls_project_snapshot(worktree_id)
+                        .is_some_and(|(_, current)| current)
+                })
+                .await;
+            if !maven {
+                let host_generation = host_store.read_with(server_cx, |store, _| {
+                    let (snapshot, _) = store
+                        .jdtls_project_snapshot(worktree_id)
+                        .expect("readonly host facts");
+                    assert!(
+                        snapshot
+                            .projects
+                            .iter()
+                            .all(|module| module.gradle.is_none())
+                    );
+                    snapshot.generation
+                });
+                let client = fixture.project.read_with(cx, |project, cx| {
+                    project
+                        .remote_client()
+                        .expect("framed connection")
+                        .read(cx)
+                        .proto_client()
+                });
+                let refused = client
+                    .request(proto::SynchronizeRemoteGradleMetadata {
+                        project_id: proto::REMOTE_SERVER_PROJECT_ID,
+                        protocol_version: 1,
+                        session_generation: 0,
+                        worktree_id: worktree_id.to_proto(),
+                    })
+                    .await;
+                assert!(
+                    refused.is_err(),
+                    "an earlier authorization cannot configure Gradle"
+                );
+                assert_eq!(
+                    host_store.read_with(server_cx, |store, _| {
+                        store
+                            .jdtls_project_snapshot(worktree_id)
+                            .expect("retained snapshot")
+                            .0
+                            .generation
+                    }),
+                    host_generation
+                );
+                client_store
+                    .update(cx, |store, cx| {
+                        store.synchronize_remote_gradle_metadata(Some(worktree_id), cx)
+                    })
+                    .expect("schedule explicit remote metadata synchronization")
+                    .await
+                    .expect("complete the current host metadata synchronization");
+            } else {
+                client_store.update(cx, |store, cx| store.refresh_jdtls_project(worktree_id, cx));
+            }
+            let operations = if maven {
+                ["compile", "verify"]
+                    .map(|phase| JvmBuildOperation::MavenPhase {
+                        lifecycle: "default".into(),
+                        phase: phase.into(),
+                    })
+                    .to_vec()
+            } else {
+                vec![
+                    JvmBuildOperation::GradleTaskWithOptions {
+                        path: ":application:check".into(),
+                        options: vec![GradleOperationOption {
+                            name: "no-probe".into(),
+                            value: None,
+                        }],
+                    },
+                    JvmBuildOperation::GradleTask {
+                        path: ":application:assemble".into(),
+                    },
+                ]
+            };
+            let receipt = |store: &project::lsp_store::LspStore| {
+                let (snapshot, current) = store.jdtls_project_snapshot(worktree_id)?;
+                current.then(|| JvmBuildOperationReceipt {
+                    server_id: snapshot.server_id,
+                    worktree_id,
+                    generation: snapshot.generation,
+                    module_root: ProjectPath {
+                        worktree_id,
+                        path: rel_path("application").into(),
+                    },
+                    operations: operations.clone(),
+                    maven_options: Default::default(),
+                })
+            };
+            cx.condition(&client_store, |store, cx| {
+                receipt(store)
+                    .is_some_and(|receipt| store.can_resolve_remote_jvm_operation(&receipt, cx))
+            })
+            .await;
+            let receipt = client_store.read_with(cx, |store, _| {
+                receipt(store).expect("current provider selection")
+            });
+            let (pending, tasks) = async_channel::unbounded();
+            let (container, view_cx) = cx.add_window_view(|window, cx| {
+                workspace::MultiWorkspace::test_new(fixture.project.clone(), window, cx)
+            });
+            let workspace =
+                container.read_with(view_cx, |container, _| container.workspace().clone());
+            workspace.update(view_cx, |workspace, _| {
+                workspace.set_terminal_provider(TaskTerminal { pending })
+            });
+
+            for invalidate in [false, true] {
+                workspace
+                    .update_in(view_cx, |workspace, window, cx| {
+                        workspace.run_jvm_operation(receipt.clone(), window, cx)
+                    })
+                    .expect("schedule the current remote operations");
+                let (task, release, outcome) = tasks
+                    .recv()
+                    .await
+                    .expect("host plan reached the Task terminal");
+                assert_eq!(task.args.first().map(String::as_str), Some("--offline"));
+                if maven {
+                    assert!(task.args.ends_with(&["compile".into(), "verify".into()]));
+                } else {
+                    assert_eq!(
+                        task.args,
+                        [
+                            "--offline",
+                            "--",
+                            ":application:check",
+                            "--no-probe",
+                            ":application:assemble"
+                        ]
+                    );
+                }
+                assert!(task.literal_command);
+                assert_eq!(task.literal_prefix_args, task.args.len());
+                let wrapper = if maven { "mvnw" } else { "gradlew" };
+                assert!(
+                    task.command
+                        .as_deref()
+                        .is_some_and(|command| command.contains(wrapper))
+                );
+                if invalidate {
+                    host_store
+                        .update(server_cx, |store, cx| store.set_host_jvm_session(None, cx))
+                        .expect("withdraw host ownership while the Task waits");
+                }
+                release.send(()).expect("release terminal preparation");
+                assert_eq!(
+                    outcome.await.expect("host authorization result"),
+                    !invalidate
+                );
+            }
         }
     }
 
@@ -3438,7 +5103,10 @@ mod jvm_tools_runtime_tests {
             "application/pom.xml"
         );
         assert!(client_selection.ignored_poms.is_empty());
-        for revoke_authority in [false, true] {
+        let remote = project.read_with(auto_refresh_cx, |project, _| {
+            project.remote_client().expect("remote client")
+        });
+        for invalidation in ["supersede", "revoke", "reconnect"] {
             let (started, started_receiver) = futures::channel::oneshot::channel();
             let (release, release_receiver) = futures::channel::oneshot::channel();
             lsp_store.update(auto_refresh_cx, |store, cx| {
@@ -3461,7 +5129,7 @@ mod jvm_tools_runtime_tests {
                 ["application/pom.xml"]
             );
             let held_generation = held.request_id;
-            if revoke_authority {
+            if invalidation == "revoke" {
                 let trust = auto_refresh_cx.update(|_, cx| {
                     cx.remove_global::<project::trusted_worktrees::TrustedWorktrees>()
                 });
@@ -3474,6 +5142,47 @@ mod jvm_tools_runtime_tests {
                 auto_refresh_cx.update(|_, cx| cx.set_global(trust));
                 lsp_store.update(auto_refresh_cx, |store, cx| {
                     store.refresh_jdtls_project(worktree_id, cx)
+                });
+            } else if invalidation == "reconnect" {
+                remote.update(auto_refresh_cx, |remote, cx| {
+                    remote.force_heartbeat_timeout(1, cx);
+                    assert_ne!(
+                        remote.connection_state(),
+                        remote::ConnectionState::Connected
+                    );
+                });
+                {
+                    let recovery = async {
+                        while remote
+                            .read_with(auto_refresh_cx, |remote, _| remote.connection_state())
+                            != remote::ConnectionState::Connected
+                        {
+                            auto_refresh_cx
+                                .background_executor
+                                .timer(std::time::Duration::from_millis(10))
+                                .await;
+                        }
+                    };
+                    let deadline = auto_refresh_cx
+                        .background_executor
+                        .timer(std::time::Duration::from_secs(5));
+                    futures::pin_mut!(recovery);
+                    assert!(matches!(
+                        futures::future::select(recovery, deadline).await,
+                        futures::future::Either::Left(_)
+                    ));
+                }
+                if release.send(()).is_err() {
+                    log::debug!("Disconnected JDTLS admission task already retired");
+                }
+                auto_refresh_cx.run_until_parked();
+                lsp_store.update(auto_refresh_cx, |store, cx| {
+                    assert!(
+                        store
+                            .jdtls_project_snapshot(worktree_id)
+                            .is_none_or(|(snapshot, _)| snapshot.generation > held_generation)
+                    );
+                    store.refresh_jdtls_project(worktree_id, cx);
                 });
             } else {
                 lsp_store.update(auto_refresh_cx, |store, cx| {
@@ -3488,7 +5197,7 @@ mod jvm_tools_runtime_tests {
             lsp_store.read_with(auto_refresh_cx, |store, _| {
                 let (current, fresh) = store
                     .jdtls_project_snapshot(worktree_id)
-                    .expect("fresh admission after supersession or restored authority");
+                    .expect("fresh admission after supersession, restored authority or reconnect");
                 assert!(fresh && current.generation > held_generation);
                 assert!(current.metadata.as_ref().is_some_and(|facts| {
                     facts
@@ -4111,6 +5820,115 @@ mod jvm_tools_runtime_tests {
                 .generation
         });
         assert!(restored_generation > previous_generation);
+
+        struct JavaProjectStatus;
+        impl lsp::notification::Notification for JavaProjectStatus {
+            type Params = serde_json::Value;
+            const METHOD: &'static str = "language/status";
+        }
+
+        restored_server.notify::<JavaProjectStatus>(json!({
+            "type": "ProjectStatus",
+            "message": "WARNING",
+        }));
+        server_cx.run_until_parked();
+        panel_cx.run_until_parked();
+        assert!(
+            lsp_store.read_with(panel_cx, |store, _| {
+                !store.jdtls_project_import_failed(worktree_id)
+                    && store
+                        .jdtls_project_snapshot(worktree_id)
+                        .is_some_and(|(_, current)| current)
+            }),
+            "ordinary Java diagnostics must keep the current dependency snapshot"
+        );
+
+        restored_server.notify::<JavaProjectStatus>(json!({
+            "type": "Starting",
+            "message": "Updating Maven configuration",
+        }));
+        restored_server.notify::<lsp::notification::LogMessage>(lsp::LogMessageParams {
+            typ: lsp::MessageType::ERROR,
+            message: "Cannot access central in offline mode and maven-resources-plugin has not been downloaded at /private/host/repository".into(),
+        });
+        server_cx.run_until_parked();
+        panel_cx.run_until_parked();
+        assert!(
+            lsp_store.read_with(panel_cx, |store, _| {
+                !store.jdtls_project_import_failed(worktree_id)
+            }),
+            "the provider must confirm terminal status before withdrawing the snapshot"
+        );
+        restored_server.notify::<JavaProjectStatus>(json!({
+            "type": "ProjectStatus",
+            "message": "OK",
+        }));
+        server_cx.run_until_parked();
+        panel_cx.run_until_parked();
+        assert!(
+            lsp_store.read_with(panel_cx, |store, _| {
+                !store.jdtls_project_import_failed(worktree_id)
+            }),
+            "interim ProjectStatus OK must not consume the startup failure"
+        );
+        restored_server.notify::<JavaProjectStatus>(json!({
+            "type": "ServiceReady",
+            "message": "ServiceReady",
+        }));
+        server_cx.run_until_parked();
+        panel_cx.run_until_parked();
+        assert!(lsp_store.read_with(panel_cx, |store, _| {
+            store.jdtls_project_import_failed(worktree_id)
+                && store.jdtls_project_snapshot(worktree_id).is_none()
+        }));
+        panel.read_with(panel_cx, |panel, _| {
+            let (status, rows, navigation) = panel.snapshot_for_test();
+            assert!(
+                language_tools::language_tool_tree::status_message(&status)
+                    .is_some_and(|message| message.starts_with("JVM build import failed")),
+                "{status:?}"
+            );
+            assert!(rows.is_empty() && navigation.is_empty());
+        });
+        let refused = client
+            .request(proto::GetJdtlsProjectSnapshot {
+                project_id: proto::REMOTE_SERVER_PROJECT_ID,
+                worktree_id: worktree_id.to_proto(),
+                protocol_version: 1,
+                request_id: 12,
+            })
+            .await
+            .expect_err("blocked Java import must withhold the previous workspace");
+        assert!(format!("{refused:#}").contains("Host Java project import is blocked"));
+
+        restored_server.notify::<JavaProjectStatus>(json!({
+            "type": "ProjectStatus",
+            "message": "OK",
+        }));
+        server_cx.run_until_parked();
+        panel_cx.run_until_parked();
+        server_cx
+            .executor()
+            .advance_clock(std::time::Duration::from_millis(300));
+        server_cx.run_until_parked();
+        panel_cx.run_until_parked();
+        assert!(
+            lsp_store.read_with(panel_cx, |store, _| {
+                !store.jdtls_project_import_failed(worktree_id)
+                    && store.jdtls_project_snapshot(worktree_id).is_some_and(
+                        |(snapshot, current)| {
+                            current
+                                && snapshot.generation > restored_generation
+                                && snapshot.projects.iter().any(|project| {
+                                    project.module_root.path.as_unix_str() == "application"
+                                })
+                        },
+                    )
+            }),
+            "provider recovery must refresh the connected model automatically"
+        );
+        assert_eq!(configuring_queries.load(Ordering::SeqCst), 2);
+
         remote.update(&mut client_cx, |remote, cx| {
             remote.force_server_not_running(cx)
         });
@@ -4362,7 +6180,7 @@ mod jvm_tools_runtime_tests {
             .expect("open remote Kotlin source");
         cx.run_until_parked();
         server_cx.run_until_parked();
-        let _kotlin_server = fake_servers
+        let kotlin_server = fake_servers
             .next()
             .now_or_never()
             .flatten()
@@ -4452,6 +6270,114 @@ mod jvm_tools_runtime_tests {
                 .values()
                 .any(|path| path.path.as_unix_str() == "application/build.gradle.kts")
         );
+        struct KotlinImportLog;
+        impl lsp::notification::Notification for KotlinImportLog {
+            type Params = serde_json::Value;
+            const METHOD: &'static str = "intellij/importLog";
+        }
+        struct KotlinImportState;
+        impl lsp::notification::Notification for KotlinImportState {
+            type Params = serde_json::Value;
+            const METHOD: &'static str = "intellij/workspaceImportState";
+        }
+
+        let (started, started_receiver) = futures::channel::oneshot::channel();
+        let (release, release_receiver) = futures::channel::oneshot::channel();
+        *query_gate.lock().expect("query gate lock") = Some((started, release_receiver));
+        let held_export = panel_cx.cx.spawn({
+            let client = client.clone();
+            async move |_| {
+                client
+                    .request(proto::GetKotlinWorkspaceSnapshot {
+                        project_id: proto::REMOTE_SERVER_PROJECT_ID,
+                        worktree_id: worktree_id.to_proto(),
+                        protocol_version: 1,
+                        request_id: 9,
+                    })
+                    .await
+            }
+        });
+        let deadline = panel_cx
+            .background_executor
+            .timer(std::time::Duration::from_secs(5));
+        assert!(matches!(
+            futures::future::select(started_receiver, deadline).await,
+            futures::future::Either::Left((Ok(()), _))
+        ));
+        kotlin_server.notify::<KotlinImportLog>(json!({"started": true, "tool": "gradle"}));
+        server_cx.run_until_parked();
+        panel_cx.run_until_parked();
+        assert!(lsp_store.read_with(panel_cx, |store, _| {
+            store.kotlin_workspace_query_pending(worktree_id)
+                && store.kotlin_workspace_snapshot(worktree_id).is_none()
+        }));
+        panel.read_with(panel_cx, |panel, _| {
+            let (status, rows, navigation) = panel.snapshot_for_test();
+            assert!(
+                matches!(
+                    status,
+                    language_tools::language_tool_tree::LanguageToolTreeStatus::Loading
+                ),
+                "{status:?}"
+            );
+            assert!(rows.is_empty() && navigation.is_empty());
+        });
+        kotlin_server.notify::<KotlinImportState>(json!({
+            "phase": "FINISHED",
+            "folders": [{"status": "FAILED", "tool": "gradle"}],
+        }));
+        server_cx.run_until_parked();
+        panel_cx.run_until_parked();
+        assert!(lsp_store.read_with(panel_cx, |store, _| {
+            store.kotlin_workspace_import_failed(worktree_id)
+                && store.kotlin_workspace_snapshot(worktree_id).is_none()
+        }));
+        panel.read_with(panel_cx, |panel, _| {
+            let (status, rows, navigation) = panel.snapshot_for_test();
+            assert!(
+                language_tools::language_tool_tree::status_message(&status)
+                    .is_some_and(|message| message.starts_with("Kotlin project import failed.")),
+                "{status:?}"
+            );
+            assert!(rows.is_empty() && navigation.is_empty());
+        });
+        let refused = client
+            .request(proto::GetKotlinWorkspaceSnapshot {
+                project_id: proto::REMOTE_SERVER_PROJECT_ID,
+                worktree_id: worktree_id.to_proto(),
+                protocol_version: 1,
+                request_id: 10,
+            })
+            .await
+            .expect_err("failed host import must withhold the previous workspace");
+        assert!(format!("{refused:#}").contains("Host Kotlin project import is incomplete"));
+        release.send(()).expect("release the prior host export");
+        let discarded = held_export
+            .await
+            .expect_err("pre-import export must not cross the new generation");
+        assert!(
+            format!("{discarded:#}")
+                .contains("Host Kotlin project changed during the dependency query")
+        );
+
+        kotlin_server.notify::<KotlinImportState>(json!({
+            "phase": "FINISHED",
+            "folders": [{"status": "SUCCESS", "tool": "gradle"}],
+        }));
+        server_cx.run_until_parked();
+        panel_cx.run_until_parked();
+        assert!(lsp_store.read_with(panel_cx, |store, _| {
+            !store.kotlin_workspace_import_failed(worktree_id)
+                && store
+                    .kotlin_workspace_snapshot(worktree_id)
+                    .is_some_and(|(_, current)| current)
+        }));
+        panel.read_with(panel_cx, |panel, _| {
+            let (_, rows, navigation) = panel.snapshot_for_test();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(navigation.len(), 1);
+        });
+
         let mut client_cx = panel_cx.cx.clone();
         let (started, started_receiver) = futures::channel::oneshot::channel();
         let (release, release_receiver) = futures::channel::oneshot::channel();
@@ -5840,6 +7766,333 @@ mod jvm_tools_runtime_tests {
                     .is_none(),
                 "Cancelling execution review starts no Task"
             )
+        });
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn remote_java_debug_plan_confines_port_and_stale_selection(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        use dap::adapters::{DapDelegate, DebugAdapter, DebugAdapterBinary, DebugAdapterName};
+        use project::jvm_test_provider::JVM_TEST_DEBUG_PROTOCOL_VERSION;
+        use std::net::{Ipv4Addr, TcpListener};
+
+        struct InstalledJavaAdapter;
+
+        #[async_trait::async_trait(?Send)]
+        impl DebugAdapter for InstalledJavaAdapter {
+            fn name(&self) -> DebugAdapterName {
+                "Java".into()
+            }
+
+            fn dap_schema(&self) -> serde_json::Value {
+                serde_json::Value::Null
+            }
+
+            async fn config_from_zed_format(
+                &self,
+                _: task::ZedDebugConfig,
+            ) -> anyhow::Result<task::DebugScenario> {
+                panic!("planning never configures or starts the adapter")
+            }
+
+            async fn get_binary(
+                &self,
+                _: &Arc<dyn DapDelegate>,
+                _: &DebugTaskDefinition,
+                _: Option<PathBuf>,
+                _: Option<Vec<String>>,
+                _: Option<HashMap<String, String>>,
+                _: &mut gpui::AsyncApp,
+            ) -> anyhow::Result<DebugAdapterBinary> {
+                panic!("planning never starts the adapter")
+            }
+        }
+
+        let fs = FakeFs::new(server_cx.executor());
+        fs.insert_tree(
+            path!("/jvm"),
+            json!({
+                "pom.xml": "<project/>",
+                "mvnw": "#!/bin/sh\n",
+                "src": { "test": { "java": {
+                    "GreetingTest.java": "class GreetingTest { @Test messageIsAvailable() {} }"
+                } } },
+                "target": { "surefire-reports": {
+                    "TEST-GreetingTest.xml": "<testsuite><testcase classname=\"GreetingTest\" name=\"messageIsAvailable\"/></testsuite>"
+                } }
+            }),
+        )
+        .await;
+        let (project, headless) = init_test(&fs, cx, server_cx).await;
+        let java = Language::new(
+            LanguageConfig {
+                name: "Java".into(),
+                matcher: LanguageMatcher {
+                    path_suffixes: vec!["java".into()],
+                    ..Default::default()
+                }
+                .into(),
+                ..Default::default()
+            },
+            Some(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()),
+        )
+        .with_queries(LanguageQueries {
+            runnables: Some(Cow::Borrowed(
+                "(program (class_declaration name: (type_identifier) @java_class_name body: (class_body (decorator (identifier) @annotation_name) (method_definition name: (property_identifier) @run @java_method_name))) @_ (#set! tag \"java-test-method\"))",
+            )),
+            ..Default::default()
+        })
+        .expect("fixture Java runnable query");
+        headless.update(server_cx, |headless, cx| {
+            headless.languages.add(Arc::new(java));
+            project::trusted_worktrees::init(HashMap::default(), cx);
+            project::trusted_worktrees::track_worktree_trust(
+                headless.worktree_store.clone(),
+                None,
+                None,
+                None,
+                cx,
+            );
+        });
+        let (worktree, _) = project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree(path!("/jvm"), true, cx)
+            })
+            .await
+            .expect("remote Java worktree");
+        cx.run_until_parked();
+        server_cx.run_until_parked();
+        let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id().to_proto());
+        let (client, provider) = project.read_with(cx, |project, cx| {
+            (
+                project
+                    .remote_client()
+                    .expect("remote connection")
+                    .read(cx)
+                    .proto_client(),
+                project
+                    .jvm_test_provider_store()
+                    .expect("remote Java provider")
+                    .clone(),
+            )
+        });
+        let mut request = proto::ResolveJvmTestDebug {
+            project_id: proto::REMOTE_SERVER_PROJECT_ID,
+            protocol_version: JVM_TEST_DEBUG_PROTOCOL_VERSION,
+            worktree_id,
+            discovery_generation: 0,
+            node_id: "unresolved-case".to_owned(),
+            authorization: 0,
+            check_readiness: false,
+        };
+        assert!(
+            client
+                .request(proto::ResolveJvmTestDebug {
+                    protocol_version: u32::MAX,
+                    ..request.clone()
+                })
+                .await
+                .is_err()
+        );
+        let untrusted = client
+            .request(request.clone())
+            .await
+            .expect_err("host trust required");
+        assert!(untrusted.to_string().contains("Trust the project"));
+        client
+            .request(proto::TrustWorktrees {
+                project_id: proto::REMOTE_SERVER_PROJECT_ID,
+                trusted_paths: vec![proto::PathTrust {
+                    content: Some(proto::path_trust::Content::WorktreeId(worktree_id)),
+                }],
+            })
+            .await
+            .expect("trust the host worktree");
+        let missing_adapter = client
+            .request(request.clone())
+            .await
+            .expect_err("missing adapter");
+        assert!(
+            missing_adapter
+                .to_string()
+                .contains("adapter is unavailable on the project host")
+        );
+        server_cx.update(|cx| DapRegistry::global(cx).add_adapter(Arc::new(InstalledJavaAdapter)));
+        cx.run_until_parked();
+        server_cx.run_until_parked();
+        let snapshot = provider
+            .update(cx, |provider, cx| provider.refresh(cx))
+            .await
+            .expect("current host Java discovery");
+        request.discovery_generation = snapshot.discovery_generation.0;
+        request.node_id = snapshot
+            .nodes
+            .iter()
+            .find(|node| node.kind == StructuredNodeKind::Case)
+            .expect("connected Java case")
+            .id
+            .0
+            .clone();
+        assert!(
+            client
+                .request(proto::ResolveJvmTestDebug {
+                    discovery_generation: request.discovery_generation.wrapping_add(1),
+                    ..request.clone()
+                })
+                .await
+                .expect_err("future Java discovery is unavailable")
+                .to_string()
+                .contains("stale discovery")
+        );
+        let plan = client
+            .request(request.clone())
+            .await
+            .expect("host-authorized Debug plan");
+        assert_eq!(plan.source_root, "src/test/java");
+        assert_eq!(plan.worktree_id, worktree_id);
+        assert!(!plan.announces_port && !plan.ready && plan.authorization != 0);
+        let template = serde_json::from_str::<task::TaskTemplate>(&plan.template_json)
+            .expect("validated host Task template");
+        assert_eq!(template.command, "./mvnw");
+        assert!(template.args.iter().any(|argument| {
+            argument.starts_with("-Dmaven.surefire.debug=-agentlib:jdwp=")
+                && argument.ends_with(&format!("address=127.0.0.1:{}", plan.port))
+        }));
+
+        request.authorization = plan.authorization;
+        assert_eq!(
+            client
+                .request(request.clone())
+                .await
+                .expect("host preflight"),
+            plan
+        );
+        request.check_readiness = true;
+        assert_eq!(
+            client
+                .request(request.clone())
+                .await
+                .expect("unused host port"),
+            plan
+        );
+        let port = u16::try_from(plan.port).expect("bounded Debug port");
+        let listener =
+            TcpListener::bind((Ipv4Addr::LOCALHOST, port)).expect("host loopback listener");
+        assert!(
+            client
+                .request(request.clone())
+                .await
+                .expect("bound host port")
+                .ready
+        );
+        assert!(
+            client.request(request.clone()).await.is_err(),
+            "a used authorization cannot be replayed"
+        );
+        drop(listener);
+        request.authorization = client
+            .request(proto::ResolveJvmTestDebug {
+                authorization: 0,
+                check_readiness: false,
+                ..request.clone()
+            })
+            .await
+            .expect("fresh host authorization")
+            .authorization;
+        request.check_readiness = false;
+        client
+            .request(proto::RestrictWorktrees {
+                project_id: proto::REMOTE_SERVER_PROJECT_ID,
+                worktree_ids: vec![worktree_id],
+            })
+            .await
+            .expect("restrict the authorized worktree");
+        assert!(client.request(request.clone()).await.is_err());
+        client
+            .request(proto::TrustWorktrees {
+                project_id: proto::REMOTE_SERVER_PROJECT_ID,
+                trusted_paths: vec![proto::PathTrust {
+                    content: Some(proto::path_trust::Content::WorktreeId(worktree_id)),
+                }],
+            })
+            .await
+            .expect("restore host trust");
+        assert!(
+            client.request(request).await.is_err(),
+            "trust never revives a stale authorization"
+        );
+        let snapshot = provider
+            .update(cx, |provider, cx| provider.refresh(cx))
+            .await
+            .expect("refresh on the compatible host");
+        let case = snapshot
+            .nodes
+            .iter()
+            .find(|node| node.kind == StructuredNodeKind::Case)
+            .expect("current Java test case");
+        assert_eq!(
+            case.debug_capability,
+            Some(project::structured_execution::StructuredDebugCapability::Supported)
+        );
+        let worktree = project::WorktreeId::from_proto(worktree_id);
+        let plan = project
+            .update(cx, |project, cx| {
+                project.prepare_remote_java_test_debug_task(
+                    worktree,
+                    case.id.0.clone(),
+                    snapshot.discovery_generation.0,
+                    cx,
+                )
+            })
+            .await
+            .expect("client admits the current host plan");
+        assert_eq!(plan.source_root, PathBuf::from(path!("/jvm/src/test/java")));
+        assert_eq!(plan.template.command, "./mvnw");
+        assert!(
+            !project
+                .update(cx, |project, cx| {
+                    project.check_remote_java_test_debug_task(&plan, false, cx)
+                })
+                .await
+                .expect("client preflight")
+        );
+        assert!(
+            !project
+                .update(cx, |project, cx| {
+                    project.check_remote_java_test_debug_task(&plan, true, cx)
+                })
+                .await
+                .expect("client waits for the host port")
+        );
+        let listener =
+            TcpListener::bind((Ipv4Addr::LOCALHOST, plan.port)).expect("host port bound");
+        assert!(
+            project
+                .update(cx, |project, cx| {
+                    project.check_remote_java_test_debug_task(&plan, true, cx)
+                })
+                .await
+                .expect("client admits host readiness")
+        );
+        assert!(
+            project
+                .update(cx, |project, cx| {
+                    project.check_remote_java_test_debug_task(&plan, true, cx)
+                })
+                .await
+                .is_err()
+        );
+        drop(listener);
+        headless.read_with(server_cx, |headless, cx| {
+            let store = headless.structured_execution_store.read(cx);
+            let provider = store
+                .state()
+                .provider(&StructuredProviderId("jvm-junit".into()))
+                .expect("host Java discovery");
+            assert!(provider.current_run.is_none());
         });
     }
 
@@ -17661,7 +19914,7 @@ mod rust_tools_runtime_tests {
 
 #[cfg(not(feature = "rust-tools"))]
 #[gpui::test]
-async fn rust_tools_headless_runtime_disabled_has_no_handlers(
+async fn rust_tools_headless_runtime_disabled_refuses_rust_requests(
     cx: &mut TestAppContext,
     server_cx: &mut TestAppContext,
 ) {
@@ -17747,7 +20000,7 @@ async fn rust_tools_headless_runtime_disabled_has_no_handlers(
             worktree_ids: Vec::new(),
         })
         .await
-        .expect_err("disabled structured-result handler");
+        .expect_err("disabled Rust structured-result provider");
     let profile_import = client
         .request(proto::ImportProfileResults {
             project_id: proto::REMOTE_SERVER_PROJECT_ID,
@@ -17788,7 +20041,6 @@ async fn rust_tools_headless_runtime_disabled_has_no_handlers(
     for error in [
         cargo,
         discovery,
-        results,
         profile_import,
         profile_page,
         profile_cancel,
@@ -17798,6 +20050,12 @@ async fn rust_tools_headless_runtime_disabled_has_no_handlers(
             "{error:#}"
         );
     }
+    let missing_results = if cfg!(feature = "jvm-tools") {
+        "unknown structured execution provider"
+    } else {
+        "no handler registered"
+    };
+    assert!(results.to_string().contains(missing_results), "{results:#}");
     let cargo = project.read_with(cx, |project, _| project.cargo_workspace_store().clone());
     let error = cargo
         .update(cx, |store, cx| store.refresh(cx))
@@ -17852,21 +20110,28 @@ async fn rust_tools_headless_runtime_disabled_has_no_handlers(
     let error = structured
         .update(cx, |store, cx| {
             store.refresh_provider(
-                project::structured_execution::StructuredProviderId("disabled-host".into()),
+                project::structured_execution::StructuredProviderId("rust-tests".into()),
                 cx,
             )
         })
         .await
-        .expect_err("unsupported structured-results host");
-    assert!(
-        error
-            .downcast_ref::<project::structured_execution::StructuredExecutionUnsupportedHost>()
-            .is_some(),
-        "{error:#}"
-    );
+        .expect_err("unavailable Rust structured results");
+    if cfg!(feature = "jvm-tools") {
+        assert!(error.to_string().contains(missing_results), "{error:#}");
+    } else {
+        assert!(
+            error
+                .downcast_ref::<project::structured_execution::StructuredExecutionUnsupportedHost>()
+                .is_some(),
+            "{error:#}"
+        );
+    }
 }
 
-#[cfg(all(feature = "rust-tools-process-test", target_os = "macos"))]
+#[cfg(all(
+    feature = "rust-tools-process-test",
+    any(target_os = "linux", target_os = "macos")
+))]
 #[gpui::test]
 async fn rust_tools_headless_runtime_separate_disabled_host_typed_client(cx: &mut TestAppContext) {
     use remote::{ConnectionIdentifier, MockDelegate, ProcessRemoteConnection, RemoteConnection};
@@ -17876,15 +20141,32 @@ async fn rust_tools_headless_runtime_separate_disabled_host_typed_client(cx: &mu
         .expect(
             "set RUST_TOOLS_DISABLED_HOST_BINARY to a separately built no-Rust-tools remote_server",
         );
-    let server_state_dir = std::env::var_os("RUST_TOOLS_DISABLED_HOST_STATE_DIR")
-        .map(PathBuf::from)
-        .expect("set RUST_TOOLS_DISABLED_HOST_STATE_DIR to that binary's server_state directory");
     assert!(binary.is_file(), "missing disabled host binary: {binary:?}");
-    assert!(
-        server_state_dir.is_dir(),
-        "missing disabled host state directory: {server_state_dir:?}"
-    );
-    let fixture = tempfile::tempdir_in("/private/tmp").expect("create host fixture");
+    let fixture = tempfile::tempdir_in(if cfg!(target_os = "macos") {
+        "/private/tmp"
+    } else {
+        "/tmp"
+    })
+    .expect("create host fixture");
+    #[cfg(target_os = "linux")]
+    let host_data =
+        tempfile::tempdir_in("/tmp").expect("create isolated Linux host data directory");
+    #[cfg(target_os = "linux")]
+    let connection = ProcessRemoteConnection::new(binary, host_data.path().join("server_state"))
+        .with_test_data_directory(host_data.path().to_path_buf());
+    #[cfg(target_os = "macos")]
+    let connection = {
+        let server_state_dir = std::env::var_os("RUST_TOOLS_DISABLED_HOST_STATE_DIR")
+            .map(PathBuf::from)
+            .expect(
+                "set RUST_TOOLS_DISABLED_HOST_STATE_DIR to that binary's server_state directory",
+            );
+        assert!(
+            server_state_dir.is_dir(),
+            "missing disabled host state directory: {server_state_dir:?}"
+        );
+        ProcessRemoteConnection::new(binary, server_state_dir)
+    };
     std::fs::create_dir(fixture.path().join("src")).expect("create source directory");
     std::fs::write(
         fixture.path().join("Cargo.toml"),
@@ -17900,9 +20182,7 @@ async fn rust_tools_headless_runtime_separate_disabled_host_typed_client(cx: &mu
     cx.update(|cx| release_channel::init(semver::Version::new(1, 16, 2), cx));
     init_logger();
     cx.executor().allow_parking();
-    let connection = Arc::new(
-        ProcessRemoteConnection::new(binary, server_state_dir).with_isolated_server_namespace(),
-    );
+    let connection = Arc::new(connection.with_isolated_server_namespace());
     let (_cancel_tx, cancel_rx) = futures::channel::oneshot::channel();
     let client = cx
         .update(|cx| {
@@ -17917,8 +20197,20 @@ async fn rust_tools_headless_runtime_separate_disabled_host_typed_client(cx: &mu
         .await
         .expect("connect to separate disabled host")
         .expect("remote client");
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        client
+            .read_with(cx, |client, _| client.remote_platform())
+            .os,
+        remote::RemoteOs::Linux
+    );
     let project = build_project(client.clone(), cx);
     cx.update(|cx| {
+        project::task_store::set_experimental_feature_for_test(
+            "rust-coverage-experimental",
+            true,
+            cx,
+        );
         project::task_store::set_experimental_feature_for_test(
             "rust-native-profiling-experimental",
             true,
@@ -17952,6 +20244,38 @@ async fn rust_tools_headless_runtime_separate_disabled_host_typed_client(cx: &mu
             worktree.snapshot().entry_for_path(rel_path(path)).is_some()
         }));
     }
+
+    let session = client
+        .read_with(cx, |client, _| client.proto_client())
+        .request(proto::GetRustCoverageTaskSession {
+            project_id: proto::REMOTE_SERVER_PROJECT_ID,
+            authorization: None,
+        })
+        .await
+        .expect("disabled host returns typed session unsupported");
+    assert_eq!(
+        session.outcome,
+        Some(proto::rust_coverage_task_response::Outcome::Failure(
+            proto::RustCoverageTaskFailure::Unsupported as i32,
+        ))
+    );
+    let response = client
+        .read_with(cx, |client, _| client.proto_client())
+        .request(proto::RunRustCoverageTask {
+            project_id: proto::REMOTE_SERVER_PROJECT_ID,
+            operation_id: 1,
+            ..Default::default()
+        })
+        .await
+        .expect("disabled host returns a typed Coverage Task failure");
+    assert_eq!(response.operation_id, 1);
+    assert_eq!(response.native_receiver, 0);
+    assert_eq!(
+        response.outcome,
+        Some(proto::rust_coverage_task_response::Outcome::Failure(
+            proto::RustCoverageTaskFailure::Unsupported as i32,
+        ))
+    );
 
     let cargo = project.read_with(cx, |project, _| project.cargo_workspace_store().clone());
     let error = cargo
@@ -18079,6 +20403,2132 @@ async fn rust_tools_headless_runtime_separate_disabled_host_typed_client(cx: &mu
         .kill()
         .await
         .expect("stop separate disabled host");
+}
+
+#[cfg(all(
+    feature = "rust-tools-process-test",
+    any(target_os = "linux", target_os = "macos")
+))]
+#[gpui::test]
+#[ignore = "requires an independently built Rust-tools RemoteServer"]
+async fn rust_tools_headless_runtime_cargo_configuration_invalidation(cx: &mut TestAppContext) {
+    use project::cargo_workspace_store::{
+        CargoWorkspaceRemoteError, CargoWorkspaceRemoteErrorKind,
+    };
+    use project::trusted_worktrees::{PathTrust, TrustedWorktrees};
+    use remote::{ConnectionIdentifier, MockDelegate, ProcessRemoteConnection, RemoteConnection};
+    use std::os::unix::fs::symlink;
+    use std::time::Duration;
+
+    let binary = PathBuf::from(
+        std::env::var_os("RUST_TOOLS_ENABLED_HOST_BINARY").expect("separate enabled host binary"),
+    );
+    let fixture = tempfile::tempdir_in(if cfg!(target_os = "macos") {
+        "/private/tmp"
+    } else {
+        "/tmp"
+    })
+    .expect("create owned host fixture");
+    let root = fixture.path().canonicalize().expect("canonical fixture");
+    let workspace = root.join("workspace");
+    let included = root.join("included.toml");
+    let targets = root.join("configuration-targets");
+    std::fs::create_dir(&targets).expect("external configuration target directory");
+    let optional_target = targets.join("optional.toml");
+    symlink("optional-link.toml", root.join("optional.toml")).expect("relative configuration link");
+    symlink(&optional_target, root.join("optional-link.toml"))
+        .expect("absolute configuration link");
+    std::fs::create_dir_all(workspace.join(".cargo")).expect("create configuration directory");
+    std::fs::create_dir(workspace.join("src")).expect("create source directory");
+    std::fs::write(
+        workspace.join("Cargo.toml"),
+        "[package]\nname = \"config_watch_fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .expect("write workspace manifest");
+    std::fs::write(
+        workspace.join("Cargo.lock"),
+        concat!(
+            "# This file is automatically @generated by Cargo.\n",
+            "# It is not intended for manual editing.\n",
+            "version = 4\n\n[[package]]\n",
+            "name = \"config_watch_fixture\"\nversion = \"0.1.0\"\n",
+        ),
+    )
+    .expect("write canonical lockfile");
+    std::fs::write(workspace.join("src/lib.rs"), "pub fn host_fixture() {}\n")
+        .expect("write fixture source");
+    std::fs::write(
+        workspace.join(".cargo/config.toml"),
+        "include = ['../../included.toml', { path = '../../optional.toml', optional = true }]\n",
+    )
+    .expect("include configuration outside the shared worktree");
+    std::fs::write(&included, "[net]\noffline = true\n").expect("make fixture offline");
+
+    let host_state = root.join("host");
+    std::fs::create_dir(&host_state).expect("isolated host state");
+    cx.update(|cx| release_channel::init(semver::Version::new(1, 16, 2), cx));
+    cx.update(|cx| project::trusted_worktrees::init(Default::default(), cx));
+    cx.executor().allow_parking();
+    let connection = Arc::new(
+        ProcessRemoteConnection::new(binary, host_state.join("server_state"))
+            .with_test_data_directory(host_state)
+            .with_isolated_server_namespace(),
+    );
+    let (_cancel_sender, cancel_receiver) = futures::channel::oneshot::channel();
+    let client = cx
+        .update(|cx| {
+            RemoteClient::new(
+                ConnectionIdentifier::Workspace(-i64::from(std::process::id())),
+                connection.clone(),
+                cancel_receiver,
+                Arc::new(MockDelegate),
+                cx,
+            )
+        })
+        .await
+        .expect("connect to independently built host")
+        .expect("remote client");
+    let project = build_project_with_worktree_trust(client.clone(), true, cx);
+    let (worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(&workspace, true, cx)
+        })
+        .await
+        .expect("find remote worktree");
+    let scan = worktree.update(cx, |tree, _| tree.wait_for_snapshot(1));
+    let deadline = cx.background_executor.timer(Duration::from_secs(10));
+    match futures::future::select(Box::pin(scan), Box::pin(deadline)).await {
+        futures::future::Either::Left((result, _)) => result.expect("initial scan"),
+        futures::future::Either::Right(_) => panic!("initial worktree scan timed out"),
+    }
+    let worktree_id = worktree.read_with(cx, |tree, _| tree.id());
+    let worktree_store = project.read_with(cx, |project, _| project.worktree_store());
+    cx.update(|cx| {
+        TrustedWorktrees::try_get_global(cx)
+            .expect("client trust owner")
+            .update(cx, |trust, cx| {
+                trust.trust(
+                    &worktree_store,
+                    std::iter::once(PathTrust::Worktree(worktree_id)).collect(),
+                    cx,
+                );
+            });
+    });
+    client
+        .read_with(cx, |client, _| client.proto_client())
+        .request(proto::TrustWorktrees {
+            project_id: proto::REMOTE_SERVER_PROJECT_ID,
+            trusted_paths: vec![proto::PathTrust {
+                content: Some(proto::path_trust::Content::WorktreeId(
+                    worktree_id.to_proto(),
+                )),
+            }],
+        })
+        .await
+        .expect("approve the worktree on the host");
+    cx.run_until_parked();
+    let store = project.read_with(cx, |project, _| project.cargo_workspace_store().clone());
+    let first = store
+        .update(cx, |store, cx| store.refresh(cx))
+        .await
+        .expect("load authoritative Cargo model");
+    assert_eq!(first.workspaces.len(), 1, "{first:?}");
+    assert!(store.read_with(cx, |store, cx| {
+        store
+            .cached_snapshot(cx)
+            .is_some_and(|(_, current)| current)
+    }));
+
+    let mut previous_revision = first.revision;
+    for target in [&optional_target, &included] {
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        let mut sender = Some(sender);
+        let subscription = cx.update(|cx| {
+            cx.subscribe(&store, move |_, _, _| {
+                if let Some(sender) = sender.take()
+                    && sender.send(()).is_err()
+                {
+                    log::error!("Cargo configuration invalidation observer closed");
+                }
+            })
+        });
+        let replacement = root.join("replacement.toml");
+        std::fs::write(&replacement, "[net]\noffline = true\nretry = 1\n")
+            .expect("write host configuration");
+        std::fs::rename(replacement, target).expect("atomically publish external configuration");
+        let deadline = cx.background_executor.timer(Duration::from_secs(10));
+        match futures::future::select(receiver, deadline).await {
+            futures::future::Either::Left((result, _)) => {
+                result.expect("host configuration invalidation")
+            }
+            futures::future::Either::Right(_) => {
+                if let Err(error) = connection.kill().await {
+                    log::error!("Could not stop the owned RemoteServer after timeout: {error:#}");
+                }
+                panic!(
+                    "the client did not invalidate its cached model after publishing {target:?}"
+                );
+            }
+        }
+        assert!(store.read_with(cx, |store, cx| {
+            store
+                .cached_snapshot(cx)
+                .is_some_and(|(cached, current)| !current && cached.workspaces == first.workspaces)
+        }));
+        drop(subscription);
+        let mut refresh = store.update(cx, |store, cx| store.refresh(cx)).await;
+        for _ in 0..2 {
+            if !refresh.as_ref().is_err_and(|error| {
+                error
+                    .downcast_ref::<CargoWorkspaceRemoteError>()
+                    .is_some_and(|error| error.kind == CargoWorkspaceRemoteErrorKind::Superseded)
+            }) {
+                break;
+            }
+            refresh = store.update(cx, |store, cx| store.refresh(cx)).await;
+        }
+        let recovered = refresh.expect("refresh the authoritative model");
+        assert!(recovered.revision > previous_revision);
+        assert_eq!(recovered.workspaces, first.workspaces);
+        assert!(store.read_with(cx, |store, cx| {
+            store
+                .cached_snapshot(cx)
+                .is_some_and(|(cached, current)| current && cached.revision == recovered.revision)
+        }));
+        previous_revision = recovered.revision;
+    }
+    connection
+        .kill()
+        .await
+        .expect("stop the owned host process");
+}
+
+#[cfg(all(feature = "rust-tools-process-test", target_os = "linux"))]
+#[gpui::test]
+async fn rust_tools_headless_runtime_doctest_plan_and_terminal_admission(cx: &mut TestAppContext) {
+    use project::{
+        rust_test_provider::{RustTestAction, RustTestActionPlan},
+        structured_execution::{
+            StructuredDebugCapability, StructuredNodeKind, StructuredProviderStatus,
+        },
+        trusted_worktrees::{PathTrust, TrustedWorktrees},
+    };
+    use remote::{ConnectionIdentifier, MockDelegate, ProcessRemoteConnection, RemoteConnection};
+
+    let binary = PathBuf::from(
+        std::env::var_os("RUST_TOOLS_ENABLED_HOST_BINARY").expect("separate enabled host binary"),
+    );
+    let fixture = tempfile::tempdir_in("/tmp").expect("isolated doctest workspace");
+    let host = tempfile::tempdir_in("/tmp").expect("isolated host configuration");
+    std::fs::create_dir(host.path().join("config")).expect("host configuration directory");
+    std::fs::write(
+        host.path().join("config/settings.json"),
+        r#"{"load_direnv":"disabled","feature_flags":{"rust-exact-doctest-actions-experimental":"on"}}"#,
+    )
+    .expect("enable exact doctest actions on the producer");
+    std::fs::create_dir(fixture.path().join("src")).expect("source directory");
+    for (path, content) in [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"remote-docs\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        ),
+        (
+            "Cargo.lock",
+            "version = 4\n\n[[package]]\nname = \"remote-docs\"\nversion = \"0.1.0\"\n",
+        ),
+        (".gitignore", "/target/\n"),
+        (
+            "src/lib.rs",
+            concat!(
+                "/// ```\n/// assert_eq!(remote_docs::selected(), 1);\n/// ```\n",
+                "/// ```\n/// panic!(\"sibling body ran\");\n/// ```\n",
+                "/// ```ignore\n/// panic!(\"ignored body ran\");\n/// ```\n",
+                "pub fn selected() -> u32 { 1 }\n",
+            ),
+        ),
+    ] {
+        std::fs::write(fixture.path().join(path), content).expect("write doctest fixture");
+    }
+
+    cx.update(|cx| release_channel::init(semver::Version::new(1, 16, 2), cx));
+    cx.update(|cx| project::trusted_worktrees::init(HashMap::default(), cx));
+    cx.executor().allow_parking();
+    let connection = Arc::new(
+        ProcessRemoteConnection::new(binary, host.path().join("server_state"))
+            .with_test_data_directory(host.path().to_path_buf())
+            .with_isolated_server_namespace(),
+    );
+    let (_cancel, cancellation) = futures::channel::oneshot::channel();
+    let client = cx
+        .update(|cx| {
+            RemoteClient::new(
+                ConnectionIdentifier::Workspace(-i64::from(std::process::id())),
+                connection.clone(),
+                cancellation,
+                Arc::new(MockDelegate),
+                cx,
+            )
+        })
+        .await
+        .expect("connect to the independently built host")
+        .expect("remote client");
+    let project = build_project_with_worktree_trust(client.clone(), true, cx);
+    let (worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(fixture.path(), true, cx)
+        })
+        .await
+        .expect("remote doctest worktree");
+    let scan = worktree.update(cx, |worktree, _| worktree.wait_for_snapshot(1));
+    let scan_deadline = cx
+        .background_executor
+        .timer(std::time::Duration::from_secs(10));
+    match futures::future::select(Box::pin(scan), Box::pin(scan_deadline)).await {
+        futures::future::Either::Left((result, _)) => result.expect("initial worktree scan"),
+        futures::future::Either::Right(_) => panic!("initial worktree scan timed out"),
+    }
+    let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
+    let worktrees = project.read_with(cx, |project, _| project.worktree_store());
+    cx.update(|cx| {
+        project::task_store::set_experimental_feature_for_test(
+            "rust-exact-doctest-actions-experimental",
+            true,
+            cx,
+        );
+        TrustedWorktrees::try_get_global(cx)
+            .expect("client trust owner")
+            .update(cx, |trust, cx| {
+                trust.trust(
+                    &worktrees,
+                    std::iter::once(PathTrust::Worktree(worktree_id)).collect(),
+                    cx,
+                );
+            });
+    });
+    client
+        .read_with(cx, |client, _| client.proto_client())
+        .request(proto::TrustWorktrees {
+            project_id: proto::REMOTE_SERVER_PROJECT_ID,
+            trusted_paths: vec![proto::PathTrust {
+                content: Some(proto::path_trust::Content::WorktreeId(
+                    worktree_id.to_proto(),
+                )),
+            }],
+        })
+        .await
+        .expect("trust the producing worktree");
+    cx.run_until_parked();
+
+    let provider = project.read_with(cx, |project, _| project.rust_test_provider_store().clone());
+    let structured = project.read_with(cx, |project, _| {
+        project.structured_execution_store().clone()
+    });
+    let provider_id = project::rust_test_provider::RustTestProviderStore::provider_id();
+    let discovery_deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let snapshot = loop {
+        let snapshot = structured.read_with(cx, |structured, _| {
+            structured.state().provider(&provider_id).cloned()
+        });
+        if let Some(snapshot) =
+            snapshot.filter(|snapshot| snapshot.status == StructuredProviderStatus::Current)
+        {
+            break snapshot;
+        }
+        assert!(
+            std::time::Instant::now() < discovery_deadline,
+            "producing host did not publish current doctest discovery"
+        );
+        cx.background_executor
+            .timer(std::time::Duration::from_millis(100))
+            .await;
+        cx.run_until_parked();
+    };
+    let cases = snapshot
+        .nodes
+        .iter()
+        .filter(|node| node.kind == StructuredNodeKind::Case)
+        .collect::<Vec<_>>();
+    assert_eq!(cases.len(), 3, "{snapshot:?}");
+    let case = |line| {
+        cases
+            .iter()
+            .find(|node| node.label.ends_with(&format!("(line {line})")))
+            .expect("authoritative case identity")
+    };
+    let selected = case(1);
+    assert!(matches!(
+        selected.debug_capability,
+        Some(StructuredDebugCapability::Unsupported(_))
+    ));
+    let plan = |node: &project::structured_execution::StructuredNode, cx: &mut TestAppContext| {
+        provider.update(cx, |provider, cx| {
+            provider.plan_action(
+                &node.id,
+                snapshot.discovery_generation,
+                RustTestAction::Run,
+                cx,
+            )
+        })
+    };
+    let RustTestActionPlan::Task { template, .. } =
+        plan(selected, cx).await.expect("host-selected run plan")
+    else {
+        panic!("selected doctest must yield a Cargo Task");
+    };
+    let filter = template
+        .args
+        .iter()
+        .skip_while(|argument| *argument != "--")
+        .nth(1)
+        .expect("selected doctest filter after Cargo's argument delimiter");
+    assert_eq!(
+        cases
+            .iter()
+            .filter(|node| node.label.contains(filter))
+            .count(),
+        1
+    );
+    assert!(selected.label.contains(filter));
+    assert!(template.args.iter().any(|argument| argument == "--doc"));
+    let ignored = plan(case(7), cx)
+        .await
+        .err()
+        .expect("merged ignored selection is refused");
+    assert!(
+        ignored.to_string().contains("without executing"),
+        "{ignored:#}"
+    );
+
+    let mut context = task::TaskContext::default();
+    context.task_variables.insert(
+        task::VariableName::WorktreeRoot,
+        fixture.path().display().to_string(),
+    );
+    let resolved = template
+        .resolve_task_with_literal_arguments("remote doctest", &context)
+        .expect("resolve the admitted plan for the terminal");
+    let refused = project
+        .update(cx, |project, cx| {
+            project.create_terminal_task(resolved.resolved, cx)
+        })
+        .await
+        .err()
+        .expect("the remote terminal must refuse unnegotiated experimental Task metadata");
+    assert!(
+        refused
+            .to_string()
+            .contains("does not negotiate experimental requirement metadata"),
+        "{refused:#}"
+    );
+    connection.kill().await.expect("stop the owned host");
+}
+
+#[cfg(all(feature = "rust-tools-process-test", target_os = "linux"))]
+#[gpui::test]
+async fn rust_tools_headless_runtime_coverage_task_capture_registered(cx: &mut TestAppContext) {
+    use project::{
+        cargo_workspace::{CargoTargetKind, CargoWorkspaceKey},
+        cargo_workspace_store::CargoCoverageSelection,
+        trusted_worktrees::{PathTrust, TrustedWorktrees},
+    };
+    use proto::rust_coverage_task_response::Outcome;
+    use remote::{ConnectionIdentifier, MockDelegate, ProcessRemoteConnection, RemoteConnection};
+
+    let binary = std::env::var_os("RUST_TOOLS_ENABLED_HOST_BINARY")
+        .map(PathBuf::from)
+        .expect("independently built enabled host");
+    let fixture = tempfile::tempdir_in("/tmp").expect("create Rust workspace");
+    let host_data = tempfile::tempdir_in("/tmp").expect("create isolated host data");
+    std::fs::create_dir(host_data.path().join("config")).expect("host config directory");
+    std::fs::write(
+        host_data.path().join("config/settings.json"),
+        r#"{
+            "load_direnv":"disabled",
+            "feature_flags":{
+                "rust-coverage-experimental":"on",
+                "rust-named-cargo-presets-experimental":"on"
+            },
+            "cargo":{"presets":{"host-coverage":{
+                "subcommand":"run",
+                "working_directory":"custom",
+                "custom_working_directory":"$ZED_WORKTREE_ROOT",
+                "environment":{"COVERAGE_PRESET_OWNER":"producer"},
+                "pre_launch_task":"Prepare coverage"
+            }, "failed-preparation":{
+                "subcommand":"run", "pre_launch_task":"Fail coverage preparation"
+            }, "waiting-preparation":{
+                "subcommand":"run", "pre_launch_task":"Wait before coverage"
+            }, "missing-preparation":{
+                "subcommand":"run", "pre_launch_task":"Missing Task"
+            }}}
+        }"#,
+    )
+    .expect("explicit host opt-in");
+    std::fs::create_dir(fixture.path().join(".zed")).expect("host Task directory");
+    std::fs::write(
+        fixture.path().join(".zed/tasks.json"),
+        r#"[
+            {"label":"Prepare coverage","command":"mkdir -p target && printf prepared > target/prepared"},
+            {"label":"Fail coverage preparation","command":"exit 9"},
+            {"label":"Wait before coverage","command":"sh","args":["prepare-coverage.sh"]}
+        ]"#,
+    )
+    .expect("authored host Tasks");
+    std::fs::create_dir_all(fixture.path().join("src/bin")).expect("binary directory");
+    for (path, content) in [
+        (
+            "Cargo.toml",
+            include_str!(
+                "../../project/test_data/rust_test_provider/physical-workspace/Cargo.toml"
+            ),
+        ),
+        (
+            "Cargo.lock",
+            include_str!(
+                "../../project/test_data/rust_test_provider/physical-workspace/Cargo.lock"
+            ),
+        ),
+        (
+            "src/bin/fixture.rs",
+            include_str!(
+                "../../project/test_data/rust_test_provider/physical-workspace/src/bin/fixture.rs"
+            ),
+        ),
+        (
+            "src/lib.rs",
+            include_str!(
+                "../../project/test_data/rust_test_provider/physical-workspace/src/lib.rs"
+            ),
+        ),
+        (
+            "tests/integration.rs",
+            include_str!(
+                "../../project/test_data/rust_test_provider/physical-workspace/tests/integration.rs"
+            ),
+        ),
+        (
+            "src/bin/held.rs",
+            "fn main() { std::fs::write(\"target/started\", std::process::id().to_string()).expect(\"announce\"); std::thread::sleep(std::time::Duration::from_secs(15)); }",
+        ),
+        (
+            "prepare-coverage.sh",
+            "mkdir -p target\nprintf '%s' \"$$\" > target/preparing\nexec sleep 60\n",
+        ),
+        (".gitignore", "/target/\n"),
+    ] {
+        let destination = fixture.path().join(path);
+        std::fs::create_dir_all(destination.parent().expect("fixture parent"))
+            .expect("fixture parent");
+        std::fs::write(destination, content).expect("fixture source");
+    }
+    let binary_source = fixture.path().join("src/bin/fixture.rs");
+    let source = std::fs::read_to_string(&binary_source).expect("read Coverage fixture source");
+    std::fs::write(
+        binary_source,
+        source.replacen(
+            "    println!",
+            "    let owner = std::env::var(\"COVERAGE_PRESET_OWNER\").unwrap_or_default(); if !owner.is_empty() { assert_eq!(std::fs::read_to_string(\"target/prepared\").unwrap(), \"prepared\"); } std::fs::write(\"target/preset-owner\", owner).expect(\"record preset environment\"); println!",
+            1,
+        ),
+    )
+    .expect("record the executed fixture's preset environment");
+    cx.update(|cx| release_channel::init(semver::Version::new(1, 16, 2), cx));
+    cx.update(|cx| project::trusted_worktrees::init(HashMap::default(), cx));
+    init_logger();
+    cx.executor().allow_parking();
+    let connection = Arc::new(
+        ProcessRemoteConnection::new(binary, host_data.path().join("server_state"))
+            .with_test_data_directory(host_data.path().to_path_buf())
+            .with_isolated_server_namespace(),
+    );
+    let (_cancel, cancel) = futures::channel::oneshot::channel();
+    let client = cx
+        .update(|cx| {
+            RemoteClient::new(
+                ConnectionIdentifier::Workspace(-i64::from(std::process::id())),
+                connection.clone(),
+                cancel,
+                Arc::new(MockDelegate),
+                cx,
+            )
+        })
+        .await
+        .expect("connect to separate Linux host")
+        .expect("remote client");
+    let project = build_project_with_worktree_trust(client.clone(), true, cx);
+    let (worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(fixture.path(), true, cx)
+        })
+        .await
+        .expect("register host worktree");
+    let scan = worktree.update(cx, |worktree, _| worktree.wait_for_snapshot(1));
+    let deadline = cx
+        .background_executor
+        .timer(std::time::Duration::from_secs(10));
+    match futures::future::select(Box::pin(scan), Box::pin(deadline)).await {
+        futures::future::Either::Left((result, _)) => result.expect("host worktree scan"),
+        futures::future::Either::Right(_) => panic!("host worktree scan timed out"),
+    }
+    let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
+    let transport = client.read_with(cx, |client, _| client.proto_client());
+    let get_session = || proto::GetRustCoverageTaskSession {
+        project_id: proto::REMOTE_SERVER_PROJECT_ID,
+        authorization: None,
+    };
+    let obtain_session = |response: proto::RustCoverageTaskResponse| {
+        assert_eq!(response.operation_id, 0);
+        assert_eq!(response.native_receiver, 0);
+        let Some(Outcome::SessionToken(token)) = response.outcome else {
+            panic!("expected a host-issued coverage session");
+        };
+        assert_eq!(token.len(), 16);
+        token
+    };
+    let session = obtain_session(
+        transport
+            .request(get_session())
+            .await
+            .expect("host-issued coverage session"),
+    );
+    let run = |operation_id, target_name: &str| proto::RunRustCoverageTask {
+        project_id: proto::REMOTE_SERVER_PROJECT_ID,
+        operation_id,
+        workspace_root: Some(proto::ProjectPath {
+            worktree_id: worktree_id.to_proto(),
+            path: String::new(),
+        }),
+        package_manifest: Some(proto::ProjectPath {
+            worktree_id: worktree_id.to_proto(),
+            path: "Cargo.toml".into(),
+        }),
+        target_kind: proto::RustCoverageTargetKind::Binary as i32,
+        target_name: target_name.into(),
+        session_token: session.clone(),
+        authorization: None,
+        preset_id: None,
+    };
+    let require_failure = |result: proto::RustCoverageTaskResponse, expected| {
+        assert_eq!(
+            result.native_receiver, 0,
+            "transport metadata must stay on the host"
+        );
+        assert_eq!(result.outcome, Some(Outcome::Failure(expected)));
+    };
+    require_failure(
+        transport
+            .request(run(101, "fixture-bin"))
+            .await
+            .expect("typed restricted reply"),
+        proto::RustCoverageTaskFailure::Restricted as i32,
+    );
+    transport
+        .request(proto::TrustWorktrees {
+            project_id: proto::REMOTE_SERVER_PROJECT_ID,
+            trusted_paths: vec![proto::PathTrust {
+                content: Some(proto::path_trust::Content::WorktreeId(
+                    worktree_id.to_proto(),
+                )),
+            }],
+        })
+        .await
+        .expect("explicit host trust");
+    let catalog = transport
+        .request(proto::GetCargoWorkspace {
+            project_id: proto::REMOTE_SERVER_PROJECT_ID,
+            request_id: 1,
+            worktree_ids: vec![worktree_id.to_proto()],
+        })
+        .await
+        .expect("registered host Cargo catalog");
+    assert!(
+        catalog.workspaces.iter().any(|workspace| {
+            workspace.members.iter().any(|member| {
+                member
+                    .targets
+                    .iter()
+                    .any(|target| target.name == "fixture-bin")
+            })
+        }),
+        "fixture target is missing from the producing host catalog: {:?}",
+        catalog.failures,
+    );
+    let worktrees = project.read_with(cx, |project, _| project.worktree_store());
+    cx.update(|cx| {
+        SettingsStore::update_global(cx, |settings, cx| {
+            settings
+                .set_user_settings(
+                    r#"{
+                "feature_flags":{
+                    "rust-coverage-experimental":"on",
+                    "rust-named-cargo-presets-experimental":"on"
+                },
+                "cargo":{"presets":{"host-coverage":{
+                    "label":"Producing host coverage",
+                    "subcommand":"run",
+                    "pre_launch_task":"This client Task must never run",
+                    "environment":{"COVERAGE_PRESET_OWNER":"client"}
+                }}}
+            }"#,
+                    cx,
+                )
+                .result()
+                .expect("configure the client preset selector");
+        });
+        project::task_store::set_experimental_feature_for_test(
+            "rust-coverage-experimental",
+            true,
+            cx,
+        );
+        TrustedWorktrees::try_get_global(cx)
+            .expect("client trust owner")
+            .update(cx, |trust, cx| {
+                trust.trust(
+                    &worktrees,
+                    std::iter::once(PathTrust::Worktree(worktree_id)).collect(),
+                    cx,
+                );
+            });
+    });
+    let provider = project.read_with(cx, |project, _| {
+        project.rust_coverage_provider_store().clone()
+    });
+    let selection = |target_name: &str| CargoCoverageSelection {
+        workspace: CargoWorkspaceKey {
+            root: project::ProjectPath {
+                worktree_id,
+                path: rel_path("").into_arc(),
+            },
+        },
+        package_manifest: project::ProjectPath {
+            worktree_id,
+            path: rel_path("Cargo.toml").into_arc(),
+        },
+        target_kind: CargoTargetKind::Binary,
+        target_name: target_name.into(),
+        preset_id: None,
+    };
+    exercise_native_cargo_panel_coverage(&project, cx).await;
+    assert_eq!(
+        std::fs::read_to_string(fixture.path().join("target/preset-owner"))
+            .expect("selected Cargo action reached the producing workload"),
+        "producer"
+    );
+    let (_, capture) = provider
+        .update(cx, |provider, cx| {
+            provider.start_native_cargo_coverage(selection("held"), cx)
+        })
+        .expect("start a cancellable host workload through the coverage provider");
+    assert!(
+        provider
+            .update(cx, |provider, cx| {
+                provider.start_native_cargo_coverage(selection("fixture-bin"), cx)
+            })
+            .is_err(),
+        "a second client action must preserve the running operation"
+    );
+    let marker = fixture.path().join("target/started");
+    let child = wait_for_coverage_workload(&marker, cx).await;
+    drop(capture);
+    assert_coverage_workload_stopped(child, cx).await;
+    std::fs::remove_file(&marker).expect("retire the provider workload marker");
+    std::fs::remove_file(fixture.path().join("target/preset-owner"))
+        .expect("retire the named main workload marker");
+    let run_with_preset = |operation_id, preset: &str| proto::RunRustCoverageTask {
+        preset_id: Some(preset.into()),
+        ..run(operation_id, "fixture-bin")
+    };
+    for (operation, preset) in [(93, "failed-preparation"), (94, "missing-preparation")] {
+        require_failure(
+            transport
+                .request(run_with_preset(operation, preset))
+                .await
+                .expect("before-launch failure response"),
+            proto::RustCoverageTaskFailure::HostFailed as i32,
+        );
+    }
+    let preparing =
+        cx.background_spawn(transport.request(run_with_preset(95, "waiting-preparation")));
+    let prerequisite_child =
+        wait_for_coverage_workload(&fixture.path().join("target/preparing"), cx).await;
+    assert_eq!(
+        transport
+            .request(proto::CancelRustCoverageTask {
+                project_id: proto::REMOTE_SERVER_PROJECT_ID,
+                operation_id: 95,
+                session_token: session.clone(),
+                authorization: None,
+            })
+            .await
+            .expect("cancel before-launch Task")
+            .outcome,
+        Some(Outcome::Cancelled(true)),
+    );
+    assert_eq!(
+        preparing
+            .await
+            .expect("cancelled prerequisite response")
+            .outcome,
+        Some(Outcome::Cancelled(true))
+    );
+    assert_coverage_workload_stopped(prerequisite_child, cx).await;
+    assert!(
+        !fixture.path().join("target/preset-owner").exists(),
+        "an unsuccessful prerequisite must never start the main workload"
+    );
+    require_failure(
+        transport
+            .request(proto::RunRustCoverageTask {
+                session_token: vec![0; 16],
+                ..run(101, "fixture-bin")
+            })
+            .await
+            .expect("foreign session reply"),
+        proto::RustCoverageTaskFailure::Stale as i32,
+    );
+    require_failure(
+        transport
+            .request(run(101, "--output-path"))
+            .await
+            .expect("unknown target reply"),
+        proto::RustCoverageTaskFailure::HostFailed as i32,
+    );
+    require_failure(
+        transport
+            .request(run(101, "fixture-bin"))
+            .await
+            .expect("replayed operation reply"),
+        proto::RustCoverageTaskFailure::Stale as i32,
+    );
+    let require_coverage = |result: proto::RustCoverageTaskResponse, operation_id| {
+        assert_eq!(result.operation_id, operation_id);
+        assert_eq!(
+            result.native_receiver, 0,
+            "transport metadata must stay on the host"
+        );
+        let Some(Outcome::Coverage(coverage)) = result.outcome else {
+            let diagnostics = std::fs::read_dir(host_data.path().join("logs"))
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .filter_map(|file| std::fs::read_to_string(file.path()).ok())
+                .flat_map(|log| {
+                    log.lines()
+                        .filter(|line| line.contains("Selected Coverage Task failed"))
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            panic!("expected host coverage, got {result:?}: {diagnostics:?}");
+        };
+        assert!(coverage.files.iter().all(|file| {
+            file.path.as_ref().is_some_and(|path| {
+                path.worktree_id == worktree_id.to_proto() && !Path::new(&path.path).is_absolute()
+            })
+        }));
+        let file = coverage
+            .files
+            .iter()
+            .find(|file| {
+                file.path
+                    .as_ref()
+                    .is_some_and(|path| path.path == "src/bin/fixture.rs")
+            })
+            .expect("selected executable in host response");
+        assert_eq!(file.covered_lines, 3);
+        assert_eq!(file.uncovered_lines, 0);
+        coverage.generation
+    };
+    let first = require_coverage(
+        transport
+            .request(run(102, "fixture-bin"))
+            .await
+            .expect("selected host coverage"),
+        102,
+    );
+    let pending = cx.background_spawn(transport.request(run(103, "held")));
+    let child = wait_for_coverage_workload(&marker, cx).await;
+    let cancel = |operation_id| proto::CancelRustCoverageTask {
+        project_id: proto::REMOTE_SERVER_PROJECT_ID,
+        operation_id,
+        session_token: session.clone(),
+        authorization: None,
+    };
+    require_failure(
+        transport
+            .request(cancel(102))
+            .await
+            .expect("foreign operation cancellation reply"),
+        proto::RustCoverageTaskFailure::Stale as i32,
+    );
+    assert_eq!(
+        transport
+            .request(cancel(103))
+            .await
+            .expect("matching cancellation")
+            .outcome,
+        Some(Outcome::Cancelled(true)),
+    );
+    assert_eq!(
+        pending.await.expect("ended host Task reply").outcome,
+        Some(Outcome::Cancelled(true))
+    );
+    assert_coverage_workload_stopped(child, cx).await;
+    let recovered = require_coverage(
+        transport
+            .request(run(104, "fixture-bin"))
+            .await
+            .expect("fresh host recovery"),
+        104,
+    );
+    assert!(recovered > first);
+    assert_eq!(
+        transport
+            .request(cancel(105))
+            .await
+            .expect("reserve an early cancellation")
+            .outcome,
+        Some(Outcome::Cancelled(true)),
+    );
+    require_failure(
+        transport
+            .request(run(105, "held"))
+            .await
+            .expect("cancelled queued run reply"),
+        proto::RustCoverageTaskFailure::Stale as i32,
+    );
+    std::fs::remove_file(&marker).expect("retire the cancelled workload marker");
+    let interrupted = cx.background_spawn(transport.request(run(106, "held")));
+    let interrupted_child = wait_for_coverage_workload(&marker, cx).await;
+    let identity_path = std::fs::read_dir(host_data.path().join("server_state"))
+        .expect("read host state directory")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path().join("server.identity"))
+        .find(|path| path.is_file())
+        .expect("native server identity file");
+    let identity = std::fs::read_to_string(&identity_path).expect("original native server");
+    let close_proxy = client.update(cx, |client, cx| {
+        client
+            .shutdown_processes::<proto::ShutdownRemoteServer>(
+                None,
+                cx.background_executor().clone(),
+            )
+            .expect("initial proxy is connected")
+    });
+    close_proxy.await;
+    drop(interrupted);
+    drop(transport);
+    drop(worktree);
+    drop(project);
+    drop(client);
+    cx.run_until_parked();
+    let (incoming, incoming_receiver) = futures::channel::mpsc::unbounded();
+    let (outgoing, outgoing_receiver) = futures::channel::mpsc::unbounded();
+    let (activity, _activity_receiver) = futures::channel::mpsc::channel(1);
+    let _replacement_proxy = connection.start_proxy(
+        "coverage-replacement".into(),
+        remote::ProxyMode::Reconnect,
+        incoming,
+        outgoing_receiver,
+        activity,
+        Arc::new(MockDelegate),
+        &mut cx.to_async(),
+    );
+    let transport = cx.update(|cx| {
+        RemoteClient::proto_client_from_channels(
+            incoming_receiver,
+            outgoing,
+            cx,
+            "coverage replacement client",
+            false,
+        )
+    });
+    // A fresh channel's RemoteStarted handshake also uses message ID zero. The
+    // production reconnect reuses its channel's message counter.
+    transport
+        .send(proto::Ping {})
+        .expect("bootstrap the channel");
+    let reply = transport.request(get_session());
+    let deadline = cx
+        .background_executor
+        .timer(std::time::Duration::from_secs(10));
+    let replacement_session = obtain_session(
+        match futures::future::select(Box::pin(reply), Box::pin(deadline)).await {
+            futures::future::Either::Left((result, _)) => result.expect("replacement session"),
+            futures::future::Either::Right(_) => panic!("replacement proxy did not reach the host"),
+        },
+    );
+    assert_eq!(
+        std::fs::read_to_string(identity_path).expect("replacement native server"),
+        identity,
+        "the replacement proxy must reach the same host process"
+    );
+    assert_ne!(replacement_session, session);
+    assert_coverage_workload_stopped(interrupted_child, cx).await;
+    require_failure(
+        transport
+            .request(run(106, "fixture-bin"))
+            .await
+            .expect("retired session reply"),
+        proto::RustCoverageTaskFailure::Stale as i32,
+    );
+    let reconnected = require_coverage(
+        transport
+            .request(proto::RunRustCoverageTask {
+                session_token: replacement_session,
+                ..run(1, "fixture-bin")
+            })
+            .await
+            .expect("fresh coverage over the replacement connection"),
+        1,
+    );
+    assert!(reconnected > recovered);
+    connection.kill().await.expect("stop owned host");
+}
+
+#[cfg(all(feature = "rust-tools-process-test", target_os = "linux"))]
+async fn exercise_native_cargo_panel_coverage(project: &Entity<Project>, cx: &mut TestAppContext) {
+    use language_tools::language_tool_tree::{
+        ExpandAll, SelectFirst, SelectFirstChild, SelectNext,
+    };
+    use project::source_coverage::SourceCoverageStatus;
+    use std::time::Duration;
+
+    cx.update(|cx| {
+        theme_settings::init(theme::LoadThemes::JustBase, cx);
+        editor::init(cx);
+        cargo_ui::init(cx);
+    });
+    let (workspace, visual) = cx
+        .add_window_view(|window, cx| workspace::Workspace::test_new(project.clone(), window, cx));
+    let async_window = visual.update(|window, cx| window.to_async(cx));
+    let panel = cargo_ui::CargoPanel::load(workspace.downgrade(), async_window)
+        .await
+        .expect("load selected Cargo action panel");
+    visual.update(|_, cx| {
+        panel.update(cx, |panel, cx| {
+            panel.set_active_preset(Some("host-coverage".into()), Default::default(), cx);
+        });
+    });
+    workspace.update_in(visual, |workspace, window, cx| {
+        window.activate_a11y_for_test();
+        workspace.add_panel(panel, window, cx);
+        workspace.toggle_panel_focus::<cargo_ui::CargoPanel>(window, cx);
+    });
+    let mut visible = false;
+    for _ in 0..200 {
+        visual.dispatch_action(ExpandAll);
+        visible = visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window
+                .debug_a11y_tree_json()
+                .is_some_and(|tree| tree.contains("Cargo target bin fixture-bin"))
+        });
+        if visible {
+            break;
+        }
+        visual
+            .background_executor
+            .timer(Duration::from_millis(25))
+            .await;
+    }
+    assert!(
+        visible,
+        "the producing Cargo catalog must render the executable row"
+    );
+    visual.dispatch_action(SelectFirst);
+    visual.dispatch_action(SelectFirstChild);
+    visual.dispatch_action(SelectFirstChild);
+    visual.dispatch_action(SelectFirstChild);
+    let mut selected = None;
+    for _ in 0..8 {
+        selected = visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let tree = window
+                .debug_a11y_tree_json()
+                .expect("active Cargo accessibility tree");
+            let tree: serde_json::Value =
+                serde_json::from_str(&tree).expect("JSON accessibility tree");
+            tree["nodes"]
+                .as_object()
+                .expect("Cargo accessibility nodes")
+                .values()
+                .find(|node| node["aria"]["selected"] == true)
+                .and_then(|node| node["aria"]["label"].as_str().map(str::to_owned))
+        });
+        if selected.as_deref() == Some("Cargo target bin fixture-bin") {
+            break;
+        }
+        visual.dispatch_action(SelectNext);
+    }
+    assert_eq!(
+        selected.as_deref(),
+        Some("Cargo target bin fixture-bin"),
+        "keyboard navigation must select the executable"
+    );
+    let coverage = project.read_with(visual, |project, _| project.source_coverage_store().clone());
+    let mut events = visual.events(&coverage);
+    visual.dispatch_action(cargo_ui::RunWithCoverageSelected);
+    let deadline = visual.background_executor.timer(Duration::from_secs(10));
+    let check_result = async {
+        loop {
+            let snapshot =
+                coverage.read_with(visual, |store, _| store.selected_snapshot().cloned());
+            if let Some(snapshot) = snapshot
+                && snapshot.status != SourceCoverageStatus::Loading
+            {
+                assert_eq!(
+                    snapshot.status,
+                    SourceCoverageStatus::Current,
+                    "{:?}",
+                    snapshot.diagnostic
+                );
+                assert!(
+                    snapshot
+                        .files
+                        .iter()
+                        .any(|file| file.path.path.as_unix_str() == "src/bin/fixture.rs"
+                            && file.covered_lines == 3)
+                );
+                break;
+            }
+            events
+                .next()
+                .await
+                .expect("watch coverage publication from normal Cargo action");
+        }
+    };
+    let completed = matches!(
+        futures::future::select(Box::pin(check_result), Box::pin(deadline)).await,
+        futures::future::Either::Left(_)
+    );
+    if !completed {
+        let tree = visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.debug_a11y_tree_json().unwrap_or_default()
+        });
+        panic!("the normal Cargo action did not publish coverage: {tree}");
+    }
+    visual.deactivate_window();
+    workspace.update_in(visual, |_, window, _| window.remove_window());
+}
+
+#[cfg(all(feature = "rust-tools-process-test", target_os = "linux"))]
+#[gpui::test]
+async fn rust_tools_headless_runtime_coverage_task_capture_legacy_host(cx: &mut TestAppContext) {
+    use project::{
+        cargo_workspace::{CargoTargetKind, CargoWorkspaceKey},
+        cargo_workspace_store::CargoCoverageSelection,
+        source_coverage::SourceCoverageUnsupportedHost,
+    };
+    use remote::{ConnectionIdentifier, MockDelegate, ProcessRemoteConnection, RemoteConnection};
+
+    let binary = std::env::var_os("RUST_TOOLS_LEGACY_COVERAGE_HOST_BINARY")
+        .map(PathBuf::from)
+        .expect("independently built host from before the Coverage Task messages");
+    let fixture = tempfile::tempdir_in("/tmp").expect("create isolated Rust project");
+    std::fs::create_dir(fixture.path().join("src")).expect("create source directory");
+    std::fs::write(
+        fixture.path().join("Cargo.toml"),
+        "[package]\nname = \"coverage-legacy\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("write manifest");
+    std::fs::write(
+        fixture.path().join("src/main.rs"),
+        "fn main() { std::fs::write(\"started\", \"run\").expect(\"mark launch\"); }\n",
+    )
+    .expect("write executable source");
+    let host_data = tempfile::tempdir_in("/tmp").expect("create isolated host data");
+    std::fs::create_dir(host_data.path().join("config")).expect("host config directory");
+    std::fs::write(
+        host_data.path().join("config/settings.json"),
+        r#"{"load_direnv":"disabled","feature_flags":{"rust-coverage-experimental":"on"}}"#,
+    )
+    .expect("explicit legacy host opt-in");
+    cx.update(|cx| release_channel::init(semver::Version::new(1, 16, 2), cx));
+    init_logger();
+    cx.executor().allow_parking();
+    let connection = Arc::new(
+        ProcessRemoteConnection::new(binary, host_data.path().join("server_state"))
+            .with_test_data_directory(host_data.path().to_path_buf())
+            .with_isolated_server_namespace(),
+    );
+    let (_cancel, cancel) = futures::channel::oneshot::channel();
+    let client = cx
+        .update(|cx| {
+            RemoteClient::new(
+                ConnectionIdentifier::Workspace(-i64::from(std::process::id())),
+                connection.clone(),
+                cancel,
+                Arc::new(MockDelegate),
+                cx,
+            )
+        })
+        .await
+        .expect("connect to the legacy host")
+        .expect("remote client");
+    let project = build_project(client.clone(), cx);
+    cx.update(|cx| {
+        project::task_store::set_experimental_feature_for_test(
+            "rust-coverage-experimental",
+            true,
+            cx,
+        )
+    });
+    let (worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(fixture.path(), true, cx)
+        })
+        .await
+        .expect("register host worktree");
+    let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
+    let transport = client.read_with(cx, |client, _| client.proto_client());
+    transport
+        .request(proto::Ping {})
+        .await
+        .expect("working native transport");
+    let provider = project.read_with(cx, |project, _| {
+        project.rust_coverage_provider_store().clone()
+    });
+    let (_, capture) = provider
+        .update(cx, |provider, cx| {
+            provider.start_native_cargo_coverage(
+                CargoCoverageSelection {
+                    workspace: CargoWorkspaceKey {
+                        root: project::ProjectPath {
+                            worktree_id,
+                            path: rel_path("").into_arc(),
+                        },
+                    },
+                    package_manifest: project::ProjectPath {
+                        worktree_id,
+                        path: rel_path("Cargo.toml").into_arc(),
+                    },
+                    target_kind: CargoTargetKind::Binary,
+                    target_name: "coverage-legacy".into(),
+                    preset_id: None,
+                },
+                cx,
+            )
+        })
+        .expect("admit remote Coverage Task probe");
+    let error = capture
+        .await
+        .expect_err("legacy host does not implement the Coverage Task probe");
+    assert!(error.is::<SourceCoverageUnsupportedHost>(), "{error:#}");
+    assert!(
+        !fixture.path().join("started").exists(),
+        "must not fall back to a local or unscoped Task"
+    );
+    assert!(
+        !fixture.path().join("target").exists(),
+        "must not build a local or unscoped Task"
+    );
+    transport
+        .request(proto::Ping {})
+        .await
+        .expect("legacy connection survives the unsupported request");
+    connection.kill().await.expect("stop owned legacy host");
+}
+
+#[cfg(all(feature = "rust-tools-process-test", target_os = "linux"))]
+async fn wait_for_coverage_workload(marker: &Path, cx: &mut TestAppContext) -> u32 {
+    let mut child = None;
+    for _ in 0..500 {
+        if let Ok(contents) = std::fs::read_to_string(marker)
+            && let Ok(process_id) = contents.parse::<u32>()
+        {
+            child = Some(process_id);
+            break;
+        }
+        cx.background_executor
+            .timer(std::time::Duration::from_millis(20))
+            .await;
+    }
+    child.expect("the held workload actually starts")
+}
+
+#[cfg(all(feature = "rust-tools-process-test", target_os = "linux"))]
+async fn assert_coverage_workload_stopped(child: u32, cx: &mut TestAppContext) {
+    let status_path = Path::new("/proc").join(child.to_string()).join("status");
+    let mut stopped = false;
+    for _ in 0..200 {
+        if match std::fs::read_to_string(&status_path) {
+            Ok(status) => status.lines().any(|line| line.starts_with("State:\tZ")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Err(error) => panic!("read held process status: {error}"),
+        } {
+            stopped = true;
+            break;
+        }
+        cx.background_executor
+            .timer(std::time::Duration::from_millis(10))
+            .await;
+    }
+    assert!(stopped, "the cancelled Rust workload survived");
+}
+
+#[test]
+fn rust_tools_headless_runtime_coverage_task_capture_drops_buffered_replies_for_old_connections() {
+    let mut response = proto::Envelope {
+        payload: Some(proto::envelope::Payload::RustCoverageTaskResponse(
+            proto::RustCoverageTaskResponse {
+                native_receiver: 7,
+                ..Default::default()
+            },
+        )),
+        ..Default::default()
+    };
+    assert!(!crate::scope_native_coverage_reply(
+        &mut response,
+        proto::PeerId { owner_id: 0, id: 8 }
+    ));
+    assert!(crate::scope_native_coverage_reply(
+        &mut response,
+        proto::PeerId { owner_id: 0, id: 7 }
+    ));
+    let Some(proto::envelope::Payload::RustCoverageTaskResponse(response)) = response.payload
+    else {
+        panic!("expected Coverage Task response");
+    };
+    assert_eq!(response.native_receiver, 0);
+}
+
+#[cfg(all(feature = "rust-tools-process-test", target_os = "linux"))]
+#[gpui::test]
+#[ignore = "requires the separately built Rust-tools host, installed Cargo and Samply, and Linux perf"]
+async fn rust_tools_headless_runtime_imports_real_linux_profile_on_host(cx: &mut TestAppContext) {
+    use project::profile_results_store::RemoteProfileError;
+    use project::profile_results_wire::PROFILE_PROTOCOL_VERSION;
+    use project::trusted_worktrees::{PathTrust, TrustedWorktrees};
+    use remote::{ConnectionIdentifier, MockDelegate, ProcessRemoteConnection, RemoteConnection};
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    let binary = PathBuf::from(
+        std::env::var_os("RUST_TOOLS_ENABLED_HOST_BINARY")
+            .expect("separately built Rust-tools host"),
+    );
+    let fixture = tempfile::tempdir_in("/tmp").expect("owned Linux profiling fixture");
+    let workspace = fixture.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("profiling worktree");
+    cx.executor().allow_parking();
+    let captured = smol::process::Command::new(&binary)
+        .args(["task-completion-fixture", "--directory"])
+        .arg(&workspace)
+        .arg("cargo-build-profile-headless")
+        .env_remove("CARGO_TARGET_DIR")
+        .env("CARGO_NET_OFFLINE", "true")
+        .kill_on_drop(true)
+        .output()
+        .await
+        .expect("start the authenticated Linux Cargo capture");
+    assert!(
+        captured.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&captured.stdout),
+        String::from_utf8_lossy(&captured.stderr)
+    );
+    let recording = std::fs::read_dir(workspace.join("target"))
+        .expect("authenticated output directory")
+        .map(|entry| entry.expect("output entry").path())
+        .find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    name.starts_with("selected-")
+                        && name.ends_with(".json")
+                        && !name.ends_with(".syms.json")
+                })
+        })
+        .expect("retained Samply recording");
+    std::fs::rename(
+        recording.with_extension("syms.json"),
+        workspace.join("capture.syms.json"),
+    )
+    .expect("put the captured symbols in the visible worktree");
+    std::fs::rename(recording, workspace.join("capture.json"))
+        .expect("put the captured recording in the visible worktree");
+    let host_data = fixture.path().join("host-data");
+    std::fs::create_dir_all(host_data.join("config")).expect("isolated host configuration");
+    std::fs::write(
+        host_data.join("config/settings.json"),
+        r#"{"feature_flags":{"rust-native-profiling-experimental":"on"}}"#,
+    )
+    .expect("explicit local opt-in on the host");
+    cx.update(|cx| release_channel::init(semver::Version::new(1, 16, 2), cx));
+    cx.update(|cx| project::trusted_worktrees::init(Default::default(), cx));
+    let connection = Arc::new(
+        ProcessRemoteConnection::new(binary, host_data.join("server_state"))
+            .with_test_data_directory(host_data)
+            .with_isolated_server_namespace(),
+    );
+    let (_cancel_sender, cancel_receiver) = futures::channel::oneshot::channel();
+    let client = cx
+        .update(|cx| {
+            RemoteClient::new(
+                ConnectionIdentifier::Workspace(-i64::from(std::process::id())),
+                connection.clone(),
+                cancel_receiver,
+                Arc::new(MockDelegate),
+                cx,
+            )
+        })
+        .await
+        .expect("connect to the separately built Linux host")
+        .expect("remote client");
+    let project = build_project_with_worktree_trust(client.clone(), true, cx);
+    cx.update(|cx| {
+        project::task_store::set_experimental_feature_for_test(
+            "rust-native-profiling-experimental",
+            true,
+            cx,
+        )
+    });
+    let (worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(&workspace, true, cx)
+        })
+        .await
+        .expect("registered remote profiling worktree");
+    let scan = worktree.update(cx, |tree, _| tree.wait_for_snapshot(1));
+    let deadline = cx.background_executor.timer(Duration::from_secs(10));
+    match futures::future::select(Box::pin(scan), Box::pin(deadline)).await {
+        futures::future::Either::Left((result, _)) => result.expect("initial remote scan"),
+        futures::future::Either::Right(_) => panic!("Linux profile fixture scan timed out"),
+    }
+    let worktree_id = worktree.read_with(cx, |tree, _| tree.id());
+    let worktree_store = project.read_with(cx, |project, _| project.worktree_store());
+    let transport = client.read_with(cx, |client, _| client.proto_client());
+    let paths = project.read_with(cx, |project, cx| {
+        ["capture.json", "capture.syms.json"].map(|name| {
+            project
+                .find_project_path(workspace.join(name), cx)
+                .expect("host-visible output")
+        })
+    });
+    let request = proto::ImportProfileResults {
+        project_id: proto::REMOTE_SERVER_PROJECT_ID,
+        import_id: u64::MAX,
+        protocol_version: PROFILE_PROTOCOL_VERSION,
+        profile_path: Some(paths[0].to_proto()),
+        symbols_path: Some(paths[1].to_proto()),
+        consent_to_transfer: true,
+        artifact_format: "samply-0.13.1".into(),
+        task_run_id: None,
+    };
+    let denied = transport
+        .request(request.clone())
+        .await
+        .expect("host trust control");
+    assert_eq!(denied.status, proto::ProfileResultStatus::Restricted as i32);
+    assert!(denied.frames.is_empty() && denied.nodes.is_empty());
+
+    cx.update(|cx| {
+        TrustedWorktrees::try_get_global(cx)
+            .expect("client trust owner")
+            .update(cx, |trust, cx| {
+                trust.trust(
+                    &worktree_store,
+                    std::iter::once(PathTrust::Worktree(worktree_id)).collect(),
+                    cx,
+                );
+            });
+    });
+    transport
+        .request(proto::TrustWorktrees {
+            project_id: proto::REMOTE_SERVER_PROJECT_ID,
+            trusted_paths: vec![proto::PathTrust {
+                content: Some(proto::path_trust::Content::WorktreeId(
+                    worktree_id.to_proto(),
+                )),
+            }],
+        })
+        .await
+        .expect("explicit host worktree trust");
+
+    let denied = project
+        .read_with(cx, |project, cx| {
+            project.import_remote_profile(
+                paths.clone(),
+                false,
+                Arc::new(AtomicBool::new(false)),
+                cx,
+            )
+        })
+        .expect_err("the client must request explicit transfer consent");
+    assert_eq!(
+        denied.downcast_ref::<RemoteProfileError>(),
+        Some(&RemoteProfileError::Restricted)
+    );
+    for request in [
+        proto::ImportProfileResults {
+            consent_to_transfer: false,
+            ..request.clone()
+        },
+        proto::ImportProfileResults {
+            task_run_id: Some("unverified-local-run".into()),
+            ..request
+        },
+    ] {
+        let expected = if request.task_run_id.is_some() {
+            proto::ProfileResultStatus::Stale
+        } else {
+            proto::ProfileResultStatus::Restricted
+        };
+        let result = transport
+            .request(request)
+            .await
+            .expect("registered refusal");
+        assert_eq!(result.status, expected as i32);
+        assert!(result.frames.is_empty() && result.nodes.is_empty());
+    }
+
+    let local_loads = project::profile_results::samply_profile_load_calls_for_test();
+    let result = project
+        .read_with(cx, |project, cx| {
+            project.import_remote_profile(paths, true, Arc::new(AtomicBool::new(false)), cx)
+        })
+        .expect("open the consented Linux import")
+        .await
+        .expect("receive only the normalized host result");
+    assert!(result.total_samples > 0);
+    let (source, line) = result
+        .nodes
+        .iter()
+        .filter(|node| node.inclusive_samples > 0)
+        .filter_map(|node| result.frames.get(node.frame))
+        .filter(|frame| frame.label == "stats::weight")
+        .filter_map(|frame| frame.source.as_ref())
+        .next()
+        .expect("sampled Rust frame has a mapped source");
+    assert_eq!(source.worktree_id, worktree_id);
+    assert_eq!(source.path.as_unix_str(), "stats/src/lib.rs");
+    assert!((5..=7).contains(line), "unexpected source line: {line}");
+    let source = project
+        .update(cx, |project, cx| project.open_buffer(source.clone(), cx))
+        .await
+        .expect("open the mapped source on the registered host");
+    assert!(source.read_with(cx, |buffer, _| buffer.text().contains("fn weight(")));
+    assert_eq!(
+        project::profile_results::samply_profile_load_calls_for_test(),
+        local_loads,
+        "the client must not parse raw artifacts",
+    );
+    let client_fs = project.read_with(cx, |project, _| project.fs().clone());
+    assert!(!client_fs.is_file(&workspace.join("capture.json")).await);
+    assert!(
+        !client_fs
+            .is_file(&workspace.join("capture.syms.json"))
+            .await
+    );
+    println!(
+        "Registered Linux host returned {} samples and a mapped stats::weight frame",
+        result.total_samples
+    );
+    connection.kill().await.expect("stop the owned host");
+}
+
+#[cfg(all(feature = "rust-tools-process-test", target_os = "linux"))]
+#[gpui::test]
+#[ignore = "requires a separately built Linux host with its observer, installed Cargo and perf"]
+async fn linux_remote_cargo_profile_requires_review_and_imports_the_sealed_capture(
+    cx: &mut TestAppContext,
+) {
+    use project::profile_results_wire::PROFILE_PROTOCOL_VERSION;
+    use project::trusted_worktrees::{PathTrust, TrustedWorktrees};
+    use proto::{LinuxCargoProfileTargetKind, ProfileResultStatus as Status};
+    use remote::{ConnectionIdentifier, MockDelegate, ProcessRemoteConnection, RemoteConnection};
+    use std::sync::atomic::AtomicBool;
+
+    let binary = PathBuf::from(
+        std::env::var_os("RUST_TOOLS_ENABLED_HOST_BINARY").expect("separately built host"),
+    );
+    let fixture = tempfile::tempdir_in("/tmp").expect("owned remote profiling fixture");
+    let workspace = fixture.path().join("workspace");
+    let settings =
+        crate::linux_task_completion_fixture::write_remote_cargo_profile_fixture(&workspace)
+            .expect("write the host-local Cargo profiling fixture");
+    let host_data = fixture.path().join("host-data");
+    let host_log_directory = host_data.join("logs");
+    std::fs::create_dir_all(host_data.join("config")).expect("host config directory");
+    std::fs::write(host_data.join("config/settings.json"), settings).expect("host preset");
+    cx.executor().allow_parking();
+    cx.update(|cx| release_channel::init(semver::Version::new(1, 16, 2), cx));
+    cx.update(|cx| project::trusted_worktrees::init(Default::default(), cx));
+    let connection = Arc::new(
+        ProcessRemoteConnection::new(binary, host_data.join("server_state"))
+            .with_test_data_directory(host_data.clone())
+            .with_isolated_server_namespace(),
+    );
+    let (_cancel_sender, cancellation) = futures::channel::oneshot::channel();
+    let client = cx
+        .update(|cx| {
+            RemoteClient::new(
+                ConnectionIdentifier::Workspace(-i64::from(std::process::id())),
+                connection.clone(),
+                cancellation,
+                Arc::new(MockDelegate),
+                cx,
+            )
+        })
+        .await
+        .expect("connect to the registered host")
+        .expect("remote client");
+    let project = build_project_with_worktree_trust(client.clone(), true, cx);
+    cx.update(|cx| {
+        project::task_store::set_experimental_feature_for_test(
+            "rust-native-profiling-experimental",
+            true,
+            cx,
+        )
+    });
+    let (worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(&workspace, true, cx)
+        })
+        .await
+        .expect("register the remote worktree");
+    let scan = worktree.update(cx, |tree, _| tree.wait_for_snapshot(1));
+    let deadline = cx
+        .background_executor
+        .timer(std::time::Duration::from_secs(10));
+    match futures::future::select(Box::pin(scan), Box::pin(deadline)).await {
+        futures::future::Either::Left((result, _)) => result.expect("initial scan"),
+        futures::future::Either::Right(_) => panic!("Linux profile fixture scan timed out"),
+    }
+    let worktree_id = worktree.read_with(cx, |tree, _| tree.id());
+    let transport = client.read_with(cx, |client, _| client.proto_client());
+    let capability = proto::GetLinuxCargoProfileSupport {
+        project_id: proto::REMOTE_SERVER_PROJECT_ID,
+    };
+    let supported = transport
+        .request(capability.clone())
+        .await
+        .expect("profiling capability");
+    assert_eq!(supported.status(), Status::Ready);
+    assert_eq!(supported.native_receiver, 0);
+    let forwarded = transport
+        .forward_request(proto::PeerId { owner_id: 0, id: 1 }, capability)
+        .await
+        .expect("forwarded capability refusal");
+    assert_eq!(forwarded.status(), Status::Restricted);
+
+    let path = |path: &str| proto::ProjectPath {
+        worktree_id: worktree_id.to_proto(),
+        path: path.into(),
+    };
+    let prepare = || proto::PrepareLinuxCargoProfile {
+        project_id: proto::REMOTE_SERVER_PROJECT_ID,
+        operation_id: uuid::Uuid::new_v4().as_bytes().to_vec(),
+        workspace_root: Some(path("")),
+        package_manifest: Some(path("runner/Cargo.toml")),
+        target_kind: LinuxCargoProfileTargetKind::Binary as i32,
+        target_name: "runner".into(),
+        preset_id: "host-profile".into(),
+    };
+    let denied = transport
+        .request(prepare())
+        .await
+        .expect("untrusted capture refusal");
+    assert_eq!(denied.status(), Status::Restricted);
+    assert!(denied.profile_path.is_none() && denied.review_token.is_empty());
+    let trees = project.read_with(cx, |project, _| project.worktree_store());
+    cx.update(|cx| {
+        TrustedWorktrees::try_get_global(cx)
+            .expect("client trust owner")
+            .update(cx, |trust, cx| {
+                trust.trust(
+                    &trees,
+                    std::iter::once(PathTrust::Worktree(worktree_id)).collect(),
+                    cx,
+                );
+            });
+    });
+    transport
+        .request(proto::TrustWorktrees {
+            project_id: proto::REMOTE_SERVER_PROJECT_ID,
+            trusted_paths: vec![proto::PathTrust {
+                content: Some(proto::path_trust::Content::WorktreeId(
+                    worktree_id.to_proto(),
+                )),
+            }],
+        })
+        .await
+        .expect("explicit host trust");
+    let tests = project.read_with(cx, |project, _| project.rust_test_provider_store().clone());
+    tests
+        .update(cx, |tests, cx| tests.refresh(cx))
+        .await
+        .expect("finish initial Rust discovery");
+
+    let present =
+        |review: proto::LinuxCargoProfileResponse, approved| proto::FinishLinuxCargoProfileReview {
+            project_id: proto::REMOTE_SERVER_PROJECT_ID,
+            operation_id: review.operation_id,
+            review_token: review.review_token,
+            approved,
+        };
+    let run_marker = workspace.join("target/profiled-project-workload");
+    let review = transport
+        .request(prepare())
+        .await
+        .expect("first capture review");
+    if review.status() != Status::Ready {
+        for entry in std::fs::read_dir(host_log_directory).expect("read owned host logs") {
+            let log = std::fs::read_to_string(entry.expect("log entry").path()).expect("host logs");
+            for line in log
+                .lines()
+                .filter(|line| line.contains("Linux Cargo profiling request failed"))
+            {
+                eprintln!("{line}");
+            }
+        }
+    }
+    assert_eq!(review.status(), Status::Ready);
+    assert!(review.profile_path.is_some() && review.symbols_path.is_some());
+    assert!(!run_marker.exists());
+    let declined = transport
+        .request(present(review, false))
+        .await
+        .expect("decline capture");
+    assert_eq!(declined.status(), Status::Cancelled);
+    assert!(!run_marker.exists());
+
+    let review = transport
+        .request(prepare())
+        .await
+        .expect("cancelled capture review");
+    assert_eq!(review.status(), Status::Ready);
+    let cancelled = transport
+        .request(proto::CancelLinuxCargoProfile {
+            project_id: proto::REMOTE_SERVER_PROJECT_ID,
+            operation_id: review.operation_id.clone(),
+        })
+        .await
+        .expect("cancel reviewed capture");
+    assert_eq!(cancelled.status(), Status::Cancelled);
+    let denied = transport
+        .request(present(review, true))
+        .await
+        .expect("cancelled review cannot launch");
+    assert_eq!(denied.status(), Status::Stale);
+    assert!(!run_marker.exists());
+
+    let review = transport
+        .request(prepare())
+        .await
+        .expect("new capture review");
+    assert_eq!(review.status(), Status::Ready);
+    assert!(!run_marker.exists());
+    let mut mismatched = present(review.clone(), true);
+    mismatched.review_token = uuid::Uuid::new_v4().as_bytes().to_vec();
+    let denied = transport
+        .request(mismatched)
+        .await
+        .expect("unknown review token");
+    assert_eq!(denied.status(), Status::Stale);
+    assert!(!run_marker.exists());
+    let captured = transport
+        .request(present(review.clone(), true))
+        .await
+        .expect("consented capture");
+    assert_eq!(captured.status(), Status::Ready);
+    assert_eq!(captured.profile_path, review.profile_path);
+    assert_eq!(captured.symbols_path, review.symbols_path);
+    assert!(run_marker.exists());
+    let original_import = proto::ImportProfileResults {
+        project_id: proto::REMOTE_SERVER_PROJECT_ID,
+        import_id: 1,
+        protocol_version: PROFILE_PROTOCOL_VERSION,
+        profile_path: captured.profile_path.clone(),
+        symbols_path: captured.symbols_path.clone(),
+        consent_to_transfer: true,
+        task_run_id: Some(captured.task_run_id.clone()),
+        artifact_format: "samply-0.13.1".into(),
+    };
+    let paths = [captured.profile_path, captured.symbols_path].map(|path| {
+        project::ProjectPath::from_proto(path.expect("bounded path")).expect("project path")
+    });
+    let result = project
+        .read_with(cx, |project, cx| {
+            project.import_remote_task_profile(
+                paths,
+                captured.task_run_id,
+                Arc::new(AtomicBool::new(false)),
+                cx,
+            )
+        })
+        .expect("import the registered Task pair")
+        .await
+        .expect("normalized capture");
+    assert!(result.total_samples > 0);
+    let (source, _) = result
+        .frames
+        .iter()
+        .find(|frame| frame.label == "stats::weight")
+        .and_then(|frame| frame.source.as_ref())
+        .expect("sampled Rust source");
+    let source = project
+        .update(cx, |project, cx| project.open_buffer(source.clone(), cx))
+        .await
+        .expect("open sampled Rust source on host");
+    assert!(source.read_with(cx, |buffer, _| buffer.text().contains("fn weight(")));
+    println!(
+        "Authenticated Linux review captured and imported {} samples",
+        result.total_samples
+    );
+    std::fs::remove_file(&run_marker).expect("reset the fixture workload marker");
+    exercise_native_cargo_panel_profile(&project, &workspace, &run_marker, cx).await;
+
+    let held = transport
+        .request(proto::PrepareLinuxCargoProfile {
+            preset_id: "host-profile-held".into(),
+            ..prepare()
+        })
+        .await
+        .expect("review before disconnect");
+    assert_eq!(held.status(), Status::Ready);
+    let interrupted_artifacts = [held.profile_path.clone(), held.symbols_path.clone()]
+        .map(|path| workspace.join(path.expect("reviewed output").path));
+    let interrupted = cx.background_spawn(transport.request(present(held.clone(), true)));
+    let pid_file = workspace.join("target/profile-workload-pid");
+    let child = wait_for_coverage_workload(&pid_file, cx).await;
+    let identity_path = std::fs::read_dir(host_data.join("server_state"))
+        .expect("read host state directory")
+        .map(|entry| {
+            entry
+                .expect("host state entry")
+                .path()
+                .join("server.identity")
+        })
+        .find(|path| path.is_file())
+        .expect("native server identity file");
+    let identity = std::fs::read_to_string(&identity_path).expect("original native server");
+    client
+        .update(cx, |client, cx| {
+            client.shutdown_processes::<proto::ShutdownRemoteServer>(
+                None,
+                cx.background_executor().clone(),
+            )
+        })
+        .expect("the producing proxy is connected")
+        .await;
+    drop(interrupted);
+    drop(transport);
+
+    let (incoming, incoming_receiver) = futures::channel::mpsc::unbounded();
+    let (outgoing, outgoing_receiver) = futures::channel::mpsc::unbounded();
+    let (activity, _activity_receiver) = futures::channel::mpsc::channel(1);
+    let _replacement_proxy = connection.start_proxy(
+        "profile-replacement".into(),
+        remote::ProxyMode::Reconnect,
+        incoming,
+        outgoing_receiver,
+        activity,
+        Arc::new(MockDelegate),
+        &mut cx.to_async(),
+    );
+    let replacement = cx.update(|cx| {
+        RemoteClient::proto_client_from_channels(
+            incoming_receiver,
+            outgoing,
+            cx,
+            "profile replacement client",
+            false,
+        )
+    });
+    // The new channel must advance past the unsolicited RemoteStarted message ID.
+    replacement
+        .send(proto::Ping {})
+        .expect("bootstrap the channel");
+    let deadline = cx
+        .background_executor
+        .timer(std::time::Duration::from_secs(45));
+    let verify_replacement = async {
+        let reused_review = replacement
+            .request(present(held, true))
+            .await
+            .expect("replacement proxy reaches the host");
+        assert_eq!(reused_review.status(), Status::Stale);
+        assert_eq!(
+            std::fs::read_to_string(identity_path).expect("replacement native server"),
+            identity,
+            "reconnect must reach the same server process"
+        );
+        assert_coverage_workload_stopped(child, cx).await;
+        assert!(interrupted_artifacts.iter().all(|path| !path.exists()));
+        let reused_capture = replacement
+            .request(original_import.clone())
+            .await
+            .expect("old receipt is refused by the same server");
+        assert_eq!(reused_capture.status(), Status::Stale);
+        assert!(reused_capture.frames.is_empty() && reused_capture.nodes.is_empty());
+
+        let review = replacement
+            .request(prepare())
+            .await
+            .expect("fresh review after reconnect");
+        assert_eq!(review.status(), Status::Ready);
+        let capture = replacement
+            .request(present(review, true))
+            .await
+            .expect("fresh capture after reconnect");
+        assert_eq!(capture.status(), Status::Ready);
+        let result = replacement
+            .request(proto::ImportProfileResults {
+                import_id: 2,
+                profile_path: capture.profile_path,
+                symbols_path: capture.symbols_path,
+                task_run_id: Some(capture.task_run_id),
+                ..original_import
+            })
+            .await
+            .expect("import the replacement connection’s recording");
+        assert_eq!(result.status(), Status::Ready);
+        assert!(
+            result
+                .summary
+                .is_some_and(|summary| summary.total_samples > 0)
+        );
+        println!(
+            "The replacement Linux connection rejected the old review and receipt, reaped the held workload, and captured a fresh recording"
+        );
+    };
+    assert!(
+        matches!(
+            futures::future::select(Box::pin(verify_replacement), deadline).await,
+            futures::future::Either::Left(_)
+        ),
+        "Linux profile reconnect qualification timed out"
+    );
+    connection.kill().await.expect("stop the owned host");
+}
+
+#[cfg(all(feature = "rust-tools-process-test", target_os = "linux"))]
+async fn exercise_native_cargo_panel_profile(
+    project: &Entity<Project>,
+    root: &Path,
+    run_marker: &Path,
+    cx: &mut TestAppContext,
+) {
+    use language_tools::{
+        language_tool_tree::{ExpandAll, SelectFirst, SelectFirstChild, SelectNext},
+        profile_view::ProfileView,
+    };
+    use std::time::Duration;
+    use workspace::{notifications::NotificationId, tasks::CompletedTaskArtifactGroup};
+
+    cx.update(|cx| {
+        theme_settings::init(theme::LoadThemes::JustBase, cx);
+        editor::init(cx);
+        cargo_ui::init(cx);
+        language_tools::init(cx);
+        SettingsStore::update_global(cx, |settings, cx| {
+            settings
+                .set_user_settings(
+                    r#"{
+                        "feature_flags": {
+                            "rust-native-profiling-experimental": "on",
+                            "rust-named-cargo-presets-experimental": "on"
+                        },
+                        "cargo": {"schema_version": 2, "presets": {"host-profile": {
+                            "subcommand": "run",
+                            "native_profiler": {
+                                "collector_path": "/not-a-client-collector",
+                                "profile_path": "target/client.json"
+                            }
+                        }}}
+                    }"#,
+                    cx,
+                )
+                .result()
+                .expect("configure the client's selected preset");
+        });
+        for flag in [
+            "rust-native-profiling-experimental",
+            "rust-named-cargo-presets-experimental",
+        ] {
+            project::task_store::set_experimental_feature_for_test(flag, true, cx);
+        }
+    });
+    let (workspace, visual) = cx
+        .add_window_view(|window, cx| workspace::Workspace::test_new(project.clone(), window, cx));
+    let async_window = visual.update(|window, cx| window.to_async(cx));
+    let panel = cargo_ui::CargoPanel::load(workspace.downgrade(), async_window)
+        .await
+        .expect("load the native Cargo panel");
+    panel.update(visual, |panel, cx| {
+        panel.set_active_preset(Some("host-profile".into()), Default::default(), cx);
+    });
+    workspace.update_in(visual, |workspace, window, cx| {
+        window.activate_a11y_for_test();
+        workspace.add_panel(panel, window, cx);
+        workspace.toggle_panel_focus::<cargo_ui::CargoPanel>(window, cx);
+    });
+
+    let deadline = visual.background_executor.timer(Duration::from_secs(90));
+    let exercise = async {
+        loop {
+            visual.dispatch_action(ExpandAll);
+            let visible = visual.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                window
+                    .debug_a11y_tree_json()
+                    .is_some_and(|tree| tree.contains("Cargo target bin runner"))
+            });
+            if visible {
+                break;
+            }
+            visual
+                .background_executor
+                .timer(Duration::from_millis(25))
+                .await;
+        }
+        visual.dispatch_action(SelectFirst);
+        visual.dispatch_action(SelectFirstChild);
+        visual.dispatch_action(SelectFirstChild);
+        visual.dispatch_action(SelectFirstChild);
+        let mut selected = None;
+        for _ in 0..8 {
+            selected = visual.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let tree = window
+                    .debug_a11y_tree_json()
+                    .expect("Cargo accessibility tree");
+                let tree: serde_json::Value =
+                    serde_json::from_str(&tree).expect("Cargo accessibility JSON");
+                tree["nodes"]
+                    .as_object()
+                    .expect("Cargo accessibility nodes")
+                    .values()
+                    .find(|node| node["aria"]["selected"] == true)
+                    .and_then(|node| node["aria"]["label"].as_str().map(str::to_owned))
+            });
+            if selected.as_deref() == Some("Cargo target bin runner") {
+                break;
+            }
+            visual.dispatch_action(SelectNext);
+        }
+        assert_eq!(selected.as_deref(), Some("Cargo target bin runner"));
+        println!("Selected runner in the Cargo panel");
+
+        visual.dispatch_action(cargo_ui::ProfileSelected);
+        while !visual.has_pending_prompt() {
+            visual
+                .background_executor
+                .timer(Duration::from_millis(25))
+                .await;
+        }
+        let (message, detail) = visual.pending_prompt().expect("host capture review");
+        assert_eq!(message, "Capture a native profile on the project host?");
+        let mut lines = detail.lines();
+        let profile = Path::new(
+            lines
+                .next()
+                .and_then(|line| line.strip_prefix("Profile: "))
+                .expect("reviewed recording"),
+        );
+        let symbols = Path::new(
+            lines
+                .next()
+                .and_then(|line| line.strip_prefix("Symbols: "))
+                .expect("reviewed symbols"),
+        );
+        assert_eq!(profile.parent(), Some(root.join("target").as_path()));
+        assert_eq!(
+            profile.extension().and_then(|extension| extension.to_str()),
+            Some("json")
+        );
+        assert_eq!(profile.with_extension("syms.json"), symbols);
+        let capture_id = profile
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("capture-"))
+            .expect("host preset output name and capture ID");
+        uuid::Uuid::parse_str(capture_id).expect("host capture ID");
+        assert!(detail.contains("raw files remain on that host"));
+        assert!(!run_marker.exists());
+        visual.simulate_prompt_answer("Capture");
+        println!("Approved the reviewed Cargo panel capture");
+
+        let notice_id = NotificationId::unique::<CompletedTaskArtifactGroup>();
+        loop {
+            let notice = workspace.read_with(visual, |workspace, _| {
+                workspace.message_notification_for_test(&notice_id)
+            });
+            if let Some(notice) = notice {
+                assert!(run_marker.exists());
+                assert!(profile.is_file() && symbols.is_file());
+                assert!(notice.update_in(visual, |notice, window, cx| {
+                    notice.click_primary_for_test(window, cx)
+                }));
+                break;
+            }
+            visual
+                .background_executor
+                .timer(Duration::from_millis(25))
+                .await;
+        }
+        println!("Accepted the normalized profile import");
+        let view = workspace
+            .read_with(visual, |workspace, cx| {
+                workspace.item_of_type::<ProfileView>(cx)
+            })
+            .expect("import notification opens the profiler report");
+        loop {
+            if let Some(total) = view.read_with(visual, |view, _| view.sample_count_for_test()) {
+                assert!(total > 0);
+                println!("The Cargo panel capture populated {total} samples in the report");
+                break;
+            }
+            visual
+                .background_executor
+                .timer(Duration::from_millis(25))
+                .await;
+        }
+    };
+    assert!(
+        matches!(
+            futures::future::select(Box::pin(exercise), deadline).await,
+            futures::future::Either::Left(_)
+        ),
+        "the Cargo panel profile capture or import timed out"
+    );
+}
+
+#[test]
+fn linux_remote_cargo_profile_replies_stay_on_the_producing_connection() {
+    use proto::envelope::Payload;
+    let sender = proto::PeerId { owner_id: 0, id: 1 };
+    let new_connection = proto::PeerId { owner_id: 0, id: 2 };
+    for payload in [
+        Payload::LinuxCargoProfileResponse(proto::LinuxCargoProfileResponse {
+            native_receiver: sender.id,
+            ..Default::default()
+        }),
+        Payload::ProfileResultPage(proto::ProfileResultPage {
+            native_receiver: sender.id,
+            ..Default::default()
+        }),
+    ] {
+        let mut message = proto::Envelope {
+            payload: Some(payload),
+            ..Default::default()
+        };
+        assert!(!crate::scope_native_profile_reply(
+            &mut message,
+            new_connection
+        ));
+        assert!(crate::scope_native_profile_reply(&mut message, sender));
+        match message.payload {
+            Some(Payload::LinuxCargoProfileResponse(response)) => {
+                assert_eq!(response.native_receiver, 0)
+            }
+            Some(Payload::ProfileResultPage(response)) => assert_eq!(response.native_receiver, 0),
+            _ => panic!("Expected a scoped native profiling response"),
+        }
+    }
 }
 
 #[cfg(all(feature = "rust-tools-process-test", target_os = "macos"))]
@@ -23670,6 +28120,47 @@ mod profile_transport_tests {
             );
             window.dispatch_event(gpui::KeyUpEvent { keystroke }.to_platform_input(), cx);
         };
+        let profile_accessibility_tree = |window: &mut gpui::Window, cx: &mut gpui::App| {
+            window.activate_a11y_for_test();
+            window.refresh();
+            window.draw(cx).clear(cx);
+            let tree = window.debug_a11y_tree_json().expect("active profile tree");
+            serde_json::from_str::<serde_json::Value>(&tree).expect("valid accessibility tree")
+        };
+        let assert_visible_sample_count = |cx: &mut gpui::VisualTestContext, samples: u64| {
+            cx.update(|window, cx| {
+                let tree = profile_accessibility_tree(window, cx);
+                let status = tree["nodes"]
+                    .as_object()
+                    .expect("profile accessibility nodes")
+                    .values()
+                    .find(|node| node["aria"]["label"] == "Native profile status")
+                    .and_then(|node| node["aria"]["value"].as_str())
+                    .expect("mounted profile status");
+                let expected_count = format!("{samples} samples");
+                assert!(
+                    status.split(". ").any(|label| label == expected_count),
+                    "{status}"
+                );
+            });
+        };
+        let cancel_import_by_keyboard = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                window.focus(&focus, cx);
+                for _ in 0..10 {
+                    dispatch(window, cx, "tab");
+                    let tree = profile_accessibility_tree(window, cx);
+                    if tree["gpui_focus"].as_str().is_some_and(|focused| {
+                        tree["nodes"][focused]["aria"]["label"] == "Cancel Import"
+                    }) {
+                        dispatch(window, cx, "enter");
+                        return;
+                    }
+                }
+                panic!("Cancel Import was not reachable from the profile view by keyboard");
+            });
+            cx.run_until_parked();
+        };
         for (selection, answer) in [(1, "Cancel"), (2, "Import Results")] {
             cx.update(|window, cx| {
                 window.focus(&focus, cx);
@@ -23698,10 +28189,7 @@ mod profile_transport_tests {
             }
         }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !view.read_with(cx, |view, _| {
-            view.sample_count_for_test() == Some(3030)
-                && view.notice_for_test().starts_with("3030 samples;")
-        }) {
+        while view.read_with(cx, |view, _| view.sample_count_for_test()) != Some(3030) {
             assert!(
                 std::time::Instant::now() < deadline,
                 "remote viewer did not display the assembled host profile"
@@ -23710,6 +28198,7 @@ mod profile_transport_tests {
                 .timer(std::time::Duration::from_millis(20))
                 .await;
         }
+        assert_visible_sample_count(cx, 3030);
         assert!(!client_fs.is_file(Path::new("/fixture/profile.json")).await);
         let (started_sender, started) = futures::channel::oneshot::channel();
         let (release, release_receiver) = futures::channel::oneshot::channel();
@@ -23731,14 +28220,7 @@ mod profile_transport_tests {
         started
             .await
             .expect("host parsing starts before cancellation");
-        cx.update(|window, cx| {
-            window.focus(&focus, cx);
-            for _ in 0..3 {
-                dispatch(window, cx, "tab");
-            }
-            dispatch(window, cx, "enter");
-        });
-        cx.run_until_parked();
+        cancel_import_by_keyboard(cx);
         view.read_with(cx, |view, _| {
             assert_eq!(view.sample_count_for_test(), Some(3030));
             assert!(view.notice_for_test().starts_with("Import cancelled"));
@@ -23763,7 +28245,10 @@ mod profile_transport_tests {
             dispatch(window, cx, "enter");
         });
         cx.run_until_parked();
-        for path in ["/fixture/profile.json", "/fixture/profile.syms.json"] {
+        for path in [
+            "/fixture/profile-replacement.json",
+            "/fixture/profile.syms.json",
+        ] {
             let picker = workspace
                 .read_with(cx, |workspace, cx| {
                     workspace.active_modal::<Picker<OpenPathDelegate>>(cx)
@@ -23783,14 +28268,11 @@ mod profile_transport_tests {
             .pending_prompt()
             .expect("project picker transfer consent");
         assert!(message.contains("Import normalized profile results"));
-        assert!(details.contains("/fixture/profile.json"));
+        assert!(details.contains("/fixture/profile-replacement.json"));
         assert!(details.contains("/fixture/profile.syms.json"));
         cx.simulate_prompt_answer("Import Results");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !view.read_with(cx, |view, _| {
-            view.sample_count_for_test() == Some(3030)
-                && view.notice_for_test().starts_with("3030 samples;")
-        }) {
+        while view.read_with(cx, |view, _| view.sample_count_for_test()) != Some(3031) {
             assert!(
                 std::time::Instant::now() < deadline,
                 "project picker import did not display host profile"
@@ -23799,7 +28281,13 @@ mod profile_transport_tests {
                 .timer(std::time::Duration::from_millis(20))
                 .await;
         }
+        assert_visible_sample_count(cx, 3031);
         assert!(!client_fs.is_file(Path::new("/fixture/profile.json")).await);
+        assert!(
+            !client_fs
+                .is_file(Path::new("/fixture/profile-replacement.json"))
+                .await
+        );
         let (page_started_sender, page_started) = futures::channel::oneshot::channel();
         let (page_release, page_release_receiver) = futures::channel::oneshot::channel();
         headless.update(server_cx, |headless, cx| {
@@ -23811,7 +28299,7 @@ mod profile_transport_tests {
         view.update(cx, |view, cx| {
             view.import_paths_with_consent_for_test(
                 vec![
-                    "/fixture/profile-replacement.json".into(),
+                    "/fixture/profile.json".into(),
                     "/fixture/profile.syms.json".into(),
                 ],
                 true,
@@ -23831,16 +28319,9 @@ mod profile_transport_tests {
                 "the host retains the admitted multi-page import"
             );
         });
-        cx.update(|window, cx| {
-            window.focus(&focus, cx);
-            for _ in 0..3 {
-                dispatch(window, cx, "tab");
-            }
-            dispatch(window, cx, "enter");
-        });
-        cx.run_until_parked();
+        cancel_import_by_keyboard(cx);
         view.read_with(cx, |view, _| {
-            assert_eq!(view.sample_count_for_test(), Some(3030));
+            assert_eq!(view.sample_count_for_test(), Some(3031));
             assert!(view.notice_for_test().starts_with("Import cancelled"));
         });
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -23866,7 +28347,7 @@ mod profile_transport_tests {
         server_cx.run_until_parked();
         cx.run_until_parked();
         view.read_with(cx, |view, _| {
-            assert_eq!(view.sample_count_for_test(), Some(3030));
+            assert_eq!(view.sample_count_for_test(), Some(3031));
             assert!(view.notice_for_test().starts_with("Import cancelled"));
         });
         server_cx.update(|cx| {

@@ -754,6 +754,7 @@ impl TerminalPanel {
                 structured_task,
                 None,
                 pending_launch,
+                None,
                 destination,
                 window,
                 cx,
@@ -799,6 +800,7 @@ impl TerminalPanel {
                     structured_task,
                     prepared.native_terminal,
                     prepared.pending_launch,
+                    prepared.check_before_spawn,
                     destination,
                     window,
                     cx,
@@ -817,6 +819,7 @@ impl TerminalPanel {
         structured_task: Option<StructuredTaskHandle>,
         native_terminal: Option<PreparedNativeTerminalLaunch>,
         pending_launch: Option<PendingExperimentalTaskLaunch>,
+        check_before_spawn: Option<project::terminals::TaskTerminalCheck>,
         destination: TaskTerminalDestination,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -827,6 +830,7 @@ impl TerminalPanel {
                 structured_task,
                 native_terminal,
                 pending_launch,
+                check_before_spawn,
                 window,
                 cx,
             ),
@@ -842,6 +846,7 @@ impl TerminalPanel {
                 structured_task,
                 native_terminal,
                 pending_launch,
+                check_before_spawn,
                 window,
                 cx,
             ),
@@ -854,6 +859,7 @@ impl TerminalPanel {
         structured_task: Option<StructuredTaskHandle>,
         native_terminal: Option<PreparedNativeTerminalLaunch>,
         pending_launch: Option<PendingExperimentalTaskLaunch>,
+        check_before_spawn: Option<project::terminals::TaskTerminalCheck>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<WeakEntity<Terminal>>> {
@@ -864,11 +870,12 @@ impl TerminalPanel {
                 .workspace
                 .update(cx, |workspace, cx| {
                     Self::add_center_terminal(workspace, window, cx, |project, cx| {
-                        project.create_terminal_task_with_pending_launch(
+                        project.create_terminal_task_with_preflight(
                             spawn_task,
                             structured_task,
                             native_terminal,
                             pending_launch,
+                            check_before_spawn,
                             cx,
                         )
                     })
@@ -880,6 +887,7 @@ impl TerminalPanel {
                 structured_task,
                 native_terminal,
                 pending_launch,
+                check_before_spawn,
                 window,
                 cx,
             ),
@@ -1113,6 +1121,7 @@ impl TerminalPanel {
             None,
             None,
             pending_launch,
+            None,
             window,
             cx,
         )
@@ -1125,6 +1134,7 @@ impl TerminalPanel {
         structured_task: Option<StructuredTaskHandle>,
         native_terminal: Option<PreparedNativeTerminalLaunch>,
         pending_launch: Option<PendingExperimentalTaskLaunch>,
+        check_before_spawn: Option<project::terminals::TaskTerminalCheck>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<WeakEntity<Terminal>>> {
@@ -1144,11 +1154,12 @@ impl TerminalPanel {
             };
             let created = project
                 .update(cx, |project, cx| {
-                    project.create_terminal_task_with_pending_launch(
+                    project.create_terminal_task_with_preflight(
                         task,
                         structured_task,
                         native_terminal,
                         pending_launch,
+                        check_before_spawn,
                         cx,
                     )
                 })
@@ -1159,38 +1170,50 @@ impl TerminalPanel {
             })?;
             pending_creation.panel = None;
             let terminal = created?;
-            let result = workspace.update_in(cx, |workspace, window, cx| {
-                let terminal_view = Box::new(cx.new(|cx| {
-                    TerminalView::new(
-                        terminal.clone(),
-                        workspace.weak_handle(),
-                        workspace.database_id(),
-                        workspace.project().downgrade(),
-                        window,
-                        cx,
-                    )
-                }));
-
-                match reveal_strategy {
-                    RevealStrategy::Always => {
-                        workspace.focus_panel::<Self>(window, cx);
-                    }
-                    RevealStrategy::NoFocus => {
-                        workspace.open_panel::<Self>(window, cx);
-                    }
-                    RevealStrategy::Never => {}
-                }
-
-                pane.update(cx, |pane, cx| {
-                    let focus = matches!(reveal_strategy, RevealStrategy::Always);
-                    pane.add_item(terminal_view, true, focus, None, window, cx);
-                });
-
-                Ok(terminal.downgrade())
+            workspace.update_in(cx, |workspace, window, cx| {
+                Self::attach_dock_task_terminal(
+                    workspace,
+                    &pane,
+                    terminal.clone(),
+                    reveal_strategy,
+                    window,
+                    cx,
+                );
             })?;
             terminal_panel.update(cx, |terminal_panel, cx| terminal_panel.serialize(cx))?;
-            result
+            Ok(terminal.downgrade())
         })
+    }
+
+    fn attach_dock_task_terminal(
+        workspace: &mut Workspace,
+        pane: &Entity<Pane>,
+        terminal: Entity<Terminal>,
+        reveal: RevealStrategy,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        let terminal_view = Box::new(cx.new(|cx| {
+            TerminalView::new(
+                terminal,
+                workspace.weak_handle(),
+                workspace.database_id(),
+                workspace.project().downgrade(),
+                window,
+                cx,
+            )
+        }));
+        match reveal {
+            RevealStrategy::Always => {
+                workspace.focus_panel::<Self>(window, cx);
+            }
+            RevealStrategy::NoFocus => workspace.open_panel::<Self>(window, cx),
+            RevealStrategy::Never => {}
+        }
+        pane.update(cx, |pane, cx| {
+            let focus = matches!(reveal, RevealStrategy::Always);
+            pane.add_item(terminal_view, true, focus, None, window, cx);
+        });
     }
 
     fn add_terminal_shell(
@@ -1346,6 +1369,7 @@ impl TerminalPanel {
         structured_task: Option<StructuredTaskHandle>,
         native_terminal: Option<PreparedNativeTerminalLaunch>,
         pending_launch: Option<PendingExperimentalTaskLaunch>,
+        check_before_spawn: Option<project::terminals::TaskTerminalCheck>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<WeakEntity<Terminal>>> {
@@ -1358,11 +1382,12 @@ impl TerminalPanel {
             })??;
             let new_terminal = project
                 .update(cx, |project, cx| {
-                    project.create_terminal_task_with_pending_launch(
+                    project.create_terminal_task_with_preflight(
                         spawn_task,
                         structured_task,
                         native_terminal,
                         pending_launch,
+                        check_before_spawn,
                         cx,
                     )
                 })
@@ -1939,8 +1964,8 @@ impl Panel for TerminalPanel {
         TerminalSettings::get_global(cx).dock.into()
     }
 
-    fn position_is_valid(&self, _: DockPosition) -> bool {
-        true
+    fn position_is_valid(&self, position: DockPosition) -> bool {
+        position != DockPosition::Top
     }
 
     fn starts_open(&self, _: &Window, cx: &App) -> bool {
@@ -1953,12 +1978,13 @@ impl Panel for TerminalPanel {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let dock = match position {
+            DockPosition::Left => TerminalDockPosition::Left,
+            DockPosition::Bottom => TerminalDockPosition::Bottom,
+            DockPosition::Right => TerminalDockPosition::Right,
+            DockPosition::Top => return,
+        };
         settings::update_settings_file(self.fs.clone(), cx, move |settings, _| {
-            let dock = match position {
-                DockPosition::Left => TerminalDockPosition::Left,
-                DockPosition::Bottom => TerminalDockPosition::Bottom,
-                DockPosition::Right => TerminalDockPosition::Right,
-            };
             settings.terminal.get_or_insert_default().dock = Some(dock);
         });
     }
@@ -1967,7 +1993,7 @@ impl Panel for TerminalPanel {
         let settings = TerminalSettings::get_global(cx);
         match self.position(window, cx) {
             DockPosition::Left | DockPosition::Right => settings.default_width,
-            DockPosition::Bottom => settings.default_height,
+            DockPosition::Bottom | DockPosition::Top => settings.default_height,
         }
     }
 
@@ -2149,6 +2175,42 @@ impl workspace::TerminalProvider for TerminalProvider {
         cx: &mut App,
     ) -> Task<Option<Result<ExitStatus>>> {
         self.spawn_internal(task, None, None, window, cx)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn attach_task_terminal(
+        &self,
+        terminal: Entity<Terminal>,
+        reveal: RevealStrategy,
+        target: RevealTarget,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<()>> {
+        let panel = self.0.clone();
+        let workspace = panel.read(cx).workspace.clone();
+        let pane = panel.read(cx).active_pane.clone();
+        window.spawn(cx, async move |cx| {
+            match target {
+                RevealTarget::Center => {
+                    workspace
+                        .update_in(cx, |workspace, window, cx| {
+                            TerminalPanel::add_center_terminal(workspace, window, cx, |_, _| {
+                                Task::ready(Ok(terminal))
+                            })
+                        })?
+                        .await?;
+                }
+                RevealTarget::Dock => {
+                    workspace.update_in(cx, |workspace, window, cx| {
+                        TerminalPanel::attach_dock_task_terminal(
+                            workspace, &pane, terminal, reveal, window, cx,
+                        );
+                    })?;
+                    panel.update(cx, |panel, cx| panel.serialize(cx));
+                }
+            }
+            Ok(())
+        })
     }
 
     fn spawn_structured(
@@ -3095,6 +3157,7 @@ mod tests {
                         Some(handle.clone()),
                         None,
                         None,
+                        None,
                         window,
                         cx,
                     )
@@ -3191,6 +3254,7 @@ mod tests {
                             completion: None,
                             native_terminal: None,
                             pending_launch: None,
+                            check_before_spawn: None,
                         })
                     })
                 }
@@ -3517,6 +3581,7 @@ mod tests {
                         launch,
                         native_terminal: None,
                         pending_launch: None,
+                        check_before_spawn: None,
                         completion: Some(Box::new(move |result, _| {
                             completed.set(true);
                             drop(guard);

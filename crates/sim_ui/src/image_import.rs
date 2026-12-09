@@ -1,9 +1,9 @@
 use anyhow::anyhow;
 use sim_media::{PngLimits, decode_png};
 use sim_runtime::{
-    AssetError, AssetIdentity, AssetNamespace, AuthorizedCapabilities, ExecutionFailure,
-    ExecutionFailureOrigin, SharedAssetService, UploadRequest, authorize_native_image_importer,
-    authorize_native_image_output_reader,
+    AssetError, AssetIdentity, AssetNamespace, AssetService, AuthorizedCapabilities,
+    ExecutionFailure, ExecutionFailureOrigin, SharedAssetService, UploadRequest,
+    authorize_native_image_importer, authorize_native_image_output_reader,
 };
 use sim_types::CancellationToken;
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
@@ -70,6 +70,7 @@ pub trait NativeImageOutputReader: Send + Sync {
     fn read(
         &self,
         reference: &str,
+        expected_sha256: Option<&str>,
         cancellation: &CancellationToken,
     ) -> Result<Vec<u8>, ExecutionFailure>;
 }
@@ -230,23 +231,51 @@ impl NativeImageOutputReader for NativeImageImportService {
     fn read(
         &self,
         reference: &str,
+        expected_sha256: Option<&str>,
         cancellation: &CancellationToken,
     ) -> Result<Vec<u8>, ExecutionFailure> {
         self.with_request(cancellation, || {
             cancellation.check().map_err(import_cancelled)?;
-            let assets = self.assets.lock().map_err(import_filesystem_failure)?;
+            let mut assets = self.assets.lock().map_err(import_filesystem_failure)?;
             let identity = assets
                 .roots()
                 .identity_from_reference(reference)
                 .map_err(import_asset_failure)?;
-            assets
-                .read_verified(
+            let read = |assets: &AssetService| {
+                assets.read_verified(
                     &identity,
                     &self.output_authorization,
                     cancellation,
                     MAXIMUM_IMAGE_INPUT_BYTES,
                 )
-                .map_err(import_asset_failure)
+            };
+            let bytes = match read(&assets) {
+                Err(AssetError::ChangedDuringRead(_)) if expected_sha256.is_some() => {
+                    assets
+                        .scan_namespaces(
+                            &[identity.namespace],
+                            &self.output_authorization,
+                            cancellation,
+                        )
+                        .map_err(import_asset_failure)?;
+                    read(&assets)
+                }
+                result => result,
+            }
+            .map_err(import_asset_failure)?;
+            if let Some(expected_sha256) = expected_sha256
+                && !assets
+                    .record(&identity)
+                    .is_some_and(|record| record.sha256 == expected_sha256)
+            {
+                return Err(ExecutionFailure::new(
+                    "native_image_output_digest_mismatch",
+                    "The image no longer matches the saved output.",
+                )
+                .with_origin(ExecutionFailureOrigin::Filesystem)
+                .retryable(true));
+            }
+            Ok(bytes)
         })
     }
 }
@@ -289,7 +318,7 @@ mod tests {
     use super::*;
     use sim_media::encode_png_frame;
     use sim_runtime::{
-        AssetRoots, AssetService, authorize_native_input_reader, authorize_native_output_committer,
+        AssetRoots, authorize_native_input_reader, authorize_native_output_committer,
     };
     use std::sync::Mutex;
 
@@ -432,7 +461,7 @@ mod tests {
     }
 
     #[test]
-    fn saved_image_reader_verifies_bytes_and_rejects_input_tamper_and_revocation()
+    fn saved_image_reader_verifies_output_identity_and_rejects_input_and_revocation()
     -> anyhow::Result<()> {
         let (directory, service) = service()?;
         let cancellation = CancellationToken::default();
@@ -456,21 +485,22 @@ mod tests {
                 &cancellation,
             )?;
         let reference = uploaded.record.identity.to_reference()?;
+        let original_sha256 = uploaded.record.sha256;
         assert_eq!(
             service
-                .read(&reference, &cancellation)
+                .read(&reference, Some(&original_sha256), &cancellation)
                 .map_err(|failure| anyhow!("{}: {}", failure.code, failure.message))?,
             bytes
         );
         let imported = service
             .import(
-                PreparedNativeImageImport::new("input.png".into(), bytes),
+                PreparedNativeImageImport::new("input.png".into(), bytes.clone()),
                 &cancellation,
             )
             .map_err(|failure| anyhow!("{}: {}", failure.code, failure.message))?;
         assert!(
             service
-                .read(&imported.identity().to_reference()?, &cancellation)
+                .read(&imported.identity().to_reference()?, None, &cancellation)
                 .is_err()
         );
         let mut other_profile = uploaded.record.identity;
@@ -488,10 +518,43 @@ mod tests {
                 )
                 .is_err()
         );
-        std::fs::write(directory.path().join("output/saved.png"), png(0.0)?)?;
-        assert!(service.read(&reference, &cancellation).is_err());
+        let replacement = png(0.0)?;
+        let saved_path = directory.path().join("output/saved.png");
+        assert_eq!(
+            std::fs::metadata(&saved_path)?.len(),
+            replacement.len() as u64
+        );
+        std::fs::write(&saved_path, &replacement)?;
+        assert!(service.read(&reference, None, &cancellation).is_err());
+        service
+            .assets
+            .lock()
+            .map_err(|error| anyhow!("{error}"))?
+            .scan_namespaces(
+                &[AssetNamespace::Output],
+                &service.output_authorization,
+                &cancellation,
+            )?;
+        let mismatch = service
+            .read(&reference, Some(&original_sha256), &cancellation)
+            .err()
+            .ok_or_else(|| anyhow!("replacement image matched the saved output"))?;
+        assert_eq!(mismatch.code, "native_image_output_digest_mismatch");
+        assert_eq!(
+            service
+                .read(&reference, None, &cancellation)
+                .map_err(|failure| anyhow!("{}: {}", failure.code, failure.message))?,
+            replacement
+        );
+        std::fs::write(saved_path, &bytes)?;
+        assert_eq!(
+            service
+                .read(&reference, Some(&original_sha256), &cancellation)
+                .map_err(|failure| anyhow!("{}: {}", failure.code, failure.message))?,
+            bytes
+        );
         service.revoke();
-        assert!(service.read(&reference, &cancellation).is_err());
+        assert!(service.read(&reference, None, &cancellation).is_err());
         Ok(())
     }
 

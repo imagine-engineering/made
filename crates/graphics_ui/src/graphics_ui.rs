@@ -1,11 +1,21 @@
+// The pinned GPU resource types exceed rustc's default trait-resolution depth.
+#![recursion_limit = "256"]
+
 pub mod image_preview;
 pub mod interop;
 pub mod resources;
 pub mod storage;
 
+mod canvas;
+mod canvas_grid;
+mod canvas_overlay;
+mod document_file;
 mod graph;
+mod layers;
+mod node_catalog;
 mod png_workflow;
 mod session;
+mod tools;
 
 pub use graph::{
     CancelImageLoad, CancelMixEvaluation, GraphicsWorkspaceItem, GraphiteArtboardItem,
@@ -22,6 +32,8 @@ pub use session::{
 
 #[cfg(test)]
 mod conformance;
+
+pub const DEFAULT_GRAPHITE_KEYMAP_PATH: &str = "keymaps/default-graphite.json";
 
 struct AssetBindingRegistration(gpui::Entity<interop::GraphiteAssetBinding>);
 
@@ -275,6 +287,7 @@ fn add_asset_artboard_acquisition(
 
 pub fn init(cx: &mut gpui::App) {
     graph::init(cx);
+    document_file::init(cx);
     png_workflow::init(cx);
 }
 

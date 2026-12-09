@@ -476,6 +476,7 @@ struct RecordingReferenceHandler {
 #[derive(Default)]
 struct RecordingOperationHandler {
     actions: Mutex<Vec<(ProfileId, AttemptId, Uuid, ExecutionOutputOperationAction)>>,
+    next_failure: Mutex<Option<ExecutionFailure>>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -543,6 +544,14 @@ impl ExecutionOutputOperationHandler for RecordingOperationHandler {
             .lock()
             .map_err(|_| ExecutionFailure::new("recording_lock", "operation recorder poisoned"))?
             .push((profile_id, attempt_id, output.output_id, action));
+        if let Some(failure) = self
+            .next_failure
+            .lock()
+            .map_err(|_| ExecutionFailure::new("recording_lock", "operation recorder poisoned"))?
+            .take()
+        {
+            return Err(failure);
+        }
         let availability = match action {
             ExecutionOutputOperationAction::Recover => ExecutionOutputAvailability::Ready {
                 reference: output
@@ -2545,9 +2554,9 @@ fn parent_subgraph_error_projection_case() -> Result<Value, String> {
     parent.subgraph_definition = Some(GraphIdentifier::from("validation-subgraph"));
     let interior_failure =
         ExecutionFailure::new("interior_failure", "an interior subgraph node failed")
-            .at_node(NodeId("parent-subgraph::interior-node".to_owned()));
+            .at_node(NodeId("parent-subgraph:interior-node".to_owned()));
     let unrelated_failure = ExecutionFailure::new("unrelated_failure", "different node")
-        .at_node(NodeId("different-parent::interior-node".to_owned()));
+        .at_node(NodeId("different-parent:interior-node".to_owned()));
     let root_node_failure = ExecutionFailure::new("root_failure", "the root node failed")
         .at_node(NodeId("parent-subgraph".to_owned()));
     if !node_has_execution_failure(&parent, &interior_failure)
@@ -3851,6 +3860,16 @@ fn gpui_interaction_case(cx: &mut TestAppContext) -> Result<Value, String> {
                 .to_owned(),
         );
     }
+    *operation_handler
+        .next_failure
+        .lock()
+        .map_err(|_| "panel operation recorder poisoned".to_owned())? = Some(
+        ExecutionFailure::new(
+            "native_output_not_recovered",
+            "the output file is still absent",
+        )
+        .retryable(true),
+    );
     let current_persisted_state = panel.update_in(panel_window, |panel, window, cx| {
         let focus_handle = panel.focus_handle(cx);
         window.focus(&focus_handle, cx);
@@ -3879,13 +3898,30 @@ fn gpui_interaction_case(cx: &mut TestAppContext) -> Result<Value, String> {
             window,
             cx,
         );
+        if panel.output_operation_message_for_test(cx) != Some("Recovering output") {
+            return Err("starting output recovery did not present its pending state".to_owned());
+        }
+        Ok(round_trip)
+    })?;
+    panel_window.run_until_parked();
+    if !panel.read_with(panel_window, |panel, cx| {
+        panel.output_operation_message_for_test(cx)
+            == Some("Output recovery failed (native_output_not_recovered). the output file is still absent")
+    }) {
+        return Err("failed recovery did not present its typed completion".to_owned());
+    }
+    panel.update_in(panel_window, |panel, window, cx| {
+        panel.handle_output_action_for_test(
+            OutputViewAction::RecoverOutput(unavailable_output_id),
+            window,
+            cx,
+        );
         panel.handle_output_action_for_test(
             OutputViewAction::RemoveOutput(unavailable_output_id),
             window,
             cx,
         );
-        Ok(round_trip)
-    })?;
+    });
     if !panel_window.has_pending_prompt() {
         return Err("output removal did not open a GPUI confirmation prompt".to_owned());
     }
@@ -3912,11 +3948,16 @@ fn gpui_interaction_case(cx: &mut TestAppContext) -> Result<Value, String> {
         .lock()
         .map_err(|_| "panel operation recorder poisoned".to_owned())?
         .len()
-        != 1
+        != 2
     {
         return Err(
             "cancelling output removal changed canonical state or invoked the handler".to_owned(),
         );
+    }
+    if !panel.read_with(panel_window, |panel, cx| {
+        panel.output_operation_message_for_test(cx) == Some("Output recovered")
+    }) {
+        return Err("successful recovery did not present durable completion".to_owned());
     }
     panel.update_in(panel_window, |panel, window, cx| {
         panel.handle_output_action_for_test(
@@ -3950,6 +3991,12 @@ fn gpui_interaction_case(cx: &mut TestAppContext) -> Result<Value, String> {
         return Err(format!(
             "confirmed output removal did not persist a removed projection: {availability_after_remove:?}"
         ));
+    }
+
+    if !panel.read_with(panel_window, |panel, cx| {
+        panel.output_operation_message_for_test(cx) == Some("Output removed")
+    }) {
+        return Err("confirmed removal did not present durable completion".to_owned());
     }
 
     let recover_persisted_fixture =
@@ -5888,12 +5935,13 @@ fn gpui_interaction_case(cx: &mut TestAppContext) -> Result<Value, String> {
         .actions
         .lock()
         .map_err(|_| "panel operation recorder poisoned".to_owned())?;
-    if panel_operations.len() != 2
-        || panel_operations[0].3 != ExecutionOutputOperationAction::Recover
-        || panel_operations[1].3 != ExecutionOutputOperationAction::Remove
-        || panel_operations
-            .iter()
-            .any(|operation| operation.2 != unavailable_output_id)
+    if panel_operations.iter().map(|operation| operation.3).ne([
+        ExecutionOutputOperationAction::Recover,
+        ExecutionOutputOperationAction::Recover,
+        ExecutionOutputOperationAction::Remove,
+    ]) || panel_operations
+        .iter()
+        .any(|operation| operation.2 != unavailable_output_id)
     {
         return Err(
             "execution panel did not dispatch typed recovery/removal operations".to_owned(),
@@ -7841,6 +7889,7 @@ async fn task18_native_saved_image_retry_recovers_verified_read_and_rejects_obso
         .identity
         .to_reference()
         .expect("saved retry reference");
+    let sha256 = uploaded.record.sha256;
     let mut output = native_image_output(
         profile_id,
         prompt_id,
@@ -7853,6 +7902,9 @@ async fn task18_native_saved_image_retry_recovers_verified_read_and_rejects_obso
         reference: reference.clone(),
         byte_length: bytes.len() as u64,
     };
+    output
+        .metadata
+        .insert("sha256".to_owned(), Value::String(sha256.clone()));
     let record = record_with_events(
         profile_id,
         prompt_id,
@@ -7984,7 +8036,7 @@ async fn task18_native_saved_image_retry_recovers_verified_read_and_rejects_obso
     fs::rename(&parked, &saved).expect("restore original bytes after service revocation");
     assert!(
         old_reader
-            .read(&reference, &CancellationToken::default())
+            .read(&reference, Some(&sha256), &CancellationToken::default())
             .is_err()
     );
     assert!(window.debug_bounds("SIM-NATIVE-IMAGE-RETRY").is_none());

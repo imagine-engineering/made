@@ -1,0 +1,81 @@
+{
+  "source": "source/groovy-mascot-tile-original.png",
+  "source_sha256": "2e9e94416fa0a04a4584b364f1307fe1835f4852026c7d0d5e26d130ebfdde12",
+  "source_dimensions": [
+    1254,
+    1254
+  ],
+  "application_crop": [
+    24,
+    18,
+    1230,
+    1224
+  ],
+  "tile_bounds": [
+    59,
+    62,
+    1193,
+    1181
+  ],
+  "mask_method": "remove only the corner-connected dark exterior",
+  "resampling": "single-pass alpha-aware Lanczos",
+  "pillow_version": "12.3.0",
+  "exports": {
+    "app-icon.icns": {
+      "bytes": 1368728,
+      "sha256": "71b408daa385ce4a813df4f9c3c83d0b0bf23fb0d7ae82bf0e84b037f4a00ccb"
+    },
+    "app-icon.ico": {
+      "bytes": 97156,
+      "sha256": "a8483a858dbc38ae666535c3606aa62c367ccc6130d068f424d3ec60eb779b75"
+    },
+    "app-icon.png": {
+      "bytes": 215426,
+      "sha256": "9779a031c46a53fdc807af45315e26a45dd619f453aadafaeee6e207b88c271c"
+    },
+    "app-icon.svg": {
+      "bytes": 1048639,
+      "sha256": "9ef54198ff47f0534a248e22867a249ef5651881aa4db08e06b5eae70719f184"
+    },
+    "app-icon@2x.png": {
+      "bytes": 786335,
+      "sha256": "5f7615e490d60196b49b498936a379f620889e6baa8d9604f9f3829c3a85837b"
+    },
+    "icons/app-icon-1024.png": {
+      "bytes": 786335,
+      "sha256": "5f7615e490d60196b49b498936a379f620889e6baa8d9604f9f3829c3a85837b"
+    },
+    "icons/app-icon-128.png": {
+      "bytes": 17940,
+      "sha256": "3d555180efddbf4fe1ce7dbca0df2f4d9a01a96bedc09e4805f4f350b3fd9416"
+    },
+    "icons/app-icon-16.png": {
+      "bytes": 795,
+      "sha256": "7100a9bfcf8df056bdba1a913d69f0264689c9f5d28028d6a87e7fc331c89965"
+    },
+    "icons/app-icon-24.png": {
+      "bytes": 1513,
+      "sha256": "67e02558d6854a5035621ab53517c601ae1cb27e84b5850cc043ecac1f5109e5"
+    },
+    "icons/app-icon-256.png": {
+      "bytes": 57973,
+      "sha256": "b5f022224e7504d9773b0148335554d3d93fb2646fa6ad2824f560a5139df962"
+    },
+    "icons/app-icon-32.png": {
+      "bytes": 2175,
+      "sha256": "a25a48925c05bd9e590fc2a0871129cbe242eeac68d1b2019755d86f292b6093"
+    },
+    "icons/app-icon-48.png": {
+      "bytes": 4051,
+      "sha256": "973e750f3d4fae00c82cdd10f012b74de53771a77b0b3a2036a8fc5abb1c89d6"
+    },
+    "icons/app-icon-512.png": {
+      "bytes": 215426,
+      "sha256": "9779a031c46a53fdc807af45315e26a45dd619f453aadafaeee6e207b88c271c"
+    },
+    "icons/app-icon-64.png": {
+      "bytes": 6207,
+      "sha256": "ff14cdffdb414d217f491825013fc6cd255e8ef7ea64aabb487ceada8873fe08"
+    }
+  }
+}

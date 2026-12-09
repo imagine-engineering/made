@@ -147,10 +147,7 @@ impl AgentDiffPane {
             .composer_panel(cx)
             .ok_or_else(|| anyhow::anyhow!("Reopen this task to restore its composer"))
             .and_then(|panel| {
-                if let Some(workspace) = self.workspace.upgrade()
-                    && workspace.read(cx).workspace_presentation()
-                        != workspace::WorkspacePresentation::Collaborative
-                {
+                if let Some(workspace) = self.workspace.upgrade() {
                     workspace.update(cx, |workspace, cx| {
                         workspace.focus_panel::<crate::AgentPanel>(window, cx);
                     });
@@ -796,7 +793,7 @@ impl Render for AgentDiffPane {
                                 .debug_selector(|| "AGENT-REVIEW-EMPTY-MESSAGE".to_owned())
                                 .w_full()
                                 .text_center()
-                                .child(Label::new(empty_label).size(LabelSize::Default)),
+                                .child(Label::new(empty_label)),
                         )
                         .when(!composer_available, |this| {
                             this.child(
@@ -813,7 +810,6 @@ impl Render for AgentDiffPane {
                                 .child(
                                     Button::new("continue-iterating", action_label)
                                         .disabled(!composer_available)
-                                        .size(ButtonSize::Default)
                                         .style(ButtonStyle::Filled)
                                         .start_icon(
                                             Icon::new(IconName::ForwardArrow)

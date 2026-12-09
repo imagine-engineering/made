@@ -57,14 +57,18 @@ def cache_copy(source, destination):
     return shutil.copy2(source, destination)
 
 
-def run_direct_maven_check(arguments, workspace, source, receipt, entrypoint):
-    plugins = arguments.launcher.resolve().parent.parent / "plugins"
-    runtime = workspace / "runtime"
+def unpack_maven_runtime(plugins, runtime):
     runtime.mkdir()
     with zipfile.ZipFile(plugins / "org.eclipse.m2e.maven.runtime_3.9.1600.20260522-0510.jar") as archive:
         for name in archive.namelist():
             if name.startswith("jars/") and name.endswith(".jar"):
                 (runtime / Path(name).name).write_bytes(archive.read(name))
+
+
+def run_direct_maven_check(arguments, workspace, source, receipt, entrypoint):
+    plugins = arguments.launcher.resolve().parent.parent / "plugins"
+    runtime = workspace / "runtime"
+    unpack_maven_runtime(plugins, runtime)
     classpath = os.pathsep.join(str(path) for path in [arguments.provider.resolve(), *sorted(plugins.glob("*.jar")), *sorted(runtime.glob("*.jar"))])
     (arguments.receipt.parent / source.name).write_bytes(source.read_bytes())
     compilation = subprocess.run([str(arguments.java_home / "bin/javac"), "-J-Xmx128m", "--release", "17",
@@ -646,13 +650,24 @@ public class CancelledMavenQuery {
             parent = next(project for project in projects if project["artifactId"] == "groovy-jvm-maven")
             if len(parent["moduleUris"]) != 2 or parent["profiles"].get("parity") is not False:
                 raise AssertionError("Effective modules or declared inactive profile differ")
-            if not any(application["profiles"].values()):
-                raise AssertionError("Effective active profile facts missing")
+            if application["profiles"] != {"parity": False, "javals.profile": True}:
+                raise AssertionError("Effective application profile activity differs")
             if any(project["inheritedProfileDefinitionsKnown"] for project in projects) or response["reactorOrderKnown"]:
                 raise AssertionError("Unqualified profile/order facts claimed known")
             lifecycles = {lifecycle["id"]: lifecycle["phases"] for lifecycle in response["lifecycles"]}
-            if set(lifecycles) != {"clean", "default", "site"} or "test" not in lifecycles["default"]:
-                raise AssertionError("Runtime Maven lifecycles missing")
+            expected_lifecycles = {
+                "clean": "pre-clean clean post-clean".split(),
+                "default": (
+                    "validate initialize generate-sources process-sources generate-resources "
+                    "process-resources compile process-classes generate-test-sources "
+                    "process-test-sources generate-test-resources process-test-resources "
+                    "test-compile process-test-classes test prepare-package package "
+                    "pre-integration-test integration-test post-integration-test verify install deploy"
+                ).split(),
+                "site": "pre-site site post-site site-deploy".split(),
+            }
+            if len(response["lifecycles"]) != len(expected_lifecycles) or lifecycles != expected_lifecycles:
+                raise AssertionError("Runtime Maven lifecycle membership or phase order differs")
             surefire = next(plugin for plugin in application["plugins"] if plugin["artifactId"] == "maven-surefire-plugin")
             if surefire["version"] != "3.5.2" or not surefire["goalsKnown"] or "test" not in {goal["name"] for goal in surefire["goals"]}:
                 raise AssertionError("Cached effective plugin goal differs")
@@ -661,7 +676,8 @@ public class CancelledMavenQuery {
             if projects != discover(client, root)["projects"]:
                 raise AssertionError("Repeat cached metadata changed identities")
             receipt["checks"].extend(["cached three-module metadata with external network denied", "stable module identities",
-                                      "effective module links", "declared inactive profile", "effective active profile facts", "runtime lifecycle phases",
+                                      "effective module links", "declared inactive profile", "exact effective application profile activity",
+                                      "complete ordered clean/default/site runtime lifecycle phases",
                                       "cached surefire goal and managed version", "build versus managed-only plugins distinguished",
                                       "unqualified inherited profiles/order remain unknown"])
             details = discover(client, root, details=True)
@@ -802,7 +818,7 @@ public class CancelledMavenQuery {
     print(json.dumps(receipt, indent=2))
 
 
-def unlink_fixture_bundle(arguments, directory, identity_modes=False, ownership_modes=False, hydration_modes=False, default_root_modes=False, workspace_states=False, scoped_import_modes=False):
+def unlink_fixture_bundle(arguments, directory, identity_modes=False, ownership_modes=False, hydration_modes=False, default_root_modes=False, workspace_states=False, scoped_import_modes=False, import_state_modes=False, cached_topology_mode=False):
     directory = Path(directory)
     source = directory / "UnlinkFixtureHandler.java"
     source.write_text('''package dev.made.groovy.fixture;
@@ -1060,7 +1076,143 @@ public final class UnlinkFixtureHandler implements IDelegateCommandHandler {
     "wrapperEnabled", preferences.isGradleWrapperEnabled(),
     "gradleHome", String.valueOf(preferences.getGradleHome()),
     "gradleJavaHome", String.valueOf(preferences.getGradleJavaHome()),
+    "gradleUserHome", String.valueOf(preferences.getGradleUserHome()),
     "gradleVersion", String.valueOf(preferences.getGradleVersion()));
+  }
+  if (command.equals("groovy.fixture.unlink.prepare")) {''', 1)
+        source.write_text(fixture)
+    if import_state_modes:
+        if not default_root_modes:
+            raise ValueError("Import-state qualification requires the existing default-root fixture")
+        fixture = source.read_text().replace('  if (command.equals("groovy.fixture.unlink.prepare")) {', '''
+  if (command.equals("groovy.fixture.unlink.heldDefaultImportState")) {
+   String provider = (String) request.get("provider");
+   if (!List.of("maven", "gradle").contains(provider)
+     || !(request.get("parameters") instanceof Map<?, ?> parameters)
+     || !Path.of(new URI((String) parameters.get("rootUri"))).toRealPath().equals(root)) throw new IllegalArgumentException();
+   var bundles = java.util.Arrays.stream(org.osgi.framework.FrameworkUtil.getBundle(JavaLanguageServerPlugin.class)
+    .getBundleContext().getBundles()).filter(bundle -> bundle.getSymbolicName().equals("dev.made.groovy.gradle.model")).toList();
+   if (bundles.size() != 1) throw new IllegalStateException("The isolated provider bundle is ambiguous");
+   Class<?> handlerType = bundles.get(0).loadClass("dev.made.groovy."
+    + (provider.equals("maven") ? "MavenImportHandler" : "GradleImportHandler"));
+   var handler = (IDelegateCommandHandler) handlerType.getConstructor().newInstance();
+   Path started = root.getParent().resolve("import-state-" + provider + "-started");
+   Path release = root.getParent().resolve("import-state-" + provider + "-release");
+   Path finished = root.getParent().resolve("import-state-" + provider + "-finished");
+   var entered = new java.util.concurrent.atomic.AtomicBoolean();
+   IProgressMonitor held = new org.eclipse.core.runtime.NullProgressMonitor() {
+    @Override public boolean isCanceled() {
+     if (entered.compareAndSet(false, true)) {
+      try {
+       Files.writeString(started, "started");
+       long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(45);
+       while (!Files.exists(release) && !monitor.isCanceled() && System.nanoTime() < deadline) Thread.sleep(10);
+       if (!Files.exists(release) && !monitor.isCanceled()) throw new IllegalStateException("Isolated import-state gate expired");
+      } catch (InterruptedException interrupted) {
+       Thread.currentThread().interrupt();
+       throw new IllegalStateException("Isolated import-state gate interrupted");
+      } catch (java.io.IOException failure) {
+       throw new IllegalStateException("Isolated import-state gate failed");
+      } finally {
+       try { Files.writeString(finished, "finished"); }
+       catch (java.io.IOException failure) { JavaLanguageServerPlugin.logException("Isolated import-state gate cleanup failed", failure); }
+      }
+     }
+     return monitor.isCanceled();
+    }
+   };
+   return handler.executeCommand("groovy." + provider + ".defaultImportRoots.v2", List.of(parameters), held);
+  }
+  if (command.equals("groovy.fixture.unlink.prepare")) {''', 1)
+        source.write_text(fixture)
+    if cached_topology_mode:
+        fixture = source.read_text().replace('  if (command.equals("groovy.fixture.unlink.prepare")) {', '''
+  if (command.equals("groovy.fixture.unlink.cachedGradleTopology")) {
+   boolean hold = Boolean.TRUE.equals(request.get("hold"));
+   if (!request.keySet().equals(hold ? java.util.Set.of("rootUri", "childUri", "hold")
+       : java.util.Set.of("rootUri", "childUri"))) throw new IllegalArgumentException();
+   if (monitor.isCanceled()) throw new org.eclipse.core.runtime.OperationCanceledException();
+   Path child = Path.of(new URI((String) request.get("childUri"))).toRealPath();
+   if (!child.startsWith(root) || child.equals(root)) throw new IllegalArgumentException();
+   var resource = java.util.Arrays.stream(ResourcesPlugin.getWorkspace().getRoot().getProjects())
+    .filter(project -> project.isAccessible() && project.getLocation() != null
+      && project.getLocation().toFile().toPath().equals(child)).findFirst().orElseThrow();
+   var owner = org.eclipse.buildship.core.GradleCore.getWorkspace().getBuild(resource).orElseThrow();
+   if (!(owner instanceof org.eclipse.buildship.core.internal.workspace.InternalGradleBuild build))
+    throw new IllegalStateException("Fixture requires an actual Buildship connection");
+   var cache = build.getModelProvider();
+   var cancellation = org.gradle.tooling.GradleConnector.newCancellationTokenSource();
+   var strategy = org.eclipse.buildship.core.internal.workspace.FetchStrategy.FROM_CACHE_ONLY;
+   var unused = cache.fetchModel(org.gradle.tooling.model.idea.IdeaProject.class, strategy, cancellation, monitor);
+   if (unused != null) throw new IllegalStateException("Unused model cache key unexpectedly populated");
+   var models = cache.fetchModels(org.gradle.tooling.model.eclipse.EclipseProject.class, strategy, cancellation, monitor);
+   // Buildship persists per-resource state separately from the Tooling API model cache.
+   var persisted = new java.util.TreeMap<String, Map<String, Object>>();
+   var workspaceProjects = ResourcesPlugin.getWorkspace().getRoot().getProjects();
+   if (workspaceProjects.length > 128) throw new IllegalStateException("Too many persisted resource records");
+   for (var project : workspaceProjects) {
+    if (monitor.isCanceled()) throw new org.eclipse.core.runtime.OperationCanceledException();
+    if (!project.isAccessible() || project.getLocation() == null) continue;
+    var location = project.getLocation().toFile().toPath().toRealPath();
+    if (!location.startsWith(root)
+        || org.eclipse.buildship.core.GradleCore.getWorkspace().getBuild(project).orElse(null) != build) continue;
+    var stored = org.eclipse.buildship.core.internal.CorePlugin.modelPersistence().loadModel(project);
+    var subprojects = new java.util.TreeSet<String>();
+    var paths = stored.isPresent() ? stored.getSubprojectPaths() : List.<org.eclipse.core.runtime.IPath>of();
+    if (paths.size() > 128) throw new IllegalStateException("Too many persisted subproject paths");
+    for (var path : paths) {
+     var value = path.toPortableString();
+     if (value.isEmpty() || value.length() > 4096 || value.chars().anyMatch(Character::isISOControl))
+      throw new IllegalStateException("Invalid persisted subproject path");
+     subprojects.add(value);
+    }
+    persisted.put(location.toUri().toString(), Map.of("present", stored.isPresent(),
+      "subprojectPaths", List.copyOf(subprojects)));
+   }
+   var projects = new java.util.TreeMap<String, Map<String, String>>();
+   if (models != null) {
+    if (models.size() > 128) throw new IllegalStateException("Too many cached participant models");
+    var pending = new java.util.ArrayDeque<org.gradle.tooling.model.eclipse.EclipseProject>(models.values());
+    while (!pending.isEmpty()) {
+     if (monitor.isCanceled()) throw new org.eclipse.core.runtime.OperationCanceledException();
+     var project = pending.removeFirst();
+     var directory = project.getProjectDirectory().toPath().toRealPath();
+     var identifier = project.getGradleProject().getProjectIdentifier();
+     var participant = identifier.getBuildIdentifier().getRootDir().toPath().toRealPath();
+     if (!directory.startsWith(participant) || !participant.startsWith(root)
+         || identifier.getProjectPath().length() > 4096
+         || directory.toUri().toString().length() > 4096 || participant.toUri().toString().length() > 4096)
+      throw new IllegalStateException("Cached model identity escapes the fixture");
+     var record = Map.of("projectUri", directory.toUri().toString(), "buildRootUri", participant.toUri().toString(),
+      "projectPath", identifier.getProjectPath());
+     var previous = projects.putIfAbsent(record.get("projectUri"), record);
+     if (previous == null) pending.addAll(project.getChildren());
+     else if (!previous.equals(record)) throw new IllegalStateException("Conflicting cached module identity");
+     if (projects.size() + pending.size() > 256) throw new IllegalStateException("Cache traversal exceeds fixture limit");
+    }
+   }
+   if (hold) {
+    Path gate = root.getParent().getParent();
+    Files.writeString(gate.resolve("cached-topology-started"), "started");
+    try {
+     long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(45);
+     while (!Files.exists(gate.resolve("cached-topology-release")) && !monitor.isCanceled()
+         && System.nanoTime() < deadline) Thread.sleep(10);
+     if (!Files.exists(gate.resolve("cached-topology-release")) && !monitor.isCanceled())
+      throw new IllegalStateException("Cached topology fixture gate expired");
+    } finally {
+     Files.writeString(gate.resolve("cached-topology-finished"), "finished");
+    }
+   }
+   if (monitor.isCanceled()) throw new org.eclipse.core.runtime.OperationCanceledException();
+   if (!resource.isAccessible()
+       || org.eclipse.buildship.core.GradleCore.getWorkspace().getBuild(resource).orElse(null) != build
+       || build.getModelProvider() != cache
+       || models != cache.fetchModels(org.gradle.tooling.model.eclipse.EclipseProject.class, strategy, cancellation, monitor))
+    throw new IllegalStateException("Cached participant model changed during fixture read");
+   return Map.of("topologyKnown", models != null, "unusedModelMissing", true,
+    "connectionRootUri", build.getBuildConfig().getRootProjectDirectory().toPath().toRealPath().toUri().toString(),
+    "projects", List.copyOf(projects.values()), "persistedResources", persisted);
   }
   if (command.equals("groovy.fixture.unlink.prepare")) {''', 1)
         source.write_text(fixture)
@@ -1084,9 +1236,11 @@ public final class UnlinkFixtureHandler implements IDelegateCommandHandler {
         raise
     bundle = directory / "unlink-fixture.jar"
     with zipfile.ZipFile(bundle, "w") as archive:
-        archive.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\nBundle-ManifestVersion: 2\nBundle-SymbolicName: dev.made.groovy.unlink.fixture;singleton:=true\nBundle-Version: 1.0.0\nBundle-RequiredExecutionEnvironment: JavaSE-17\nRequire-Bundle: org.eclipse.jdt.ls.core,org.eclipse.core.resources,\n org.eclipse.core.runtime,org.eclipse.lsp4j\n\n")
+        archive.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\nBundle-ManifestVersion: 2\nBundle-SymbolicName: dev.made.groovy.unlink.fixture;singleton:=true\nBundle-Version: 1.0.0\nBundle-RequiredExecutionEnvironment: JavaSE-17\nRequire-Bundle: org.eclipse.jdt.ls.core,org.eclipse.core.resources,\n org.eclipse.core.runtime,org.eclipse.lsp4j"
+                        + (",\n org.eclipse.buildship.core,org.gradle.toolingapi" if cached_topology_mode else "") + "\n"
+                        + ("Import-Package: org.osgi.framework\n" if import_state_modes else "") + "\n")
         commands = "".join(f'<command id="groovy.fixture.unlink.{name}"/>' for name in
-                           ["prepare", "hold", "stack"] + (["natures"] if identity_modes or ownership_modes or hydration_modes or default_root_modes else []) + (["defaultRootsOracle", "gradleDefaultRootsOracle", "gradleDefaultRootsState"] if default_root_modes else []) + (["projectState"] if workspace_states else []) + (["importHostState"] if scoped_import_modes else []))
+                           ["prepare", "hold", "stack"] + (["natures"] if identity_modes or ownership_modes or hydration_modes or default_root_modes else []) + (["defaultRootsOracle", "gradleDefaultRootsOracle", "gradleDefaultRootsState"] if default_root_modes else []) + (["projectState"] if workspace_states else []) + (["importHostState"] if scoped_import_modes else []) + (["heldDefaultImportState"] if import_state_modes else []) + (["cachedGradleTopology"] if cached_topology_mode else []))
         archive.writestr("plugin.xml", '<plugin><extension point="org.eclipse.jdt.ls.core.delegateCommandHandler"><delegateCommandHandler class="dev.made.groovy.fixture.UnlinkFixtureHandler">' + commands + '</delegateCommandHandler></extension></plugin>')
         for path in classes.rglob("*.class"):
             archive.write(path, path.relative_to(classes).as_posix())
@@ -1256,6 +1410,10 @@ def qualify_unlink_wait(client, root, selection, command, receipt, journey, repl
             if str(root) in json.dumps(response):
                 raise AssertionError("Scoped import scope/host failure is not sanitized")
             receipt["checks"].append("held scoped import rejects changed scope/host state without a success receipt")
+        elif importing and during_wait is not None:
+            if str(root) in json.dumps(response) or "Selected Maven import cancelled" not in error.get("message", ""):
+                raise AssertionError("Changed Maven settings did not produce a sanitized cancellation")
+            receipt["checks"].append(f"held {command} rejects changed host settings without a success receipt")
         else:
             journey["cancelledUnlinkResponse"] = response
             receipt["checks"].append(f"in-flight held {phase_name} cancellation rejects a success receipt")
@@ -1307,7 +1465,7 @@ def imported_resource_membership(client, root):
 
 
 def qualify_imported_resources(client, root, build_root, provider, java_members,
-                               non_java_members, java_membership, journey, receipt):
+                               non_java_members, java_membership, journey, receipt, after_unlink=None):
     before = imported_resource_membership(client, root)
     if set(before) != java_members | non_java_members or java_membership(client) != java_members:
         raise AssertionError("Java and non-Java imported resource identities differ from the fixture")
@@ -1350,6 +1508,8 @@ def qualify_imported_resources(client, root, build_root, provider, java_members,
     if set(imported_resource_membership(client, root)) != java_members or java_membership(client) != java_members:
         raise AssertionError("Selected non-Java unlink removed another imported resource or Java project")
     receipt["checks"].append("guarded unlink removes only exact non-Java resources and preserves Java/unrelated projects")
+    if after_unlink is not None:
+        after_unlink()
     import_request = {"rootUri": build_root.as_uri(), "offline": True}
     if provider == "maven":
         import_request["pomUris"] = [(build_root / "pom.xml").as_uri()]
@@ -2191,6 +2351,8 @@ def probe_reactor_root(arguments):
         receipt["fixtureBundleSha256"] = hashlib.sha256(bundle.read_bytes()).hexdigest()
         settings = {"java": {"import": {"maven": {"enabled": False, "offline": {"enabled": True}}, "gradle": {"enabled": False}},
                              "configuration": {"maven": {"userSettings": str(settings_path)}}}}
+        if arguments.profile_change:
+            settings["java"]["configuration"]["updateBuildConfiguration"] = "disabled"
         data = temporary / "data"
         root_request = {"rootUri": reactor.as_uri(), "pomUri": (reactor / "pom.xml").as_uri(),
                         "excludedProjectUris": [ignored.as_uri()], "offline": True}
@@ -2266,6 +2428,62 @@ def probe_reactor_root(arguments):
                     raise AssertionError("Reactor expansion imported inactive/ignored/foreign or omitted effective nested modules")
                 receipt["checks"].append("host-active profile, nested and parentless modules imported; inactive and ignored subtrees excluded")
                 invoke("groovy.maven.importReactor", root_request, expected_poms, "repeated current reactor import")
+                if arguments.profile_change and not restart:
+                    empty_profile_settings = temporary / "no-active-profile.xml"
+                    deactivated_settings_contents = settings_contents.replace(
+                        "<activeProfiles><activeProfile>active-reactor</activeProfile></activeProfiles>", "")
+                    empty_profile_settings.write_text(deactivated_settings_contents)
+                    exact_request = {"rootUri": unrelated.as_uri(), "pomUris": [(unrelated / "pom.xml").as_uri()], "offline": True}
+                    try:
+                        qualify_unlink_wait(
+                            client, unrelated, exact_request, "groovy.maven.importSelected", receipt, journey,
+                            during_wait=lambda: settings_path.write_text(deactivated_settings_contents),
+                        )
+                        if membership() != expected_all:
+                            raise AssertionError("Rejected exact Maven import mutated resource membership")
+                    finally:
+                        settings_path.write_text(settings_contents)
+                    invoke("groovy.maven.importSelected", exact_request, {unrelated / "pom.xml"}, "recovered exact POM import")
+                    try:
+                        qualify_unlink_wait(
+                            client, reactor, root_request, "groovy.maven.importReactor", receipt, journey,
+                            during_wait=lambda: settings_path.write_text(deactivated_settings_contents),
+                        )
+                        if membership() != expected_all:
+                            raise AssertionError("Rejected Maven settings change mutated resource membership")
+                        if not next(project for project in discover(client, reactor, details=True)["projects"]
+                                    if project["pomUri"] == root_request["pomUri"])["profiles"].get("active-reactor"):
+                            raise AssertionError("Rejected Maven settings change mutated the cached reactor")
+                    finally:
+                        settings_path.write_text(settings_contents)
+                    switched_settings = {"java": {**settings["java"], "configuration": {
+                        **settings["java"]["configuration"],
+                        "maven": {"userSettings": str(empty_profile_settings)},
+                    }}}
+                    profile_pom = reactor / "extra/pom.xml"
+                    for configuration, expected, label in [
+                        (switched_settings, expected_poms - {profile_pom}, "deactivated profile"),
+                        (settings, expected_poms, "restored profile"),
+                    ]:
+                        client.notify("workspace/didChangeConfiguration", {"settings": configuration})
+                        invoke("groovy.maven.importReactor", root_request, expected, label)
+                        actual_membership = membership()
+                        journey["responses"][-1]["observedMembership"] = sorted(actual_membership)
+                        if actual_membership != expected_all:
+                            raise AssertionError("Profile change unexpectedly altered retained Eclipse resources")
+                        model = discover(client, reactor, details=True)
+                        root_model = next(project for project in model["projects"] if project["pomUri"] == root_request["pomUri"])
+                        reported_active = root_model["profiles"].get("active-reactor")
+                        reported_module = any(
+                            Path(unquote(urlparse(uri).path)) == profile_pom.parent
+                            for uri in root_model["moduleUris"]
+                        )
+                        journey["responses"][-1]["cachedRootProfileActive"] = reported_active
+                        journey["responses"][-1]["cachedRootContainsProfileModule"] = reported_module
+                        active = profile_pom in expected
+                        if reported_active != active or reported_module != active:
+                            raise AssertionError("Cached reactor model still reports previous Maven profile state")
+                        receipt["checks"].append(label + ": current profile activity and effective module link, retained workspace resources preserved")
                 if not restart:
                     unlink = client.request("workspace/executeCommand", {"command": "groovy.maven.unlinkSelected", "arguments": [
                         {"rootUri": reactor.as_uri(), "projectUris": [(reactor / "library").as_uri()]}]}, timeout=30)
@@ -3102,11 +3320,7 @@ public class GraphFixtureHandler implements IDelegateCommandHandler {
 ''')
     plugins = arguments.launcher.resolve().parent.parent / "plugins"
     runtime = Path(directory) / "runtime"
-    runtime.mkdir()
-    with zipfile.ZipFile(plugins / "org.eclipse.m2e.maven.runtime_3.9.1600.20260522-0510.jar") as archive:
-        for name in archive.namelist():
-            if name.startswith("jars/") and name.endswith(".jar"):
-                (runtime / Path(name).name).write_bytes(archive.read(name))
+    unpack_maven_runtime(plugins, runtime)
     classes = Path(directory) / "fixture-classes"
     classes.mkdir()
     classpath = os.pathsep.join(str(path) for path in [arguments.provider.resolve(), *plugins.glob("*.jar"), *runtime.glob("*.jar")])
@@ -3124,6 +3338,359 @@ public class GraphFixtureHandler implements IDelegateCommandHandler {
             archive.writestr(path.relative_to(classes).as_posix(), path.read_bytes())
     (arguments.receipt.parent / source.name).write_bytes(source.read_bytes())
     return bundle
+
+
+def cached_source_fixture_bundle(arguments, directory):
+    directory = Path(directory)
+    source = directory / "CachedSourceFixtureHandler.java"
+    source.write_text('''package dev.made.groovy.fixture;
+import java.net.URI;
+import java.nio.file.Files;
+import java.util.List;
+import java.util.Map;
+import org.eclipse.core.runtime.CoreException;
+import org.eclipse.core.runtime.IProgressMonitor;
+import org.eclipse.jdt.core.IJavaElement;
+import org.eclipse.jdt.core.IPackageFragmentRoot;
+import org.eclipse.jdt.ls.core.internal.IDelegateCommandHandler;
+import org.eclipse.jdt.ls.core.internal.JDTUtils;
+import org.eclipse.jdt.ls.core.internal.JavaLanguageServerPlugin;
+import org.eclipse.jdt.ls.core.internal.managers.ISourceDownloader;
+import org.eclipse.m2e.core.MavenPlugin;
+
+public class CachedSourceFixtureHandler implements IDelegateCommandHandler {
+    public Object executeCommand(String command, List<Object> arguments,
+                                 IProgressMonitor monitor) throws Exception {
+        boolean resolvingArchive = command.equals("groovy.fixture.maven.resolveOfflineClassfileArchive");
+        if ((!resolvingArchive && !command.equals("groovy.fixture.maven.cachedClassfileSource"))
+            || arguments.size() != (resolvingArchive ? 2 : 1)
+            || !(arguments.get(0) instanceof String target)
+            || target.length() > 4096
+            || monitor.isCanceled()) {
+            throw new IllegalArgumentException("Invalid cached Java source fixture request");
+        }
+        var uri = URI.create(target);
+        if (!"jdt".equals(uri.getScheme()) || !"contents".equals(uri.getHost())) {
+            throw new IllegalArgumentException("Expected a Java classfile URI");
+        }
+        var classFile = JDTUtils.resolveClassFile(uri);
+        if (classFile == null || !(classFile.getAncestor(IJavaElement.PACKAGE_FRAGMENT_ROOT)
+                instanceof IPackageFragmentRoot root) || !root.isArchive()) {
+            throw new IllegalArgumentException("Expected an archived Java classfile");
+        }
+        if (resolvingArchive) {
+            if (!(arguments.get(1) instanceof String classifier)
+                    || !List.of("sources", "javadoc").contains(classifier)) {
+                throw new IllegalArgumentException("Expected a source or Javadoc classifier");
+            }
+            return resolveOfflineArchive(root, classifier, monitor);
+        }
+        var downloader = JavaLanguageServerPlugin.getDefaultSourceDownloader();
+        String before = downloadState(downloader.getDownloadStatus(root));
+        String source = classFile.getSource();
+        String after = downloadState(downloader.getDownloadStatus(root));
+        if (source == null) {
+            return Map.of("available", false, "downloadBefore", before, "downloadAfter", after);
+        }
+        if (source.length() > 1_048_576) {
+            throw new IllegalStateException("Cached Java fixture source exceeds its limit");
+        }
+        return Map.of("available", true, "source", source,
+                      "downloadBefore", before, "downloadAfter", after);
+    }
+
+    private static Map<String, Object> resolveOfflineArchive(
+            IPackageFragmentRoot root, String classifier, IProgressMonitor monitor) throws Exception {
+        var facade = MavenPlugin.getMavenProjectRegistry().getProject(root.getJavaProject().getProject());
+        if (facade == null || facade.isStale()) {
+            throw new IllegalStateException("The selected Java package has no current Maven owner");
+        }
+        var project = facade.getMavenProject(monitor);
+        var binary = root.getPath().toFile().getCanonicalFile();
+        var matches = project.getArtifacts().stream()
+                .filter(artifact -> binary.equals(artifact.getFile()) && "jar".equals(artifact.getType())
+                        && !artifact.hasClassifier())
+                .toList();
+        if (matches.size() != 1) {
+            throw new IllegalArgumentException("The selected Java binary is not a unique Maven artifact");
+        }
+        var selected = matches.get(0);
+        var context = facade.createExecutionContext();
+        context.getExecutionRequest().setOffline(true);
+        return context.execute(project, (execution, progress) -> {
+            var repositorySession = execution.getRepositorySession();
+            if (!repositorySession.isOffline()) {
+                throw new IllegalStateException("Expected an offline Maven artifact session");
+            }
+            var identity = selected.getGroupId() + ":" + selected.getArtifactId() + ":" + selected.getVersion();
+            try {
+                var artifact = MavenPlugin.getMaven().resolve(
+                        selected.getGroupId(), selected.getArtifactId(), selected.getVersion(), "jar",
+                        classifier, project.getRemoteArtifactRepositories(), progress);
+                var file = artifact.getFile();
+                if (file == null || !Files.isRegularFile(file.toPath())) {
+                    throw new IllegalStateException("Resolved archive is not a regular file");
+                }
+                return Map.<String, Object>of("identity", identity, "offline", true,
+                        "path", file.getAbsolutePath(), "classifier", artifact.getClassifier());
+            } catch (CoreException error) {
+                return Map.<String, Object>of("identity", identity, "offline", true,
+                        "classifier", classifier, "error", error.getStatus().getMessage());
+            }
+        }, monitor);
+    }
+
+    private static String downloadState(int status) {
+        return switch (status) {
+            case ISourceDownloader.DOWNLOAD_NONE -> "idle";
+            case ISourceDownloader.DOWNLOAD_REQUESTED -> "requested";
+            case ISourceDownloader.DOWNLOAD_WAIT_JOB_DONE -> "wait-finished";
+            default -> throw new IllegalStateException("Unexpected source download state");
+        };
+    }
+}
+''')
+    plugins = arguments.launcher.resolve().parent.parent / "plugins"
+    classes = directory / "classes"
+    classes.mkdir()
+    runtime = directory / "runtime"
+    unpack_maven_runtime(plugins, runtime)
+    classpath = os.pathsep.join(str(plugin) for plugin in [*sorted(plugins.glob("*.jar")), *sorted(runtime.glob("*.jar"))])
+    subprocess.run([
+        str(arguments.java_home / "bin/javac"), "--release", "17", "-Xlint:all", "-Werror",
+        "-classpath", classpath, "-d", str(classes), str(source),
+    ], check=True, timeout=60)
+    bundle = directory / "cached-source-fixture.jar"
+    with zipfile.ZipFile(bundle, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("META-INF/MANIFEST.MF", """Manifest-Version: 1.0
+Bundle-ManifestVersion: 2
+Bundle-SymbolicName: dev.made.groovy.fixture.cachedsource;singleton:=true
+Bundle-Version: 1.0.0
+Require-Bundle: org.eclipse.jdt.ls.core,org.eclipse.jdt.core,org.eclipse.core.runtime,
+ org.eclipse.core.resources,org.eclipse.m2e.core,org.eclipse.m2e.maven.runtime
+
+""")
+        archive.writestr("plugin.xml", '<plugin><extension point="org.eclipse.jdt.ls.core.delegateCommandHandler">'
+                         '<delegateCommandHandler class="dev.made.groovy.fixture.CachedSourceFixtureHandler">'
+                         '<command id="groovy.fixture.maven.cachedClassfileSource"/>'
+                         '<command id="groovy.fixture.maven.resolveOfflineClassfileArchive"/>'
+                         '</delegateCommandHandler></extension></plugin>')
+        for compiled in sorted(classes.rglob("*.class")):
+            archive.writestr(compiled.relative_to(classes).as_posix(), compiled.read_bytes())
+    return bundle
+
+
+def probe_source_attachment(arguments):
+    provider = arguments.provider.resolve()
+    provider_digest = hashlib.sha256(provider.read_bytes()).hexdigest()
+    if provider_digest != arguments.sha256:
+        raise AssertionError("Provider binary differs from the reviewed build")
+    repository_seed = arguments.maven_repository.resolve()
+    artifact_directory = Path("org/apache/commons/commons-lang3/3.17.0")
+    binary_name = "commons-lang3-3.17.0.jar"
+    sources_name = "commons-lang3-3.17.0-sources.jar"
+    source_seed = repository_seed / artifact_directory / sources_name
+    javadoc_name = "commons-lang3-3.17.0-javadoc.jar"
+    javadoc_seed = repository_seed / artifact_directory / javadoc_name
+    javadoc_digest = (hashlib.sha256(javadoc_seed.read_bytes()).hexdigest()
+                      if arguments.check_offline_archive_resolver else None)
+    archive_digest = hashlib.sha256(source_seed.read_bytes()).hexdigest()
+    with zipfile.ZipFile(source_seed) as archive:
+        original_source = archive.read("org/apache/commons/lang3/StringUtils.java").decode()
+    receipt = {"provider_sha256": provider_digest, "source_archive_sha256": archive_digest, "fixtures": []}
+    for scenario in ("cached", "missing", "wrong-entry", "stale-attachment"):
+        with tempfile.TemporaryDirectory(prefix="groovy-maven-source-attachment-") as directory:
+            state = Path(directory).resolve()
+            project = state / "project"
+            java_source = project / "src/main/java/evidence/ArtifactProbe.java"
+            java_source.parent.mkdir(parents=True)
+            contents = (
+                "package evidence;\n"
+                "import org.apache.commons.lang3.StringUtils;\n"
+                "public class ArtifactProbe {\n"
+                '    String check() { return StringUtils.trim(" value "); }\n'
+                "}\n"
+            )
+            java_source.write_text(contents)
+            pom = project / "pom.xml"
+            pom.write_text("""<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>evidence</groupId><artifactId>source-attachment</artifactId><version>1</version>
+  <properties><maven.compiler.release>17</maven.compiler.release></properties>
+  <dependencies><dependency>
+    <groupId>org.apache.commons</groupId><artifactId>commons-lang3</artifactId><version>3.17.0</version>
+  </dependency></dependencies>
+</project>
+""")
+            if arguments.check_offline_archive_resolver:
+                # The dependency plugin's project configuration must not decide the SDK selection.
+                pom.write_text(pom.read_text().replace("</project>", """
+  <build><plugins><plugin>
+    <groupId>org.apache.maven.plugins</groupId>
+    <artifactId>maven-dependency-plugin</artifactId><version>3.10.0</version>
+    <configuration><artifact>evidence:wrong:1:jar:sources</artifact><transitive>true</transitive></configuration>
+  </plugin></plugins></build>
+</project>"""))
+            omitted = {sources_name}
+            if arguments.check_offline_archive_resolver:
+                omitted.add(javadoc_name)
+            repository = state / "repository"
+            shutil.copytree(repository_seed, repository, ignore=lambda path, names: (
+                [name for name in names if name.endswith(".lock") or
+                 (scenario == "missing" and Path(path) == source_seed.parent and name in omitted)]
+            ))
+            binary = repository / artifact_directory / binary_name
+            source = repository / artifact_directory / sources_name
+            assert binary.is_file() and source.is_file() == (scenario != "missing")
+            if scenario in ("wrong-entry", "stale-attachment"):
+                with zipfile.ZipFile(source, "w") as archive:
+                    archive.writestr("evidence/Different.java", "package evidence; class Different {}")
+            expected_archive = hashlib.sha256(source.read_bytes()).hexdigest() if source.is_file() else None
+            fixture = cached_source_fixture_bundle(arguments, state)
+            settings = state / "settings.xml"
+            settings.write_text(f"<settings><offline>true</offline><localRepository>"
+                                f"{escape(str(repository))}</localRepository></settings>\n")
+            client = client_class()(arguments.launcher.resolve(), arguments.java_home.resolve(),
+                                    project, state / "jdtls-data", deny_external_network=True)
+            try:
+                initialized = client.request("initialize", {
+                    "processId": os.getpid(), "rootUri": project.as_uri(),
+                    "workspaceFolders": [{"uri": project.as_uri(), "name": project.name}],
+                    "capabilities": {"workspace": {"workspaceFolders": True, "configuration": True}},
+                    "initializationOptions": {
+                        "bundles": [str(provider), str(fixture)],
+                        "extendedClientCapabilities": {"classFileContentsSupport": True},
+                        "settings": {"java": {
+                            "import": {"maven": {"enabled": True, "offline": {"enabled": True}},
+                                       "gradle": {"enabled": False}},
+                            "configuration": {"maven": {"userSettings": str(settings)}},
+                            "maven": {"downloadSources": False}, "eclipse": {"downloadSources": False},
+                        }},
+                    },
+                }, timeout=100)
+                command = "java.project.resolveSourceAttachment"
+                cached_source_command = "groovy.fixture.maven.cachedClassfileSource"
+                commands = initialized["capabilities"]["executeCommandProvider"]["commands"]
+                assert command in commands and cached_source_command in commands
+                assert initialized["serverInfo"]["version"] == "1.61.0-SNAPSHOT"
+                client.notify("initialized", {})
+                deadline = time.monotonic() + 110
+                while time.monotonic() < deadline:
+                    projects = discover(client, project)["projects"]
+                    if [item["pomUri"] for item in projects] == [pom.as_uri()]:
+                        break
+                    time.sleep(0.3)
+                else:
+                    raise AssertionError("JDTLS did not import the disposable Maven project")
+                client.notify("textDocument/didOpen", {"textDocument": {
+                    "uri": java_source.as_uri(), "languageId": "java", "version": 1, "text": contents,
+                }})
+                position = {"line": 3, "character": contents.splitlines()[3].index("StringUtils") + 2}
+                deadline = time.monotonic() + 50
+                while time.monotonic() < deadline:
+                    definitions = client.request("textDocument/definition", {
+                        "textDocument": {"uri": java_source.as_uri()}, "position": position,
+                    }, timeout=10)
+                    matching = [definition["uri"] for definition in definitions or []
+                                if definition.get("uri", "").startswith(f"jdt://contents/{binary_name}/")]
+                    if len(matching) == 1:
+                        class_file_uri, = matching
+                        break
+                    time.sleep(0.3)
+                else:
+                    raise AssertionError("JDTLS did not resolve the fixture's binary Java definition")
+                attachment = client.request("workspace/executeCommand", {
+                    "command": command, "arguments": [json.dumps({"classFileUri": class_file_uri})],
+                }, timeout=20)
+                assert not attachment.get("errorMessage"), "JDTLS failed to inspect the source attachment"
+                attributes = attachment["attributes"]
+                assert Path(attributes["jarPath"]).resolve() == binary
+                if scenario == "missing":
+                    assert attributes.get("sourceAttachmentPath") is None
+                else:
+                    assert Path(attributes["sourceAttachmentPath"]).resolve() == source
+                if scenario == "stale-attachment":
+                    source.unlink()
+                    expected_archive = None
+
+                def read_cached_source():
+                    return client.request("workspace/executeCommand", {
+                        "command": cached_source_command, "arguments": [class_file_uri],
+                    }, timeout=20)
+
+                before = read_cached_source()
+                # On a cache miss the preceding definition request has already run source discovery.
+                initial_download = "wait-finished" if scenario == "missing" else "idle"
+                assert before["downloadBefore"] == before["downloadAfter"] == initial_download, (
+                    scenario, before["downloadBefore"], before["downloadAfter"],
+                )
+                assert before["available"] == (scenario == "cached")
+                assert before.get("source") == (original_source if scenario == "cached" else None)
+                after_read = hashlib.sha256(source.read_bytes()).hexdigest() if source.is_file() else None
+                assert after_read == expected_archive
+
+                returned_source = client.request("java/classFileContents", {"uri": class_file_uri}, timeout=30)
+                after = read_cached_source()
+                assert after["downloadBefore"] == after["downloadAfter"]
+                assert (returned_source == original_source) == (scenario == "cached")
+                stock_download = "wait-finished" if scenario == "stale-attachment" else initial_download
+                assert after["downloadBefore"] == stock_download, (scenario, after["downloadBefore"])
+                print(
+                    f"{scenario}: cached source {'available' if before['available'] else 'absent'}, "
+                    f"download state after definition {initial_download}, cached read unchanged, "
+                    f"stock contents {stock_download}",
+                    flush=True,
+                )
+                after_stock = hashlib.sha256(source.read_bytes()).hexdigest() if source.is_file() else None
+                assert after_stock == expected_archive
+                archive_checks = []
+                if arguments.check_offline_archive_resolver and scenario in ("cached", "missing"):
+                    resolver_command = "groovy.fixture.maven.resolveOfflineClassfileArchive"
+                    assert resolver_command in commands
+                    for classifier, archive, digest in (
+                        ("sources", source, archive_digest),
+                        ("javadoc", repository / artifact_directory / javadoc_name, javadoc_digest),
+                    ):
+                        resolved = client.request("workspace/executeCommand", {
+                            "command": resolver_command, "arguments": [class_file_uri, classifier],
+                        }, timeout=20)
+                        assert resolved["identity"] == "org.apache.commons:commons-lang3:3.17.0"
+                        assert resolved["offline"] and resolved["classifier"] == classifier
+                        if scenario == "cached":
+                            assert Path(resolved["path"]).resolve() == archive
+                            assert hashlib.sha256(archive.read_bytes()).hexdigest() == digest
+                        else:
+                            missing_identity = f"org.apache.commons:commons-lang3:jar:{classifier}:3.17.0"
+                            assert "path" not in resolved and missing_identity in resolved["error"], resolved
+                            assert not archive.exists()
+                        archive_checks.append({
+                            "classifier": classifier,
+                            "resolution": "cached exact archive" if scenario == "cached" else "offline cache miss",
+                            "reportedError": resolved.get("error"),
+                        })
+                    assert not (repository / "evidence/wrong").exists()
+                    print(f"{scenario}: exact offline Maven SDK sources and Javadoc resolution checked", flush=True)
+            finally:
+                client.close()
+            assert client.process.poll() is not None
+            receipt["fixtures"].append({
+                "scenario": scenario,
+                "cached_source": scenario == "cached",
+                "jdtls_version": initialized["serverInfo"]["version"],
+                "binary_definition_and_archive_matched": True,
+                "source_attachment_reported": scenario != "missing",
+                "original_java_source_returned": before["available"],
+                "download_status_after_definition": before["downloadBefore"],
+                "download_status_after_read_only": before["downloadAfter"],
+                "download_status_after_stock_contents": after["downloadBefore"],
+                "source_cache_preserved": True,
+                "provider_stopped": True,
+                **({"selected_offline_archive_checks": archive_checks}
+                   if arguments.check_offline_archive_resolver else {}),
+            })
+    arguments.receipt.parent.mkdir(parents=True, exist_ok=True)
+    arguments.receipt.write_text(json.dumps(receipt, indent=2) + "\n")
+    print("Passed offline Maven cached, missing, wrong-entry and stale Java source attachment checks")
 
 
 if __name__ == "__main__":
@@ -3157,9 +3724,21 @@ if __name__ == "__main__":
     parser.add_argument("--pom-masks-only", action="store_true", help="Qualify versioned POM masks through the existing reactor fixture")
     parser.add_argument("--reactor-root-only", action="store_true",
                         help="Qualify explicit effective Maven reactor expansion through the guarded M2E phase")
+    parser.add_argument("--profile-change", action="store_true",
+                        help="Exercise live host Maven profile deactivation and restoration during the reactor probe")
     parser.add_argument("--default-roots-only", action="store_true", help="Read-only default Maven root discovery against the pinned SDK scanner")
     parser.add_argument("--dependency-graph-only", action="store_true", help="Qualify explicit offline cached Maven dependency collection")
+    parser.add_argument("--source-attachment-only", action="store_true",
+                        help="Qualify JDTLS cached-source inspection and stock content lookup on four offline attachment states")
+    parser.add_argument("--check-offline-archive-resolver", action="store_true",
+                        help="Also qualify exact cached and missing Maven SDK sources and Javadoc")
     arguments = parser.parse_args()
+    if arguments.check_offline_archive_resolver and not arguments.source_attachment_only:
+        parser.error("--check-offline-archive-resolver requires --source-attachment-only")
+    if arguments.source_attachment_only and any(value for name, value in vars(arguments).items()
+            if name not in ["source_attachment_only", "check_offline_archive_resolver", "launcher",
+                            "java_home", "provider", "maven_repository", "receipt", "sha256"]):
+        parser.error("--source-attachment-only is an independent provider qualification mode")
     if arguments.default_roots_only and any(value for name, value in vars(arguments).items()
             if name not in ["default_roots_only", "launcher", "java_home", "provider", "maven_repository", "receipt", "sha256"]):
         parser.error("--default-roots-only is an independent provider qualification mode")
@@ -3173,6 +3752,8 @@ if __name__ == "__main__":
         parser.error("--masked-models-only requires --reactor-root-only --pom-masks-only")
     if arguments.pom_masks_only and not arguments.reactor_root_only:
         parser.error("--pom-masks-only requires --reactor-root-only")
+    if arguments.profile_change and (not arguments.reactor_root_only or arguments.pom_masks_only):
+        parser.error("--profile-change requires --reactor-root-only without --pom-masks-only")
     if arguments.profile_projection_only and any(value for name, value in vars(arguments).items()
                                                 if name not in ["profile_projection_only", "launcher", "java_home", "provider",
                                                                 "maven_repository", "receipt", "sha256"]):
@@ -3196,7 +3777,9 @@ if __name__ == "__main__":
         parser.error("--exclusion-only requires --import-selection-only")
     if arguments.parentless_reactor and not arguments.import_selection_only:
         parser.error("--parentless-reactor requires --import-selection-only")
-    if arguments.default_roots_only:
+    if arguments.source_attachment_only:
+        probe_source_attachment(arguments)
+    elif arguments.default_roots_only:
         probe_default_roots(arguments)
     elif arguments.cached_ancestry_only:
         probe_cached_ancestry(arguments)

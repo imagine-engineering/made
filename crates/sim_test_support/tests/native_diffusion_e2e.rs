@@ -292,7 +292,7 @@ fn val_native_e2e_002() -> Result<(), Box<dyn Error>> {
     smol::block_on(supervisor.execute(
         plan.prompt_id,
         cancelled_attempt,
-        serde_json::to_vec(&cancelled_worker_plan)?,
+        cancelled_worker_plan.encode_for_worker()?,
     ))?;
     smol::block_on(supervisor.cancel(
         plan.prompt_id,
@@ -439,7 +439,7 @@ fn execute(
     smol::block_on(supervisor.execute(
         plan.prompt_id,
         attempt_id,
-        serde_json::to_vec(&worker_plan)?,
+        worker_plan.encode_for_worker()?,
     ))?;
     Ok(smol::block_on(await_result(
         supervisor,

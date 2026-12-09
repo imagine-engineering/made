@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sim_model::{
     GENERATED_LATENT_FORMAT_MANIFEST, GENERATED_LATENT_FORMATS, GENERATED_MODEL_FAMILIES,
@@ -14,7 +15,7 @@ use sim_tensor::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
+    fs, io,
     path::{Path, PathBuf},
 };
 
@@ -145,8 +146,8 @@ fn native_compute_breadth_is_exact_and_byte_stable() -> Result<(), Box<dyn std::
         fs::write(&path, &serialized)?;
     }
     let checked_in = fs::read(&path)?;
-    assert_eq!(
-        checked_in, serialized,
+    assert!(
+        checked_in == serialized,
         "native compute closure is stale; rerun with {UPDATE_ENV}=1",
     );
     let decoded: NativeComputeClosure = serde_json::from_slice(&checked_in)?;
@@ -235,6 +236,7 @@ fn build_closure() -> Result<NativeComputeClosure, Box<dyn std::error::Error>> {
         "crates/sim_test_support/parity/catalogs/native-model-family-closure.json",
         "crates/sim_model/src/latent_formats",
         "crates/sim_sampler/src/algorithms",
+        "crates/sim_sampler/src/scheduler.rs",
         "crates/sim_sampler/src/schedulers",
         "crates/sim_test_support/parity/catalogs/backend-conditioning-contracts.csv",
         "crates/sim_test_support/parity/catalogs/native-spec-mapping.json",
@@ -313,14 +315,14 @@ fn external_release_gates(
 
 fn device_rows(root: &Path) -> Result<Vec<DeviceRow>, Box<dyn std::error::Error>> {
     let identities = [
-        "amd_rocm_comfy_model_0014",
-        "apple_metal_mps_comfy_model_0015",
-        "cambricon_mlu_comfy_model_0017",
-        "cpu_comfy_model_0016",
-        "directml_comfy_model_0018",
-        "huawei_ascend_npu_comfy_model_0019",
-        "intel_xpu_comfy_model_0021",
-        "nvidia_cuda_comfy_model_0022",
+        "amd_rocm_sim_model_0014",
+        "apple_metal_mps_sim_model_0015",
+        "cambricon_mlu_sim_model_0017",
+        "cpu_sim_model_0016",
+        "directml_sim_model_0018",
+        "huawei_ascend_npu_sim_model_0019",
+        "intel_xpu_sim_model_0021",
+        "nvidia_cuda_sim_model_0022",
     ];
     identities
         .into_iter()
@@ -381,6 +383,11 @@ fn compute_rows<'a>(
         assert!(identities.insert(identity));
         assert!(features.insert(feature_id));
         assert!(ordinals.insert(source_ordinal));
+        assert!(
+            root.join(format!("crates/sim_sampler/src/{implementation_module}.rs"))
+                .is_file(),
+            "{identity} refers to a missing implementation module {implementation_module}"
+        );
         let feature_suffix = feature_id
             .strip_prefix("COMFY-MODEL-")
             .ok_or("generated compute feature has an invalid identifier")?;
@@ -403,12 +410,16 @@ fn compute_rows<'a>(
         let (_, module_name) = row_module
             .split_once('/')
             .ok_or("generated compute row module is not namespaced")?;
+        let name = module_name
+            .strip_suffix(&expected_suffix)
+            .ok_or("generated compute module is missing its model number")?;
+        let fixture_name = format!("{name}_comfy_model_{feature_suffix}");
         let source = root.join(format!("crates/sim_sampler/src/{row_module}.rs"));
         let test = root.join(format!("crates/sim_sampler/tests/{row_module}.rs"));
         let fixture_directory = root.join(format!(
-            "crates/sim_test_support/fixtures/{fixture_kind}/{module_name}"
+            "crates/sim_test_support/fixtures/{fixture_kind}/{fixture_name}"
         ));
-        let fixture = if fixture_kind == "samplers" && module_name == "lms_comfy_model_0192" {
+        let fixture = if fixture_kind == "samplers" && name == "lms" && feature_suffix == "0192" {
             checked_lms_fixture(&fixture_directory)?
         } else {
             let fixture_files = regular_files(&fixture_directory)?;
@@ -496,7 +507,10 @@ fn validate_compute_row_directory_closure(
             .file_name()
             .into_string()
             .map_err(|_| "generated compute fixture name is not UTF-8")?;
-        fixtures.insert(format!("{namespace}/{name}"));
+        let (name, feature_suffix) = name
+            .rsplit_once("_comfy_model_")
+            .ok_or("generated compute fixture directory is missing its source model number")?;
+        fixtures.insert(format!("{namespace}/{name}_sim_model_{feature_suffix}"));
     }
     assert_eq!(
         expected,
@@ -525,6 +539,7 @@ fn patch_rows(root: &Path) -> Result<Vec<PatchRow>, Box<dyn std::error::Error>> 
     let source_path = column(header, "source_path")?;
     let source = column(header, "source_sha256")?;
     let symbol = column(header, "symbol_sha256")?;
+    let implementation_task = column(header, "implementation_task")?;
     let artifact = column(header, "validation_artifact_sha256")?;
     let closure_artifact = column(header, "closure_artifact")?;
     let mut patches = rows
@@ -536,7 +551,7 @@ fn patch_rows(root: &Path) -> Result<Vec<PatchRow>, Box<dyn std::error::Error>> 
             })
         })
         .map(|row| {
-            Ok(PatchRow {
+            let patch = PatchRow {
                 contract_id: row.get(contract).ok_or("missing contract id")?.clone(),
                 native_owner: row.get(owner).ok_or("missing native owner")?.clone(),
                 source_path: row.get(source_path).ok_or("missing source path")?.clone(),
@@ -550,13 +565,78 @@ fn patch_rows(root: &Path) -> Result<Vec<PatchRow>, Box<dyn std::error::Error>> 
                     .get(artifact)
                     .ok_or("missing validation artifact digest")?
                     .clone(),
-            })
+            };
+            let task = row
+                .get(implementation_task)
+                .ok_or("missing patch implementation task")?;
+            Ok((patch, task))
         })
         .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
     patches.sort();
     let mut contract_ids = BTreeSet::new();
     let mut owner_counts = BTreeMap::new();
-    for patch in &mut patches {
+    let workspace = root.canonicalize()?;
+    let receipt_commands = [
+        (
+            "VAL-PATCH-001",
+            "cargo test --locked -p sim_model val_patch_001",
+        ),
+        (
+            "VAL-PATCH-ADAPTER-001",
+            "cargo test --locked -p sim_model --test patch_adapters",
+        ),
+    ];
+    let receipts = receipt_commands
+        .into_iter()
+        .map(|(id, command)| {
+            let path = workspace.join(format!(
+                "target/comfy-parity/{}.json",
+                id.to_ascii_lowercase()
+            ));
+            let canonical_path = path.canonicalize().map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "cannot locate {id} receipt at {} ({error}); run `{command}` in the same checkout",
+                        path.display()
+                    ),
+                )
+            })?;
+            assert_eq!(canonical_path, path);
+            let bytes = fs::read(&path)?;
+            let receipt: Value = serde_json::from_slice(&bytes)?;
+            assert_eq!(receipt["schema_version"], 1);
+            assert_eq!(receipt["validation_id"], id);
+            assert!(matches!(
+                receipt["overall_status"].as_str(),
+                Some("partial" | "passed")
+            ));
+            assert!(
+                receipt["summary"]["passed"]
+                    .as_u64()
+                    .is_some_and(|passed| passed > 0),
+                "patch receipt has no passes"
+            );
+            assert_eq!(receipt["summary"]["failed"], 0);
+            assert_eq!(receipt["summary"]["skipped"], 0);
+            let producer = receipt["implementation"]["path"]
+                .as_str()
+                .ok_or("missing patch producer")?;
+            let producer = workspace.join(producer);
+            assert!(producer.starts_with(&workspace));
+            assert_eq!(producer.canonicalize()?, producer);
+            assert_eq!(receipt["implementation"]["sha256"], digest_file(&producer)?);
+            let contracts = receipt["contracts"]
+                .as_array()
+                .ok_or("missing patch receipt contracts")?;
+            assert_eq!(contracts.len(), 14);
+            Ok::<_, Box<dyn std::error::Error>>((
+                id,
+                (format!("{:x}", Sha256::digest(bytes)), receipt),
+            ))
+        })
+        .collect::<Result<BTreeMap<_, _>, _>>()?;
+    for (patch, task) in &mut patches {
         assert!(contract_ids.insert(&patch.contract_id));
         *owner_counts
             .entry(patch.native_owner.as_str())
@@ -565,21 +645,64 @@ fn patch_rows(root: &Path) -> Result<Vec<PatchRow>, Box<dyn std::error::Error>> 
             digest_file(&root.join(&patch.source_path))?,
             patch.source_sha256
         );
-        let artifact_path = root.join(format!(
-            "target/sim-parity/{}.json",
-            patch.closure_artifact.to_ascii_lowercase()
-        ));
-        let validation_artifact_sha256 = digest_file(&artifact_path)?;
+        let (artifact_digest, receipt) = receipts
+            .get(patch.closure_artifact.as_str())
+            .ok_or("unrecognized patch receipt")?;
+        let contracts = receipt["contracts"]
+            .as_array()
+            .ok_or("missing patch receipt contracts")?;
+        let mut matching = contracts
+            .iter()
+            .filter(|row| row["contract_id"] == patch.contract_id);
+        let row = matching
+            .next()
+            .ok_or_else(|| format!("patch receipt missing {}", patch.contract_id))?;
+        assert!(
+            matching.next().is_none(),
+            "duplicate patch receipt for {}",
+            patch.contract_id
+        );
+        assert_eq!(row["task_id"].as_str(), Some(task.as_str()));
+        assert_eq!(row["source_sha256"], patch.source_sha256);
+        assert_eq!(row["symbol_sha256"], patch.symbol_sha256);
+        assert_eq!(row["status"], "passed");
+        let case_ids = row["case_ids"]
+            .as_array()
+            .ok_or("missing patch receipt cases")?;
+        assert!(!case_ids.is_empty());
+        assert!(
+            case_ids
+                .iter()
+                .all(|value| value.as_str().is_some_and(|id| !id.is_empty()))
+        );
+        assert_eq!(
+            case_ids
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<BTreeSet<_>>()
+                .len(),
+            case_ids.len()
+        );
+        let task_result = &receipt["task_results"][task.as_str()];
+        assert_eq!(task_result["status"], "passed");
+        assert!(
+            task_result["passed"]
+                .as_u64()
+                .is_some_and(|passed| passed > 0),
+            "patch task has no passes"
+        );
+        assert_eq!(task_result["failed"], 0);
+        assert_eq!(task_result["skipped"], 0);
         if patch.validation_artifact_sha256.is_empty() {
-            patch.validation_artifact_sha256 = validation_artifact_sha256;
+            patch.validation_artifact_sha256.clone_from(artifact_digest);
         } else {
-            assert_eq!(validation_artifact_sha256, patch.validation_artifact_sha256);
+            assert_eq!(artifact_digest, &patch.validation_artifact_sha256);
         }
     }
     assert_eq!(owner_counts.get("sim_model::patch_graph"), Some(&14));
     assert_eq!(owner_counts.get("sim_model::patches"), Some(&14));
     assert_eq!(owner_counts.len(), 2);
-    Ok(patches)
+    Ok(patches.into_iter().map(|(patch, _)| patch).collect())
 }
 
 fn validate_closure(value: &NativeComputeClosure) -> Result<(), &'static str> {
@@ -591,7 +714,7 @@ fn validate_closure(value: &NativeComputeClosure) -> Result<(), &'static str> {
                 .map(|value| (*value).to_owned())
                 .collect::<Vec<_>>()
         || value.generator != "crates/sim_sampler/tests/breadth_closure.rs"
-        || value.inputs.len() != 19
+        || value.inputs.len() != 20
         || value.inputs.values().any(|digest| !valid_sha256(digest))
         || value.counts.tensor_contracts != 600
         || value.counts.tensor_resolutions != 511
@@ -882,8 +1005,10 @@ fn stable_json(value: &NativeComputeClosure) -> Result<Vec<u8>, serde_json::Erro
     Ok(bytes)
 }
 
-fn digest_file(path: &Path) -> Result<String, std::io::Error> {
-    Ok(format!("{:x}", Sha256::digest(fs::read(path)?)))
+fn digest_file(path: &Path) -> Result<String, io::Error> {
+    let bytes = fs::read(path)
+        .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
 fn valid_sha256(value: &str) -> bool {

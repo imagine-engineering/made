@@ -2,7 +2,7 @@ use crate::{AgentMessage, AgentMessageContent, UserMessage, UserMessageContent};
 use acp_thread::ClientUserMessageId;
 use agent_client_protocol::schema::v1 as acp;
 use agent_settings::AgentProfileId;
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use chrono::{DateTime, Utc};
 use collections::{HashMap, IndexMap};
 use futures::{FutureExt, future::Shared};
@@ -56,6 +56,8 @@ pub struct DbThread {
     pub recipe_scan: bool,
     #[serde(default)]
     pub doctor_repair_proposal: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub specification_path: Option<String>,
     pub title: SharedString,
     pub messages: Vec<Arc<DbMessage>>,
     pub updated_at: DateTime<Utc>,
@@ -166,6 +168,7 @@ impl SharedThread {
         DbThread {
             recipe_scan: self.recipe_scan,
             doctor_repair_proposal: self.doctor_repair_proposal,
+            specification_path: None,
             title: format!("🔗 {}", self.title).into(),
             messages: self.messages,
             updated_at: self.updated_at,
@@ -361,6 +364,7 @@ impl DbThread {
         Ok(Self {
             recipe_scan: false,
             doctor_repair_proposal: false,
+            specification_path: None,
             title: thread.summary,
             messages,
             updated_at: thread.updated_at,
@@ -676,6 +680,36 @@ impl ThreadsDatabase {
         })
     }
 
+    pub(crate) fn load_recipe_activity(
+        &self,
+    ) -> Task<Result<Vec<crate::recipe_schedule::RecipeActivity>>> {
+        let connection = self.connection.clone();
+        self.executor.spawn(async move {
+            let connection = connection.lock();
+            connection.exec("CREATE TABLE IF NOT EXISTS recipe_activity (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL)")?()?;
+            connection.select::<String>("SELECT data FROM recipe_activity")?()?
+                .into_iter()
+                .map(|row| serde_json::from_str(&row).context("Invalid recipe run history"))
+                .collect()
+        })
+    }
+
+    pub(crate) fn save_recipe_activity(
+        &self,
+        run: crate::recipe_schedule::RecipeActivity,
+    ) -> Task<Result<()>> {
+        let connection = self.connection.clone();
+        self.executor.spawn(async move {
+            let data = serde_json::to_string(&run)?;
+            connection.lock().exec_bound::<(String, i64, String)>(
+                "INSERT INTO recipe_activity (id, revision, data) VALUES (?, ?, ?) \
+                 ON CONFLICT(id) DO UPDATE SET revision = excluded.revision, data = excluded.data \
+                 WHERE excluded.revision > recipe_activity.revision",
+            )?((run.id.to_string(), run.revision, data))?;
+            Ok(())
+        })
+    }
+
     pub fn load_thread(&self, id: acp::SessionId) -> Task<Result<Option<DbThread>>> {
         let connection = self.connection.clone();
 
@@ -893,6 +927,7 @@ mod tests {
         DbThread {
             recipe_scan: false,
             doctor_repair_proposal: false,
+            specification_path: None,
             title: title.to_string().into(),
             messages: Vec::new(),
             updated_at,

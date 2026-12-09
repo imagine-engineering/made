@@ -1,6 +1,6 @@
 use std::{io, path::Path};
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 use std::process::ExitStatus;
 
 #[cfg(any(target_os = "macos", test))]
@@ -12,7 +12,7 @@ pub const TASK_NATIVE_INVOCATION_ENV: &str = "ZED_PROFILE_NATIVE_INVOCATION_ENV"
 pub const TASK_CARGO_RUNTIME_ENDPOINT_ENV: &str = "ZED_PROFILE_CARGO_RUNTIME_ENDPOINT";
 pub const TASK_CARGO_RUNTIME_TOKEN_ENV: &str = "ZED_PROFILE_CARGO_RUNTIME_TOKEN";
 pub const MAX_TASK_STDOUT_REPORT_BYTES: usize = 4 * 1024 * 1024;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 pub(crate) const TASK_STDOUT_FRAME_BYTES: usize = 64 * 1024;
 pub const MAX_TASK_BUILD_INVOCATION_BYTES: usize = 256 * 1024;
 pub const TASK_BUILD_INVOCATION_RESERVED_BYTES: usize = 2 * 1024 * 1024;
@@ -241,7 +241,7 @@ impl ObservedTaskBuildInvocation {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 pub(crate) fn validate_stdout_report_limit(limit: usize) -> io::Result<()> {
     if limit == 0 || limit > MAX_TASK_STDOUT_REPORT_BYTES {
         return Err(io::Error::new(
@@ -357,6 +357,76 @@ where
         }
     })
     .await
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) async fn run_coverage_workload(
+    command: std::process::Command,
+    interruption: impl Future<Output = io::Error>,
+    terminate: impl FnOnce(&mut smol::process::Child) -> io::Result<()>,
+) -> io::Result<ExitStatus> {
+    use std::process::Stdio;
+
+    let mut child = smol::process::Command::from(command)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()?;
+    match futures_lite::future::race(child.status(), async { Err(interruption.await) }).await {
+        Ok(status) => Ok(status),
+        Err(error) => {
+            let termination = terminate(&mut child);
+            child.status().await?;
+            if let Err(termination) = termination
+                && termination.raw_os_error() != Some(libc::ESRCH)
+            {
+                return Err(termination);
+            }
+            Err(error)
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn exit_with_observed_task_status(status: ExitStatus) -> ! {
+    use std::os::unix::process::ExitStatusExt as _;
+
+    if let Some(signal) = status.signal() {
+        unsafe {
+            if signal != libc::SIGKILL && libc::signal(signal, libc::SIG_DFL) == libc::SIG_ERR {
+                std::process::exit(1);
+            }
+            let mut signals = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+            if libc::sigemptyset(signals.as_mut_ptr()) != 0 {
+                std::process::exit(1);
+            }
+            let mut signals = signals.assume_init();
+            if signal != libc::SIGKILL && libc::sigaddset(&mut signals, signal) != 0 {
+                std::process::exit(1);
+            }
+            let mut previous = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+            if libc::pthread_sigmask(libc::SIG_UNBLOCK, &signals, previous.as_mut_ptr()) != 0 {
+                std::process::exit(1);
+            }
+            let mut wait_mask = previous.assume_init();
+            if libc::sigdelset(&mut wait_mask, signal) != 0 {
+                std::process::exit(1);
+            }
+            if libc::kill(libc::getpid(), signal) != 0 {
+                std::process::exit(1);
+            }
+            // A process-directed signal can arrive after kill returns; do not race it with exit(1).
+            loop {
+                if libc::sigsuspend(&wait_mask) != -1
+                    || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted
+                {
+                    std::process::exit(1);
+                }
+            }
+        }
+    }
+    std::process::exit(status.code().unwrap_or(1))
 }
 
 #[cfg(test)]

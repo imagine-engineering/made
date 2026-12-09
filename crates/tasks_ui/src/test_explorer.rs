@@ -326,12 +326,11 @@ impl TestExplorerActionDelegate for JvmTestExplorerDelegate {
     fn debug(
         &self,
         selection: &TestExplorerSelection,
-        _: &WeakEntity<Workspace>,
-        _: &mut Window,
-        _: &mut App,
+        workspace: &WeakEntity<Workspace>,
+        window: &mut Window,
+        cx: &mut App,
     ) -> anyhow::Result<()> {
-        require_jvm_provider(selection)?;
-        anyhow::bail!("Selected Java test Debug is not connected to the Java adapter yet")
+        dispatch_java_test_debug_action(selection, workspace, window, cx)
     }
 
     fn rerun_failed(
@@ -493,6 +492,101 @@ fn dispatch_java_test_action(
                     }
                     return Err(error);
                 }
+                anyhow::Ok(())
+            })();
+            if let Err(error) = result {
+                Err::<(), _>(error).notify_workspace_async_err(workspace, &mut cx);
+            }
+            anyhow::Ok(())
+        })
+        .detach();
+    Ok(())
+}
+
+#[cfg(feature = "jvm-test-actions")]
+fn java_test_debug_scenario(
+    label: &str,
+    node_id: StructuredNodeId,
+    generation: DiscoveryGeneration,
+    debug_port: u16,
+) -> task::DebugScenario {
+    task::DebugScenario {
+        adapter: "Java".into(),
+        label: format!("Debug {label}").into(),
+        build: Some(task::BuildTaskDefinition::SelectedJavaTest {
+            node_id: node_id.0,
+            discovery_generation: generation.0,
+        }),
+        config: serde_json::json!({
+            "request": "attach",
+            "hostName": "127.0.0.1",
+            "port": debug_port,
+        }),
+        tcp_connection: None,
+    }
+}
+
+#[cfg(feature = "jvm-test-actions")]
+fn dispatch_java_test_debug_action(
+    selection: &TestExplorerSelection,
+    workspace: &WeakEntity<Workspace>,
+    window: &mut Window,
+    cx: &mut App,
+) -> anyhow::Result<()> {
+    require_jvm_provider(selection)?;
+    let workspace_entity = workspace
+        .upgrade()
+        .context("The workspace is no longer available")?;
+    let project = workspace_entity.read(cx).project().clone();
+    let provider = project
+        .read(cx)
+        .jvm_test_provider_store()
+        .cloned()
+        .context("The project host does not support Java test actions")?;
+    let (worktree_id, label, port) = provider.read_with(cx, |provider, cx| {
+        if provider.is_remote() {
+            let (module, label) = provider.remote_debug_case(
+                &selection.node_id, selection.discovery_generation, cx,
+            )?;
+            Ok::<_, anyhow::Error>((module.worktree_id, label, 0))
+        } else {
+            let plan = provider.plan_selected_case_debug(
+                &selection.node_id, selection.discovery_generation, cx,
+            )?;
+            cx.try_global::<dap::DapRegistry>()
+                .and_then(|registry| registry.adapter("Java"))
+                .context("The approved Java Debug adapter is not installed; install it to debug this Java test. No unverified adapter is downloaded")?;
+            Ok((plan.worktree_id, plan.template.label, plan.debug_port))
+        }
+    })?;
+    let task_contexts = workspace_entity.update(cx, |workspace, cx| {
+        crate::task_contexts(workspace, window, cx)
+    });
+    let scenario = java_test_debug_scenario(
+        &label,
+        selection.node_id.clone(),
+        selection.discovery_generation,
+        port,
+    );
+    let workspace = workspace_entity.downgrade();
+    window
+        .spawn(cx, async move |mut cx| {
+            let task_contexts = task_contexts.await;
+            let result = (|| {
+                let task_context = task_contexts
+                    .task_context_for_worktree_id(worktree_id)
+                    .cloned()
+                    .context("No task context exists for the selected Java test worktree")?;
+                workspace.update_in(cx, |workspace, window, cx| {
+                    workspace.start_debug_session(
+                        scenario,
+                        task::SharedTaskContext::from(task_context),
+                        None,
+                        Some(worktree_id),
+                        window,
+                        cx,
+                    );
+                })?;
                 anyhow::Ok(())
             })();
             if let Err(error) = result {
@@ -1227,6 +1321,7 @@ impl TestExplorerProjection {
         self.debug_disabled_reasons.get(id).map(String::as_str)
     }
 
+    #[cfg(test)]
     fn can_debug(&self, id: &LanguageToolNodeId) -> bool {
         self.debug_disabled_reason(id).is_none()
     }
@@ -1256,6 +1351,7 @@ impl TestExplorerProjection {
             .or_else(|| self.debug_disabled_reason(id).map(str::to_owned))
     }
 
+    #[cfg(test)]
     fn can_debug_with_flags(&self, id: &LanguageToolNodeId, cx: &App) -> bool {
         self.can_debug(id) && self.experimental_disabled_reason(id, cx).is_none()
     }
@@ -1844,6 +1940,24 @@ impl TestsPanel {
                     .providers()
                     .map(|provider| provider.provider_id.clone())
                     .collect();
+                let subscriptions = vec![
+                    store_subscription,
+                    flag_subscription,
+                    query_subscription,
+                    #[cfg(feature = "jvm-test-actions")]
+                    lsp_subscription,
+                ];
+                #[cfg(feature = "jvm-test-actions")]
+                let subscriptions = {
+                    let mut subscriptions = subscriptions;
+                    if let Some(provider) = project.read(cx).jvm_test_provider_store().cloned() {
+                        subscriptions.push(cx.observe(&provider, |panel, _, cx| {
+                            panel.context_menu = None;
+                            cx.notify();
+                        }));
+                    }
+                    subscriptions
+                };
                 TestsPanel {
                     project,
                     workspace: workspace_handle,
@@ -1876,13 +1990,7 @@ impl TestsPanel {
                     java_discovery_pending: false,
                     action_notice: None,
                     context_menu: None,
-                    _subscriptions: vec![
-                        store_subscription,
-                        flag_subscription,
-                        query_subscription,
-                        #[cfg(feature = "jvm-test-actions")]
-                        lsp_subscription,
-                    ],
+                    _subscriptions: subscriptions,
                 }
             })
         })
@@ -2317,13 +2425,60 @@ impl TestsPanel {
         self.handle_action_result(delegate.run(&selection, &workspace, window, cx), cx);
     }
 
+    fn selected_debug_disabled_reason(&self, cx: &App) -> Option<String> {
+        let Some(id) = self.host.selected() else {
+            return Some("Select an individual test case to debug".into());
+        };
+        #[cfg(feature = "jvm-test-actions")]
+        if self.projection.node_kinds.get(id) == Some(&StructuredNodeKind::Case)
+            && let Some(selection) = self.projection.selection(id)
+            && selection.provider_id.0 == JVM_JUNIT_PROVIDER_ID
+        {
+            use project::trusted_worktrees::TrustedWorktrees;
+
+            if let Some(reason) = self.projection.experimental_disabled_reason(id, cx) {
+                return Some(reason);
+            }
+            let project = self.project.read(cx);
+            let admission = || {
+                let provider = project
+                    .jvm_test_provider_store()
+                    .context("The project host does not support Java test actions")?;
+                let provider = provider.read(cx);
+                let worktree_id = if project.is_remote() {
+                    provider
+                        .remote_debug_case(&selection.node_id, selection.discovery_generation, cx)?
+                        .0
+                        .worktree_id
+                } else {
+                    provider
+                        .plan_selected_case_debug(
+                            &selection.node_id,
+                            selection.discovery_generation,
+                            cx,
+                        )?
+                        .worktree_id
+                };
+                let worktrees = project.worktree_store();
+                let trusted = TrustedWorktrees::try_get_global(cx).and_then(|trusted| {
+                    trusted
+                        .read(cx)
+                        .observed_worktree_trust(&worktrees, worktree_id, cx)
+                });
+                anyhow::ensure!(
+                    trusted == Some(true)
+                        && !TrustedWorktrees::has_restricted_worktrees(&worktrees, cx),
+                    "Trust the project before debugging the selected Java test"
+                );
+                anyhow::Ok(())
+            };
+            return admission().err().map(|error| error.to_string());
+        }
+        self.projection.debug_disabled_reason_with_flags(id, cx)
+    }
+
     fn debug_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let disabled_reason = self
-            .host
-            .selected()
-            .map(|id| self.projection.debug_disabled_reason_with_flags(id, cx))
-            .unwrap_or(Some("Select an individual test case to debug".to_string()));
-        if let Some(reason) = disabled_reason {
+        if let Some(reason) = self.selected_debug_disabled_reason(cx) {
             self.set_notice(reason, cx);
             return;
         }
@@ -2336,14 +2491,39 @@ impl TestsPanel {
         self.handle_action_result(delegate.debug(&selection, &workspace, window, cx), cx);
     }
 
+    fn cancelable_run(&self, cx: &App) -> Option<TestExplorerSelection> {
+        let store = self.project.read(cx).structured_execution_store().read(cx);
+        let active_run = |provider_id: &StructuredProviderId| {
+            let provider = store.state().provider(provider_id)?;
+            let run = provider.current_run.as_ref()?;
+            (!run.phase.is_terminal()).then_some((provider, run))
+        };
+        if let Some(selection) = self.selected() {
+            let (_, run) = active_run(&selection.provider_id)?;
+            return (selection.run_id.as_ref() == Some(&run.id)
+                && selection.discovery_generation == run.discovery_generation)
+                .then(|| selection.clone());
+        }
+
+        let mut active_runs = self.provider_ids.iter().filter_map(active_run);
+        let (provider, run) = active_runs.next()?;
+        if active_runs.next().is_some() {
+            return None;
+        }
+        let node_id = run
+            .scope_node_ids
+            .first()
+            .or_else(|| provider.nodes.first().map(|node| &node.id))?;
+        Some(TestExplorerSelection {
+            provider_id: provider.provider_id.clone(),
+            discovery_generation: run.discovery_generation,
+            node_id: node_id.clone(),
+            run_id: Some(run.id.clone()),
+        })
+    }
+
     fn cancel_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(selection) = self.selected().cloned().or_else(|| {
-            self.projection
-                .selections
-                .values()
-                .find(|selection| selection.run_id.is_some())
-                .cloned()
-        }) else {
+        let Some(selection) = self.cancelable_run(cx) else {
             self.set_notice("No structured test run is active", cx);
             return;
         };
@@ -2426,24 +2606,20 @@ impl TestsPanel {
             .selected()
             .is_some_and(|id| self.current_source_path(id, cx).is_some());
         let has_selection = self.selected().is_some();
+        let can_cancel = self.cancelable_run(cx).is_some();
         let can_run = self
             .host
             .selected()
             .is_some_and(|id| self.projection.can_run_with_flags(id, cx));
-        let can_debug = self
-            .host
-            .selected()
-            .is_some_and(|id| self.projection.can_debug_with_flags(id, cx));
         let run_label = self
             .host
             .selected()
             .and_then(|id| self.projection.experimental_disabled_reason(id, cx))
             .map(|reason| format!("Run: {reason}"))
             .unwrap_or_else(|| "Run".to_string());
-        let debug_label = self
-            .host
-            .selected()
-            .and_then(|id| self.projection.debug_disabled_reason_with_flags(id, cx))
+        let debug_disabled_reason = self.selected_debug_disabled_reason(cx);
+        let can_debug = debug_disabled_reason.is_none();
+        let debug_label = debug_disabled_reason
             .map(|reason| format!("Debug: {reason}"))
             .unwrap_or_else(|| "Debug".to_string());
         let has_failed = !self.projection.enabled_failed(cx).is_empty();
@@ -2451,7 +2627,7 @@ impl TestsPanel {
             menu.context(self.focus_handle.clone())
                 .action_disabled_when(!can_run, run_label, Box::new(RunSelectedTests))
                 .action_disabled_when(!can_debug, debug_label, Box::new(DebugSelectedTests))
-                .action_disabled_when(!has_selection, "Cancel", Box::new(CancelTestRun))
+                .action_disabled_when(!can_cancel, "Cancel", Box::new(CancelTestRun))
                 .action_disabled_when(!has_failed, "Rerun Failed", Box::new(RerunFailedTests))
                 .action_disabled_when(
                     !has_selection,
@@ -2505,7 +2681,7 @@ impl Panel for TestsPanel {
         settings::update_settings_file(<dyn fs::Fs>::global(cx), cx, move |settings, _| {
             settings.tests_panel.get_or_insert_default().dock = Some(match position {
                 DockPosition::Right => DockSide::Right,
-                DockPosition::Left | DockPosition::Bottom => DockSide::Left,
+                DockPosition::Left | DockPosition::Bottom | DockPosition::Top => DockSide::Left,
             });
         });
     }
@@ -2590,15 +2766,8 @@ impl Render for TestsPanel {
         let can_run = selected
             .as_ref()
             .is_some_and(|id| self.projection.can_run_with_flags(id, cx));
-        let can_debug = selected
-            .as_ref()
-            .is_some_and(|id| self.projection.can_debug_with_flags(id, cx));
-        let debug_disabled_reason = selected
-            .as_ref()
-            .and_then(|id| self.projection.debug_disabled_reason_with_flags(id, cx))
-            .or_else(|| {
-                (!has_selection).then(|| "Select an individual test case to debug".to_string())
-            });
+        let debug_disabled_reason = self.selected_debug_disabled_reason(cx);
+        let can_debug = debug_disabled_reason.is_none();
         let debug_tooltip = debug_disabled_reason
             .clone()
             .unwrap_or_else(|| "Debug Selected Test".to_string());
@@ -2609,11 +2778,7 @@ impl Render for TestsPanel {
             .clone()
             .unwrap_or_else(|| "Run Selected Tests".to_string());
         let has_failed = !self.projection.enabled_failed(cx).is_empty();
-        let has_run = self
-            .projection
-            .selections
-            .values()
-            .any(|selection| selection.run_id.is_some());
+        let can_cancel = self.cancelable_run(cx).is_some();
         let summary_label = self.projection.summary_label();
         let click_panel = cx.weak_entity();
         let toggle_panel = cx.weak_entity();
@@ -2767,7 +2932,7 @@ impl Render for TestsPanel {
                                     .shape(ui::IconButtonShape::Square)
                                     .aria_label("Cancel Test Run")
                                     .tooltip(Tooltip::text("Cancel Test Run"))
-                                    .disabled(!has_run)
+                                    .disabled(!can_cancel)
                                     .on_click(cx.listener(|panel, _, window, cx| {
                                         panel.cancel_selected(window, cx)
                                     })),
@@ -2994,6 +3159,34 @@ mod tests {
     use util::rel_path::RelPath;
 
     use super::*;
+
+    #[cfg(feature = "jvm-test-actions")]
+    #[test]
+    fn java_test_debug_scenario_uses_the_approved_adapter_attach_terms() {
+        let scenario = java_test_debug_scenario(
+            "Test org.evidence.Case#method",
+            StructuredNodeId("verified-case".into()),
+            DiscoveryGeneration(3),
+            5005,
+        );
+        assert_eq!(scenario.adapter.as_ref(), "Java");
+        assert_eq!(scenario.label, "Debug Test org.evidence.Case#method");
+        assert_eq!(scenario.config["request"], "attach");
+        assert_eq!(scenario.config["hostName"], "127.0.0.1");
+        assert_eq!(scenario.config["port"], 5005);
+        assert!(serde_json::to_value(&scenario).is_err());
+        let build = scenario
+            .build
+            .expect("the Java test debug plan carries its pre-launch build");
+        assert_eq!(
+            build,
+            task::BuildTaskDefinition::SelectedJavaTest {
+                node_id: "verified-case".into(),
+                discovery_generation: 3,
+            }
+        );
+        assert!(scenario.tcp_connection.is_none());
+    }
 
     #[cfg(all(unix, feature = "rust-test-actions"))]
     #[gpui::test]
@@ -3468,6 +3661,90 @@ mod tests {
     ) {
         selected_java_case_through_tests_panel(cx, JvmTestBuildTool::Maven, JavaTestOutcome::Pass)
             .await;
+    }
+
+    #[cfg(all(feature = "jvm-test-actions", target_os = "macos"))]
+    #[gpui::test]
+    #[ignore = "requires a disposable offline Linux ARM64 Docker host with cached Maven, Java 6.8.30 and the JVM Remote Server"]
+    async fn selected_maven_junit_uses_docker_host_through_tests_panel(cx: &mut TestAppContext) {
+        super::jvm_workflow::selected_java_case_through_docker_tests_panel(
+            cx,
+            JvmTestBuildTool::Maven,
+            JavaTestOutcome::Pass,
+        )
+        .await;
+    }
+
+    #[cfg(all(feature = "jvm-test-actions", target_os = "macos"))]
+    #[gpui::test]
+    #[ignore = "requires a disposable offline Linux ARM64 Docker host with cached Maven, Java 6.8.30 and the JVM Remote Server"]
+    async fn cancelling_stops_a_selected_junit_over_docker(cx: &mut TestAppContext) {
+        super::jvm_workflow::selected_java_case_through_docker_tests_panel(
+            cx,
+            JvmTestBuildTool::Maven,
+            JavaTestOutcome::CancelJavaProcess,
+        )
+        .await;
+    }
+
+    #[cfg(all(feature = "jvm-test-actions", target_os = "macos"))]
+    #[gpui::test]
+    #[ignore = "requires a disposable offline Linux ARM64 Docker host with cached Maven, Java 6.8.30 and the JVM Remote Server"]
+    async fn disconnecting_stops_a_selected_junit_over_docker(cx: &mut TestAppContext) {
+        super::jvm_workflow::selected_java_case_through_docker_tests_panel(
+            cx,
+            JvmTestBuildTool::Maven,
+            JavaTestOutcome::DisconnectJavaProcess,
+        )
+        .await;
+    }
+
+    #[cfg(all(feature = "jvm-test-actions", target_os = "macos"))]
+    #[gpui::test]
+    #[ignore = "requires a disposable offline Linux ARM64 Docker host with cached Gradle, Java 6.8.30 and the JVM Remote Server"]
+    async fn selected_gradle_junit_uses_docker_host_through_tests_panel(cx: &mut TestAppContext) {
+        super::jvm_workflow::selected_java_case_through_docker_tests_panel(
+            cx,
+            JvmTestBuildTool::Gradle,
+            JavaTestOutcome::Pass,
+        )
+        .await;
+    }
+
+    #[cfg(all(feature = "jvm-test-actions", target_os = "macos"))]
+    #[gpui::test]
+    #[ignore = "requires a disposable offline Linux ARM64 Docker host with cached Gradle, Java 6.8.30 and the JVM Remote Server"]
+    async fn cancelling_stops_a_selected_gradle_junit_over_docker(cx: &mut TestAppContext) {
+        super::jvm_workflow::selected_java_case_through_docker_tests_panel(
+            cx,
+            JvmTestBuildTool::Gradle,
+            JavaTestOutcome::CancelJavaProcess,
+        )
+        .await;
+    }
+
+    #[cfg(all(feature = "jvm-test-actions", target_os = "macos"))]
+    #[gpui::test]
+    #[ignore = "requires a disposable offline Linux ARM64 Docker host with cached Gradle, Java 6.8.30 and the JVM Remote Server"]
+    async fn disconnecting_stops_a_selected_gradle_junit_over_docker(cx: &mut TestAppContext) {
+        super::jvm_workflow::selected_java_case_through_docker_tests_panel(
+            cx,
+            JvmTestBuildTool::Gradle,
+            JavaTestOutcome::DisconnectJavaProcess,
+        )
+        .await;
+    }
+
+    #[cfg(all(feature = "jvm-test-actions", target_os = "macos"))]
+    #[gpui::test]
+    #[ignore = "requires a disposable offline Linux ARM64 Docker host with cached Gradle, Java 6.8.30 and the JVM Remote Server"]
+    async fn rerunning_a_failed_gradle_junit_over_docker(cx: &mut TestAppContext) {
+        super::jvm_workflow::selected_java_case_through_docker_tests_panel(
+            cx,
+            JvmTestBuildTool::Gradle,
+            JavaTestOutcome::FailAndRerun,
+        )
+        .await;
     }
 
     #[cfg(all(feature = "jvm-test-actions", target_os = "macos"))]
@@ -4416,7 +4693,10 @@ mod tests {
             panel.read_with(cx, |panel, _| panel.projection.failed.len()),
             1
         );
-        assert_disabled_controls(cx, &[("Rerun Failed Tests", false)]);
+        assert_disabled_controls(
+            cx,
+            &[("Rerun Failed Tests", false), ("Cancel Test Run", true)],
+        );
         let root_id = tree_id(&provider_id, &StructuredNodeId("web-root".into()));
         let mut previous_status_id = None;
         for (index, (phase, diagnostic, label)) in [
@@ -4504,6 +4784,13 @@ mod tests {
                     panel.selected().expect("unknown child selection").node_id.0,
                     "renders-home"
                 );
+                let cancellation = panel.cancelable_run(cx);
+                assert_eq!(
+                    cancellation
+                        .as_ref()
+                        .and_then(|selection| selection.run_id.as_ref()),
+                    (!phase.is_terminal()).then_some(&run_id),
+                );
                 cx.notify();
             });
             cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -4569,7 +4856,7 @@ mod tests {
                 &[
                     ("Run Selected Tests", false),
                     ("Debug Selected Test", false),
-                    ("Cancel Test Run", false),
+                    ("Cancel Test Run", phase.is_terminal()),
                     ("Rerun Failed Tests", true),
                     ("Show Task Terminal", false),
                 ],
@@ -4598,6 +4885,10 @@ mod tests {
             (
                 Box::new(RerunFailedTests) as Box<dyn gpui::Action>,
                 "No failed tests are available to rerun",
+            ),
+            (
+                Box::new(CancelTestRun) as Box<dyn gpui::Action>,
+                "No structured test run is active",
             ),
         ] {
             cx.update(|window, cx| window.dispatch_action(action, cx));

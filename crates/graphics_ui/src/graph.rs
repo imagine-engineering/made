@@ -1,17 +1,1418 @@
 use editor::Editor;
 use gpui::{
-    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, Render,
-    Subscription, Window, actions,
+    App, AppContext as _, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, Modifiers,
+    MouseButton, Pixels, Point, Render, Role, ScrollHandle, Stateful, Subscription, Window,
+    actions, point, rgb,
 };
-use ui::{ContextMenu, DropdownMenu, TintColor, prelude::*};
-use workspace::{Workspace, item::Item};
+use graphics_core::evaluate::UnaryNumericOperation;
+use graphics_core::formats::gdd::{
+    GddGraphGeometry, GddGraphInputPort, GddGraphNetwork, GddGraphNode, GddGraphPortSource,
+    GddLayerGrouping, GddLayerOpacityKind, GddLayerOrder, GddResolvedNumericPorts,
+    GddRootLayerChange, ImportOrExport,
+};
+use graphite_core_types::BlendMode;
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+    sync::Arc,
+};
+use ui::{ContextMenu, DropdownMenu, GraphWireStroke, TintColor, graph_wire_layer, prelude::*};
+use workspace::{
+    Workspace,
+    item::{Item, ItemEvent, SaveOptions},
+};
 
-use crate::session::{AddMode, GraphicsSession};
+use crate::layers::{SavedLayerAction, SavedLayerPlacement, SavedLayerRow};
+use crate::session::{
+    AddMode, ArtboardHistoryDirection, DivideMode, GraphicsSession, UnaryNumericMode,
+};
+
+pub(crate) fn render_saved_graph_ports(
+    network: &GddGraphNetwork,
+    parent: Option<&GddGraphNetwork>,
+    selected: Option<&GddGraphNode>,
+    nodes: &[GddGraphNode],
+    resolved: Option<&GddResolvedNumericPorts>,
+) -> impl IntoElement {
+    let rows = |ports: &[GddGraphInputPort],
+                kind: &'static str,
+                scope: Option<&GddGraphNetwork>,
+                resolved: Option<&GddResolvedNumericPorts>| {
+        ports
+            .iter()
+            .map(|port| {
+                let number = port.index + 1;
+                let mut text = format!("{kind} {number}");
+                if let Some(name) = &port.name {
+                    text.push_str(&format!(" · {name}"));
+                }
+                if let Some(ty) = resolved.and_then(|types| types.inputs.get(port.index)) {
+                    text.push_str(&format!(" · {} (compiled)", ty.nested_type()));
+                } else if let Some(ty) = &port.stored_type {
+                    text.push_str(&format!(" · {ty}"));
+                }
+                if !port.exposed {
+                    text.push_str(" · Hidden");
+                }
+                let source = match &port.source {
+                    Some(GddGraphPortSource::Node {
+                        storage_id,
+                        output_index,
+                    }) => nodes
+                        .iter()
+                        .find(|node| node.storage_id() == *storage_id)
+                        .map(|node| {
+                            let output = node
+                                .output_name(*output_index)
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| {
+                                    format!("Output {}", output_index.saturating_add(1))
+                                });
+                            format!("{} · {output}", node.label())
+                        }),
+                    Some(GddGraphPortSource::Import(index)) => Some(
+                        scope
+                            .and_then(|scope| scope.import_name(*index))
+                            .map_or_else(
+                                || format!("Import {}", index.saturating_add(1)),
+                                |name| format!("Import {} · {name}", index.saturating_add(1)),
+                            ),
+                    ),
+                    Some(GddGraphPortSource::UnavailableNode {
+                        local_id,
+                        output_index,
+                    }) => Some(format!(
+                        "Unavailable node [{}] · Output {}",
+                        local_id.0,
+                        output_index.saturating_add(1)
+                    )),
+                    None => None,
+                };
+                if let Some(source) = source {
+                    text.push_str(&format!(" ← {source}"));
+                }
+                div()
+                    .debug_selector(move || format!("GRAPHITE-GDD-SAVED-{kind}-{number}"))
+                    .child(Label::new(text))
+            })
+            .collect::<Vec<_>>()
+    };
+    v_flex()
+        .gap_1()
+        .debug_selector(|| "GRAPHITE-GDD-SAVED-PORTS".into())
+        .child(Label::new(network.name.clone()))
+        .children(rows(network.imports(), "Import", parent, None))
+        .children(rows(network.exports(), "Export", Some(network), None))
+        .when_some(selected, |panel, node| {
+            panel
+                .child(Label::new(node.label().to_owned()))
+                .children(rows(node.input_ports(), "Input", Some(network), resolved))
+                .when_some(resolved, |panel, types| {
+                    panel.child(
+                        div()
+                            .debug_selector(|| "GRAPHITE-GDD-RESOLVED-OUTPUT".into())
+                            .child(Label::new(format!(
+                                "Output 1 · {} (compiled)",
+                                types.output.nested_type()
+                            ))),
+                    )
+                })
+                .when_some(node.unavailable_proto(), |panel, identifier| {
+                    panel.child(
+                        div()
+                            .debug_selector(|| "GRAPHITE-GDD-SAVED-UNKNOWN-NODE".into())
+                            .child(
+                                Label::new(format!("Unregistered node · {identifier}"))
+                                    .color(Color::Warning),
+                            ),
+                    )
+                })
+        })
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum SavedGraphAction {
+    SelectNode {
+        index: usize,
+        extend: bool,
+    },
+    MoveNode {
+        index: usize,
+        position: [i32; 2],
+    },
+    BoxSelection {
+        bounds: [[f64; 2]; 2],
+        modifiers: Modifiers,
+    },
+    SelectLayer {
+        index: usize,
+        extend: bool,
+        range: bool,
+    },
+    SelectAllLayers,
+    DeselectLayers,
+    SelectParentLayers,
+    CopyLayers,
+    CutLayers,
+    PasteLayers,
+    DuplicateLayers,
+    DeleteLayers,
+    ToggleLayerExpansion {
+        index: usize,
+        recursive: bool,
+    },
+    EditLayer {
+        index: usize,
+        change: GddRootLayerChange,
+    },
+    ReorderLayers(GddLayerOrder),
+    GroupLayers(GddLayerGrouping),
+    ConvertToInfiniteCanvas,
+    WrapContentInArtboard {
+        place_at_origin: bool,
+    },
+    ExpandLayerStrokes,
+    ApplyLayerOpacity(GddLayerOpacityKind),
+    ToggleLayerClipping(usize),
+    ToggleLayerRepresentation,
+    ToggleSource(SavedGraphConnectionSource),
+    ConnectExport(usize),
+    DisconnectInput(usize),
+    CancelConnection,
+    CopySelection,
+    CutSelection,
+    PasteNodes,
+}
+
+pub(crate) type SavedGraphDragStart = Rc<Cell<Option<(usize, Point<Pixels>)>>>;
+pub(crate) type SavedGraphBoxSelection = Rc<Cell<Option<SavedGraphBox>>>;
+
+#[derive(Clone, Copy)]
+pub(crate) struct SavedGraphBox {
+    start: Point<Pixels>,
+    end: Point<Pixels>,
+}
+
+impl SavedGraphBox {
+    fn moved(self) -> bool {
+        let difference = self.end - self.start;
+        f32::from(difference.x).hypot(f32::from(difference.y)) > 2.
+    }
+}
+
+struct SavedGraphNodeDrag {
+    canvas: FocusHandle,
+    revision: Arc<()>,
+    index: usize,
+    position: [i32; 2],
+    scale: f64,
+    start: SavedGraphDragStart,
+    selection: Arc<BTreeSet<usize>>,
+}
+
+impl SavedGraphNodeDrag {
+    fn destination(&self, pointer: Point<Pixels>) -> Option<[i32; 2]> {
+        let (index, initial_pointer) = self.start.take()?;
+        if index != self.index {
+            return None;
+        }
+        let difference = pointer - initial_pointer;
+        let grid_scale = self.scale * f64::from(graphite_editor::consts::GRID_SIZE);
+        let offset = [difference.x, difference.y]
+            .map(|pixels| (f64::from(f32::from(pixels)) / grid_scale).round());
+        if offset.iter().any(|&value| {
+            !value.is_finite() || value < f64::from(i32::MIN) || value > f64::from(i32::MAX)
+        }) {
+            return None;
+        }
+        let [horizontal, vertical] = offset.map(|value| value as i32);
+        let position = [
+            self.position[0].checked_add(horizontal)?,
+            self.position[1].checked_add(vertical)?,
+        ];
+        (position != self.position).then_some(position)
+    }
+}
+
+struct SavedGraphDragPreview {
+    name: SharedString,
+    width: Pixels,
+    height: Pixels,
+}
+
+impl Render for SavedGraphDragPreview {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = cx.theme().colors();
+        div()
+            .w(self.width)
+            .h(self.height)
+            .rounded_sm()
+            .border_1()
+            .border_color(colors.text_accent)
+            .bg(colors.surface_background)
+            .child(Label::new(self.name.clone()).size(LabelSize::XSmall))
+    }
+}
+
+impl SavedGraphAction {
+    fn with_selection_modifiers(self, modifiers: Modifiers) -> Self {
+        match self {
+            Self::SelectNode { index, .. } => Self::SelectNode {
+                index,
+                extend: modifiers.shift || modifiers.secondary(),
+            },
+            _ => self,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SavedGraphConnectionSource {
+    Import(usize),
+    NodeOutput(usize),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum SavedGraphMenuTarget {
+    NodeInput(usize),
+    Boundary(ImportOrExport),
+    Background([i32; 2]),
+    LayerParents(SavedLayerPlacement),
+    LayerBlendMode,
+}
+
+pub(crate) struct SavedGraphView<'a> {
+    pub network: &'a GddGraphNetwork,
+    pub viewport: &'a ScrollHandle,
+    pub focus: &'a FocusHandle,
+    pub layer_focus: &'a FocusHandle,
+    pub layer_opacity: Option<&'a [Entity<Editor>; 2]>,
+    pub layer_blend_mode: Option<BlendMode>,
+    pub selected: Option<usize>,
+    pub selection: &'a BTreeSet<usize>,
+    pub collapsed_layers: &'a BTreeSet<usize>,
+    pub pending_source: Option<SavedGraphConnectionSource>,
+    pub can_start_connection: bool,
+    pub working: bool,
+    pub overlay_size: Option<gpui::Size<Pixels>>,
+    pub revision: &'a Arc<()>,
+    pub drag_start: Option<&'a SavedGraphDragStart>,
+    pub box_selection: &'a SavedGraphBoxSelection,
+}
+
+pub(crate) fn render_saved_graph(
+    geometry: &GddGraphGeometry,
+    nodes: &[GddGraphNode],
+    view: SavedGraphView<'_>,
+    window: &Window,
+    cx: &App,
+    dispatch: impl Fn(SavedGraphAction, &mut Window, &mut App) + Clone + 'static,
+    context_menu: impl Fn(SavedGraphMenuTarget, &mut Window, &mut App) -> Option<Entity<ContextMenu>>
+    + Clone
+    + 'static,
+) -> impl IntoElement {
+    let viewport_width: f32 = window.viewport_size().width.into();
+    let (width, height) = view.overlay_size.map_or_else(
+        || (f64::from((viewport_width - 96.).clamp(200., 800.)), 256.),
+        |size| {
+            let width: f32 = size.width.into();
+            let height: f32 = size.height.into();
+            (f64::from(width), f64::from(height))
+        },
+    );
+    let padding = 24_f64.min(width.min(height) / 4.);
+    let mut points = geometry
+        .nodes
+        .iter()
+        .flat_map(|node| node.bounds)
+        .chain(geometry.boundary_ports.iter().map(|(_, point)| *point));
+    let first = points.next().unwrap_or([0., 0.]);
+    let (min, max) = points.fold((first, first), |(min, max), [x, y]| {
+        (
+            [min[0].min(x), min[1].min(y)],
+            [max[0].max(x), max[1].max(y)],
+        )
+    });
+    let scale = ((width - 2. * padding) / (max[0] - min[0]).max(1.))
+        .min((height - 2. * padding) / (max[1] - min[1]).max(1.))
+        .min(1.);
+    let project = |[x, y]: [f64; 2]| {
+        point(
+            px(((x - min[0]) * scale + padding) as f32),
+            px(((y - min[1]) * scale + padding) as f32),
+        )
+    };
+    let unproject = move |local: Point<Pixels>| {
+        [
+            (f64::from(f32::from(local.x)) - padding) / scale + min[0],
+            (f64::from(f32::from(local.y)) - padding) / scale + min[1],
+        ]
+    };
+    let measured_width = view.viewport.bounds().size.width;
+    let viewport_width = if measured_width > px(0.) {
+        measured_width.min(px(width as f32))
+    } else {
+        px(width as f32)
+    };
+    let scroll = -view
+        .viewport
+        .offset()
+        .x
+        .clamp(-view.viewport.max_offset().x, px(0.));
+    let [left, _] = unproject(point(scroll, px(0.)));
+    let [right, _] = unproject(point(scroll + viewport_width, px(0.)));
+    // The pinned margin keeps connectors hit-testable while their node leaves the viewport.
+    let intersects_viewport = |start: f64, end: f64| {
+        let margin = 24.;
+        start.min(end) - margin <= right && start.max(end) + margin >= left
+    };
+    let visible_nodes = geometry
+        .nodes
+        .iter()
+        .filter(|node| intersects_viewport(node.bounds[0][0], node.bounds[1][0]))
+        .collect::<Vec<_>>();
+    let visible_boundary_ports = geometry
+        .boundary_ports
+        .iter()
+        .filter(|(_, position)| intersects_viewport(position[0], position[0]));
+    let nodes_by_id = nodes
+        .iter()
+        .enumerate()
+        .map(|(index, node)| (node.storage_id(), (index, node)))
+        .collect::<BTreeMap<_, _>>();
+    let layers_by_id = geometry
+        .root_layers
+        .as_ref()
+        .ok()
+        .into_iter()
+        .flatten()
+        .map(|layer| (layer.storage_id, layer))
+        .collect::<BTreeMap<_, _>>();
+    let can_connect_export = view.can_start_connection
+        && view.pending_source.is_none()
+        && view
+            .selected
+            .and_then(|index| nodes.get(index))
+            .is_some_and(|node| view.network.can_connect_export_from(node));
+    let colors = cx.theme().colors();
+    let graph_focus = view.focus.clone();
+    let dispatch_clipboard = dispatch.clone();
+    let movement = view
+        .drag_start
+        .filter(|_| view.can_start_connection && view.pending_source.is_none());
+    let selection = Arc::new(view.selection.clone());
+    let selection_movable = selection.iter().all(|&index| {
+        nodes
+            .get(index)
+            .and_then(GddGraphNode::grid_position)
+            .is_some()
+    });
+    let origin = Rc::new(Cell::new(None));
+    let canvas_origin = origin.clone();
+    let canvas_viewport = view.viewport.clone();
+    let node_bounds = geometry
+        .nodes
+        .iter()
+        .map(|node| node.bounds)
+        .collect::<Vec<_>>();
+    let ports = geometry
+        .boundary_ports
+        .iter()
+        .map(|(_, position)| *position)
+        .chain(geometry.nodes.iter().flat_map(|node| {
+            [node.primary_input, node.primary_output]
+                .into_iter()
+                .flatten()
+        }))
+        .collect::<Vec<_>>();
+    let occupied = Rc::new(move |source: [f64; 2]| {
+        let socket_radius = 9. / scale;
+        node_bounds.iter().any(|[top_left, bottom_right]| {
+            (top_left[0]..=bottom_right[0]).contains(&source[0])
+                && (top_left[1]..=bottom_right[1]).contains(&source[1])
+        }) || ports.iter().any(|port| {
+            (source[0] - port[0]).abs() <= socket_radius
+                && (source[1] - port[1]).abs() <= socket_radius
+        })
+    });
+    let start_box = view.box_selection.clone();
+    let move_box = view.box_selection.clone();
+    let finish_box = view.box_selection.clone();
+    let cancel_outside_box = view.box_selection.clone();
+    let cancel_key_box = view.box_selection.clone();
+    let start_origin = origin.clone();
+    let move_origin = origin.clone();
+    let finish_origin = origin.clone();
+    let start_occupied = occupied.clone();
+    let dispatch_box = dispatch.clone();
+    let can_start_box = view.pending_source.is_none();
+    let active_box = view.box_selection.get();
+    let selected_geometry: Vec<_> = geometry
+        .nodes
+        .iter()
+        .filter(|node| {
+            nodes_by_id
+                .get(&node.storage_id)
+                .is_some_and(|&(index, _)| {
+                    view.selected == Some(index) || view.selection.contains(&index)
+                })
+        })
+        .collect();
+    let can_toggle_representation = view.working
+        && view.can_start_connection
+        && view.pending_source.is_none()
+        && !selected_geometry.is_empty()
+        && selected_geometry
+            .iter()
+            .all(|node| node.can_toggle_layer_representation);
+    let representation_label = if selected_geometry.iter().all(|node| node.is_layer) {
+        "Show as Node"
+    } else if selected_geometry.iter().all(|node| !node.is_layer) {
+        "Show as Layer"
+    } else {
+        "Toggle Layer / Node"
+    };
+    let graph_toggle_representation = dispatch.clone();
+    let button_toggle_representation = dispatch.clone();
+    let graph = div()
+        .id("graphite-saved-graph")
+        .track_focus(view.focus)
+        .key_context(if active_box.is_some() {
+            "GraphiteSavedGraph GraphiteBoxSelection"
+        } else {
+            "GraphiteSavedGraph"
+        })
+        .debug_selector(|| "GRAPHITE-GDD-SAVED-GRAPH".into())
+        .relative()
+        .overflow_hidden()
+        .when(view.overlay_size.is_none(), |graph| {
+            graph
+                .border_1()
+                .border_color(colors.border)
+                .bg(colors.editor_background)
+        })
+        .w(px(width as f32))
+        .flex_none()
+        .h(px(height as f32))
+        .on_action(move |_: &ToggleSavedLayerRepresentation, window, cx| {
+            if can_toggle_representation {
+                graph_toggle_representation(
+                    SavedGraphAction::ToggleLayerRepresentation,
+                    window,
+                    cx,
+                );
+            } else {
+                cx.propagate();
+            }
+        })
+        .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+            graph_focus.focus(window, cx);
+            if can_start_box && let Some(origin) = start_origin.get() {
+                let start = event.position - origin;
+                start_box.set(
+                    (!start_occupied(unproject(start)))
+                        .then_some(SavedGraphBox { start, end: start }),
+                );
+                if start_box.get().is_some() {
+                    window.refresh();
+                }
+            }
+        })
+        .on_mouse_move(move |event, window, _| {
+            if event.dragging()
+                && let Some(mut draft) = move_box.get()
+                && let Some(origin) = move_origin.get()
+            {
+                draft.end = event.position - origin;
+                move_box.set(Some(draft));
+                window.refresh();
+            }
+        })
+        .on_mouse_up(MouseButton::Left, move |event, window, cx| {
+            if let Some(mut draft) = finish_box.take()
+                && let Some(origin) = finish_origin.get()
+            {
+                draft.end = event.position - origin;
+                window.refresh();
+                if draft.moved() {
+                    cx.stop_propagation();
+                    dispatch_box(
+                        SavedGraphAction::BoxSelection {
+                            bounds: [draft.start, draft.end].map(unproject),
+                            modifiers: event.modifiers,
+                        },
+                        window,
+                        cx,
+                    );
+                }
+            }
+        })
+        .on_mouse_up_out(MouseButton::Left, move |_, window, _| {
+            if cancel_outside_box.take().is_some() {
+                window.refresh();
+            }
+        })
+        .when(movement.is_some(), |graph| {
+            let canvas = view.focus.clone();
+            let revision = view.revision.clone();
+            let dispatch = dispatch.clone();
+            let selection = selection.clone();
+            graph.on_drop(move |drag: &SavedGraphNodeDrag, window, cx| {
+                if drag.canvas == canvas
+                    && Arc::ptr_eq(&drag.revision, &revision)
+                    && drag.selection == selection
+                    && let Some(position) = drag.destination(window.mouse_position())
+                {
+                    dispatch(
+                        SavedGraphAction::MoveNode {
+                            index: drag.index,
+                            position,
+                        },
+                        window,
+                        cx,
+                    );
+                }
+            })
+        })
+        .on_action(move |_: &CancelSavedGraphBox, window, cx| {
+            if cancel_key_box.take().is_some() {
+                window.refresh();
+            } else {
+                cx.propagate();
+            }
+        })
+        .on_key_down(move |event, window, cx| {
+            let modifiers = event.keystroke.modifiers;
+            if !modifiers.secondary() || modifiers.shift || modifiers.alt {
+                return;
+            }
+            let action = match event.keystroke.key.as_str() {
+                "c" => SavedGraphAction::CopySelection,
+                "x" => SavedGraphAction::CutSelection,
+                "v" => SavedGraphAction::PasteNodes,
+                _ => return,
+            };
+            cx.stop_propagation();
+            if !event.is_held {
+                dispatch_clipboard(action, window, cx);
+            }
+        })
+        .child(
+            gpui::canvas(
+                move |bounds, window, _| {
+                    canvas_origin.set(Some(bounds.origin));
+                    if canvas_viewport.bounds().size.width != measured_width {
+                        window.request_animation_frame();
+                    }
+                },
+                |_, (), _, _| {},
+            )
+            .absolute()
+            .size_full(),
+        )
+        .when(
+            view.can_start_connection && view.pending_source.is_none(),
+            |graph| {
+                let position = Rc::new(Cell::new(None));
+                let clicked_position = position.clone();
+                let menu_handle = ui::RightClickMenuHandle::default();
+                let open_menu = menu_handle.clone();
+                let menu = context_menu.clone();
+                graph
+                    .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                        let Some(origin) = origin.get() else {
+                            return;
+                        };
+                        let source = unproject(event.position - origin);
+                        if source.iter().any(|&coordinate| {
+                            !coordinate.is_finite()
+                                || coordinate < f64::from(i32::MIN)
+                                || coordinate > f64::from(i32::MAX)
+                        }) || occupied(source)
+                        {
+                            return;
+                        }
+                        let grid = graphite_editor::consts::GRID_SIZE as i32;
+                        clicked_position
+                            .set(Some(source.map(|coordinate| coordinate as i32 / grid)));
+                        if open_menu.show_at(event.position, window, cx) {
+                            cx.stop_propagation();
+                            window.prevent_default();
+                        }
+                    })
+                    .child(
+                        // The canvas supplies the hit target so the menu cannot intercept port clicks.
+                        div().absolute().size(px(0.)).child(
+                            ui::right_click_menu("graphite-saved-graph-background-menu")
+                                .with_handle(menu_handle)
+                                .maybe_menu(move |window, cx| {
+                                    menu(
+                                        SavedGraphMenuTarget::Background(position.get()?),
+                                        window,
+                                        cx,
+                                    )
+                                }),
+                        ),
+                    )
+            },
+        )
+        .child(graph_wire_layer(
+            geometry
+                .wires
+                .iter()
+                .filter(|wire| intersects_viewport(wire[0][0], wire[1][0]))
+                .map(|wire| GraphWireStroke {
+                    points: wire.iter().copied().map(project).collect(),
+                    width: px(2.),
+                    color: rgb(0x77a7ff),
+                })
+                .collect(),
+        ))
+        .children(visible_boundary_ports.map(|(port, position)| {
+            let position = project(*position);
+            let (label, element_id, index) = match port {
+                ImportOrExport::Import(index) => ("Import", "graphite-saved-graph-import", index),
+                ImportOrExport::Export(index) => ("Export", "graphite-saved-graph-export", index),
+            };
+            let number = index.saturating_add(1);
+            let text = format!("{label} {number}");
+            let active = matches!(port, ImportOrExport::Import(_))
+                && view.pending_source == Some(SavedGraphConnectionSource::Import(*index));
+            let socket = div()
+                .id((element_id, *index))
+                .debug_selector(move || format!("GRAPHITE-GDD-GRAPH-{label}-{number}"))
+                .child(div().size(px(6.)).rounded_full().bg(if active {
+                    colors.text_accent
+                } else {
+                    colors.text_muted
+                }))
+                .child(Label::new(text.clone()).size(LabelSize::XSmall));
+            let socket = match port {
+                ImportOrExport::Import(index)
+                    if view.can_start_connection
+                        && view.network.can_start_numeric_import(*index) =>
+                {
+                    let accessible = match view.network.import_name(*index) {
+                        Some(name) => format!("Connect from {text} · {name}"),
+                        None => format!("Connect from {text}"),
+                    };
+                    saved_graph_button(
+                        socket,
+                        accessible,
+                        SavedGraphAction::ToggleSource(SavedGraphConnectionSource::Import(*index)),
+                        dispatch.clone(),
+                    )
+                }
+                ImportOrExport::Export(index)
+                    if can_connect_export && view.network.empty_exports().contains(index) =>
+                {
+                    let accessible = match view.network.export_name(*index) {
+                        Some(name) => format!("Connect selected node to {text} · {name}"),
+                        None => format!("Connect selected node to {text}"),
+                    };
+                    saved_graph_button(
+                        socket,
+                        accessible,
+                        SavedGraphAction::ConnectExport(*index),
+                        dispatch.clone(),
+                    )
+                }
+                _ => socket,
+            };
+            let position = div()
+                .absolute()
+                .left(position.x - px(3.))
+                .top(position.y - px(3.));
+            if view.can_start_connection
+                && view.pending_source.is_none()
+                && view.network.can_extend_ports_in_copy()
+            {
+                let target = SavedGraphMenuTarget::Boundary(*port);
+                let menu = context_menu.clone();
+                position.child(
+                    ui::right_click_menu((
+                        SharedString::from(format!("graphite-saved-graph-{label}-menu")),
+                        *index,
+                    ))
+                    .trigger(move |_, _, _| socket)
+                    .maybe_menu(move |window, cx| menu(target, window, cx)),
+                )
+            } else {
+                position.child(socket)
+            }
+        }))
+        .children(visible_nodes.iter().copied().filter_map(|geometry| {
+            let &(index, node) = nodes_by_id.get(&geometry.storage_id)?;
+            let hidden = layers_by_id
+                .get(&geometry.storage_id)
+                .is_some_and(|layer| !layer.visible);
+            let [top_left, bottom_right] = geometry.bounds.map(project);
+            let button = saved_graph_button(
+                div()
+                    .id(("graphite-saved-graph-node", index))
+                    .debug_selector(move || format!("GRAPHITE-GDD-GRAPH-NODE-{index}"))
+                    .absolute()
+                    .left(top_left.x)
+                    .top(top_left.y)
+                    .w(bottom_right.x - top_left.x)
+                    .h(bottom_right.y - top_left.y)
+                    .overflow_hidden()
+                    .border_1()
+                    .rounded_sm()
+                    .border_color(
+                        if view.selected == Some(index) || view.selection.contains(&index) {
+                            colors.text_accent
+                        } else {
+                            colors.border
+                        },
+                    )
+                    .bg(if hidden {
+                        colors.surface_background.opacity(0.5)
+                    } else {
+                        colors.surface_background
+                    })
+                    .child(
+                        Label::new(node.display_name().to_owned())
+                            .size(LabelSize::XSmall)
+                            .color(if hidden { Color::Muted } else { Color::Default }),
+                    ),
+                node.label().to_owned(),
+                SavedGraphAction::SelectNode {
+                    index,
+                    extend: false,
+                },
+                dispatch.clone(),
+            );
+            let group_member = selection.len() > 1 && selection.contains(&index);
+            let movement = movement.filter(|_| !group_member || selection_movable);
+            Some(button.when_some(
+                movement.zip(node.grid_position()),
+                |button, (start, position)| {
+                    let pointer_start = start.clone();
+                    let name = if group_member {
+                        SharedString::from(format!("{} nodes", selection.len()))
+                    } else {
+                        SharedString::from(node.display_name())
+                    };
+                    let width = bottom_right.x - top_left.x;
+                    let height = bottom_right.y - top_left.y;
+                    button
+                        .on_mouse_down(MouseButton::Left, move |event, _, _| {
+                            let modifiers = event.modifiers;
+                            pointer_start
+                                .set((!modifiers.modified()).then_some((index, event.position)));
+                        })
+                        .on_drag(
+                            SavedGraphNodeDrag {
+                                canvas: view.focus.clone(),
+                                revision: view.revision.clone(),
+                                index,
+                                position,
+                                scale,
+                                start: start.clone(),
+                                selection: selection.clone(),
+                            },
+                            move |_, _, _, cx| {
+                                cx.new(|_| SavedGraphDragPreview {
+                                    name: name.clone(),
+                                    width,
+                                    height,
+                                })
+                            },
+                        )
+                },
+            ))
+        }))
+        .children(visible_nodes.iter().copied().filter_map(|geometry| {
+            let &(index, node) = nodes_by_id.get(&geometry.storage_id)?;
+            let position = project(geometry.primary_output?);
+            if !view.can_start_connection || !node.can_start_numeric_output() {
+                return None;
+            }
+            let source = SavedGraphConnectionSource::NodeOutput(index);
+            Some(saved_graph_button(
+                saved_graph_node_socket("output", index, view.pending_source == Some(source), cx)
+                    .absolute()
+                    .left(position.x - px(6.))
+                    .top(position.y - px(6.)),
+                format!("Connect output from {}", node.label()),
+                SavedGraphAction::ToggleSource(source),
+                dispatch.clone(),
+            ))
+        }))
+        .children(visible_nodes.iter().copied().filter_map(|geometry| {
+            let &(index, node) = nodes_by_id.get(&geometry.storage_id)?;
+            let position = project(geometry.primary_input?);
+            if !view.can_start_connection
+                || view.pending_source.is_some()
+                || !node.has_numeric_connection()
+            {
+                return None;
+            }
+            let socket = saved_graph_button(
+                saved_graph_node_socket("input", index, false, cx),
+                format!("Disconnect saved input on {}", node.label()),
+                SavedGraphAction::DisconnectInput(index),
+                dispatch.clone(),
+            );
+            let menu = context_menu.clone();
+            Some(
+                div()
+                    .absolute()
+                    .left(position.x - px(6.))
+                    .top(position.y - px(6.))
+                    .child(
+                        ui::right_click_menu(("graphite-saved-graph-input-menu", index))
+                            .trigger(move |_, _, _| socket)
+                            .maybe_menu(move |window, cx| {
+                                menu(SavedGraphMenuTarget::NodeInput(index), window, cx)
+                            }),
+                    ),
+            )
+        }))
+        .when_some(active_box.filter(|draft| draft.moved()), |graph, draft| {
+            let left = draft.start.x.min(draft.end.x);
+            let top = draft.start.y.min(draft.end.y);
+            graph.child(
+                div()
+                    .debug_selector(|| "GRAPHITE-GDD-BOX-SELECTION".into())
+                    .absolute()
+                    .left(left)
+                    .top(top)
+                    .w(draft.start.x.max(draft.end.x) - left)
+                    .h(draft.start.y.max(draft.end.y) - top)
+                    .border_1()
+                    .border_color(colors.text_accent)
+                    .bg(colors.text_accent.opacity(0.15)),
+            )
+        });
+    let root_layers = match (&geometry.root_layers, view.overlay_size) {
+        (_, Some(_)) => None,
+        (_, None) if view.network.parent.is_some() => None,
+        (Ok(layers), None) => {
+            let mut collapsed_depth = None;
+            let layers_focus = view.layer_focus.clone();
+            let can_select = view.pending_source.is_none();
+            let can_select_parent = can_select
+                && layers.iter().any(|layer| {
+                    nodes_by_id
+                        .get(&layer.storage_id)
+                        .is_some_and(|&(index, _)| {
+                            view.selected == Some(index) || view.selection.contains(&index)
+                        })
+                });
+            let select_all = dispatch.clone();
+            let deselect = dispatch.clone();
+            let select_parent = dispatch.clone();
+            let keyboard_select = dispatch.clone();
+            let keyboard_deselect = dispatch.clone();
+            let keyboard_parent = dispatch.clone();
+            let copy_layers = dispatch.clone();
+            let keyboard_copy = dispatch.clone();
+            let keyboard_cut = dispatch.clone();
+            let keyboard_paste = dispatch.clone();
+            let layer_toggle_representation = dispatch.clone();
+            let duplicate_layers = dispatch.clone();
+            let keyboard_duplicate = dispatch.clone();
+            let delete_layers = dispatch.clone();
+            let keyboard_delete = dispatch.clone();
+            let reorder_layers = dispatch.clone();
+            let group_layers = dispatch.clone();
+            let expand_layer_strokes = dispatch.clone();
+            let keyboard_blend = dispatch.clone();
+            let keyboard_morph = dispatch.clone();
+            let editing = view.working && view.can_start_connection && can_select;
+            let can_wrap = editing && !layers.iter().any(|layer| layer.is_artboard);
+            let selected = layers.iter().any(|layer| {
+                nodes_by_id
+                    .get(&layer.storage_id)
+                    .is_some_and(|&(index, _)| {
+                        view.selected == Some(index) || view.selection.contains(&index)
+                    })
+            });
+            let copying = can_select && view.can_start_connection && selected;
+            let placement_enabled = editing
+                && selected
+                && !layers.iter().any(|layer| {
+                    layer.effectively_locked
+                        && nodes_by_id
+                            .get(&layer.storage_id)
+                            .is_some_and(|&(index, _)| {
+                                view.selected == Some(index) || view.selection.contains(&index)
+                            })
+                });
+            Some(
+                v_flex()
+                    .gap_1()
+                    .id("graphite-saved-layers")
+                    .track_focus(view.layer_focus)
+                    .key_context("GraphiteSavedLayers")
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        layers_focus.focus(window, cx)
+                    })
+                    .on_action(move |_: &SelectAllSavedLayers, window, cx| {
+                        if can_select {
+                            keyboard_select(SavedGraphAction::SelectAllLayers, window, cx);
+                        } else {
+                            cx.propagate();
+                        }
+                    })
+                    .on_action(move |_: &DeselectSavedLayers, window, cx| {
+                        if can_select {
+                            keyboard_deselect(SavedGraphAction::DeselectLayers, window, cx);
+                        } else {
+                            cx.propagate();
+                        }
+                    })
+                    .on_action(move |_: &SelectParentSavedLayers, window, cx| {
+                        if can_select {
+                            keyboard_parent(SavedGraphAction::SelectParentLayers, window, cx);
+                        } else {
+                            cx.propagate();
+                        }
+                    })
+                    .on_action(move |_: &DeleteSavedLayers, window, cx| {
+                        if editing && selected {
+                            keyboard_delete(SavedGraphAction::DeleteLayers, window, cx);
+                        } else {
+                            cx.propagate();
+                        }
+                    })
+                    .on_action(move |_: &CopySavedLayers, window, cx| {
+                        if copying {
+                            keyboard_copy(SavedGraphAction::CopyLayers, window, cx);
+                        } else {
+                            cx.propagate();
+                        }
+                    })
+                    .on_action(move |_: &CutSavedLayers, window, cx| {
+                        if editing && selected {
+                            keyboard_cut(SavedGraphAction::CutLayers, window, cx);
+                        } else {
+                            cx.propagate();
+                        }
+                    })
+                    .on_action(move |_: &PasteSavedLayers, window, cx| {
+                        if editing {
+                            keyboard_paste(SavedGraphAction::PasteLayers, window, cx);
+                        } else {
+                            cx.propagate();
+                        }
+                    })
+                    .on_action(move |_: &DuplicateSavedLayers, window, cx| {
+                        if editing && selected {
+                            keyboard_duplicate(SavedGraphAction::DuplicateLayers, window, cx);
+                        } else {
+                            cx.propagate();
+                        }
+                    })
+                    .on_action(move |_: &BlendSavedLayers, window, cx| {
+                        if editing && selected {
+                            keyboard_blend(
+                                SavedGraphAction::GroupLayers(GddLayerGrouping::Blend),
+                                window,
+                                cx,
+                            );
+                        } else {
+                            cx.propagate();
+                        }
+                    })
+                    .on_action(move |_: &MorphSavedLayers, window, cx| {
+                        if editing && selected {
+                            keyboard_morph(
+                                SavedGraphAction::GroupLayers(GddLayerGrouping::Morph),
+                                window,
+                                cx,
+                            );
+                        } else {
+                            cx.propagate();
+                        }
+                    })
+                    .on_action(move |_: &ToggleSavedLayerRepresentation, window, cx| {
+                        if can_toggle_representation {
+                            layer_toggle_representation(
+                                SavedGraphAction::ToggleLayerRepresentation,
+                                window,
+                                cx,
+                            );
+                        } else {
+                            cx.propagate();
+                        }
+                    })
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(Label::new("Layers"))
+                            .child(
+                                Button::new("graphite-saved-layers-select-all", "Select All")
+                                    .disabled(!can_select)
+                                    .on_click(move |_, window, cx| {
+                                        select_all(SavedGraphAction::SelectAllLayers, window, cx)
+                                    }),
+                            )
+                            .child(
+                                Button::new("graphite-saved-layers-deselect", "Deselect")
+                                    .disabled(!can_select)
+                                    .on_click(move |_, window, cx| {
+                                        deselect(SavedGraphAction::DeselectLayers, window, cx)
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .debug_selector(|| "GRAPHITE-GDD-SELECT-LAYER-PARENT".into())
+                                    .child(
+                                        Button::new("graphite-saved-layer-parent", "Select Parent")
+                                            .disabled(!can_select_parent)
+                                            .on_click(move |_, window, cx| {
+                                                select_parent(
+                                                    SavedGraphAction::SelectParentLayers,
+                                                    window,
+                                                    cx,
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .child(crate::layers::render_saved_layer_clipboard(
+                                copying,
+                                editing && selected,
+                                editing,
+                                move |action, window, cx| {
+                                    use crate::layers::SavedLayerClipboardAction::*;
+                                    copy_layers(
+                                        match action {
+                                            Copy => SavedGraphAction::CopyLayers,
+                                            Cut => SavedGraphAction::CutLayers,
+                                            Paste => SavedGraphAction::PasteLayers,
+                                        },
+                                        window,
+                                        cx,
+                                    )
+                                },
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(crate::layers::render_saved_layer_order(
+                                editing && selected,
+                                move |order, window, cx| {
+                                    reorder_layers(
+                                        SavedGraphAction::ReorderLayers(order),
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            ))
+                            .child(crate::layers::render_saved_layer_grouping(
+                                editing,
+                                selected,
+                                move |operation, window, cx| {
+                                    group_layers(
+                                        SavedGraphAction::GroupLayers(operation),
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            ))
+                            .child(crate::layers::render_saved_layer_expand_strokes(
+                                editing && selected,
+                                move |window, cx| {
+                                    expand_layer_strokes(
+                                        SavedGraphAction::ExpandLayerStrokes,
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            ))
+                            .child(crate::layers::render_saved_layer_duplicate(
+                                editing && selected,
+                                move |window, cx| {
+                                    duplicate_layers(SavedGraphAction::DuplicateLayers, window, cx)
+                                },
+                            ))
+                            .children(
+                                [SavedLayerPlacement::Move, SavedLayerPlacement::Duplicate].map(
+                                    |placement| {
+                                        let menu = context_menu.clone();
+                                        crate::layers::render_saved_layer_placement(
+                                            placement,
+                                            placement_enabled,
+                                            move |window, cx| {
+                                                menu(
+                                                    SavedGraphMenuTarget::LayerParents(placement),
+                                                    window,
+                                                    cx,
+                                                )
+                                            },
+                                        )
+                                    },
+                                ),
+                            )
+                            .child(crate::layers::render_saved_layer_delete(
+                                editing && selected,
+                                move |window, cx| {
+                                    delete_layers(SavedGraphAction::DeleteLayers, window, cx)
+                                },
+                            )),
+                    )
+                    .when_some(view.layer_opacity.filter(|_| editing), |panel, inputs| {
+                        let blend_menu = context_menu.clone();
+                        panel.child(
+                            h_flex()
+                                .gap_2()
+                                .flex_wrap()
+                                .child(crate::layers::render_saved_layer_blend_mode(
+                                    view.layer_blend_mode,
+                                    move |window, cx| {
+                                        blend_menu(SavedGraphMenuTarget::LayerBlendMode, window, cx)
+                                    },
+                                ))
+                                .children(
+                                    [GddLayerOpacityKind::Overall, GddLayerOpacityKind::Fill]
+                                        .into_iter()
+                                        .zip(inputs)
+                                        .map(|(kind, input)| {
+                                            let dispatch = dispatch.clone();
+                                            crate::layers::render_saved_layer_opacity(
+                                                kind,
+                                                input,
+                                                cx,
+                                                move |window, cx| {
+                                                    dispatch(
+                                                        SavedGraphAction::ApplyLayerOpacity(kind),
+                                                        window,
+                                                        cx,
+                                                    )
+                                                },
+                                            )
+                                        }),
+                                ),
+                        )
+                    })
+                    .children(layers.iter().enumerate().filter_map(|(position, layer)| {
+                        if collapsed_depth.is_some_and(|depth| layer.depth > depth) {
+                            return None;
+                        }
+                        collapsed_depth = None;
+                        let &(index, node) = nodes_by_id.get(&layer.storage_id)?;
+                        let expanded = layers
+                            .get(position + 1)
+                            .filter(|next| next.depth > layer.depth)
+                            .map(|_| !view.collapsed_layers.contains(&index));
+                        if expanded == Some(false) {
+                            collapsed_depth = Some(layer.depth);
+                        }
+                        let dispatch = dispatch.clone();
+                        let artboard_menu = (editing && layer.is_artboard
+                            || can_wrap && layer.parent.is_none())
+                        .then(|| {
+                            let dispatch = dispatch.clone();
+                            let is_artboard = layer.is_artboard;
+                            move |window: &mut Window, cx: &mut App| {
+                                let dispatch = dispatch.clone();
+                                ContextMenu::build(window, cx, move |mut menu, _, _| {
+                                    if is_artboard {
+                                        return menu.entry(
+                                            "Convert to Infinite Canvas",
+                                            None,
+                                            move |window, cx| {
+                                                dispatch(
+                                                    SavedGraphAction::ConvertToInfiniteCanvas,
+                                                    window,
+                                                    cx,
+                                                );
+                                            },
+                                        );
+                                    }
+                                    for (label, place_at_origin) in [
+                                        ("Wrap Content in Artboard", false),
+                                        ("Wrap Content in Artboard at Origin", true),
+                                    ] {
+                                        let dispatch = dispatch.clone();
+                                        menu = menu.entry(label, None, move |window, cx| {
+                                            dispatch(
+                                                SavedGraphAction::WrapContentInArtboard {
+                                                    place_at_origin,
+                                                },
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                    menu
+                                })
+                            }
+                        });
+                        Some(crate::layers::render_saved_layer(
+                            SavedLayerRow {
+                                layer,
+                                index,
+                                name: node.display_name().to_owned(),
+                                selected: view.selected == Some(index)
+                                    || view.selection.contains(&index),
+                                can_select: view.pending_source.is_none(),
+                                edit_enabled: view.working.then_some(
+                                    view.pending_source.is_none() && view.can_start_connection,
+                                ),
+                                expanded,
+                            },
+                            artboard_menu,
+                            move |action, window, cx| {
+                                let action = match action {
+                                    SavedLayerAction::Select { extend, range } => {
+                                        SavedGraphAction::SelectLayer {
+                                            index,
+                                            extend,
+                                            range,
+                                        }
+                                    }
+                                    SavedLayerAction::Edit(change) => {
+                                        SavedGraphAction::EditLayer { index, change }
+                                    }
+                                    SavedLayerAction::ToggleClipping => {
+                                        SavedGraphAction::ToggleLayerClipping(index)
+                                    }
+                                    SavedLayerAction::ToggleExpansion { recursive } => {
+                                        SavedGraphAction::ToggleLayerExpansion { index, recursive }
+                                    }
+                                };
+                                dispatch(action, window, cx);
+                            },
+                        ))
+                    }))
+                    .into_any_element(),
+            )
+        }
+        (Err(error), None) => Some(
+            Label::new(error.to_string())
+                .color(Color::Error)
+                .into_any_element(),
+        ),
+    };
+    v_flex()
+        .gap_1()
+        .child(
+            div()
+                .id("graphite-saved-graph-viewport")
+                .debug_selector(|| "GRAPHITE-GDD-SAVED-GRAPH-VIEWPORT".into())
+                .w_full()
+                .overflow_x_scroll()
+                .track_scroll(view.viewport)
+                .child(graph),
+        )
+        .when(
+            view.overlay_size.is_none() && view.working && !selected_geometry.is_empty(),
+            |panel| {
+                panel.child(crate::layers::render_saved_layer_representation(
+                    representation_label,
+                    can_toggle_representation,
+                    move |window, cx| {
+                        button_toggle_representation(
+                            SavedGraphAction::ToggleLayerRepresentation,
+                            window,
+                            cx,
+                        )
+                    },
+                ))
+            },
+        )
+        .children(root_layers)
+        .when(
+            view.overlay_size.is_none() && view.pending_source.is_some(),
+            |panel| {
+                panel.child(
+                    h_flex()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(Label::new("Choose a node with a compatible numeric input."))
+                        .child(
+                            div()
+                                .debug_selector(|| "GRAPHITE-GDD-CANCEL-GRAPH-CONNECTION".into())
+                                .child(
+                                    Button::new(
+                                        "graphite-gdd-cancel-graph-connection",
+                                        "Cancel Connection",
+                                    )
+                                    .on_click(
+                                        move |_, window, cx| {
+                                            dispatch(
+                                                SavedGraphAction::CancelConnection,
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                    ),
+                                ),
+                        ),
+                )
+            },
+        )
+}
+
+fn saved_graph_node_socket(
+    kind: &'static str,
+    index: usize,
+    active: bool,
+    cx: &App,
+) -> Stateful<Div> {
+    let colors = cx.theme().colors();
+    div()
+        .id(SharedString::from(format!(
+            "graphite-saved-graph-node-{kind}-{index}"
+        )))
+        .debug_selector(move || {
+            let kind = kind.to_ascii_uppercase();
+            format!("GRAPHITE-GDD-GRAPH-NODE-{kind}-{index}")
+        })
+        .size(px(12.))
+        .rounded_full()
+        .border_1()
+        .border_color(colors.border)
+        .bg(if active {
+            colors.text_accent
+        } else {
+            colors.text_muted
+        })
+}
+
+fn saved_graph_button(
+    element: Stateful<Div>,
+    label: String,
+    action: SavedGraphAction,
+    dispatch: impl Fn(SavedGraphAction, &mut Window, &mut App) + Clone + 'static,
+) -> Stateful<Div> {
+    let dispatch_key = dispatch.clone();
+    element
+        .role(Role::Button)
+        .aria_label(label)
+        .tab_stop(true)
+        .cursor_pointer()
+        .on_key_down(move |event, window, cx| {
+            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                cx.stop_propagation();
+                dispatch_key(
+                    action.with_selection_modifiers(event.keystroke.modifiers),
+                    window,
+                    cx,
+                );
+            }
+        })
+        .on_click(move |event, window, cx| {
+            dispatch(
+                action.with_selection_modifiers(event.modifiers()),
+                window,
+                cx,
+            );
+        })
+}
 
 actions!(
     graphite,
     [
-        /// Opens native Graphite Add, Multiply, Sort, Invert and Color Mix evaluations.
+        /// Opens native Graphite arithmetic, sort and color evaluations.
         OpenGraphite,
         /// Focuses the next control in the current Graphite Artboard.
         FocusNextArtboardControl,
@@ -77,25 +1478,25 @@ impl GraphicsWorkspaceItem {
         let augend_editor = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
             editor.set_text(augend, window, cx);
-            editor.set_placeholder_text("augend", window, cx);
+            editor.set_placeholder_text("First input", window, cx);
             editor
         });
         let addend_editor = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
             editor.set_text(addend, window, cx);
-            editor.set_placeholder_text("addend", window, cx);
+            editor.set_placeholder_text("Second input", window, cx);
             editor
         });
         let augend_y_editor = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
             editor.set_text("0", window, cx);
-            editor.set_placeholder_text("augend.y", window, cx);
+            editor.set_placeholder_text("First input y", window, cx);
             editor
         });
         let addend_y_editor = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
             editor.set_text("0", window, cx);
-            editor.set_placeholder_text("addend.y", window, cx);
+            editor.set_placeholder_text("Second input y", window, cx);
             editor
         });
         let mix_opacity_editor = cx.new(|cx| {
@@ -408,6 +1809,83 @@ impl Render for GraphicsWorkspaceItem {
             self.display_mix_opacity(window, cx);
         }
         let item = cx.entity().downgrade();
+        let minuend_label = if mode.augend_is_vector() {
+            "minuend.x"
+        } else if mode.is_list() {
+            "minuends"
+        } else {
+            "minuend"
+        };
+        let subtrahend_label = if mode.addend_is_vector() {
+            "subtrahend.x"
+        } else if mode.is_list() {
+            "subtrahends"
+        } else {
+            "subtrahend"
+        };
+        let numerator_label = if mode.augend_is_vector() {
+            "numerator.x"
+        } else if mode.is_list() {
+            "numerators"
+        } else {
+            "numerator"
+        };
+        let denominator_label = if mode.addend_is_vector() {
+            "denominator.x"
+        } else if mode.is_list() {
+            "denominators"
+        } else {
+            "denominator"
+        };
+        let radicand_label = if mode.augend_is_vector() {
+            "radicand.x"
+        } else if mode.is_list() {
+            "radicands"
+        } else {
+            "radicand"
+        };
+        let degree_label = if mode.addend_is_vector() {
+            "degree.x"
+        } else if mode.is_list() {
+            "degrees"
+        } else {
+            "degree"
+        };
+        let single_input_label = if mode.augend_is_vector() {
+            "value.x"
+        } else if mode.is_list() {
+            "values"
+        } else {
+            "value"
+        };
+        let first_y_label = if mode == AddMode::InvertColor {
+            "green"
+        } else if mode.is_multiply() {
+            "multiplier.y"
+        } else if mode.is_subtract() {
+            "minuend.y"
+        } else if mode.is_divide() {
+            "numerator.y"
+        } else if mode.has_single_input() {
+            "value.y"
+        } else if mode.is_root() {
+            "radicand.y"
+        } else {
+            "augend.y"
+        };
+        let second_y_label = if mode == AddMode::InvertColor {
+            "alpha"
+        } else if mode.is_multiply() {
+            "multiplicand.y"
+        } else if mode.is_subtract() {
+            "subtrahend.y"
+        } else if mode.is_divide() {
+            "denominator.y"
+        } else if mode.is_root() {
+            "degree.y"
+        } else {
+            "addend.y"
+        };
         let mix_menu = svg_blend_mode_menu(window, cx, move |mode, _, cx| {
             if let Some(item) = item.upgrade() {
                 item.update(cx, |item, cx| item.set_mix_blend_mode(mode, cx));
@@ -417,26 +1895,35 @@ impl Render for GraphicsWorkspaceItem {
             .id("graphite-add")
             .track_focus(&self.focus_handle(cx))
             .size_full()
+            .overflow_y_scroll()
             .p_4()
             .gap_3()
             .bg(cx.theme().colors().editor_background)
-            .child(Label::new(if mode == AddMode::MixColor {
-                "Graphite Color Mix"
-            } else if mode == AddMode::InvertColor {
-                "Graphite Invert"
-            } else if mode == AddMode::Sort {
-                "Graphite Sort"
-            } else if mode.is_multiply() {
-                "Graphite Multiply"
-            } else {
-                "Graphite Add"
-            }))
+            .child(Label::new(arithmetic_title(mode)))
             .child(Label::new(if mode == AddMode::MixColor {
                 "Edit four comma-separated gamma sRGB channels with straight alpha for Over and Under."
             } else if mode == AddMode::InvertColor {
                 "Edit gamma sRGB red, green and blue with straight alpha. Invert preserves alpha."
             } else if mode == AddMode::Sort {
                 "Edit the values to sort them. Leave the sort keys blank to sort by value."
+            } else if mode.is_subtract() && mode.is_list() {
+                "Enter comma-separated numbers in each list."
+            } else if mode.is_subtract() {
+                "Edit the inputs to calculate their difference."
+            } else if mode.is_divide() {
+                "Each zero denominator produces zero."
+            } else if mode.is_reciprocal() {
+                "Each zero input produces zero."
+            } else if let Some(operation) = mode.unary_numeric_operation() {
+                match operation {
+                    UnaryNumericOperation::Ceiling => "Rounds up to a whole number.",
+                    UnaryNumericOperation::Floor => "Rounds down to a whole number.",
+                    UnaryNumericOperation::Round => "Rounds halfway values away from zero.",
+                    UnaryNumericOperation::AbsoluteValue => "Removes the negative sign from each value or component.",
+                    UnaryNumericOperation::Sign => "Returns −1 for negative values, 0 for zero, and 1 for positive values.",
+                }
+            } else if mode.is_root() {
+                "Degrees of zero or less produce zero."
             } else if mode.is_multiply() {
                 "Edit the inputs to calculate their product."
             } else {
@@ -482,6 +1969,16 @@ impl Render for GraphicsWorkspaceItem {
                         (AddMode::MixColor, "Mix Color", "GRAPHITE-MODE-MIX-COLOR"),
                         (AddMode::Sort, "Sort", "GRAPHITE-MODE-SORT"),
                         (AddMode::InvertColor, "Invert Color", "GRAPHITE-MODE-INVERT-COLOR"),
+                        (AddMode::SubtractScalar, "Subtract Scalar", "GRAPHITE-MODE-SUBTRACT-SCALAR"),
+                        (AddMode::SubtractLists, "Subtract Lists", "GRAPHITE-MODE-SUBTRACT-LISTS"),
+                        (AddMode::SubtractInteger, "Subtract Integer", "GRAPHITE-MODE-SUBTRACT-INTEGER"),
+                        (AddMode::SubtractVector, "Subtract Vector − Vector", "GRAPHITE-MODE-SUBTRACT-VECTOR"),
+                        (AddMode::SubtractScalarVector, "Subtract Scalar − Vector", "GRAPHITE-MODE-SUBTRACT-SCALAR-VECTOR"),
+                        (AddMode::SubtractVectorScalar, "Subtract Vector − Scalar", "GRAPHITE-MODE-SUBTRACT-VECTOR-SCALAR"),
+                        (AddMode::SubtractIntegerLists, "Subtract Integer Lists", "GRAPHITE-MODE-SUBTRACT-INTEGER-LISTS"),
+                        (AddMode::SubtractVectorLists, "Subtract Vector Lists", "GRAPHITE-MODE-SUBTRACT-VECTOR-LISTS"),
+                        (AddMode::SubtractScalarVectorLists, "Subtract Scalar − Vector Lists", "GRAPHITE-MODE-SUBTRACT-SCALAR-VECTOR-LISTS"),
+                        (AddMode::SubtractVectorScalarLists, "Subtract Vector − Scalar Lists", "GRAPHITE-MODE-SUBTRACT-VECTOR-SCALAR-LISTS"),
                         (AddMode::MultiplyScalar, "Multiply Scalar", "GRAPHITE-MODE-MULTIPLY-SCALAR"),
                         (AddMode::MultiplyLists, "Multiply Lists", "GRAPHITE-MODE-MULTIPLY-LISTS"),
                         (AddMode::MultiplyInteger, "Multiply Integer", "GRAPHITE-MODE-MULTIPLY-INTEGER"),
@@ -494,6 +1991,50 @@ impl Render for GraphicsWorkspaceItem {
                         (AddMode::MultiplyVectorScalarLists, "Multiply Vector × Scalar Lists", "GRAPHITE-MODE-MULTIPLY-VECTOR-SCALAR-LISTS"),
                         (AddMode::MultiplyAffine, "Multiply Affine", "GRAPHITE-MODE-MULTIPLY-AFFINE"),
                         (AddMode::MultiplyAffineLists, "Multiply Affine Lists", "GRAPHITE-MODE-MULTIPLY-AFFINE-LISTS"),
+                        (AddMode::Divide(DivideMode::Scalar), "Divide Scalar", "GRAPHITE-MODE-DIVIDE-SCALAR"),
+                        (AddMode::Divide(DivideMode::Lists), "Divide Lists", "GRAPHITE-MODE-DIVIDE-LISTS"),
+                        (AddMode::Divide(DivideMode::Integer), "Divide Integer", "GRAPHITE-MODE-DIVIDE-INTEGER"),
+                        (AddMode::Divide(DivideMode::Vector), "Divide Vector ÷ Vector", "GRAPHITE-MODE-DIVIDE-VECTOR"),
+                        (AddMode::Divide(DivideMode::ScalarVector), "Divide Scalar ÷ Vector", "GRAPHITE-MODE-DIVIDE-SCALAR-VECTOR"),
+                        (AddMode::Divide(DivideMode::VectorScalar), "Divide Vector ÷ Scalar", "GRAPHITE-MODE-DIVIDE-VECTOR-SCALAR"),
+                        (AddMode::Divide(DivideMode::IntegerLists), "Divide Integer Lists", "GRAPHITE-MODE-DIVIDE-INTEGER-LISTS"),
+                        (AddMode::Divide(DivideMode::VectorLists), "Divide Vector Lists", "GRAPHITE-MODE-DIVIDE-VECTOR-LISTS"),
+                        (AddMode::Divide(DivideMode::ScalarVectorLists), "Divide Scalar ÷ Vector Lists", "GRAPHITE-MODE-DIVIDE-SCALAR-VECTOR-LISTS"),
+                        (AddMode::Divide(DivideMode::VectorScalarLists), "Divide Vector ÷ Scalar Lists", "GRAPHITE-MODE-DIVIDE-VECTOR-SCALAR-LISTS"),
+                        (AddMode::ReciprocalScalar, "Reciprocal Scalar", "GRAPHITE-MODE-RECIPROCAL-SCALAR"),
+                        (AddMode::ReciprocalVector, "Reciprocal Vector", "GRAPHITE-MODE-RECIPROCAL-VECTOR"),
+                        (AddMode::ReciprocalList, "Reciprocal List", "GRAPHITE-MODE-RECIPROCAL-LIST"),
+                        (AddMode::ReciprocalVectorList, "Reciprocal Vector List", "GRAPHITE-MODE-RECIPROCAL-VECTOR-LIST"),
+                        (AddMode::RootScalar, "Root Scalar", "GRAPHITE-MODE-ROOT-SCALAR"),
+                        (AddMode::RootLists, "Root Lists", "GRAPHITE-MODE-ROOT-LISTS"),
+                        (AddMode::RootVector, "Root Vector with Vector Degree", "GRAPHITE-MODE-ROOT-VECTOR"),
+                        (AddMode::RootScalarVector, "Root Scalar with Vector Degree", "GRAPHITE-MODE-ROOT-SCALAR-VECTOR"),
+                        (AddMode::RootVectorScalar, "Root Vector with Scalar Degree", "GRAPHITE-MODE-ROOT-VECTOR-SCALAR"),
+                        (AddMode::RootVectorLists, "Root Vector Lists", "GRAPHITE-MODE-ROOT-VECTOR-LISTS"),
+                        (AddMode::RootScalarVectorLists, "Root Scalar List with Vector Degrees", "GRAPHITE-MODE-ROOT-SCALAR-VECTOR-LISTS"),
+                        (AddMode::RootVectorScalarLists, "Root Vector List with Scalar Degrees", "GRAPHITE-MODE-ROOT-VECTOR-SCALAR-LISTS"),
+                        (AddMode::UnaryNumeric(UnaryNumericOperation::Ceiling, UnaryNumericMode::Scalar), "Ceiling Scalar", "GRAPHITE-MODE-CEILING-SCALAR"),
+                        (AddMode::UnaryNumeric(UnaryNumericOperation::Ceiling, UnaryNumericMode::Vector), "Ceiling Vector", "GRAPHITE-MODE-CEILING-VECTOR"),
+                        (AddMode::UnaryNumeric(UnaryNumericOperation::Ceiling, UnaryNumericMode::List), "Ceiling List", "GRAPHITE-MODE-CEILING-LIST"),
+                        (AddMode::UnaryNumeric(UnaryNumericOperation::Ceiling, UnaryNumericMode::VectorList), "Ceiling Vector List", "GRAPHITE-MODE-CEILING-VECTOR-LIST"),
+                        (AddMode::UnaryNumeric(UnaryNumericOperation::Floor, UnaryNumericMode::Scalar), "Floor Scalar", "GRAPHITE-MODE-FLOOR-SCALAR"),
+                        (AddMode::UnaryNumeric(UnaryNumericOperation::Floor, UnaryNumericMode::Vector), "Floor Vector", "GRAPHITE-MODE-FLOOR-VECTOR"),
+                        (AddMode::UnaryNumeric(UnaryNumericOperation::Floor, UnaryNumericMode::List), "Floor List", "GRAPHITE-MODE-FLOOR-LIST"),
+                        (AddMode::UnaryNumeric(UnaryNumericOperation::Floor, UnaryNumericMode::VectorList), "Floor Vector List", "GRAPHITE-MODE-FLOOR-VECTOR-LIST"),
+                        (AddMode::UnaryNumeric(UnaryNumericOperation::Round, UnaryNumericMode::Scalar), "Round Scalar", "GRAPHITE-MODE-ROUND-SCALAR"),
+                        (AddMode::UnaryNumeric(UnaryNumericOperation::Round, UnaryNumericMode::Vector), "Round Vector", "GRAPHITE-MODE-ROUND-VECTOR"),
+                        (AddMode::UnaryNumeric(UnaryNumericOperation::Round, UnaryNumericMode::List), "Round List", "GRAPHITE-MODE-ROUND-LIST"),
+                        (AddMode::UnaryNumeric(UnaryNumericOperation::Round, UnaryNumericMode::VectorList), "Round Vector List", "GRAPHITE-MODE-ROUND-VECTOR-LIST"),
+                        (AddMode::UnaryNumeric(UnaryNumericOperation::AbsoluteValue, UnaryNumericMode::Scalar), "Absolute Value Scalar", "GRAPHITE-MODE-ABSOLUTE-VALUE-SCALAR"),
+                        (AddMode::AbsoluteValueInteger, "Absolute Value Integer", "GRAPHITE-MODE-ABSOLUTE-VALUE-INTEGER"),
+                        (AddMode::UnaryNumeric(UnaryNumericOperation::AbsoluteValue, UnaryNumericMode::Vector), "Absolute Value Vector", "GRAPHITE-MODE-ABSOLUTE-VALUE-VECTOR"),
+                        (AddMode::UnaryNumeric(UnaryNumericOperation::AbsoluteValue, UnaryNumericMode::List), "Absolute Value List", "GRAPHITE-MODE-ABSOLUTE-VALUE-LIST"),
+                        (AddMode::AbsoluteValueIntegerList, "Absolute Value Integer List", "GRAPHITE-MODE-ABSOLUTE-VALUE-INTEGER-LIST"),
+                        (AddMode::UnaryNumeric(UnaryNumericOperation::AbsoluteValue, UnaryNumericMode::VectorList), "Absolute Value Vector List", "GRAPHITE-MODE-ABSOLUTE-VALUE-VECTOR-LIST"),
+                        (AddMode::UnaryNumeric(UnaryNumericOperation::Sign, UnaryNumericMode::Scalar), "Sign Scalar", "GRAPHITE-MODE-SIGN-SCALAR"),
+                        (AddMode::UnaryNumeric(UnaryNumericOperation::Sign, UnaryNumericMode::Vector), "Sign Vector", "GRAPHITE-MODE-SIGN-VECTOR"),
+                        (AddMode::UnaryNumeric(UnaryNumericOperation::Sign, UnaryNumericMode::List), "Sign List", "GRAPHITE-MODE-SIGN-LIST"),
+                        (AddMode::UnaryNumeric(UnaryNumericOperation::Sign, UnaryNumericMode::VectorList), "Sign Vector List", "GRAPHITE-MODE-SIGN-VECTOR-LIST"),
 
                     ]
                     .into_iter()
@@ -596,7 +2137,7 @@ impl Render for GraphicsWorkspaceItem {
                 .child(Label::new("Component order: m11, m12, m21, m22, tx, ty (column-major)."))
             })
             .when(
-                matches!(mode, AddMode::Integer | AddMode::IntegerLists | AddMode::MultiplyInteger | AddMode::MultiplyIntegerLists),
+                matches!(mode, AddMode::Integer | AddMode::IntegerLists | AddMode::MultiplyInteger | AddMode::MultiplyIntegerLists | AddMode::SubtractInteger | AddMode::SubtractIntegerLists | AddMode::Divide(DivideMode::Integer | DivideMode::IntegerLists) | AddMode::AbsoluteValueInteger | AddMode::AbsoluteValueIntegerList),
                 |view| {
                     view.child(Label::new(
                         "Enter whole numbers in the 64-bit integer range.",
@@ -620,6 +2161,14 @@ impl Render for GraphicsWorkspaceItem {
                         "red"
                     } else if mode == AddMode::Sort {
                         "values"
+                    } else if mode.is_subtract() {
+                        minuend_label
+                    } else if mode.is_divide() {
+                        numerator_label
+                    } else if mode.has_single_input() {
+                        single_input_label
+                    } else if mode.is_root() {
+                        radicand_label
                     } else if mode.is_multiply() {
                         if mode.augend_is_vector() { "multiplier.x" } else { "multiplier" }
                     } else if mode.augend_is_vector() {
@@ -636,6 +2185,14 @@ impl Render for GraphicsWorkspaceItem {
                                 "red"
                             } else if mode == AddMode::Sort {
                                 "values"
+                            } else if mode.is_subtract() {
+                                minuend_label
+                            } else if mode.is_divide() {
+                                numerator_label
+                            } else if mode.has_single_input() {
+                                single_input_label
+                            } else if mode.is_root() {
+                                radicand_label
                             } else if mode.is_multiply() {
                                 "multiplier"
                             } else {
@@ -646,15 +2203,15 @@ impl Render for GraphicsWorkspaceItem {
             )
             .when(mode.augend_is_vector() || mode == AddMode::InvertColor, |view| {
                 view.child(
-                    v_flex().gap_1().child(Label::new(if mode == AddMode::InvertColor { "green" } else if mode.is_multiply() { "multiplier.y" } else { "augend.y" })).child(
+                    v_flex().gap_1().child(Label::new(first_y_label)).child(
                         div()
                             .id("augend-y")
-                            .aria_label(if mode == AddMode::InvertColor { "green" } else if mode.is_multiply() { "multiplier.y" } else { "augend.y" })
+                            .aria_label(first_y_label)
                             .child(self.augend_y_editor.clone()),
                     ),
                 )
             })
-            .child(
+            .when(!mode.has_single_input(), |view| view.child(
                 v_flex()
                     .gap_1()
                     .child(Label::new(if mode == AddMode::MixColor {
@@ -663,6 +2220,12 @@ impl Render for GraphicsWorkspaceItem {
                         "blue"
                     } else if mode == AddMode::Sort {
                         "sort keys (optional)"
+                    } else if mode.is_subtract() {
+                        subtrahend_label
+                    } else if mode.is_divide() {
+                        denominator_label
+                    } else if mode.is_root() {
+                        degree_label
                     } else if mode.is_multiply() {
                         if mode.addend_is_vector() { "multiplicand.x" } else { "multiplicand" }
                     } else if mode.addend_is_vector() {
@@ -679,6 +2242,12 @@ impl Render for GraphicsWorkspaceItem {
                                 "blue"
                             } else if mode == AddMode::Sort {
                                 "sort keys"
+                            } else if mode.is_subtract() {
+                                subtrahend_label
+                            } else if mode.is_divide() {
+                                denominator_label
+                            } else if mode.is_root() {
+                                degree_label
                             } else if mode.is_multiply() {
                                 "multiplicand"
                             } else {
@@ -686,13 +2255,13 @@ impl Render for GraphicsWorkspaceItem {
                             })
                             .child(self.addend_editor.clone()),
                     ),
-            )
+            ))
             .when(mode.addend_is_vector() || mode == AddMode::InvertColor, |view| {
                 view.child(
-                    v_flex().gap_1().child(Label::new(if mode == AddMode::InvertColor { "alpha" } else if mode.is_multiply() { "multiplicand.y" } else { "addend.y" })).child(
+                    v_flex().gap_1().child(Label::new(second_y_label)).child(
                         div()
                             .id("addend-y")
-                            .aria_label(if mode == AddMode::InvertColor { "alpha" } else if mode.is_multiply() { "multiplicand.y" } else { "addend.y" })
+                            .aria_label(second_y_label)
                             .child(self.addend_y_editor.clone()),
                     ),
                 )
@@ -756,17 +2325,37 @@ impl Item for GraphicsWorkspaceItem {
     }
 
     fn tab_content_text(&self, _detail: usize, cx: &App) -> SharedString {
-        if self.session.read(cx).mode() == AddMode::MixColor {
-            "Graphite Color Mix".into()
-        } else if self.session.read(cx).mode() == AddMode::InvertColor {
-            "Graphite Invert".into()
-        } else if self.session.read(cx).mode() == AddMode::Sort {
-            "Graphite Sort".into()
-        } else if self.session.read(cx).mode().is_multiply() {
-            "Graphite Multiply".into()
-        } else {
-            "Graphite Add".into()
+        arithmetic_title(self.session.read(cx).mode()).into()
+    }
+}
+
+fn arithmetic_title(mode: AddMode) -> &'static str {
+    if mode == AddMode::MixColor {
+        "Graphite Color Mix"
+    } else if mode == AddMode::InvertColor {
+        "Graphite Invert"
+    } else if mode == AddMode::Sort {
+        "Graphite Sort"
+    } else if mode.is_subtract() {
+        "Graphite Subtract"
+    } else if mode.is_divide() {
+        "Graphite Divide"
+    } else if mode.is_reciprocal() {
+        "Graphite Reciprocal"
+    } else if let Some(operation) = mode.unary_numeric_operation() {
+        match operation {
+            UnaryNumericOperation::Ceiling => "Graphite Ceiling",
+            UnaryNumericOperation::Floor => "Graphite Floor",
+            UnaryNumericOperation::Round => "Graphite Round",
+            UnaryNumericOperation::AbsoluteValue => "Graphite Absolute Value",
+            UnaryNumericOperation::Sign => "Graphite Sign",
         }
+    } else if mode.is_root() {
+        "Graphite Root"
+    } else if mode.is_multiply() {
+        "Graphite Multiply"
+    } else {
+        "Graphite Add"
     }
 }
 
@@ -791,7 +2380,82 @@ pub fn open_numeric_document(
 }
 
 pub fn bind_keys(cx: &mut App) {
+    let (select_all, deselect, duplicate, alternate_duplicate, blend, morph) =
+        if cfg!(target_os = "macos") {
+            (
+                "cmd-a",
+                "cmd-shift-a",
+                "cmd-d",
+                "cmd-j",
+                "cmd-alt-b",
+                "cmd-alt-m",
+            )
+        } else {
+            (
+                "ctrl-a",
+                "ctrl-shift-a",
+                "ctrl-d",
+                "ctrl-j",
+                "ctrl-alt-b",
+                "ctrl-alt-m",
+            )
+        };
     cx.bind_keys([
+        gpui::KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-c"
+            } else {
+                "ctrl-c"
+            },
+            CopySavedLayers,
+            Some("GraphiteSavedLayers"),
+        ),
+        gpui::KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-x"
+            } else {
+                "ctrl-x"
+            },
+            CutSavedLayers,
+            Some("GraphiteSavedLayers"),
+        ),
+        gpui::KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-v"
+            } else {
+                "ctrl-v"
+            },
+            PasteSavedLayers,
+            Some("GraphiteSavedLayers || GraphiteCanvas"),
+        ),
+        gpui::KeyBinding::new(
+            select_all,
+            SelectAllSavedLayers,
+            Some("GraphiteSavedLayers"),
+        ),
+        gpui::KeyBinding::new(deselect, DeselectSavedLayers, Some("GraphiteSavedLayers")),
+        gpui::KeyBinding::new("alt-a", DeselectSavedLayers, Some("GraphiteSavedLayers")),
+        gpui::KeyBinding::new(
+            "alt-l",
+            ToggleSavedLayerRepresentation,
+            Some("GraphiteSavedGraph"),
+        ),
+        gpui::KeyBinding::new(
+            "alt-l",
+            ToggleSavedLayerRepresentation,
+            Some("GraphiteSavedLayers"),
+        ),
+        gpui::KeyBinding::new(duplicate, DuplicateSavedLayers, Some("GraphiteSavedLayers")),
+        gpui::KeyBinding::new(
+            alternate_duplicate,
+            DuplicateSavedLayers,
+            Some("GraphiteSavedLayers"),
+        ),
+        gpui::KeyBinding::new("delete", DeleteSavedLayers, Some("GraphiteSavedLayers")),
+        gpui::KeyBinding::new("backspace", DeleteSavedLayers, Some("GraphiteSavedLayers")),
+        gpui::KeyBinding::new(blend, BlendSavedLayers, Some("GraphiteSavedLayers")),
+        gpui::KeyBinding::new(morph, MorphSavedLayers, Some("GraphiteSavedLayers")),
+        gpui::KeyBinding::new("escape", CancelSavedGraphBox, Some("GraphiteBoxSelection")),
         gpui::KeyBinding::new("tab", FocusNextArtboardControl, Some("GraphiteArtboard")),
         gpui::KeyBinding::new(
             "shift-tab",
@@ -817,6 +2481,30 @@ pub fn init(cx: &mut App) {
 actions!(
     graphite,
     [
+        /// Cancels the box selection in the focused saved graph.
+        CancelSavedGraphBox,
+        /// Selects the eligible layers in the focused Graphite Layers view.
+        SelectAllSavedLayers,
+        /// Clears selection in the focused Graphite Layers view.
+        DeselectSavedLayers,
+        /// Selects the parent layers of the current Layers selection.
+        SelectParentSavedLayers,
+        /// Copies the selected editable layers to the clipboard.
+        CopySavedLayers,
+        /// Cuts the selected editable layers to the clipboard.
+        CutSavedLayers,
+        /// Inserts editable layers from the clipboard into the selected stack.
+        PasteSavedLayers,
+        /// Duplicates the selected editable layers in their current stacks.
+        DuplicateSavedLayers,
+        /// Deletes selected editable layers in the focused Graphite Layers view.
+        DeleteSavedLayers,
+        /// Creates an editable blend from the selected Graphite layers.
+        BlendSavedLayers,
+        /// Creates an editable morph from the selected Graphite layers.
+        MorphSavedLayers,
+        /// Switches the selected nodes between layer and node forms.
+        ToggleSavedLayerRepresentation,
         /// Shows the original imported image in the focused Graphite item.
         ShowOriginalImage,
         /// Inverts the focused imported image with the original Graphite node.
@@ -1666,7 +3354,7 @@ impl ImportedImageItem {
 
 impl Render for ImportedImageItem {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        use graphics_core::resources::CpuImageEdit;
+        use graphics_core::resources::{CpuImageChannel, CpuImageEdit};
 
         let presentation = self.presentation.clone();
         let max_preview_bytes = self.max_preview_bytes;
@@ -1766,6 +3454,7 @@ impl Render for ImportedImageItem {
             .child(Label::new("Graphite image"))
             .child(
                 h_flex()
+                    .flex_wrap()
                     .gap_2()
                     .child(
                         Button::new("graphite-image-original", "Original")
@@ -1832,6 +3521,30 @@ impl Render for ImportedImageItem {
                             ),
                     )
                     .child(
+                        div()
+                            .debug_selector(|| "GRAPHITE-IMAGE-EXTRACT-CHANNEL".into())
+                            .child(
+                                Button::new("graphite-image-extract-channel", "Extract Channel")
+                                    .toggle_state(matches!(
+                                        operation,
+                                        Some(CpuImageEdit::ExtractChannel(_))
+                                    ))
+                                    .on_click(cx.listener(|item, _, _, cx| {
+                                        if !matches!(
+                                            item.session.read(cx).operation(),
+                                            Some(CpuImageEdit::ExtractChannel(_))
+                                        ) {
+                                            item.select_operation(
+                                                Some(CpuImageEdit::ExtractChannel(
+                                                    CpuImageChannel::default(),
+                                                )),
+                                                cx,
+                                            );
+                                        }
+                                    })),
+                            ),
+                    )
+                    .child(
                         Button::new("graphite-image-cancel", "Cancel")
                             .on_click(cx.listener(|this, _, _, cx| this.cancel_load(cx))),
                     ),
@@ -1863,6 +3576,52 @@ impl Render for ImportedImageItem {
             .when(
                 matches!(operation, Some(CpuImageEdit::BrightnessContrast(_))),
                 |view| view.child(self.brightness_contrast_controls(window, cx)),
+            )
+            .when_some(
+                operation.and_then(|operation| match operation {
+                    CpuImageEdit::ExtractChannel(channel) => Some(channel),
+                    _ => None,
+                }),
+                |view, channel| {
+                    view.child(
+                        h_flex()
+                            .id("graphite-image-channel-picker")
+                            .role(gpui::Role::RadioGroup)
+                            .aria_label("Channel")
+                            .gap_2()
+                            .child(Label::new("Channel"))
+                            .children(
+                                [
+                                    (CpuImageChannel::Red, "Red", "GRAPHITE-IMAGE-CHANNEL-RED"),
+                                    (
+                                        CpuImageChannel::Green,
+                                        "Green",
+                                        "GRAPHITE-IMAGE-CHANNEL-GREEN",
+                                    ),
+                                    (CpuImageChannel::Blue, "Blue", "GRAPHITE-IMAGE-CHANNEL-BLUE"),
+                                    (
+                                        CpuImageChannel::Alpha,
+                                        "Alpha",
+                                        "GRAPHITE-IMAGE-CHANNEL-ALPHA",
+                                    ),
+                                ]
+                                .map(|(choice, label, id)| {
+                                    div().debug_selector(move || id.into()).child(
+                                        Button::new(id, label)
+                                            .aria_role(gpui::Role::RadioButton)
+                                            .toggle_state(choice == channel)
+                                            .tab_index(0isize)
+                                            .on_click(cx.listener(move |item, _, _, cx| {
+                                                item.select_operation(
+                                                    Some(CpuImageEdit::ExtractChannel(choice)),
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                }),
+                            ),
+                    )
+                },
             )
             .child(
                 div()
@@ -2482,6 +4241,7 @@ impl GraphiteArtboardItem {
                 |item, _, _: &crate::session::ArtboardSessionEvent, window, cx| {
                     item.synchronize_fields(window, cx);
                     item.refresh_resource_authority(window, cx);
+                    cx.emit(ItemEvent::UpdateTab);
                     cx.notify();
                 },
             ),
@@ -2541,9 +4301,12 @@ impl GraphiteArtboardItem {
         linked: Entity<crate::interop::GraphiteLinkedDocument>,
         cx: &mut Context<Self>,
     ) {
-        self._subscriptions
-            .push(cx.observe(&linked, |_, _, cx| cx.notify()));
+        self._subscriptions.push(cx.observe(&linked, |_, _, cx| {
+            cx.emit(ItemEvent::UpdateTab);
+            cx.notify();
+        }));
         self.linked_document = Some(linked);
+        cx.emit(ItemEvent::UpdateTab);
         cx.notify();
     }
 
@@ -2605,11 +4368,18 @@ impl GraphiteArtboardItem {
         let mut container = linked.container.clone();
         let session = self.session.read(cx);
         let revision = session.revision();
-        let payload = graphics_core::formats::capture_artboard_engine_payload(
-            session.document(),
-            linked.resource_id,
-            sim_runtime::MAX_SIM_DOCUMENT_BYTES,
-        )?;
+        let (payload, original_source) = if let Some(source) = &linked.original_source {
+            let (payload, successor) = source
+                .prepare_successor(session.document(), sim_runtime::MAX_SIM_DOCUMENT_BYTES)?;
+            (payload, Some(successor))
+        } else {
+            let payload = graphics_core::formats::capture_artboard_engine_payload(
+                session.document(),
+                linked.resource_id,
+                sim_runtime::MAX_SIM_DOCUMENT_BYTES,
+            )?;
+            (payload, None)
+        };
         let engine = container
             .documents
             .get_mut(linked.engine_index)
@@ -2654,6 +4424,7 @@ impl GraphiteArtboardItem {
             .ok_or_else(|| anyhow::anyhow!("The linked document was closed."))?
             .update(cx, |linked, cx| {
                 linked.container = container;
+                linked.original_source = original_source;
                 linked.saved_source = Some(source);
                 linked.saved_revision = Some(revision);
                 cx.notify();
@@ -3285,6 +5056,48 @@ impl GraphiteArtboardItem {
         cx.notify();
     }
 
+    fn move_history(
+        &mut self,
+        direction: ArtboardHistoryDirection,
+        revision: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if self.drafts.iter().any(|draft| *draft)
+            || self.field_diagnostics.iter().any(Option::is_some)
+        {
+            self.preview_diagnostic =
+                Some("Apply or discard the Artboard field edits first".into());
+        } else {
+            self.preview_diagnostic = self
+                .session
+                .update(cx, |session, cx| {
+                    session.move_history(direction, revision, cx)
+                })
+                .err()
+                .map(|error| error.to_string());
+        }
+        cx.notify();
+    }
+
+    fn route_history_action(
+        &mut self,
+        direction: ArtboardHistoryDirection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .artboard_editors
+            .iter()
+            .any(|editor| editor.read(cx).is_focused(window))
+        {
+            cx.propagate();
+            return;
+        }
+        let revision = self.session.read(cx).revision();
+        self.move_history(direction, revision, cx);
+        cx.stop_propagation();
+    }
+
     fn begin_gesture(&mut self, cx: &mut Context<Self>) {
         let outcome = self.session.update(cx, |session, cx| {
             session.begin_gesture(session.revision(), cx)
@@ -3463,6 +5276,7 @@ impl Render for GraphiteArtboardItem {
         let parameters = self.session.read(cx).authoring_parameters();
         let has_image = self.session.read(cx).authoring_image_placement().is_some();
         let gesture_active = self.session.read(cx).gesture().is_some();
+        let revision = self.session.read(cx).revision();
         let can_apply = !self.drafts.iter().any(|draft| *draft)
             && !self.field_diagnostics.iter().any(Option::is_some);
         let pending = self.pending_preview.is_some() || self.session.read(cx).is_pending();
@@ -3522,6 +5336,12 @@ impl Render for GraphiteArtboardItem {
             .tab_index(0isize)
             .tab_stop(false)
             .key_context("GraphiteArtboard")
+            .on_action(cx.listener(|item, _: &editor::actions::Undo, window, cx| {
+                item.route_history_action(ArtboardHistoryDirection::Undo, window, cx);
+            }))
+            .on_action(cx.listener(|item, _: &editor::actions::Redo, window, cx| {
+                item.route_history_action(ArtboardHistoryDirection::Redo, window, cx);
+            }))
             .on_action(cx.listener(|_, _: &FocusNextArtboardControl, window, cx| {
                 window.focus_next(cx);
                 cx.stop_propagation();
@@ -3631,6 +5451,40 @@ impl Render for GraphiteArtboardItem {
                                             cx.listener(|item, _, _, cx| item.begin_gesture(cx)),
                                         ),
                                 ),
+                        )
+                        .children(
+                            [
+                                (
+                                    ArtboardHistoryDirection::Undo,
+                                    "Undo",
+                                    "GRAPHITE-ARTBOARD-UNDO",
+                                    23isize,
+                                ),
+                                (
+                                    ArtboardHistoryDirection::Redo,
+                                    "Redo",
+                                    "GRAPHITE-ARTBOARD-REDO",
+                                    24isize,
+                                ),
+                            ]
+                            .map(
+                                |(direction, label, selector, tab_index)| {
+                                    div().debug_selector(move || selector.into()).child(
+                                        Button::new(selector, label)
+                                            .tab_index(tab_index)
+                                            .disabled(
+                                                !can_apply
+                                                    || !self
+                                                        .session
+                                                        .read(cx)
+                                                        .can_move_history(direction),
+                                            )
+                                            .on_click(cx.listener(move |item, _, _, cx| {
+                                                item.move_history(direction, revision, cx);
+                                            })),
+                                    )
+                                },
+                            ),
                         )
                     })
                     .when(gesture_active, |row| {
@@ -3886,13 +5740,46 @@ impl Focusable for GraphiteArtboardItem {
     }
 }
 
-impl EventEmitter<()> for GraphiteArtboardItem {}
+impl EventEmitter<ItemEvent> for GraphiteArtboardItem {}
 
 impl Item for GraphiteArtboardItem {
-    type Event = ();
+    type Event = ItemEvent;
+
+    fn to_item_events(event: &Self::Event, emit: &mut dyn FnMut(ItemEvent)) {
+        emit(*event);
+    }
 
     fn tab_content_text(&self, _detail: usize, _cx: &App) -> SharedString {
         "Graphite Artboard".into()
+    }
+
+    fn can_save(&self, _cx: &App) -> bool {
+        self.linked_document.is_some()
+    }
+
+    fn is_dirty(&self, cx: &App) -> bool {
+        self.linked_document.as_ref().is_some_and(|linked| {
+            self.session.read(cx).revision() != linked.read(cx).saved_revision.unwrap_or_default()
+        })
+    }
+
+    fn shared_save_owner(&self, _cx: &App) -> Option<gpui::EntityId> {
+        self.linked_document.as_ref().map(Entity::entity_id)
+    }
+
+    fn save(
+        &mut self,
+        _options: SaveOptions,
+        _project: Entity<project::Project>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Task<anyhow::Result<()>> {
+        let result = self.save_sim(cx).map(|_| ());
+        if let Err(error) = &result {
+            self.delivery_diagnostic = Some(error.to_string());
+            cx.notify();
+        }
+        gpui::Task::ready(result)
     }
 
     fn can_split(&self) -> bool {

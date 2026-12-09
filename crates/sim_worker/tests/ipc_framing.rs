@@ -791,7 +791,7 @@ fn encoded_worker_plan_with_memory_policy(
         true,
         delay_millis,
     )?;
-    Ok(serde_json::to_vec(&worker_plan)?)
+    Ok(worker_plan.encode_for_worker()?)
 }
 
 fn fixture_plan(
@@ -1620,7 +1620,7 @@ fn ipc_schema_contains_no_tensor_pointer_path_or_plugin_handle()
         true,
         0,
     )?;
-    let encoded_plan = serde_json::to_vec(&worker_plan)?;
+    let encoded_plan = worker_plan.clone().encode_for_worker()?;
     let plan_value = serde_json::to_value(&worker_plan)?;
     assert_eq!(
         plan_value.get("memory_policy"),

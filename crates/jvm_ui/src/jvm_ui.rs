@@ -1,13 +1,30 @@
 mod dependencies_panel;
+pub mod dependency_analyzer_item;
+#[cfg(test)]
+mod dependency_analyzer_item_tests;
+pub mod dependency_diagram_item;
+pub mod dependency_diagram_menu;
+pub mod dependency_graph_canvas;
 
+pub(crate) use dependencies_panel::GraphSelection;
 pub use dependencies_panel::{DependenciesPanel, ShowGradle, ShowMaven, ToggleDependenciesPanel};
 
-use gpui::{App, KeyBinding};
+use gpui::{App, KeyBinding, Pixels, Point, point, px};
 use language_tools::language_tool_tree::{
-    ActivateSelected, CollapseAll, ExpandAll, Refresh, SelectFirst, SelectFirstChild, SelectLast,
-    SelectNext, SelectParent, SelectPrevious, ToggleExpanded,
+    ActivateSelected, CollapseAll, ExpandAll, LanguageToolTreeHost, Refresh, SelectFirst,
+    SelectFirstChild, SelectLast, SelectNext, SelectParent, SelectPrevious, ToggleExpanded,
 };
 use workspace::Workspace;
+
+gpui::actions!(
+    groovy_dependencies_panel,
+    [
+        /// Focus the next control in the current Groovy view.
+        FocusNextGroovyControl,
+        /// Focus the previous control in the current Groovy view.
+        FocusPreviousGroovyControl,
+    ]
+);
 
 pub fn init(cx: &mut App) {
     init_for_product(product_flavor::ID, cx);
@@ -15,10 +32,13 @@ pub fn init(cx: &mut App) {
 
 fn init_for_product(product_id: &'static str, cx: &mut App) {
     let default_jvm = product_id == "jvm";
+    workspace::register_serializable_item::<dependency_diagram_item::DependencyDiagramItem>(cx);
+    workspace::register_serializable_item::<dependency_analyzer_item::DependencyAnalyzerItem>(cx);
     cx.observe_new(move |workspace: &mut Workspace, _, cx| {
         workspace.register_action(DependenciesPanel::toggle_focus);
         workspace.register_action(DependenciesPanel::show_gradle);
         workspace.register_action(DependenciesPanel::show_maven);
+        workspace.register_action(DependenciesPanel::show_ordered_operations);
         if default_jvm {
             let project = workspace.project().clone();
             if !project.read(cx).is_via_collab() {
@@ -36,51 +56,69 @@ fn init_for_product(product_id: &'static str, cx: &mut App) {
 }
 
 pub fn bind_keys(cx: &mut App) {
+    const DEPENDENCY_TREE: &str = "((GroovyDependenciesPanel && !GroovyDependenciesPanelControls) || (DependencyAnalyzer && !DependencyAnalyzerControls)) && !menu && !Picker";
+    const GROOVY_CONTROLS: &str = "(GroovyDependenciesPanel || DependencyAnalyzer || DependencyDiagram || DependencyDiagramPopup) && !menu && !Picker";
     cx.bind_keys([
+        KeyBinding::new("tab", FocusNextGroovyControl, Some(GROOVY_CONTROLS)),
         KeyBinding::new(
-            "up",
-            SelectPrevious,
-            Some("GroovyDependenciesPanel && !GroovyDependenciesPanelControls"),
+            "shift-tab",
+            FocusPreviousGroovyControl,
+            Some(GROOVY_CONTROLS),
         ),
         KeyBinding::new(
-            "down",
-            SelectNext,
-            Some("GroovyDependenciesPanel && !GroovyDependenciesPanelControls"),
+            "escape",
+            dependency_diagram_item::DismissDependencyDiagramPopup,
+            Some("DependencyDiagramPopup"),
         ),
         KeyBinding::new(
-            "home",
-            SelectFirst,
-            Some("GroovyDependenciesPanel && !GroovyDependenciesPanelControls"),
+            "shift-f10",
+            dependency_diagram_item::ShowDependencyDiagramContextMenu,
+            Some("DependencyDiagram"),
         ),
         KeyBinding::new(
-            "end",
-            SelectLast,
-            Some("GroovyDependenciesPanel && !GroovyDependenciesPanelControls"),
+            "escape",
+            dependency_diagram_item::DismissDependencyDiagramMenu,
+            Some("DependencyDiagram"),
         ),
         KeyBinding::new(
-            "left",
-            SelectParent,
-            Some("GroovyDependenciesPanel && !GroovyDependenciesPanelControls"),
+            "shift-f10",
+            dependencies_panel::ShowDependencyRowMenu,
+            Some(DEPENDENCY_TREE),
         ),
         KeyBinding::new(
-            "right",
-            SelectFirstChild,
-            Some("GroovyDependenciesPanel && !GroovyDependenciesPanelControls"),
+            "shift-f10",
+            dependencies_panel::ShowDependencyRowMenu,
+            Some("DependencyAnalyzerUsage && !menu && !Picker"),
         ),
-        KeyBinding::new(
-            "space",
-            ToggleExpanded,
-            Some("GroovyDependenciesPanel && !GroovyDependenciesPanelControls"),
-        ),
+        KeyBinding::new("up", SelectPrevious, Some(DEPENDENCY_TREE)),
+        KeyBinding::new("down", SelectNext, Some(DEPENDENCY_TREE)),
+        KeyBinding::new("home", SelectFirst, Some(DEPENDENCY_TREE)),
+        KeyBinding::new("end", SelectLast, Some(DEPENDENCY_TREE)),
+        KeyBinding::new("left", SelectParent, Some(DEPENDENCY_TREE)),
+        KeyBinding::new("right", SelectFirstChild, Some(DEPENDENCY_TREE)),
+        KeyBinding::new("space", ToggleExpanded, Some(DEPENDENCY_TREE)),
         KeyBinding::new(
             "enter",
             ActivateSelected,
-            Some("GroovyDependenciesPanel && !GroovyDependenciesPanelControls"),
+            Some("GroovyDependenciesPanel && !GroovyDependenciesPanelControls && !menu && !Picker"),
         ),
         KeyBinding::new("cmd-shift-e", ExpandAll, Some("GroovyDependenciesPanel")),
         KeyBinding::new("cmd-shift-c", CollapseAll, Some("GroovyDependenciesPanel")),
         KeyBinding::new("cmd-r", Refresh, Some("GroovyDependenciesPanel")),
     ]);
+}
+
+fn selected_dependency_row_menu_position(tree: &LanguageToolTreeHost) -> Option<Point<Pixels>> {
+    let index = tree.selected_index()?;
+    let scroll = tree.scroll_handle().0.borrow();
+    let bounds = scroll.base_handle.bounds();
+    let row_height = scroll.last_item_size?.item.height;
+    let row_center =
+        bounds.top() + scroll.base_handle.offset().y + row_height * (index as f32 + 0.5);
+    Some(point(
+        bounds.left() + px(12.),
+        row_center.clamp(bounds.top(), bounds.bottom()),
+    ))
 }
 
 #[cfg(test)]

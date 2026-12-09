@@ -37,6 +37,7 @@ impl From<&SourceCoverageSnapshot> for SourceCoverageReportIdentity {
 
 pub struct SourceCoverageSummaryProjection {
     identity: SourceCoverageReportIdentity,
+    status: SourceCoverageStatus,
     pub roots: Vec<LanguageToolNode>,
     navigation: HashMap<LanguageToolNodeId, ProjectPath>,
 }
@@ -102,7 +103,7 @@ impl SourceCoverageSummaryProjection {
             })
             .collect::<Vec<_>>();
         files.sort_by(|left, right| left.label.cmp(&right.label));
-        let status = status_label(status);
+        let state_label = status_label(status);
         let root = LanguageToolNode {
             id: LanguageToolNodeId(format!(
                 "source-coverage:{}:{}",
@@ -110,7 +111,7 @@ impl SourceCoverageSummaryProjection {
             )),
             label: format!("Coverage — {}", snapshot.provider_id.0),
             secondary_label: Some(format!(
-                "{status} · {} file(s){}",
+                "{state_label} · {} file(s){}",
                 files.len(),
                 if snapshot.truncated {
                     " · truncated"
@@ -120,7 +121,7 @@ impl SourceCoverageSummaryProjection {
             )),
             icon: None,
             accessibility_label: format!(
-                "Source coverage provider {}, {status}, {} files{}",
+                "Source coverage provider {}, {state_label}, {} files{}",
                 snapshot.provider_id.0,
                 files.len(),
                 if snapshot.truncated {
@@ -135,6 +136,7 @@ impl SourceCoverageSummaryProjection {
         };
         Self {
             identity: snapshot.into(),
+            status,
             roots: vec![root],
             navigation,
         }
@@ -391,6 +393,14 @@ impl Render for SourceCoverageToolbar {
         let providers = self.providers.clone();
         let selected = self.provider.clone();
         let filter = self.filter;
+        let show_empty_filter = filter != SourceCoverageFilter::All
+            && self.projection.as_ref().is_some_and(|projection| {
+                projection.navigation.is_empty()
+                    && matches!(
+                        projection.status,
+                        SourceCoverageStatus::Current | SourceCoverageStatus::Partial
+                    )
+            });
         let files = self
             .projection
             .as_ref()
@@ -463,6 +473,17 @@ impl Render for SourceCoverageToolbar {
                         );
                     }
                     menu = menu.separator();
+                    if show_empty_filter {
+                        menu = menu.custom_row(|_, _| {
+                            let message = "No files match this filter";
+                            div()
+                                .id("source-coverage-empty-filter")
+                                .role(gpui::Role::Status)
+                                .aria_label(message)
+                                .child(Label::new(message).color(Color::Muted))
+                                .into_any_element()
+                        });
+                    }
                     for (identity, label, path) in files {
                         let this = this.clone();
                         menu = menu.entry(label, None, move |window, cx| {
@@ -503,7 +524,7 @@ fn status_label(status: SourceCoverageStatus) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use std::{path::Path, sync::Arc};
+    use std::sync::Arc;
 
     use project::ProjectItem as _;
     use project::rust_coverage_provider::RustCoverageArtifactProvider;
@@ -553,16 +574,24 @@ mod tests {
             "/coverage",
             serde_json::json!({
                 "src": {
-                    "lib.rs": include_str!("../../project/test_data/rust_test_provider/physical-workspace/src/lib.rs")
+                    "lib.rs": include_str!("../../project/test_data/rust_test_provider/physical-workspace/src/lib.rs"),
+                    "bin": {
+                        "fixture.rs": include_str!("../../project/test_data/rust_test_provider/physical-workspace/src/bin/fixture.rs")
+                    }
                 }
             }),
         )
         .await;
         let project = Project::test(fs, ["/coverage".as_ref()], cx).await;
-        let source = project.read_with(cx, |project, cx| {
-            project
-                .find_project_path("/coverage/src/lib.rs", cx)
-                .expect("fixture source")
+        let (library, binary) = project.read_with(cx, |project, cx| {
+            (
+                project
+                    .find_project_path("/coverage/src/lib.rs", cx)
+                    .expect("fixture library source"),
+                project
+                    .find_project_path("/coverage/src/bin/fixture.rs", cx)
+                    .expect("fixture binary source"),
+            )
         });
         let (container, cx) = cx.add_window_view(|window, cx| {
             workspace::MultiWorkspace::test_new(project.clone(), window, cx)
@@ -570,11 +599,16 @@ mod tests {
         let workspace = container.read_with(cx, |container, _| container.workspace().clone());
         workspace
             .update_in(cx, |workspace, window, cx| {
-                workspace.open_path(source.clone(), None, true, window, cx)
+                workspace.open_path(library.clone(), None, true, window, cx)
             })
             .await
             .expect("open fixture source");
         cx.run_until_parked();
+        let library_editor = workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .active_item_as::<Editor>(cx)
+                .expect("library editor")
+        });
         let summary = workspace.read_with(cx, |workspace, cx| {
             workspace
                 .active_pane()
@@ -586,63 +620,166 @@ mod tests {
         });
         let store = project.read_with(cx, |project, _| project.source_coverage_store().clone());
         let mut provider = RustCoverageArtifactProvider::new(1);
-
-        for (report, expected_covered) in [
-            (
-                include_bytes!("../../project/test_data/source_coverage/llvm3-unit.json")
-                    .as_slice(),
-                10,
-            ),
-            (
-                include_bytes!("../../project/test_data/source_coverage/llvm3-ignored.json")
-                    .as_slice(),
-                6,
-            ),
-        ] {
+        let mut publish_report = |report: &[u8], cx: &mut gpui::VisualTestContext| {
             let token = provider.begin_run();
             let snapshot = provider
                 .parse_artifact(token, report, |absolute_path| {
-                    (absolute_path == Path::new("/workspace/src/lib.rs")).then(|| source.clone())
+                    match absolute_path.to_str() {
+                        Some("/workspace/src/lib.rs") => Some(library.clone()),
+                        Some("/workspace/src/bin/fixture.rs") => Some(binary.clone()),
+                        _ => None,
+                    }
                 })
                 .expect("real LLVM 3 report should parse");
-            assert_eq!(
-                snapshot
-                    .files
-                    .first()
-                    .expect("mapped fixture file")
-                    .covered_lines,
-                expected_covered
-            );
+            assert_eq!(snapshot.status, SourceCoverageStatus::Current);
             store
                 .update(cx, |store, cx| store.publish(snapshot, cx))
                 .expect("publish parsed report");
             cx.run_until_parked();
-            let gutter_counts = workspace.read_with(cx, |workspace, cx| {
-                workspace
-                    .active_item_as::<Editor>(cx)
-                    .expect("fixture editor")
-                    .read(cx)
-                    .source_coverage_gutter_counts()
+        };
+        let assert_report_rows = |cx: &mut gpui::VisualTestContext, labels: &[&str]| {
+            summary.read_with(cx, |summary, _| {
+                assert!(summary.label.contains("current"), "{}", summary.label);
+                let projection = summary.projection.as_ref().expect("report projection");
+                assert_eq!(projection.status, SourceCoverageStatus::Current);
+                let rows = &projection
+                    .roots
+                    .first()
+                    .expect("coverage provider")
+                    .children;
+                assert_eq!(rows.len(), labels.len());
+                for (row, expected) in rows.iter().zip(labels) {
+                    assert_eq!(row.accessibility_label, *expected);
+                }
             });
+        };
+
+        for (report, row) in [
+            (
+                include_bytes!("../../project/test_data/source_coverage/llvm3-unit.json")
+                    .as_slice(),
+                "Coverage for src/lib.rs, 10 covered lines, 4 uncovered lines",
+            ),
+            (
+                include_bytes!("../../project/test_data/source_coverage/llvm3-ignored.json")
+                    .as_slice(),
+                "Coverage for src/lib.rs, 6 covered lines, 8 uncovered lines",
+            ),
+        ] {
+            publish_report(report, cx);
+            let gutter_counts =
+                library_editor.read_with(cx, |editor, _| editor.source_coverage_gutter_counts());
             assert!(
                 gutter_counts.0 > 0 && gutter_counts.1 > 0,
                 "{gutter_counts:?}"
             );
-            summary.read_with(cx, |summary, _| {
-                assert!(summary.label.contains("current"), "{}", summary.label);
-                let projection = summary.projection.as_ref().expect("report projection");
-                assert_eq!(projection.navigation.len(), 1);
-                assert!(
-                    projection
-                        .roots
-                        .first()
-                        .and_then(|root| root.children.first())
-                        .expect("fixture coverage row")
-                        .accessibility_label
-                        .contains(&format!("{expected_covered} covered lines"))
-                );
+            assert_report_rows(cx, &[row]);
+        }
+
+        publish_report(
+            include_bytes!("../../project/test_data/source_coverage/llvm3-integration.json"),
+            cx,
+        );
+        let uncovered_binary =
+            "Coverage for src/bin/fixture.rs, 0 covered lines, 3 uncovered lines";
+        assert_report_rows(
+            cx,
+            &[
+                uncovered_binary,
+                "Coverage for src/lib.rs, 3 covered lines, 0 uncovered lines",
+            ],
+        );
+        assert_eq!(
+            library_editor.read_with(cx, |editor, _| editor.source_coverage_gutter_counts()),
+            (3, 0)
+        );
+        summary.update(cx, |summary, cx| {
+            summary.filter = SourceCoverageFilter::Uncovered;
+            summary.refresh(cx);
+        });
+        assert_report_rows(cx, &[uncovered_binary]);
+        let open_summary = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                window.activate_a11y_for_test();
+                window.draw(cx).clear(cx);
+                let menu = summary.read(cx).menu.clone();
+                menu.show(window, cx);
+                assert!(menu.is_deployed());
+                for _ in 0..2 {
+                    window.draw(cx).clear(cx);
+                    window.simulate_next_frame(cx);
+                }
+                assert!(menu.is_focused(window, cx));
+            });
+            cx.run_until_parked();
+        };
+        open_summary(cx);
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let tree = window.debug_a11y_tree_json().expect("active coverage menu");
+            assert!(tree.contains(uncovered_binary));
+            assert!(!tree.contains("Coverage for src/lib.rs"));
+        });
+        cx.dispatch_action(menu::SelectLast);
+        cx.dispatch_action(menu::Confirm);
+        cx.run_until_parked();
+        let binary_editor = workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .active_item_as::<Editor>(cx)
+                .expect("navigated binary editor")
+        });
+        binary_editor.read_with(cx, |editor, cx| {
+            assert_eq!(
+                editor
+                    .buffer()
+                    .read(cx)
+                    .as_singleton()
+                    .expect("binary buffer")
+                    .read(cx)
+                    .project_path(cx),
+                Some(binary.clone())
+            );
+            assert_eq!(editor.source_coverage_gutter_counts(), (0, 3));
+        });
+
+        publish_report(
+            include_bytes!("../../project/test_data/source_coverage/llvm3-run.json"),
+            cx,
+        );
+        assert_report_rows(cx, &[]);
+        assert_eq!(
+            binary_editor.read_with(cx, |editor, _| editor.source_coverage_gutter_counts()),
+            (3, 0)
+        );
+        assert_eq!(
+            library_editor.read_with(cx, |editor, _| editor.source_coverage_gutter_counts()),
+            (0, 0),
+            "an editor omitted by the replacement report must clear its old markers"
+        );
+        for filter in [
+            SourceCoverageFilter::Uncovered,
+            SourceCoverageFilter::Partial,
+        ] {
+            summary.update(cx, |summary, cx| {
+                summary.filter = filter;
+                summary.refresh(cx);
+            });
+            open_summary(cx);
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let tree = window.debug_a11y_tree_json().expect("active coverage menu");
+                assert!(tree.contains("No files match this filter"));
+                assert!(!tree.contains("Coverage for src/bin/fixture.rs"));
             });
         }
+        summary.update(cx, |summary, cx| {
+            summary.filter = SourceCoverageFilter::All;
+            summary.refresh(cx);
+        });
+        assert_report_rows(
+            cx,
+            &["Coverage for src/bin/fixture.rs, 3 covered lines, 0 uncovered lines"],
+        );
     }
 
     #[gpui::test]

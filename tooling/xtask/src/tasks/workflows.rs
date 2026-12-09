@@ -235,6 +235,7 @@ fn workflow_files() -> impl IntoIterator<Item = WorkflowFile> {
         WorkflowFile::zed(nix_build::nix_build),
         WorkflowFile::zed(publish_extension_cli::publish_extension_cli),
         WorkflowFile::zed(release::release_copper).with_yaml_renderer(release::release_copper_yaml),
+        WorkflowFile::zed(release::release_groovy).with_yaml_renderer(release::release_groovy_yaml),
         WorkflowFile::zed(website_refresh::website_refresh),
         WorkflowFile::zed(release_nightly::release_nightly),
         WorkflowFile::zed(run_bundling::run_bundling),
@@ -356,6 +357,7 @@ mod tests {
             [
                 "hosted_collab_tests.yml",
                 "release_copper.yml",
+                "release_groovy.yml",
                 "run_tests.yml",
                 "website_refresh.yml"
             ]

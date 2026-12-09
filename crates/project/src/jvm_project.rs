@@ -29,6 +29,19 @@ const MAX_JDTLS_CLASSPATH_ENTRIES: usize = 512;
 const MAX_KOTLIN_WORKSPACE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_KOTLIN_LIBRARIES: usize = 4096;
 
+pub(crate) fn jdtls_preference<'a>(preferences: &'a Value, key: &str) -> Option<&'a Value> {
+    preferences
+        .get(key)
+        .filter(|value| !value.is_null())
+        .or_else(|| jdtls_nested_preference(preferences, key))
+        .filter(|value| !value.is_null())
+}
+
+pub(crate) fn jdtls_nested_preference<'a>(preferences: &'a Value, key: &str) -> Option<&'a Value> {
+    key.split('.')
+        .try_fold(preferences, |value, part| value.get(part))
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct JvmBuildSelectionIntent<'a> {
     pub maven: Option<MavenSelectionIntent<'a>>,
@@ -475,6 +488,12 @@ pub(crate) struct JvmStartupImportControls {
     gradle: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JdtlsStartupDefault {
+    Maven,
+    Gradle,
+}
+
 impl JvmBuildSelectionIntent<'_> {
     pub(crate) fn startup_import_controls(&self) -> JvmStartupImportControls {
         JvmStartupImportControls {
@@ -493,6 +512,14 @@ impl JvmBuildSelectionIntent<'_> {
 const JVM_STARTUP_IMPORT_CONFLICT: &str = "Saved JVM build selection conflicts with advanced JDTLS import settings. Remove projectConfigurations and enabled importer overrides from lsp.jdtls initialization_options/settings, or remove jvm_builds selection; then restart the language server. Existing imported projects still require reconciliation.";
 
 impl JvmStartupImportControls {
+    pub(crate) fn uncontrolled_default(self) -> Option<JdtlsStartupDefault> {
+        match (self.maven, self.gradle) {
+            (true, false) => Some(JdtlsStartupDefault::Gradle),
+            (false, true) => Some(JdtlsStartupDefault::Maven),
+            _ => None,
+        }
+    }
+
     fn controlled_providers(self) -> impl Iterator<Item = &'static str> {
         [(self.maven, "maven"), (self.gradle, "gradle")]
             .into_iter()
@@ -546,10 +573,8 @@ impl JvmStartupImportControls {
             .context(JVM_STARTUP_IMPORT_CONFLICT)?;
         let configuration = object.entry("settings").or_insert_with(|| json!({}));
         self.apply_configuration(configuration)?;
-        if self.maven && self.gradle {
-            // Importer enabled flags do not suppress the SDK's Eclipse metadata importer.
-            object.insert("projectConfigurations".to_owned(), json!([]));
-        }
+        // Importer enabled flags do not suppress the SDK's Eclipse metadata importer.
+        object.insert("projectConfigurations".to_owned(), json!([]));
         Ok(())
     }
 
@@ -805,6 +830,7 @@ pub(crate) fn default_maven_import_inputs(
 ) -> Result<Vec<ProjectPath>> {
     // Gradle selection and errors must not change Maven's candidate intent.
     let settings = settings::JvmBuildSettingsContent {
+        reload: None,
         maven: None,
         gradle: Some(settings::GradleBuildSettingsContent {
             selected_build_files: Some(Vec::new()),
@@ -831,6 +857,7 @@ pub(crate) fn default_gradle_import_inputs(
     worktree_id: WorktreeId,
 ) -> Result<Vec<ProjectPath>> {
     let settings = settings::JvmBuildSettingsContent {
+        reload: None,
         maven: Some(settings::MavenBuildSettingsContent {
             selected_poms: Some(Vec::new()),
             ..Default::default()
@@ -2240,6 +2267,171 @@ fn decode_maven_dependency_graph(response: Value) -> Result<MavenDependencyGraph
     Ok(graph)
 }
 
+/// One Gradle conflict-resolved component with the requested versions that
+/// reached it and the selected version the resolution chose. Origin ranges
+/// stay explicitly unknown: graph admission rejects origin-known graphs.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GradleConflictOrigin {
+    pub component_id: String,
+    pub group: Option<String>,
+    pub module: Option<String>,
+    pub project_path: Option<String>,
+    pub selected_version: Option<String>,
+    pub requested_versions: Vec<GradleRequestedVersion>,
+    pub selection_causes: Vec<GradleSelectionCause>,
+    pub origins_known: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GradleRequestedVersion {
+    pub version: String,
+    pub required_version: String,
+    pub preferred_version: String,
+    pub strict_version: String,
+    pub rejected_versions: Vec<String>,
+}
+
+// The report is bounded so callers can render it without a second graph
+// store; admission already bounds components (4096) and edges (16384).
+const MAX_CONFLICT_ORIGINS: usize = 128;
+const MAX_REQUESTED_VERSIONS: usize = 128;
+const MAX_OMITTED_VERSIONS: usize = 128;
+
+pub fn gradle_conflict_origins(graph: &GradleResolutionGraph) -> Vec<GradleConflictOrigin> {
+    let mut requested: HashMap<&str, Vec<GradleRequestedVersion>> = HashMap::new();
+    for edge in &graph.edges {
+        if !edge.resolved {
+            continue;
+        }
+        let Some(selected) = edge.selected.as_deref() else {
+            continue;
+        };
+        if let GradleDependencySelector::Module {
+            version,
+            required_version,
+            preferred_version,
+            strict_version,
+            rejected_versions,
+            ..
+        } = &edge.requested
+        {
+            let entry = requested.entry(selected).or_default();
+            if entry.len() >= MAX_REQUESTED_VERSIONS {
+                continue;
+            }
+            let candidate = GradleRequestedVersion {
+                version: version.clone(),
+                required_version: required_version.clone(),
+                preferred_version: preferred_version.clone(),
+                strict_version: strict_version.clone(),
+                rejected_versions: rejected_versions.clone(),
+            };
+            if !entry.contains(&candidate) {
+                entry.push(candidate);
+            }
+        }
+    }
+    let mut origins = Vec::new();
+    for component in &graph.components {
+        if origins.len() >= MAX_CONFLICT_ORIGINS {
+            break;
+        }
+        if !component.conflict_resolution {
+            continue;
+        }
+        origins.push(GradleConflictOrigin {
+            component_id: component.id.clone(),
+            group: component.group.clone(),
+            module: component.module.clone(),
+            project_path: component.project_path.clone(),
+            selected_version: component.version.clone(),
+            requested_versions: requested
+                .get(component.id.as_str())
+                .cloned()
+                .unwrap_or_default(),
+            selection_causes: component.selection_causes.clone(),
+            origins_known: graph.origins_known,
+        });
+    }
+    origins
+}
+
+/// One Maven mediated artifact with the winning version and the requested
+/// versions that lost mediation to it. Origin ranges and cycle occurrences
+/// stay explicitly unknown: graph admission rejects graphs claiming them.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MavenConflictOrigin {
+    pub group_id: String,
+    pub artifact_id: String,
+    pub winner_component_id: String,
+    pub winner_version: String,
+    pub omitted_versions: Vec<MavenOmittedVersion>,
+    pub origins_known: bool,
+    pub cycle_count: usize,
+    pub cycle_occurrences_known: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MavenOmittedVersion {
+    pub component_id: String,
+    pub version: String,
+    pub version_constraint: Option<String>,
+    pub premanaged_version: Option<String>,
+}
+
+pub fn maven_conflict_origins(graph: &MavenDependencyGraph) -> Vec<MavenConflictOrigin> {
+    let components: HashMap<&str, &MavenDependencyComponent> = graph
+        .components
+        .iter()
+        .map(|component| (component.id.as_str(), component))
+        .collect();
+    let mut omitted: HashMap<&str, Vec<MavenOmittedVersion>> = HashMap::new();
+    for edge in &graph.edges {
+        if !edge.omitted {
+            continue;
+        }
+        let entry = omitted.entry(edge.selected.as_str()).or_default();
+        if entry.len() >= MAX_OMITTED_VERSIONS {
+            continue;
+        }
+        let Some(component) = components.get(edge.component.as_str()) else {
+            continue;
+        };
+        let candidate = MavenOmittedVersion {
+            component_id: component.id.clone(),
+            version: component.version.clone(),
+            version_constraint: edge.version_constraint.clone(),
+            premanaged_version: edge.premanaged_version.clone(),
+        };
+        if !entry.contains(&candidate) {
+            entry.push(candidate);
+        }
+    }
+    let mut origins = Vec::new();
+    for component in &graph.components {
+        if origins.len() >= MAX_CONFLICT_ORIGINS {
+            break;
+        }
+        let Some(lost) = omitted.get(component.id.as_str()) else {
+            continue;
+        };
+        if lost.is_empty() {
+            continue;
+        }
+        origins.push(MavenConflictOrigin {
+            group_id: component.group_id.clone(),
+            artifact_id: component.artifact_id.clone(),
+            winner_component_id: component.id.clone(),
+            winner_version: component.version.clone(),
+            omitted_versions: lost.clone(),
+            origins_known: graph.origins_known,
+            cycle_count: graph.cycle_count,
+            cycle_occurrences_known: graph.cycle_occurrences_known,
+        });
+    }
+    origins
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MavenProfileDefinition {
     pub id: String,
@@ -2829,6 +3021,41 @@ pub struct GradleTaskOption {
     pub enum_constants: Option<Vec<String>>,
 }
 
+impl GradleTaskOption {
+    fn is_boolean(&self) -> bool {
+        matches!(
+            self.declared_type.as_str(),
+            "boolean" | "java.lang.Boolean" | "org.gradle.api.provider.Property<java.lang.Boolean>"
+        )
+    }
+
+    fn has_boolean_opposite(&self, name: &str) -> bool {
+        self.is_boolean()
+            && match self.name.strip_prefix("no-") {
+                Some(positive_name) => name == positive_name,
+                None => name.strip_prefix("no-") == Some(self.name.as_str()),
+            }
+    }
+}
+
+impl GradleTask {
+    fn option_declaration(&self, name: &str) -> Option<&GradleTaskOption> {
+        if let Some(declaration) = self.options.iter().find(|option| option.name == name) {
+            return Some(declaration);
+        }
+        // An unseen declaration can occupy Gradle's generated opposite spelling.
+        if !self.options_known {
+            return None;
+        }
+        let mut candidates = self
+            .options
+            .iter()
+            .filter(|option| option.has_boolean_opposite(name));
+        let declaration = candidates.next()?;
+        candidates.next().is_none().then_some(declaration)
+    }
+}
+
 fn gradle_enum_constants_are_valid(constants: &[String]) -> bool {
     let mut names = HashSet::new();
     constants.len() <= 128
@@ -3213,7 +3440,8 @@ impl MavenSelectionFacts {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub enum JvmBuildOperation {
     MavenPhase {
         lifecycle: String,
@@ -3228,6 +3456,86 @@ pub enum JvmBuildOperation {
     GradleTask {
         path: String,
     },
+    GradleTaskWithOptions {
+        path: String,
+        options: Vec<GradleOperationOption>,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GradleOperationOption {
+    pub name: String,
+    pub value: Option<String>,
+}
+
+impl JvmBuildOperation {
+    pub fn gradle_task_path(&self) -> Option<&str> {
+        match self {
+            Self::GradleTask { path } | Self::GradleTaskWithOptions { path, .. } => Some(path),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MavenOperationOptions {
+    pub profiles: Vec<MavenOperationProfile>,
+    pub skip_tests: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub non_recursive: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure_policy: Option<MavenReactorFailurePolicy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threads: Option<MavenReactorThreads>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum MavenReactorFailurePolicy {
+    FailFast,
+    FailAtEnd,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(try_from = "String")]
+pub struct MavenReactorThreads(String);
+
+impl TryFrom<String> for MavenReactorThreads {
+    type Error = anyhow::Error;
+
+    fn try_from(value: String) -> Result<Self> {
+        value.parse()
+    }
+}
+
+impl std::str::FromStr for MavenReactorThreads {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        if let Some(cores) = value.strip_suffix('C') {
+            let multiplier: f32 = cores
+                .parse()
+                .ok()
+                .filter(|multiplier: &f32| multiplier.is_finite() && *multiplier > 0.)
+                .context("Maven threads per core must be a positive number, such as 0.5C")?;
+            Ok(Self(format!("{multiplier}C")))
+        } else {
+            let threads: i32 = value
+                .parse()
+                .ok()
+                .filter(|threads| *threads > 0)
+                .context("Maven thread count must be a positive integer, such as 2")?;
+            Ok(Self(threads.to_string()))
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MavenOperationProfile {
+    pub id: String,
+    pub active: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -3237,16 +3545,59 @@ pub struct JvmBuildOperationReceipt {
     pub generation: u64,
     pub module_root: ProjectPath,
     pub operations: Vec<JvmBuildOperation>,
+    pub maven_options: MavenOperationOptions,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct JvmBuildOperationPlan {
     pub template: task::TaskTemplate,
     pub wrapper: ProjectPath,
+    pub uses_wrapper: bool,
     pub build_files: Vec<ProjectPath>,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct JvmBuildOperationSelection {
+    operations: Vec<JvmBuildOperation>,
+    #[serde(default)]
+    maven_options: MavenOperationOptions,
+}
+
 impl JvmBuildOperationReceipt {
+    pub(crate) fn remote_selection_json(&self) -> Result<String> {
+        Ok(serde_json::to_string(&JvmBuildOperationSelection {
+            operations: self.operations.clone(),
+            maven_options: self.maven_options.clone(),
+        })?)
+    }
+
+    pub(crate) fn from_remote_selection(request: &proto::ResolveJvmBuildOperation) -> Result<Self> {
+        let invalid = || anyhow::anyhow!("Invalid JVM operation selection; refresh and retry");
+        let module_path = RelPath::from_unix_str(&request.module_path).map_err(|_| invalid())?;
+        ensure!(
+            module_path.as_unix_str() == request.module_path
+                && request.module_path.len() <= 4096
+                && !request.module_path.chars().any(char::is_control),
+            "{}",
+            invalid()
+        );
+        let selection: JvmBuildOperationSelection =
+            serde_json::from_str(&request.selection_json).map_err(|_| invalid())?;
+        let worktree_id = WorktreeId::from_proto(request.worktree_id);
+        Ok(Self {
+            server_id: LanguageServerId(usize::try_from(request.server_id).map_err(|_| invalid())?),
+            worktree_id,
+            generation: request.snapshot_generation,
+            module_root: ProjectPath {
+                worktree_id,
+                path: module_path.into(),
+            },
+            operations: selection.operations,
+            maven_options: selection.maven_options,
+        })
+    }
+
     pub fn new(
         snapshot: &JdtlsProjectSnapshot,
         current: bool,
@@ -3260,6 +3611,7 @@ impl JvmBuildOperationReceipt {
             generation: snapshot.generation,
             module_root,
             operations,
+            maven_options: MavenOperationOptions::default(),
         };
         receipt.plan(snapshot, current, path_style)?;
         Ok(receipt)
@@ -3270,6 +3622,16 @@ impl JvmBuildOperationReceipt {
         snapshot: &JdtlsProjectSnapshot,
         current: bool,
         path_style: PathStyle,
+    ) -> Result<JvmBuildOperationPlan> {
+        self.plan_with_maven_wrapper(snapshot, current, path_style, |_| false)
+    }
+
+    pub(crate) fn plan_with_maven_wrapper(
+        &self,
+        snapshot: &JdtlsProjectSnapshot,
+        current: bool,
+        path_style: PathStyle,
+        maven_wrapper_available: impl Fn(&RelPath) -> bool,
     ) -> Result<JvmBuildOperationPlan> {
         ensure!(
             current
@@ -3312,10 +3674,54 @@ impl JvmBuildOperationReceipt {
                         && maven.pom.path.file_name() == Some("pom.xml"),
                     "The selected Maven POM does not match its module; refresh before running operations"
                 );
+                let wrapper_name = if path_style.is_windows() {
+                    "mvnw.cmd"
+                } else {
+                    "mvnw"
+                };
+                let wrapper_file = RelPath::from_unix_str(wrapper_name)?;
+                let mut root = RelPath::empty_arc();
+                let mut reactor_poms = vec![maven.pom.clone()];
+                let mut member = &self.module_root;
+                // Only a current provider module edge can supply a nested reactor wrapper.
+                while !member.path.is_empty() {
+                    if maven_wrapper_available(&member.path.join(wrapper_file)) {
+                        root = member.path.clone();
+                        break;
+                    }
+                    let mut parents = snapshot.projects.iter().filter(|parent| {
+                        parent.module_root.worktree_id == self.worktree_id
+                            && parent.module_root.path != member.path
+                            && member.path.starts_with(&parent.module_root.path)
+                            && parent.membership.is_imported()
+                            && parent.imported_build_kind == JdtlsImportedBuildKind::Maven
+                            && parent.maven.as_ref().is_some_and(|model| {
+                                model.pom.worktree_id == self.worktree_id
+                                    && model.pom.path.parent()
+                                        == Some(parent.module_root.path.as_ref())
+                                    && model.pom.path.file_name() == Some("pom.xml")
+                                    && model.modules.contains(member)
+                            })
+                    });
+                    let Some(parent) = parents.next().filter(|_| parents.next().is_none()) else {
+                        break;
+                    };
+                    if let Some(model) = &parent.maven {
+                        reactor_poms.push(model.pom.clone());
+                    }
+                    member = &parent.module_root;
+                }
+                let pom_argument = maven.pom.path.strip_prefix(&root).map_err(|_| {
+                    anyhow::anyhow!("The selected Maven POM is outside its wrapper root")
+                })?;
+                if root.is_empty() {
+                    reactor_poms.truncate(1);
+                }
                 arguments.extend([
                     "--file".into(),
-                    maven.pom.path.display(path_style).to_string(),
+                    pom_argument.display(path_style).to_string(),
                 ]);
+                self.maven_options.append_arguments(maven, &mut arguments)?;
                 for operation in &self.operations {
                     let argument = match operation {
                         JvmBuildOperation::MavenPhase { lifecycle, phase } => {
@@ -3348,23 +3754,25 @@ impl JvmBuildOperationReceipt {
                             );
                             format!("{group}:{artifact}:{version}:{goal}")
                         }
-                        JvmBuildOperation::GradleTask { .. } => {
+                        JvmBuildOperation::GradleTask { .. }
+                        | JvmBuildOperation::GradleTaskWithOptions { .. } => {
                             anyhow::bail!("Select operations from one build system")
                         }
                     };
                     arguments.push(argument);
                 }
                 (
-                    RelPath::empty_arc(),
-                    match path_style {
-                        PathStyle::Unix => "mvnw",
-                        PathStyle::Windows => "mvnw.cmd",
-                    },
-                    vec![maven.pom.clone()],
+                    root,
+                    wrapper_name,
+                    reactor_poms,
                     "Run Maven operations offline",
                 )
             }
             JdtlsImportedBuildKind::Gradle => {
+                ensure!(
+                    self.maven_options == MavenOperationOptions::default(),
+                    "Maven profiles and test settings apply only to Maven operations"
+                );
                 let gradle = project
                     .gradle
                     .as_ref()
@@ -3374,18 +3782,77 @@ impl JvmBuildOperationReceipt {
                         && self.module_root.path.starts_with(&gradle.build_root.path),
                     "The selected Gradle build root does not own the module; refresh before running tasks"
                 );
+                if self.operations.iter().any(|operation| {
+                    matches!(operation, JvmBuildOperation::GradleTaskWithOptions { .. })
+                }) {
+                    // Gradle then parses these names as task options even when they match a global flag.
+                    arguments.push("--".into());
+                }
                 for operation in &self.operations {
-                    let JvmBuildOperation::GradleTask { path } = operation else {
-                        anyhow::bail!("Select operations from one build system");
-                    };
+                    let path = operation
+                        .gradle_task_path()
+                        .context("Select operations from one build system")?;
                     ensure!(
                         path.starts_with(':')
                             && path.len() <= 4096
-                            && !path.chars().any(char::is_control)
-                            && gradle.tasks.iter().any(|task| task.path == *path),
+                            && !path.chars().any(char::is_control),
                         "The selected Gradle task is unavailable; refresh and select a discovered task"
                     );
-                    arguments.push(path.clone());
+                    let task = gradle.tasks.iter().find(|task| task.path == path)
+                        .context("The selected Gradle task is unavailable; refresh and select a discovered task")?;
+                    arguments.push(path.to_owned());
+                    if let JvmBuildOperation::GradleTaskWithOptions { options, .. } = operation {
+                        ensure!(
+                            self.operations
+                                .iter()
+                                .filter(|candidate| candidate.gradle_task_path() == Some(path))
+                                .count()
+                                == 1,
+                            "A Gradle task with options can appear only once in an ordered run"
+                        );
+                        ensure!(
+                            !options.is_empty() && options.len() <= 32,
+                            "Configure between one and 32 Gradle task options"
+                        );
+                        for option in options {
+                            ensure!(
+                                !option.name.is_empty()
+                                    && option.name.len() <= 128
+                                    && option
+                                        .name
+                                        .as_bytes()
+                                        .first()
+                                        .is_some_and(u8::is_ascii_alphanumeric)
+                                    && option.name.bytes().all(|byte| byte.is_ascii_alphanumeric()
+                                        || matches!(byte, b'-' | b'_')),
+                                "Use a declared option for the selected Gradle task"
+                            );
+                            let declaration = task.option_declaration(&option.name).context(
+                                "Use a declared option for the selected Gradle task. Opposite flags require complete task metadata",
+                            )?;
+                            if declaration.is_boolean() {
+                                ensure!(
+                                    option.value.is_none(),
+                                    "Boolean Gradle task options use a flag such as --option or its available opposite --no-option"
+                                );
+                            } else {
+                                ensure!(
+                                    option.value.is_some(),
+                                    "Supply a value for the selected Gradle task option using --option=value"
+                                );
+                            }
+                            let mut argument = format!("--{}", option.name);
+                            if let Some(value) = &option.value {
+                                ensure!(
+                                    value.len() <= 4096 && !value.chars().any(char::is_control),
+                                    "Gradle task option values must be bounded and contain no control characters"
+                                );
+                                argument.push('=');
+                                argument.push_str(value);
+                            }
+                            arguments.push(argument);
+                        }
+                    }
                 }
                 let build_files = [
                     "settings.gradle",
@@ -3426,10 +3893,8 @@ impl JvmBuildOperationReceipt {
         ensure!(
             [root.as_unix_str(), wrapper.path.as_unix_str()]
                 .into_iter()
-                .all(|path| path.len() <= 4096
-                    && !path.contains('$')
-                    && !path.chars().any(char::is_control)),
-            "This build path cannot be resolved safely; use a path without controls or dollar signs"
+                .all(|path| path.len() <= 4096 && !path.chars().any(char::is_control)),
+            "This build path cannot be resolved safely; use a bounded path without control characters"
         );
         ensure!(
             arguments.iter().map(String::len).sum::<usize>() <= 64 * 1024
@@ -3445,22 +3910,90 @@ impl JvmBuildOperationReceipt {
         let cwd = if root.is_empty() {
             "$ZED_WORKTREE_ROOT".to_string()
         } else {
-            format!("$ZED_WORKTREE_ROOT{separator}{}", root.display(path_style))
+            let directory = root.display(path_style).to_string().replace('$', "$$");
+            format!("$ZED_WORKTREE_ROOT{separator}{directory}")
         };
+        let wrapper_path = wrapper
+            .path
+            .display(path_style)
+            .to_string()
+            .replace('$', "$$");
         Ok(JvmBuildOperationPlan {
             template: task::TaskTemplate {
                 label: label.into(),
-                command: format!(
-                    "$ZED_WORKTREE_ROOT{separator}{}",
-                    wrapper.path.display(path_style)
-                ),
+                command: format!("$ZED_WORKTREE_ROOT{separator}{wrapper_path}"),
                 args: arguments,
                 cwd: Some(cwd),
                 ..Default::default()
             },
             wrapper,
+            uses_wrapper: true,
             build_files,
         })
+    }
+}
+
+impl MavenOperationOptions {
+    pub fn option_count(&self) -> usize {
+        self.profiles.len()
+            + usize::from(self.skip_tests)
+            + usize::from(self.non_recursive)
+            + usize::from(self.failure_policy.is_some())
+            + usize::from(self.threads.is_some())
+    }
+
+    fn append_arguments(&self, maven: &MavenProject, arguments: &mut Vec<String>) -> Result<()> {
+        ensure!(
+            self.profiles.len() <= 32,
+            "Configure at most 32 Maven profiles"
+        );
+        let mut seen = HashSet::new();
+        let mut selectors = Vec::with_capacity(self.profiles.len());
+        for profile in &self.profiles {
+            let id = profile.id.as_str();
+            ensure!(
+                id.len() <= 256
+                    && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+                    && id
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric()
+                            || matches!(byte, b'-' | b'_' | b'.'))
+                    && (maven.profiles.contains_key(id)
+                        || maven
+                            .profile_definitions
+                            .iter()
+                            .any(|profile| profile.id == id)),
+                "Select a profile declared by the current Maven model"
+            );
+            ensure!(seen.insert(id), "Configure each Maven profile only once");
+            selectors.push(if profile.active {
+                id.to_owned()
+            } else {
+                format!("!{id}")
+            });
+        }
+        if !selectors.is_empty() {
+            arguments.extend(["--activate-profiles".into(), selectors.join(",")]);
+        }
+        if self.skip_tests {
+            arguments.push("-DskipTests".into());
+        }
+        if self.non_recursive {
+            arguments.push("--non-recursive".into());
+        }
+        if let Some(policy) = self.failure_policy {
+            arguments.push(
+                match policy {
+                    MavenReactorFailurePolicy::FailFast => "--fail-fast",
+                    MavenReactorFailurePolicy::FailAtEnd => "--fail-at-end",
+                }
+                .into(),
+            );
+        }
+        if let Some(threads) = &self.threads {
+            arguments.extend(["--threads".into(), threads.0.clone()]);
+        }
+        Ok(())
     }
 }
 
@@ -3472,6 +4005,19 @@ pub struct ProviderRefreshToken {
 }
 
 pub type JdtlsRefreshToken = ProviderRefreshToken;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GradleTopologyUnavailable;
+
+impl std::fmt::Display for GradleTopologyUnavailable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(
+            "Cached Gradle build topology is unavailable on the project host. Use Reimport Gradle projects, then Synchronize metadata.",
+        )
+    }
+}
+
+impl std::error::Error for GradleTopologyUnavailable {}
 
 impl ProviderRefreshToken {
     pub fn generation(self) -> u64 {
@@ -3491,16 +4037,25 @@ pub struct ProviderProjectState<Project, Metadata = ()> {
     generation: u64,
     stale: bool,
     failed_import: Option<LanguageServerId>,
+    started_import: Option<LanguageServerId>,
+    blocked_provider_import: Option<LanguageServerId>,
     pending_import_refresh: Option<LanguageServerId>,
     import_operation: Option<ProviderRefreshToken>,
-    failed_query: Option<ProviderRefreshToken>,
+    failed_query: Option<(ProviderRefreshToken, Option<GradleTopologyUnavailable>)>,
     pending: Option<ProviderRefreshToken>,
     snapshot: Option<ProviderProjectSnapshot<Project, Metadata>>,
     pending_metadata: Metadata,
+    remote_operation_generation: Option<(ProviderRefreshToken, u64)>,
 }
 
 pub type JdtlsProjectState = ProviderProjectState<JdtlsProject, Option<MavenSelectionFacts>>;
 pub type KotlinWorkspaceState = ProviderProjectState<KotlinWorkspaceProject>;
+
+impl KotlinWorkspaceState {
+    pub fn can_query(&self, server_id: LanguageServerId) -> bool {
+        self.started_import() != Some(server_id) && self.failed_import() != Some(server_id)
+    }
+}
 
 impl<Project, Metadata: Default> Default for ProviderProjectState<Project, Metadata> {
     fn default() -> Self {
@@ -3508,13 +4063,69 @@ impl<Project, Metadata: Default> Default for ProviderProjectState<Project, Metad
             generation: 0,
             stale: false,
             failed_import: None,
+            started_import: None,
+            blocked_provider_import: None,
             pending_import_refresh: None,
             import_operation: None,
             failed_query: None,
             pending: None,
             snapshot: None,
             pending_metadata: Metadata::default(),
+            remote_operation_generation: None,
         }
+    }
+}
+
+impl JdtlsProjectState {
+    pub(crate) fn blocked_provider_import(&self) -> Option<LanguageServerId> {
+        self.blocked_provider_import
+    }
+
+    pub(crate) fn update_provider_import_blocked(
+        &mut self,
+        server_id: LanguageServerId,
+        blocked: bool,
+    ) -> Result<bool> {
+        if self.import_operation.is_some()
+            || self.failed_import == Some(server_id)
+            || blocked == (self.blocked_provider_import == Some(server_id))
+        {
+            return Ok(false);
+        }
+        self.mark_stale()?;
+        self.failed_query = None;
+        self.blocked_provider_import = blocked.then_some(server_id);
+        Ok(true)
+    }
+
+    pub(crate) fn finish_remote(
+        &mut self,
+        token: ProviderRefreshToken,
+        projects: Vec<JdtlsProject>,
+        partial: bool,
+        metadata: Option<MavenSelectionFacts>,
+        host_operation_generation: Option<u64>,
+    ) -> bool {
+        if !self.finish_with_metadata(token, projects, partial, metadata) {
+            return false;
+        }
+        self.remote_operation_generation = host_operation_generation
+            .filter(|generation| *generation != 0)
+            .map(|generation| (token, generation));
+        true
+    }
+
+    pub(crate) fn host_operation_generation(
+        &self,
+        server_id: LanguageServerId,
+        snapshot_generation: u64,
+    ) -> Option<u64> {
+        let (token, generation) = self.remote_operation_generation?;
+        (self.snapshot_is_current()
+            && token.server_id == server_id
+            && token.generation == snapshot_generation
+            && self.generation == snapshot_generation)
+            .then_some(generation)
     }
 }
 
@@ -3539,6 +4150,7 @@ impl<Project, Metadata: Default> ProviderProjectState<Project, Metadata> {
         };
         self.stale = true;
         self.failed_import = None;
+        self.started_import = None;
         self.pending_import_refresh = None;
         self.failed_query = None;
         self.pending = Some(token);
@@ -3587,6 +4199,23 @@ impl<Project, Metadata: Default> ProviderProjectState<Project, Metadata> {
         true
     }
 
+    pub(crate) fn finish_import_without_membership_change(
+        &mut self,
+        token: ProviderRefreshToken,
+    ) -> bool {
+        if !self.finish_import_operation(token) {
+            return false;
+        }
+        if let Some(snapshot) = self.snapshot.as_mut()
+            && snapshot.server_id == token.server_id
+            && snapshot.worktree_id == token.worktree_id
+        {
+            snapshot.generation = token.generation;
+            self.stale = false;
+        }
+        true
+    }
+
     pub fn finish(
         &mut self,
         token: ProviderRefreshToken,
@@ -3610,6 +4239,7 @@ impl<Project, Metadata: Default> ProviderProjectState<Project, Metadata> {
         self.pending_metadata = Metadata::default();
         self.stale = false;
         self.failed_import = None;
+        self.started_import = None;
         self.pending_import_refresh = None;
         self.failed_query = None;
         self.snapshot = Some(ProviderProjectSnapshot {
@@ -3624,13 +4254,21 @@ impl<Project, Metadata: Default> ProviderProjectState<Project, Metadata> {
     }
 
     pub fn fail(&mut self, token: ProviderRefreshToken) -> bool {
+        self.fail_with_recovery(token, None)
+    }
+
+    pub(crate) fn fail_with_recovery(
+        &mut self,
+        token: ProviderRefreshToken,
+        recovery: Option<GradleTopologyUnavailable>,
+    ) -> bool {
         if self.pending != Some(token) {
             return false;
         }
         self.import_operation = None;
         self.pending = None;
         self.pending_metadata = Metadata::default();
-        self.failed_query = Some(token);
+        self.failed_query = Some((token, recovery));
         true
     }
 
@@ -3657,12 +4295,18 @@ impl<Project, Metadata: Default> ProviderProjectState<Project, Metadata> {
         }
         if self
             .failed_query
-            .is_some_and(|token| token.server_id == server_id)
+            .is_some_and(|(token, _)| token.server_id == server_id)
         {
             self.failed_query = None;
         }
         if self.failed_import == Some(server_id) {
             self.failed_import = None;
+        }
+        if self.started_import == Some(server_id) {
+            self.started_import = None;
+        }
+        if self.blocked_provider_import == Some(server_id) {
+            self.blocked_provider_import = None;
         }
         if self.pending_import_refresh == Some(server_id) {
             self.pending_import_refresh = None;
@@ -3692,11 +4336,13 @@ impl<Project, Metadata: Default> ProviderProjectState<Project, Metadata> {
         }
         if self
             .failed_query
-            .is_some_and(|token| token.worktree_id == worktree_id)
+            .is_some_and(|(token, _)| token.worktree_id == worktree_id)
         {
             self.failed_query = None;
         }
         self.failed_import = None;
+        self.started_import = None;
+        self.blocked_provider_import = None;
         self.pending_import_refresh = None;
     }
 
@@ -3711,6 +4357,7 @@ impl<Project, Metadata: Default> ProviderProjectState<Project, Metadata> {
         self.pending_metadata = Metadata::default();
         self.stale = true;
         self.failed_import = None;
+        self.started_import = None;
         self.pending_import_refresh = None;
         self.generation = self
             .generation
@@ -3719,8 +4366,20 @@ impl<Project, Metadata: Default> ProviderProjectState<Project, Metadata> {
         Ok(())
     }
 
+    pub fn mark_import_started(&mut self, server_id: LanguageServerId) -> Result<()> {
+        self.mark_stale()?;
+        self.failed_query = None;
+        self.started_import = Some(server_id);
+        Ok(())
+    }
+
+    pub fn started_import(&self) -> Option<LanguageServerId> {
+        self.started_import
+    }
+
     pub fn mark_import_failed(&mut self, server_id: LanguageServerId) -> Result<()> {
         self.mark_stale()?;
+        self.failed_query = None;
         self.failed_import = Some(server_id);
         Ok(())
     }
@@ -3757,7 +4416,19 @@ impl<Project, Metadata: Default> ProviderProjectState<Project, Metadata> {
     }
 
     pub fn failed_query(&self) -> Option<ProviderRefreshToken> {
-        self.failed_query
+        self.failed_query.map(|(token, _)| token)
+    }
+
+    pub(crate) fn query_recovery(
+        &self,
+        token: ProviderRefreshToken,
+    ) -> Option<GradleTopologyUnavailable> {
+        let (failed, recovery) = self.failed_query?;
+        if failed == token && self.generation == token.generation {
+            recovery
+        } else {
+            None
+        }
     }
 
     pub fn failed_import(&self) -> Option<LanguageServerId> {
@@ -5622,13 +6293,29 @@ pub fn is_project_input(path: &RelPath) -> bool {
     );
     let version_catalog = path.extension() == Some("toml")
         && path.components().any(|component| component == "gradle");
+    let wrapper_support = path.parent().is_some_and(|parent| {
+        parent.file_name() == Some("wrapper")
+            && matches!(
+                (
+                    parent.parent().and_then(RelPath::file_name),
+                    path.file_name()
+                ),
+                (Some("gradle"), Some("gradle-wrapper.jar"))
+                    | (
+                        Some(".mvn"),
+                        Some("maven-wrapper.jar" | "MavenWrapperDownloader.java")
+                    )
+            )
+    });
+    let daemon_criteria = path.file_name() == Some("gradle-daemon-jvm.properties")
+        && path.parent().and_then(RelPath::file_name) == Some("gradle");
     let build_source = path
         .components()
         .collect::<Vec<_>>()
         .windows(2)
         .any(|components| components == ["buildSrc", "src"])
         && matches!(path.extension(), Some("java" | "kt" | "groovy"));
-    build_configuration || version_catalog || build_source
+    build_configuration || version_catalog || wrapper_support || daemon_criteria || build_source
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -5658,6 +6345,7 @@ impl ImportedOwnershipCoverage {
 pub(crate) struct JdtlsProjectQuery {
     pub projects: Vec<(String, JdtlsProjectSettings)>,
     pub ownership: ImportedOwnershipCoverage,
+    pub partial: bool,
 }
 
 fn imported_ownership_scope_folders(
@@ -5693,8 +6381,10 @@ pub(crate) async fn query_jdtls_projects(
     server: Arc<LanguageServer>,
     request_timeout: Duration,
     background_executor: BackgroundExecutor,
+    worktree_root: &Path,
     maven_root: Option<PathBuf>,
     imported_build_root: Option<PathBuf>,
+    pinned_companion: bool,
 ) -> Result<JdtlsProjectQuery> {
     // The installed Java proxy answered these read-only commands in a direct
     // probe, while Groovy's capability snapshot omitted them. Validate the
@@ -5711,7 +6401,13 @@ pub(crate) async fn query_jdtls_projects(
         .into_response()
         .context("query JDTLS projects")?
         .context("JDTLS returned no project list")?;
-    let project_uris = imported_project_uris(projects)?;
+    let (project_uris, mut partial) = worktree_imported_project_uris(projects, worktree_root)?;
+    if pinned_companion
+        && let Some(root) = imported_build_root.as_ref()
+        && crate::lsp_store::recover_pinned_companion_commands(&server, root, request_timeout).await
+    {
+        log::info!("Recovered the pinned JDTLS companion command set after its cached probe");
+    }
     let resources = server
         .request::<lsp::request::ExecuteCommand>(
             lsp::ExecuteCommandParams {
@@ -5726,7 +6422,11 @@ pub(crate) async fn query_jdtls_projects(
         .await
         .into_response();
     let resources = match resources {
-        Ok(Some(resources)) => Some(imported_project_uris(resources)?),
+        Ok(Some(resources)) => {
+            let (resources, omitted) = worktree_imported_project_uris(resources, worktree_root)?;
+            partial |= omitted;
+            Some(resources)
+        }
         Ok(None) => {
             log::warn!(
                 "JDTLS imported resource enumeration unavailable; refresh or check provider setup"
@@ -5800,22 +6500,37 @@ pub(crate) async fn query_jdtls_projects(
         }
     }
     check_module_count(result.len())?;
+    let mut maven_roots = maven_root.into_iter().collect::<BTreeSet<_>>();
+    let initialized_folders = server.workspace_folders();
     if let Some(root) = imported_build_root {
         let folders = imported_ownership_scope_folders(
-            server
-                .workspace_folders()
+            initialized_folders
                 .iter()
                 .map(|folder| folder.as_str().to_owned()),
             &root,
         )?;
         let (namespace_kinds_complete, kinds_complete) =
             query_imported_build_kinds(&server, request_timeout, &root, &mut result).await?;
+        let provider_roots = imported_build_read_roots(
+            initialized_folders
+                .iter()
+                .map(|folder| folder.as_str().to_owned()),
+            &root,
+        )?;
         let mut complete = resource_enumeration_complete && kinds_complete;
         let mut imported_count = 0;
         for (uri, settings) in &result {
-            if settings.membership.is_imported() && file_uri_path(uri)?.starts_with(&root) {
+            let project_path = file_uri_path(uri)?;
+            if settings.membership.is_imported() && project_path.starts_with(&root) {
                 imported_count += 1;
                 complete &= settings.imported_build_kind != JdtlsImportedBuildKind::Unknown;
+                if settings.imported_build_kind == JdtlsImportedBuildKind::Maven
+                    && let Some(scope) = provider_roots
+                        .iter()
+                        .find(|scope| project_path.starts_with(scope))
+                {
+                    maven_roots.insert(scope.clone());
+                }
             }
         }
         ensure!(
@@ -5860,27 +6575,31 @@ pub(crate) async fn query_jdtls_projects(
                 })
                 .cloned()
         });
-    if let Some(root) = maven_root
-        && let Some(command) = maven_command
-    {
-        let root_uri = url::Url::from_directory_path(&root)
-            .map_err(|()| anyhow::anyhow!("Maven project root is unavailable"))?;
-        let response = server
-            .request::<lsp::request::ExecuteCommand>(
-                lsp::ExecuteCommandParams {
-                    command,
-                    arguments: vec![json!({"rootUri": root_uri, "cachedOnly": true})],
-                    ..Default::default()
-                },
-                request_timeout,
-            )
-            .await
-            .into_response()
-            .context(
-                "Could not read cached Maven metadata; check import/cache settings and refresh",
-            )?
-            .context("Maven model provider returned no data")?;
-        merge_maven_model(&mut result, response, &root)?;
+    if let Some(command) = maven_command {
+        for root in maven_roots {
+            let root_uri = url::Url::from_directory_path(&root)
+                .map_err(|()| anyhow::anyhow!("Maven project root is unavailable"))?;
+            let response = server
+                .request::<lsp::request::ExecuteCommand>(
+                    lsp::ExecuteCommandParams {
+                        command: command.clone(),
+                        arguments: vec![json!({"rootUri": root_uri, "cachedOnly": true})],
+                        ..Default::default()
+                    },
+                    request_timeout,
+                )
+                .await
+                .into_response()
+                .context(
+                    "Could not read cached Maven metadata; check import/cache settings and refresh",
+                )?
+                .context("Maven model provider returned no data")?;
+            ensure!(
+                server.workspace_folders() == initialized_folders,
+                "Initialized Maven folders changed during refresh; retry"
+            );
+            merge_maven_model(&mut result, response, &root)?;
+        }
     }
     let launch_java_home = jdtls_launch_java_home(server.binary()).map(Path::to_path_buf);
     let projects = background_executor
@@ -5902,6 +6621,7 @@ pub(crate) async fn query_jdtls_projects(
     Ok(JdtlsProjectQuery {
         projects,
         ownership,
+        partial,
     })
 }
 
@@ -5938,7 +6658,7 @@ fn imported_build_identity_path(uri: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn imported_build_read_roots(
+pub(crate) fn imported_build_read_roots(
     workspace_folders: impl IntoIterator<Item = String>,
     worktree_root: &Path,
 ) -> Result<Vec<PathBuf>> {
@@ -6135,6 +6855,29 @@ fn imported_project_uris(value: serde_json::Value) -> Result<Vec<String>> {
         );
     }
     Ok(uris)
+}
+
+fn worktree_imported_project_uris(
+    value: Value,
+    worktree_root: &Path,
+) -> Result<(Vec<String>, bool)> {
+    let uris = imported_project_uris(value)?;
+    let mut projects = Vec::with_capacity(uris.len());
+    let mut omitted = false;
+    for uri in uris {
+        let path = file_uri_path(&uri)?;
+        if path.starts_with(worktree_root)
+            && !path
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+        {
+            projects.push(uri);
+        } else {
+            // JDTLS enumerates its own workspace resources alongside user projects.
+            omitted = true;
+        }
+    }
+    Ok((projects, omitted))
 }
 
 pub async fn query_gradle_project_metadata(
@@ -7425,6 +8168,16 @@ pub(crate) struct ScopedGradleAssociation {
     java_nature: bool,
 }
 
+/// Provider-proven composite grouping root captured from the qualified
+/// cached topology: `present` marks a visible same-worktree directory and
+/// `imported` distinguishes imported membership from model-only grouping.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct GradleGroupingRoot {
+    pub(crate) build: PathBuf,
+    pub(crate) present: bool,
+    pub(crate) imported: bool,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct ScopedGradleMetadataQuery {
     worktree_root: PathBuf,
@@ -7468,6 +8221,8 @@ pub(crate) struct ScopedGradleImports {
     roots: Vec<PathBuf>,
     initialized_roots: Vec<PathBuf>,
     imports: Vec<SelectedGradleImport>,
+    grouping_roots: Vec<GradleGroupingRoot>,
+    captured_scopes: Vec<PathBuf>,
     path_style: PathStyle,
 }
 
@@ -7573,6 +8328,8 @@ impl ScopedGradleImports {
             roots,
             initialized_roots: Vec::new(),
             imports: Vec::new(),
+            grouping_roots: Vec::new(),
+            captured_scopes: Vec::new(),
             path_style: snapshot.path_style(),
         }))
     }
@@ -7616,6 +8373,8 @@ impl ScopedGradleImports {
             roots: Vec::new(),
             initialized_roots: Vec::new(),
             imports: Vec::new(),
+            grouping_roots: Vec::new(),
+            captured_scopes: Vec::new(),
             path_style: snapshot.path_style(),
         })
     }
@@ -7655,6 +8414,7 @@ impl ScopedGradleImports {
                 [
                     "groovy.gradle.projectDetails.v4",
                     "groovy.gradle.importedBuildRoots",
+                    "groovy.gradle.importedBuildRoots.v2",
                     "groovy.gradle.importedProjects",
                 ]
                 .iter()
@@ -7721,6 +8481,9 @@ impl ScopedGradleImports {
         if self.is_empty_selection() {
             return Ok(Vec::new());
         }
+        if self.grouping_roots.is_empty() {
+            return Err(GradleTopologyUnavailable.into());
+        }
         self.imports.iter().filter(|import| !self.ignored.iter().any(|ignored| import.root.starts_with(ignored)))
             .map(|import| {
                 let (workspace, build) = import.scoped_roots()?;
@@ -7771,16 +8534,7 @@ impl ScopedGradleImports {
 
     pub(crate) fn supports_default_policy(server: &LanguageServer) -> bool {
         Self::policy_commands_available(server)
-            && server
-                .capabilities()
-                .execute_command_provider
-                .as_ref()
-                .is_some_and(|provider| {
-                    provider
-                        .commands
-                        .iter()
-                        .any(|command| command == "groovy.gradle.defaultImportRoots")
-                })
+            && GradleDefaultImportRootsQuery::is_supported(server)
     }
 
     fn for_empty(
@@ -7826,6 +8580,8 @@ impl ScopedGradleImports {
             roots: Vec::new(),
             initialized_roots: Vec::new(),
             imports: Vec::new(),
+            grouping_roots: Vec::new(),
+            captured_scopes: Vec::new(),
             path_style: snapshot.path_style(),
         })
     }
@@ -7979,6 +8735,239 @@ impl ScopedGradleImports {
         }
         rows.sort_by(|left, right| left.project.cmp(&right.project));
         Ok(rows)
+    }
+
+    pub(crate) async fn capture_grouping_roots(
+        &mut self,
+        scope: &Path,
+        server: Arc<LanguageServer>,
+        request_timeout: Duration,
+        snapshot: &Snapshot,
+    ) -> Result<()> {
+        self.validate_initialized_folders(&server)?;
+        ensure!(
+            self.initialized_roots.iter().any(|root| root == scope),
+            "Gradle cached composite scope changed; refresh before synchronizing metadata"
+        );
+        ensure!(
+            !self
+                .captured_scopes
+                .iter()
+                .any(|captured| captured == scope),
+            "Gradle cached composite grouping roots are already captured; refresh before retrying"
+        );
+        let parameters = lsp::ExecuteCommandParams {
+            command: "groovy.gradle.importedBuildRoots.v2".into(),
+            arguments: vec![
+                json!({"rootUri": selected_import_uri(scope, true)?, "cachedOnly": true}),
+            ],
+            ..Default::default()
+        };
+        let value = request_selected_jdtls_phase(server, &parameters, request_timeout, "Gradle",
+            "cached composite topology read",
+            "Current Gradle composite ownership is unavailable; check extension setup and refresh or reimport before synchronizing metadata")
+            .await?;
+        let grouping = self.validate_grouping_roots_reply(scope, value, snapshot)?;
+        self.grouping_roots.extend(grouping);
+        self.captured_scopes.push(scope.to_path_buf());
+        Ok(())
+    }
+
+    fn validate_grouping_roots_reply(
+        &self,
+        scope: &Path,
+        value: Value,
+        snapshot: &Snapshot,
+    ) -> Result<Vec<GradleGroupingRoot>> {
+        let invalid = || {
+            anyhow::anyhow!(
+                "Gradle cached composite topology is invalid, incomplete or stale; preserve settings and refresh or reimport before synchronizing metadata"
+            )
+        };
+        let bounded = |value: &Value| {
+            value
+                .as_str()
+                .is_some_and(|text| text.len() <= 4096 && !text.chars().any(char::is_control))
+        };
+        let object = value.as_object().ok_or_else(invalid)?;
+        ensure!(
+            object.len() == 8
+                && object.get("rootUri").is_some_and(bounded)
+                && object.get("topologies").and_then(Value::as_array).is_some()
+                && object
+                    .get("projects")
+                    .and_then(Value::as_array)
+                    .is_some_and(|projects| projects.len() <= 128
+                        && projects.iter().all(|project| project
+                            .as_object()
+                            .is_some_and(|object| object.len() == 3)
+                            && project.get("projectUri").is_some_and(bounded)
+                            && project.get("buildRootUri").is_some_and(bounded))),
+            "{}",
+            invalid()
+        );
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Reply {
+            version: u32,
+            root_uri: String,
+            cached_only: bool,
+            read_only: bool,
+            partial: bool,
+            full_synchronization_known: bool,
+            projects: Vec<Record>,
+            topologies: Vec<Topology>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Record {
+            project_uri: String,
+            build_root_uri: String,
+            // Typed as a raw value so the v2 topology reply is validated for
+            // boolean nature without depending on the v1 membership meaning.
+            java_nature: serde_json::Value,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Topology {
+            connection_root_uri: String,
+            topology_known: bool,
+            projects: Vec<TopologyRecord>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct TopologyRecord {
+            build_root_uri: String,
+            project_uri: String,
+            project_path: String,
+        }
+        let reply: Reply = serde_json::from_value(value).map_err(|_| invalid())?;
+        ensure!(
+            reply.version == 2
+                && reply.cached_only
+                && reply.read_only
+                && !reply.full_synchronization_known
+                && imported_build_identity_path(&reply.root_uri).map_err(|_| invalid())? == scope,
+            "{}",
+            invalid()
+        );
+        ensure!(
+            reply
+                .projects
+                .iter()
+                .all(|record| record.java_nature.is_boolean()),
+            "{}",
+            invalid()
+        );
+        let imported_builds = reply
+            .projects
+            .iter()
+            .map(|record| (record.project_uri.as_str(), record.build_root_uri.as_str()))
+            .collect::<HashMap<&str, &str>>();
+        // The imported membership is reported separately and stays complete even
+        // when the topology cache is unknown; partial must name that honestly.
+        let any_unknown = reply
+            .topologies
+            .iter()
+            .any(|topology| !topology.topology_known);
+        ensure!(
+            reply.partial == any_unknown
+                && reply
+                    .topologies
+                    .iter()
+                    .all(|topology| { topology.topology_known || topology.projects.is_empty() }),
+            "{}",
+            invalid()
+        );
+        let mut grouping = BTreeSet::new();
+        let mut identities = BTreeSet::new();
+        let mut seen_roots = BTreeSet::new();
+        let mut total = 0;
+        for topology in &reply.topologies {
+            let connection = imported_build_identity_path(&topology.connection_root_uri)
+                .map_err(|_| invalid())?;
+            ensure!(connection.starts_with(scope), "{}", invalid());
+            let mut topology_roots = BTreeSet::new();
+            for record in &topology.projects {
+                let build =
+                    imported_build_identity_path(&record.build_root_uri).map_err(|_| invalid())?;
+                let project =
+                    imported_build_identity_path(&record.project_uri).map_err(|_| invalid())?;
+                ensure!(
+                    build.starts_with(scope)
+                        && project.starts_with(&build)
+                        && record.project_path.starts_with(':')
+                        && !record.project_path.is_empty()
+                        && record.project_path.len() <= 4096
+                        && !record.project_path.chars().any(char::is_control)
+                        && record
+                            .project_path
+                            .chars()
+                            .filter(|ch| *ch == ':' || *ch == '/')
+                            .count()
+                            <= 128
+                        && identities.insert((project.clone(), record.project_path.clone())),
+                    "{}",
+                    invalid()
+                );
+                // The v1 cached ownership and the v2 topology describe the same
+                // cached hierarchy; a participant row contradicting the v1
+                // composite build root for the same project is a stale or
+                // malformed cache. Included builds are the exception: their v1
+                // row names the composite connection root while their
+                // participant build root is the included build itself.
+                if let Some(v1_build) = imported_builds.get(record.project_uri.as_str()) {
+                    let v1_build = imported_build_identity_path(v1_build).map_err(|_| invalid())?;
+                    ensure!(v1_build == build || v1_build == connection, "{}", invalid());
+                }
+                topology_roots.insert(build);
+                total += 1;
+                ensure!(total <= 128, "{}", invalid());
+            }
+            // One participant build root belongs to exactly one connection;
+            // the same root under two connections is an overlapping refusal.
+            ensure!(
+                topology_roots
+                    .iter()
+                    .all(|root| seen_roots.insert(root.clone())),
+                "{}",
+                invalid()
+            );
+            grouping.extend(topology_roots);
+        }
+        ensure!(!any_unknown || grouping.is_empty(), "{}", invalid());
+        let imported = self
+            .cached_associations
+            .as_ref()
+            .map(|rows| {
+                rows.iter()
+                    .map(|row| row.build.clone())
+                    .collect::<BTreeSet<_>>()
+            })
+            .unwrap_or_default();
+        let mut roots = Vec::with_capacity(grouping.len());
+        for build in grouping {
+            let confined = confined_project_path(&build, &self.root, self.worktree_id, self.path_style)
+                .context("Gradle cached composite grouping root is outside this project; refresh or reimport before synchronizing metadata")?;
+            let entry = snapshot.entry_for_path(&confined.path);
+            ensure!(
+                entry.is_none_or(|entry| entry.canonical_path.is_none() && !entry.is_ignored),
+                "Gradle cached composite grouping root is private, aliased or hidden; review visibility and refresh or reimport before synchronizing metadata"
+            );
+            let present = match entry {
+                Some(entry) => {
+                    ensure!(entry.is_dir(), "{}", invalid());
+                    true
+                }
+                None => false,
+            };
+            roots.push(GradleGroupingRoot {
+                present,
+                imported: imported.contains(&build),
+                build,
+            });
+        }
+        Ok(roots)
     }
 
     pub(crate) fn resolve_cached_associations(
@@ -8135,6 +9124,7 @@ impl ScopedGradleImports {
         }
         gradle.ignored_projects = None;
         let settings = settings::JvmBuildSettingsContent {
+            reload: None,
             maven: Some(settings::MavenBuildSettingsContent {
                 selected_poms: Some(Vec::new()),
                 ..Default::default()
@@ -8457,6 +9447,7 @@ pub(crate) struct MavenDefaultImportRootsQuery {
     root: PathBuf,
     worktree_id: WorktreeId,
     inputs: Vec<ProjectPath>,
+    entries: Vec<worktree::Entry>,
     candidates: BTreeSet<PathBuf>,
     parameters: lsp::ExecuteCommandParams,
 }
@@ -8467,7 +9458,243 @@ pub(crate) struct MavenDefaultImportRoots {
     pub retained_poms: BTreeSet<PathBuf>,
 }
 
+const MAVEN_DEFAULT_IMPORT_ROOTS: &str = "groovy.maven.defaultImportRoots";
+const MAVEN_DEFAULT_IMPORT_STATE: &str = "groovy.maven.defaultImportRoots.v2";
+const GRADLE_DEFAULT_IMPORT_ROOTS: &str = "groovy.gradle.defaultImportRoots";
+const GRADLE_DEFAULT_IMPORT_STATE: &str = "groovy.gradle.defaultImportRoots.v2";
+const JAVA_PLAIN_STARTUP_IMPORT: &str = "groovy.java.importPlainProjects";
+const JAVA_LOOSE_STARTUP_SOURCE: &str = "groovy.java.addLooseSource";
+
+pub(crate) fn supports_loose_java_source_registration(server: &LanguageServer) -> bool {
+    advertises_jdtls_command(server, JAVA_LOOSE_STARTUP_SOURCE)
+}
+
+pub(crate) async fn add_loose_java_startup_source(
+    server: &LanguageServer,
+    root: &Path,
+    source: &Path,
+    request_timeout: Duration,
+) -> Result<bool> {
+    let response = server
+        .request::<lsp::request::ExecuteCommand>(
+            lsp::ExecuteCommandParams {
+                command: JAVA_LOOSE_STARTUP_SOURCE.into(),
+                arguments: vec![json!({
+                    "rootUri": selected_import_uri(root, true)?,
+                    "sourceUri": selected_import_uri(source, false)?,
+                })],
+                ..Default::default()
+            },
+            request_timeout,
+        )
+        .await
+        .into_response()
+        .map_err(|_| {
+            anyhow::anyhow!("Could not register loose Java sources; check the provider and refresh")
+        })?
+        .context("Java provider returned no loose source result")?;
+    let roots = response
+        .get("sourceRoots")
+        .and_then(Value::as_array)
+        .context("Java provider returned an invalid loose source result")?;
+    let valid = response.get("version").and_then(Value::as_u64) == Some(1)
+        && roots.len() <= 1
+        && roots.iter().all(|uri| {
+            uri.as_str()
+                .and_then(|text| imported_build_identity_path(text).ok())
+                .is_some_and(|directory| {
+                    directory != root
+                        && directory.starts_with(root)
+                        && source.starts_with(directory)
+                })
+        });
+    ensure!(
+        valid,
+        "Java provider returned an invalid loose source result"
+    );
+    Ok(!roots.is_empty())
+}
+
+pub(crate) fn loose_java_startup_entry(
+    snapshot: &Snapshot,
+    path: &RelPath,
+) -> Option<worktree::Entry> {
+    let entry = snapshot.entry_for_path(path)?;
+    (path.extension() == Some("java")
+        && entry.is_file()
+        && remote_path_is_visible(path, snapshot)
+        && path.ancestors().all(|ancestor| {
+            snapshot.entry_for_path(ancestor).is_some_and(|entry| {
+                entry.canonical_path.is_none()
+                    && !entry.is_ignored
+                    && (ancestor == path || entry.is_dir())
+            })
+        }))
+    .then(|| entry.clone())
+}
+
+pub(crate) struct PlainJavaStartupImport {
+    worktree_root: PathBuf,
+    root: PathBuf,
+    descriptions: Vec<worktree::Entry>,
+    parameters: lsp::ExecuteCommandParams,
+}
+
+impl PlainJavaStartupImport {
+    pub(crate) fn is_supported(server: &LanguageServer) -> bool {
+        advertises_jdtls_command(server, JAVA_PLAIN_STARTUP_IMPORT)
+    }
+
+    fn descriptions(snapshot: &Snapshot, root: &Path) -> Result<Vec<worktree::Entry>> {
+        let worktree_root = snapshot.abs_path();
+        let scope = root
+            .strip_prefix(&worktree_root)
+            .ok()
+            .and_then(|path| RelPath::new(path, snapshot.path_style()).ok())
+            .context("Java startup folder is outside the current worktree; reopen and retry")?;
+        ensure!(
+            snapshot.visible_entry_count() <= MAX_DEFAULT_JVM_DISCOVERY_ENTRIES,
+            "Java startup exceeds the project discovery budget; open a narrower worktree and retry"
+        );
+        let is_visible = |file: &worktree::Entry| {
+            file.is_file()
+                && remote_path_is_visible(&file.path, snapshot)
+                && file.path.ancestors().all(|ancestor| {
+                    snapshot.entry_for_path(ancestor).is_some_and(|entry| {
+                        entry.canonical_path.is_none()
+                            && !entry.is_ignored
+                            && (ancestor == file.path.as_ref() || entry.is_dir())
+                    })
+                })
+        };
+        let mut descriptions = Vec::new();
+        for entry in snapshot.entries(false, 0) {
+            if entry.path.file_name() != Some(".project")
+                || !entry.path.starts_with(scope.as_ref())
+                || !is_visible(entry)
+            {
+                continue;
+            }
+            descriptions.push(entry.clone());
+            ensure!(
+                descriptions.len() <= MAX_JDTLS_MODULES,
+                "Too many Eclipse descriptions for Java startup; open a narrower worktree and retry"
+            );
+        }
+        Ok(descriptions)
+    }
+
+    pub(crate) fn new(snapshot: &Snapshot, root: PathBuf) -> Result<Self> {
+        let descriptions = Self::descriptions(snapshot, &root)?;
+        let root_uri = selected_import_uri(&root, true)?;
+        let worktree_root = snapshot.abs_path();
+        let uris = descriptions
+            .iter()
+            .map(|entry| selected_import_uri(&worktree_root.join(entry.path.as_std_path()), false))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            worktree_root: worktree_root.as_ref().to_path_buf(),
+            root,
+            descriptions,
+            parameters: lsp::ExecuteCommandParams {
+                command: JAVA_PLAIN_STARTUP_IMPORT.into(),
+                arguments: vec![json!({"rootUri": root_uri, "descriptionUris": uris})],
+                ..Default::default()
+            },
+        })
+    }
+
+    pub(crate) fn validate_current(&self, snapshot: &Snapshot) -> Result<()> {
+        ensure!(
+            self.descriptions == Self::descriptions(snapshot, &self.root)?,
+            "Eclipse project descriptions changed; refresh before retrying Java startup import"
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn execute_phase(
+        &self,
+        server: Arc<LanguageServer>,
+        request_timeout: Duration,
+    ) -> Result<bool> {
+        if self.descriptions.is_empty() {
+            return Ok(false);
+        }
+        let response = request_selected_jdtls_phase(
+            server, &self.parameters, request_timeout, "Java", "startup import",
+            "Plain Java startup import failed or may be partial; check current Eclipse metadata and refresh before retrying",
+        ).await?;
+        self.validate_receipt(response)
+    }
+
+    fn validate_receipt(&self, response: Value) -> Result<bool> {
+        let invalid = || {
+            anyhow::anyhow!(
+                "Plain Java startup import returned invalid project identities; refresh before retrying"
+            )
+        };
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Receipt {
+            version: u32,
+            root_uri: String,
+            imported_project_uris: Vec<String>,
+        }
+        let receipt: Receipt = serde_json::from_value(response).map_err(|_| invalid())?;
+        ensure!(
+            receipt.version == 1
+                && selected_import_path(&receipt.root_uri, true).map_err(|_| invalid())?
+                    == self.root
+                && receipt.imported_project_uris.len() <= self.descriptions.len(),
+            "{}",
+            invalid()
+        );
+        let mut admitted = BTreeSet::new();
+        for uri in receipt.imported_project_uris {
+            let directory = selected_import_path(&uri, true).map_err(|_| invalid())?;
+            ensure!(
+                self.descriptions.iter().any(|file| {
+                    self.worktree_root
+                        .join(file.path.parent().unwrap_or(RelPath::empty()).as_std_path())
+                        == directory
+                }) && admitted.insert(directory),
+                "{}",
+                invalid()
+            );
+        }
+        Ok(!admitted.is_empty())
+    }
+}
+
+fn decode_default_import_state(
+    mut response: Value,
+    invalid: impl Fn() -> anyhow::Error,
+) -> Result<(bool, Value)> {
+    let fields = response.as_object_mut().ok_or_else(&invalid)?;
+    let version = fields.get_mut("version").ok_or_else(&invalid)?;
+    ensure!(version.as_u64() == Some(2), "{}", invalid());
+    *version = json!(1);
+    let enabled = fields
+        .remove("importEnabled")
+        .and_then(|value| value.as_bool())
+        .ok_or_else(invalid)?;
+    Ok((enabled, response))
+}
+
+fn advertises_jdtls_command(server: &LanguageServer, command: &str) -> bool {
+    server
+        .capabilities()
+        .execute_command_provider
+        .as_ref()
+        .is_some_and(|provider| provider.commands.iter().any(|name| name == command))
+}
+
 impl MavenDefaultImportRootsQuery {
+    pub(crate) fn is_supported(server: &LanguageServer) -> bool {
+        advertises_jdtls_command(server, MAVEN_DEFAULT_IMPORT_STATE)
+            || advertises_jdtls_command(server, MAVEN_DEFAULT_IMPORT_ROOTS)
+    }
+
     pub(crate) fn new(snapshot: &Snapshot, worktree_id: WorktreeId) -> Result<Self> {
         ensure!(
             snapshot.id() == worktree_id,
@@ -8475,6 +9702,15 @@ impl MavenDefaultImportRootsQuery {
         );
         let root = snapshot.abs_path().as_ref().to_path_buf();
         let inputs = default_maven_import_inputs(snapshot, worktree_id)?;
+        let entries = inputs
+            .iter()
+            .map(|input| {
+                snapshot
+                    .entry_for_path(&input.path)
+                    .cloned()
+                    .context("Maven candidate input is unavailable; refresh before retrying")
+            })
+            .collect::<Result<Vec<_>>>()?;
         let candidates = inputs
             .iter()
             .map(|input| root.join(input.path.as_std_path()))
@@ -8488,9 +9724,10 @@ impl MavenDefaultImportRootsQuery {
             root,
             worktree_id,
             inputs,
+            entries,
             candidates,
             parameters: lsp::ExecuteCommandParams {
-                command: "groovy.maven.defaultImportRoots".into(),
+                command: MAVEN_DEFAULT_IMPORT_ROOTS.into(),
                 arguments: vec![
                     json!({"rootUri": root_uri, "candidatePomUris": candidate_uris, "cachedOnly": true}),
                 ],
@@ -8508,7 +9745,11 @@ impl MavenDefaultImportRootsQuery {
             snapshot.id() == worktree_id
                 && worktree_id == self.worktree_id
                 && snapshot.abs_path().as_ref() == self.root
-                && default_maven_import_inputs(snapshot, worktree_id)? == self.inputs,
+                && default_maven_import_inputs(snapshot, worktree_id)? == self.inputs
+                && self
+                    .entries
+                    .iter()
+                    .all(|entry| snapshot.entry_for_path(&entry.path) == Some(entry)),
             "Maven candidate inputs changed; refresh before retrying"
         );
         Ok(())
@@ -8519,11 +9760,38 @@ impl MavenDefaultImportRootsQuery {
         server: Arc<LanguageServer>,
         request_timeout: Duration,
     ) -> Result<MavenDefaultImportRoots> {
+        if advertises_jdtls_command(&server, MAVEN_DEFAULT_IMPORT_STATE) {
+            return self
+                .query_import_state(server, request_timeout)
+                .await
+                .map(|(_, roots)| roots);
+        }
         let response = request_selected_jdtls_phase(
             server, &self.parameters, request_timeout, "Maven", "default-root discovery",
             "Maven default-root discovery failed; check extension/JDTLS setup and current POMs, then refresh before retrying",
         ).await?;
         self.validate_response(response)
+    }
+
+    pub(crate) async fn query_import_state(
+        &self,
+        server: Arc<LanguageServer>,
+        request_timeout: Duration,
+    ) -> Result<(bool, MavenDefaultImportRoots)> {
+        let parameters = lsp::ExecuteCommandParams {
+            command: MAVEN_DEFAULT_IMPORT_STATE.into(),
+            ..self.parameters.clone()
+        };
+        let response = request_selected_jdtls_phase(
+            server, &parameters, request_timeout, "Maven", "default-root discovery",
+            "Maven default-root discovery failed; check extension/JDTLS setup and current POMs, then refresh before retrying",
+        ).await?;
+        let (enabled, roots) = decode_default_import_state(response, || {
+            anyhow::anyhow!(
+                "Maven importer state is invalid; update the JVM provider and refresh before retrying"
+            )
+        })?;
+        Ok((enabled, self.validate_response(roots)?))
     }
 
     fn validate_response(&self, response: Value) -> Result<MavenDefaultImportRoots> {
@@ -8614,6 +9882,11 @@ pub(crate) struct GradleDefaultImportRootsQuery {
 }
 
 impl GradleDefaultImportRootsQuery {
+    pub(crate) fn is_supported(server: &LanguageServer) -> bool {
+        advertises_jdtls_command(server, GRADLE_DEFAULT_IMPORT_STATE)
+            || advertises_jdtls_command(server, GRADLE_DEFAULT_IMPORT_ROOTS)
+    }
+
     pub(crate) fn new(snapshot: &Snapshot, worktree_id: WorktreeId) -> Result<Self> {
         ensure!(
             snapshot.id() == worktree_id,
@@ -8652,7 +9925,7 @@ impl GradleDefaultImportRootsQuery {
             entries,
             candidates,
             parameters: lsp::ExecuteCommandParams {
-                command: "groovy.gradle.defaultImportRoots".into(),
+                command: GRADLE_DEFAULT_IMPORT_ROOTS.into(),
                 arguments: vec![json!({
                     "rootUri": root_uri,
                     "candidateBuildFileUris": candidate_uris,
@@ -8687,11 +9960,38 @@ impl GradleDefaultImportRootsQuery {
         server: Arc<LanguageServer>,
         request_timeout: Duration,
     ) -> Result<BTreeSet<PathBuf>> {
+        if advertises_jdtls_command(&server, GRADLE_DEFAULT_IMPORT_STATE) {
+            return self
+                .query_import_state(server, request_timeout)
+                .await
+                .map(|(_, roots)| roots);
+        }
         let response = request_selected_jdtls_phase(
             server, &self.parameters, request_timeout, "Gradle", "default-root discovery",
             "Gradle default-root discovery failed; check extension/JDTLS setup and current build files, then refresh before retrying",
         ).await?;
         self.validate_response(response)
+    }
+
+    pub(crate) async fn query_import_state(
+        &self,
+        server: Arc<LanguageServer>,
+        request_timeout: Duration,
+    ) -> Result<(bool, BTreeSet<PathBuf>)> {
+        let parameters = lsp::ExecuteCommandParams {
+            command: GRADLE_DEFAULT_IMPORT_STATE.into(),
+            ..self.parameters.clone()
+        };
+        let response = request_selected_jdtls_phase(
+            server, &parameters, request_timeout, "Gradle", "default-root discovery",
+            "Gradle default-root discovery failed; check extension/JDTLS setup and current build files, then refresh before retrying",
+        ).await?;
+        let (enabled, roots) = decode_default_import_state(response, || {
+            anyhow::anyhow!(
+                "Gradle importer state is invalid; update the JVM provider and refresh before retrying"
+            )
+        })?;
+        Ok((enabled, self.validate_response(roots)?))
     }
 
     fn validate_response(&self, response: Value) -> Result<BTreeSet<PathBuf>> {
@@ -9234,10 +10534,11 @@ fn merge_gradle_model_with_admission(
         let module = file_uri_path(&project.module_uri)?;
         if let Some(admitted_modules) = admitted_modules {
             ensure!(
-                build == root
+                (build == root || admitted_modules.contains(&build))
                     && gradle_model_identity_path(&project.build_root_uri)? == build
                     && gradle_model_identity_path(&project.module_uri)? == module
-                    && admitted_modules.contains(&module),
+                    && admitted_modules.contains(&module)
+                    && (project.project_path != ":" || module == build),
                 "Gradle model contains a project outside current cached build ownership"
             );
         }
@@ -9397,6 +10698,12 @@ fn merge_gradle_model_with_admission(
                     .iter()
                     .all(|module| modules.contains(module)),
             "Gradle model does not cover current cached build ownership"
+        );
+        ensure!(
+            identities.iter().all(|(build, _)| {
+                build == root || identities.contains(&(build.clone(), ":".to_owned()))
+            }),
+            "Gradle included build has no current captured root project"
         );
     }
     let additional = model
@@ -10416,7 +11723,7 @@ mod tests {
                 "reactorOrderKnown":false,"unavailablePomUris":[],
                 "lifecycles":[{"id":"default","phases":["compile","verify"]},{"id":"clean","phases":["clean"]}],
                 "projects":[{"pomUri":"file:///fixture/application/pom.xml","groupId":"evidence",
-                    "artifactId":"application","version":"1","packaging":"jar","moduleUris":[],"profiles":{},
+                    "artifactId":"application","version":"1","packaging":"jar","moduleUris":[],"profiles":{"ci":false,"legacy":true},
                     "inheritedProfileDefinitionsKnown":false,"plugins":[
                         {"groupId":"org.apache.maven.plugins","artifactId":"maven-surefire-plugin","version":"3.5.2",
                             "managedOnly":false,"goalsKnown":true,"goals":[{"name":"test","phase":"test","description":null}]}]}]}),Path::new("/fixture"))
@@ -10445,6 +11752,96 @@ mod tests {
             projects: vec![project],
             partial: true,
         }
+    }
+
+    #[test]
+    fn current_maven_operation_plans_bind_profiles_and_test_settings() -> Result<()> {
+        let snapshot = operation_snapshot(false);
+        let module = snapshot
+            .projects
+            .first()
+            .context("Maven fixture module")?
+            .module_root
+            .clone();
+        let mut receipt = JvmBuildOperationReceipt::new(
+            &snapshot,
+            true,
+            module,
+            vec![JvmBuildOperation::MavenPhase {
+                lifecycle: "default".into(),
+                phase: "verify".into(),
+            }],
+            PathStyle::Unix,
+        )?;
+        assert_eq!(
+            serde_json::to_value(&receipt.maven_options)?,
+            serde_json::json!({ "profiles": [], "skip_tests": false })
+        );
+        receipt.maven_options = MavenOperationOptions {
+            profiles: vec![
+                MavenOperationProfile {
+                    id: "ci".into(),
+                    active: true,
+                },
+                MavenOperationProfile {
+                    id: "legacy".into(),
+                    active: false,
+                },
+            ],
+            skip_tests: true,
+            non_recursive: true,
+            failure_policy: Some(MavenReactorFailurePolicy::FailAtEnd),
+            threads: Some("0.50C".parse()?),
+        };
+        assert_eq!(
+            receipt
+                .plan(&snapshot, true, PathStyle::Unix)?
+                .template
+                .args,
+            [
+                "--offline",
+                "--file",
+                "application/pom.xml",
+                "--activate-profiles",
+                "ci,!legacy",
+                "-DskipTests",
+                "--non-recursive",
+                "--fail-at-end",
+                "--threads",
+                "0.5C",
+                "verify"
+            ]
+        );
+        for invalid in ["0", "-2", "2.5", "2147483648", "0C", "-2C", "NaNC", "infC"] {
+            assert!(invalid.parse::<MavenReactorThreads>().is_err());
+        }
+        assert!(receipt.plan(&snapshot, false, PathStyle::Unix).is_err());
+        for invalid in ["missing", "ci,!legacy", "!ci", "ci\n"] {
+            receipt.maven_options.profiles.push(MavenOperationProfile {
+                id: invalid.into(),
+                active: true,
+            });
+            let error = receipt
+                .plan(&snapshot, true, PathStyle::Unix)
+                .expect_err("invalid selectors must not enter Task arguments");
+            assert_eq!(
+                error.to_string(),
+                "Select a profile declared by the current Maven model"
+            );
+            receipt.maven_options.profiles.pop();
+        }
+        receipt.maven_options.profiles.push(MavenOperationProfile {
+            id: "ci".into(),
+            active: false,
+        });
+        assert_eq!(
+            receipt
+                .plan(&snapshot, true, PathStyle::Unix)
+                .expect_err("duplicate profile")
+                .to_string(),
+            "Configure each Maven profile only once"
+        );
+        Ok(())
     }
 
     #[test]
@@ -10552,6 +11949,247 @@ mod tests {
                 .as_unix_str(),
             "included build/gradlew.bat"
         );
+        let mut gradle = gradle;
+        let project = &mut gradle.projects[0];
+        let root = RelPath::from_unix_str("included ${ZED_FILE} $$").expect("build root");
+        project.module_root.path = root
+            .join(RelPath::from_unix_str("application").expect("module"))
+            .into();
+        project.gradle.as_mut().expect("Gradle").build_root.path = root.into();
+        let receipt = JvmBuildOperationReceipt::new(
+            &gradle,
+            true,
+            gradle.projects[0].module_root.clone(),
+            vec![JvmBuildOperation::GradleTask {
+                path: ":application:verify".into(),
+            }],
+            PathStyle::Unix,
+        )
+        .expect("literal build root");
+        let mut context = task::TaskContext::default();
+        context
+            .task_variables
+            .insert(task::VariableName::WorktreeRoot, "/work/$ZED_FILE".into());
+        context
+            .task_variables
+            .insert(task::VariableName::File, "/unrelated/buffer.java".into());
+        let task = receipt
+            .plan(&gradle, true, PathStyle::Unix)
+            .expect("current Gradle plan")
+            .template
+            .resolve_task_with_literal_arguments("literal Gradle root", &context)
+            .expect("resolved Gradle plan");
+        assert_eq!(
+            task.resolved.command.as_deref(),
+            Some("/work/$ZED_FILE/included ${ZED_FILE} $$/gradlew")
+        );
+        assert_eq!(
+            task.resolved.cwd.as_deref(),
+            Some(Path::new("/work/$ZED_FILE/included ${ZED_FILE} $$"))
+        );
+    }
+
+    #[test]
+    fn gradle_task_options_bind_to_the_current_task_and_stay_after_global_arguments() {
+        let mut snapshot = operation_snapshot(true);
+        let module = snapshot.projects.first_mut().expect("module");
+        let module_root = module.module_root.clone();
+        let task = module
+            .gradle
+            .as_mut()
+            .expect("Gradle")
+            .tasks
+            .first_mut()
+            .expect("verify task");
+        let path = task.path.clone();
+        task.options = [("project-dir", "java.lang.String"), ("probe", "boolean")]
+            .into_iter()
+            .map(|(name, declared_type)| GradleTaskOption {
+                name: name.into(),
+                declared_type: declared_type.into(),
+                description: "Fixture".into(),
+                enum_constants: None,
+            })
+            .collect();
+        let configured = JvmBuildOperation::GradleTaskWithOptions {
+            path: path.clone(),
+            options: vec![
+                GradleOperationOption {
+                    name: "project-dir".into(),
+                    value: Some("a=b $ZED_FILE :other".into()),
+                },
+                GradleOperationOption {
+                    name: "probe".into(),
+                    value: None,
+                },
+            ],
+        };
+        let receipt = JvmBuildOperationReceipt::new(
+            &snapshot,
+            true,
+            module_root,
+            vec![configured],
+            PathStyle::Unix,
+        )
+        .expect("current declared options");
+        let plan = receipt
+            .plan(&snapshot, true, PathStyle::Unix)
+            .expect("option plan");
+        assert_eq!(
+            plan.template.args,
+            [
+                "--offline",
+                "--",
+                ":application:verify",
+                "--project-dir=a=b $ZED_FILE :other",
+                "--probe"
+            ]
+        );
+        let mut repeated = receipt.clone();
+        repeated
+            .operations
+            .push(JvmBuildOperation::GradleTask { path });
+        assert!(repeated.plan(&snapshot, true, PathStyle::Unix).is_err());
+        let mut changed = snapshot.clone();
+        changed.projects[0].gradle.as_mut().expect("Gradle").tasks[0]
+            .options
+            .clear();
+        assert!(receipt.plan(&changed, true, PathStyle::Unix).is_err());
+        assert!(receipt.plan(&snapshot, false, PathStyle::Unix).is_err());
+        for option in [
+            GradleOperationOption {
+                name: "project-dir".into(),
+                value: None,
+            },
+            GradleOperationOption {
+                name: "project-dir".into(),
+                value: Some("two\nlines".into()),
+            },
+            GradleOperationOption {
+                name: "include-build".into(),
+                value: Some("unrelated".into()),
+            },
+        ] {
+            let mut invalid = receipt.clone();
+            let [JvmBuildOperation::GradleTaskWithOptions { options, .. }] =
+                invalid.operations.as_mut_slice()
+            else {
+                panic!("fixture has one configured task");
+            };
+            options.push(option);
+            assert!(invalid.plan(&snapshot, true, PathStyle::Unix).is_err());
+        }
+    }
+
+    #[test]
+    fn gradle_boolean_task_options_follow_provider_declarations_and_opposites() {
+        let mut snapshot = operation_snapshot(true);
+        let module = snapshot.projects.first_mut().expect("module");
+        let module_root = module.module_root.clone();
+        let task = module
+            .gradle
+            .as_mut()
+            .expect("Gradle")
+            .tasks
+            .first_mut()
+            .expect("verify task");
+        let task_path = task.path.clone();
+        task.options_known = true;
+        task.options = [
+            ("probe", "boolean"),
+            ("boxed", "java.lang.Boolean"),
+            (
+                "property-switch",
+                "org.gradle.api.provider.Property<java.lang.Boolean>",
+            ),
+            ("no-reverse", "boolean"),
+            ("strict", "boolean"),
+            ("no-strict", "java.lang.String"),
+            ("literal", "java.lang.String"),
+        ]
+        .into_iter()
+        .map(|(name, declared_type)| GradleTaskOption {
+            name: name.into(),
+            declared_type: declared_type.into(),
+            description: "Fixture".into(),
+            enum_constants: None,
+        })
+        .collect();
+        let plan = |snapshot: &JdtlsProjectSnapshot, name: &str, value: Option<&str>| {
+            let selected = JvmBuildOperationReceipt::new(
+                snapshot,
+                true,
+                module_root.clone(),
+                vec![JvmBuildOperation::GradleTaskWithOptions {
+                    path: task_path.clone(),
+                    options: vec![GradleOperationOption {
+                        name: name.into(),
+                        value: value.map(str::to_owned),
+                    }],
+                }],
+                PathStyle::Unix,
+            )?;
+            let host = JvmBuildOperationReceipt::from_remote_selection(
+                &proto::ResolveJvmBuildOperation {
+                    worktree_id: selected.worktree_id.to_proto(),
+                    server_id: selected.server_id.to_proto(),
+                    snapshot_generation: selected.generation,
+                    module_path: selected.module_root.path.as_unix_str().to_owned(),
+                    selection_json: selected.remote_selection_json()?,
+                    ..Default::default()
+                },
+            )?;
+            assert_eq!(host, selected);
+            host.plan(snapshot, true, PathStyle::Unix)
+                .map(|plan| plan.template.args)
+        };
+        for option in [
+            "probe",
+            "no-probe",
+            "boxed",
+            "no-boxed",
+            "property-switch",
+            "no-property-switch",
+            "no-reverse",
+            "reverse",
+            "strict",
+        ] {
+            assert_eq!(
+                plan(&snapshot, option, None).expect(option),
+                ["--offline", "--", &task_path, &format!("--{option}")]
+            );
+        }
+        for option in ["no-strict", "literal"] {
+            assert!(plan(&snapshot, option, None).is_err());
+            assert_eq!(
+                plan(&snapshot, option, Some("false")).expect(option),
+                ["--offline", "--", &task_path, &format!("--{option}=false")]
+            );
+        }
+        for option in ["probe", "no-probe", "property-switch", "reverse"] {
+            assert!(plan(&snapshot, option, Some("false")).is_err());
+        }
+        assert!(plan(&snapshot, "no-literal", None).is_err());
+        assert!(plan(&snapshot, "no-offline", None).is_err());
+
+        let mut ambiguous = snapshot.clone();
+        ambiguous.projects[0].gradle.as_mut().expect("Gradle").tasks[0]
+            .options
+            .push(GradleTaskOption {
+                name: "no-no-probe".into(),
+                declared_type: "boolean".into(),
+                description: "Second declaration with --no-probe as its opposite".into(),
+                enum_constants: None,
+            });
+        assert!(plan(&ambiguous, "no-probe", None).is_err());
+        assert!(plan(&ambiguous, "no-no-probe", None).is_ok());
+
+        let mut partial = snapshot.clone();
+        partial.projects[0].gradle.as_mut().expect("Gradle").tasks[0].options_known = false;
+        assert!(plan(&partial, "property-switch", None).is_ok());
+        for option in ["no-probe", "no-property-switch", "reverse"] {
+            assert!(plan(&partial, option, None).is_err());
+        }
     }
 
     #[test]
@@ -10720,9 +12358,10 @@ mod tests {
             create(&gradle, vec![operation]).is_err(),
             "overlong known task rejected"
         );
-        for root in ["included $ZED_FILE", "included\nprivate-canary"] {
+        {
             let mut changed = operation_snapshot(true);
-            let root = RelPath::from_unix_str(root).expect("relative fixture");
+            let root =
+                RelPath::from_unix_str("included\nprivate-canary").expect("relative fixture");
             changed.projects[0].module_root.path = root
                 .join(RelPath::from_unix_str("application").expect("module"))
                 .into();
@@ -10743,7 +12382,7 @@ mod tests {
             )
             .expect_err("unsafe template path")
             .to_string();
-            assert!(!error.contains("canary") && !error.contains("ZED_FILE"));
+            assert!(!error.contains("canary"));
         }
         let mut maven = operation_snapshot(false);
         maven.projects[0].module_root.path = RelPath::empty_arc();
@@ -10817,6 +12456,50 @@ mod tests {
                 .read(cx)
                 .snapshot()
         })
+    }
+
+    #[gpui::test]
+    async fn plain_java_startup_captures_visible_descriptions_and_rejects_foreign_receipts(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (_, project) = default_root_fixture(
+            "/plain-startup",
+            json!({
+                "plain": {".project": "description", ".classpath": "classpath"},
+                "unpaired": {".project": "description"},
+                "nested": {"other": {".project": "description", ".classpath": "classpath"}}
+            }),
+            cx,
+        )
+        .await;
+        let snapshot = default_root_snapshot(&project, cx);
+        let import = PlainJavaStartupImport::new(&snapshot, PathBuf::from("/plain-startup/plain"))
+            .expect("plain scope");
+        assert_eq!(
+            import.parameters.arguments,
+            [json!({
+                "rootUri": "file:///plain-startup/plain/",
+                "descriptionUris": ["file:///plain-startup/plain/.project"],
+            })]
+        );
+        let receipt = |projects: &[&str]| {
+            json!({
+                "version": 1,
+                "rootUri": "file:///plain-startup/plain/",
+                "importedProjectUris": projects,
+            })
+        };
+        assert!(
+            import
+                .validate_receipt(receipt(&["file:///plain-startup/plain/"]))
+                .is_ok()
+        );
+        assert!(
+            import
+                .validate_receipt(receipt(&["file:///plain-startup/nested/other/"]))
+                .is_err()
+        );
+        assert!(import.validate_current(&snapshot).is_ok());
     }
 
     #[gpui::test]
@@ -12143,6 +13826,160 @@ mod tests {
     }
 
     #[test]
+    fn gradle_conflict_origins_report_requested_and_selected_versions() {
+        let (selection, response) = gradle_graph_fixture();
+        let graph = selection
+            .validate_response(response)
+            .expect("actual pinned graph");
+        let origins = gradle_conflict_origins(&graph.resolution);
+        assert_eq!(
+            origins.len(),
+            1,
+            "the pinned diamond fixture has exactly one conflict-resolved component"
+        );
+        let origin = &origins[0];
+        assert_eq!(origin.module.as_deref(), Some("shared"));
+        assert_eq!(origin.group.as_deref(), Some("evidence"));
+        assert_eq!(origin.selected_version.as_deref(), Some("2.0"));
+        assert!(
+            origin
+                .requested_versions
+                .iter()
+                .map(|requested| requested.version.as_str())
+                .collect::<Vec<_>>()
+                .contains(&"1.0"),
+            "the losing requested version stays reported"
+        );
+        assert!(
+            origin
+                .requested_versions
+                .iter()
+                .map(|requested| requested.version.as_str())
+                .collect::<Vec<_>>()
+                .contains(&"2.0"),
+            "the winning requested version stays reported"
+        );
+        assert!(
+            origin
+                .selection_causes
+                .contains(&GradleSelectionCause::ConflictResolution)
+        );
+        assert!(
+            !origin.origins_known,
+            "origin ranges stay explicitly unknown; admission rejects origin-known graphs"
+        );
+    }
+
+    #[test]
+    fn maven_conflict_origins_report_mediation_winners_and_unknown_facts() {
+        let (selection, response) = maven_graph_fixture();
+        let graph = selection
+            .validate_response(response)
+            .expect("actual pinned graph");
+        let origins = maven_conflict_origins(&graph);
+        assert_eq!(
+            origins.len(),
+            2,
+            "the pinned fixture mediates two artifacts: shared and branch"
+        );
+        let origin = origins
+            .iter()
+            .find(|origin| origin.artifact_id == "branch")
+            .expect("mediated branch artifact");
+        let winner = graph
+            .edges
+            .iter()
+            .find(|edge| {
+                !edge.omitted
+                    && graph.components.iter().any(|component| {
+                        component.id == edge.component && component.artifact_id == "branch"
+                    })
+            })
+            .expect("selected occurrence");
+        let winner_component = graph
+            .components
+            .iter()
+            .find(|component| component.id == winner.selected)
+            .expect("winner component");
+        assert_eq!(origin.winner_component_id, winner_component.id);
+        assert_eq!(origin.winner_version, winner_component.version);
+        assert_eq!(origin.group_id, winner_component.group_id);
+        let omitted = graph
+            .edges
+            .iter()
+            .find(|edge| {
+                edge.omitted
+                    && graph.components.iter().any(|component| {
+                        component.id == edge.component && component.artifact_id == "branch"
+                    })
+            })
+            .expect("omitted branch occurrence");
+        let omitted_component = graph
+            .components
+            .iter()
+            .find(|component| component.id == omitted.component)
+            .expect("omitted component");
+        assert!(
+            origin
+                .omitted_versions
+                .iter()
+                .any(|lost| lost.component_id == omitted_component.id
+                    && lost.version == omitted_component.version)
+        );
+        assert!(
+            !origin.origins_known && !origin.cycle_occurrences_known,
+            "origin ranges and cycle occurrences stay explicitly unknown"
+        );
+        assert_eq!(origin.cycle_count, graph.cycles.len());
+        assert!(
+            origin.cycle_count > 0,
+            "the pinned fixture retains a real cycle"
+        );
+    }
+
+    #[test]
+    fn conflict_origin_reports_stay_bounded() {
+        let components = (0..200)
+            .map(|index| GradleDependencyComponent {
+                id: format!("[\"module\",\"evidence\",\"shared-{index}\",\"2.0\"]"),
+                kind: GradleDependencyKind::Module,
+                group: Some("evidence".into()),
+                module: Some(format!("shared-{index}")),
+                version: Some("2.0".into()),
+                build_tree_path: None,
+                project_path: None,
+                conflict_resolution: true,
+                forced: false,
+                selected_by_rule: false,
+                composite_substitution: false,
+                constrained: false,
+                selection_causes: Vec::new(),
+            })
+            .collect::<Vec<_>>();
+        let graph = GradleResolutionGraph {
+            configuration: "parityGraph".into(),
+            root_component: "unrelated".into(),
+            structural_coverage_known: true,
+            resolution_complete: true,
+            origins_known: false,
+            artifacts_known: false,
+            components,
+            edges: Vec::new(),
+        };
+        let origins = gradle_conflict_origins(&graph);
+        assert_eq!(
+            origins.len(),
+            MAX_CONFLICT_ORIGINS,
+            "the report stays bounded regardless of component count"
+        );
+        assert!(
+            origins
+                .iter()
+                .all(|origin| origin.requested_versions.is_empty())
+        );
+    }
+
+    #[test]
     fn maven_graph_decoder_rejects_bad_binding_flags_and_private_errors() {
         let (selection, response) = maven_graph_fixture();
         for (field, value) in [
@@ -12460,7 +14297,7 @@ mod tests {
         assert_eq!(
             controlled,
             Some(
-                json!({"bundles": ["fixture-bundle"], "settings": {"java": {"import": {
+                json!({"bundles": ["fixture-bundle"], "projectConfigurations": [], "settings": {"java": {"import": {
             "maven": {"enabled": false, "offline": {"enabled": true}},
             "gradle": {"enabled": true, "home": "fixture-home"}
         }}, "java.import.maven.enabled": false, "java_home": "fixture-jdk"}})
@@ -12469,7 +14306,7 @@ mod tests {
     }
 
     #[test]
-    fn startup_controls_suppress_fresh_metadata_only_for_joint_saved_intent() {
+    fn startup_controls_suppress_fresh_metadata_for_saved_intent() {
         for (maven, gradle) in [(false, false), (true, false), (false, true), (true, true)] {
             let controls = JvmStartupImportControls { maven, gradle };
             let original = json!({"bundles": ["fixture-bundle"], "settings": {"java": {
@@ -12483,7 +14320,7 @@ mod tests {
             let options = options.expect("original options");
             assert_eq!(
                 options.get("projectConfigurations"),
-                (maven && gradle).then(|| json!([])).as_ref()
+                (maven || gradle).then(|| json!([])).as_ref()
             );
             assert_eq!(options["bundles"], original["bundles"]);
             assert_eq!(options["fixture"], original["fixture"]);
@@ -13019,6 +14856,7 @@ mod tests {
             JvmBuildSelectionIntent::default()
         );
         let mut settings = JvmBuildSettingsContent {
+            reload: None,
             maven: Some(MavenBuildSettingsContent {
                 selected_poms: Some(vec!["pom.xml".into(), "application/pom.xml".into()]),
                 ignored_projects: Some(vec![String::new(), "library".into()]),
@@ -14926,6 +16764,11 @@ mod tests {
             }];
             plan.resolve_metadata_associations(rows, &snapshot, &server)
                 .expect("known active module");
+            plan.grouping_roots = vec![GradleGroupingRoot {
+                build: root.join("first"),
+                present: true,
+                imported: true,
+            }];
             let queries = plan.metadata_queries().expect("queries");
             assert_eq!(queries.len(), 1);
             assert_eq!(queries[0].workspace, root);
@@ -14975,6 +16818,11 @@ mod tests {
         let mut defaults =
             ScopedGradleImports::for_metadata(&snapshot, snapshot.id(), &Default::default())
                 .expect("default known roots");
+        defaults.grouping_roots = vec![GradleGroupingRoot {
+            build: root.to_path_buf(),
+            present: true,
+            imported: true,
+        }];
         defaults
             .bind_initialized_folders(&server)
             .expect("parent folder");
@@ -15740,6 +17588,12 @@ mod tests {
         );
         let response = json!({"version":1,"rootUri":uri(root,true),"buildRootUris":[uri(root,true)],
             "cachedOnly":true,"readOnly":true,"partial":false,"fullSynchronizationKnown":false});
+        for enabled in [json!(null), json!("false"), json!(0)] {
+            let mut invalid = response.clone();
+            invalid["version"] = json!(2);
+            invalid["importEnabled"] = enabled;
+            assert!(decode_default_import_state(invalid, || anyhow::anyhow!("invalid")).is_err());
+        }
         assert_eq!(
             query
                 .validate_response(response.clone())
@@ -15897,13 +17751,17 @@ mod tests {
         )
         .await;
         let snapshot = default_root_snapshot(&project, cx);
-        for supported in [false, true] {
+        for version in [0, 1, 2] {
             let selection =
                 GradleDefaultImportRootsQuery::new(&snapshot, snapshot.id()).expect("query");
-            let receipt = json!({"version":1,"rootUri":selected_import_uri(root,true).expect("root URI"),
+            let mut receipt = json!({"version":version,"rootUri":selected_import_uri(root,true).expect("root URI"),
                 "buildRootUris":[selected_import_uri(root,true).expect("build URI")],
                 "cachedOnly":true,"readOnly":true,"partial":false,"fullSynchronizationKnown":false});
-            let expected = selection.parameters.clone();
+            let mut expected = selection.parameters.clone();
+            if version == 2 {
+                expected.command = GRADLE_DEFAULT_IMPORT_STATE.into();
+                receipt["importEnabled"] = json!(false);
+            }
             let requests = Arc::new(AtomicUsize::new(0));
             let mode = Arc::new(AtomicUsize::new(0));
             let cancelled = Arc::new(AtomicUsize::new(0));
@@ -15918,7 +17776,7 @@ mod tests {
                 "jdtls".into(),
                 lsp::ServerCapabilities {
                     execute_command_provider: Some(lsp::ExecuteCommandOptions {
-                        commands: vec![if supported {
+                        commands: vec![if version != 0 {
                             expected.command.clone()
                         } else {
                             "java.project.changeImportedProjects".into()
@@ -15973,7 +17831,7 @@ mod tests {
                 })
                 .await
                 .expect("initialized fake");
-            if !supported {
+            if version == 0 {
                 let message = selection
                     .query(server, Duration::from_secs(10))
                     .await
@@ -15983,10 +17841,29 @@ mod tests {
                 assert_eq!(requests.load(Ordering::SeqCst), 0);
                 continue;
             }
-            selection
+            assert!(GradleDefaultImportRootsQuery::is_supported(&server));
+            if version == 1 {
+                assert!(
+                    selection
+                        .query_import_state(server.clone(), Duration::from_secs(10))
+                        .await
+                        .is_err()
+                );
+                assert_eq!(requests.load(Ordering::SeqCst), 0);
+            }
+            let roots = selection
                 .query(server.clone(), Duration::from_secs(10))
                 .await
                 .expect("captured phase");
+            assert_eq!(roots, BTreeSet::from([root.to_path_buf()]));
+            if version == 2 {
+                let (enabled, state_roots) = selection
+                    .query_import_state(server.clone(), Duration::from_secs(10))
+                    .await
+                    .expect("disabled importer with known roots");
+                assert!(!enabled);
+                assert_eq!(state_roots, roots);
+            }
             for current_mode in 1..=4 {
                 mode.store(current_mode, Ordering::SeqCst);
                 let message = selection
@@ -16020,7 +17897,10 @@ mod tests {
                 .query(server, Duration::from_secs(10))
                 .await
                 .expect("recovery after timeout/drop");
-            assert_eq!(requests.load(Ordering::SeqCst), 7);
+            assert_eq!(
+                requests.load(Ordering::SeqCst),
+                7 + usize::from(version == 2)
+            );
         }
     }
 
@@ -16201,6 +18081,19 @@ mod tests {
         cx.run_until_parked();
         let current = default_root_snapshot(&project, cx);
         assert!(query.validate_current(&current, current.id()).is_err());
+        let query = MavenDefaultImportRootsQuery::new(&current, current.id()).expect("fresh query");
+        fs.insert_tree(
+            root,
+            json!({"pom.xml":"<project><name>replaced</name></project>"}),
+        )
+        .await;
+        cx.run_until_parked();
+        let replaced = default_root_snapshot(&project, cx);
+        assert_eq!(
+            default_maven_import_inputs(&replaced, replaced.id()).expect("same candidate paths"),
+            query.inputs
+        );
+        assert!(query.validate_current(&replaced, replaced.id()).is_err());
     }
 
     #[gpui::test]
@@ -16221,12 +18114,16 @@ mod tests {
         .await;
         let snapshot = default_root_snapshot(&project, cx);
         let query = MavenDefaultImportRootsQuery::new(&snapshot, snapshot.id()).expect("query");
-        for supported in [false, true] {
-            let response = json!({"version":1,"rootUri":selected_import_uri(root,true).expect("root URI"),"rootPomUris":[selected_import_uri(&root.join("pom.xml"),false).expect("POM URI")],
+        for version in [0, 1, 2] {
+            let mut response = json!({"version":version,"rootUri":selected_import_uri(root,true).expect("root URI"),"rootPomUris":[selected_import_uri(&root.join("pom.xml"),false).expect("POM URI")],
                 "retainedPomUris":[],"cachedOnly":true,"readOnly":true,"partial":false,"fullSynchronizationKnown":false});
             let requests = Arc::new(AtomicUsize::new(0));
             let mode = Arc::new(AtomicUsize::new(0));
-            let expected = query.parameters.clone();
+            let mut expected = query.parameters.clone();
+            if version == 2 {
+                expected.command = MAVEN_DEFAULT_IMPORT_STATE.into();
+                response["importEnabled"] = json!(true);
+            }
             let (server, fake) = lsp::FakeLanguageServer::new(
                 LanguageServerId(0),
                 LanguageServerBinary {
@@ -16237,7 +18134,7 @@ mod tests {
                 "jdtls".into(),
                 lsp::ServerCapabilities {
                     execute_command_provider: Some(lsp::ExecuteCommandOptions {
-                        commands: vec![if supported {
+                        commands: vec![if version != 0 {
                             expected.command.clone()
                         } else {
                             "groovy.maven.importReactor".into()
@@ -16280,11 +18177,30 @@ mod tests {
                 })
                 .await
                 .expect("initialized");
-            if supported {
-                query
+            if version != 0 {
+                assert!(MavenDefaultImportRootsQuery::is_supported(&server));
+                if version == 1 {
+                    assert!(
+                        query
+                            .query_import_state(server.clone(), Duration::from_secs(10))
+                            .await
+                            .is_err()
+                    );
+                    assert_eq!(requests.load(Ordering::SeqCst), 0);
+                }
+                let roots = query
                     .query(server.clone(), Duration::from_secs(10))
                     .await
                     .expect("read");
+                assert_eq!(roots.poms, BTreeSet::from([root.join("pom.xml")]));
+                if version == 2 {
+                    let (enabled, state_roots) = query
+                        .query_import_state(server.clone(), Duration::from_secs(10))
+                        .await
+                        .expect("enabled importer with known roots");
+                    assert!(enabled);
+                    assert_eq!(state_roots, roots);
+                }
                 for failure in 1..=3 {
                     mode.store(failure, Ordering::SeqCst);
                     let message = format!(
@@ -16300,7 +18216,10 @@ mod tests {
                             && !message.contains("token")
                     );
                 }
-                assert_eq!(requests.load(Ordering::SeqCst), 4);
+                assert_eq!(
+                    requests.load(Ordering::SeqCst),
+                    4 + usize::from(version == 2)
+                );
             } else {
                 assert!(
                     query
@@ -17388,7 +19307,11 @@ mod tests {
     fn changed_build_inputs_invalidate_pending_provider_facts() {
         for input in [
             "gradle/wrapper/gradle-wrapper.properties",
+            "included/gradle/gradle-daemon-jvm.properties",
+            "included/gradle/wrapper/gradle-wrapper.jar",
             ".mvn/wrapper/maven-wrapper.properties",
+            ".mvn/wrapper/maven-wrapper.jar",
+            ".mvn/wrapper/MavenWrapperDownloader.java",
             ".mvn/maven.config",
             ".mvn/jvm.config",
             "gradle/libs.versions.toml",
@@ -17412,6 +19335,9 @@ mod tests {
             "library/src/main/kotlin/Greeting.kt",
             "buildSrc/build/classes/Conventions.class",
             "application/build/generated/Greeting.kt",
+            "application/lib/gradle-wrapper.jar",
+            "application/gradle-daemon-jvm.properties",
+            "application/src/main/java/MavenWrapperDownloader.java",
             "Cargo.toml",
         ] {
             assert!(!is_project_input(
@@ -17494,6 +19420,188 @@ mod tests {
                 },
             ),
         ]
+    }
+
+    #[gpui::test]
+    async fn jdtls_skips_settings_for_out_of_worktree_resources(cx: &mut gpui::TestAppContext) {
+        let root = Path::new(util::path!("/fixture"));
+        let module = selected_import_uri(&root.join("application"), true)
+            .expect("module URI")
+            .to_string();
+        let private_root = Path::new(util::path!("/jdtls-data/fixture_a1b2c3"));
+        let private = selected_import_uri(private_root, true)
+            .expect("private resource URI")
+            .to_string();
+        let (server, fake) = lsp::FakeLanguageServer::new(
+            LanguageServerId(0),
+            LanguageServerBinary {
+                path: "unused-fake-jdtls".into(),
+                arguments: vec![],
+                env: None,
+            },
+            "jdtls".into(),
+            lsp::ServerCapabilities::default(),
+            &mut cx.to_async(),
+        );
+        fake.set_request_handler::<lsp::request::ExecuteCommand, _, _>({
+            let module = module.clone();
+            move |parameters, _| {
+                let module = module.clone();
+                let private = private.clone();
+                async move {
+                    match parameters.command.as_str() {
+                        "java.project.getAll" => Ok(Some(json!([module, private]))),
+                        "java.project.getSettings" => {
+                            assert_eq!(parameters.arguments.first(), Some(&json!(module)));
+                            Ok(Some(json!({})))
+                        }
+                        _ => anyhow::bail!("Unexpected JDTLS command"),
+                    }
+                }
+            }
+        });
+        let server = cx
+            .update(|cx| {
+                let parameters = server.default_initialize_params(false, false, cx);
+                server.initialize(
+                    parameters,
+                    Arc::new(lsp::DidChangeConfigurationParams {
+                        settings: json!({}),
+                    }),
+                    Duration::from_secs(10),
+                    cx,
+                )
+            })
+            .await
+            .expect("initialized fake");
+        let query = query_jdtls_projects(
+            server,
+            Duration::from_secs(10),
+            cx.background_executor.clone(),
+            root,
+            None,
+            None,
+            false,
+        )
+        .await
+        .expect("worktree query");
+        assert!(query.partial);
+        assert_eq!(query.projects.len(), 1);
+        assert_eq!(query.projects[0].0, module);
+        assert_eq!(
+            query.projects[0].1.membership,
+            JdtlsProjectMembership::ImportedJava
+        );
+    }
+
+    #[gpui::test]
+    async fn jdtls_reads_cached_maven_model_for_import_under_parent_workspace(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let root = Path::new(util::path!("/fixture"));
+        let root_uri = selected_import_uri(root, true).expect("root URI");
+        let maven = selected_import_uri(&root.join("maven/application"), true).expect("Maven URI");
+        let pom =
+            selected_import_uri(&root.join("maven/application/pom.xml"), false).expect("POM URI");
+        let gradle = selected_import_uri(&root.join("gradle"), true).expect("Gradle URI");
+        let (server, fake) = lsp::FakeLanguageServer::new(
+            LanguageServerId(0),
+            LanguageServerBinary {
+                path: "unused-fake-jdtls".into(),
+                arguments: vec![],
+                env: None,
+            },
+            "jdtls".into(),
+            lsp::ServerCapabilities {
+                execute_command_provider: Some(lsp::ExecuteCommandOptions {
+                    commands: [
+                        "groovy.maven.importedProjects",
+                        "groovy.gradle.importedProjects",
+                        "groovy.maven.goalDetails",
+                    ]
+                    .map(str::to_owned)
+                    .to_vec(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            &mut cx.to_async(),
+        );
+        fake.set_request_handler::<lsp::request::ExecuteCommand, _, _>({
+            let root_uri = root_uri.clone();
+            move |parameters, _| {
+                let (root_uri, maven, gradle, pom) = (root_uri.clone(), maven.clone(), gradle.clone(), pom.clone());
+                async move {
+                    let records = |module: &url::Url| json!({"version":1,"rootUri":root_uri,
+                        "projects":[{"projectUri":module,"javaNature":true}],"partial":false,"fullSynchronizationKnown":false});
+                    let response = match parameters.command.as_str() {
+                        "java.project.getAll" => json!([maven,gradle]),
+                        "java.project.getSettings" => json!({}),
+                        "groovy.maven.importedProjects" => records(&maven),
+                        "groovy.gradle.importedProjects" => records(&gradle),
+                        "groovy.maven.goalDetails" => {
+                            assert_eq!(parameters.arguments, [json!({"rootUri":root_uri,"cachedOnly":true})]);
+                            json!({"version":1,"rootUri":root_uri,"cachedOnly":true,"reactorOrderKnown":false,
+                                "unavailablePomUris":[],"lifecycles":[],"projects":[{"pomUri":pom,"groupId":"test",
+                                    "artifactId":"application","version":"1","packaging":"jar","moduleUris":[],"profiles":{},
+                                    "inheritedProfileDefinitionsKnown":false,"plugins":[]}]})
+                        }
+                        _ => anyhow::bail!("Unexpected JDTLS command"),
+                    };
+                    Ok(Some(response))
+                }
+            }
+        });
+        let server = cx
+            .update(|cx| {
+                let parameters = server.default_initialize_params(false, false, cx);
+                server.initialize(
+                    parameters,
+                    Arc::new(lsp::DidChangeConfigurationParams {
+                        settings: json!({}),
+                    }),
+                    Duration::from_secs(10),
+                    cx,
+                )
+            })
+            .await
+            .expect("initialized fake");
+        server.set_workspace_folders([root_uri.as_str().parse().expect("workspace folder")].into());
+        let unscoped = query_jdtls_projects(
+            server.clone(),
+            Duration::from_secs(10),
+            cx.background_executor.clone(),
+            root,
+            None,
+            None,
+            false,
+        )
+        .await
+        .expect("unscoped Java project query");
+        assert!(
+            unscoped
+                .projects
+                .iter()
+                .all(|(_, settings)| settings.maven.is_none())
+        );
+        let query = query_jdtls_projects(
+            server,
+            Duration::from_secs(10),
+            cx.background_executor.clone(),
+            root,
+            None,
+            Some(root.to_path_buf()),
+            false,
+        )
+        .await
+        .expect("cached parent workspace Maven query");
+        assert_eq!(query.projects.len(), 2);
+        let maven = query
+            .projects
+            .iter()
+            .find_map(|(_, settings)| settings.maven.as_ref())
+            .expect("admitted Maven details");
+        assert_eq!(maven.artifact_id, "application");
     }
 
     fn imported_kind_reply(records: Value) -> Value {
@@ -18179,6 +20287,328 @@ mod tests {
                 "moduleUri":url::Url::from_directory_path(root.join("application")).expect("Module URI"),
                 "projectPath":":application", "name":"application", "tasks":[],
                 "detailsJson":json!({"javaSourceSetsKnown":true,"sourceSets":[source],"tasks":[]}).to_string()}]})
+    }
+
+    fn scoped_gradle_composite_fixture() -> Value {
+        let root = selected_import_uri(Path::new(util::path!("/groovy-composite-fixture")), true)
+            .expect("fixture root")
+            .to_string();
+        let fixture = include_str!("../test_data/groovy_jvm_gradle/cached-composite-v1.json")
+            .replace("file:///groovy-composite-fixture/", &root)
+            .replace(
+                "file:/groovy-composite-fixture/",
+                &root.replacen("file://", "file:", 1),
+            );
+        serde_json::from_str(&fixture).expect("qualified SDK fixture with platform URI root")
+    }
+
+    fn scoped_gradle_grouping_fixture(base: &Path) -> Value {
+        let scope = selected_import_uri(base, true)
+            .expect("fixture scope")
+            .to_string();
+        let fixture =
+            include_str!("../test_data/groovy_jvm_gradle/cached-composite-grouping-v2.json")
+                .replace("file:///groovy-composite-fixture/", &scope)
+                .replace(
+                    "file:/groovy-composite-fixture/",
+                    &scope.replacen("file://", "file:", 1),
+                );
+        serde_json::from_str(&fixture).expect("qualified SDK fixture with platform URI scope")
+    }
+
+    #[gpui::test]
+    async fn scoped_gradle_grouping_roots_capture_present_absent_and_model_only(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let base = Path::new(util::path!("/groovy-composite-grouping")).to_path_buf();
+        let scope = base.join("primary");
+        let (fs, project) = default_root_fixture(
+            base.to_str().expect("base"),
+            json!({
+                "primary": {
+                    "build.gradle": "root",
+                    "application": {"build.gradle": "application"},
+                    "library": {"build.gradle": "library"}
+                }
+            }),
+            cx,
+        )
+        .await;
+        let _fs = fs;
+        let snapshot = default_root_snapshot(&project, cx);
+        let settings = settings::GradleBuildSettingsContent {
+            selected_build_files: Some(vec!["primary/build.gradle".into()]),
+            ..Default::default()
+        };
+        let mut plan = ScopedGradleImports::for_metadata(&snapshot, snapshot.id(), &settings)
+            .expect("metadata selection");
+        plan.cached_associations = Some(vec![ScopedGradleAssociation {
+            scope: scope.clone(),
+            project: scope.join("application"),
+            build: scope.clone(),
+            java_nature: true,
+        }]);
+        let fixture = scoped_gradle_grouping_fixture(&base);
+        let grouping = plan
+            .validate_grouping_roots_reply(&scope, fixture["cachedV2"].clone(), &snapshot)
+            .expect("qualified cached topology");
+        assert_eq!(
+            grouping
+                .iter()
+                .map(|root| (root.build.clone(), root.present, root.imported))
+                .collect::<Vec<_>>(),
+            vec![
+                (scope.clone(), true, true),
+                (scope.join("included"), false, false),
+            ],
+            "grouping roots stay distinct from imported membership and absent directories stay model-only"
+        );
+        let miss = plan
+            .validate_grouping_roots_reply(&scope, fixture["cachedMiss"].clone(), &snapshot)
+            .expect("cache miss stays unknown without invented topology");
+        assert!(miss.is_empty());
+        plan.grouping_roots = miss;
+        assert_eq!(
+            plan.metadata_queries()
+                .expect_err("unknown cache refuses metadata configuration")
+                .downcast::<GradleTopologyUnavailable>()
+                .expect("typed cache-miss recovery"),
+            GradleTopologyUnavailable
+        );
+        let mut plan = ScopedGradleImports::for_metadata(&snapshot, snapshot.id(), &settings)
+            .expect("metadata selection");
+        plan.cached_associations = Some(vec![ScopedGradleAssociation {
+            scope: scope.clone(),
+            project: scope.join("application"),
+            build: scope.clone(),
+            java_nature: true,
+        }]);
+        let mut duplicate = fixture["cachedV2"].clone();
+        duplicate["topologies"][0]["projects"].as_array_mut().expect("rows").push(
+            json!({"buildRootUri": scope_uri(&scope), "projectUri": scope_uri(&scope), "projectPath": ":"}),
+        );
+        assert!(
+            plan.validate_grouping_roots_reply(&scope, duplicate, &snapshot)
+                .is_err(),
+            "duplicate cached project identities are refused atomically"
+        );
+        let mut overlapping = fixture["cachedV2"].clone();
+        overlapping["topologies"].as_array_mut().expect("topologies").push(
+            json!({"connectionRootUri": scope_uri(&scope.join("included")), "topologyKnown": true,
+                   "projects": [{"buildRootUri": scope_uri(&scope), "projectUri": scope_uri(&scope), "projectPath": ":"}]}),
+        );
+        assert!(
+            plan.validate_grouping_roots_reply(&scope, overlapping, &snapshot)
+                .is_err(),
+            "a participant root claimed by two connections is refused atomically"
+        );
+        let mut foreign = fixture["cachedV2"].clone();
+        foreign["topologies"][0]["projects"]
+            .as_array_mut()
+            .expect("rows")
+            .push(
+                json!({"buildRootUri": "file:///foreign-elsewhere/", "projectUri": "file:///foreign-elsewhere/", "projectPath": ":"}),
+            );
+        assert!(
+            plan.validate_grouping_roots_reply(&scope, foreign, &snapshot)
+                .is_err(),
+            "foreign grouping roots are refused atomically"
+        );
+        let mut stale = fixture["cachedV2"].clone();
+        stale["topologies"][0]["topologyKnown"] = json!(false);
+        stale["partial"] = json!(true);
+        assert!(
+            plan.validate_grouping_roots_reply(&scope, stale, &snapshot)
+                .is_err(),
+            "a known topology may not masquerade as an unknown cache"
+        );
+    }
+
+    fn scope_uri(path: &Path) -> String {
+        selected_import_uri(path, true)
+            .expect("fixture URI")
+            .to_string()
+    }
+
+    #[test]
+    fn scoped_gradle_composite_preserves_verified_connection_and_participant_identities() {
+        let fixture = scoped_gradle_composite_fixture();
+        let root = imported_build_identity_path(
+            fixture["cached"]["rootUri"].as_str().expect("cached root"),
+        )
+        .expect("connection root");
+        let records = fixture["cached"]["projects"]
+            .as_array()
+            .expect("cached modules");
+        let admitted = records
+            .iter()
+            .map(|record| {
+                assert_eq!(record["buildRootUri"], fixture["cached"]["rootUri"]);
+                imported_build_identity_path(record["projectUri"].as_str().expect("module URI"))
+                    .expect("cached module")
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(admitted.len(), 4);
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| record["javaNature"] == true)
+                .count(),
+            2
+        );
+        let namespace = fixture["namespace"]["projects"]
+            .as_array()
+            .expect("namespace");
+        assert_eq!(namespace.len(), records.len());
+        for (record, independent) in records.iter().zip(namespace) {
+            assert_eq!(record["projectUri"], independent["projectUri"]);
+            assert_eq!(record["javaNature"], independent["javaNature"]);
+        }
+        let model = fixture["details"]["model"].clone();
+        let mut projects = Vec::new();
+        merge_gradle_model_with_admission(
+            &mut projects,
+            model.clone(),
+            &root,
+            &root,
+            Some(&admitted),
+        )
+        .expect("current captured composite");
+        assert_eq!(projects.len(), 4);
+        let included = root.join("included");
+        let (_, settings) = projects
+            .iter()
+            .find(|(uri, _)| file_uri_path(uri).is_ok_and(|module| module == included))
+            .expect("included non-Java resource");
+        assert_eq!(settings.membership, JdtlsProjectMembership::MetadataOnly);
+        let included_model = settings.gradle.as_ref().expect("included metadata");
+        assert_eq!(
+            file_uri_path(&included_model.build_root_uri).expect("participant root"),
+            included
+        );
+        assert_eq!(included_model.project_path, ":");
+        assert_eq!(
+            projects
+                .iter()
+                .filter(|(_, settings)| settings
+                    .gradle
+                    .as_ref()
+                    .is_some_and(|model| model.project_path == ":"))
+                .count(),
+            2
+        );
+        assert_eq!(
+            projects
+                .iter()
+                .filter(|(_, settings)| settings
+                    .gradle
+                    .as_ref()
+                    .and_then(|model| model.details.as_ref())
+                    .is_some_and(|details| details.java_source_sets_known))
+                .count(),
+            2
+        );
+        let before = format!("{projects:?}");
+        merge_gradle_model_with_admission(&mut projects, model, &root, &root, Some(&admitted))
+            .expect("same captured composite refresh");
+        assert_eq!(
+            format!("{projects:?}"),
+            before,
+            "stable module/participant identities on refresh"
+        );
+    }
+
+    #[test]
+    fn scoped_gradle_composite_refuses_incomplete_or_forged_participants_atomically() {
+        let fixture = scoped_gradle_composite_fixture();
+        let root =
+            imported_build_identity_path(fixture["cached"]["rootUri"].as_str().expect("root"))
+                .expect("connection root");
+        let admitted = fixture["cached"]["projects"]
+            .as_array()
+            .expect("cached modules")
+            .iter()
+            .map(|record| {
+                imported_build_identity_path(record["projectUri"].as_str().expect("module"))
+                    .expect("identity")
+            })
+            .collect::<BTreeSet<_>>();
+        let model = fixture["details"]["model"].clone();
+        for mode in 0..9 {
+            let mut changed = model.clone();
+            let projects = changed["projects"].as_array_mut().expect("model projects");
+            let included_index = projects
+                .iter()
+                .position(|record| {
+                    record["moduleUri"]
+                        .as_str()
+                        .is_some_and(|uri| uri.ends_with("/included/"))
+                })
+                .expect("included record");
+            match mode {
+                0 => {
+                    projects.remove(included_index);
+                }
+                1 => {
+                    projects.push(projects[included_index].clone());
+                }
+                2 => {
+                    projects[included_index]["buildRootUri"] =
+                        json!("file:/groovy-composite-fixture/primary/uncaptured/");
+                }
+                3 => {
+                    projects[included_index]["moduleUri"] =
+                        json!("file:/groovy-composite-fixture/primary/unknown/");
+                }
+                4 => {
+                    projects[included_index]["buildRootUri"] = json!("file:/private-canary/");
+                }
+                5 => {
+                    projects[included_index]["projectPath"] = json!(":included");
+                }
+                6 => {
+                    let child = projects
+                        .iter_mut()
+                        .find(|record| record["projectPath"] == ":application")
+                        .expect("child");
+                    child["projectPath"] = json!(":");
+                }
+                7 => {
+                    projects[included_index]["moduleUri"] =
+                        json!("file:/groovy-composite-fixture/primary/included/../included/");
+                }
+                8 => {
+                    projects[included_index]["buildRootUri"] =
+                        json!("file:/groovy-composite-fixture/primary/application/");
+                }
+                _ => unreachable!(),
+            }
+            let mut original = vec![("file:///preserved-maven/".into(), settings())];
+            let before = format!("{original:?}");
+            merge_gradle_model_with_admission(
+                &mut original,
+                changed,
+                &root,
+                &root,
+                Some(&admitted),
+            )
+            .expect_err("invalid participant must refuse before publication");
+            assert_eq!(format!("{original:?}"), before, "atomic refusal for {mode}");
+        }
+        for removed in [&root.join("included"), &root.join("application")] {
+            let mut current = admitted.clone();
+            current.remove(removed);
+            let mut original = Vec::new();
+            merge_gradle_model_with_admission(
+                &mut original,
+                model.clone(),
+                &root,
+                &root,
+                Some(&current),
+            )
+            .expect_err("closed or unknown cached module");
+            assert!(original.is_empty());
+        }
     }
 
     fn scoped_gradle_metadata_reply(workspace: &Path, build: &Path) -> Value {
@@ -20074,11 +22504,17 @@ mod tests {
         let failed = state.begin(server, worktree).expect("failed generation");
         assert_eq!(state.pending_query(), Some(failed));
         assert!(!state.snapshot_is_current());
-        assert!(state.fail(failed));
+        let recovery = Some(GradleTopologyUnavailable);
+        assert!(!state.fail_with_recovery(old, recovery));
+        assert!(state.fail_with_recovery(failed, recovery));
         assert!(state.pending_query().is_none());
         assert_eq!(state.failed_query(), Some(failed));
+        assert_eq!(state.query_recovery(failed), recovery);
+        assert_eq!(state.query_recovery(old), None);
         assert_eq!(state.snapshot().expect("stale state").generation, 2);
         assert!(!state.snapshot_is_current());
+        state.mark_stale().expect("advance the generation");
+        assert_eq!(state.query_recovery(failed), None);
         state.invalidate_worktree(worktree);
         assert!(state.pending_query().is_none());
         assert!(state.snapshot().is_none());

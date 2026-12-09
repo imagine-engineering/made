@@ -124,13 +124,7 @@ impl CargoTreeProvider {
                     },
                 );
             }
-            let mut members = vec![configuration_node(
-                &workspace_id,
-                &workspace.configuration,
-                workspace.root_manifest.as_ref(),
-                active_configuration,
-                &mut navigation,
-            )];
+            let mut members = Vec::with_capacity(workspace.members.len() + 1);
             for package in &workspace.members {
                 if let Some(workspace_manifest) = workspace.root_manifest.as_ref() {
                     members.push(package_node(
@@ -152,6 +146,13 @@ impl CargoTreeProvider {
                     ));
                 }
             }
+            members.push(configuration_node(
+                &workspace_id,
+                &workspace.configuration,
+                workspace.root_manifest.as_ref(),
+                active_configuration,
+                &mut navigation,
+            ));
             roots.push(LanguageToolNode {
                 id: workspace_id,
                 label: workspace.display_name.clone(),
@@ -380,7 +381,7 @@ fn configuration_node(
             &active_id,
             "profiling-mode",
             "Profiling mode",
-            "macOS native",
+            "Native",
             None,
             navigation,
         ));
@@ -409,7 +410,7 @@ fn configuration_node(
     ]
     .join(" · ");
     if active.native_profiling {
-        active_summary.push_str(" · macOS native profiling");
+        active_summary.push_str(" · Native profiling");
     }
     let mut children = vec![LanguageToolNode {
         id: active_id,
@@ -1263,6 +1264,9 @@ impl CargoPanel {
                 CargoWorkspaceRemoteErrorKind::Restricted => {
                     LanguageToolProviderStatus::Restricted(remote_error.to_string())
                 }
+                CargoWorkspaceRemoteErrorKind::Superseded => {
+                    LanguageToolProviderStatus::Stale(remote_error.to_string())
+                }
             }
         } else {
             LanguageToolProviderStatus::Error(error.to_string())
@@ -1358,11 +1362,24 @@ impl CargoPanel {
                 .cargo_workspace_store()
                 .read(cx)
                 .current_input_fingerprint(cx);
+        let initial_workspace = match tree.roots.as_slice() {
+            [root]
+                if snapshot.workspaces.len() == 1
+                    && self
+                        .last_snapshot
+                        .as_ref()
+                        .is_none_or(|previous| previous.workspaces.is_empty()) =>
+            {
+                Some(root.id.clone())
+            }
+            _ => None,
+        };
         self.last_snapshot = Some(snapshot);
         self.provider = provider;
         self.execution_host_available =
             self.input_host_available && !self.refresh_pending && self.refresh_error.is_none();
         self.host.apply_refresh(refresh_generation, Ok(tree));
+        self.host.expand_nodes(initial_workspace);
         self.diagnostic_list.reset(self.host.visible_rows().len());
         if self.host.take_dirty() && !covers_current_inputs {
             self.schedule_debounced_refresh(cx);
@@ -1553,6 +1570,8 @@ impl CargoPanel {
                     == project::cargo_workspace::CargoWorkspaceErrorCategory::CargoNotFound
             }),
             host_capable: self.execution_host_available && project.supports_terminal(cx),
+            coverage_via_relay: self.execution_host_available && project.is_via_collab(),
+            native_profile_on_remote_linux: project.is_direct_linux_profile_host(cx),
         }
     }
 
@@ -1616,6 +1635,24 @@ impl CargoPanel {
                     .unwrap_or_else(|| "The selected Cargo action is unavailable".to_string()),
                 cx,
             );
+            return;
+        }
+        if action == CargoAction::RunWithCoverage && self.project.read(cx).is_remote() {
+            let Some(workspace) = self.workspace.upgrade() else {
+                self.set_action_notice("The workspace is no longer available", cx);
+                return;
+            };
+            let result = workspace.update(cx, |workspace, cx| {
+                crate::cargo_actions::run_native_cargo_coverage(
+                    workspace,
+                    selection,
+                    preset.as_ref(),
+                    cx,
+                )
+            });
+            if let Err(error) = result {
+                self.set_action_notice(format!("Run with Coverage could not start: {error}"), cx);
+            }
             return;
         }
         let clean_confirmed = if action == CargoAction::Clean {
@@ -2123,7 +2160,7 @@ impl Panel for CargoPanel {
         settings::update_settings_file(<dyn fs::Fs>::global(cx), cx, move |settings, _| {
             settings.cargo_panel.get_or_insert_default().dock = Some(match position {
                 DockPosition::Right => DockSide::Right,
-                DockPosition::Left | DockPosition::Bottom => DockSide::Left,
+                DockPosition::Left | DockPosition::Bottom | DockPosition::Top => DockSide::Left,
             });
         });
     }
@@ -3427,6 +3464,15 @@ mod tests {
                 2
             );
             assert!(panel.execution_host_available);
+            assert_eq!(
+                panel
+                    .host
+                    .visible_rows()
+                    .iter()
+                    .map(|row| row.label.as_str())
+                    .collect::<Vec<_>>(),
+                ["fixture", "member 0.1.0", "Configuration"]
+            );
             panel.host.expand_all();
             assert!(
                 panel
@@ -3486,6 +3532,7 @@ mod tests {
                         .as_deref()
                         .is_some_and(|label| label.contains("Cargo default profile"))
             }));
+            panel.host.collapse_all();
             panel.set_action_notice("invalidated notice", cx);
         });
         let store = project.read_with(cx, |project, _| project.cargo_workspace_store().clone());
@@ -3532,6 +3579,8 @@ mod tests {
         cx.run_until_parked();
         panel.read_with(cx, |panel, _| {
             assert!(panel.execution_host_available);
+            assert_eq!(panel.host.visible_rows().len(), 1);
+            assert!(panel.host.expanded().is_empty());
             assert!(!matches!(
                 panel.host.status(),
                 LanguageToolTreeStatus::Restricted(_)
@@ -6688,15 +6737,15 @@ fn main() {
         let (snapshot, _) = CargoTreeProvider::project_with_configuration(&snapshot(), &active);
         let mode =
             find_node(&snapshot.roots, "Profiling mode").expect("visible native configuration");
-        assert_eq!(mode.secondary_label.as_deref(), Some("macOS native"));
-        assert!(mode.accessibility_label.contains("macOS native"));
+        assert_eq!(mode.secondary_label.as_deref(), Some("Native"));
+        assert!(mode.accessibility_label.contains("Native"));
         assert_eq!(
             settings
                 .presets
                 .get("native")
                 .expect("current preset")
                 .profile_action_label(),
-            "Native Profile (macOS)"
+            CargoPreset::NATIVE_PROFILE_ACTION_LABEL
         );
         assert_eq!(
             CargoPreset::ephemeral_default(crate::CargoSubcommand::Run).profile_action_label(),

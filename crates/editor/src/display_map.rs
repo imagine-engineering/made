@@ -184,6 +184,8 @@ pub enum HighlightKey {
     ProjectSearchView,
     Rename,
     SearchWithinRange,
+    SpecificationTaskReference,
+    SpecificationTaskTitle,
     SelectedTextHighlight,
     SyntaxTreeView(usize),
     VimExchange,

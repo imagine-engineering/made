@@ -1,4 +1,6 @@
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use anyhow::Context as _;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 use db::kvp::KeyValueStore;
 use editor::{Editor, EditorEvent};
@@ -7,25 +9,53 @@ use serde::{Deserialize, Serialize};
 use gpui::{
     Action, App, AsyncWindowContext, Context, Entity, EventEmitter, FocusHandle, Focusable,
     IntoElement, Pixels, Render, Role, ScrollStrategy, Subscription, WeakEntity, Window, actions,
-    div, px,
+    anchored, deferred, div, px,
 };
 use language_tools::language_tool_tree::{
     self, LanguageToolNode, LanguageToolNodeId, LanguageToolProviderStatus, LanguageToolSnapshot,
-    LanguageToolTreeHost, language_tool_tree, status_message,
+    LanguageToolTreeHost, LanguageToolTreeOptions, LanguageToolTreeScrollHandle,
+    LanguageToolTreeStatus, language_tool_tree, status_message,
 };
 use project::{
-    Project, ProjectPath,
+    Project, ProjectPath, WorktreeId,
     jvm_project::{
-        GradleAnnotationProcessorOutput, GradleProject, JdtlsProjectMembership,
-        JdtlsProjectSnapshot, JvmBuildOperation, JvmBuildOperationReceipt, KotlinBuildSystem,
-        KotlinWorkspaceDependency, KotlinWorkspaceSnapshot,
+        GradleAnnotationProcessorOutput, GradleProject, JdtlsImportedBuildKind, JdtlsProject,
+        JdtlsProjectMembership, JdtlsProjectSnapshot, JvmBuildOperation, JvmBuildOperationReceipt,
+        KotlinBuildSystem, KotlinWorkspaceDependency, KotlinWorkspaceSnapshot,
+        MavenOperationOptions, MavenOperationProfile, MavenReactorFailurePolicy,
+    },
+    lsp_store::{
+        LocalJvmBuildImport, RemoteJvmBuildReimport, RemoteJvmReimportCancellation,
+        RemoteJvmReimportCancelled,
+    },
+    task_inventory::{JvmBuildTool, MavenSettingsFile, TaskSourceKind},
+    task_store::{
+        JvmTaskTrigger, PreparedSavedJvmTask, SavedJvmTask, prepare_jvm_before_launch_tasks,
+        prepare_jvm_hook_tasks,
     },
     trusted_worktrees::TrustedWorktrees,
 };
 use ui::{Tooltip, prelude::*};
-use util::rel_path::RelPath;
+use util::{ResultExt as _, rel_path::RelPath};
 use workspace::{
-    Panel, Workspace, dock::DockPosition, dock::PanelEvent, workspace_scoped_state_key,
+    Panel, Workspace,
+    dock::{DockMode, DockPosition, PanelEvent},
+    notifications::DetachAndPromptErr as _,
+    tasks::ScheduledTaskResult,
+    workspace_scoped_state_key,
+};
+
+use crate::dependency_analyzer_item::{
+    AnalyzeDependencies, DependencyAnalyzerDerivation, DependencyAnalyzerItem,
+};
+use crate::dependency_diagram_item::{
+    DependencyDiagramDerivation, DependencyDiagramItem, DependencyDiagramOpen,
+    DependencyDiagramPopup, DependencyDiagramProvider, DependencyDiagramScope,
+    DependencyDiagramSource, DependencyDiagramTarget, ShowDependencyDiagramPopup,
+};
+use crate::dependency_graph_canvas::{
+    CanvasEdgeVariant, CanvasGraph, CanvasLayout, CanvasNode, MAX_CANVAS_EDGES, MAX_CANVAS_NODES,
+    canvas_graph_from_gradle, canvas_graph_from_maven, gradle_canvas_nodes, maven_canvas_nodes,
 };
 
 actions!(
@@ -38,26 +68,57 @@ actions!(
         CancelGraphCollection,
         CycleGraphFactFilter,
         CycleMavenGraphScope,
+        CycleGraphFactPresentation,
         ClearGraphFactSearch,
         InspectGraphNeighbours,
         InspectGraphRootPaths,
+        InspectGraphConflictOrigins,
+        InspectGraphAllUsages,
+        InspectGraphAllRootPaths,
+        PinGraphSelection,
+        InspectGraphPathsBetween,
+        AddGraphSelectionToSet,
+        ClearGraphSelectionSet,
+        InspectGraphSelectionSet,
         ClearGraphInspection,
         ApplySavedMavenSelection,
+        ReloadAllBuilds,
+        ReloadMavenProjects,
+        SynchronizeGradleMetadata,
+        ConfigureSelectedOperation,
         ImportGradleSelection,
+        UnlinkSelectedGradleProject,
         CancelSelectedImport,
         ShowDependencyDiagram,
+        ShowDependencyRowMenu,
         CloseDependencyDiagram,
+        ToggleDependencyDiagramPreview,
+        CopyDependencyDiagramSource,
         RunSelectedOfflineOperation,
         AddSelectedOrderedOperation,
+        ShowOrderedOperations,
         RemoveLastOrderedOperation,
         ClearOrderedOperations,
-        RunOrderedOfflineOperations
+        RunOrderedOfflineOperations,
+        CancelOrderedOperations,
+        RunSelectedConfiguration
     ]
 );
 
+/// Runs one saved configuration from the ordered-operations queue.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema, gpui::Action)]
+#[action(namespace = groovy_dependencies_panel)]
+#[serde(deny_unknown_fields)]
+pub struct RunOrderedConfiguration {
+    pub worktree_id: usize,
+    pub label: String,
+    #[serde(default)]
+    pub source: Option<String>,
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum BuildToolView {
+pub enum BuildToolView {
     #[default]
     Dependencies,
     Gradle,
@@ -65,11 +126,33 @@ enum BuildToolView {
 }
 
 impl BuildToolView {
-    fn label(self) -> &'static str {
+    const ALL: [Self; 3] = [Self::Dependencies, Self::Gradle, Self::Maven];
+
+    pub fn label(self) -> &'static str {
         match self {
             Self::Dependencies => "Dependencies",
             Self::Gradle => "Gradle",
             Self::Maven => "Maven",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum BuildToolControlsLayout {
+    #[default]
+    Wide,
+    Compact,
+    Narrow,
+}
+
+impl BuildToolControlsLayout {
+    fn for_width(width: Pixels, rem_size: Pixels) -> Self {
+        if width < rem_size * 8.5 {
+            Self::Narrow
+        } else if width < rem_size * 16.5 {
+            Self::Compact
+        } else {
+            Self::Wide
         }
     }
 }
@@ -106,7 +189,31 @@ impl GraphFactFilter {
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum MavenGraphScope {
+enum GraphFactPresentation {
+    #[default]
+    Tree,
+    Flat,
+}
+
+impl GraphFactPresentation {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Tree => "Tree groups",
+            Self::Flat => "Flat list",
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Self::Tree => Self::Flat,
+            Self::Flat => Self::Tree,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MavenGraphScope {
     #[default]
     All,
     Compile,
@@ -119,7 +226,7 @@ enum MavenGraphScope {
 }
 
 impl MavenGraphScope {
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::All => "All scopes",
             Self::Compile => "compile",
@@ -145,7 +252,7 @@ impl MavenGraphScope {
         }
     }
 
-    fn matches(self, scope: &str) -> bool {
+    pub(crate) fn matches(self, scope: &str) -> bool {
         match self {
             Self::All => true,
             Self::Other => !matches!(
@@ -159,9 +266,10 @@ impl MavenGraphScope {
 
 const PANEL_KEY: &str = "GroovyDependenciesPanel";
 const VIEW_STATE_KEY: &str = "GroovyBuildViewState";
-const VIEW_STATE_VERSION: u32 = 6;
+const VIEW_STATE_VERSION: u32 = 11;
 const MAX_VIEW_STATE_BYTES: usize = 4096;
 const MAX_GRAPH_SEARCH_BYTES: usize = 512;
+const MAX_GRAPH_SELECTION_SET_MEMBERS: usize = 8;
 const BASIC_MAVEN_PHASES: &[&str] = &[
     "clean", "validate", "compile", "test", "package", "verify", "install", "deploy", "site",
 ];
@@ -180,8 +288,13 @@ struct BuildViewPreferences {
     show_gradle_toolbar: bool,
     show_maven_toolbar: bool,
     show_basic_maven_phases: bool,
+    show_ignored: bool,
     graph_fact_filter: GraphFactFilter,
     maven_graph_scope: MavenGraphScope,
+    graph_fact_presentation: GraphFactPresentation,
+    ordered_operations_expanded: bool,
+    #[serde(default, skip_serializing_if = "DockMode::is_pinned")]
+    dock_mode: DockMode,
 }
 
 impl Default for BuildViewPreferences {
@@ -198,8 +311,12 @@ impl Default for BuildViewPreferences {
             show_gradle_toolbar: true,
             show_maven_toolbar: true,
             show_basic_maven_phases: true,
+            show_ignored: false,
             graph_fact_filter: GraphFactFilter::All,
             maven_graph_scope: MavenGraphScope::All,
+            graph_fact_presentation: GraphFactPresentation::Tree,
+            ordered_operations_expanded: false,
+            dock_mode: DockMode::Pinned,
         }
     }
 }
@@ -384,6 +501,149 @@ impl BuildViewPreferences {
                     ..Default::default()
                 })
             }
+            6 => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct PreviousPreferences {
+                    version: u32,
+                    dock_position: settings::DockPosition,
+                    view: BuildToolView,
+                    group_gradle_tasks: bool,
+                    group_gradle_modules: bool,
+                    group_maven_modules: bool,
+                    show_maven_artifact_id: bool,
+                    show_maven_version: bool,
+                    show_gradle_toolbar: bool,
+                    show_maven_toolbar: bool,
+                    show_basic_maven_phases: bool,
+                    graph_fact_filter: GraphFactFilter,
+                    maven_graph_scope: MavenGraphScope,
+                }
+                let previous: PreviousPreferences = serde_json::from_str(serialized)?;
+                anyhow::ensure!(
+                    previous.version == 6,
+                    "Unsupported previous preferences version"
+                );
+                Ok(Self {
+                    dock_position: previous.dock_position,
+                    view: previous.view,
+                    group_gradle_tasks: previous.group_gradle_tasks,
+                    group_gradle_modules: previous.group_gradle_modules,
+                    group_maven_modules: previous.group_maven_modules,
+                    show_maven_artifact_id: previous.show_maven_artifact_id,
+                    show_maven_version: previous.show_maven_version,
+                    show_gradle_toolbar: previous.show_gradle_toolbar,
+                    show_maven_toolbar: previous.show_maven_toolbar,
+                    show_basic_maven_phases: previous.show_basic_maven_phases,
+                    graph_fact_filter: previous.graph_fact_filter,
+                    maven_graph_scope: previous.maven_graph_scope,
+                    ..Default::default()
+                })
+            }
+            7 => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct PreviousPreferences {
+                    version: u32,
+                    dock_position: settings::DockPosition,
+                    view: BuildToolView,
+                    group_gradle_tasks: bool,
+                    group_gradle_modules: bool,
+                    group_maven_modules: bool,
+                    show_maven_artifact_id: bool,
+                    show_maven_version: bool,
+                    show_gradle_toolbar: bool,
+                    show_maven_toolbar: bool,
+                    show_basic_maven_phases: bool,
+                    show_ignored: bool,
+                    graph_fact_filter: GraphFactFilter,
+                    maven_graph_scope: MavenGraphScope,
+                }
+                let previous: PreviousPreferences = serde_json::from_str(serialized)?;
+                anyhow::ensure!(
+                    previous.version == 7,
+                    "Unsupported previous preferences version"
+                );
+                Ok(Self {
+                    dock_position: previous.dock_position,
+                    view: previous.view,
+                    group_gradle_tasks: previous.group_gradle_tasks,
+                    group_gradle_modules: previous.group_gradle_modules,
+                    group_maven_modules: previous.group_maven_modules,
+                    show_maven_artifact_id: previous.show_maven_artifact_id,
+                    show_maven_version: previous.show_maven_version,
+                    show_gradle_toolbar: previous.show_gradle_toolbar,
+                    show_maven_toolbar: previous.show_maven_toolbar,
+                    show_basic_maven_phases: previous.show_basic_maven_phases,
+                    show_ignored: previous.show_ignored,
+                    graph_fact_filter: previous.graph_fact_filter,
+                    maven_graph_scope: previous.maven_graph_scope,
+                    ..Default::default()
+                })
+            }
+            8 => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct PreviousPreferences {
+                    version: u32,
+                    dock_position: settings::DockPosition,
+                    view: BuildToolView,
+                    group_gradle_tasks: bool,
+                    group_gradle_modules: bool,
+                    group_maven_modules: bool,
+                    show_maven_artifact_id: bool,
+                    show_maven_version: bool,
+                    show_gradle_toolbar: bool,
+                    show_maven_toolbar: bool,
+                    show_basic_maven_phases: bool,
+                    show_ignored: bool,
+                    graph_fact_filter: GraphFactFilter,
+                    maven_graph_scope: MavenGraphScope,
+                    graph_fact_presentation: GraphFactPresentation,
+                }
+                let previous: PreviousPreferences = serde_json::from_str(serialized)?;
+                anyhow::ensure!(
+                    previous.version == 8,
+                    "Unsupported previous preferences version"
+                );
+                Ok(Self {
+                    dock_position: previous.dock_position,
+                    view: previous.view,
+                    group_gradle_tasks: previous.group_gradle_tasks,
+                    group_gradle_modules: previous.group_gradle_modules,
+                    group_maven_modules: previous.group_maven_modules,
+                    show_maven_artifact_id: previous.show_maven_artifact_id,
+                    show_maven_version: previous.show_maven_version,
+                    show_gradle_toolbar: previous.show_gradle_toolbar,
+                    show_maven_toolbar: previous.show_maven_toolbar,
+                    show_basic_maven_phases: previous.show_basic_maven_phases,
+                    show_ignored: previous.show_ignored,
+                    graph_fact_filter: previous.graph_fact_filter,
+                    maven_graph_scope: previous.maven_graph_scope,
+                    graph_fact_presentation: previous.graph_fact_presentation,
+                    ..Default::default()
+                })
+            }
+            9 | 10 => {
+                let mut previous: serde_json::Value = serde_json::from_str(serialized)?;
+                let fields = previous
+                    .as_object_mut()
+                    .context("Invalid build view preferences")?;
+                if header.version == 10
+                    && fields
+                        .remove("dock_unpinned")
+                        .map(serde_json::from_value::<bool>)
+                        .transpose()?
+                        .unwrap_or_default()
+                {
+                    fields.insert(
+                        "dock_mode".into(),
+                        serde_json::to_value(DockMode::Unpinned)?,
+                    );
+                }
+                fields.insert("version".into(), VIEW_STATE_VERSION.into());
+                Ok(serde_json::from_value(previous)?)
+            }
             VIEW_STATE_VERSION => Ok(serde_json::from_str(serialized)?),
             _ => anyhow::bail!("Unsupported build view preferences version"),
         }
@@ -414,6 +674,7 @@ enum BuildViewOption {
     ShowMavenArtifactId,
     ShowMavenVersion,
     ShowToolbar,
+    ShowIgnored,
 }
 
 impl BuildViewOption {
@@ -425,6 +686,7 @@ impl BuildViewOption {
             Self::ShowMavenArtifactId => "Always Show ArtifactId",
             Self::ShowMavenVersion => "Show Version",
             Self::ShowToolbar => "Show Toolbar",
+            Self::ShowIgnored => "Show Ignored",
         }
     }
 
@@ -436,6 +698,7 @@ impl BuildViewOption {
             Self::ShowMavenArtifactId => state.show_maven_artifact_id,
             Self::ShowMavenVersion => state.show_maven_version,
             Self::ShowToolbar => state.show_toolbar(view),
+            Self::ShowIgnored => state.show_ignored,
         }
     }
 }
@@ -445,31 +708,59 @@ pub struct DependenciesPanel {
     workspace: WeakEntity<Workspace>,
     focus_handle: FocusHandle,
     host: LanguageToolTreeHost,
-    provider_servers: HashSet<(lsp::LanguageServerId, settings::WorktreeId)>,
+    provider_servers: HashSet<(
+        lsp::LanguageServerId,
+        settings::WorktreeId,
+        DependencyProvider,
+    )>,
     navigation: HashMap<LanguageToolNodeId, DependencyNavigation>,
     graph_selections: HashMap<LanguageToolNodeId, GraphSelection>,
     operation_selections: HashMap<LanguageToolNodeId, JvmBuildOperationReceipt>,
     operation_notice: Option<String>,
+    running_operations: Vec<(LanguageToolNodeId, task::StructuredTaskHandle)>,
     ordered_operations: Vec<JvmBuildOperationReceipt>,
+    ordered_launch: Option<gpui::Task<()>>,
+    ordered_task: Option<task::StructuredTaskHandle>,
+    operation_option_target: Option<JvmBuildOperationReceipt>,
+    operation_option_editor: Entity<Editor>,
     graph_query_token: Option<project::jvm_project::ProviderRefreshToken>,
     graph_query: Option<gpui::Task<()>>,
     graph_notice: Option<String>,
     build_phase_token: Option<project::jvm_project::ProviderRefreshToken>,
     build_phase_waiter: Option<gpui::Task<()>>,
+    build_sync_active: bool,
     build_phase_notice: Option<String>,
+    remote_build_reimport: Option<RemoteJvmReimportCancellation>,
     graph_search: Entity<Editor>,
+    graph_search_has_no_matches: bool,
     graph_inspection: Option<GraphInspection>,
+    graph_pin: Option<GraphPin>,
+    graph_selection_set: Vec<GraphPin>,
     graph_diagram_selection: Option<GraphSelection>,
     graph_diagram: Option<Entity<markdown::Markdown>>,
+    // The exact Mermaid source behind the rendered diagram, for copy export.
+    graph_diagram_source: Option<String>,
+    // One entry per diagram node: the matching tree fact row identity and
+    // label, for legend navigation back into the shared tree.
+    graph_diagram_legend: Vec<(LanguageToolNodeId, String)>,
+    show_graph_preview: bool,
     position: DockPosition,
     active: bool,
+    zoomed: bool,
     view: BuildToolView,
     preferences: BuildViewPreferences,
     preferences_key: Option<String>,
     preferences_notice: Option<String>,
+    // Staged tree context menu, anchored at the click position until dismissed.
+    graph_context_menu: Option<(Entity<ui::ContextMenu>, gpui::Point<Pixels>, Subscription)>,
     preferences_write: Option<gpui::Task<()>>,
     preferences_generation: u64,
-    show_options: bool,
+    show_graph_search: bool,
+    controls_layout: BuildToolControlsLayout,
+    active_before_launch_runs: HashSet<SavedConfiguration>,
+    recent_configurations: VecDeque<SavedConfiguration>,
+    configuration_selections: HashMap<LanguageToolNodeId, SavedConfiguration>,
+    configuration_notice: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -481,9 +772,34 @@ struct DependencyNavigation {
     kind: DependencyNavigationKind,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct MavenSettingsNavigation {
+    build: GraphSelection,
+    destination: MavenSettingsDestination,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum MavenSettingsDestination {
+    Worktree {
+        file: ProjectPath,
+        operation: MavenSettingsOperation,
+    },
+    Host(std::path::PathBuf),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MavenSettingsOperation {
+    Open,
+    Create { root_inode: u64, parent_inode: u64 },
+}
+
+const MAVEN_SETTINGS_TEMPLATE: &[u8] =
+    b"<settings xmlns=\"http://maven.apache.org/SETTINGS/1.2.0\">\n</settings>\n";
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DependencyNavigationKind {
     File,
+    MavenProfilePom,
     Directory,
 }
 
@@ -493,6 +809,7 @@ enum DependencyNavigationTarget {
         root: ProjectPath,
         build_system: Option<KotlinBuildSystem>,
     },
+    MavenProfilePom(ProjectPath),
     SourceDirectory {
         path: ProjectPath,
         navigable: bool,
@@ -550,6 +867,26 @@ fn source_directory_status(
     }
 }
 
+fn visible_build_file(
+    worktree: &project::Worktree,
+    path: &ProjectPath,
+) -> Option<project::ProjectEntryId> {
+    if path.worktree_id != worktree.id()
+        || !worktree.is_visible()
+        || path.path.ancestors().any(|ancestor| {
+            worktree
+                .entry_for_path(ancestor)
+                .is_some_and(|entry| entry.is_private || entry.is_external || entry.is_fifo)
+        })
+    {
+        return None;
+    }
+    worktree
+        .entry_for_path(path.path.as_ref())
+        .filter(|entry| entry.is_file())
+        .map(|entry| entry.id)
+}
+
 fn apply_source_directory_status(
     rows: &mut [LanguageToolNode],
     statuses: &HashMap<LanguageToolNodeId, SourceDirectoryStatus>,
@@ -574,14 +911,14 @@ fn apply_source_directory_status(
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
 enum DependencyProvider {
     Jdtls,
     Kotlin,
 }
 
-#[derive(Clone)]
-enum GraphQueryTarget {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GraphQueryTarget {
     Maven(ProjectPath),
     Gradle {
         module: ProjectPath,
@@ -589,15 +926,30 @@ enum GraphQueryTarget {
     },
 }
 
-#[derive(Clone)]
-struct GraphSelection {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GraphSelection {
     server_id: lsp::LanguageServerId,
     generation: u64,
     target: GraphQueryTarget,
 }
 
 impl GraphSelection {
-    fn worktree_id(&self) -> settings::WorktreeId {
+    pub(crate) fn target(&self) -> &GraphQueryTarget {
+        &self.target
+    }
+
+    fn build_tool_view(&self) -> BuildToolView {
+        match self.target {
+            GraphQueryTarget::Maven(_) => BuildToolView::Maven,
+            GraphQueryTarget::Gradle { .. } => BuildToolView::Gradle,
+        }
+    }
+
+    fn is_visible_in(&self, view: BuildToolView) -> bool {
+        view == BuildToolView::Dependencies || view == self.build_tool_view()
+    }
+
+    pub(crate) fn worktree_id(&self) -> settings::WorktreeId {
         match &self.target {
             GraphQueryTarget::Maven(pom) => pom.worktree_id,
             GraphQueryTarget::Gradle { module, .. } => module.worktree_id,
@@ -613,16 +965,26 @@ impl GraphSelection {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum GraphInspectionMode {
+pub(crate) enum GraphInspectionMode {
     Neighbours,
     ShortestRootPaths,
+    ConflictOrigins,
+    AllUsages,
+    AllRootPaths,
+    PathsBetween,
+    SelectionSetRelations,
 }
 
 impl GraphInspectionMode {
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Neighbours => "Selected dependency neighbours",
             Self::ShortestRootPaths => "Shortest root paths",
+            Self::ConflictOrigins => "Conflict origins",
+            Self::AllUsages => "All usages",
+            Self::AllRootPaths => "All root paths",
+            Self::PathsBetween => "Paths to pinned dependency",
+            Self::SelectionSetRelations => "Selected set relations",
         }
     }
 }
@@ -631,7 +993,32 @@ impl GraphInspectionMode {
 struct GraphInspection {
     selection: GraphSelection,
     node: String,
+    // The pinned dependency when the mode analyzes a pair of selections.
+    anchor: Option<String>,
+    // Every member of a multi-selection analysis; the shared receipt lives
+    // in `selection`.
+    set_members: Vec<String>,
     mode: GraphInspectionMode,
+    maven_scope: MavenGraphScope,
+}
+
+impl GraphInspection {
+    fn scope_description(&self) -> String {
+        if self.maven_scope == MavenGraphScope::All {
+            "uses full admitted graph independently of ordinary fact/scope facets".into()
+        } else {
+            format!(
+                "uses admitted Maven edges in the {} scope",
+                self.maven_scope.label()
+            )
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct GraphPin {
+    selection: GraphSelection,
+    node: String,
 }
 
 fn dependency_diagram_markdown(
@@ -639,13 +1026,29 @@ fn dependency_diagram_markdown(
     edges: &[(String, String, String, bool)],
     coverage: &str,
 ) -> anyhow::Result<String> {
+    let description = format!(
+        "{coverage}\n\nRead-only full admitted graph. Dotted edges are constraints or mediated Maven occurrences. Unresolved Gradle targets are placeholders. Tree facts retain keyboard selection and source navigation. Fact/scope/search filters apply to the tree only. Full diagram parity remains unverified."
+    );
+    dependency_diagram_mermaid(nodes, edges, &description, CanvasLayout::LeftToRight)
+}
+
+fn dependency_diagram_mermaid(
+    nodes: &[(String, String)],
+    edges: &[(String, String, String, bool)],
+    description: &str,
+    layout: CanvasLayout,
+) -> anyhow::Result<String> {
     use std::fmt::Write as _;
     anyhow::ensure!(
-        !nodes.is_empty() && nodes.len() <= 64 && edges.len() <= 128,
+        !nodes.is_empty() && nodes.len() <= MAX_CANVAS_NODES && edges.len() <= MAX_CANVAS_EDGES,
         "Dependency diagram exceeds presentation limits; use current tree facts"
     );
     let mut identities = HashMap::new();
-    let mut source = String::from("flowchart LR\n");
+    let direction = match layout {
+        CanvasLayout::LeftToRight => "LR",
+        CanvasLayout::TopToBottom => "TB",
+    };
+    let mut source = format!("flowchart {direction}\n");
     let label = |text: &str| -> anyhow::Result<String> {
         anyhow::ensure!(
             text.chars().count() <= 256
@@ -681,14 +1084,366 @@ fn dependency_diagram_markdown(
             label(text)?
         )?;
     }
-    let source = format!(
-        "{coverage}\n\nRead-only full admitted graph. Dotted edges are constraints or mediated Maven occurrences. Unresolved Gradle targets are placeholders. Tree facts retain keyboard selection and source navigation. Fact/scope/search filters apply to the tree only. Full diagram parity remains unverified.\n\n```mermaid\n{source}```\n"
-    );
+    let source = format!("{description}\n\n```mermaid\n{source}```\n");
     anyhow::ensure!(
         source.len() <= 128 * 1024,
         "Dependency diagram exceeds source budget; use current tree facts"
     );
     Ok(source)
+}
+
+pub(crate) fn canvas_dependency_diagram_source(graph: &CanvasGraph) -> anyhow::Result<String> {
+    let nodes = graph
+        .nodes
+        .iter()
+        .map(|node| {
+            let label = match &node.version {
+                Some(version) => format!("{}:{version}", node.label),
+                None => node.label.clone(),
+            };
+            (node.id.clone(), label)
+        })
+        .collect::<Vec<_>>();
+    let edges = graph
+        .edges
+        .iter()
+        .map(|edge| {
+            (
+                edge.from.clone(),
+                edge.to.clone(),
+                edge.label.clone(),
+                edge.variant != CanvasEdgeVariant::Dependency,
+            )
+        })
+        .collect::<Vec<_>>();
+    let description = if graph.truncated {
+        "Bounded diagram of the current canvas. The admitted provider graph contains additional facts. Dotted edges mark constraints, unresolved dependencies, or omitted occurrences."
+    } else {
+        "Diagram of the current canvas. Dotted edges mark constraints, unresolved dependencies, or omitted occurrences."
+    };
+    dependency_diagram_mermaid(&nodes, &edges, description, graph.layout)
+}
+
+/// Derives a short module display name from the module root path.
+pub(crate) fn dependency_module_label(module_root: &ProjectPath) -> String {
+    let path = module_root.path.as_unix_str();
+    match path.rsplit('/').next() {
+        Some(label) if !label.is_empty() => label.to_owned(),
+        _ => path.to_string(),
+    }
+}
+
+/// Adapts the selected module's admitted provider graph into canvas facts.
+/// Returns the canvas graph, the diagram target and the selected node ids.
+/// Reads admitted facts only; never queries a provider.
+fn dependency_canvas_for_selection(
+    snapshot: &JdtlsProjectSnapshot,
+    selection: &GraphSelection,
+    node: &str,
+    scope: Option<&DependencyDiagramScope>,
+) -> Option<DependencyDiagramDerivation> {
+    for module in &snapshot.projects {
+        match &selection.target {
+            GraphQueryTarget::Maven(pom) => {
+                let Some(maven) = module.maven.as_ref().filter(|maven| maven.pom == *pom) else {
+                    continue;
+                };
+                let Some(graph) = &maven.dependency_graph else {
+                    continue;
+                };
+                // Maven scope filtering keeps the existing fact-filter
+                // semantics: edges outside the chosen scope are not admitted.
+                let chosen_scope = match scope {
+                    Some(DependencyDiagramScope::MavenScope(label)) => {
+                        maven_graph_scope_from_label(label)?
+                    }
+                    Some(_) => continue,
+                    None => MavenGraphScope::default(),
+                };
+                let mut selected = BTreeSet::new();
+                selected.insert(node.to_owned());
+                return Some(DependencyDiagramDerivation {
+                    canvas: canvas_graph_from_maven(
+                        graph,
+                        |edge| chosen_scope.matches(&edge.scope),
+                        Some(node),
+                    ),
+                    target: DependencyDiagramTarget {
+                        module_label: dependency_module_label(&module.module_root),
+                        provider: DependencyDiagramProvider::Maven,
+                        configuration: None,
+                    },
+                    selected,
+                    scope: DependencyDiagramScope::MavenScope(chosen_scope.label().to_owned()),
+                    scope_options: maven_graph_scope_labels(),
+                });
+            }
+            GraphQueryTarget::Gradle {
+                module: module_root,
+                configuration,
+            } => {
+                if module.module_root != *module_root
+                    || scope.is_some_and(|scope| {
+                        !matches!(scope, DependencyDiagramScope::GradleConfiguration(name) if name == configuration)
+                    })
+                {
+                    continue;
+                }
+                let Some(gradle) = &module.gradle else {
+                    continue;
+                };
+                // The scope picker offers the configurations the provider
+                // reports for the module; the chosen one admits its matching
+                // graph only.
+                let mut scope_options: Vec<String> = gradle
+                    .configurations
+                    .iter()
+                    .filter(|configuration| gradle.configurations_known && configuration.resolvable)
+                    .map(|configuration| configuration.name.clone())
+                    .collect();
+                if !scope_options.iter().any(|option| option == configuration) {
+                    scope_options.push(configuration.clone());
+                    scope_options.sort();
+                }
+                let Some(graph) = gradle
+                    .dependency_graph
+                    .as_ref()
+                    .filter(|graph| graph.resolution.configuration == *configuration)
+                else {
+                    continue;
+                };
+                let mut selected = BTreeSet::new();
+                selected.insert(node.to_owned());
+                return Some(DependencyDiagramDerivation {
+                    canvas: canvas_graph_from_gradle(&graph.resolution, Some(node)),
+                    target: DependencyDiagramTarget {
+                        module_label: dependency_module_label(&module.module_root),
+                        provider: DependencyDiagramProvider::Gradle,
+                        configuration: Some(configuration.clone()),
+                    },
+                    selected,
+                    scope: DependencyDiagramScope::GradleConfiguration(configuration.clone()),
+                    scope_options,
+                });
+            }
+        }
+    }
+    None
+}
+
+enum DependencyGraphRevision {
+    Maven(std::sync::Weak<project::jvm_project::MavenDependencyGraph>),
+    Gradle(std::sync::Weak<project::jvm_project::GradleDependencyGraph>),
+}
+
+pub(crate) struct DependencyGraphReceipt {
+    pub selection: GraphSelection,
+    graph: DependencyGraphRevision,
+}
+
+impl PartialEq for DependencyGraphReceipt {
+    fn eq(&self, other: &Self) -> bool {
+        use DependencyGraphRevision::*;
+
+        self.selection == other.selection
+            && match (&self.graph, &other.graph) {
+                (Maven(left), Maven(right)) => left.ptr_eq(right),
+                (Gradle(left), Gradle(right)) => left.ptr_eq(right),
+                _ => false,
+            }
+    }
+}
+
+fn admitted_dependency_snapshot<'a>(
+    project: &Project,
+    worktree_id: WorktreeId,
+    cx: &'a App,
+) -> Option<&'a JdtlsProjectSnapshot> {
+    if project.is_disconnected(cx)
+        || project
+            .remote_connection_state(cx)
+            .is_some_and(|state| state != remote::ConnectionState::Connected)
+    {
+        return None;
+    }
+
+    let worktree = project.worktree_for_id(worktree_id, cx)?;
+    if !worktree.read(cx).is_visible()
+        || TrustedWorktrees::try_get_global(cx)?
+            .read(cx)
+            .restricted_worktrees(&project.worktree_store(), cx)
+            .into_iter()
+            .any(|(restricted, _)| restricted == worktree_id)
+    {
+        return None;
+    }
+
+    let (snapshot, current) = project
+        .lsp_store()
+        .read(cx)
+        .jdtls_project_snapshot(worktree_id)?;
+    current.then_some(snapshot)
+}
+
+impl DependencyGraphReceipt {
+    pub(crate) fn canvas_nodes(&self) -> Option<Vec<CanvasNode>> {
+        Some(match &self.graph {
+            DependencyGraphRevision::Maven(graph) => maven_canvas_nodes(graph.upgrade()?.as_ref()),
+            DependencyGraphRevision::Gradle(graph) => {
+                gradle_canvas_nodes(&graph.upgrade()?.resolution)
+            }
+        })
+    }
+
+    fn contains_nodes<'a>(&self, nodes: impl IntoIterator<Item = &'a str>) -> bool {
+        match &self.graph {
+            DependencyGraphRevision::Maven(graph) => graph.upgrade().is_some_and(|graph| {
+                nodes
+                    .into_iter()
+                    .all(|id| graph.nodes.iter().any(|node| node.id == id))
+            }),
+            DependencyGraphRevision::Gradle(graph) => graph.upgrade().is_some_and(|graph| {
+                nodes
+                    .into_iter()
+                    .all(|id| graph.resolution.components.iter().any(|node| node.id == id))
+            }),
+        }
+    }
+
+    pub(crate) fn has_conflict_origins(&self, node: &str, maven_scope: MavenGraphScope) -> bool {
+        match &self.graph {
+            DependencyGraphRevision::Maven(graph) => graph.upgrade().is_some_and(|graph| {
+                graph.edges.iter().any(|edge| {
+                    edge.omitted && edge.selected_node == node && maven_scope.matches(&edge.scope)
+                })
+            }),
+            DependencyGraphRevision::Gradle(graph) => graph.upgrade().is_some_and(|graph| {
+                graph
+                    .resolution
+                    .components
+                    .iter()
+                    .any(|component| component.id == node && component.conflict_resolution)
+            }),
+        }
+    }
+}
+
+fn current_dependency_graph_contains<'a>(
+    project: &Project,
+    selection: &GraphSelection,
+    nodes: impl IntoIterator<Item = &'a str>,
+    cx: &App,
+) -> bool {
+    current_dependency_graph_receipt(project, selection, cx)
+        .is_some_and(|receipt| receipt.selection == *selection && receipt.contains_nodes(nodes))
+}
+
+pub(crate) fn current_dependency_graph_receipt(
+    project: &Project,
+    selection: &GraphSelection,
+    cx: &App,
+) -> Option<DependencyGraphReceipt> {
+    let snapshot = admitted_dependency_snapshot(project, selection.worktree_id(), cx)?;
+    let graph = snapshot
+        .projects
+        .iter()
+        .find_map(|module| match &selection.target {
+            GraphQueryTarget::Maven(pom) => {
+                let maven = module.maven.as_ref().filter(|maven| maven.pom == *pom)?;
+                Some(DependencyGraphRevision::Maven(Arc::downgrade(
+                    maven.dependency_graph.as_ref()?,
+                )))
+            }
+            GraphQueryTarget::Gradle {
+                module: root,
+                configuration,
+            } if module.module_root == *root => {
+                let graph = module.gradle.as_ref()?.dependency_graph.as_ref()?;
+                (graph.resolution.configuration == *configuration)
+                    .then(|| DependencyGraphRevision::Gradle(Arc::downgrade(graph)))
+            }
+            _ => None,
+        })?;
+    Some(DependencyGraphReceipt {
+        selection: GraphSelection {
+            server_id: snapshot.server_id,
+            generation: snapshot.generation,
+            target: selection.target.clone(),
+        },
+        graph,
+    })
+}
+
+pub(crate) fn derive_dependency_diagram(
+    project: &Project,
+    selection: &GraphSelection,
+    node: &str,
+    scope: Option<&DependencyDiagramScope>,
+    cx: &App,
+) -> Option<DependencyDiagramDerivation> {
+    let snapshot = admitted_dependency_snapshot(project, selection.worktree_id(), cx)?;
+    if !selection.matches(snapshot, true) {
+        return None;
+    }
+    dependency_canvas_for_selection(snapshot, selection, node, scope)
+}
+
+pub(crate) fn derive_dependency_analyzer(
+    project: &Project,
+    selection: &GraphSelection,
+    scope: Option<&DependencyDiagramScope>,
+    cx: &App,
+) -> Option<crate::dependency_analyzer_item::DependencyAnalyzerDerivation> {
+    let snapshot = admitted_dependency_snapshot(project, selection.worktree_id(), cx)?;
+    if !selection.matches(snapshot, true) {
+        return None;
+    }
+    crate::dependency_analyzer_item::dependency_analyzer_for_selection(snapshot, selection, scope)
+}
+
+pub(crate) fn dependency_diagram_source_export(
+    project: &Project,
+    selection: &GraphSelection,
+    cx: &App,
+) -> Option<String> {
+    let snapshot = admitted_dependency_snapshot(project, selection.worktree_id(), cx)?;
+    dependency_diagram_source(snapshot, true, selection.build_tool_view(), selection)
+        .ok()
+        .flatten()
+}
+
+/// Maps a Maven fact-filter scope label back to its enum value.
+pub(crate) fn maven_graph_scope_from_label(label: &str) -> Option<MavenGraphScope> {
+    maven_graph_scope_labels()
+        .into_iter()
+        .zip([
+            MavenGraphScope::All,
+            MavenGraphScope::Compile,
+            MavenGraphScope::Runtime,
+            MavenGraphScope::Test,
+            MavenGraphScope::Provided,
+            MavenGraphScope::System,
+            MavenGraphScope::Import,
+            MavenGraphScope::Other,
+        ])
+        .find(|(option, _)| option == label)
+        .map(|(_, scope)| scope)
+}
+
+pub(crate) fn maven_graph_scope_labels() -> Vec<String> {
+    [
+        MavenGraphScope::All,
+        MavenGraphScope::Compile,
+        MavenGraphScope::Runtime,
+        MavenGraphScope::Test,
+        MavenGraphScope::Provided,
+        MavenGraphScope::System,
+        MavenGraphScope::Import,
+        MavenGraphScope::Other,
+    ]
+    .into_iter()
+    .map(|scope| scope.label().to_owned())
+    .collect()
 }
 
 fn dependency_diagram_source(
@@ -823,16 +1578,216 @@ fn dependency_diagram_source(
     Ok(None)
 }
 
+/// Legend navigation mapping for the bounded diagram: one entry per
+/// diagram node that has a tree fact row, using the same row identities
+/// the graph fact rows are built with. Synthetic unresolved placeholders
+/// have no tree row and are excluded. The diagram itself stays inert;
+/// navigation happens through the shared tree.
+fn dependency_diagram_legend(
+    snapshot: &JdtlsProjectSnapshot,
+    current: bool,
+    view: BuildToolView,
+    selection: &GraphSelection,
+) -> Vec<(LanguageToolNodeId, String)> {
+    if !selection.matches(snapshot, current) {
+        return Vec::new();
+    }
+    for module in &snapshot.projects {
+        let module_id = jdtls_module_node_id(snapshot, &module.module_root, view);
+        match &selection.target {
+            GraphQueryTarget::Maven(pom) if view != BuildToolView::Gradle => {
+                let Some(maven) = module.maven.as_ref().filter(|maven| maven.pom == *pom) else {
+                    continue;
+                };
+                let Some(graph) = &maven.dependency_graph else {
+                    return Vec::new();
+                };
+                let coordinates = graph
+                    .components
+                    .iter()
+                    .map(|component| {
+                        (
+                            component.id.as_str(),
+                            format!(
+                                "{}:{}:{}:{}:{}",
+                                component.group_id,
+                                component.artifact_id,
+                                component.extension,
+                                component.classifier,
+                                component.version
+                            ),
+                        )
+                    })
+                    .collect::<HashMap<_, _>>();
+                return graph
+                    .nodes
+                    .iter()
+                    .take(64)
+                    .map(|node| {
+                        (
+                            graph_component_row_id(graph_fact_id(
+                                &module_id,
+                                "maven-node",
+                                &[&node.id],
+                            )),
+                            coordinates
+                                .get(node.component.as_str())
+                                .cloned()
+                                .unwrap_or_else(|| "Unavailable component".into()),
+                        )
+                    })
+                    .collect();
+            }
+            GraphQueryTarget::Gradle {
+                module: selected_module,
+                configuration,
+            } if view != BuildToolView::Maven && module.module_root == *selected_module => {
+                let Some(graph) = module
+                    .gradle
+                    .as_ref()
+                    .and_then(|gradle| gradle.dependency_graph.as_ref())
+                    .filter(|graph| graph.resolution.configuration == *configuration)
+                else {
+                    return Vec::new();
+                };
+                return graph
+                    .resolution
+                    .components
+                    .iter()
+                    .take(64)
+                    .map(|component| {
+                        (
+                            graph_component_row_id(graph_fact_id(
+                                &module_id,
+                                "gradle-component",
+                                &[&graph.resolution.configuration, &component.id],
+                            )),
+                            gradle_component_label(component),
+                        )
+                    })
+                    .collect();
+            }
+            _ => {}
+        }
+    }
+    Vec::new()
+}
+
 fn graph_component_row_id(id: LanguageToolNodeId) -> LanguageToolNodeId {
     LanguageToolNodeId(format!("{}:occurrence:0", id.0))
 }
 
-fn graph_inspection_edges<'a>(
+type GraphRelation<'a> = (&'a str, Option<&'a str>);
+
+fn graph_inspection_edges_bounded<'a>(
     root: &'a str,
     selected: &'a str,
-    edges: &[(&'a str, Option<&'a str>)],
+    edges: &[GraphRelation<'a>],
     mode: GraphInspectionMode,
-) -> (Vec<usize>, Option<usize>) {
+) -> (Vec<usize>, Option<usize>, bool) {
+    if matches!(
+        mode,
+        GraphInspectionMode::AllRootPaths | GraphInspectionMode::PathsBetween
+    ) {
+        // Every bounded simple path from the root (the graph root, or the
+        // pinned dependency for pair analysis) to the selection: paths stay
+        // simple so cycles terminate, and the enumeration is capped so
+        // large graphs cannot grow unbounded. Unresolved edges introduce no
+        // hops and cannot add paths beyond admitted facts.
+        const MAX_PATHS: usize = 64;
+        const MAX_HOP_EXAMINATIONS: usize = 4096;
+        let mut adjacency = HashMap::<&str, Vec<(usize, &str)>>::new();
+        for (index, (from, target)) in edges.iter().enumerate() {
+            if let Some(target) = target {
+                adjacency.entry(from).or_default().push((index, target));
+            }
+        }
+        let outgoing = |node| adjacency.get(node).into_iter().flatten();
+        let mut stack = vec![(root, outgoing(root))];
+        let mut on_stack = HashSet::from([root]);
+        let mut path = Vec::new();
+        let mut retained = BTreeSet::new();
+        let mut path_count = 0;
+        let mut examined = 0;
+        let mut truncated = false;
+        while let Some((node, outgoing_edges)) = stack.last_mut() {
+            let Some(&(index, target)) = outgoing_edges.next() else {
+                on_stack.remove(node);
+                stack.pop();
+                path.pop();
+                continue;
+            };
+            if examined == MAX_HOP_EXAMINATIONS {
+                truncated = true;
+                break;
+            }
+            examined += 1;
+            if on_stack.contains(target) {
+                continue;
+            }
+            if target == selected {
+                if path_count == MAX_PATHS {
+                    truncated = true;
+                    break;
+                }
+                path_count += 1;
+                retained.extend(path.iter().copied());
+                retained.insert(index);
+            } else {
+                on_stack.insert(target);
+                path.push(index);
+                stack.push((target, outgoing(target)));
+            }
+        }
+        return (retained.into_iter().collect(), Some(path_count), truncated);
+    }
+    if mode == GraphInspectionMode::AllUsages {
+        // Reverse reachability over admitted facts: every edge inside the
+        // set of components that transitively reach the selection. The walk
+        // stays bounded; unresolved edges cannot prove absence.
+        const MAX_USAGE_EDGES: usize = 512;
+        let mut users = HashMap::<&str, Vec<&str>>::default();
+        for (from, target) in edges {
+            if let Some(target) = target {
+                users.entry(*target).or_default().push(*from);
+            }
+        }
+        let mut reachable = HashSet::from([selected]);
+        let mut pending = VecDeque::from([selected]);
+        while let Some(node) = pending.pop_front() {
+            for user in users.get(node).into_iter().flatten() {
+                if reachable.insert(*user) {
+                    pending.push_back(*user);
+                }
+            }
+        }
+        let mut indices = Vec::new();
+        for (index, (_, target)) in edges.iter().enumerate() {
+            if indices.len() >= MAX_USAGE_EDGES {
+                break;
+            }
+            if let Some(target) = target
+                && reachable.contains(*target)
+            {
+                indices.push(index);
+            }
+        }
+        let user_count = reachable.len() - 1;
+        return (indices, Some(user_count), false);
+    }
+    if mode == GraphInspectionMode::ConflictOrigins {
+        // Conflict origins report only the mediation facts that reached the
+        // selected winner; the walk stays off the general graph traversal.
+        return (
+            edges
+                .iter()
+                .enumerate()
+                .filter_map(|(index, (_, target))| (*target == Some(selected)).then_some(index))
+                .collect(),
+            None,
+            false,
+        );
+    }
     if mode == GraphInspectionMode::Neighbours {
         return (
             edges
@@ -843,6 +1798,7 @@ fn graph_inspection_edges<'a>(
                 })
                 .collect(),
             None,
+            false,
         );
     }
     let distances = |start: &'a str, reverse: bool| {
@@ -886,7 +1842,18 @@ fn graph_inspection_edges<'a>(
             (Some(length) == shortest).then_some(index)
         })
         .collect();
-    (retained, shortest)
+    (retained, shortest, false)
+}
+
+#[cfg(test)]
+fn graph_inspection_edges<'a>(
+    root: &'a str,
+    selected: &'a str,
+    edges: &[(&'a str, Option<&'a str>)],
+    mode: GraphInspectionMode,
+) -> (Vec<usize>, Option<usize>) {
+    let (edges, metric, _) = graph_inspection_edges_bounded(root, selected, edges, mode);
+    (edges, metric)
 }
 
 fn gradle_inspection_relations(
@@ -899,7 +1866,13 @@ fn gradle_inspection_relations(
         .iter()
         .map(|edge| {
             // A constraint selects a version but does not introduce a dependency.
-            let target = if mode == GraphInspectionMode::ShortestRootPaths && edge.constraint {
+            let target = if edge.constraint
+                && matches!(
+                    mode,
+                    GraphInspectionMode::ShortestRootPaths
+                        | GraphInspectionMode::AllRootPaths
+                        | GraphInspectionMode::PathsBetween
+                ) {
                 None
             } else {
                 edge.selected.as_deref()
@@ -909,14 +1882,383 @@ fn gradle_inspection_relations(
         .collect()
 }
 
+/// Bounded multi-selection analysis: the induced dependency edges over the
+/// member set and directed reachability between member pairs. Relations
+/// stay inside the induced subgraph over admitted facts; unresolved edges
+/// introduce no relation, so absence stays unproven beyond admitted facts.
+fn graph_selection_set_analysis(
+    members: &[&str],
+    edges: &[(&str, Option<&str>)],
+) -> (Vec<usize>, Vec<Vec<Option<usize>>>) {
+    let member_set: HashSet<&str> = members.iter().copied().collect();
+    let induced = edges
+        .iter()
+        .enumerate()
+        .filter_map(|(index, (from, target))| {
+            let target = (*target).as_ref()?;
+            (member_set.contains(*from) && member_set.contains(*target)).then_some(index)
+        })
+        .collect::<Vec<_>>();
+    let mut adjacency = HashMap::<&str, Vec<&str>>::new();
+    for index in &induced {
+        let (from, target) = edges[*index];
+        if let Some(target) = target {
+            adjacency.entry(from).or_default().push(target);
+        }
+    }
+    let mut reachability = Vec::with_capacity(members.len());
+    for member in members {
+        let mut distances = HashMap::from([(*member, 0_usize)]);
+        let mut pending = VecDeque::from([*member]);
+        while let Some(node) = pending.pop_front() {
+            for next in adjacency.get(node).into_iter().flatten() {
+                if !distances.contains_key(*next) {
+                    distances.insert(*next, distances[node] + 1);
+                    pending.push_back(*next);
+                }
+            }
+        }
+        reachability.push(
+            members
+                .iter()
+                .map(|other| {
+                    if other == member {
+                        None
+                    } else {
+                        distances.get(*other).copied()
+                    }
+                })
+                .collect::<Vec<_>>(),
+        );
+    }
+    (induced, reachability)
+}
+
+fn maven_inspection_relations<'a>(
+    graph: &'a project::jvm_project::MavenDependencyGraph,
+    inspection: &GraphInspection,
+) -> (Vec<usize>, Vec<GraphRelation<'a>>) {
+    graph
+        .edges
+        .iter()
+        .enumerate()
+        .filter_map(|(provider_index, edge)| {
+            if !inspection.maven_scope.matches(&edge.scope) {
+                return None;
+            }
+            let target = if inspection.mode == GraphInspectionMode::ConflictOrigins {
+                edge.omitted.then_some(edge.selected_node.as_str())
+            } else {
+                Some(edge.target_node.as_str())
+            };
+            Some((provider_index, (edge.from_node.as_str(), target)))
+        })
+        .unzip()
+}
+
+fn graph_selection_set_projection(
+    snapshot: &JdtlsProjectSnapshot,
+    view: BuildToolView,
+    inspection: &GraphInspection,
+) -> Option<GraphInspectionProjection> {
+    if inspection.mode != GraphInspectionMode::SelectionSetRelations
+        || inspection.set_members.len() < 2
+    {
+        return None;
+    }
+    let members = inspection
+        .set_members
+        .iter()
+        .map(|member| member.as_str())
+        .collect::<Vec<_>>();
+    for module in &snapshot.projects {
+        let module_id = jdtls_module_node_id(snapshot, &module.module_root, view);
+        match &inspection.selection.target {
+            GraphQueryTarget::Maven(pom) if view != BuildToolView::Gradle => {
+                let Some(maven) = module.maven.as_ref().filter(|maven| maven.pom == *pom) else {
+                    continue;
+                };
+                let graph = maven.dependency_graph.as_ref()?;
+                if members
+                    .iter()
+                    .any(|member| !graph.nodes.iter().any(|node| node.id.as_str() == *member))
+                {
+                    continue;
+                }
+                let coordinates = graph
+                    .components
+                    .iter()
+                    .map(|component| {
+                        (
+                            component.id.as_str(),
+                            format!(
+                                "{}:{}:{}:{}:{}",
+                                component.group_id,
+                                component.artifact_id,
+                                component.extension,
+                                component.classifier,
+                                component.version
+                            ),
+                        )
+                    })
+                    .collect::<HashMap<_, _>>();
+                let (provider_indices, edges) = maven_inspection_relations(graph, inspection);
+                let member_label = |member: &str| {
+                    graph
+                        .nodes
+                        .iter()
+                        .find(|node| node.id == member)
+                        .and_then(|node| coordinates.get(node.component.as_str()))
+                        .cloned()
+                        .unwrap_or_else(|| "Unavailable occurrence".into())
+                };
+                let (induced, reachability) = graph_selection_set_analysis(&members, &edges);
+                let row = build_selection_set_row(
+                    &module_id,
+                    inspection,
+                    &members,
+                    member_label,
+                    &induced,
+                    &reachability,
+                    &edges,
+                );
+                return Some(GraphInspectionProjection {
+                    id: graph_fact_id(&module_id, "maven", &[]),
+                    row,
+                    overlay: DiagramInspection {
+                        nodes: inspection.set_members.clone(),
+                        edges: induced
+                            .into_iter()
+                            .filter_map(|index| provider_indices.get(index).copied())
+                            .collect(),
+                        status: format!(
+                            "{} dependencies in the comparison set. {}.",
+                            members.len(),
+                            inspection.scope_description()
+                        ),
+                    },
+                });
+            }
+            GraphQueryTarget::Gradle {
+                module: root,
+                configuration,
+            } if view != BuildToolView::Maven && module.module_root == *root => {
+                let Some(gradle) = module.gradle.as_ref() else {
+                    continue;
+                };
+                let graph = gradle.dependency_graph.as_ref()?;
+                if graph.resolution.configuration != *configuration {
+                    continue;
+                }
+                if members.iter().any(|member| {
+                    !graph
+                        .resolution
+                        .components
+                        .iter()
+                        .any(|component| component.id.as_str() == *member)
+                }) {
+                    continue;
+                }
+                let labels = graph
+                    .resolution
+                    .components
+                    .iter()
+                    .map(|component| (component.id.as_str(), gradle_component_label(component)))
+                    .collect::<HashMap<_, _>>();
+                let edges = graph
+                    .resolution
+                    .edges
+                    .iter()
+                    .map(|edge| {
+                        (
+                            edge.from.as_str(),
+                            edge.selected.as_deref(),
+                            String::new(),
+                            false,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let member_label = |member: &str| {
+                    labels
+                        .get(member)
+                        .cloned()
+                        .unwrap_or_else(|| "Unavailable component".into())
+                };
+                let borrowed_edges = edges
+                    .iter()
+                    .map(|(from, target, _, _)| (*from, *target))
+                    .collect::<Vec<_>>();
+                let (induced, reachability) =
+                    graph_selection_set_analysis(&members, &borrowed_edges);
+                let row = build_selection_set_row(
+                    &module_id,
+                    inspection,
+                    &members,
+                    member_label,
+                    &induced,
+                    &reachability,
+                    &borrowed_edges,
+                );
+                return Some(GraphInspectionProjection {
+                    id: graph_fact_id(&module_id, "gradle", &[]),
+                    row,
+                    overlay: DiagramInspection {
+                        nodes: inspection.set_members.clone(),
+                        edges: induced,
+                        status: format!("{} dependencies in the comparison set.", members.len()),
+                    },
+                });
+            }
+            _ => continue,
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_selection_set_row(
+    module_id: &LanguageToolNodeId,
+    inspection: &GraphInspection,
+    members: &[&str],
+    member_label: impl Fn(&str) -> String,
+    induced: &[usize],
+    reachability: &[Vec<Option<usize>>],
+    edges: &[(&str, Option<&str>)],
+) -> LanguageToolNode {
+    let member_rows = members
+        .iter()
+        .enumerate()
+        .map(|(index, member)| {
+            graph_fact_row(
+                graph_fact_id(module_id, "inspection-set-member", &[member]),
+                member_label(member),
+                format!(
+                    "Selected dependency {index}; component identity {}; origins and artifacts unavailable",
+                    member
+                ),
+                Vec::new(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let edge_rows = induced
+        .iter()
+        .map(|index| {
+            let (from, target) = edges[*index];
+            let target = target.unwrap_or(from);
+            graph_fact_row(
+                graph_fact_id(module_id, "inspection-set-edge", &[from, target, &index.to_string()]),
+                format!(
+                    "{} → {}",
+                    member_label(from),
+                    member_label(target)
+                ),
+                format!(
+                    "Induced dependency edge within the selection; from {}; to {}; source origins and artifacts unavailable",
+                    from, target
+                ),
+                Vec::new(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut reach_rows = Vec::new();
+    for (from_index, distances) in reachability.iter().enumerate() {
+        for (to_index, distance) in distances.iter().enumerate() {
+            if from_index == to_index {
+                continue;
+            }
+            let from = members[from_index];
+            let to = members[to_index];
+            let detail = match distance {
+                Some(distance) => format!(
+                    "{} reaches {} over the induced subgraph at distance {distance}; absence beyond admitted facts stays unproven",
+                    member_label(from),
+                    member_label(to)
+                ),
+                None => format!(
+                    "{} does not reach {} in admitted facts; unresolved edges introduce no relation and absence stays unproven beyond admitted facts",
+                    member_label(from),
+                    member_label(to)
+                ),
+            };
+            reach_rows.push(graph_fact_row(
+                graph_fact_id(module_id, "inspection-set-reach", &[from, to]),
+                format!("{} ⇝ {}", member_label(from), member_label(to)),
+                detail,
+                Vec::new(),
+            ));
+        }
+    }
+    let reachable_pairs = reachability
+        .iter()
+        .flatten()
+        .filter(|distance| distance.is_some())
+        .count();
+    let pairs = members.len() * (members.len().saturating_sub(1));
+    let induced_count = induced.len();
+    graph_fact_row(
+        graph_fact_id(module_id, "inspection-set", &[&inspection.mode.label()]),
+        inspection.mode.label().into(),
+        format!(
+            "{count} selected dependencies; {induced_count} induced edges; {reachable_pairs} of {pairs} ordered pairs reach each other over the induced subgraph; unresolved edges introduce no relation and absence stays unproven beyond admitted facts; {scope}",
+            count = members.len(),
+            scope = inspection.scope_description(),
+        ),
+        vec![
+            graph_fact_row(
+                graph_fact_id(module_id, "inspection-set-members", &[]),
+                "Selected dependencies".into(),
+                "Every member of the selection set; identities retained".into(),
+                member_rows,
+            ),
+            graph_fact_row(
+                graph_fact_id(module_id, "inspection-set-edges", &[]),
+                "Induced dependency edges".into(),
+                "Admitted edges with both endpoints in the selection".into(),
+                edge_rows,
+            ),
+            graph_fact_row(
+                graph_fact_id(module_id, "inspection-set-reachability", &[]),
+                "Reachability".into(),
+                "Directed reachability between member pairs over the induced subgraph".into(),
+                reach_rows,
+            ),
+        ],
+    )
+}
+
+pub(crate) struct DiagramInspection {
+    pub nodes: Vec<String>,
+    pub edges: Vec<usize>,
+    pub status: String,
+}
+
+struct GraphInspectionProjection {
+    id: LanguageToolNodeId,
+    row: LanguageToolNode,
+    overlay: DiagramInspection,
+}
+
 fn graph_inspection_row(
     snapshot: &JdtlsProjectSnapshot,
     view: BuildToolView,
     inspection: &GraphInspection,
 ) -> Option<(LanguageToolNodeId, LanguageToolNode)> {
+    let projection = graph_inspection_projection(snapshot, view, inspection)?;
+    Some((projection.id, projection.row))
+}
+
+fn graph_inspection_projection(
+    snapshot: &JdtlsProjectSnapshot,
+    view: BuildToolView,
+    inspection: &GraphInspection,
+) -> Option<GraphInspectionProjection> {
     use project::jvm_project::GradleDependencySelector;
+    if inspection.mode == GraphInspectionMode::SelectionSetRelations {
+        return graph_selection_set_projection(snapshot, view, inspection);
+    }
     for module in &snapshot.projects {
         let module_id = jdtls_module_node_id(snapshot, &module.module_root, view);
+        let mut maven_provider_indices = None;
         let (graph_id, root, relations, labels, edge_rows, coverage) = match &inspection
             .selection
             .target
@@ -959,19 +2301,46 @@ fn graph_inspection_row(
                         )
                     })
                     .collect::<HashMap<_, _>>();
-                let relations = graph
-                    .edges
-                    .iter()
-                    .map(|edge| (edge.from_node.as_str(), Some(edge.target_node.as_str())))
-                    .collect::<Vec<_>>();
-                let edge_rows = graph.edges.iter().map(|edge| (
-                    graph_fact_id(&module_id, "inspection-maven-edge", &[&edge.from_node, &edge.target_node, &edge.selected_node, &edge.position.to_string()]),
-                    format!("{} → {}", labels.get(edge.from_node.as_str()).map(String::as_str).unwrap_or("Unavailable occurrence"), labels.get(edge.target_node.as_str()).map(String::as_str).unwrap_or("Unavailable occurrence")),
-                    format!("From occurrence {}; requested occurrence {}; selected occurrence {}; scope {}; omitted by mediation {}; optional {}; source origin unavailable", edge.from_node, edge.target_node, edge.selected_node, edge.scope, edge.omitted, edge.optional),
-                )).collect::<Vec<_>>();
+                let (provider_indices, relations) = maven_inspection_relations(graph, inspection);
+                maven_provider_indices = Some(provider_indices);
+                let edge_rows = graph.edges.iter().map(|edge| {
+                    if inspection.mode == GraphInspectionMode::ConflictOrigins {
+                        return (
+                            graph_fact_id(&module_id, "inspection-maven-origin", &[&edge.from_node, &edge.target_node, &edge.selected_node, &edge.position.to_string()]),
+                            format!(
+                                "{} mediated to {}",
+                                labels.get(edge.target_node.as_str()).map(String::as_str).unwrap_or("Unavailable occurrence"),
+                                labels.get(edge.selected_node.as_str()).map(String::as_str).unwrap_or("Unavailable occurrence"),
+                            ),
+                            format!(
+                                "Omitted occurrence {}; selected occurrence {}; requested version {}; version constraint {}; premanaged version {}; source origin unavailable",
+                                edge.target_node, edge.selected_node,
+                                coordinates.get(edge.component.as_str()).map(String::as_str).unwrap_or("unavailable"),
+                                edge.version_constraint.as_deref().unwrap_or("none"),
+                                edge.premanaged_version.as_deref().unwrap_or("none"),
+                            ),
+                        );
+                    }
+                    (
+                        graph_fact_id(&module_id, "inspection-maven-edge", &[&edge.from_node, &edge.target_node, &edge.selected_node, &edge.position.to_string()]),
+                        format!("{} → {}", labels.get(edge.from_node.as_str()).map(String::as_str).unwrap_or("Unavailable occurrence"), labels.get(edge.target_node.as_str()).map(String::as_str).unwrap_or("Unavailable occurrence")),
+                        format!("From occurrence {}; requested occurrence {}; selected occurrence {}; scope {}; omitted by mediation {}; optional {}; source origin unavailable", edge.from_node, edge.target_node, edge.selected_node, edge.scope, edge.omitted, edge.optional),
+                    )
+                }).collect::<Vec<_>>();
                 (
                     graph_fact_id(&module_id, "maven", &[]),
-                    graph.root_node.as_str(),
+                    // Pair analysis walks from the pinned occurrence, which
+                    // the pin receipt guarantees lives in this same graph.
+                    match inspection.anchor.as_deref() {
+                        Some(anchor) if inspection.mode == GraphInspectionMode::PathsBetween => {
+                            graph
+                                .nodes
+                                .iter()
+                                .find(|node| node.id.as_str() == anchor)
+                                .map(|node| node.id.as_str())?
+                        }
+                        _ => graph.root_node.as_str(),
+                    },
                     relations,
                     labels,
                     edge_rows,
@@ -1008,13 +2377,41 @@ fn graph_inspection_row(
                         GradleDependencySelector::Module { group, module, version, .. } => format!("{group}:{module}:{version}"),
                         GradleDependencySelector::Project { build_path, project_path } => format!("Project {project_path}; build {build_path}"),
                     };
+                    if inspection.mode == GraphInspectionMode::ConflictOrigins {
+                        let (required, preferred, strict, rejected) = match &edge.requested {
+                            GradleDependencySelector::Module { required_version, preferred_version, strict_version, rejected_versions, .. } => {
+                                (required_version.as_str(), preferred_version.as_str(), strict_version.as_str(), rejected_versions.join(", "))
+                            }
+                            _ => ("none", "none", "none", String::new()),
+                        };
+                        let selected_label = edge.selected.as_deref().and_then(|id| labels.get(id)).map(String::as_str).unwrap_or("Unresolved");
+                        return (
+                            graph_fact_id(&module_id, "inspection-gradle-origin", &[configuration, &edge.from, &format!("{:?}", edge.requested), edge.selected.as_deref().unwrap_or("")]),
+                            format!("Requested {requested} mediated to {selected_label}"),
+                            format!(
+                                "Requested {requested}; required {required}; preferred {preferred}; strict {strict}; rejected {rejected}; constraint {}; resolved {}; source origin unavailable",
+                                edge.constraint, edge.resolved,
+                            ),
+                        );
+                    }
                     (graph_fact_id(&module_id, "inspection-gradle-edge", &[configuration, &edge.from, &format!("{:?}", edge.requested), edge.selected.as_deref().unwrap_or(""), if edge.constraint { "constraint" } else { "dependency" }]),
                         format!("{} → {}", labels.get(edge.from.as_str()).map(String::as_str).unwrap_or("Unavailable component"), edge.selected.as_deref().and_then(|id| labels.get(id)).map(String::as_str).unwrap_or("Unresolved")),
                         format!("Requested {requested}; constraint {}; resolved {}; variant {}; failure {}; source origin unavailable", edge.constraint, edge.resolved, edge.selected_variant.as_deref().unwrap_or("unavailable"), edge.failure_category.as_deref().unwrap_or("none")))
                 }).collect::<Vec<_>>();
                 (
                     graph_fact_id(&module_id, "gradle", &[]),
-                    resolution.root_component.as_str(),
+                    // Pair analysis walks from the pinned component, which
+                    // the pin receipt guarantees lives in this same graph.
+                    match inspection.anchor.as_deref() {
+                        Some(anchor) if inspection.mode == GraphInspectionMode::PathsBetween => {
+                            resolution
+                                .components
+                                .iter()
+                                .find(|component| component.id.as_str() == anchor)
+                                .map(|component| component.id.as_str())?
+                        }
+                        _ => resolution.root_component.as_str(),
+                    },
                     relations,
                     labels,
                     edge_rows,
@@ -1026,21 +2423,32 @@ fn graph_inspection_row(
             }
             _ => continue,
         };
-        let (indices, distance) =
-            graph_inspection_edges(root, &inspection.node, &relations, inspection.mode);
+        let (indices, distance, truncated) =
+            graph_inspection_edges_bounded(root, &inspection.node, &relations, inspection.mode);
         let mut nodes = HashSet::from([inspection.node.as_str()]);
-        if inspection.mode == GraphInspectionMode::ShortestRootPaths {
+        if inspection.mode == GraphInspectionMode::ShortestRootPaths
+            || inspection.mode == GraphInspectionMode::PathsBetween
+        {
             nodes.insert(root);
         }
         let mut rows = Vec::new();
-        for index in indices {
+        let mut provider_edges = Vec::with_capacity(indices.len());
+        for &index in &indices {
             if let Some((from, target)) = relations.get(index) {
                 nodes.insert(*from);
                 if let Some(target) = target {
                     nodes.insert(*target);
                 }
             }
-            if let Some((id, label, detail)) = edge_rows.get(index) {
+            let provider_index = match &maven_provider_indices {
+                Some(indices) => match indices.get(index) {
+                    Some(index) => *index,
+                    None => continue,
+                },
+                None => index,
+            };
+            provider_edges.push(provider_index);
+            if let Some((id, label, detail)) = edge_rows.get(provider_index) {
                 rows.push(graph_fact_row(
                     id.clone(),
                     label.clone(),
@@ -1074,21 +2482,51 @@ fn graph_inspection_row(
             })
             .collect();
         let path_status = match (inspection.mode, distance) {
+            (GraphInspectionMode::PathsBetween, Some(path_count)) => format!(
+                "Paths from the pinned dependency to the selection over admitted facts: {path_count} bounded simple paths; cycles stay terminated and unresolved edges cannot add paths beyond admitted facts"
+            ),
+            (GraphInspectionMode::PathsBetween, None) => {
+                "Paths to the pinned dependency over admitted facts; the path count is unavailable"
+                    .to_string()
+            }
+            (GraphInspectionMode::SelectionSetRelations, _) => {
+                "Selected set relations use the full admitted graph independently of ordinary fact/scope facets; the row builder never reaches this status text".to_string()
+            }
+            (GraphInspectionMode::AllRootPaths, Some(path_count)) => format!(
+                "All root paths over admitted facts: {path_count} bounded simple paths from the root to the selection; cycles stay terminated and unresolved edges cannot add paths beyond admitted facts"
+            ),
+            (GraphInspectionMode::AllRootPaths, None) => {
+                "All root paths over admitted facts; the path count is unavailable".to_string()
+            }
+            (GraphInspectionMode::AllUsages, Some(user_count)) => format!(
+                "All usages over admitted facts: {user_count} components transitively reach the selection; the usage subgraph is bounded and unresolved or foreign edges cannot prove absence"
+            ),
+            (GraphInspectionMode::AllUsages, None) => {
+                "All usages over admitted facts; the user count is unavailable".to_string()
+            }
+            (GraphInspectionMode::ConflictOrigins, _) => "Conflict-origin mediation facts only; every requested version that resolved into the selected winner stays reported; source origin ranges and artifacts unavailable".to_string(),
             (GraphInspectionMode::Neighbours, _) => "Incident edges only; unresolved outgoing edges retained".to_string(),
             (GraphInspectionMode::ShortestRootPaths, Some(distance)) => format!("Shortest distance {distance}; all equal-shortest paths retained without recursive expansion"),
+            (GraphInspectionMode::ShortestRootPaths, None) if inspection.maven_scope != MavenGraphScope::All => "No root path among admitted edges in this scope.".into(),
             (GraphInspectionMode::ShortestRootPaths, None) => "No root path in admitted facts; incomplete coverage cannot prove absence; repair provider/cache settings and recollect".into(),
         };
-        return Some((
-            graph_id,
-            graph_fact_row(
+        let path_status = if truncated {
+            format!("{path_status}. Enumeration reached its limit and may omit additional paths.")
+        } else {
+            path_status
+        };
+        return Some(GraphInspectionProjection {
+            id: graph_id,
+            row: graph_fact_row(
                 graph_fact_id(&module_id, "inspection", &[&inspection.node]),
                 inspection.mode.label().into(),
                 format!(
-                    "Selection {}; {count} retained edges; {path_status}; {coverage}; uses full admitted graph independently of ordinary fact/scope facets; literal search still applies",
+                    "Selection {}; {count} retained edges; {path_status}; {coverage}; {}; literal search still applies",
                     labels
                         .get(inspection.node.as_str())
                         .map(String::as_str)
-                        .unwrap_or("Unavailable selection")
+                        .unwrap_or("Unavailable selection"),
+                    inspection.scope_description(),
                 ),
                 vec![
                     graph_fact_row(
@@ -1107,7 +2545,16 @@ fn graph_inspection_row(
                     ),
                 ],
             ),
-        ));
+            overlay: DiagramInspection {
+                nodes: vec![inspection.node.clone()],
+                edges: provider_edges,
+                status: if inspection.maven_scope == MavenGraphScope::All {
+                    path_status
+                } else {
+                    format!("{} scope. {path_status}", inspection.maven_scope.label())
+                },
+            },
+        });
     }
     None
 }
@@ -1179,7 +2626,8 @@ fn graph_selections_for_snapshot(
                 target: GraphQueryTarget::Maven(maven.pom.clone()),
             };
             selections.insert(id.clone(), selection.clone());
-            selections.insert(graph_fact_id(&id, "maven", &[]), selection);
+            selections.insert(graph_fact_id(&id, "maven", &[]), selection.clone());
+            selections.insert(graph_fact_id(&id, "maven-dependencies", &[]), selection);
         }
         if view != BuildToolView::Maven
             && let Some(gradle) = &module.gradle
@@ -1197,12 +2645,10 @@ fn graph_selections_for_snapshot(
                         configuration: configuration.name.clone(),
                     },
                 };
-                if view == BuildToolView::Gradle {
-                    selections.insert(
-                        gradle_configuration_node_id(&id, &configuration.name),
-                        selection.clone(),
-                    );
-                }
+                selections.insert(
+                    gradle_configuration_node_id(&id, &configuration.name),
+                    selection.clone(),
+                );
                 if gradle
                     .dependency_graph
                     .as_ref()
@@ -1225,6 +2671,246 @@ struct DependencyProjection {
     rows: Vec<LanguageToolNode>,
     navigation_targets: HashMap<LanguageToolNodeId, DependencyNavigationTarget>,
     graph_selections: HashMap<LanguageToolNodeId, GraphSelection>,
+}
+
+// The saved import policy is the authoritative provider-qualified record of
+// excluded projects; these rows are display-only and never actionable.
+fn ignored_project_rows(
+    jvm_builds: &settings::JvmBuildSettingsContent,
+    view: BuildToolView,
+) -> Vec<LanguageToolNode> {
+    fn ignored_row(id: String, label: String, accessibility: String) -> LanguageToolNode {
+        LanguageToolNode {
+            id: LanguageToolNodeId(id),
+            label,
+            secondary_label: None,
+            icon: None,
+            accessibility_label: accessibility,
+            children: Vec::new(),
+            enabled: false,
+            activation_label: None,
+        }
+    }
+    let mut rows = Vec::new();
+    if let Some(maven) = &jvm_builds.maven
+        && view != BuildToolView::Gradle
+    {
+        for name in maven.ignored_projects.iter().flatten() {
+            rows.push(ignored_row(
+                format!("ignored:maven:project:{name}"),
+                format!("Ignored: {name}"),
+                format!("Ignored Maven project {name}; excluded by the saved import selection; activation unavailable"),
+            ));
+        }
+        for pattern in maven.ignored_pom_patterns.iter().flatten() {
+            rows.push(ignored_row(
+                format!("ignored:maven:pattern:{pattern}"),
+                format!("Ignored POM mask: {pattern}"),
+                format!("Ignored Maven POM mask {pattern}; excluded by the saved import selection; activation unavailable"),
+            ));
+        }
+    }
+    if let Some(gradle) = &jvm_builds.gradle
+        && view != BuildToolView::Maven
+    {
+        for name in gradle.ignored_projects.iter().flatten() {
+            rows.push(ignored_row(
+                format!("ignored:gradle:project:{name}"),
+                format!("Ignored: {name}"),
+                format!("Ignored Gradle project {name}; excluded by the saved import selection; activation unavailable"),
+            ));
+        }
+    }
+    rows
+}
+
+fn selection_review_root_id() -> LanguageToolNodeId {
+    LanguageToolNodeId("groovy-selection-review".into())
+}
+
+// The saved import policy and the provider snapshot are the authoritative
+// records of the selected projects; this review is display-only and never
+// actionable. Each provider module and each policy entry appears exactly once
+// under a named category so gaps stay visible without inferring membership
+// from display names.
+fn selection_review_tree(
+    snapshot: &JdtlsProjectSnapshot,
+    jvm_builds: &settings::JvmBuildSettingsContent,
+) -> LanguageToolNode {
+    fn review_row(id: String, label: String, accessibility: String) -> LanguageToolNode {
+        LanguageToolNode {
+            id: LanguageToolNodeId(id),
+            label,
+            secondary_label: None,
+            icon: None,
+            accessibility_label: accessibility,
+            children: Vec::new(),
+            enabled: false,
+            activation_label: None,
+        }
+    }
+    let mut groups: Vec<LanguageToolNode> = Vec::new();
+    let mut push_group = |label: String, rows: Vec<LanguageToolNode>| {
+        if rows.is_empty() {
+            return;
+        }
+        let heading = format!("{label} ({})", rows.len());
+        groups.push(LanguageToolNode {
+            id: LanguageToolNodeId(format!(
+                "review:group:{}",
+                label.to_lowercase().replace([' ', '/'], "-")
+            )),
+            label: heading.clone(),
+            secondary_label: None,
+            icon: None,
+            accessibility_label: format!(
+                "{heading}; provider selection review only; edit through the saved import selection controls"
+            ),
+            children: rows,
+            enabled: false,
+            activation_label: None,
+        });
+    };
+    let mut ignored_projects = Vec::new();
+    if let Some(maven) = &jvm_builds.maven {
+        ignored_projects.extend(maven.ignored_projects.iter().flatten().cloned());
+    }
+    if let Some(gradle) = &jvm_builds.gradle {
+        ignored_projects.extend(gradle.ignored_projects.iter().flatten().cloned());
+    }
+    let mut required = Vec::new();
+    if let Some(maven) = &jvm_builds.maven {
+        for pom in maven.selected_poms.iter().flatten() {
+            required.push(review_row(
+                format!("review:required:pom:{pom}"),
+                format!("Required: {pom}"),
+                format!(
+                    "Required Maven import {pom} selected by the saved import selection; review only"
+                ),
+            ));
+        }
+    }
+    if let Some(gradle) = &jvm_builds.gradle {
+        for file in gradle.selected_build_files.iter().flatten() {
+            required.push(review_row(
+                format!("review:required:file:{file}"),
+                format!("Required: {file}"),
+                format!(
+                    "Required Gradle import {file} selected by the saved import selection; review only"
+                ),
+            ));
+        }
+    }
+    push_group("Required imports".into(), required);
+    let mut root = Vec::new();
+    let mut nested = Vec::new();
+    let mut linked = Vec::new();
+    let mut orphaned = Vec::new();
+    let mut active_ignored = Vec::new();
+    for module in &snapshot.projects {
+        let directory = module.module_root.path.as_unix_str().to_string();
+        let identity = if directory.is_empty() {
+            "(worktree root)".to_string()
+        } else {
+            directory.clone()
+        };
+        // The saved policy names exact worktree-relative directories; an empty
+        // string names the root. Membership is never inferred from names.
+        if ignored_projects
+            .iter()
+            .any(|entry| entry.as_str() == module.module_root.path.as_unix_str())
+        {
+            orphaned.push(review_row(
+                format!("review:orphan:{directory}"),
+                format!("Orphaned (ignored, still active): {identity}"),
+                format!(
+                    "Orphaned Gradle or Maven project {identity}; ignored by the saved import selection yet still active in the provider; review only"
+                ),
+            ));
+            active_ignored.push(directory);
+            continue;
+        }
+        if directory.is_empty() {
+            root.push(review_row(
+                "review:root:".to_string(),
+                format!("Root: {identity}"),
+                format!("Root project {identity}; imported build root; review only"),
+            ));
+        } else if !module.project_references.is_empty() {
+            linked.push(review_row(
+                format!("review:link:{directory}"),
+                format!("Linked: {identity}"),
+                format!(
+                    "Linked project {identity}; provider references {} external projects; review only",
+                    module.project_references.len()
+                ),
+            ));
+        } else {
+            nested.push(review_row(
+                format!("review:nested:{directory}"),
+                format!("Nested: {identity}"),
+                format!("Nested project {identity}; imported under the root; review only"),
+            ));
+        }
+    }
+    push_group("Root".into(), root);
+    push_group("Nested".into(), nested);
+    push_group("Linked".into(), linked);
+    push_group("Orphaned".into(), orphaned);
+    let mut ignored = Vec::new();
+    for name in &ignored_projects {
+        if active_ignored.contains(name) {
+            continue;
+        }
+        ignored.push(review_row(
+            format!("review:ignored:project:{name}"),
+            format!("Ignored: {}", if name.is_empty() { "(worktree root)".into() } else { name.clone() }),
+            format!(
+                "Ignored project {}; excluded by the saved import selection and not active in the provider; review only",
+                if name.is_empty() { "(worktree root)".into() } else { name.clone() }
+            ),
+        ));
+    }
+    if let Some(maven) = &jvm_builds.maven {
+        for pattern in maven.ignored_pom_patterns.iter().flatten() {
+            ignored.push(review_row(
+                format!("review:ignored:pattern:{pattern}"),
+                format!("Ignored POM mask: {pattern}"),
+                format!(
+                    "Ignored Maven POM mask {pattern}; excluded by the saved import selection; review only"
+                ),
+            ));
+        }
+    }
+    push_group("Ignored".into(), ignored);
+    let heading = format!("Selection review ({})", snapshot.projects.len());
+    LanguageToolNode {
+        id: selection_review_root_id(),
+        label: heading.clone(),
+        secondary_label: None,
+        icon: None,
+        accessibility_label: format!(
+            "{heading}; every provider module and saved policy entry appears under one named category; review only"
+        ),
+        children: groups,
+        enabled: false,
+        activation_label: None,
+    }
+}
+
+// The unlink control delegates to the store's exact unlink owner; it never
+// infers membership from display names and never deletes source files.
+fn unlink_gradle_module(selection: Option<&GraphSelection>) -> anyhow::Result<ProjectPath> {
+    match selection {
+        Some(GraphSelection {
+            target: GraphQueryTarget::Gradle { module, .. },
+            ..
+        }) => Ok(module.clone()),
+        Some(_) => anyhow::bail!(
+            "Select a Gradle module row before unlinking; Maven rows use the saved import selection controls"
+        ),
+        None => anyhow::bail!("Select a Gradle module row before unlinking"),
+    }
 }
 
 fn provider_projections_for_view(
@@ -1324,6 +3010,66 @@ impl DependencyNavigation {
 }
 
 impl DependenciesPanel {
+    fn with_workspace_window<T>(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        update: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) -> T,
+    ) -> anyhow::Result<T> {
+        if Workspace::is_tool_window(window) {
+            self.workspace.update_in(cx, update)
+        } else {
+            self.workspace
+                .update(cx, |workspace, cx| update(workspace, window, cx))
+        }
+    }
+
+    fn set_dock_mode(&mut self, mode: DockMode, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_handle.focus(window, cx);
+        self.preferences.dock_mode = mode;
+        self.persist_preferences(cx);
+        cx.notify();
+    }
+
+    fn present_in_dock_mode(&self, mode: DockMode, cx: &mut Context<Self>) {
+        let workspace = self.workspace.clone();
+        let weak_panel = cx.weak_entity();
+        cx.defer(move |cx| {
+            let Some(panel) = weak_panel.upgrade() else {
+                return;
+            };
+            let result = workspace
+                .update_in(cx, |workspace, window, cx| {
+                    workspace.set_panel_dock_mode(&panel, mode, window, cx)
+                })
+                .and_then(|result| result);
+            panel.update(cx, |panel, cx| {
+                if let Err(error) = result {
+                    log::error!("Could not change the Groovy tool window mode: {error:#}");
+                    panel.preferences_notice =
+                        Some("Could not change the Groovy tool window mode.".into());
+                } else {
+                    panel.preferences.dock_mode = mode;
+                    panel.persist_preferences(cx);
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    fn toggle_panel_zoom(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.preferences.dock_mode.is_detached() {
+            cx.propagate();
+            return;
+        }
+        self.focus_handle.focus(window, cx);
+        cx.emit(if self.zoomed {
+            PanelEvent::ZoomOut
+        } else {
+            PanelEvent::ZoomIn
+        });
+    }
+
     #[cfg(feature = "test-support")]
     pub fn snapshot_for_test(
         &self,
@@ -1340,6 +3086,16 @@ impl DependenciesPanel {
                 .map(|(id, navigation)| (id.clone(), navigation.path.clone()))
                 .collect(),
         )
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn build_phase_notice_for_test(&self) -> Option<&str> {
+        self.build_phase_notice.as_deref()
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn operation_notice_for_test(&self) -> Option<&str> {
+        self.operation_notice.as_deref()
     }
 
     pub async fn load(
@@ -1380,6 +3136,7 @@ impl DependenciesPanel {
                     editor.set_placeholder_text("Search admitted graph facts", window, cx);
                     editor
                 });
+                let operation_option_editor = cx.new(|cx| Editor::single_line(window, cx));
                 let graph_search_subscription = cx.subscribe(&graph_search, |panel, _, event, cx| {
                     if matches!(event, EditorEvent::BufferEdited) {
                         panel.rebuild(cx);
@@ -1402,7 +3159,7 @@ impl DependenciesPanel {
                         panel.invalidate(cx);
                     }));
                 }
-                let focus_handle = cx.focus_handle();
+                let focus_handle = cx.focus_handle().tab_stop(true);
                 let provider_servers = Self::provider_servers_for_project(&project, cx);
                 Self {
                     project,
@@ -1414,26 +3171,46 @@ impl DependenciesPanel {
                     graph_selections: HashMap::new(),
                     operation_selections: HashMap::new(),
                     operation_notice: None,
+                    running_operations: Vec::new(),
                     ordered_operations: Vec::new(),
+                    ordered_launch: None,
+                    ordered_task: None,
+                    operation_option_target: None,
+                    operation_option_editor,
                     graph_query_token: None,
                     graph_query: None,
                     graph_notice: None,
                     build_phase_token: None,
                     build_phase_waiter: None,
+                    build_sync_active: false,
                     build_phase_notice: None,
+                    remote_build_reimport: None,
                     graph_search,
+                    graph_search_has_no_matches: false,
                     graph_inspection: None,
+                    graph_pin: None,
+                    graph_selection_set: Vec::new(),
                     graph_diagram_selection: None,
                     graph_diagram: None,
+                    graph_diagram_source: None,
+                    graph_diagram_legend: Vec::new(),
+                    show_graph_preview: false,
+                    graph_context_menu: None,
                     position: preferences.dock_position.into(),
                     active: false,
+                    zoomed: false,
                     view: preferences.view,
                     preferences,
                     preferences_key,
                     preferences_notice,
                     preferences_write: None,
                     preferences_generation: 0,
-                    show_options: false,
+                    show_graph_search: false,
+                    controls_layout: BuildToolControlsLayout::default(),
+                    active_before_launch_runs: HashSet::new(),
+                    recent_configurations: VecDeque::new(),
+                    configuration_selections: HashMap::new(),
+                    configuration_notice: None,
                     _subscriptions: subscriptions,
                 }
             })
@@ -1462,6 +3239,66 @@ impl DependenciesPanel {
         }
     }
 
+    pub(crate) fn reveal_gradle_graph_configuration(
+        panel: &WeakEntity<Self>,
+        source: &GraphSelection,
+        configuration: &str,
+        cx: &mut App,
+    ) -> anyhow::Result<()> {
+        let GraphQueryTarget::Gradle { module, .. } = source.target() else {
+            anyhow::bail!("Select a Gradle configuration from a Gradle dependency graph");
+        };
+        let panel = panel
+            .upgrade()
+            .context("The Gradle tool window is unavailable")?;
+        let (workspace, row, expected) = panel.read_with(cx, |panel, cx| {
+            let project = panel.project.read(cx);
+            anyhow::ensure!(
+                !project.is_remote() && !panel.host_unavailable(cx),
+                "Offline graph collection is available in a local Gradle project"
+            );
+            let snapshot = admitted_dependency_snapshot(project, source.worktree_id(), cx)
+                .filter(|snapshot| source.matches(snapshot, true))
+                .context("Refresh the Gradle project metadata before revealing a configuration")?;
+            let module_id = jdtls_module_node_id(snapshot, module, BuildToolView::Gradle);
+            let row = gradle_configuration_node_id(&module_id, configuration);
+            let expected = GraphSelection {
+                target: GraphQueryTarget::Gradle {
+                    module: module.clone(),
+                    configuration: configuration.to_owned(),
+                },
+                ..source.clone()
+            };
+            anyhow::ensure!(
+                graph_selections_for_snapshot(snapshot, true, BuildToolView::Gradle).get(&row)
+                    == Some(&expected),
+                "Gradle did not report this configuration as resolvable"
+            );
+            Ok::<_, anyhow::Error>((panel.workspace.clone(), row, expected))
+        })?;
+        workspace.update_in(cx, |workspace, window, cx| {
+            let focused = workspace
+                .focus_panel::<Self>(window, cx)
+                .context("The Gradle tool window is unavailable")?;
+            anyhow::ensure!(focused == panel, "The Gradle tool window changed");
+            panel.update(cx, |panel, cx| {
+                if panel.view != BuildToolView::Gradle {
+                    panel.set_view(BuildToolView::Gradle, window, cx);
+                }
+                anyhow::ensure!(
+                    panel.graph_selections.get(&row) == Some(&expected)
+                        && panel.host.expand_and_select(row),
+                    "The Gradle configuration is no longer available in the tree"
+                );
+                panel.host.reveal_selection(ScrollStrategy::Center);
+                panel.graph_notice =
+                    Some("Use Collect offline graph on the selected Gradle configuration.".into());
+                cx.notify();
+                Ok(())
+            })
+        })?
+    }
+
     pub fn show_maven(
         workspace: &mut Workspace,
         _: &ShowMaven,
@@ -1475,22 +3312,57 @@ impl DependenciesPanel {
         }
     }
 
+    pub(crate) fn show_ordered_operations(
+        workspace: &mut Workspace,
+        _: &ShowOrderedOperations,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        if let Some(panel) = workspace.focus_panel::<Self>(window, cx) {
+            panel.update(cx, Self::reveal_ordered_operations);
+        }
+    }
+
+    fn reveal_ordered_operations(&mut self, cx: &mut Context<Self>) {
+        self.set_ordered_operations_expanded(true, cx);
+        if !self.ordered_operations.is_empty() {
+            self.host.select(ordered_operation_root_id());
+            self.host.reveal_selection(ScrollStrategy::Center);
+        }
+    }
+
+    pub(crate) fn ordered_operations_button() -> IconButton {
+        IconButton::new("open-ordered-operations", IconName::ListTodo)
+            .shape(ui::IconButtonShape::Square)
+            .tab_index(0_isize)
+            .aria_label("Open ordered operations queue")
+            .tooltip(Tooltip::text("Ordered operations"))
+            .on_click(|_, window, cx| {
+                window.dispatch_action(Box::new(ShowOrderedOperations), cx);
+            })
+    }
+
     fn set_view(&mut self, view: BuildToolView, window: &mut Window, cx: &mut Context<Self>) {
         self.graph_inspection = None;
+        self.graph_pin = None;
+        self.graph_selection_set.clear();
         self.graph_diagram_selection = None;
         self.graph_diagram = None;
+        self.graph_diagram_source = None;
+        self.graph_diagram_legend.clear();
+        self.show_graph_preview = false;
         self.view = view;
         self.preferences.view = view;
         self.persist_preferences(cx);
         self.rebuild(cx);
-        window.focus(&self.focus_handle, cx);
+        if !self.preferences.dock_mode.is_detached()
+            || self.focus_handle.contains_focused(window, cx)
+        {
+            window.focus(&self.focus_handle, cx);
+        }
     }
 
-    fn selected_graph_inspection(
-        &self,
-        mode: GraphInspectionMode,
-        cx: &App,
-    ) -> Option<GraphInspection> {
+    fn resolve_selected_graph(&self, cx: &App) -> Option<(GraphSelection, String)> {
         if self.host_unavailable(cx) {
             return None;
         }
@@ -1523,16 +3395,16 @@ impl DependenciesPanel {
                     for node in &graph.nodes {
                         if *selected
                             == graph_component_row_id(graph_fact_id(&id, "maven-node", &[&node.id]))
+                            || dependency_path_matches(selected, &id, "maven-path", &[&node.id])
                         {
-                            return Some(GraphInspection {
-                                selection: GraphSelection {
+                            return Some((
+                                GraphSelection {
                                     server_id: snapshot.server_id,
                                     generation: snapshot.generation,
                                     target: GraphQueryTarget::Maven(maven.pom.clone()),
                                 },
-                                node: node.id.clone(),
-                                mode,
-                            });
+                                node.id.clone(),
+                            ));
                         }
                     }
                 }
@@ -1547,9 +3419,15 @@ impl DependenciesPanel {
                                 "gradle-component",
                                 &[&graph.resolution.configuration, &component.id],
                             ))
+                            || dependency_path_matches(
+                                selected,
+                                &id,
+                                "gradle-path",
+                                &[&graph.resolution.configuration, &component.id],
+                            )
                         {
-                            return Some(GraphInspection {
-                                selection: GraphSelection {
+                            return Some((
+                                GraphSelection {
                                     server_id: snapshot.server_id,
                                     generation: snapshot.generation,
                                     target: GraphQueryTarget::Gradle {
@@ -1557,9 +3435,8 @@ impl DependenciesPanel {
                                         configuration: graph.resolution.configuration.clone(),
                                     },
                                 },
-                                node: component.id.clone(),
-                                mode,
-                            });
+                                component.id.clone(),
+                            ));
                         }
                     }
                 }
@@ -1568,11 +3445,222 @@ impl DependenciesPanel {
         None
     }
 
-    fn inspect_selected_graph(&mut self, mode: GraphInspectionMode, cx: &mut Context<Self>) {
-        let Some(inspection) = self.selected_graph_inspection(mode, cx) else {
-            self.show_graph_error(anyhow::anyhow!("Graph inspection requires a current Gradle component or Maven occurrence; refresh and expand admitted graph facts, then select a dependency row"), cx);
-            return;
+    /// Resolves the selected row for the diagram surfaces: node and
+    /// occurrence rows resolve to that node, and module-level graph fact rows
+    /// resolve to the graph's root. Read-only; never queries a provider.
+    fn resolve_selected_canvas_graph(&self, cx: &App) -> Option<(GraphSelection, String)> {
+        if self.host_unavailable(cx) {
+            return None;
+        }
+        let selected = self.host.selected()?;
+        let project = self.project.read(cx);
+        let worktrees = project.worktree_store();
+        let trusted = TrustedWorktrees::try_get_global(cx)?;
+        let restricted = trusted
+            .read(cx)
+            .restricted_worktrees(&worktrees, cx)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect::<HashSet<_>>();
+        let store = project.lsp_store();
+        let store = store.read(cx);
+        for worktree in worktrees.read(cx).worktrees() {
+            let worktree = worktree.read(cx);
+            if !worktree.is_visible() || restricted.contains(&worktree.id()) {
+                continue;
+            }
+            let Some((snapshot, true)) = store.jdtls_project_snapshot(worktree.id()) else {
+                continue;
+            };
+            for module in &snapshot.projects {
+                let id = jdtls_module_node_id(snapshot, &module.module_root, self.view);
+                if self.view != BuildToolView::Gradle
+                    && let Some(maven) = &module.maven
+                    && let Some(graph) = &maven.dependency_graph
+                {
+                    let selection = GraphSelection {
+                        server_id: snapshot.server_id,
+                        generation: snapshot.generation,
+                        target: GraphQueryTarget::Maven(maven.pom.clone()),
+                    };
+                    if *selected == id
+                        || *selected == graph_fact_id(&id, "maven", &[])
+                        || *selected == graph_fact_id(&id, "maven-dependencies", &[])
+                    {
+                        return Some((selection, graph.root_node.clone()));
+                    }
+                    for node in &graph.nodes {
+                        if *selected
+                            == graph_component_row_id(graph_fact_id(&id, "maven-node", &[&node.id]))
+                            || dependency_path_matches(selected, &id, "maven-path", &[&node.id])
+                        {
+                            return Some((selection, node.id.clone()));
+                        }
+                    }
+                }
+                if self.view != BuildToolView::Maven
+                    && let Some(gradle) = &module.gradle
+                    && let Some(graph) = &gradle.dependency_graph
+                {
+                    let selection = GraphSelection {
+                        server_id: snapshot.server_id,
+                        generation: snapshot.generation,
+                        target: GraphQueryTarget::Gradle {
+                            module: module.module_root.clone(),
+                            configuration: graph.resolution.configuration.clone(),
+                        },
+                    };
+                    if (*selected == id
+                        && (self.view == BuildToolView::Gradle || module.maven.is_none()))
+                        || *selected == graph_fact_id(&id, "gradle", &[])
+                        || *selected
+                            == gradle_configuration_node_id(&id, &graph.resolution.configuration)
+                    {
+                        return Some((selection, graph.resolution.root_component.clone()));
+                    }
+                    for component in &graph.resolution.components {
+                        if *selected
+                            == graph_component_row_id(graph_fact_id(
+                                &id,
+                                "gradle-component",
+                                &[&graph.resolution.configuration, &component.id],
+                            ))
+                            || dependency_path_matches(
+                                selected,
+                                &id,
+                                "gradle-path",
+                                &[&graph.resolution.configuration, &component.id],
+                            )
+                        {
+                            return Some((selection, component.id.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub(crate) fn diagram_comparison_availability(
+        &self,
+        selection: &GraphSelection,
+        node: Option<&str>,
+        members: &[String],
+    ) -> (usize, bool, bool) {
+        let selection_set = self.graph_selection_set.first();
+        let owns_selection_set = selection_set.is_some_and(|member| member.selection == *selection);
+        let matching_pin = self.graph_pin.as_ref().is_some_and(|pin| {
+            pin.selection == *selection && node.is_some_and(|node| node != pin.node)
+        });
+        let set_len = if owns_selection_set {
+            self.graph_selection_set.len()
+        } else {
+            0
         };
+        let additions = members
+            .iter()
+            .filter(|node| {
+                !self
+                    .graph_selection_set
+                    .iter()
+                    .any(|member| &member.node == *node)
+            })
+            .count();
+        let can_add_to_set = (selection_set.is_none() || owns_selection_set)
+            && additions > 0
+            && set_len + additions <= MAX_GRAPH_SELECTION_SET_MEMBERS;
+        (set_len, matching_pin, can_add_to_set)
+    }
+
+    fn selected_graph_inspection(
+        &self,
+        mode: GraphInspectionMode,
+        cx: &App,
+    ) -> Option<GraphInspection> {
+        let (selection, node) = self.resolve_selected_graph(cx)?;
+        Some(GraphInspection {
+            selection,
+            node,
+            anchor: None,
+            set_members: Vec::new(),
+            mode,
+            maven_scope: MavenGraphScope::All,
+        })
+    }
+
+    fn inspect_selected_graph(&mut self, mode: GraphInspectionMode, cx: &mut Context<Self>) {
+        if mode == GraphInspectionMode::SelectionSetRelations {
+            self.inspect_selection_set(cx);
+            return;
+        }
+        let mut inspection = match self.selected_graph_inspection(mode, cx) {
+            Some(inspection) => inspection,
+            None => {
+                self.show_graph_error(anyhow::anyhow!("Graph inspection requires a current Gradle component or Maven occurrence; refresh and expand admitted graph facts, then select a dependency row"), cx);
+                return;
+            }
+        };
+        if let Err(error) = self.prepare_pair_inspection(&mut inspection) {
+            self.show_graph_error(error, cx);
+            return;
+        }
+        self.display_graph_inspection(inspection, cx);
+    }
+
+    fn prepare_pair_inspection(&self, inspection: &mut GraphInspection) -> anyhow::Result<()> {
+        if inspection.mode == GraphInspectionMode::PathsBetween {
+            let pin = self.graph_pin.as_ref().context(
+                "Pin a dependency first, then inspect paths from it to another dependency.",
+            )?;
+            anyhow::ensure!(
+                pin.selection == inspection.selection && pin.node != inspection.node,
+                "The pinned dependency must be a different dependency in the same current graph. Re-pin and retry."
+            );
+            inspection.anchor = Some(pin.node.clone());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn inspect_diagram_graph(
+        &mut self,
+        selection: &GraphSelection,
+        node: &str,
+        mode: GraphInspectionMode,
+        maven_scope: MavenGraphScope,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<DiagramInspection> {
+        let project = self.project.read(cx);
+        let snapshot = admitted_dependency_snapshot(project, selection.worktree_id(), cx)
+            .filter(|snapshot| selection.matches(snapshot, true))
+            .context("The diagram no longer has current dependency facts. Refresh and collect the graph before inspecting.")?;
+        let mut inspection = GraphInspection {
+            selection: selection.clone(),
+            node: node.into(),
+            anchor: None,
+            set_members: Vec::new(),
+            mode,
+            maven_scope,
+        };
+        if mode == GraphInspectionMode::SelectionSetRelations {
+            inspection = self
+                .selected_graph_set_inspection(cx)
+                .filter(|inspection| inspection.selection == *selection)
+                .context(
+                    "Add at least two dependencies from this graph to the comparison set first.",
+                )?;
+            inspection.maven_scope = maven_scope;
+        }
+        self.prepare_pair_inspection(&mut inspection)?;
+        let projection =
+            graph_inspection_projection(snapshot, selection.build_tool_view(), &inspection)
+                .context("The target has no current provider dependency facts to inspect.")?;
+        if selection.is_visible_in(self.view) {
+            self.display_graph_inspection(inspection, cx);
+        }
+        Ok(projection.overlay)
+    }
+
+    fn display_graph_inspection(&mut self, inspection: GraphInspection, cx: &mut Context<Self>) {
         self.graph_notice = None;
         self.graph_inspection = Some(inspection);
         self.rebuild(cx);
@@ -1580,33 +3668,1222 @@ impl DependenciesPanel {
         cx.notify();
     }
 
+    fn inspect_selection_set(&mut self, cx: &mut Context<Self>) {
+        if self.graph_selection_set.is_empty() {
+            self.show_graph_error(anyhow::anyhow!("The selection set is empty; select a dependency row, activate Add to selection set, then retry Selected set relations"), cx);
+            return;
+        };
+        if self.graph_selection_set.len() < 2 {
+            self.show_graph_error(anyhow::anyhow!("Selected set relations requires at least two dependencies; select a dependency row and activate Add to selection set"), cx);
+            return;
+        }
+        let Some(inspection) = self.selected_graph_set_inspection(cx) else {
+            self.show_graph_error(anyhow::anyhow!("The selection set no longer matches current admitted graph facts; refresh, re-add the dependencies and retry Selected set relations"), cx);
+            return;
+        };
+        self.display_graph_inspection(inspection, cx);
+    }
+
+    fn selected_graph_set_inspection(&self, cx: &App) -> Option<GraphInspection> {
+        let first = self.graph_selection_set.first()?;
+        let project = self.project.read(cx);
+        if self.graph_selection_set.len() < 2
+            || !self
+                .graph_selection_set
+                .iter()
+                .all(|member| member.selection == first.selection)
+            || !current_dependency_graph_contains(
+                project,
+                &first.selection,
+                self.graph_selection_set
+                    .iter()
+                    .map(|member| member.node.as_str()),
+                cx,
+            )
+        {
+            return None;
+        }
+        Some(GraphInspection {
+            selection: first.selection.clone(),
+            node: first.node.clone(),
+            anchor: None,
+            set_members: self
+                .graph_selection_set
+                .iter()
+                .map(|member| member.node.clone())
+                .collect(),
+            mode: GraphInspectionMode::SelectionSetRelations,
+            maven_scope: MavenGraphScope::All,
+        })
+    }
+
+    fn add_graph_selection_to_set(&mut self, cx: &mut Context<Self>) {
+        let Some((selection, node)) = self.resolve_selected_graph(cx) else {
+            self.show_graph_error(anyhow::anyhow!("Adding to the selection set requires a current Gradle component or Maven occurrence. Refresh and select a dependency row."), cx);
+            return;
+        };
+        if let Err(error) = self.add_graph_nodes_to_set(&selection, vec![node], cx) {
+            self.show_graph_error(error, cx);
+        }
+    }
+
+    pub(crate) fn add_graph_nodes_to_set(
+        &mut self,
+        selection: &GraphSelection,
+        nodes: Vec<String>,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            current_dependency_graph_contains(
+                self.project.read(cx),
+                selection,
+                nodes.iter().map(String::as_str),
+                cx
+            ),
+            "Adding to the selection set requires current dependency facts. Refresh and retry."
+        );
+        anyhow::ensure!(
+            self.graph_selection_set
+                .first()
+                .is_none_or(|first| first.selection == *selection),
+            "The selection set holds dependencies from one graph. Clear the set before adding from another graph."
+        );
+        let mut retained = self
+            .graph_selection_set
+            .iter()
+            .map(|member| member.node.clone())
+            .collect::<HashSet<_>>();
+        let additions = nodes
+            .into_iter()
+            .filter(|node| retained.insert(node.clone()))
+            .collect::<Vec<_>>();
+        anyhow::ensure!(
+            retained.len() <= MAX_GRAPH_SELECTION_SET_MEMBERS,
+            "The selection set holds at most {MAX_GRAPH_SELECTION_SET_MEMBERS} dependencies. Remove the selection or clear the set before adding more."
+        );
+        self.graph_notice = None;
+        self.graph_selection_set
+            .extend(additions.into_iter().map(|node| GraphPin {
+                selection: selection.clone(),
+                node,
+            }));
+        self.rebuild(cx);
+        Ok(())
+    }
+
+    pub(crate) fn clear_graph_selection_set(&mut self, cx: &mut Context<Self>) {
+        self.graph_selection_set.clear();
+        self.rebuild(cx);
+    }
+
+    fn pin_selected_graph(&mut self, cx: &mut Context<Self>) {
+        let Some((selection, node)) = self.resolve_selected_graph(cx) else {
+            self.show_graph_error(anyhow::anyhow!("Pinning requires current Gradle or Maven graph facts. Refresh and select a dependency row."), cx);
+            return;
+        };
+        if let Err(error) = self.pin_graph_node(&selection, &node, cx) {
+            self.show_graph_error(error, cx);
+        }
+    }
+
+    pub(crate) fn pin_graph_node(
+        &mut self,
+        selection: &GraphSelection,
+        node: &str,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<bool> {
+        anyhow::ensure!(
+            current_dependency_graph_contains(self.project.read(cx), selection, [node], cx),
+            "Pinning requires current dependency facts. Refresh and retry."
+        );
+        let pin = GraphPin {
+            selection: selection.clone(),
+            node: node.to_owned(),
+        };
+        self.graph_pin = (self.graph_pin.as_ref() != Some(&pin)).then_some(pin);
+        self.graph_notice = None;
+        self.rebuild(cx);
+        Ok(self.graph_pin.is_some())
+    }
+
     fn clear_graph_inspection(&mut self, cx: &mut Context<Self>) {
         self.graph_inspection = None;
         self.rebuild(cx);
     }
 
-    fn show_dependency_diagram(&mut self, cx: &mut Context<Self>) {
-        let selection = self.selected_graph().or_else(|| {
-            self.selected_graph_inspection(GraphInspectionMode::Neighbours, cx)
-                .map(|inspection| inspection.selection)
+    pub(crate) fn clear_diagram_inspection(
+        &mut self,
+        selection: &GraphSelection,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .graph_inspection
+            .as_ref()
+            .is_some_and(|inspection| inspection.selection == *selection)
+        {
+            self.clear_graph_inspection(cx);
+        }
+    }
+
+    /// Resolves the selected row into canvas facts for the diagram surfaces.
+    /// Reads admitted facts only and never queries a provider.
+    fn canvas_diagram_load(
+        &self,
+        panel: gpui::WeakEntity<DependenciesPanel>,
+        cx: &App,
+    ) -> Option<DependencyDiagramOpen> {
+        if self.host_unavailable(cx) {
+            return None;
+        }
+        let (selection, node) = self.resolve_selected_canvas_graph(cx)?;
+        let scope = self.tree_dependency_scope(&selection);
+        self.canvas_diagram_load_for(panel, &selection, &node, scope.as_ref(), cx)
+    }
+
+    fn tree_dependency_scope(&self, selection: &GraphSelection) -> Option<DependencyDiagramScope> {
+        let scope = self.preferences.maven_graph_scope;
+        (matches!(selection.target(), GraphQueryTarget::Maven(_)) && scope != MavenGraphScope::All)
+            .then(|| DependencyDiagramScope::MavenScope(scope.label().to_owned()))
+    }
+
+    /// Derives the diagram open bundle for an explicit selection and node so
+    /// the analyzer's Show in Diagram shares one derivation path with the
+    /// panel's own diagram surfaces; read-only, no provider query.
+    fn canvas_diagram_load_for(
+        &self,
+        panel: gpui::WeakEntity<DependenciesPanel>,
+        selection: &GraphSelection,
+        node: &str,
+        scope: Option<&DependencyDiagramScope>,
+        cx: &App,
+    ) -> Option<DependencyDiagramOpen> {
+        if self.host_unavailable(cx) {
+            return None;
+        }
+        let project = self.project.clone();
+        let derivation =
+            derive_dependency_diagram(self.project.read(cx), selection, node, scope, cx)?;
+        Some(DependencyDiagramOpen {
+            derivation,
+            source: DependencyDiagramSource {
+                project,
+                selection: selection.clone(),
+                node: node.to_owned(),
+                panel,
+            },
+        })
+    }
+
+    /// Opens the diagram tab or focuses the matching open one.
+    fn open_or_focus_diagram_tab(
+        &self,
+        open: DependencyDiagramOpen,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<Entity<DependencyDiagramItem>> {
+        self.workspace.update_in(cx, |workspace, window, cx| {
+            let existing = workspace
+                .items_of_type::<DependencyDiagramItem>(cx)
+                .find(|item| item.read(cx).matches_target(&open.source.selection));
+            if let Some(item) = existing {
+                workspace.activate_item(&item, true, true, window, cx);
+                item
+            } else {
+                DependencyDiagramItem::open(
+                    open.derivation,
+                    Some(open.source),
+                    workspace,
+                    window,
+                    cx,
+                )
+            }
+        })
+    }
+
+    fn defer_graph_presentation(
+        present: fn(&mut Self, &mut Context<Self>),
+        cx: &mut Context<Self>,
+    ) {
+        let panel = cx.weak_entity();
+        // Opening a workspace item needs the window returned by action dispatch.
+        cx.defer(move |cx| {
+            if let Some(panel) = panel.upgrade() {
+                panel.update(cx, present);
+            }
         });
-        let Some(selection) = selection else {
-            self.show_graph_error(anyhow::anyhow!("Select a current Maven occurrence or Gradle configuration/component, refresh provider graph facts and retry Show diagram"), cx);
+    }
+
+    fn show_dependency_diagram(&mut self, cx: &mut Context<Self>) {
+        let Some(open) = self.canvas_diagram_load(cx.weak_entity(), cx) else {
+            self.show_graph_error(anyhow::anyhow!("Select a Maven project or a resolvable Gradle configuration and use Collect offline graph before opening the diagram"), cx);
             return;
         };
+        let node = open.source.node.clone();
+        let scope = self.tree_dependency_scope(&open.source.selection);
         self.graph_notice = None;
-        self.graph_diagram_selection = Some(selection);
+        self.graph_diagram_selection = Some(open.source.selection.clone());
         self.graph_diagram = None;
+        self.graph_diagram_source = None;
+        self.graph_diagram_legend.clear();
         self.rebuild(cx);
-        if self.graph_diagram.is_none() && self.graph_notice.is_none() {
-            self.show_graph_error(anyhow::anyhow!("A current admitted graph is required. Trust the project, refresh and collect graph facts before retrying Show diagram"), cx);
+        let result = self.open_or_focus_diagram_tab(open, cx).and_then(|item| {
+            anyhow::ensure!(
+                item.update(cx, |item, cx| {
+                    if let Some(scope) = &scope
+                        && item.scope() != scope
+                    {
+                        item.apply_scope(scope.label(), cx);
+                    }
+                    item.select_linked_node(&node, cx)
+                }),
+                "The selected dependency is no longer available in the diagram. Refresh provider graph facts and retry."
+            );
+            Ok(())
+        });
+        match result {
+            Ok(_) => {
+                if self.graph_notice.take().is_some() {
+                    cx.notify();
+                }
+            }
+            Err(error) => self.show_graph_error(error, cx),
         }
+    }
+
+    /// Opens (or focuses) the diagram tab for the analyzer's selection and
+    /// emphasizes the targeted node, sharing the panel's own derivation and
+    /// open/focus path; never queries a provider.
+    pub(crate) fn show_dependency_diagram_for_analyzer(
+        &mut self,
+        selection: &GraphSelection,
+        node: &str,
+        scope: &DependencyDiagramScope,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        let open = self.canvas_diagram_load_for(cx.weak_entity(), selection, node, Some(scope), cx)
+            .context("The analyzer's dependency graph is unavailable. Refresh and collect graph facts before opening the diagram.")?;
+        anyhow::ensure!(
+            open.derivation.canvas.node(node).is_some(),
+            "This dependency is outside the nodes visible in the diagram."
+        );
+        if selection.is_visible_in(self.view) {
+            self.graph_notice = None;
+            self.graph_diagram_selection = Some(selection.clone());
+            self.rebuild(cx);
+        }
+
+        let item = self.open_or_focus_diagram_tab(open, cx)?;
+        anyhow::ensure!(
+            item.update(cx, |item, cx| {
+                if item.scope() != scope {
+                    item.apply_scope(scope.label(), cx);
+                }
+                item.select_linked_node(node, cx)
+            }),
+            "This dependency is no longer available in the diagram. Refresh provider graph facts and retry."
+        );
+        Ok(())
+    }
+
+    /// Opens the Gradle build script that declares a dependency, routed from
+    /// the analyzer's Go to Gradle Declaration entry. The declaring module
+    /// resolves from the current Jdtls snapshot so the location is never
+    /// stale, and the build script must exist in the trusted worktree before
+    /// it is opened.
+    pub(crate) fn open_gradle_declaration(
+        &mut self,
+        selection: &GraphSelection,
+        declaring: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.project.read(cx).is_remote() && !self.host_unavailable(cx),
+            "Gradle declaration navigation requires a connected local project host"
+        );
+        let worktree_id = selection.worktree_id();
+        let Some(trusted_worktrees) = TrustedWorktrees::try_get_global(cx) else {
+            anyhow::bail!("Project trust is required before navigating to a Gradle declaration");
+        };
+        let project = self.project.read(cx);
+        let worktree_store = project.worktree_store();
+        anyhow::ensure!(
+            !trusted_worktrees
+                .read(cx)
+                .restricted_worktrees(&worktree_store, cx)
+                .into_iter()
+                .any(|(restricted, _)| restricted == worktree_id),
+            "The declaring module's worktree is restricted; trust the project before navigating to a Gradle declaration"
+        );
+        let lsp_store = project.lsp_store();
+        let lsp_store = lsp_store.read(cx);
+        let Some((snapshot, true)) = lsp_store.jdtls_project_snapshot(worktree_id) else {
+            anyhow::bail!("Refresh the Gradle provider before navigating to a Gradle declaration");
+        };
+        let module_root = snapshot
+            .projects
+            .iter()
+            .find(|module| {
+                module
+                    .gradle
+                    .as_ref()
+                    .is_some_and(|gradle| gradle.project_path == declaring)
+            })
+            .map(|module| module.module_root.clone());
+        let Some(module_root) = module_root else {
+            anyhow::bail!(
+                "No Gradle module {declaring} in the current snapshot; refresh the provider and retry Go to Gradle Declaration"
+            );
+        };
+        let mut declaration_path = None;
+        for script in ["build.gradle.kts", "build.gradle"] {
+            let script = RelPath::from_unix_str(script)?;
+            let candidate = ProjectPath {
+                worktree_id,
+                path: Arc::from(module_root.path.join(&script)),
+            };
+            if project
+                .entry_for_path(&candidate, cx)
+                .is_some_and(|entry| entry.is_file())
+            {
+                declaration_path = Some(candidate);
+                break;
+            }
+        }
+        let Some(declaration_path) = declaration_path else {
+            anyhow::bail!(
+                "The declaring module {declaring} has no build script in the project; Go to Gradle Declaration is unavailable"
+            );
+        };
+        self.with_workspace_window(window, cx, |workspace, window, cx| {
+            workspace.open_path(declaration_path, None, true, window, cx)
+        })
+            .context(
+                "The workspace is unavailable; reopen the project before navigating to a Gradle declaration"
+            )?
+            .detach_and_log_err(cx);
+        Ok(())
+    }
+
+    fn show_dependency_diagram_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = self.canvas_diagram_load(cx.weak_entity(), cx) else {
+            self.show_graph_error(anyhow::anyhow!("A current admitted graph is required. Trust the project, refresh and collect graph facts before retrying Show diagram popup"), cx);
+            return;
+        };
+        self.focus_handle.focus(window, cx);
+        let build = |_: &mut Window, cx: &mut Context<DependencyDiagramPopup>| {
+            DependencyDiagramPopup::new(open, cx)
+        };
+        if let Some(modal_layer) = Workspace::tool_window_modal_layer(window, cx) {
+            modal_layer.update(cx, |layer, cx| layer.toggle_modal(window, cx, build));
+        } else if let Err(error) = self.workspace.update(cx, |workspace, cx| {
+            workspace.toggle_modal(window, cx, build);
+        }) {
+            self.show_graph_error(error, cx);
+        }
+    }
+
+    /// Opens the dependency analyzer tab over the selected admitted graph
+    /// facts, or focuses the matching open analyzer tab.
+    fn analyze_dependencies(&mut self, cx: &mut Context<Self>) {
+        let Some((selection, _)) = self.resolve_selected_canvas_graph(cx) else {
+            self.show_graph_error(anyhow::anyhow!("Select a Maven project or a resolvable Gradle configuration and use Collect offline graph before analyzing dependencies"), cx);
+            return;
+        };
+        let occurrence = self.resolve_selected_graph(cx).map(|(_, node)| node);
+        let scope = self.tree_dependency_scope(&selection);
+        let derivation =
+            derive_dependency_analyzer(self.project.read(cx), &selection, scope.as_ref(), cx);
+        let Some(derivation) = derivation else {
+            // Collection affordance without a provider query.
+            self.graph_notice = Some("A current admitted graph is required. Trust the project, refresh and collect graph facts before retrying Analyze Dependencies".into());
+            cx.notify();
+            return;
+        };
+        let panel = cx.weak_entity();
+        let source = crate::dependency_analyzer_item::DependencyAnalyzerSource {
+            project: self.project.clone(),
+            selection,
+            panel,
+        };
+        let scope_on_focus =
+            scope.or_else(|| occurrence.as_ref().map(|_| derivation.scope.clone()));
+        if let Err(error) = self.open_or_focus_analyzer_tab(
+            derivation,
+            source,
+            occurrence.as_deref(),
+            scope_on_focus.as_ref(),
+            cx,
+        ) {
+            self.show_graph_error(error, cx);
+        }
+    }
+
+    fn open_or_focus_analyzer_tab(
+        &self,
+        derivation: DependencyAnalyzerDerivation,
+        source: crate::dependency_analyzer_item::DependencyAnalyzerSource,
+        preselect: Option<&str>,
+        scope_on_focus: Option<&DependencyDiagramScope>,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        self.workspace.update_in(cx, |workspace, window, cx| {
+            let existing = workspace
+                .items_of_type::<DependencyAnalyzerItem>(cx)
+                .find(|item| item.read(cx).matches_target(&source.selection));
+            let item = if let Some(item) = existing {
+                workspace.activate_item(&item, true, true, window, cx);
+                item
+            } else {
+                DependencyAnalyzerItem::open(derivation, Some(source), workspace, window, cx)
+            };
+            item.update(cx, |item, cx| {
+                if let Some(scope) = scope_on_focus
+                    && item.scope() != scope
+                {
+                    item.apply_scope(scope.label(), cx);
+                }
+                if let Some(node) = preselect {
+                    item.preselect_node(node, cx);
+                }
+            });
+        })
+    }
+
+    pub(crate) fn open_analyzer_for_diagram(
+        &mut self,
+        selection: &GraphSelection,
+        node: &str,
+        scope: &DependencyDiagramScope,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        let derivation =
+            derive_dependency_analyzer(self.project.read(cx), selection, Some(scope), cx)
+                .context("Collect a current dependency graph before opening All usages.")?;
+        let source = crate::dependency_analyzer_item::DependencyAnalyzerSource {
+            project: self.project.clone(),
+            selection: selection.clone(),
+            panel: cx.weak_entity(),
+        };
+        self.open_or_focus_analyzer_tab(derivation, source, Some(node), Some(scope), cx)
+    }
+
+    fn selected_maven_settings_file(
+        &self,
+        kind: MavenSettingsFile,
+        cx: &App,
+    ) -> Option<MavenSettingsNavigation> {
+        let project = self.project.read(cx);
+        if self.view != BuildToolView::Maven || !project.is_local() || project.is_shared() {
+            return None;
+        }
+        let selected = self.host.selected()?;
+        let navigation = self.navigation.get(selected)?;
+        if navigation.provider != DependencyProvider::Jdtls
+            || navigation.kind != DependencyNavigationKind::File
+        {
+            return None;
+        }
+        let worktree_id = navigation.path.worktree_id;
+        let snapshot = admitted_dependency_snapshot(project, worktree_id, cx)?;
+        if !navigation.matches(
+            snapshot.server_id,
+            snapshot.worktree_id,
+            snapshot.generation,
+            true,
+        ) {
+            return None;
+        }
+        let pom = snapshot.projects.iter().find_map(|module| {
+            let maven = module.maven.as_ref()?;
+            (&jdtls_module_node_id(snapshot, &module.module_root, self.view) == selected)
+                .then_some(maven.pom.clone())
+        })?;
+        let source_worktree = project.worktree_for_id(worktree_id, cx)?;
+        let source_worktree = source_worktree.read(cx);
+        visible_build_file(source_worktree, &pom)?;
+        let configured = kind
+            .configured_path(worktree_id, source_worktree.path_style(), cx)
+            .ok()??;
+        let path = std::path::Path::new(configured);
+        if path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+        {
+            return None;
+        }
+        let build = GraphSelection {
+            server_id: snapshot.server_id,
+            generation: snapshot.generation,
+            target: GraphQueryTarget::Maven(pom),
+        };
+        let Some((file_worktree, path_in_worktree)) = project.find_worktree(path, cx) else {
+            // A repository setting alone must not select a host file outside the workspace.
+            if kind
+                .globally_configured_path(source_worktree.path_style(), cx)
+                .ok()??
+                != configured
+            {
+                return None;
+            }
+            return Some(MavenSettingsNavigation {
+                build,
+                destination: MavenSettingsDestination::Host(path.to_path_buf()),
+            });
+        };
+        let file_worktree = file_worktree.read(cx);
+        let file = ProjectPath {
+            worktree_id: file_worktree.id(),
+            path: path_in_worktree,
+        };
+        let trust = TrustedWorktrees::try_get_global(cx)?;
+        if trust
+            .read(cx)
+            .restricted_worktrees(&project.worktree_store(), cx)
+            .iter()
+            .any(|(id, _)| *id == file.worktree_id)
+        {
+            return None;
+        }
+        let operation = if visible_build_file(file_worktree, &file).is_some() {
+            MavenSettingsOperation::Open
+        } else {
+            let local = file_worktree.as_local()?;
+            if !file_worktree.is_visible()
+                || file_worktree.entry_for_path(&file.path).is_some()
+                || local.is_path_private(&file.path)
+                || local.settings().is_path_excluded(&file.path)
+            {
+                return None;
+            }
+            let parent = file.path.parent()?;
+            if parent.ancestors().any(|ancestor| {
+                local.is_path_private(ancestor)
+                    || file_worktree
+                        .entry_for_path(ancestor)
+                        .is_some_and(|entry| entry.is_private || entry.is_external || entry.is_fifo)
+            }) {
+                return None;
+            }
+            let directory = file_worktree.entry_for_path(parent)?;
+            if !directory.is_dir() {
+                return None;
+            }
+            MavenSettingsOperation::Create {
+                root_inode: file_worktree.root_entry()?.inode,
+                parent_inode: directory.inode,
+            }
+        };
+        Some(MavenSettingsNavigation {
+            build,
+            destination: MavenSettingsDestination::Worktree { file, operation },
+        })
+    }
+
+    fn open_maven_settings_file(
+        &self,
+        kind: MavenSettingsFile,
+        target: &MavenSettingsNavigation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let MavenSettingsDestination::Worktree {
+            file,
+            operation: MavenSettingsOperation::Open,
+        } = &target.destination
+        else {
+            return;
+        };
+        if self.selected_maven_settings_file(kind, cx).as_ref() != Some(target) {
+            return;
+        }
+        if let Some(open) = self
+            .with_workspace_window(window, cx, |workspace, window, cx| {
+                workspace.open_path(file.clone(), None, true, window, cx)
+            })
+            .log_err()
+        {
+            open.detach_and_prompt_err("Could not open Maven settings", window, cx, |_, _, _| None);
+        }
+    }
+
+    fn activate_maven_settings_file(
+        &self,
+        kind: MavenSettingsFile,
+        target: MavenSettingsNavigation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (file, root_inode, parent_inode) = match &target.destination {
+            MavenSettingsDestination::Host(path) => {
+                self.open_host_maven_settings(kind, path.clone(), target, window, cx);
+                return;
+            }
+            MavenSettingsDestination::Worktree {
+                operation: MavenSettingsOperation::Open,
+                ..
+            } => {
+                self.open_maven_settings_file(kind, &target, window, cx);
+                return;
+            }
+            MavenSettingsDestination::Worktree {
+                file,
+                operation:
+                    MavenSettingsOperation::Create {
+                        root_inode,
+                        parent_inode,
+                    },
+            } => (file.clone(), *root_inode, *parent_inode),
+        };
+        if self.selected_maven_settings_file(kind, cx).as_ref() != Some(&target) {
+            return;
+        }
+        let project = self.project.read(cx);
+        let Some(worktree) = project.worktree_for_id(file.worktree_id, cx) else {
+            return;
+        };
+        let Some(local) = worktree.read(cx).as_local() else {
+            return;
+        };
+        let root = local.abs_path().to_path_buf();
+        let destination = local.absolutize(&file.path);
+        let filesystem = local.fs().clone();
+        cx.spawn_in(window, async move |panel, cx| {
+            let parent = destination
+                .parent()
+                .context("Maven settings path has no parent")?;
+            let relative_parent = parent.strip_prefix(&root)?;
+            let canonical_root = filesystem.canonicalize(&root).await?;
+            let root_metadata = filesystem
+                .metadata(&root)
+                .await?
+                .context("The Maven settings worktree is unavailable")?;
+            let metadata = filesystem
+                .metadata(parent)
+                .await?
+                .context("The Maven settings directory is unavailable")?;
+            anyhow::ensure!(
+                root_metadata.is_dir
+                    && root_metadata.inode == root_inode
+                    && metadata.is_dir
+                    && !metadata.is_symlink
+                    && metadata.inode == parent_inode
+                    && filesystem.canonicalize(parent).await?
+                        == canonical_root.join(relative_parent),
+                "The Maven settings directory changed or points outside the worktree"
+            );
+            anyhow::ensure!(
+                panel.read_with(cx, |panel, cx| {
+                    panel.selected_maven_settings_file(kind, cx).as_ref() == Some(&target)
+                })?,
+                "The configured Maven settings destination changed"
+            );
+            filesystem
+                .create_new_file_atomically(destination, Arc::from(MAVEN_SETTINGS_TEMPLATE))
+                .await?;
+
+            worktree
+                .update(cx, |worktree, cx| {
+                    let local = worktree
+                        .as_local()
+                        .context("Maven settings worktree is no longer local")?;
+                    Ok::<_, anyhow::Error>(local.refresh_entry(file.path.clone(), None, cx))
+                })?
+                .await?
+                .context("Maven settings were created but could not be indexed by the worktree")?;
+            panel.update_in(cx, |panel, window, cx| {
+                let created = MavenSettingsNavigation {
+                    build: target.build,
+                    destination: MavenSettingsDestination::Worktree {
+                        file,
+                        operation: MavenSettingsOperation::Open,
+                    },
+                };
+                panel.open_maven_settings_file(kind, &created, window, cx);
+            })?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .detach_and_prompt_err(
+            "Could not create Maven settings",
+            window,
+            cx,
+            |_, _, _| None,
+        );
+    }
+
+    fn open_host_maven_settings(
+        &self,
+        kind: MavenSettingsFile,
+        path: std::path::PathBuf,
+        target: MavenSettingsNavigation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected_maven_settings_file(kind, cx).as_ref() != Some(&target) {
+            return;
+        }
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        let app_state = workspace.read(cx).app_state().clone();
+        let filesystem = self.project.read(cx).fs().clone();
+        cx.spawn_in(window, async move |panel, cx| {
+            if filesystem.metadata(&path).await?.is_none() {
+                anyhow::ensure!(
+                    panel.read_with(cx, |panel, cx| {
+                        panel.selected_maven_settings_file(kind, cx).as_ref() == Some(&target)
+                    })?,
+                    "The configured Maven settings destination changed",
+                );
+                filesystem
+                    .create_new_file_atomically(path.clone(), Arc::from(MAVEN_SETTINGS_TEMPLATE))
+                    .await?;
+            }
+            let canonical = filesystem.canonicalize(&path).await?;
+            let metadata = filesystem
+                .metadata(&canonical)
+                .await?
+                .context("Maven settings file is unavailable")?;
+            anyhow::ensure!(
+                !metadata.is_dir && !metadata.is_fifo && !metadata.is_symlink,
+                "The configured Maven settings path is not a regular file"
+            );
+            let open = panel.update_in(cx, |panel, _, cx| {
+                anyhow::ensure!(
+                    panel.selected_maven_settings_file(kind, cx).as_ref() == Some(&target),
+                    "The configured Maven settings destination changed",
+                );
+                Ok::<_, anyhow::Error>(Workspace::new_local(
+                    vec![canonical],
+                    app_state,
+                    None,
+                    None,
+                    None,
+                    workspace::OpenMode::NewWindow,
+                    cx,
+                ))
+            })??;
+            open.await?
+                .opened_items
+                .into_iter()
+                .flatten()
+                .next()
+                .context("Maven settings did not open in the editor")??;
+            Ok::<_, anyhow::Error>(())
+        })
+        .detach_and_prompt_err(
+            "Could not open or create Maven settings",
+            window,
+            cx,
+            |_, _, _| None,
+        );
+    }
+
+    fn show_graph_context_menu(
+        &mut self,
+        id: LanguageToolNodeId,
+        position: gpui::Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.host.select(id.clone());
+        if self.host.selected() != Some(&id) || self.host.selected_index().is_none() {
+            return;
+        }
+        let is_queue_row = id == ordered_operation_root_id();
+        let cancel_ordered = self.cancellable_ordered_task().is_some();
+        let cancel_operation = Self::cancellable_operation(&self.running_operations, &id).cloned();
+        let operation = self.operation_selections.get(&id);
+        let is_operation_row = operation.is_some() || cancel_operation.is_some();
+        let can_run_operation =
+            operation.is_some_and(|receipt| self.operation_host_is_available(receipt, cx));
+        let project = self.project.read(cx);
+        let store = project.lsp_store().read(cx);
+        let module = self.selected_jdtls_module(cx);
+        let worktree = module.map(|module| module.module_root.worktree_id);
+        let local_import = !project.is_remote()
+            && !self.build_controls_busy()
+            && self.selected_build_worktree(cx).is_ok();
+        let remote_import =
+            project.is_remote() && !self.host_unavailable(cx) && !self.build_controls_busy();
+        let maven_module = self.view != BuildToolView::Gradle
+            && module.is_some_and(|module| {
+                module.maven.is_some()
+                    || module.imported_build_kind == JdtlsImportedBuildKind::Maven
+            });
+        let gradle_module = self.view != BuildToolView::Maven
+            && module.is_some_and(|module| {
+                module.gradle.is_some()
+                    || module.imported_build_kind == JdtlsImportedBuildKind::Gradle
+            });
+        let reload_maven = maven_module
+            && (local_import
+                || (remote_import
+                    && store.can_reimport_remote_build_projects(
+                        JvmBuildTool::Maven,
+                        worktree,
+                        cx,
+                    )));
+        let import_gradle = gradle_module
+            && (local_import
+                || (remote_import
+                    && store.can_reimport_remote_build_projects(
+                        JvmBuildTool::Gradle,
+                        worktree,
+                        cx,
+                    )));
+        let sync_gradle = gradle_module
+            && (local_import
+                || (remote_import && store.can_synchronize_remote_gradle_metadata(worktree, cx)));
+        let apply_maven = maven_module && local_import;
+        let unlink_gradle = gradle_module && local_import && self.navigation.contains_key(&id);
+        let open_configuration = self.configuration_selections.contains_key(&id);
+        let queue = self.ordered_queue_menu(cx);
+        let queue_configurations = queue
+            .configurations
+            .iter()
+            .filter(|_| is_queue_row)
+            .map(|target| {
+                let label = if queue
+                    .configurations
+                    .iter()
+                    .any(|other| other != target && other.label == target.label)
+                {
+                    format!(
+                        "{} ({})",
+                        target.label,
+                        target.origin(self.project.read(cx), cx)
+                    )
+                } else {
+                    target.label.clone()
+                };
+                (label, target.queue_action())
+            })
+            .collect::<Vec<_>>();
+        let eligible = self.resolve_selected_canvas_graph(cx).is_some();
+        let can_collect_graph = self.selected_graph().is_some()
+            && self.graph_query_token.is_none()
+            && !self.project.read(cx).is_remote();
+        let maven_settings_files: Vec<_> = [MavenSettingsFile::User, MavenSettingsFile::Global]
+            .into_iter()
+            .filter_map(|kind| {
+                let target = self.selected_maven_settings_file(kind, cx)?;
+                let verb = match &target.destination {
+                    MavenSettingsDestination::Host(_) => "Open or Create",
+                    MavenSettingsDestination::Worktree {
+                        operation: MavenSettingsOperation::Open,
+                        ..
+                    } => "Open",
+                    MavenSettingsDestination::Worktree {
+                        operation: MavenSettingsOperation::Create { .. },
+                        ..
+                    } => "Create",
+                };
+                let description = match kind {
+                    MavenSettingsFile::User => "user",
+                    MavenSettingsFile::Global => "global",
+                };
+                let label = format!("{verb} Maven {description} settings");
+                Some((kind, label, target))
+            })
+            .collect();
+        let can_cancel_import = self
+            .host
+            .selected()
+            .and_then(|id| self.navigation.get(id))
+            .is_some_and(|row| self.cancellable_import_worktree(cx) == Some(row.path.worktree_id));
+        let inspection = self.selected_graph_inspection(GraphInspectionMode::Neighbours, cx);
+        let has_conflict_origins = inspection.as_ref().is_some_and(|inspection| {
+            current_dependency_graph_receipt(self.project.read(cx), &inspection.selection, cx)
+                .is_some_and(|receipt| {
+                    receipt.selection == inspection.selection
+                        && receipt.has_conflict_origins(&inspection.node, MavenGraphScope::All)
+                })
+        });
+        let (set_len, paths_to_pin, can_add_to_set) =
+            inspection.as_ref().map_or((0, false, false), |inspection| {
+                self.diagram_comparison_availability(
+                    &inspection.selection,
+                    Some(&inspection.node),
+                    std::slice::from_ref(&inspection.node),
+                )
+            });
+        let has_inspection = self.graph_inspection.is_some();
+        if !can_run_operation
+            && cancel_operation.is_none()
+            && !queue.add_to_queue
+            && !is_queue_row
+            && !eligible
+            && !can_collect_graph
+            && inspection.is_none()
+            && !has_inspection
+            && !can_cancel_import
+            && maven_settings_files.is_empty()
+            && !reload_maven
+            && !import_gradle
+            && !sync_gradle
+            && !apply_maven
+            && !unlink_gradle
+            && !open_configuration
+        {
+            cx.notify();
+            return;
+        }
+        let focus_handle = self.focus_handle.clone();
+        let panel = cx.weak_entity();
+        let menu_panel = panel.clone();
+        let menu_view = self.view;
+        let context_menu = ui::ContextMenu::build(window, cx, move |menu, _, _| {
+            let menu = menu.context(focus_handle).activate_entries_when(move |cx| {
+                menu_panel
+                    .read_with(cx, |panel, cx| {
+                        panel.view == menu_view
+                            && panel.host.selected() == Some(&id)
+                            && panel.host.selected_index().is_some()
+                            && !panel.host_unavailable(cx)
+                    })
+                    .unwrap_or(false)
+            });
+            menu.map(|menu| {
+                let mut menu = menu;
+                if is_operation_row {
+                    if let Some(handle) = cancel_operation {
+                        menu = menu.entry("Cancel build operation", None, move |_, cx| {
+                            handle.cancel(cx);
+                        });
+                    }
+                    if can_run_operation {
+                        menu = menu
+                            .action(
+                                "Run offline through Tasks",
+                                Box::new(RunSelectedOfflineOperation),
+                            )
+                            .action("Task options", Box::new(ConfigureSelectedOperation));
+                    }
+                    if queue.add_to_queue {
+                        menu = menu.action("Add to Queue", Box::new(AddSelectedOrderedOperation));
+                    }
+                    return menu;
+                }
+                if is_queue_row {
+                    if cancel_ordered {
+                        menu = menu.action(
+                            "Cancel ordered operations",
+                            Box::new(CancelOrderedOperations),
+                        );
+                    }
+                    menu = menu
+                        .action_disabled_when(
+                            !queue.remove_last,
+                            "Remove Last Ordered Operation",
+                            Box::new(RemoveLastOrderedOperation),
+                        )
+                        .action_disabled_when(
+                            !queue.clear_queue,
+                            "Clear Ordered Selection",
+                            Box::new(ClearOrderedOperations),
+                        )
+                        .separator();
+                    if queue_configurations.is_empty() {
+                        menu = menu.action_disabled_when(
+                            true,
+                            "No saved run configuration",
+                            Box::new(RunSelectedConfiguration),
+                        );
+                    } else {
+                        menu = menu.submenu("Run Configuration", move |submenu, _, _| {
+                            let mut submenu = submenu;
+                            for (label, action) in &queue_configurations {
+                                submenu = submenu.action(label.clone(), Box::new(action.clone()));
+                            }
+                            submenu
+                        });
+                    }
+                    return menu.action_disabled_when(
+                        !queue.run_ordered,
+                        "Run Ordered Operations Offline",
+                        Box::new(RunOrderedOfflineOperations),
+                    );
+                }
+                if eligible {
+                    menu = menu
+                        .action("Show Diagram", Box::new(ShowDependencyDiagram))
+                        .action(
+                            "Show Dependency Diagram Popup",
+                            Box::new(ShowDependencyDiagramPopup),
+                        )
+                        .action("Analyze Dependencies", Box::new(AnalyzeDependencies));
+                }
+                if can_collect_graph {
+                    menu = menu.action("Collect offline graph", Box::new(CollectSelectedGraph));
+                }
+                if reload_maven {
+                    menu = menu.action("Reload Maven projects", Box::new(ReloadMavenProjects));
+                }
+                if apply_maven {
+                    menu = menu.action(
+                        "Apply saved Maven selection",
+                        Box::new(ApplySavedMavenSelection),
+                    );
+                }
+                if import_gradle {
+                    menu = menu.action(
+                        if remote_import {
+                            "Reimport Gradle projects"
+                        } else {
+                            "Import Gradle selection"
+                        },
+                        Box::new(ImportGradleSelection),
+                    );
+                }
+                if sync_gradle {
+                    menu = menu.action(
+                        "Synchronize Gradle metadata",
+                        Box::new(SynchronizeGradleMetadata),
+                    );
+                }
+                if unlink_gradle {
+                    menu = menu.action(
+                        "Unlink Gradle project",
+                        Box::new(UnlinkSelectedGradleProject),
+                    );
+                }
+                if open_configuration {
+                    menu = menu.action("Run configuration", Box::new(RunSelectedConfiguration));
+                }
+                if !maven_settings_files.is_empty() {
+                    if eligible || can_collect_graph {
+                        menu = menu.separator();
+                    }
+                    for (kind, label, target) in &maven_settings_files {
+                        let kind = *kind;
+                        let target = target.clone();
+                        let panel = panel.clone();
+                        menu = menu.entry(label.clone(), None, move |window, cx| {
+                            if let Some(panel) = panel.upgrade() {
+                                panel.update(cx, |panel, cx| {
+                                    panel.activate_maven_settings_file(
+                                        kind,
+                                        target.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }
+                        });
+                    }
+                }
+                if inspection.is_some() {
+                    menu = menu
+                        .separator()
+                        .action("Neighbours", Box::new(InspectGraphNeighbours))
+                        .action("Shortest root paths", Box::new(InspectGraphRootPaths))
+                        .action("Usages in the tree", Box::new(InspectGraphAllUsages))
+                        .submenu("More inspections", move |menu, _, _| {
+                            let menu =
+                                menu.action("All root paths", Box::new(InspectGraphAllRootPaths));
+                            if has_conflict_origins {
+                                menu.action(
+                                    "Conflict origins",
+                                    Box::new(InspectGraphConflictOrigins),
+                                )
+                            } else {
+                                menu
+                            }
+                        })
+                        .submenu("Compare", move |mut menu, _, _| {
+                            menu = menu.action("Pin dependency", Box::new(PinGraphSelection));
+                            if paths_to_pin {
+                                menu = menu
+                                    .action("Paths to pinned", Box::new(InspectGraphPathsBetween));
+                            }
+                            if can_add_to_set {
+                                menu = menu.action(
+                                    "Add to comparison set",
+                                    Box::new(AddGraphSelectionToSet),
+                                );
+                            }
+                            if set_len >= 2 {
+                                menu = menu
+                                    .action("Set relations", Box::new(InspectGraphSelectionSet));
+                            }
+                            if set_len > 0 {
+                                menu = menu.action(
+                                    "Clear comparison set",
+                                    Box::new(ClearGraphSelectionSet),
+                                );
+                            }
+                            menu
+                        });
+                }
+                if has_inspection {
+                    menu = menu.action("Clear inspection", Box::new(ClearGraphInspection));
+                }
+                if can_cancel_import {
+                    menu = menu
+                        .separator()
+                        .action("Cancel selected import", Box::new(CancelSelectedImport));
+                }
+                menu
+            })
+        });
+        let menu_focus = context_menu.focus_handle(cx);
+        let return_focus = window
+            .focused(cx)
+            .filter(|_| self.focus_handle.contains_focused(window, cx))
+            .unwrap_or_else(|| self.focus_handle.clone());
+        window.focus(&menu_focus, cx);
+        let subscription = cx.subscribe_in(
+            &context_menu,
+            window,
+            move |this, _, _: &gpui::DismissEvent, window, cx| {
+                this.graph_context_menu.take();
+                if menu_focus.contains_focused(window, cx) {
+                    return_focus.focus(window, cx);
+                }
+                cx.notify();
+            },
+        );
+        self.graph_context_menu = Some((context_menu, position, subscription));
+        cx.notify();
     }
 
     fn close_dependency_diagram(&mut self, cx: &mut Context<Self>) {
         self.graph_diagram_selection = None;
         self.graph_diagram = None;
+        self.graph_diagram_source = None;
+        self.graph_diagram_legend.clear();
+        self.show_graph_preview = false;
         cx.notify();
+    }
+
+    fn copy_dependency_diagram_source(&mut self, cx: &mut Context<Self>) {
+        let Some(source) = self.graph_diagram_source.clone() else {
+            self.show_graph_error(anyhow::anyhow!("No diagram source is available; show a current dependency diagram, then retry Copy diagram source"), cx);
+            return;
+        };
+        let characters = source.chars().count();
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(source));
+        self.graph_notice = Some(format!(
+            "Diagram source copied to the clipboard; {characters} characters; the copied source is the exact input the displayed diagram renders"
+        ));
+        cx.notify();
+    }
+
+    fn navigate_diagram_legend(
+        &mut self,
+        row_id: LanguageToolNodeId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.host.visible_rows().iter().any(|row| row.id == row_id) {
+            self.host.select(row_id);
+            self.host.reveal_selection(ScrollStrategy::Center);
+            window.focus(&self.focus_handle, cx);
+            self.graph_notice = None;
+            cx.notify();
+        } else {
+            self.show_graph_error(anyhow::anyhow!("The diagram node's tree fact row is hidden by the current fact, scope or search filter; adjust the filters to include it, then retry the legend entry"), cx);
+        }
     }
 
     fn clear_graph_fact_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1623,6 +4900,12 @@ impl DependenciesPanel {
 
     fn cycle_maven_graph_scope(&mut self, cx: &mut Context<Self>) {
         self.preferences.maven_graph_scope = self.preferences.maven_graph_scope.next();
+        self.persist_preferences(cx);
+        self.rebuild(cx);
+    }
+
+    fn cycle_graph_fact_presentation(&mut self, cx: &mut Context<Self>) {
+        self.preferences.graph_fact_presentation = self.preferences.graph_fact_presentation.next();
         self.persist_preferences(cx);
         self.rebuild(cx);
     }
@@ -1650,6 +4933,9 @@ impl DependenciesPanel {
             }
             BuildViewOption::ShowMavenVersion => {
                 self.preferences.show_maven_version = !self.preferences.show_maven_version
+            }
+            BuildViewOption::ShowIgnored => {
+                self.preferences.show_ignored = !self.preferences.show_ignored
             }
             BuildViewOption::ShowToolbar => match self.view {
                 BuildToolView::Gradle => {
@@ -1716,33 +5002,43 @@ impl DependenciesPanel {
             self.rebuild(cx);
         } else {
             self.host.mark_dirty();
+            cx.notify();
         }
     }
 
     fn provider_servers_for_project(
         project: &Entity<Project>,
         cx: &App,
-    ) -> HashSet<(lsp::LanguageServerId, settings::WorktreeId)> {
+    ) -> HashSet<(
+        lsp::LanguageServerId,
+        settings::WorktreeId,
+        DependencyProvider,
+    )> {
         let lsp_store = project.read(cx).lsp_store();
         lsp_store
             .read(cx)
             .language_server_statuses()
             .filter_map(|(server_id, status)| {
                 let worktree_id = status.worktree?;
-                matches!(status.name.as_ref(), "jdtls" | "kotlin-lsp")
-                    .then_some((server_id, worktree_id))
+                let provider = match status.name.as_ref() {
+                    "jdtls" => DependencyProvider::Jdtls,
+                    "kotlin-lsp" => DependencyProvider::Kotlin,
+                    _ => return None,
+                };
+                Some((server_id, worktree_id, provider))
             })
             .collect()
     }
 
     fn on_lsp_store_changed(&mut self, cx: &mut Context<Self>) {
         let provider_servers = Self::provider_servers_for_project(&self.project, cx);
-        let server_added = provider_servers
-            .iter()
-            .any(|server_id| !self.provider_servers.contains(server_id));
+        let started = provider_servers
+            .difference(&self.provider_servers)
+            .map(|&(_, worktree_id, provider)| (worktree_id, provider))
+            .collect::<HashSet<_>>();
         self.provider_servers = provider_servers;
-        if server_added && self.active && !self.host_unavailable(cx) {
-            self.refresh(cx);
+        if self.active && !started.is_empty() {
+            self.refresh_providers(Some(&started), cx);
         } else {
             self.invalidate(cx);
         }
@@ -1756,14 +5052,48 @@ impl DependenciesPanel {
                 .is_some_and(|state| state != remote::ConnectionState::Connected)
     }
 
+    // The saved import policy is the authoritative provider-qualified record of
+    // excluded projects; these rows are display-only and never actionable.
+    fn saved_jvm_builds(
+        worktree_id: settings::WorktreeId,
+        cx: &App,
+    ) -> Option<settings::JvmBuildSettingsContent> {
+        let location = settings::SettingsLocation {
+            worktree_id,
+            path: util::rel_path::RelPath::empty(),
+        };
+        let settings = <project::project_settings::ProjectSettings as settings::Settings>::get(
+            Some(location),
+            cx,
+        );
+        settings.jvm_builds.clone()
+    }
+
+    fn ignored_project_rows(
+        worktree_id: settings::WorktreeId,
+        view: BuildToolView,
+        cx: &App,
+    ) -> Vec<LanguageToolNode> {
+        Self::saved_jvm_builds(worktree_id, cx)
+            .map(|jvm_builds| ignored_project_rows(&jvm_builds, view))
+            .unwrap_or_default()
+    }
+
     fn rebuild(&mut self, cx: &mut Context<Self>) {
+        self.graph_search_has_no_matches = false;
         if self.host_unavailable(cx) {
             self.navigation.clear();
+            self.configuration_selections.clear();
             self.graph_inspection = None;
+            self.graph_pin = None;
+            self.graph_selection_set.clear();
             self.graph_diagram_selection = None;
             self.graph_diagram = None;
+            self.graph_diagram_source = None;
+            self.graph_diagram_legend.clear();
             self.graph_selections.clear();
             self.operation_selections.clear();
+            self.operation_option_target = None;
             self.ordered_operations.clear();
             self.host.replace_snapshot(LanguageToolSnapshot {
                 roots: Vec::new(),
@@ -1777,11 +5107,17 @@ impl DependenciesPanel {
         }
         let Some(trusted_worktrees) = TrustedWorktrees::try_get_global(cx) else {
             self.navigation.clear();
+            self.configuration_selections.clear();
             self.graph_inspection = None;
+            self.graph_pin = None;
+            self.graph_selection_set.clear();
             self.graph_diagram_selection = None;
             self.graph_diagram = None;
+            self.graph_diagram_source = None;
+            self.graph_diagram_legend.clear();
             self.graph_selections.clear();
             self.operation_selections.clear();
+            self.operation_option_target = None;
             self.ordered_operations.clear();
             self.host.replace_snapshot(LanguageToolSnapshot {
                 roots: Vec::new(),
@@ -1805,6 +5141,7 @@ impl DependenciesPanel {
         let mut diagram_source = None;
         let mut partial = false;
         let mut stale = false;
+        let mut review: Option<(settings::WorktreeId, JdtlsProjectSnapshot)> = None;
         let mut query_failed = false;
         let mut import_failed = false;
         let mut jdtls_import_failed = false;
@@ -1813,6 +5150,8 @@ impl DependenciesPanel {
         let mut remote_worktrees = 0;
         let mut local_without_snapshot = 0;
         let mut remote_without_snapshot = 0;
+        let mut remote_gradle_needs_metadata = false;
+        let selected_build_worktree_id = self.selected_build_worktree_id(cx);
         let restricted_worktrees = trusted_worktrees
             .read(cx)
             .restricted_worktrees(&worktree_store, cx)
@@ -1840,6 +5179,20 @@ impl DependenciesPanel {
             let kotlin_pending = lsp_store.kotlin_workspace_query_pending(worktree.id());
             let kotlin_snapshot = lsp_store.kotlin_workspace_snapshot(worktree.id());
             let jdtls_snapshot = lsp_store.jdtls_project_snapshot(worktree.id());
+            if self.view == BuildToolView::Gradle
+                && !worktree.is_local()
+                && selected_build_worktree_id.is_none_or(|selected| selected == worktree.id())
+                && let Some((snapshot, true)) = jdtls_snapshot
+            {
+                remote_gradle_needs_metadata |= snapshot
+                    .projects
+                    .iter()
+                    .any(|module| module.imported_build_kind == JdtlsImportedBuildKind::Gradle)
+                    && !snapshot
+                        .projects
+                        .iter()
+                        .any(|module| module.gradle.is_some());
+            }
             let (projections, omitted_stale) = provider_projections_for_view(
                 jdtls_snapshot,
                 kotlin_snapshot,
@@ -1862,6 +5215,13 @@ impl DependenciesPanel {
             let shown_jdtls = projections
                 .iter()
                 .any(|projection| projection.provider == DependencyProvider::Jdtls);
+            if shown_jdtls
+                && worktree.is_local()
+                && let Some((snapshot, true)) = jdtls_snapshot
+                && review.is_none()
+            {
+                review = Some((worktree.id(), snapshot.clone()));
+            }
             let shown_kotlin = projections
                 .iter()
                 .any(|projection| projection.provider == DependencyProvider::Kotlin);
@@ -1883,7 +5243,6 @@ impl DependenciesPanel {
                 }
                 if provider == DependencyProvider::Jdtls
                     && current
-                    && worktree.is_local()
                     && let Some((snapshot, current)) = jdtls_snapshot
                 {
                     let (selections, unavailable) = operation_selections_for_snapshot(
@@ -1892,8 +5251,18 @@ impl DependenciesPanel {
                         self.view,
                         worktree.path_style(),
                     );
-                    annotate_operation_rows(&mut rows, &selections, &unavailable);
+                    annotate_operation_rows(
+                        &mut rows,
+                        &selections,
+                        &unavailable,
+                        &|receipt| self.operation_host_is_available(receipt, cx),
+                        None,
+                    );
                     operation_selections.extend(selections);
+                }
+                if provider == DependencyProvider::Jdtls && current && self.preferences.show_ignored
+                {
+                    rows.extend(Self::ignored_project_rows(worktree.id(), self.view, cx));
                 }
                 match provider {
                     DependencyProvider::Jdtls => {
@@ -1921,6 +5290,9 @@ impl DependenciesPanel {
                             })
                             .map(|path| (path, DependencyNavigationKind::File))
                         }
+                        DependencyNavigationTarget::MavenProfilePom(path) => (current
+                            && visible_build_file(worktree, &path).is_some())
+                        .then_some((path, DependencyNavigationKind::MavenProfilePom)),
                         DependencyNavigationTarget::SourceDirectory { path, navigable } => {
                             let status =
                                 source_directory_status(worktree, &path, navigable, current);
@@ -1960,13 +5332,38 @@ impl DependenciesPanel {
                     diagram_source = Some(dependency_diagram_source(
                         snapshot, current, self.view, selection,
                     ));
+                    self.graph_diagram_legend =
+                        dependency_diagram_legend(snapshot, current, self.view, selection);
                 }
                 mark_manifest_navigation(&mut rows, &navigation);
+                if self.view == BuildToolView::Maven {
+                    mark_maven_profile_navigation(&mut rows, &navigation);
+                }
                 roots.append(&mut rows);
             }
         }
+        let can_load_remote_gradle_metadata = remote_gradle_needs_metadata
+            && lsp_store.can_synchronize_remote_gradle_metadata(selected_build_worktree_id, cx);
         if !inspection_current {
             self.graph_inspection = None;
+        }
+        let project = self.project.read(cx);
+        if self.graph_pin.as_ref().is_some_and(|pin| {
+            !current_dependency_graph_contains(project, &pin.selection, [pin.node.as_str()], cx)
+        }) {
+            self.graph_pin = None;
+        }
+        if let Some(first) = self.graph_selection_set.first()
+            && !current_dependency_graph_contains(
+                project,
+                &first.selection,
+                self.graph_selection_set
+                    .iter()
+                    .map(|member| member.node.as_str()),
+                cx,
+            )
+        {
+            self.graph_selection_set.clear();
         }
         match diagram_source {
             Some(Ok(Some(source))) => {
@@ -1977,7 +5374,7 @@ impl DependenciesPanel {
                 {
                     self.graph_diagram = Some(cx.new(|cx| {
                         markdown::Markdown::new_with_options(
-                            source.into(),
+                            source.clone().into(),
                             None,
                             None,
                             markdown::MarkdownOptions {
@@ -1988,20 +5385,28 @@ impl DependenciesPanel {
                         )
                     }));
                 }
+                self.graph_diagram_source = Some(source);
             }
             Some(Err(_)) => {
                 self.graph_diagram = None;
+                self.graph_diagram_source = None;
+                self.graph_diagram_legend.clear();
                 self.graph_diagram_selection = None;
                 self.graph_notice = Some("Diagram unavailable: the current graph exceeds presentation limits or contains unsupported labels/references. Use tree facts, review provider data and recollect. Limits: 64 nodes, 128 edges, 256 characters per label, 128 KiB source; no facts were truncated.".into());
             }
             _ => {
                 self.graph_diagram = None;
+                self.graph_diagram_source = None;
+                self.graph_diagram_legend.clear();
                 self.graph_diagram_selection = None;
             }
         }
         let search = graph_search_query(&self.graph_search.read(cx).text(cx));
         match &search {
-            Ok(Some(query)) => search_project_graph_rows(&mut roots, query),
+            Ok(Some(query)) => {
+                self.graph_search_has_no_matches =
+                    search_project_graph_rows(&mut roots, query) == Some(false);
+            }
             Err(_) => suppress_invalid_graph_search(&mut roots),
             Ok(None) => {}
         }
@@ -2030,11 +5435,18 @@ impl DependenciesPanel {
             )
         } else if import_failed {
             LanguageToolProviderStatus::Error(
-                "Kotlin project import failed. Check Language Servers for build or offline-cache errors, then refresh."
+                "Kotlin project import failed. Check Language Servers for the project host’s build or offline-cache error, then restart the Kotlin language server."
                     .to_string(),
             )
         } else if query_pending && roots.is_empty() {
             LanguageToolProviderStatus::Loading
+        } else if !stale && can_load_remote_gradle_metadata {
+            let message = "Use Synchronize metadata to load Gradle tasks and configurations. This executes trusted build configuration scripts on the project host.".into();
+            if roots.is_empty() {
+                LanguageToolProviderStatus::Empty(message)
+            } else {
+                LanguageToolProviderStatus::Partial(message)
+            }
         } else if local_worktrees == 0
             && remote_without_snapshot == remote_worktrees
             && remote_worktrees > 0
@@ -2068,7 +5480,7 @@ impl DependenciesPanel {
             LanguageToolProviderStatus::Empty(if local_worktrees > 0 {
                 "Gradle metadata unavailable. Open Java source, check Language Servers, then use Synchronize metadata; this executes trusted build configuration scripts.".into()
             } else {
-                "Gradle metadata unavailable on the project host. Remote metadata synchronization is not yet supported.".into()
+                "Gradle metadata is unavailable. Check Language Servers and the connection to the project host, then refresh.".into()
             })
         } else if partial {
             LanguageToolProviderStatus::Partial(
@@ -2084,27 +5496,124 @@ impl DependenciesPanel {
         };
         self.navigation = navigation;
         self.graph_selections = graph_selections;
-        if self.ordered_operations.iter().any(|receipt| {
-            !operation_selections
-                .values()
-                .any(|current| current == receipt)
-        }) {
+        if !self.ordered_operations.is_empty()
+            && self
+                .current_ordered_operation(&self.ordered_operations, cx)
+                .is_err()
+        {
             self.ordered_operations.clear();
             self.operation_notice = Some(
                 "Ordered operations were cleared because their project or provider data changed. Refresh and select them again.".into(),
             );
         }
+        if self.operation_option_target.as_ref().is_some_and(|target| {
+            !operation_selections
+                .values()
+                .any(|receipt| receipt == target)
+        }) {
+            self.operation_option_target = None;
+        }
         if !self.ordered_operations.is_empty() {
             roots.push(ordered_operation_tree(&self.ordered_operations));
         }
+        let project = self.project.read(cx);
+        let mut saved_configurations = Vec::new();
+        if (project.is_local() || project.is_via_remote_server())
+            && let Some(inventory) = project.task_store().read(cx).task_inventory()
+        {
+            let inventory = inventory.read(cx);
+            for worktree in worktree_store.read(cx).worktrees() {
+                let worktree = worktree.read(cx);
+                let worktree_id = worktree.id();
+                if !worktree.is_visible() || restricted_worktrees.contains(&worktree_id) {
+                    continue;
+                }
+                let mut entries = inventory
+                    .saved_jvm_task_templates(worktree_id, project.is_local())
+                    .map(|(source, template)| SavedConfiguration {
+                        worktree_id,
+                        source,
+                        label: template.label,
+                    })
+                    .collect::<Vec<_>>();
+                entries.sort_unstable_by(SavedConfiguration::compare);
+                entries.dedup();
+                let remaining = SAVED_CONFIGURATION_LIMIT - saved_configurations.len();
+                saved_configurations.extend(entries.into_iter().take(remaining));
+                if saved_configurations.len() == SAVED_CONFIGURATION_LIMIT {
+                    break;
+                }
+            }
+        }
+        self.configuration_selections.clear();
+        if !saved_configurations.is_empty() {
+            saved_configurations.sort_by_key(|entry| {
+                self.recent_configurations
+                    .iter()
+                    .position(|recent| recent == entry)
+                    .unwrap_or(RECENT_CONFIGURATION_LIMIT)
+            });
+            let (configuration_root, configuration_selections) =
+                saved_configuration_tree(saved_configurations, project, cx);
+            let mut owners = configuration_selections
+                .values()
+                .map(|configuration| configuration.worktree_id);
+            let owner = owners
+                .next()
+                .filter(|owner| owners.all(|other| other == *owner));
+            let project_root = (self.view == BuildToolView::Gradle)
+                .then(|| {
+                    let mut matches = roots.iter_mut().filter(|row| {
+                        self.navigation
+                            .get(&row.id)
+                            .is_some_and(|target| Some(target.path.worktree_id) == owner)
+                    });
+                    let root = matches.next()?;
+                    matches.next().is_none().then_some(root)
+                })
+                .flatten();
+            if let Some(root) = project_root {
+                root.children.push(configuration_root);
+            } else {
+                roots.push(configuration_root);
+            }
+            self.configuration_selections = configuration_selections;
+        }
+        if self.view == BuildToolView::Dependencies
+            && let Some((review_worktree_id, review_snapshot)) = review
+            && let Some(jvm_builds) = Self::saved_jvm_builds(review_worktree_id, cx)
+        {
+            roots.push(selection_review_tree(&review_snapshot, &jvm_builds));
+        }
         self.operation_selections = operation_selections;
+        apply_tool_window_icons(&mut roots, self.view);
         self.host
             .replace_snapshot(LanguageToolSnapshot { roots, status });
         self.host.expand_nodes(graph_search_expansion);
+        if !self.configuration_selections.is_empty() {
+            self.host.expand_nodes([saved_configuration_root_id()]);
+        }
+        // The ordered-operations section is a preference-owned disclosure;
+        // rebuilds re-apply its expansion so the section never drifts from the
+        // persisted state.
+        let ordered_root = ordered_operation_root_id();
+        if self.preferences.ordered_operations_expanded
+            != self.host.expanded().contains(&ordered_root)
+        {
+            self.host.toggle(&ordered_root);
+        }
         cx.notify();
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.refresh_providers(None, cx);
+    }
+
+    fn refresh_providers(
+        &mut self,
+        started: Option<&HashSet<(WorktreeId, DependencyProvider)>>,
+        cx: &mut Context<Self>,
+    ) {
         if self.host_unavailable(cx) {
             self.rebuild(cx);
             return;
@@ -2133,20 +5642,80 @@ impl DependenciesPanel {
             .collect::<Vec<_>>();
         project.lsp_store().update(cx, |store, cx| {
             for worktree_id in worktree_ids {
-                store.refresh_jdtls_project(worktree_id, cx);
-                store.refresh_kotlin_workspace(worktree_id, cx);
+                if started.is_none_or(|started| {
+                    started.contains(&(worktree_id, DependencyProvider::Jdtls))
+                }) {
+                    store.refresh_jdtls_project(worktree_id, cx);
+                }
+                if started.is_none_or(|started| {
+                    started.contains(&(worktree_id, DependencyProvider::Kotlin))
+                }) {
+                    store.refresh_kotlin_workspace(worktree_id, cx);
+                }
             }
         });
         self.rebuild(cx);
     }
 
-    fn synchronize_gradle_metadata(&mut self, cx: &mut Context<Self>) {
-        let selected_worktree = self
-            .host
+    fn selected_jdtls_module<'a>(&self, cx: &'a App) -> Option<&'a JdtlsProject> {
+        let selected = self.host.selected()?;
+        let store = self.project.read(cx).lsp_store().read(cx);
+        self.provider_servers
+            .iter()
+            .find_map(|(server, worktree, provider)| {
+                if *provider != DependencyProvider::Jdtls {
+                    return None;
+                }
+                let (snapshot, current) = store.jdtls_project_snapshot(*worktree)?;
+                if !current || snapshot.server_id != *server {
+                    return None;
+                }
+                snapshot.projects.iter().find(|module| {
+                    jdtls_module_node_id(snapshot, &module.module_root, self.view) == *selected
+                })
+            })
+    }
+
+    fn selected_build_worktree_id(&self, cx: &App) -> Option<settings::WorktreeId> {
+        self.host
             .selected()
             .and_then(|id| self.navigation.get(id))
-            .map(|navigation| navigation.path.worktree_id);
+            .map(|navigation| navigation.path.worktree_id)
+            .or_else(|| {
+                self.selected_jdtls_module(cx)
+                    .map(|module| module.module_root.worktree_id)
+            })
+    }
+
+    fn synchronize_gradle_metadata(&mut self, cx: &mut Context<Self>) {
+        if self.build_controls_busy() {
+            return;
+        }
+        let selected_worktree = self.selected_build_worktree_id(cx);
         let lsp_store = self.project.read(cx).lsp_store();
+        if self.project.read(cx).is_remote() {
+            match lsp_store.update(cx, |store, cx| {
+                store.synchronize_remote_gradle_metadata(selected_worktree, cx)
+            }) {
+                Ok(sync) => {
+                    self.build_phase_notice =
+                        Some("Synchronizing Gradle metadata on the project host.".into());
+                    cx.spawn(async move |panel, cx| {
+                        let result = sync.await;
+                        panel.update(cx, |panel, cx| {
+                            panel.build_phase_notice = Some(match result {
+                                Ok(()) => "Gradle metadata synchronized. Refreshing host project facts.".into(),
+                                Err(error) => error.to_string(),
+                            });
+                            cx.notify();
+                        }).log_err();
+                    }).detach();
+                }
+                Err(error) => self.build_phase_notice = Some(error.to_string()),
+            }
+            cx.notify();
+            return;
+        }
         if let Err(error) = lsp_store.update(cx, |store, cx| {
             store.synchronize_local_gradle_project(selected_worktree, cx)
         }) {
@@ -2161,50 +5730,414 @@ impl DependenciesPanel {
     }
 
     fn run_selected_offline_operation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let result = (|| -> anyhow::Result<()> {
+        let result = (|| {
             anyhow::ensure!(
-                !self.project.read(cx).is_remote() && !self.host_unavailable(cx),
+                !self.host_unavailable(cx) && !self.project.read(cx).is_via_collab(),
                 "The project host is unavailable; reconnect and refresh before running operations"
             );
-            let receipt = self.host.selected().and_then(|id|self.operation_selections.get(id)).cloned()
-                .ok_or_else(||anyhow::anyhow!("Select a current local Maven phase, known plugin goal or Gradle task; refresh provider setup if it is unavailable"))?;
-            self.workspace
-                .update(cx, |workspace, cx| {
-                    workspace.run_jvm_operation(receipt, window, cx)
+            let receipt = self.selected_operation_for_run(cx)?;
+            let row = self
+                .host
+                .selected()
+                .cloned()
+                .context("Select a build operation")?;
+            anyhow::ensure!(
+                self.operation_host_is_available(&receipt, cx),
+                "The project host is unavailable; reconnect and refresh before running operations"
+            );
+            let launch = self
+                .with_workspace_window(window, cx, |workspace, window, cx| {
+                    workspace.run_jvm_operation_with_handle(receipt, window, cx)
                 })
                 .map_err(|_| {
                     anyhow::anyhow!(
                         "The workspace is unavailable; reopen the project before running operations"
                     )
                 })??;
-            Ok(())
+            Ok::<_, anyhow::Error>((row, launch))
         })();
-        self.operation_notice=Some(match result {
-            Ok(())=>"Build operation sent to Tasks. Follow terminal output and use terminal controls to cancel.".into(),
-            Err(error)=>error.to_string(),
+        self.operation_notice = Some(match result {
+            Ok((row, launch)) => {
+                cx.spawn(async move |panel, cx| {
+                    let result = launch.await;
+                    panel
+                        .update(cx, |panel, cx| {
+                            match result {
+                                Ok(handle) if !handle.state().is_terminal() => {
+                                    Self::observe_build_task(&handle, cx);
+                                    panel.running_operations.push((row, handle));
+                                }
+                                Ok(_) => {}
+                                Err(error) => panel.operation_notice = Some(error.to_string()),
+                            }
+                            cx.notify();
+                        })
+                        .log_err();
+                })
+                .detach();
+                "Build operation sent to Tasks. Follow terminal output for the outcome.".into()
+            }
+            Err(error) => error.to_string(),
         });
         cx.notify();
+    }
+
+    fn cancellable_operation<'a>(
+        operations: &'a [(LanguageToolNodeId, task::StructuredTaskHandle)],
+        row: &LanguageToolNodeId,
+    ) -> Option<&'a task::StructuredTaskHandle> {
+        operations
+            .iter()
+            .filter(|(task_row, _)| task_row == row)
+            .filter_map(|(_, handle)| match handle.state() {
+                task::StructuredTaskState::Running { .. } => Some((true, handle)),
+                task::StructuredTaskState::Queued => Some((false, handle)),
+                _ => None,
+            })
+            .max_by_key(|(running, _)| *running)
+            .map(|(_, handle)| handle)
+    }
+
+    fn observe_build_task(handle: &task::StructuredTaskHandle, cx: &mut Context<Self>) {
+        let panel = cx.weak_entity();
+        handle.subscribe(cx, move |_, cx| {
+            let panel = panel.clone();
+            cx.defer(move |cx| {
+                if let Some(panel) = panel.upgrade() {
+                    panel.update(cx, |panel, cx| {
+                        panel
+                            .running_operations
+                            .retain(|(_, handle)| !handle.state().is_terminal());
+                        cx.notify();
+                    });
+                }
+            });
+        });
+    }
+
+    fn run_selected_or_recent_configuration(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self
+            .host
+            .selected()
+            .and_then(|id| self.configuration_selections.get(id).cloned())
+            .or_else(|| self.recent_configuration().cloned());
+        match target {
+            Some(target) => self.run_configuration(target, window, cx),
+            None => {
+                self.configuration_notice = Some(
+                    "No saved configuration entry point yet; activate a saved configuration row to add one."
+                        .into(),
+                );
+                cx.notify();
+            }
+        }
+    }
+
+    fn recent_configuration(&self) -> Option<&SavedConfiguration> {
+        self.recent_configurations.iter().find(|recent| {
+            self.configuration_selections
+                .values()
+                .any(|target| target == *recent)
+        })
+    }
+
+    fn record_recent_configuration(&mut self, target: SavedConfiguration) {
+        self.recent_configurations
+            .retain(|recent| recent != &target);
+        self.recent_configurations.push_front(target);
+        self.recent_configurations
+            .truncate(RECENT_CONFIGURATION_LIMIT);
+    }
+
+    fn run_ordered_configuration(
+        &mut self,
+        action: &RunOrderedConfiguration,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let worktree_id = WorktreeId::from_usize(action.worktree_id);
+        let mut matches = self.configuration_selections.values().filter(|target| {
+            target.worktree_id == worktree_id
+                && target.label == action.label
+                && action
+                    .source
+                    .as_ref()
+                    .is_none_or(|source| &target.source.to_id_base() == source)
+        });
+        match (matches.next().cloned(), matches.next()) {
+            (Some(target), None) => self.run_configuration(target, window, cx),
+            _ => {
+                self.configuration_notice = Some(format!(
+                    "Choose a current saved configuration for '{}'.",
+                    action.label
+                ));
+                cx.notify();
+            }
+        }
+    }
+
+    fn prepare_configuration_dispatch(
+        project: &Project,
+        target: &SavedConfiguration,
+        cx: &App,
+    ) -> anyhow::Result<PreparedSavedJvmTask> {
+        target.for_launch().prepare(project, cx)
+    }
+
+    fn run_configuration(
+        &mut self,
+        target: SavedConfiguration,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_before_launch_runs.contains(&target)
+            || self
+                .project
+                .read(cx)
+                .lsp_store()
+                .read(cx)
+                .jvm_trigger_is_armed(target.worktree_id, JvmTaskTrigger::BeforeRun)
+        {
+            self.configuration_notice =
+                Some("A saved configuration sequence is already active for this project".into());
+            cx.notify();
+            return;
+        }
+        let result = self.start_configuration(&target, window, cx);
+        self.configuration_notice = Some(match result {
+            Ok(()) => {
+                let label = target.label.clone();
+                self.record_recent_configuration(target);
+                format!(
+                    "Named configuration '{label}' sent to Tasks. Follow terminal output for the outcome."
+                )
+            }
+            Err(error) => {
+                self.recent_configurations
+                    .retain(|recent| recent != &target);
+                error.to_string()
+            }
+        });
+        self.rebuild(cx);
+    }
+
+    fn start_configuration(
+        &mut self,
+        target: &SavedConfiguration,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        let project = self.project.read(cx);
+        let prepared = Self::prepare_configuration_dispatch(project, target, cx)?;
+        let worktree_id = target.worktree_id;
+        let store = project.lsp_store();
+        let activation = JvmTaskTrigger::BeforeRun;
+        let mut steps = Self::prepare_configuration_hooks(project, worktree_id, activation, cx)?;
+        let after =
+            Self::prepare_configuration_hooks(project, worktree_id, JvmTaskTrigger::AfterRun, cx)?;
+        for hook in steps.iter().chain(&after) {
+            anyhow::ensure!(
+                &hook.target != target,
+                "A saved configuration cannot also be its own {} Task",
+                hook.phase.label()
+            );
+        }
+        let activation = (!steps.is_empty() || !after.is_empty()).then_some(activation);
+        let dependencies = prepare_jvm_before_launch_tasks(project, worktree_id, &prepared, cx)?;
+        let holds_primary =
+            !dependencies.is_empty() && !prepared.task.resolved.allow_concurrent_runs;
+        let plan = (!dependencies.is_empty()).then(|| {
+            Arc::new(BeforeLaunchConfiguration {
+                primary: target.for_launch(),
+                prepared: prepared.clone(),
+                dependencies,
+            })
+        });
+        if let Some(plan) = &plan {
+            steps.extend(plan.dependencies.iter().cloned().map(|(target, prepared)| {
+                SavedConfigurationStep {
+                    target: SavedConfiguration {
+                        worktree_id: target.worktree_id,
+                        source: target.source,
+                        label: target.label,
+                    },
+                    prepared,
+                    phase: SavedConfigurationPhase::BeforeLaunch,
+                    before_launch: Some(plan.clone()),
+                }
+            }));
+        }
+        let runs_before_launch = plan.is_some();
+        steps.push(SavedConfigurationStep {
+            target: target.clone(),
+            prepared,
+            phase: SavedConfigurationPhase::Run,
+            before_launch: plan,
+        });
+        steps.extend(after);
+        let sequenced = steps.len() > 1;
+        let held_primary = holds_primary.then(|| target.clone());
+        let project_id = self.project.entity_id();
+        let panel = cx.weak_entity();
+
+        self.with_workspace_window(window, cx, |workspace, window, cx| -> anyhow::Result<()> {
+            anyhow::ensure!(
+                workspace.project().entity_id() == project_id,
+                "The saved configuration's project changed; select it again"
+            );
+            if !sequenced {
+                if let Some(step) = steps.pop() {
+                    drop(Self::schedule_configuration_step(step, project_id, None, workspace, window, cx));
+                }
+                return Ok(());
+            }
+            if let Some(activation) = activation {
+                store.update(cx, |store, cx| store.arm_jvm_trigger(worktree_id, activation, cx))?;
+            }
+            let workspace = cx.weak_entity();
+            let store = store.downgrade();
+            window.spawn(cx, async move |cx| {
+                let mut result = async {
+                    for step in steps {
+                        let phase = step.phase.label();
+                        let label = step.target.label.clone();
+                        panel.update(cx, |panel, cx| {
+                            panel.configuration_notice = Some(format!("Running {phase} Task '{label}'"));
+                            cx.notify();
+                        }).log_err();
+                        Self::await_saved_configuration_step(
+                            &workspace, step, project_id, activation, cx,
+                        ).await?;
+                    }
+                    Ok::<_, anyhow::Error>(())
+                }.await;
+                if let Some(activation) = activation {
+                    if result.is_ok() {
+                        result = store.update(cx, |store, cx| {
+                            anyhow::ensure!(
+                                store.complete_jvm_trigger(worktree_id, activation, cx),
+                                "The project or Java provider changed during the saved configuration sequence"
+                            );
+                            Ok(())
+                        }).and_then(|completed| completed);
+                    } else {
+                        store.update(cx, |store, _| store.cancel_jvm_trigger(worktree_id, activation)).log_err();
+                    }
+                }
+                panel.update(cx, |panel, cx| {
+                    if let Some(held_primary) = held_primary {
+                        panel.active_before_launch_runs.remove(&held_primary);
+                    }
+                    panel.configuration_notice = Some(match result {
+                        Ok(()) if runs_before_launch => "Saved configuration and its before-launch Tasks completed".into(),
+                        Ok(()) => "Saved configuration and its run hooks completed".into(),
+                        Err(error) => error.to_string(),
+                    });
+                    cx.notify();
+                }).log_err();
+            }).detach();
+            Ok(())
+        })
+        .context("The workspace is unavailable; reopen the project before running configurations")??;
+        if holds_primary {
+            self.active_before_launch_runs.insert(target.clone());
+        }
+        Ok(())
+    }
+
+    fn prepare_configuration_hooks(
+        project: &Project,
+        worktree_id: WorktreeId,
+        trigger: JvmTaskTrigger,
+        cx: &App,
+    ) -> anyhow::Result<Vec<SavedConfigurationStep>> {
+        Ok(prepare_jvm_hook_tasks(project, worktree_id, trigger, cx)?
+            .into_iter()
+            .map(|(target, prepared)| SavedConfigurationStep {
+                target: SavedConfiguration {
+                    worktree_id: target.worktree_id,
+                    source: target.source,
+                    label: target.label,
+                },
+                prepared,
+                phase: SavedConfigurationPhase::Hook(trigger),
+                before_launch: None,
+            })
+            .collect())
+    }
+
+    async fn await_saved_configuration_step(
+        workspace: &WeakEntity<Workspace>,
+        step: SavedConfigurationStep,
+        project_id: gpui::EntityId,
+        activation: Option<JvmTaskTrigger>,
+        cx: &mut AsyncWindowContext,
+    ) -> anyhow::Result<()> {
+        let phase = step.phase.label();
+        let label = step.target.label.clone();
+        let scheduled = workspace.update_in(cx, |workspace, window, cx| {
+            Self::schedule_configuration_step(step, project_id, activation, workspace, window, cx)
+        })?;
+        let outcome = scheduled.await?;
+        anyhow::ensure!(
+            outcome == ScheduledTaskResult::Success,
+            "{phase} Task '{label}' {}. Remaining Tasks were skipped.",
+            match outcome {
+                ScheduledTaskResult::Cancelled => "was cancelled",
+                ScheduledTaskResult::Failure => "failed",
+                _ => "could not start",
+            }
+        );
+        Ok(())
+    }
+
+    fn schedule_configuration_step(
+        step: SavedConfigurationStep,
+        project_id: gpui::EntityId,
+        activation: Option<JvmTaskTrigger>,
+        workspace: &mut Workspace,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> gpui::Task<anyhow::Result<ScheduledTaskResult>> {
+        let SavedConfigurationStep {
+            target,
+            prepared,
+            phase,
+            before_launch,
+        } = step;
+        workspace.schedule_saved_jvm_task(
+            project_id,
+            (target.for_launch(), prepared),
+            activation,
+            !matches!(phase, SavedConfigurationPhase::Run),
+            None,
+            before_launch.map(|plan| {
+                Box::new(move |project: &Project, cx: &App| plan.validate(project, cx))
+                    as workspace::tasks::SavedJvmTaskCheck
+            }),
+            window,
+            cx,
+        )
     }
 
     fn add_selected_ordered_operation(&mut self, cx: &mut Context<Self>) {
         let result = (|| -> anyhow::Result<()> {
             anyhow::ensure!(
-                !self.project.read(cx).is_remote() && !self.host_unavailable(cx),
-                "Ordered execution requires a connected local project host"
+                !self.host_unavailable(cx) && !self.project.read(cx).is_via_collab(),
+                "Ordered execution requires the local project host or a direct remote connection"
             );
-            let receipt = self
-                .host
-                .selected()
-                .and_then(|id| self.operation_selections.get(id))
-                .cloned()
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "Select a current Maven phase, known plugin goal or Gradle task to add"
-                    )
-                })?;
+            let receipt = self.selected_operation_for_run(cx)?;
+            anyhow::ensure!(
+                self.operation_host_is_available(&receipt, cx),
+                "Refresh the current project host before queuing JVM operations"
+            );
             let mut proposed = self.ordered_operations.clone();
             proposed.push(receipt);
-            compose_ordered_operations(&proposed, &self.operation_selections)?;
+            self.current_ordered_operation(&proposed, cx)?;
             self.ordered_operations = proposed;
             Ok(())
         })();
@@ -2217,48 +6150,300 @@ impl DependenciesPanel {
         if let Some(error) = error {
             self.operation_notice = Some(error.to_string());
         }
-        self.host.expand_nodes([ordered_operation_root_id()]);
+        cx.notify();
+    }
+
+    fn selected_operation_for_run(&self, cx: &App) -> anyhow::Result<JvmBuildOperationReceipt> {
+        let mut receipt = self
+            .host
+            .selected()
+            .and_then(|id| self.operation_selections.get(id))
+            .cloned()
+            .ok_or_else(|| {
+                anyhow::anyhow!("Select a current Maven phase, known plugin goal or Gradle task; refresh provider metadata if it is unavailable")
+            })?;
+        if self.operation_option_target.as_ref() != Some(&receipt) {
+            return Ok(receipt);
+        }
+        let input = self.operation_option_editor.read(cx).text(cx);
+        if let [operation @ JvmBuildOperation::GradleTask { .. }] =
+            receipt.operations.as_mut_slice()
+            && let JvmBuildOperation::GradleTask { path } = operation
+        {
+            let options = parse_gradle_task_options(&input)?;
+            if !options.is_empty() {
+                *operation = JvmBuildOperation::GradleTaskWithOptions {
+                    path: path.clone(),
+                    options,
+                };
+            }
+        } else {
+            receipt.maven_options = parse_maven_operation_options(&input)?;
+        }
+        let project = self.project.read(cx);
+        let lsp_store = project.lsp_store();
+        let (snapshot, current) = lsp_store
+            .read(cx)
+            .jdtls_project_snapshot(receipt.worktree_id)
+            .ok_or_else(|| anyhow::anyhow!("Refresh build metadata before configuring options"))?;
+        let worktree = project
+            .worktree_for_id(receipt.worktree_id, cx)
+            .ok_or_else(|| anyhow::anyhow!("The selected build folder is unavailable"))?;
+        receipt.plan(snapshot, current, worktree.read(cx).path_style())?;
+        Ok(receipt)
+    }
+
+    fn configure_selected_operation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self
+            .host
+            .selected()
+            .and_then(|id| self.operation_selections.get(id));
+        self.operation_option_target = target
+            .cloned()
+            .filter(|target| self.operation_option_target.as_ref() != Some(target));
+        if let Some(target) = &self.operation_option_target {
+            let gradle = target
+                .operations
+                .iter()
+                .any(|operation| operation.gradle_task_path().is_some());
+            self.operation_option_editor.update(cx, |editor, cx| {
+                editor.set_text("", window, cx);
+                editor.set_placeholder_text(
+                    if gradle {
+                        r#"["--option=value", "--no-flag"]"#
+                    } else {
+                        r#"["-Pprofile", "--non-recursive", "--threads=2"]"#
+                    },
+                    window,
+                    cx,
+                );
+                window.focus(&editor.focus_handle(cx), cx);
+            });
+        }
         cx.notify();
     }
 
     fn remove_last_ordered_operation(&mut self, cx: &mut Context<Self>) {
         self.ordered_operations.pop();
         self.operation_notice =
-            Some("Last ordered operation removed; no execution was started.".into());
+            (!self.ordered_operations.is_empty()).then(|| "Last ordered operation removed.".into());
         self.rebuild(cx);
+    }
+
+    /// Toggles a tree row's disclosure. The ordered-operations section is a
+    /// preference-owned disclosure collapsed by default, so its toggle flips
+    /// and persists the preference; rebuild re-applies it to the tree. Every
+    /// other row keeps the tree's own expansion state.
+    fn toggle_tree_row(&mut self, id: LanguageToolNodeId, cx: &mut Context<Self>) {
+        self.host.select(id.clone());
+        if id == ordered_operation_root_id() {
+            self.set_ordered_operations_expanded(!self.preferences.ordered_operations_expanded, cx);
+            return;
+        }
+        self.host.toggle(&id);
+        cx.notify();
+    }
+
+    fn set_ordered_operations_expanded(&mut self, expanded: bool, cx: &mut Context<Self>) {
+        if self.preferences.ordered_operations_expanded != expanded {
+            self.preferences.ordered_operations_expanded = expanded;
+            self.persist_preferences(cx);
+        }
+        let root = ordered_operation_root_id();
+        if self.host.expanded().contains(&root) != expanded {
+            self.host.toggle(&root);
+        }
+        cx.notify();
+    }
+
+    fn set_all_tree_rows_expanded(&mut self, expanded: bool, cx: &mut Context<Self>) {
+        if expanded {
+            self.host.expand_all();
+        } else {
+            self.host.collapse_all();
+        }
+        if self.ordered_operations.is_empty() {
+            cx.notify();
+        } else {
+            self.set_ordered_operations_expanded(expanded, cx);
+        }
     }
 
     fn clear_ordered_operations(&mut self, cx: &mut Context<Self>) {
         self.ordered_operations.clear();
-        self.operation_notice =
-            Some("Ordered selection cleared; running Tasks remain under terminal controls.".into());
+        self.operation_notice = None;
         self.rebuild(cx);
     }
 
+    /// The ordered-operations queue menu family's availability for the
+    /// currently selected row, mirroring the strip's buttons.
+    fn ordered_queue_menu(&self, cx: &App) -> OrderedQueueMenuAvailability {
+        let operation_row_selected = self
+            .host
+            .selected()
+            .and_then(|id| self.operation_selections.get(id))
+            .is_some_and(|receipt| self.operation_host_is_available(receipt, cx));
+        ordered_queue_menu_availability(
+            operation_row_selected,
+            self.ordered_operations.len(),
+            self.can_run_ordered_operations(cx),
+            !self.host_unavailable(cx),
+            &self.configuration_selections,
+        )
+    }
+
+    fn operation_host_is_available(&self, receipt: &JvmBuildOperationReceipt, cx: &App) -> bool {
+        if self.host_unavailable(cx) {
+            return false;
+        }
+        let project = self.project.read(cx);
+        !project.is_remote()
+            || project
+                .lsp_store()
+                .read(cx)
+                .can_resolve_remote_jvm_operation(receipt, cx)
+    }
+
+    fn current_ordered_operation(
+        &self,
+        ordered: &[JvmBuildOperationReceipt],
+        cx: &App,
+    ) -> anyhow::Result<JvmBuildOperationReceipt> {
+        let receipt = compose_ordered_operations(ordered)?;
+        let project = self.project.read(cx);
+        let snapshot = admitted_dependency_snapshot(project, receipt.worktree_id, cx).context(
+            "Ordered operation metadata is stale; refresh and select the operations again",
+        )?;
+        let worktree = project
+            .worktree_for_id(receipt.worktree_id, cx)
+            .context("The selected build folder is unavailable")?;
+        receipt.plan(snapshot, true, worktree.read(cx).path_style())?;
+        Ok(receipt)
+    }
+
+    fn can_run_ordered_operations(&self, cx: &App) -> bool {
+        self.ordered_launch.is_none()
+            && self.cancellable_ordered_task().is_none()
+            && !self.ordered_operations.is_empty()
+            && self
+                .current_ordered_operation(&self.ordered_operations, cx)
+                .is_ok_and(|receipt| self.operation_host_is_available(&receipt, cx))
+    }
+
     fn run_ordered_offline_operations(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let result = (|| -> anyhow::Result<()> {
+        if self.ordered_launch.is_some() || self.cancellable_ordered_task().is_some() {
+            return;
+        }
+        let result = (|| {
             anyhow::ensure!(
-                !self.project.read(cx).is_remote() && !self.host_unavailable(cx),
-                "Ordered execution requires a connected local project host"
+                !self.host_unavailable(cx) && !self.project.read(cx).is_via_collab(),
+                "Ordered execution requires the local project host or a direct remote connection"
             );
-            let receipt =
-                compose_ordered_operations(&self.ordered_operations, &self.operation_selections)?;
-            self.workspace
-                .update(cx, |workspace, cx| {
-                    workspace.run_jvm_operation(receipt, window, cx)
-                })
-                .map_err(|_| {
-                    anyhow::anyhow!(
-                        "The workspace is unavailable; reopen the project before running operations"
-                    )
-                })??;
-            Ok(())
+            let receipt = self.current_ordered_operation(&self.ordered_operations, cx)?;
+            anyhow::ensure!(
+                self.operation_host_is_available(&receipt, cx),
+                "Refresh the current project host before running ordered JVM operations"
+            );
+            self.with_workspace_window(window, cx, |workspace, window, cx| {
+                workspace.run_jvm_operation_with_handle(receipt, window, cx)
+            })
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "The workspace is unavailable; reopen the project before running operations"
+                )
+            })?
         })();
-        self.operation_notice = Some(match result {
-            Ok(()) => "Ordered operations sent to Tasks. Follow terminal output and use terminal controls to cancel.".into(),
-            Err(error) => error.to_string(),
-        });
+        let launch = match result {
+            Ok(launch) => launch,
+            Err(error) => {
+                self.operation_notice = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        self.ordered_task = None;
+        self.operation_notice = None;
+        self.ordered_launch = Some(cx.spawn(async move |panel, cx| {
+            let result = launch.await;
+            panel
+                .update(cx, |panel, cx| {
+                    panel.ordered_launch = None;
+                    match result {
+                        Ok(handle) => {
+                            Self::observe_build_task(&handle, cx);
+                            panel.ordered_task = Some(handle);
+                        }
+                        Err(error) => panel.operation_notice = Some(error.to_string()),
+                    }
+                    cx.notify();
+                })
+                .log_err();
+        }));
         cx.notify();
+    }
+
+    fn cancellable_ordered_task(&self) -> Option<&task::StructuredTaskHandle> {
+        self.ordered_task
+            .as_ref()
+            .filter(|handle| !handle.state().is_terminal())
+    }
+
+    fn cancel_ordered_operations(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(handle) = self.cancellable_ordered_task() {
+            self.focus_handle.focus(window, cx);
+            handle.cancel(cx);
+        }
+    }
+
+    fn ordered_task_status(&self) -> Option<(&'static str, &'static str)> {
+        use task::StructuredTaskState;
+
+        if self.ordered_launch.is_some() {
+            return Some((
+                "Preparing ordered operations…",
+                "Waiting for the Task to launch.",
+            ));
+        }
+        let state = self.ordered_task.as_ref()?.state();
+        if self.ordered_operations.is_empty() && state.is_terminal() {
+            return None;
+        }
+        Some(match state {
+            StructuredTaskState::Queued => (
+                "Starting ordered operations…",
+                "The ordered Task is waiting for the terminal.",
+            ),
+            StructuredTaskState::Running { .. } => (
+                "Running ordered operations…",
+                "Follow the output in the Task terminal.",
+            ),
+            StructuredTaskState::Completed { success: true, .. } => (
+                "Ordered operations completed",
+                "The ordered Task completed successfully.",
+            ),
+            StructuredTaskState::Completed { success: false, .. } => (
+                "Ordered operations failed",
+                "Open the Task terminal for the failure.",
+            ),
+            StructuredTaskState::SpawnError { .. } => (
+                "Ordered operations could not start",
+                "Check the Task terminal and refresh the project host before retrying.",
+            ),
+            StructuredTaskState::Cancelled {
+                termination_confirmed: false,
+                ..
+            } => (
+                "Ordered operations cancellation requested",
+                "The Task terminal has yet to confirm that the process stopped.",
+            ),
+            StructuredTaskState::Cancelled {
+                termination_confirmed: true,
+                ..
+            } => (
+                "Ordered operations cancelled",
+                "The Task terminal confirmed that the process stopped.",
+            ),
+        })
     }
 
     fn selected_build_worktree(&self, cx: &App) -> anyhow::Result<settings::WorktreeId> {
@@ -2266,11 +6451,7 @@ impl DependenciesPanel {
             !self.project.read(cx).is_remote() && !self.host_unavailable(cx),
             "Build selection requires a connected local project host"
         );
-        let selected = self
-            .host
-            .selected()
-            .and_then(|id| self.navigation.get(id))
-            .map(|navigation| navigation.path.worktree_id);
+        let selected = self.selected_build_worktree_id(cx);
         let worktrees = self.project.read(cx).worktree_store();
         let candidates = worktrees
             .read(cx)
@@ -2293,15 +6474,19 @@ impl DependenciesPanel {
             .ok_or_else(|| anyhow::anyhow!("The selected local project folder is unavailable"))
     }
 
-    fn build_phase_is_pending(&self, cx: &App) -> bool {
-        self.build_phase_token.is_some_and(|token| {
-            self.project
-                .read(cx)
-                .lsp_store()
-                .read(cx)
-                .jdtls_project_import_token(token.worktree_id())
-                == Some(token)
-        })
+    fn cancellable_import_worktree(&self, cx: &App) -> Option<WorktreeId> {
+        if let Some(remote) = &self.remote_build_reimport {
+            return remote.cancellable_worktree();
+        }
+        let token = self.build_phase_token?;
+        (self
+            .project
+            .read(cx)
+            .lsp_store()
+            .read(cx)
+            .jdtls_project_import_token(token.worktree_id())
+            == Some(token))
+        .then_some(token.worktree_id())
     }
 
     fn show_build_phase_error(&mut self, cx: &mut Context<Self>) {
@@ -2315,9 +6500,97 @@ impl DependenciesPanel {
         cx.notify();
     }
 
-    fn apply_saved_build_selection(&mut self, maven: bool, cx: &mut Context<Self>) {
-        if self.build_phase_token.is_some() {
-            self.build_phase_notice = Some("This panel is waiting for its selected import. Cancel that import or wait before applying another selection.".into());
+    fn apply_saved_build_selection(
+        &mut self,
+        maven: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !maven && self.project.read(cx).is_remote() {
+            self.reimport_remote_build_projects(JvmBuildTool::Gradle, window, cx);
+            return;
+        }
+        let action = if maven {
+            LocalJvmBuildImport::SavedMaven
+        } else {
+            LocalJvmBuildImport::GradleSelection
+        };
+        self.run_build_import(action, window, cx);
+    }
+
+    fn reload_maven_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.project.read(cx).is_remote() {
+            self.reimport_remote_build_projects(JvmBuildTool::Maven, window, cx);
+        } else {
+            self.run_build_import(LocalJvmBuildImport::ReloadMaven, window, cx);
+        }
+    }
+
+    fn reimport_remote_build_projects(
+        &mut self,
+        tool: JvmBuildTool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.build_controls_busy() || self.host_unavailable(cx) {
+            return;
+        }
+        let store = self.project.read(cx).lsp_store();
+        let result = (|| -> anyhow::Result<_> {
+            let plan = store.read(cx).prepare_remote_build_reimport(
+                tool,
+                self.selected_build_worktree_id(cx),
+                cx,
+            )?;
+            let (before, after) = self.prepare_build_sync_hooks(plan.worktree_id(), cx)?;
+            if !before.is_empty() || !after.is_empty() {
+                self.start_build_sync(ExplicitBuildSync::Remote(plan), before, after, window, cx)?;
+                return Ok(None);
+            }
+            store
+                .update(cx, |store, cx| {
+                    store.reimport_remote_build_projects(plan, cx)
+                })
+                .map(Some)
+        })();
+        match result {
+            Ok(None) => return,
+            Ok(Some((cancellation, import))) => {
+                self.remote_build_reimport = Some(cancellation);
+                self.build_phase_notice = Some(format!(
+                    "Reimporting {} projects offline on the project host.",
+                    tool.name()
+                ));
+                cx.spawn(async move |panel, cx| {
+                    let result = import.await;
+                    panel.update(cx, |panel, cx| {
+                        panel.remote_build_reimport = None;
+                        panel.build_phase_notice = Some(match result {
+                            Ok(()) => match tool {
+                                JvmBuildTool::Maven => "Maven projects reimported. Refreshing host project facts.".into(),
+                                JvmBuildTool::Gradle => "Gradle projects reimported. Use Synchronize metadata to load tasks and configurations.".into(),
+                            },
+                            Err(error) => error.to_string(),
+                        });
+                        cx.notify();
+                    }).log_err();
+                }).detach();
+            }
+            Err(error) => self.build_phase_notice = Some(error.to_string()),
+        }
+        cx.notify();
+    }
+
+    fn run_build_import(
+        &mut self,
+        action: LocalJvmBuildImport,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.build_controls_busy() {
+            if !self.build_sync_active {
+                self.build_phase_notice = Some("This panel is waiting for its selected import. Cancel that import or wait before applying another selection.".into());
+            }
             cx.notify();
             return;
         }
@@ -2328,15 +6601,76 @@ impl DependenciesPanel {
                 return;
             }
         };
+        match self.prepare_build_sync_hooks(worktree_id, cx) {
+            Ok((before, after)) if before.is_empty() && after.is_empty() => {
+                self.run_build_import_without_hooks(action, worktree_id, cx);
+            }
+            Ok((before, after)) => {
+                if let Err(error) = self.start_build_sync(
+                    ExplicitBuildSync::Local {
+                        action,
+                        worktree_id,
+                    },
+                    before,
+                    after,
+                    window,
+                    cx,
+                ) {
+                    self.build_phase_notice = Some(error.to_string());
+                    cx.notify();
+                }
+            }
+            Err(error) => {
+                self.build_phase_notice = Some(error.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    fn prepare_build_sync_hooks(
+        &self,
+        worktree_id: WorktreeId,
+        cx: &App,
+    ) -> anyhow::Result<(Vec<SavedConfigurationStep>, Vec<SavedConfigurationStep>)> {
+        let project = self.project.read(cx);
+        anyhow::ensure!(
+            !project
+                .lsp_store()
+                .read(cx)
+                .jvm_trigger_is_armed(worktree_id, JvmTaskTrigger::BeforeSync),
+            "A saved sync sequence is already active for this project",
+        );
+        Ok((
+            Self::prepare_configuration_hooks(
+                project,
+                worktree_id,
+                JvmTaskTrigger::BeforeSync,
+                cx,
+            )?,
+            Self::prepare_configuration_hooks(project, worktree_id, JvmTaskTrigger::AfterSync, cx)?,
+        ))
+    }
+
+    fn build_controls_busy(&self) -> bool {
+        self.build_phase_token.is_some()
+            || self.build_sync_active
+            || self.remote_build_reimport.is_some()
+    }
+
+    fn run_build_import_without_hooks(
+        &mut self,
+        action: LocalJvmBuildImport,
+        worktree_id: WorktreeId,
+        cx: &mut Context<Self>,
+    ) {
         let result = self.project.read(cx).lsp_store().update(cx, |store, cx| {
-            let waiter = if maven { store.apply_saved_local_maven_selection(worktree_id, cx)? } else { store.import_selected_local_gradle_project(worktree_id, cx)? };
-            let token = store.jdtls_project_import_token(worktree_id).ok_or_else(|| anyhow::anyhow!("Selected import lost its phase receipt; refresh and restart its provider before retrying"))?;
-            anyhow::Ok((token, waiter))
+            let waiter = store.import_local_jvm_build(worktree_id, action, cx)?;
+            anyhow::Ok((store.jdtls_project_import_token(worktree_id), waiter))
         });
         match result {
-            Ok((token, waiter)) => {
+            Ok((Some(token), waiter)) => {
                 self.build_phase_token = Some(token);
-                self.build_phase_notice = Some(if maven { "Applying saved Maven roots and exclusions; full synchronization remains unverified." } else { "Importing the effective Gradle selection; full synchronization remains unverified." }.into());
+                self.build_phase_notice = Some(Self::build_import_started_notice(action).into());
                 self.build_phase_waiter = Some(cx.spawn(async move |panel, cx| {
                     let result = waiter.await;
                     if let Err(error) = panel.update(cx, |panel, cx| {
@@ -2351,12 +6685,184 @@ impl DependenciesPanel {
                     }) { log::debug!("Groovy panel closed before selected build-phase completion: {error:#}"); }
                 }));
             }
+            Ok((None, waiter)) => {
+                waiter.detach_and_log_err(cx);
+                self.build_phase_notice = Some("No build roots are selected for import.".into());
+            }
             Err(_) => self.show_build_phase_error(cx),
         }
         self.rebuild(cx);
     }
 
+    fn build_import_started_notice(action: LocalJvmBuildImport) -> &'static str {
+        match action {
+            LocalJvmBuildImport::ReloadMaven => "Reloading the effective Maven roots.",
+            LocalJvmBuildImport::SavedMaven => {
+                "Applying saved Maven roots and exclusions; full synchronization remains unverified."
+            }
+            LocalJvmBuildImport::GradleSelection => {
+                "Importing the effective Gradle selection; full synchronization remains unverified."
+            }
+            LocalJvmBuildImport::ReloadAll => {
+                "Reloading the effective Maven and Gradle roots in this project folder."
+            }
+        }
+    }
+
+    fn start_build_sync(
+        &mut self,
+        action: ExplicitBuildSync,
+        before: Vec<SavedConfigurationStep>,
+        after: Vec<SavedConfigurationStep>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        let first = before
+            .first()
+            .or_else(|| after.first())
+            .context("No saved sync Tasks")?;
+        let worktree_entity = first.prepared.worktree;
+        let root = first.prepared.root.clone();
+        let worktree_id = match &action {
+            ExplicitBuildSync::Local { worktree_id, .. } => *worktree_id,
+            ExplicitBuildSync::Remote(plan) => plan.worktree_id(),
+        };
+        let store = self.project.read(cx).lsp_store();
+        let activation = JvmTaskTrigger::BeforeSync;
+        let project_id = self.project.entity_id();
+        let panel = cx.weak_entity();
+        let started = self.with_workspace_window(window, cx, |workspace, window, cx| -> anyhow::Result<bool> {
+            anyhow::ensure!(workspace.project().entity_id() == project_id, "The build project changed; select it again");
+            if let ExplicitBuildSync::Local { action, .. } = &action
+                && !store.update(cx, |store, cx| store.check_local_jvm_build_import(worktree_id, *action, cx))?
+            {
+                return Ok(false);
+            }
+            store.update(cx, |store, cx| store.arm_jvm_trigger(worktree_id, activation, cx))?;
+            let workspace = cx.weak_entity();
+            let store = store.downgrade();
+            window.spawn(cx, async move |cx| {
+                let mut result = async {
+                    Self::run_sync_hook_steps(&panel, &workspace, before, project_id, activation, cx).await?;
+                    anyhow::ensure!(
+                        workspace.read_with(cx, |workspace, _| workspace.project().entity_id())? == project_id,
+                        "The build project changed before sync; select it again"
+                    );
+                    let (token, waiter) = panel.update(cx, |panel, cx| {
+                        let project = panel.project.read(cx);
+                        let worktree = project.worktree_for_id(worktree_id, cx)
+                            .context("The build project folder closed; reopen it before syncing")?;
+                        anyhow::ensure!(
+                            worktree.entity_id() == worktree_entity && worktree.read(cx).abs_path() == root,
+                            "The build project folder changed; select it again"
+                        );
+                        let (token, cancellation, waiter, notice) = store.update(cx, |store, cx| {
+                            anyhow::ensure!(
+                                store.jvm_trigger_provider_is_current(worktree_id, activation),
+                                "The Java provider changed before sync; refresh and retry"
+                            );
+                            match action {
+                                ExplicitBuildSync::Local { action, .. } => {
+                                    let waiter = store.import_local_jvm_build(worktree_id, action, cx)?;
+                                    let token = store.jdtls_project_import_token(worktree_id)
+                                        .context("No build roots remain to sync")?;
+                                    Ok((Some(token), None, waiter, Self::build_import_started_notice(action).into()))
+                                }
+                                ExplicitBuildSync::Remote(plan) => {
+                                    let notice = format!("Reimporting {} projects offline on the project host.", plan.tool().name());
+                                    let (cancellation, waiter) = store.reimport_remote_build_projects(plan, cx)?;
+                                    anyhow::Ok((None, Some(cancellation), waiter, notice))
+                                }
+                            }
+                        })??;
+                        panel.build_phase_token = token;
+                        panel.remote_build_reimport = cancellation;
+                        panel.build_phase_notice = Some(notice);
+                        panel.rebuild(cx);
+                        anyhow::Ok((token, waiter))
+                    })??;
+                    let import_result = waiter.await;
+                    let cancelled = panel.update(cx, |panel, cx| {
+                        let cancelled = token.is_some() && panel.build_phase_token != token;
+                        panel.build_phase_token = None;
+                        panel.remote_build_reimport = None;
+                        cx.notify();
+                        cancelled
+                    })?;
+                    anyhow::ensure!(!cancelled, "Selected import cancelled. Remaining sync Tasks were skipped.");
+                    if let Err(error) = import_result {
+                        if error.is::<RemoteJvmReimportCancelled>() {
+                            return Err(error.context("Selected import cancelled on the project host. Remaining sync Tasks were skipped."));
+                        }
+                        return Err(error.context("Selected build import did not complete. Review build selection and Language Servers before retrying"));
+                    }
+                    Self::run_sync_hook_steps(&panel, &workspace, after, project_id, activation, cx).await?;
+                    Ok::<_, anyhow::Error>(())
+                }.await;
+                if result.is_ok() {
+                    result = store.update(cx, |store, cx| {
+                        anyhow::ensure!(
+                            store.complete_jvm_trigger(worktree_id, activation, cx),
+                            "The project or Java provider changed during the saved sync sequence"
+                        );
+                        Ok(())
+                    }).and_then(|completed| completed);
+                } else {
+                    store.update(cx, |store, _| store.cancel_jvm_trigger(worktree_id, activation)).log_err();
+                }
+                panel.update(cx, |panel, cx| {
+                    panel.build_sync_active = false;
+                    panel.build_phase_token = None;
+                    panel.remote_build_reimport = None;
+                    panel.build_phase_notice = Some(match result {
+                        Ok(()) => "Selected build import and sync hooks completed. Refresh for current provider data.".into(),
+                        Err(error) => error.to_string(),
+                    });
+                    panel.rebuild(cx);
+                }).log_err();
+            }).detach();
+            Ok(true)
+        })??;
+        if started {
+            self.build_sync_active = true;
+            self.build_phase_notice = Some("Preparing saved sync Tasks.".into());
+        } else {
+            self.build_phase_notice = Some("No build roots are selected for import.".into());
+        }
+        self.rebuild(cx);
+        Ok(())
+    }
+
+    async fn run_sync_hook_steps(
+        panel: &WeakEntity<Self>,
+        workspace: &WeakEntity<Workspace>,
+        steps: Vec<SavedConfigurationStep>,
+        project_id: gpui::EntityId,
+        activation: JvmTaskTrigger,
+        cx: &mut AsyncWindowContext,
+    ) -> anyhow::Result<()> {
+        for step in steps {
+            let phase = step.phase.label();
+            panel.update(cx, |panel, cx| {
+                panel.build_phase_notice =
+                    Some(format!("Running {phase} Task '{}'", step.target.label));
+                cx.notify();
+            })?;
+            Self::await_saved_configuration_step(workspace, step, project_id, Some(activation), cx)
+                .await?;
+        }
+        Ok(())
+    }
+
     fn cancel_selected_import(&mut self, cx: &mut Context<Self>) {
+        if let Some(remote) = &mut self.remote_build_reimport {
+            if remote.cancel() {
+                self.build_phase_notice =
+                    Some("Cancelling selected import on the project host.".into());
+                self.rebuild(cx);
+            }
+            return;
+        }
         let Some(token) = self.build_phase_token else {
             return;
         };
@@ -2365,8 +6871,10 @@ impl DependenciesPanel {
         });
         match result {
             Ok(cancelled) => {
-                self.build_phase_token = None;
-                drop(self.build_phase_waiter.take());
+                if cancelled || !self.build_sync_active {
+                    self.build_phase_token = None;
+                    drop(self.build_phase_waiter.take());
+                }
                 self.build_phase_notice = Some(if cancelled { "Selected import cancelled. Refresh provider data and review build selection before retrying." } else { "The selected import already completed or changed; no other phase was cancelled. Refresh before retrying." }.into());
             }
             Err(_) => self.show_build_phase_error(cx),
@@ -2379,6 +6887,81 @@ impl DependenciesPanel {
             .selected()
             .and_then(|id| self.graph_selections.get(id))
             .cloned()
+    }
+
+    fn unlink_target(&self, cx: &App) -> anyhow::Result<ProjectPath> {
+        anyhow::ensure!(
+            !self.project.read(cx).is_remote() && !self.host_unavailable(cx),
+            "Unlinking requires a connected local project host"
+        );
+        let worktree_id = self.selected_build_worktree(cx)?;
+        let module = unlink_gradle_module(self.selected_graph().as_ref())?;
+        anyhow::ensure!(
+            module.worktree_id == worktree_id,
+            "Select a Gradle module row in this local project folder before unlinking"
+        );
+        anyhow::Ok(module)
+    }
+
+    fn unlink_selected_gradle_project(&mut self, cx: &mut Context<Self>) {
+        if self.build_controls_busy() {
+            self.build_phase_notice = Some(
+                "This panel is waiting for its selected import. Cancel that import or wait before unlinking a project."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
+        let module = match self.unlink_target(cx) {
+            Ok(module) => module,
+            Err(error) => {
+                self.build_phase_notice = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let result = self.project.read(cx).lsp_store().update(cx, |store, cx| {
+            let waiter = store.unlink_selected_local_gradle_projects(
+                module.worktree_id,
+                vec![module.clone()],
+                cx,
+            )?;
+            let token = store.jdtls_project_import_token(module.worktree_id);
+            anyhow::Ok((token, waiter))
+        });
+        match result {
+            Ok((token, waiter)) => {
+                self.build_phase_notice = Some(
+                    "Unlinking the selected Gradle project; full synchronization remains unverified."
+                        .into(),
+                );
+                self.build_phase_token = token;
+                self.build_phase_waiter = Some(cx.spawn(async move |panel, cx| {
+                    let result = waiter.await;
+                    if let Err(error) = panel.update(cx, |panel, cx| {
+                        if let Some(token) = token {
+                            if panel.build_phase_token != Some(token) {
+                                return;
+                            }
+                            panel.build_phase_token = None;
+                        }
+                        if result.is_ok() {
+                            panel.build_phase_notice = Some(
+                                "Selected Gradle project unlinked. Refresh provider data and review the saved selection before reimporting."
+                                    .into(),
+                            );
+                        } else {
+                            panel.show_build_phase_error(cx);
+                        }
+                        panel.rebuild(cx);
+                    }) {
+                        log::debug!("Groovy panel closed after unlink phase: {error:#}");
+                    }
+                }));
+            }
+            Err(_) => self.show_build_phase_error(cx),
+        }
+        cx.notify();
     }
 
     fn graph_query_is_pending(&self, cx: &App) -> bool {
@@ -2487,6 +7070,14 @@ impl DependenciesPanel {
         if !self.host.can_activate() {
             return;
         }
+        if let Some(target) = self
+            .host
+            .selected()
+            .and_then(|id| self.configuration_selections.get(id).cloned())
+        {
+            self.run_configuration(target, window, cx);
+            return;
+        }
         let Some(navigation) = self.host.selected().and_then(|id| self.navigation.get(id)) else {
             return;
         };
@@ -2541,24 +7132,20 @@ impl DependenciesPanel {
             .worktree_for_id(path.worktree_id, cx)
             .and_then(|worktree| {
                 let worktree = worktree.read(cx);
-                if kind == DependencyNavigationKind::Directory
-                    && source_directory_status(worktree, &path, true, current)
-                        != SourceDirectoryStatus::Available
-                {
-                    return None;
+                match kind {
+                    DependencyNavigationKind::File | DependencyNavigationKind::MavenProfilePom => {
+                        visible_build_file(worktree, &path)
+                    }
+                    DependencyNavigationKind::Directory
+                        if source_directory_status(worktree, &path, true, current)
+                            == SourceDirectoryStatus::Available =>
+                    {
+                        worktree
+                            .entry_for_path(path.path.as_ref())
+                            .map(|entry| entry.id)
+                    }
+                    DependencyNavigationKind::Directory => None,
                 }
-                worktree
-                    .entry_for_path(path.path.as_ref())
-                    .filter(|entry| {
-                        !entry.is_private
-                            && !entry.is_external
-                            && !entry.is_fifo
-                            && match kind {
-                                DependencyNavigationKind::File => entry.is_file(),
-                                DependencyNavigationKind::Directory => entry.is_dir(),
-                            }
-                    })
-                    .map(|entry| entry.id)
             });
         let Some(entry_id) = entry_id.filter(|_| current) else {
             self.rebuild(cx);
@@ -2570,12 +7157,13 @@ impl DependenciesPanel {
             });
             return;
         }
-        if let Some(workspace) = self.workspace.upgrade() {
-            workspace
-                .update(cx, |workspace, cx| {
-                    workspace.open_path(path, None, true, window, cx)
-                })
-                .detach_and_log_err(cx);
+        if let Some(open) = self
+            .with_workspace_window(window, cx, |workspace, window, cx| {
+                workspace.open_path(path, None, true, window, cx)
+            })
+            .log_err()
+        {
+            open.detach_and_log_err(cx);
         }
     }
 }
@@ -2617,6 +7205,146 @@ fn gradle_option_node(
     }
 }
 
+/// IntelliJ-style tool-window row icons for the Gradle and Maven views. The
+/// Dependencies view keeps its text-only presentation, so the pass is a no-op
+/// there.
+fn apply_tool_window_icons(roots: &mut [LanguageToolNode], view: BuildToolView) {
+    if view == BuildToolView::Dependencies {
+        return;
+    }
+    for root in roots {
+        assign_tool_window_row_icon(root, view);
+    }
+}
+
+fn assign_tool_window_row_icon(node: &mut LanguageToolNode, view: BuildToolView) {
+    if node.icon.is_none() {
+        node.icon = tool_window_row_icon(&node.id.0, view);
+    }
+    for child in &mut node.children {
+        assign_tool_window_row_icon(child, view);
+    }
+}
+
+fn tool_window_row_icon(id: &str, view: BuildToolView) -> Option<ui::IconName> {
+    use ui::IconName as Icon;
+
+    const CHILD_SUFFIXES: [&str; 16] = [
+        ":project:",
+        ":maven-artifact:",
+        ":library:",
+        ":unnamed-libraries",
+        ":libraries",
+        ":gradle-tasks",
+        ":gradle-task:",
+        ":gradle-option:",
+        ":gradle-source-sets",
+        ":gradle-source-set:",
+        ":gradle-source-root:",
+        ":gradle-saved-configurations",
+        ":maven-source-roots",
+        ":maven-source-root:",
+        ":group:",
+        ":maven:",
+    ];
+
+    if id.starts_with("graph:") {
+        // Component, edge, node and descriptor fact rows are dependencies;
+        // graph roots and component/edge groupings are folders.
+        return Some(
+            if id.contains(":gradle-component")
+                || id.contains(":gradle-edge")
+                || id.contains(":maven-node")
+                || id.contains(":maven-edge")
+                || id.contains(":maven-descriptor")
+            {
+                Icon::Box
+            } else {
+                Icon::Folder
+            },
+        );
+    }
+    if id.starts_with("review:") {
+        return if id.starts_with("review:group:") {
+            Some(Icon::Folder)
+        } else {
+            None
+        };
+    }
+    if id == "groovy-ordered-operations"
+        || id == "groovy-saved-configurations"
+        || id == "groovy-selection-review"
+    {
+        return Some(Icon::Folder);
+    }
+    if id.starts_with("groovy-ordered-operation:")
+        || id.starts_with("groovy-configuration:")
+        || id.starts_with("gradle-configuration:")
+    {
+        return Some(Icon::PlayOutlined);
+    }
+    if id.starts_with("jdtls-gradle-module-group:") {
+        return Some(Icon::Folder);
+    }
+    if id.starts_with("kotlin:") {
+        return if id.contains(":artifact:") {
+            Some(Icon::Box)
+        } else if id.contains(":module:") {
+            Some(Icon::ArrowRight)
+        } else {
+            None
+        };
+    }
+    let is_module_root =
+        id.starts_with("jdtls:") && !CHILD_SUFFIXES.iter().any(|suffix| id.contains(suffix));
+    if !is_module_root {
+        // Group and directory rows.
+        if id.ends_with(":gradle-tasks")
+            || id.ends_with(":gradle-source-sets")
+            || id.ends_with(":libraries")
+            || id.ends_with(":gradle-saved-configurations")
+            || id.ends_with(":maven-source-roots")
+            || id.contains(":gradle-source-set:")
+            || id.contains(":gradle-source-root:")
+            || id.contains(":maven-source-root:")
+            || id.contains(":group:")
+            || id.contains(":maven:lifecycles")
+            || id.contains(":maven:plugins")
+            || id.contains(":maven:profiles")
+            || id.contains(":maven:reactor")
+            || id.contains(":maven:lifecycle:")
+            || id.contains(":maven:plugin:")
+        {
+            return Some(Icon::Folder);
+        }
+        // Runnable rows: Gradle tasks use the task glyph; Maven phases and
+        // plugin goals use the run glyph.
+        if id.contains(":gradle-task:") {
+            return Some(Icon::ListTodo);
+        }
+        if id.contains(":maven:phase:") || id.contains(":maven:goal:") {
+            return Some(Icon::PlayOutlined);
+        }
+        // Artifact rows.
+        if id.contains(":maven-artifact:")
+            || id.contains(":library:")
+            || id.ends_with(":unnamed-libraries")
+        {
+            return Some(Icon::Box);
+        }
+        // Module-dependency and reactor links.
+        if id.contains(":project:") || id.contains(":maven:module:") {
+            return Some(Icon::ArrowRight);
+        }
+        return None;
+    }
+    match view {
+        BuildToolView::Gradle => Some(Icon::Gradle),
+        BuildToolView::Maven => Some(Icon::Maven),
+        BuildToolView::Dependencies => None,
+    }
+}
+
 fn project_rows_for_view(
     snapshot: &JdtlsProjectSnapshot,
     view: BuildToolView,
@@ -2628,9 +7356,25 @@ fn project_rows_for_view(
     let mut roots = Vec::new();
     let mut navigation = HashMap::new();
     let mut module_groups = HashMap::new();
+    let mut gradle_path_counts = HashMap::new();
+    if view == BuildToolView::Gradle {
+        for gradle in snapshot
+            .projects
+            .iter()
+            .filter_map(|module| module.gradle.as_ref())
+        {
+            *gradle_path_counts
+                .entry(gradle.project_path.as_str())
+                .or_insert(0) += 1;
+        }
+    }
     for module in &snapshot.projects {
-        if (view == BuildToolView::Gradle && module.gradle.is_none())
-            || (view == BuildToolView::Maven && module.maven.is_none())
+        let gradle_module =
+            module.gradle.is_some() || module.imported_build_kind == JdtlsImportedBuildKind::Gradle;
+        let maven_module =
+            module.maven.is_some() || module.imported_build_kind == JdtlsImportedBuildKind::Maven;
+        if (view == BuildToolView::Gradle && !gradle_module)
+            || (view == BuildToolView::Maven && !maven_module)
         {
             continue;
         }
@@ -2780,23 +7524,24 @@ fn project_rows_for_view(
         if let Some(gradle) = &module.gradle
             && view != BuildToolView::Maven
         {
+            children.insert(0, gradle_configurations_node(&module_id, gradle));
             children.push(LanguageToolNode {
                 id: LanguageToolNodeId(format!("{}:gradle-tasks", module_id.0)),
-                label: "Gradle tasks".to_string(),
-                secondary_label: Some(
-                    "Discovered tasks and declared options; execution pending".to_string(),
-                ),
+                label: "Tasks".to_string(),
+                secondary_label: Some("Discovered tasks and declared options".to_string()),
                 accessibility_label:
-                    "Gradle provider tasks; declared options where available; task execution unavailable"
-                        .to_string(),
-                icon: None,
+                    "Gradle provider tasks; declared options where available".to_string(),
+                icon: Some(IconName::ListTodo),
                 children: gradle
                     .tasks
                     .iter()
                     .map(|task| LanguageToolNode {
                         id: gradle_task_node_id(&module_id,gradle,&task.path),
                         label: task.path.clone(),
-                        secondary_label: task.group.clone(),
+                        secondary_label: Some(match &task.group {
+                            Some(group) => format!("{group}; execution unavailable"),
+                            None => "execution unavailable".to_string(),
+                        }),
                         accessibility_label: format!(
                             "Gradle task {}; group {}; {}; option declarations {}; accepted values unknown; execution unavailable",
                             task.path,
@@ -2907,7 +7652,6 @@ fn project_rows_for_view(
                 enabled: false,
                 activation_label: None,
             });
-            children.push(gradle_configurations_node(&module_id, gradle));
         }
         if view == BuildToolView::Maven
             && let Some(maven) = &module.maven
@@ -2916,6 +7660,7 @@ fn project_rows_for_view(
                 &module_id,
                 maven,
                 preferences.show_basic_maven_phases,
+                &mut navigation,
             ));
             children.push(LanguageToolNode {
                 id: LanguageToolNodeId(format!("{}:maven-source-roots", module_id.0)),
@@ -2960,66 +7705,56 @@ fn project_rows_for_view(
                 &module_id,
                 gradle.dependency_graph.as_deref(),
                 preferences.graph_fact_filter,
+                preferences.graph_fact_presentation,
             ));
         }
         if view != BuildToolView::Gradle
             && let Some(maven) = &module.maven
         {
-            children.push(maven_graph_node_filtered(
-                &module_id,
-                maven.dependency_graph.as_deref(),
-                preferences.graph_fact_filter,
-                preferences.maven_graph_scope,
-            ));
+            children.insert(
+                0,
+                maven_dependencies_node(
+                    &module_id,
+                    maven.dependency_graph.as_deref(),
+                    preferences.graph_fact_filter,
+                    preferences.maven_graph_scope,
+                    preferences.graph_fact_presentation,
+                ),
+            );
         }
-        if view == BuildToolView::Gradle {
-            children.push(LanguageToolNode {
-                id: LanguageToolNodeId(format!("{}:gradle-saved-configurations", module_id.0)),
-                label: "Saved configurations".into(),
-                secondary_label: Some("Not available in this view; use Tasks for configured commands".into()),
-                accessibility_label: "Saved configurations; not available in this view; use Tasks for configured commands".into(),
-                icon: None,
-                children: Vec::new(),
-                enabled: false,
-                activation_label: None,
-            });
-        }
-        if view == BuildToolView::Gradle && preferences.group_gradle_tasks {
-            if let Some(tasks) = children
+        if view == BuildToolView::Gradle
+            && preferences.group_gradle_tasks
+            && let Some(gradle) = &module.gradle
+            && let Some(tasks) = children
                 .iter_mut()
                 .find(|node| node.id.0.ends_with(":gradle-tasks"))
-            {
-                let mut groups = BTreeMap::<Option<String>, Vec<LanguageToolNode>>::new();
-                for task in std::mem::take(&mut tasks.children) {
-                    groups
-                        .entry(task.secondary_label.clone())
-                        .or_default()
-                        .push(task);
-                }
-                tasks.children = groups
-                    .into_iter()
-                    .map(|(group, children)| {
-                        let identity = group
-                            .as_ref()
-                            .map(|group| format!("some:{}:{group}", group.len()))
-                            .unwrap_or_else(|| "none".into());
-                        let label = group.unwrap_or_else(|| "Ungrouped".into());
-                        LanguageToolNode {
-                            id: LanguageToolNodeId(format!("{}:group:{identity}", tasks.id.0)),
-                            accessibility_label: format!(
-                                "Gradle task group {label}; {} tasks; execution unavailable",
-                                children.len()
-                            ),
-                            label,
-                            secondary_label: None,
-                            icon: None,
-                            children,
-                            enabled: false,
-                            activation_label: None,
-                        }
-                    })
-                    .collect();
+        {
+            let mut groups = BTreeMap::<Option<&str>, Vec<LanguageToolNode>>::new();
+            for (task, row) in gradle.tasks.iter().zip(std::mem::take(&mut tasks.children)) {
+                groups.entry(task.group.as_deref()).or_default().push(row);
             }
+            tasks.children = groups
+                .into_iter()
+                .map(|(group, children)| {
+                    let identity = group
+                        .map(|group| format!("some:{}:{group}", group.len()))
+                        .unwrap_or_else(|| "none".into());
+                    let label = group.unwrap_or("Ungrouped").to_string();
+                    LanguageToolNode {
+                        id: LanguageToolNodeId(format!("{}:group:{identity}", tasks.id.0)),
+                        accessibility_label: format!(
+                            "Gradle task group {label}; {} tasks",
+                            children.len()
+                        ),
+                        label,
+                        secondary_label: None,
+                        icon: None,
+                        children,
+                        enabled: false,
+                        activation_label: None,
+                    }
+                })
+                .collect();
         }
         navigation.insert(
             module_id.clone(),
@@ -3097,6 +7832,33 @@ fn project_rows_for_view(
             Some(major) => format!("; JDTLS launch Java {major}"),
             None => "; JDTLS launch Java unknown".into(),
         };
+        let (gradle_label, gradle_context) = if let Some(gradle) = &module.gradle
+            && view == BuildToolView::Gradle
+        {
+            let project_path = gradle.project_path.as_str();
+            let build_path = gradle.build_root.path.as_unix_str();
+            let build_name = if build_path.is_empty() {
+                "Project root"
+            } else {
+                build_path
+            };
+            let label = if project_path == ":" {
+                build_name.to_owned()
+            } else if gradle_path_counts
+                .get(project_path)
+                .is_some_and(|count| *count > 1)
+            {
+                format!("{project_path} · {build_name}")
+            } else {
+                project_path.to_owned()
+            };
+            (
+                Some(label),
+                format!("; Gradle project path {project_path}; containing build {build_name}"),
+            )
+        } else {
+            (None, String::new())
+        };
         roots.push(LanguageToolNode {
             id: module_id,
             label: match view {
@@ -3105,25 +7867,141 @@ fn project_rows_for_view(
                     let name = if preferences.show_maven_version { format!("{name}:{}", maven.version) } else { name };
                     if preferences.show_maven_artifact_id { format!("{name} ({module_name})") } else { name }
                 }).unwrap_or_else(|| module_name.clone()),
-                BuildToolView::Gradle => module.gradle.as_ref().map(|gradle| format!("{} ({})", gradle.project_path, if gradle.build_root.path.is_empty() { "Project root" } else { gradle.build_root.path.as_unix_str() })).unwrap_or_else(|| module_name.clone()),
+                BuildToolView::Gradle => gradle_label.unwrap_or_else(|| module_name.clone()),
                 BuildToolView::Dependencies => module_name.clone(),
             },
             secondary_label: Some(format!(
-                "JDTLS module; {membership}{source_level}{target_level}{project_vm}{launch_java}; build JDK and test runtime unknown"
+                "JDTLS module; {membership}{source_level}{target_level}{project_vm}{launch_java}; build JDK and test runtime unknown{gradle_context}"
             )),
-            icon: None,
+            icon: match (gradle_module, maven_module) {
+                (true, false) => Some(IconName::Gradle),
+                (false, true) => Some(IconName::Maven),
+                _ => Some(IconName::Folder),
+            },
             accessibility_label: format!(
-                "JDTLS module {module_name}; {membership}{source_level}{target_level}{project_vm}{launch_java}; build JDK and test runtime unknown"
+                "JDTLS module {module_name}; {membership}{source_level}{target_level}{project_vm}{launch_java}; build JDK and test runtime unknown{gradle_context}"
             ),
             children,
             enabled: true,
             activation_label: Some("Open module manifest".to_string()),
         });
     }
+    if view != BuildToolView::Dependencies {
+        roots = nest_build_module_rows(snapshot, view, roots);
+    }
     if preferences.group_modules(view) {
         roots = group_module_rows(roots, module_groups);
     }
     (roots, navigation)
+}
+
+fn nest_build_module_rows(
+    snapshot: &JdtlsProjectSnapshot,
+    view: BuildToolView,
+    roots: Vec<LanguageToolNode>,
+) -> Vec<LanguageToolNode> {
+    let identities = snapshot
+        .projects
+        .iter()
+        .map(|module| {
+            (
+                &module.module_root,
+                jdtls_module_node_id(snapshot, &module.module_root, view),
+            )
+        })
+        .collect::<HashMap<_, _>>();
+    let gradle_projects = snapshot
+        .projects
+        .iter()
+        .filter_map(|module| {
+            let gradle = module.gradle.as_ref()?;
+            Some((
+                (&gradle.build_root, gradle.project_path.as_str()),
+                &module.module_root,
+            ))
+        })
+        .collect::<HashMap<_, _>>();
+    let visible: HashSet<_> = roots.iter().map(|row| row.id.clone()).collect();
+    let mut parents = HashMap::<LanguageToolNodeId, Option<LanguageToolNodeId>>::new();
+    let mut admit = |child: &ProjectPath, parent: &ProjectPath| {
+        let (Some(child), Some(parent)) = (identities.get(child), identities.get(parent)) else {
+            return;
+        };
+        if child != parent && visible.contains(child) && visible.contains(parent) {
+            parents
+                .entry(child.clone())
+                .and_modify(|previous| {
+                    if previous.as_ref() != Some(parent) {
+                        *previous = None;
+                    }
+                })
+                .or_insert_with(|| Some(parent.clone()));
+        }
+    };
+    for module in &snapshot.projects {
+        if view != BuildToolView::Gradle
+            && let Some(maven) = &module.maven
+        {
+            for child in &maven.modules {
+                admit(child, &module.module_root);
+            }
+        }
+        if view != BuildToolView::Maven
+            && let Some(gradle) = &module.gradle
+            && let Some((parent, _)) = gradle.project_path.rsplit_once(':')
+            && let Some(parent) = gradle_projects.get(&(
+                &gradle.build_root,
+                if parent.is_empty() { ":" } else { parent },
+            ))
+        {
+            admit(&module.module_root, parent);
+        }
+    }
+
+    let mut children = HashMap::<_, Vec<_>>::new();
+    let mut root_ids = Vec::new();
+    for row in &roots {
+        let mut ancestor = &row.id;
+        let mut depth = 0;
+        let mut cyclic_or_deep = false;
+        while let Some(Some(parent)) = parents.get(ancestor) {
+            depth += 1;
+            if parent == &row.id || depth >= MAX_DEPENDENCY_TREE_DEPTH {
+                cyclic_or_deep = true;
+                break;
+            }
+            ancestor = parent;
+        }
+        if !cyclic_or_deep && let Some(Some(parent)) = parents.get(&row.id) {
+            children
+                .entry(parent.clone())
+                .or_default()
+                .push(row.id.clone());
+        } else {
+            root_ids.push(row.id.clone());
+        }
+    }
+
+    fn attach(
+        id: &LanguageToolNodeId,
+        rows: &mut HashMap<LanguageToolNodeId, LanguageToolNode>,
+        children: &HashMap<LanguageToolNodeId, Vec<LanguageToolNodeId>>,
+    ) -> Option<LanguageToolNode> {
+        let mut row = rows.remove(id)?;
+        if let Some(modules) = children.get(id) {
+            row.children.splice(
+                0..0,
+                modules.iter().filter_map(|id| attach(id, rows, children)),
+            );
+        }
+        Some(row)
+    }
+
+    let mut rows = roots.into_iter().map(|row| (row.id.clone(), row)).collect();
+    root_ids
+        .iter()
+        .filter_map(|id| attach(id, &mut rows, &children))
+        .collect()
 }
 
 struct ModuleGroup {
@@ -3222,9 +8100,13 @@ fn retain_graph_search_matches(row: &mut LanguageToolNode, query: &str) -> bool 
     !row.children.is_empty()
 }
 
-fn search_project_graph_rows(rows: &mut [LanguageToolNode], query: &str) {
+fn search_project_graph_rows(rows: &mut [LanguageToolNode], query: &str) -> Option<bool> {
+    let mut any_match = None;
     for row in rows {
-        if row.id.0.starts_with("graph:") {
+        let row_match = if row.id.0.starts_with("graph:") {
+            if row.children.is_empty() {
+                continue;
+            }
             let matched = retain_graph_search_matches(row, query);
             let status = if matched {
                 "Matching admitted graph facts"
@@ -3237,10 +8119,26 @@ fn search_project_graph_rows(rows: &mut [LanguageToolNode], query: &str) {
             }
             row.accessibility_label.push_str("; ");
             row.accessibility_label.push_str(status);
+            Some(matched)
+        } else if row.id.0.starts_with("gradle-configuration:") {
+            let mut configuration_match = None;
+            row.children.retain_mut(|child| {
+                if !child.id.0.starts_with("graph:") {
+                    return true;
+                }
+                let matched = retain_graph_search_matches(child, query);
+                configuration_match = Some(configuration_match.unwrap_or(false) || matched);
+                matched
+            });
+            configuration_match
         } else {
-            search_project_graph_rows(&mut row.children, query);
+            search_project_graph_rows(&mut row.children, query)
+        };
+        if let Some(matched) = row_match {
+            any_match = Some(any_match.unwrap_or(false) || matched);
         }
     }
+    any_match
 }
 
 fn graph_search_expansion_ids(row: &LanguageToolNode, ids: &mut Vec<LanguageToolNodeId>) -> bool {
@@ -3260,6 +8158,9 @@ fn suppress_invalid_graph_search(rows: &mut [LanguageToolNode]) {
             row.children.clear();
             row.accessibility_label
                 .push_str("; Invalid graph search; clear it to inspect admitted facts");
+        } else if row.id.0.starts_with("gradle-configuration:") {
+            row.children
+                .retain(|child| !child.id.0.starts_with("graph:"));
         } else {
             suppress_invalid_graph_search(&mut row.children);
         }
@@ -3332,7 +8233,12 @@ fn gradle_graph_node(
     module: &LanguageToolNodeId,
     graph: Option<&project::jvm_project::GradleDependencyGraph>,
 ) -> LanguageToolNode {
-    gradle_graph_node_filtered(module, graph, GraphFactFilter::All)
+    gradle_graph_node_filtered(
+        module,
+        graph,
+        GraphFactFilter::All,
+        GraphFactPresentation::Tree,
+    )
 }
 
 #[cfg(test)]
@@ -3340,13 +8246,20 @@ fn maven_graph_node(
     module: &LanguageToolNodeId,
     graph: Option<&project::jvm_project::MavenDependencyGraph>,
 ) -> LanguageToolNode {
-    maven_graph_node_filtered(module, graph, GraphFactFilter::All, MavenGraphScope::All)
+    maven_graph_node_filtered(
+        module,
+        graph,
+        GraphFactFilter::All,
+        MavenGraphScope::All,
+        GraphFactPresentation::Tree,
+    )
 }
 
 fn gradle_graph_node_filtered(
     module: &LanguageToolNodeId,
     graph: Option<&project::jvm_project::GradleDependencyGraph>,
     filter: GraphFactFilter,
+    presentation: GraphFactPresentation,
 ) -> LanguageToolNode {
     use project::jvm_project::GradleDependencySelector;
     let id = graph_fact_id(module, "gradle", &[]);
@@ -3423,32 +8336,46 @@ fn gradle_graph_node_filtered(
                 edge.failure_category.as_deref().unwrap_or("Resolved metadata; artifact readiness unknown")), Vec::new(),
         )
     }).collect();
+    let (children, presentation_text) = match presentation {
+        GraphFactPresentation::Tree => (
+            vec![
+                graph_fact_row(
+                    graph_fact_id(module, "gradle-components", &[&resolution.configuration]),
+                    "Components".into(),
+                    "Selected provider components; root and selection causes retained".into(),
+                    components,
+                ),
+                graph_fact_row(
+                    graph_fact_id(module, "gradle-edges", &[&resolution.configuration]),
+                    "Dependency edges".into(),
+                    "Provider edges; cycles and diamonds retained without recursive expansion"
+                        .into(),
+                    edges,
+                ),
+            ],
+            "tree groups",
+        ),
+        // The flat presentation reports the identical retained fact rows in
+        // one list; only the group wrappers disappear.
+        GraphFactPresentation::Flat => (
+            components.into_iter().chain(edges).collect(),
+            "flat list; the same facts as the tree groups",
+        ),
+    };
     graph_fact_row(
         id,
         format!("Gradle dependency graph: {}", resolution.configuration),
         format!(
-            "{} components; {} edges; graph facts filter {}; {} retained edges; structural coverage {}; resolution complete {}; source origins and artifacts unavailable",
+            "{} components; {} edges; graph facts filter {}; facts presentation {}; {} retained edges; structural coverage {}; resolution complete {}; source origins and artifacts unavailable",
             resolution.components.len(),
             resolution.edges.len(),
             filter.label(),
+            presentation_text,
             retained_edges.len(),
             resolution.structural_coverage_known,
             resolution.resolution_complete
         ),
-        vec![
-            graph_fact_row(
-                graph_fact_id(module, "gradle-components", &[&resolution.configuration]),
-                "Components".into(),
-                "Selected provider components; root and selection causes retained".into(),
-                components,
-            ),
-            graph_fact_row(
-                graph_fact_id(module, "gradle-edges", &[&resolution.configuration]),
-                "Dependency edges".into(),
-                "Provider edges; cycles and diamonds retained without recursive expansion".into(),
-                edges,
-            ),
-        ],
+        children,
     )
 }
 
@@ -3457,6 +8384,7 @@ fn maven_graph_node_filtered(
     graph: Option<&project::jvm_project::MavenDependencyGraph>,
     filter: GraphFactFilter,
     scope: MavenGraphScope,
+    presentation: GraphFactPresentation,
 ) -> LanguageToolNode {
     let id = graph_fact_id(module, "maven", &[]);
     let Some(graph) = graph else {
@@ -3579,15 +8507,51 @@ fn maven_graph_node_filtered(
             )
         })
         .collect();
+    let (children, presentation_text) = match presentation {
+        GraphFactPresentation::Tree => (
+            vec![
+                graph_fact_row(
+                    graph_fact_id(module, "maven-nodes", &[]),
+                    "Occurrences".into(),
+                    "Distinct dependency occurrences; coordinate duplicates remain separate".into(),
+                    occurrences,
+                ),
+                graph_fact_row(
+                    graph_fact_id(module, "maven-edges", &[]),
+                    "Dependency edges".into(),
+                    "Requested and selected occurrences, scopes and mediation retained".into(),
+                    edges,
+                ),
+                graph_fact_row(
+                    graph_fact_id(module, "maven-descriptors", &[]),
+                    "Unavailable descriptors".into(),
+                    "Provider collection gaps; repair cache/build settings and recollect".into(),
+                    descriptors,
+                ),
+            ],
+            "tree groups",
+        ),
+        // The flat presentation reports the identical retained fact rows in
+        // one list; only the group wrappers disappear.
+        GraphFactPresentation::Flat => (
+            occurrences
+                .into_iter()
+                .chain(edges)
+                .chain(descriptors)
+                .collect(),
+            "flat list; the same facts as the tree groups",
+        ),
+    };
     graph_fact_row(
         id,
         "Maven dependency graph".into(),
         format!(
-            "{} occurrences; {} edges; graph facts filter {}; Maven scope {}; {} retained edges; structural coverage {}; collection complete {}; {} cycle reports; exact cycle occurrences {}; source origins and artifacts unavailable; {}",
+            "{} occurrences; {} edges; graph facts filter {}; Maven scope {}; facts presentation {}; {} retained edges; structural coverage {}; collection complete {}; {} cycle reports; exact cycle occurrences {}; source origins and artifacts unavailable; {}",
             graph.nodes.len(),
             graph.edges.len(),
             filter.label(),
             scope.label(),
+            presentation_text,
             retained_edges.len(),
             graph.structural_coverage_known,
             graph.collection_complete,
@@ -3602,27 +8566,421 @@ fn maven_graph_node_filtered(
                 .as_deref()
                 .unwrap_or("No collection problem reported")
         ),
-        vec![
-            graph_fact_row(
-                graph_fact_id(module, "maven-nodes", &[]),
-                "Occurrences".into(),
-                "Distinct dependency occurrences; coordinate duplicates remain separate".into(),
-                occurrences,
-            ),
-            graph_fact_row(
-                graph_fact_id(module, "maven-edges", &[]),
-                "Dependency edges".into(),
-                "Requested and selected occurrences, scopes and mediation retained".into(),
-                edges,
-            ),
-            graph_fact_row(
-                graph_fact_id(module, "maven-descriptors", &[]),
-                "Unavailable descriptors".into(),
-                "Provider collection gaps; repair cache/build settings and recollect".into(),
-                descriptors,
-            ),
-        ],
+        children,
     )
+}
+
+fn maven_dependencies_node(
+    module: &LanguageToolNodeId,
+    graph: Option<&project::jvm_project::MavenDependencyGraph>,
+    filter: GraphFactFilter,
+    scope: MavenGraphScope,
+    presentation: GraphFactPresentation,
+) -> LanguageToolNode {
+    let mut facts = maven_graph_node_filtered(module, graph, filter, scope, presentation);
+    let Some(graph) = graph.filter(|graph| {
+        graph.occurrences_known
+            && filter == GraphFactFilter::All
+            && presentation == GraphFactPresentation::Tree
+    }) else {
+        facts.icon = Some(IconName::ListTree);
+        return facts;
+    };
+    let mut children = maven_dependency_path_rows(module, graph, scope);
+    if graph.cycle_count > 0 && scope == MavenGraphScope::All {
+        let components: HashMap<_, _> = graph
+            .components
+            .iter()
+            .map(|component| (component.id.as_str(), component))
+            .collect();
+        let cycles = graph
+            .cycles
+            .iter()
+            .enumerate()
+            .map(|(index, cycle)| {
+                let route = cycle
+                    .cyclic
+                    .iter()
+                    .map(|dependency| {
+                        components
+                            .get(dependency.component.as_str())
+                            .map(|component| maven_dependency_coordinate(component))
+                            .unwrap_or_else(|| "Unavailable dependency".into())
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" → ");
+                graph_fact_row(
+                    graph_fact_id(module, "maven-cycle", &[&index.to_string()]),
+                    route,
+                    "Maven provider-reported dependency cycle".into(),
+                    Vec::new(),
+                )
+            })
+            .collect();
+        let mut cycle_group = graph_fact_row(
+            graph_fact_id(module, "maven-cycles", &[]),
+            format!("Dependency cycles ({})", graph.cycle_count),
+            if graph.cycle_occurrences_known {
+                "Provider-reported cycle paths"
+            } else {
+                "The provider reported cycles without exact occurrence paths"
+            }
+            .into(),
+            cycles,
+        );
+        cycle_group.icon = Some(IconName::Warning);
+        children.push(cycle_group);
+    }
+    children.push(facts);
+    LanguageToolNode {
+        id: graph_fact_id(module, "maven-dependencies", &[]),
+        label: "Dependencies".into(),
+        accessibility_label: format!(
+            "Maven dependencies; scope {}; {}",
+            scope.label(),
+            if graph.collection_complete {
+                "admitted occurrences"
+            } else {
+                "partial dependency occurrences"
+            }
+        ),
+        secondary_label: None,
+        icon: Some(IconName::ListTree),
+        children,
+        enabled: false,
+        activation_label: None,
+    }
+}
+
+const MAX_DEPENDENCY_TREE_ROWS: usize = 2_048;
+const MAX_DEPENDENCY_TREE_DEPTH: usize = 32;
+
+fn dependency_path_row(
+    prefix: &LanguageToolNodeId,
+    path: &[usize],
+    label: String,
+    detail: String,
+    children: Vec<LanguageToolNode>,
+) -> LanguageToolNode {
+    let path = path
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(".");
+    LanguageToolNode {
+        id: LanguageToolNodeId(format!("{}:{path}", prefix.0)),
+        accessibility_label: format!("{label}; {detail}"),
+        label,
+        secondary_label: Some(detail),
+        icon: Some(IconName::Box),
+        children,
+        enabled: false,
+        activation_label: None,
+    }
+}
+
+fn dependency_path_matches(
+    selected: &LanguageToolNodeId,
+    module: &LanguageToolNodeId,
+    kind: &str,
+    parts: &[&str],
+) -> bool {
+    selected
+        .0
+        .strip_prefix(&graph_fact_id(module, kind, parts).0)
+        .is_some_and(|suffix| suffix.starts_with(':'))
+}
+
+fn bounded_dependency_paths<'a, Edge: 'a>(
+    root: (&'a str, LanguageToolNodeId),
+    edges: impl IntoIterator<Item = &'a Edge>,
+    source: impl Fn(&'a Edge) -> &'a str,
+    mut row: impl FnMut(
+        &'a Edge,
+        Option<&'a str>,
+        &[usize],
+        bool,
+        bool,
+        Vec<LanguageToolNode>,
+    ) -> LanguageToolNode,
+    target: impl Fn(&'a Edge) -> Option<&'a str>,
+) -> Vec<LanguageToolNode> {
+    struct Tree<'a, Edge, Target, Row> {
+        outgoing: HashMap<&'a str, Vec<&'a Edge>>,
+        ancestors: HashSet<&'a str>,
+        path: Vec<usize>,
+        remaining: usize,
+        target: Target,
+        row: Row,
+    }
+
+    impl<'a, Edge, Target, Row> Tree<'a, Edge, Target, Row>
+    where
+        Target: Fn(&'a Edge) -> Option<&'a str>,
+        Row: FnMut(
+            &'a Edge,
+            Option<&'a str>,
+            &[usize],
+            bool,
+            bool,
+            Vec<LanguageToolNode>,
+        ) -> LanguageToolNode,
+    {
+        fn children(&mut self, source: &'a str) -> Vec<LanguageToolNode> {
+            let count = self.outgoing.get(source).map_or(0, Vec::len);
+            let mut children = Vec::new();
+            for index in 0..count {
+                if self.remaining == 0 {
+                    break;
+                }
+                let Some(&edge) = self.outgoing.get(source).and_then(|edges| edges.get(index))
+                else {
+                    break;
+                };
+                self.remaining -= 1;
+                self.path.push(index);
+                let target = (self.target)(edge);
+                let cycle = target.is_some_and(|node| self.ancestors.contains(node));
+                let depth_limit = self.path.len() == MAX_DEPENDENCY_TREE_DEPTH;
+                let descendants = match target {
+                    Some(node) if !cycle && !depth_limit => {
+                        self.ancestors.insert(node);
+                        let children = self.children(node);
+                        self.ancestors.remove(node);
+                        children
+                    }
+                    _ => Vec::new(),
+                };
+                let truncated = target.is_some_and(|node| {
+                    !cycle
+                        && self
+                            .outgoing
+                            .get(node)
+                            .is_some_and(|edges| edges.len() > descendants.len())
+                });
+                children.push((self.row)(
+                    edge,
+                    target,
+                    &self.path,
+                    cycle,
+                    truncated,
+                    descendants,
+                ));
+                self.path.pop();
+            }
+            children
+        }
+    }
+
+    let mut outgoing = HashMap::<_, Vec<_>>::new();
+    for edge in edges {
+        outgoing.entry(source(edge)).or_default().push(edge);
+    }
+    let (root, limit_row) = root;
+    let root_count = outgoing.get(root).map_or(0, Vec::len);
+    let mut tree = Tree {
+        outgoing,
+        ancestors: HashSet::from([root]),
+        path: Vec::new(),
+        remaining: MAX_DEPENDENCY_TREE_ROWS,
+        target,
+        row: &mut row,
+    };
+    let mut children = tree.children(root);
+    if children.len() < root_count {
+        children.push(graph_fact_row(
+            limit_row,
+            "More dependency paths".into(),
+            "Tree display limit reached; the admitted graph is available in the diagram and analyzer".into(),
+            Vec::new(),
+        ));
+    }
+    children
+}
+
+fn gradle_dependency_path_rows(
+    module: &LanguageToolNodeId,
+    resolution: &project::jvm_project::GradleResolutionGraph,
+) -> Vec<LanguageToolNode> {
+    let components = resolution
+        .components
+        .iter()
+        .map(|component| (component.id.as_str(), component))
+        .collect::<HashMap<_, _>>();
+    let mut occurrences = HashMap::<_, usize>::new();
+    for edge in &resolution.edges {
+        if let Some(node) = edge.selected.as_deref() {
+            *occurrences.entry(node).or_default() += 1;
+        }
+    }
+    let mut edges = resolution.edges.iter().collect::<Vec<_>>();
+    edges.sort_by_cached_key(|&edge| {
+        (
+            &edge.from,
+            format!("{:?}", edge.requested),
+            &edge.selected,
+            &edge.selected_variant,
+            edge.constraint,
+        )
+    });
+    bounded_dependency_paths(
+        (
+            &resolution.root_component,
+            graph_fact_id(module, "gradle-path-limit", &[&resolution.configuration]),
+        ),
+        edges,
+        |edge| edge.from.as_str(),
+        |edge, target, path, cycle, truncated, children| {
+            use project::jvm_project::GradleDependencySelector;
+            let requested = match &edge.requested {
+                GradleDependencySelector::Module {
+                    group,
+                    module,
+                    version,
+                    ..
+                } => format!("{group}:{module}:{version}"),
+                GradleDependencySelector::Project {
+                    build_path,
+                    project_path,
+                } => format!("Project {build_path}{project_path}"),
+            };
+            let selected = target.and_then(|node| components.get(node));
+            let conflict = selected.is_some_and(|node| node.conflict_resolution);
+            let repeated =
+                target.is_some_and(|node| occurrences.get(node).is_some_and(|count| *count > 1));
+            let coordinate =
+                selected.map_or_else(|| requested.clone(), |node| gradle_component_label(node));
+            let prefix = graph_fact_id(
+                module,
+                "gradle-path",
+                &[&resolution.configuration, target.unwrap_or_default()],
+            );
+            dependency_path_row(
+                &prefix,
+                path,
+                dependency_path_label(coordinate, conflict, repeated, cycle, !edge.resolved),
+                format!(
+                    "Gradle dependency; requested {requested}; configuration {}; constraint {}; variant {};{}",
+                    resolution.configuration,
+                    edge.constraint,
+                    edge.selected_variant.as_deref().unwrap_or("unavailable"),
+                    if truncated {
+                        " further paths available in the diagram and analyzer"
+                    } else {
+                        ""
+                    }
+                ),
+                children,
+            )
+        },
+        |edge| edge.selected.as_deref(),
+    )
+}
+
+fn maven_dependency_path_rows(
+    module: &LanguageToolNodeId,
+    graph: &project::jvm_project::MavenDependencyGraph,
+    scope: MavenGraphScope,
+) -> Vec<LanguageToolNode> {
+    let components = graph
+        .components
+        .iter()
+        .map(|component| (component.id.as_str(), component))
+        .collect::<HashMap<_, _>>();
+    let mut occurrences = HashMap::<_, usize>::new();
+    for node in &graph.nodes {
+        *occurrences.entry(node.component.as_str()).or_default() += 1;
+    }
+    let mut edges = graph
+        .edges
+        .iter()
+        .filter(|edge| scope.matches(&edge.scope))
+        .collect::<Vec<_>>();
+    edges.sort_by_key(|&edge| (&edge.from_node, edge.position));
+    bounded_dependency_paths(
+        (
+            &graph.root_node,
+            graph_fact_id(module, "maven-path-limit", &[scope.label()]),
+        ),
+        edges,
+        |edge| edge.from_node.as_str(),
+        |edge, target, path, cycle, truncated, children| {
+            let component = components.get(edge.component.as_str());
+            let coordinate = component.map_or_else(
+                || "Unavailable dependency".to_string(),
+                |component| maven_dependency_coordinate(component),
+            );
+            let repeated = occurrences
+                .get(edge.component.as_str())
+                .is_some_and(|count| *count > 1);
+            let prefix = graph_fact_id(module, "maven-path", &[target.unwrap_or_default()]);
+            dependency_path_row(
+                &prefix,
+                path,
+                dependency_path_label(
+                    coordinate,
+                    edge.omitted,
+                    repeated,
+                    cycle,
+                    component.is_none(),
+                ),
+                format!(
+                    "Maven occurrence {}; scope {}; optional {}; selected occurrence {};{}",
+                    edge.target_node,
+                    edge.scope,
+                    edge.optional,
+                    edge.selected_node,
+                    if truncated {
+                        " further paths available in the diagram and analyzer"
+                    } else {
+                        ""
+                    }
+                ),
+                children,
+            )
+        },
+        |edge| Some(edge.target_node.as_str()),
+    )
+}
+
+fn maven_dependency_coordinate(
+    component: &project::jvm_project::MavenDependencyComponent,
+) -> String {
+    if component.extension == "jar" && component.classifier.is_empty() {
+        format!(
+            "{}:{}:{}",
+            component.group_id, component.artifact_id, component.version
+        )
+    } else {
+        format!(
+            "{}:{}:{}:{}:{}",
+            component.group_id,
+            component.artifact_id,
+            component.extension,
+            component.classifier,
+            component.version
+        )
+    }
+}
+
+fn dependency_path_label(
+    mut label: String,
+    conflict: bool,
+    repeated: bool,
+    cycle: bool,
+    unresolved: bool,
+) -> String {
+    for (visible, suffix) in [
+        (conflict, " · conflict"),
+        (repeated, " · repeated"),
+        (cycle, " · cycle"),
+        (unresolved, " · unresolved"),
+    ] {
+        if visible {
+            label.push_str(suffix);
+        }
+    }
+    label
 }
 
 fn gradle_configurations_node(
@@ -3639,7 +8997,7 @@ fn gradle_configurations_node(
             "{} declarations; {}",
             gradle.configurations.len(),
             if gradle.dependency_graph.is_some() {
-                "selected graph shown separately"
+                "collected configuration includes dependency paths"
             } else {
                 "resolved dependencies unavailable"
             }
@@ -3647,37 +9005,47 @@ fn gradle_configurations_node(
     };
     LanguageToolNode {
         id: LanguageToolNodeId(format!("{}:gradle-configurations", module_id.0)),
-        label: "Configurations".into(),
+        label: "Dependencies".into(),
         secondary_label: Some(coverage.clone()),
-        accessibility_label: format!("Configurations; {coverage}"),
-        icon: None,
+        accessibility_label: format!("Gradle dependencies; provider configurations; {coverage}"),
+        icon: Some(IconName::ListTree),
         children: gradle.configurations.iter().map(|configuration| {
             let configuration_id = gradle_configuration_node_id(module_id, &configuration.name);
             let roles = format!("{}; {}",
                 if configuration.resolvable { "Resolvable" } else { "Not resolvable" },
                 if configuration.consumable { "consumable" } else { "not consumable" }
             );
+            let resolution = gradle.dependency_graph.as_ref()
+                .map(|graph| &graph.resolution)
+                .filter(|resolution| resolution.configuration == configuration.name);
+            let resolved = if resolution.is_some() { "collected dependency paths" } else { "resolved dependencies unavailable" };
+            let declared_parents = configuration.extends_from.iter().map(|parent| LanguageToolNode {
+                id: LanguageToolNodeId(format!("gradle-configuration-parent:{}:{}:{}:{parent}", configuration_id.0.len(), configuration_id.0, parent.len())),
+                label: parent.clone(),
+                secondary_label: Some("Declared parent; resolved dependencies unavailable".into()),
+                accessibility_label: format!(
+                    "Configuration {} extends declared parent {parent}; resolved dependencies unavailable", configuration.name
+                ),
+                icon: None,
+                children: Vec::new(),
+                enabled: false,
+                activation_label: None,
+            });
+            let children = match resolution {
+                Some(resolution) => gradle_dependency_path_rows(module_id, resolution)
+                    .into_iter().chain(declared_parents).collect(),
+                None => declared_parents.collect(),
+            };
             LanguageToolNode {
                 label: configuration.name.clone(),
                 secondary_label: Some(roles.clone()),
                 accessibility_label: format!(
-                    "Gradle configuration {}; {roles}; {}; {} declared parents; resolved dependencies unavailable",
+                    "Gradle configuration {}; {roles}; {}; {} declared parents; {resolved}",
                     configuration.name, configuration.description.as_deref().unwrap_or("no description"),
                     configuration.extends_from.len()
                 ),
-                icon: None,
-                children: configuration.extends_from.iter().map(|parent| LanguageToolNode {
-                    id: LanguageToolNodeId(format!("gradle-configuration-parent:{}:{}:{}:{parent}", configuration_id.0.len(), configuration_id.0, parent.len())),
-                    label: parent.clone(),
-                    secondary_label: Some("Declared parent; resolved dependencies unavailable".into()),
-                    accessibility_label: format!(
-                        "Configuration {} extends declared parent {parent}; resolved dependencies unavailable", configuration.name
-                    ),
-                    icon: None,
-                    children: Vec::new(),
-                    enabled: false,
-                    activation_label: None,
-                }).collect(),
+                icon: Some(IconName::ListTree),
+                children,
                 id: configuration_id,
                 enabled: false,
                 activation_label: None,
@@ -3713,9 +9081,186 @@ fn ordered_operation_root_id() -> LanguageToolNodeId {
     LanguageToolNodeId("groovy-ordered-operations".into())
 }
 
+fn parse_operation_option_arguments(value: &str, example: &str) -> anyhow::Result<Vec<String>> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(Vec::new());
+    }
+    anyhow::ensure!(
+        value.len() <= 64 * 1024,
+        "Build options exceed the supported size"
+    );
+    let arguments: Vec<String> = serde_json::from_str(value)
+        .map_err(|_| anyhow::anyhow!("Enter build options as a JSON array like {example}"))?;
+    anyhow::ensure!(arguments.len() <= 32, "Configure at most 32 build options");
+    Ok(arguments)
+}
+
+fn parse_gradle_task_options(
+    value: &str,
+) -> anyhow::Result<Vec<project::jvm_project::GradleOperationOption>> {
+    let arguments = parse_operation_option_arguments(value, r#"["--option=value", "--no-flag"]"#)?;
+    arguments
+        .into_iter()
+        .map(|argument| {
+            let option = argument.strip_prefix("--").ok_or_else(|| {
+                anyhow::anyhow!("Start every Gradle task option with two hyphens")
+            })?;
+            let (name, value) = option
+                .split_once('=')
+                .map_or((option, None), |(name, value)| {
+                    (name, Some(value.to_owned()))
+                });
+            Ok(project::jvm_project::GradleOperationOption {
+                name: name.to_owned(),
+                value,
+            })
+        })
+        .collect()
+}
+
+fn parse_maven_operation_options(value: &str) -> anyhow::Result<MavenOperationOptions> {
+    let mut arguments = parse_operation_option_arguments(
+        value,
+        r#"["-Pprofile", "--non-recursive", "--threads=2"]"#,
+    )?
+    .into_iter();
+    let mut options = MavenOperationOptions::default();
+    while let Some(argument) = arguments.next() {
+        let argument = match argument.as_str() {
+            "-P" | "--activate-profiles" => format!(
+                "--activate-profiles={}",
+                arguments
+                    .next()
+                    .context("Supply a Maven profile list after the profile flag")?
+            ),
+            "-T" | "--threads" => format!(
+                "--threads={}",
+                arguments
+                    .next()
+                    .context("Supply a Maven thread count after the threads flag")?
+            ),
+            _ => argument,
+        };
+        match argument.as_str() {
+            "-DskipTests" => {
+                anyhow::ensure!(!options.skip_tests, "Configure skipping tests only once");
+                options.skip_tests = true;
+            }
+            "-N" | "--non-recursive" => {
+                anyhow::ensure!(
+                    !options.non_recursive,
+                    "Configure non-recursive execution only once"
+                );
+                options.non_recursive = true;
+            }
+            "-ff" | "--fail-fast" | "-fae" | "--fail-at-end" => {
+                anyhow::ensure!(
+                    options.failure_policy.is_none(),
+                    "Choose one Maven failure policy: --fail-fast or --fail-at-end"
+                );
+                options.failure_policy = Some(match argument.as_str() {
+                    "-ff" | "--fail-fast" => MavenReactorFailurePolicy::FailFast,
+                    _ => MavenReactorFailurePolicy::FailAtEnd,
+                });
+            }
+            _ => {
+                if let Some(profiles) = argument
+                    .strip_prefix("--activate-profiles=")
+                    .or_else(|| argument.strip_prefix("-P="))
+                    .or_else(|| argument.strip_prefix("-P"))
+                {
+                    anyhow::ensure!(
+                        !profiles.chars().any(char::is_control),
+                        "Use a comma-separated list of declared Maven profiles"
+                    );
+                    for selector in profiles.split(',').map(str::trim) {
+                        let (id, active) = match selector.strip_prefix('!') {
+                            Some(id) => (id, false),
+                            None => (selector.strip_prefix('+').unwrap_or(selector), true),
+                        };
+                        anyhow::ensure!(
+                            id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric),
+                            "Use a comma-separated list of declared Maven profiles"
+                        );
+                        anyhow::ensure!(
+                            options.profiles.len() < 32,
+                            "Configure at most 32 Maven profiles"
+                        );
+                        options.profiles.push(MavenOperationProfile {
+                            id: id.into(),
+                            active,
+                        });
+                    }
+                } else if let Some(threads) = argument
+                    .strip_prefix("--threads=")
+                    .or_else(|| argument.strip_prefix("-T="))
+                    .or_else(|| argument.strip_prefix("-T"))
+                {
+                    anyhow::ensure!(
+                        options.threads.is_none(),
+                        "Configure Maven threads only once"
+                    );
+                    options.threads = Some(threads.parse()?);
+                } else {
+                    anyhow::bail!(
+                        "Use a declared profile with -P or --activate-profiles, -DskipTests, --non-recursive, --fail-fast, --fail-at-end, or --threads"
+                    );
+                }
+            }
+        }
+    }
+    Ok(options)
+}
+
+/// The ordered-operations queue menu family's availability. The rules mirror
+/// the strip's buttons exactly so menu, toolbar and keyboard invocations
+/// share one enablement path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OrderedQueueMenuAvailability {
+    add_to_queue: bool,
+    remove_last: bool,
+    clear_queue: bool,
+    run_ordered: bool,
+    configurations: Vec<SavedConfiguration>,
+}
+
+/// The maximum run configurations the queue menu's selector lists.
+const MAX_QUEUE_MENU_CONFIGURATIONS: usize = 8;
+
+fn bounded_saved_configurations(
+    saved: &HashMap<LanguageToolNodeId, SavedConfiguration>,
+) -> Vec<SavedConfiguration> {
+    let mut configurations = saved.values().cloned().collect::<Vec<_>>();
+    configurations.sort_unstable_by(SavedConfiguration::compare);
+    configurations.truncate(MAX_QUEUE_MENU_CONFIGURATIONS);
+    configurations
+}
+
+/// The queue menu family's availability rules, explicit so tests cover the
+/// gating without a panel window.
+fn ordered_queue_menu_availability(
+    operation_row_selected: bool,
+    operations_len: usize,
+    ordered_composes: bool,
+    host_ok: bool,
+    saved_configurations: &HashMap<LanguageToolNodeId, SavedConfiguration>,
+) -> OrderedQueueMenuAvailability {
+    OrderedQueueMenuAvailability {
+        add_to_queue: operation_row_selected && operations_len < 32 && host_ok,
+        remove_last: operations_len > 0,
+        clear_queue: operations_len > 0,
+        run_ordered: host_ok && ordered_composes,
+        configurations: if host_ok {
+            bounded_saved_configurations(saved_configurations)
+        } else {
+            Vec::new()
+        },
+    }
+}
+
 fn compose_ordered_operations(
     ordered: &[JvmBuildOperationReceipt],
-    current: &HashMap<LanguageToolNodeId, JvmBuildOperationReceipt>,
 ) -> anyhow::Result<JvmBuildOperationReceipt> {
     anyhow::ensure!(
         !ordered.is_empty() && ordered.len() <= 32,
@@ -3727,10 +9272,8 @@ fn compose_ordered_operations(
     let first_operation = first.operations.first().ok_or_else(|| {
         anyhow::anyhow!("Operation metadata is unavailable; refresh and select it again")
     })?;
-    let gradle = matches!(
-        first_operation,
-        project::jvm_project::JvmBuildOperation::GradleTask { .. }
-    );
+    let gradle = first_operation.gradle_task_path().is_some();
+    let mut maven_options = None;
     for receipt in ordered {
         anyhow::ensure!(
             receipt.operations.len() == 1
@@ -3741,18 +9284,22 @@ fn compose_ordered_operations(
             "Ordered operations must belong to the same current project module; clear the selection before changing modules"
         );
         anyhow::ensure!(
-            current.values().any(|candidate| candidate == receipt),
-            "Ordered operation metadata is stale; refresh and select the operations again"
-        );
-        anyhow::ensure!(
-            receipt.operations.iter().all(|operation| matches!(
-                operation,
-                project::jvm_project::JvmBuildOperation::GradleTask { .. }
-            ) == gradle),
+            receipt
+                .operations
+                .iter()
+                .all(|operation| operation.gradle_task_path().is_some() == gradle),
             "Maven and Gradle operations cannot share an ordered run"
         );
+        if receipt.maven_options != MavenOperationOptions::default() {
+            anyhow::ensure!(
+                maven_options.is_none_or(|options| options == &receipt.maven_options),
+                "Choose the same Maven options for the entire ordered run"
+            );
+            maven_options = Some(&receipt.maven_options);
+        }
     }
     Ok(JvmBuildOperationReceipt {
+        maven_options: maven_options.cloned().unwrap_or_default(),
         operations: ordered
             .iter()
             .flat_map(|receipt| receipt.operations.clone())
@@ -3778,9 +9325,17 @@ fn ordered_operation_tree(ordered: &[JvmBuildOperationReceipt]) -> LanguageToolN
                     goal,
                 }) => format!("{group}:{artifact}:{version}:{goal}"),
                 Some(project::jvm_project::JvmBuildOperation::GradleTask { path }) => path.clone(),
+                Some(JvmBuildOperation::GradleTaskWithOptions { path, options }) => {
+                    format!("{path} ({} options)", options.len())
+                }
                 None => "Unavailable operation; clear and select again".into(),
             };
-            let label = format!("{}. {name}", index + 1);
+            let maven_option_count = receipt.maven_options.option_count();
+            let label = if maven_option_count == 0 {
+                format!("{}. {name}", index + 1)
+            } else {
+                format!("{}. {name} ({maven_option_count} Maven options)", index + 1)
+            };
             LanguageToolNode {
                 id: LanguageToolNodeId(format!("groovy-ordered-operation:{index}")),
                 label: label.clone(),
@@ -3804,6 +9359,176 @@ fn ordered_operation_tree(ordered: &[JvmBuildOperationReceipt]) -> LanguageToolN
         enabled: true,
         activation_label: None,
     }
+}
+
+const RECENT_CONFIGURATION_LIMIT: usize = 8;
+const SAVED_CONFIGURATION_LIMIT: usize = 32;
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct SavedConfiguration {
+    worktree_id: WorktreeId,
+    source: TaskSourceKind,
+    label: String,
+}
+
+#[derive(Clone, Copy)]
+enum SavedConfigurationPhase {
+    Run,
+    BeforeLaunch,
+    Hook(JvmTaskTrigger),
+}
+
+impl SavedConfigurationPhase {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Run => "run",
+            Self::BeforeLaunch => "before-launch",
+            Self::Hook(trigger) => trigger.label(),
+        }
+    }
+}
+
+struct BeforeLaunchConfiguration {
+    primary: SavedJvmTask,
+    prepared: PreparedSavedJvmTask,
+    dependencies: Vec<(SavedJvmTask, PreparedSavedJvmTask)>,
+}
+
+impl BeforeLaunchConfiguration {
+    fn validate(&self, project: &Project, cx: &App) -> anyhow::Result<()> {
+        let current = self.primary.prepare(project, cx)?;
+        anyhow::ensure!(
+            current == self.prepared
+                && prepare_jvm_before_launch_tasks(
+                    project,
+                    self.primary.worktree_id,
+                    &current,
+                    cx
+                )? == self.dependencies,
+            "The saved configuration or its before-launch Tasks changed before launch; select it again"
+        );
+        Ok(())
+    }
+}
+
+enum ExplicitBuildSync {
+    Local {
+        action: LocalJvmBuildImport,
+        worktree_id: WorktreeId,
+    },
+    Remote(RemoteJvmBuildReimport),
+}
+
+struct SavedConfigurationStep {
+    target: SavedConfiguration,
+    prepared: PreparedSavedJvmTask,
+    phase: SavedConfigurationPhase,
+    before_launch: Option<Arc<BeforeLaunchConfiguration>>,
+}
+
+impl SavedConfiguration {
+    fn for_launch(&self) -> SavedJvmTask {
+        SavedJvmTask {
+            worktree_id: self.worktree_id,
+            source: self.source.clone(),
+            label: self.label.clone(),
+        }
+    }
+
+    fn queue_action(&self) -> RunOrderedConfiguration {
+        RunOrderedConfiguration {
+            worktree_id: usize::from(self.worktree_id),
+            label: self.label.clone(),
+            source: Some(self.source.to_id_base()),
+        }
+    }
+
+    fn compare(&self, other: &Self) -> std::cmp::Ordering {
+        (&self.label, self.worktree_id, &self.source).cmp(&(
+            &other.label,
+            other.worktree_id,
+            &other.source,
+        ))
+    }
+
+    fn origin(&self, project: &Project, cx: &App) -> String {
+        let root = project
+            .worktree_for_id(self.worktree_id, cx)
+            .map(|worktree| worktree.read(cx).abs_path());
+        match (&self.source, root) {
+            (
+                TaskSourceKind::Worktree {
+                    directory_in_worktree,
+                    ..
+                },
+                Some(root),
+            ) => root
+                .join(directory_in_worktree.as_std_path())
+                .display()
+                .to_string(),
+            (TaskSourceKind::AbsPath { abs_path, .. }, Some(root)) => {
+                format!("{} in {}", abs_path.display(), root.display())
+            }
+            _ => format!("Project folder {}", self.worktree_id),
+        }
+    }
+}
+
+fn saved_configuration_root_id() -> LanguageToolNodeId {
+    LanguageToolNodeId("groovy-saved-configurations".into())
+}
+
+fn saved_configuration_tree(
+    ordered: Vec<SavedConfiguration>,
+    project: &Project,
+    cx: &App,
+) -> (
+    LanguageToolNode,
+    HashMap<LanguageToolNodeId, SavedConfiguration>,
+) {
+    let mut selections = HashMap::new();
+    let heading = format!("Run Configurations ({})", ordered.len());
+    let children = ordered
+        .into_iter()
+        .map(|target| {
+            let id = LanguageToolNodeId(format!(
+                "groovy-configuration:{}:{:?}:{:?}",
+                target.worktree_id,
+                target.source.to_id_base(),
+                target.label,
+            ));
+            let origin = target.origin(project, cx);
+            let label = target.label.clone();
+            selections.insert(id.clone(), target);
+            LanguageToolNode {
+                id,
+                label: label.clone(),
+                secondary_label: Some(origin.clone()),
+                icon: None,
+                accessibility_label: format!(
+                    "Named configuration {label} from {origin}. Activate to run in Tasks."
+                ),
+                children: Vec::new(),
+                enabled: true,
+                activation_label: Some("Run named configuration".into()),
+            }
+        })
+        .collect();
+    (
+        LanguageToolNode {
+            id: saved_configuration_root_id(),
+            label: heading.clone(),
+            secondary_label: None,
+            icon: None,
+            accessibility_label: format!(
+                "{heading}. Activate a row to run the named configuration through Tasks."
+            ),
+            children,
+            enabled: true,
+            activation_label: None,
+        },
+        selections,
+    )
 }
 
 fn operation_selections_for_snapshot(
@@ -3895,25 +9620,94 @@ fn annotate_operation_rows(
     rows: &mut [LanguageToolNode],
     selections: &HashMap<LanguageToolNodeId, JvmBuildOperationReceipt>,
     unavailable: &HashMap<LanguageToolNodeId, String>,
-) {
+    can_run: &impl Fn(&JvmBuildOperationReceipt) -> bool,
+    task_group_prefix: Option<&str>,
+) -> usize {
+    let describe_run = |label: &mut String, instruction: &str| {
+        if let Some(prefix) = label
+            .strip_suffix("execution unavailable in this view")
+            .or_else(|| label.strip_suffix("execution unavailable"))
+        {
+            label.truncate(prefix.len());
+            label.push_str(instruction);
+        }
+    };
+    let mut runnable = 0;
     for row in rows {
-        if selections.contains_key(&row.id) {
-            row.accessibility_label = row.accessibility_label.replace("execution unavailable in this view","select this row and use Run selected offline operation; configurable arguments unavailable")
-                .replace("execution unavailable","select this row and use Run selected offline operation; configurable arguments unavailable");
+        if let Some(receipt) = selections.get(&row.id).filter(|receipt| can_run(receipt)) {
+            runnable += 1;
+            describe_run(
+                &mut row.accessibility_label,
+                "select this row and use Run selected offline operation or Task options",
+            );
+            let artifact_guidance = match receipt.operations.as_slice() {
+                [
+                    JvmBuildOperation::MavenGoal {
+                        group,
+                        artifact,
+                        goal,
+                        ..
+                    },
+                ] if group == "org.apache.maven.plugins"
+                    && artifact == "maven-dependency-plugin" =>
+                {
+                    match goal.as_str() {
+                        "resolve-sources" => Some(
+                            "Check resolved sources in the Task terminal even if Maven succeeds.",
+                        ),
+                        "resolve" => Some(
+                            "For Javadoc, use Task options to activate a profile with the javadoc classifier and jar type.",
+                        ),
+                        "go-offline" => Some(
+                            "Check cached dependencies, plugins and reports in the Task terminal.",
+                        ),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if let Some(artifact_guidance) = artifact_guidance {
+                row.accessibility_label.push_str(". ");
+                row.accessibility_label.push_str(artifact_guidance);
+                row.secondary_label =
+                    Some(format!("Run offline through Tasks. {artifact_guidance}"));
+            } else if let Some(detail) = &mut row.secondary_label {
+                describe_run(detail, "run offline through Tasks");
+            }
         }
         if let Some(reason) = unavailable.get(&row.id) {
             row.accessibility_label.push_str("; ");
             row.accessibility_label.push_str(reason);
             row.secondary_label = Some(reason.clone());
         }
-        annotate_operation_rows(&mut row.children, selections, unavailable);
+        let child_group_prefix = row
+            .id
+            .0
+            .ends_with(":gradle-tasks")
+            .then(|| format!("{}:group:", row.id.0));
+        let runnable_children = annotate_operation_rows(
+            &mut row.children,
+            selections,
+            unavailable,
+            can_run,
+            child_group_prefix.as_deref(),
+        );
+        if task_group_prefix.is_some_and(|prefix| row.id.0.starts_with(prefix)) {
+            row.accessibility_label = format!(
+                "Gradle task group {}; {runnable_children} of {} tasks available to run offline through Tasks",
+                row.label,
+                row.children.len(),
+            );
+        }
     }
+    runnable
 }
 
 fn maven_metadata_rows(
     module_id: &LanguageToolNodeId,
     maven: &project::jvm_project::MavenProject,
     basic_only: bool,
+    navigation: &mut HashMap<LanguageToolNodeId, DependencyNavigationTarget>,
 ) -> Vec<LanguageToolNode> {
     let identity = maven_metadata_identity;
     let row = |suffix: String, label: String, detail: String, children: Vec<LanguageToolNode>| {
@@ -4059,10 +9853,14 @@ fn maven_metadata_rows(
         // Preserve saved tree selection when an origin path is unavailable.
         let identity_source = source.unwrap_or("external parent; path hidden");
         let source = source.unwrap_or("origin path unavailable");
-        row(format!("profile:{}", identity(&[&definition.id, &definition.source_group_id, &definition.source_artifact_id, &definition.source_version, identity_source, if definition.inherited { "inherited" } else { "local" }])),
+        let row = row(format!("profile:{}", identity(&[&definition.id, &definition.source_group_id, &definition.source_artifact_id, &definition.source_version, identity_source, if definition.inherited { "inherited" } else { "local" }])),
             definition.id.clone(), format!("{}; source {}:{}:{} ({source}); {} at source; changing activation unavailable in this view",
                 if definition.inherited { "Parent definition" } else { "Local definition" }, definition.source_group_id,
-                definition.source_artifact_id, definition.source_version, if definition.active_at_source { "active" } else { "inactive" }), Vec::new())
+                definition.source_artifact_id, definition.source_version, if definition.active_at_source { "active" } else { "inactive" }), Vec::new());
+        if let Some(path) = &definition.source_pom {
+            navigation.insert(row.id.clone(), DependencyNavigationTarget::MavenProfilePom(path.clone()));
+        }
+        row
     }).collect::<Vec<_>>();
     let activity = maven.profiles.iter().map(|(id, active)| row(
         format!("profile-activity:{}", identity(&[id])), id.clone(),
@@ -4283,6 +10081,23 @@ fn mark_manifest_navigation(
     }
 }
 
+fn mark_maven_profile_navigation(
+    rows: &mut [LanguageToolNode],
+    navigation: &HashMap<LanguageToolNodeId, DependencyNavigation>,
+) {
+    for row in rows {
+        if navigation
+            .get(&row.id)
+            .is_some_and(|target| target.kind == DependencyNavigationKind::MavenProfilePom)
+        {
+            row.enabled = true;
+            row.activation_label = Some("Open profile POM".into());
+            row.accessibility_label.push_str("; opens profile POM");
+        }
+        mark_maven_profile_navigation(&mut row.children, navigation);
+    }
+}
+
 impl Panel for DependenciesPanel {
     fn persistent_name() -> &'static str {
         "Dependencies"
@@ -4296,11 +10111,8 @@ impl Panel for DependenciesPanel {
         self.position
     }
 
-    fn position_is_valid(&self, position: DockPosition) -> bool {
-        matches!(
-            position,
-            DockPosition::Left | DockPosition::Bottom | DockPosition::Right
-        )
+    fn position_is_valid(&self, _: DockPosition) -> bool {
+        true
     }
 
     fn set_position(&mut self, position: DockPosition, _: &mut Window, cx: &mut Context<Self>) {
@@ -4316,8 +10128,25 @@ impl Panel for DependenciesPanel {
         px(280.)
     }
 
+    fn is_zoomed(&self, _: &Window, _: &App) -> bool {
+        self.zoomed
+    }
+
+    fn set_zoomed(&mut self, zoomed: bool, _: &mut Window, cx: &mut Context<Self>) {
+        self.zoomed = zoomed;
+        cx.notify();
+    }
+
+    fn dock_mode(&self) -> DockMode {
+        self.preferences.dock_mode
+    }
+
     fn icon(&self, _: &Window, _: &App) -> Option<ui::IconName> {
-        None
+        match self.view {
+            BuildToolView::Gradle => Some(ui::IconName::Gradle),
+            BuildToolView::Maven => Some(ui::IconName::Maven),
+            BuildToolView::Dependencies => None,
+        }
     }
 
     fn icon_tooltip(&self, _: &Window, _: &App) -> Option<&'static str> {
@@ -4364,57 +10193,708 @@ impl Drop for DependenciesPanel {
     }
 }
 
+impl DependenciesPanel {
+    fn panel_menu(&self, cx: &Context<Self>) -> ui::PopoverMenu<ui::ContextMenu> {
+        let focus = self.focus_handle.clone();
+        let panel = cx.weak_entity();
+        let dock_mode = self.preferences.dock_mode;
+        let view = self.view;
+        let preferences = self.preferences.clone();
+        let zoom_label = if self.zoomed {
+            "Restore panel size"
+        } else {
+            "Maximize panel"
+        };
+        let has_diagram = self.graph_diagram.is_some();
+        let show_graph_preview = self.show_graph_preview;
+        let has_diagram_source = self.graph_diagram_source.is_some();
+        let recent_configuration = self.recent_configuration().cloned();
+        let queue_count = self.ordered_operations.len();
+        let reload_all = view == BuildToolView::Dependencies
+            && !self.build_controls_busy()
+            && self.selected_build_worktree(cx).is_ok();
+        ui::PopoverMenu::new("groovy-panel-menu-popover")
+            .anchor(gpui::Anchor::TopRight)
+            .trigger(
+                IconButton::new("groovy-panel-menu", IconName::Ellipsis)
+                    .aria_label("Build tools panel menu")
+                    .tooltip(Tooltip::text("Build tools panel menu"))
+                    .tab_index(0_isize),
+            )
+            .menu(move |window, cx| {
+                let focus = focus.clone();
+                let panel = panel.clone();
+                let preferences = preferences.clone();
+                let recent_configuration = recent_configuration.clone();
+                Some(ui::ContextMenu::build(window, cx, move |mut menu, _, _| {
+                    menu = menu.context(focus);
+                    if dock_mode.is_detached() {
+                        let panel = panel.clone();
+                        menu = menu.entry("Return to Dock", None, move |_, cx| {
+                            if let Some(panel) = panel.upgrade() {
+                                panel.update(cx, |panel, cx| {
+                                    panel.present_in_dock_mode(DockMode::Pinned, cx)
+                                });
+                            }
+                        });
+                    } else {
+                        let presentations = [
+                            if dock_mode.is_pinned() {
+                                ("Unpin panel", DockMode::Unpinned)
+                            } else {
+                                ("Pin panel", DockMode::Pinned)
+                            },
+                            if dock_mode == DockMode::Overlay {
+                                ("Dock panel", DockMode::Unpinned)
+                            } else {
+                                ("Undock panel", DockMode::Overlay)
+                            },
+                            ("Float", DockMode::Floating),
+                            ("Open in Window", DockMode::Window),
+                        ];
+                        for (label, mode) in presentations {
+                            let panel = panel.clone();
+                            menu = menu.entry(label, None, move |window, cx| {
+                                if let Some(panel) = panel.upgrade() {
+                                    panel.update(cx, |panel, cx| {
+                                        if mode.is_detached() {
+                                            panel.present_in_dock_mode(mode, cx);
+                                        } else {
+                                            panel.set_dock_mode(mode, window, cx);
+                                        }
+                                    });
+                                }
+                            });
+                        }
+                        menu = menu.action(zoom_label, Box::new(workspace::ToggleZoom));
+                    }
+                    menu = menu.separator().action(
+                        format!("Ordered operations ({queue_count})"),
+                        Box::new(ShowOrderedOperations),
+                    );
+                    if reload_all {
+                        menu = menu.action("Reload all builds", Box::new(ReloadAllBuilds));
+                    }
+                    if let Some(configuration) = recent_configuration {
+                        let panel = panel.clone();
+                        menu = menu.entry(
+                            format!("Run {}", configuration.label),
+                            None,
+                            move |window, cx| {
+                                if let Some(panel) = panel.upgrade() {
+                                    panel.update(cx, |panel, cx| {
+                                        panel.run_configuration(configuration.clone(), window, cx)
+                                    });
+                                }
+                            },
+                        );
+                    }
+                    menu = menu.submenu("Tree options", move |mut menu, _, _| {
+                        menu = menu
+                            .action(
+                                format!("Graph facts: {}", preferences.graph_fact_filter.label()),
+                                Box::new(CycleGraphFactFilter),
+                            )
+                            .action(
+                                preferences.graph_fact_presentation.label(),
+                                Box::new(CycleGraphFactPresentation),
+                            );
+                        if view != BuildToolView::Gradle {
+                            menu = menu.action(
+                                format!("Maven scope: {}", preferences.maven_graph_scope.label()),
+                                Box::new(CycleMavenGraphScope),
+                            );
+                        }
+                        let options: &[BuildViewOption] = match view {
+                            BuildToolView::Gradle => &[
+                                BuildViewOption::GroupModules,
+                                BuildViewOption::GroupGradleTasks,
+                                BuildViewOption::ShowToolbar,
+                                BuildViewOption::ShowIgnored,
+                            ],
+                            BuildToolView::Maven => &[
+                                BuildViewOption::GroupModules,
+                                BuildViewOption::ShowBasicMavenPhases,
+                                BuildViewOption::ShowMavenArtifactId,
+                                BuildViewOption::ShowMavenVersion,
+                                BuildViewOption::ShowToolbar,
+                                BuildViewOption::ShowIgnored,
+                            ],
+                            BuildToolView::Dependencies => &[],
+                        };
+                        for &option in options {
+                            let panel = panel.clone();
+                            menu = menu.toggleable_entry(
+                                option.label(),
+                                option.enabled(&preferences, view),
+                                ui::IconPosition::End,
+                                None,
+                                move |_, cx| {
+                                    if let Some(panel) = panel.upgrade() {
+                                        panel.update(cx, |panel, cx| {
+                                            panel.toggle_option(option, cx)
+                                        });
+                                    }
+                                },
+                            );
+                        }
+                        if !preferences.show_toolbar(view) {
+                            menu = menu
+                                .action("Expand All", Box::new(language_tool_tree::ExpandAll))
+                                .action("Collapse All", Box::new(language_tool_tree::CollapseAll));
+                        }
+                        menu
+                    });
+                    if has_diagram {
+                        menu = menu
+                            .action(
+                                if show_graph_preview {
+                                    "Hide diagram preview and legend"
+                                } else {
+                                    "Show diagram preview and legend"
+                                },
+                                Box::new(ToggleDependencyDiagramPreview),
+                            )
+                            .action("Close diagram", Box::new(CloseDependencyDiagram));
+                    }
+                    if has_diagram_source {
+                        menu = menu
+                            .action("Copy diagram source", Box::new(CopyDependencyDiagramSource));
+                    }
+                    menu
+                }))
+            })
+    }
+
+    fn render_tree_status(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+        let state = self.host.status();
+        let cancel_graph = self.graph_query_is_pending(cx);
+        let cancel_import = self.cancellable_import_worktree(cx).is_some();
+        let cancel_ordered = self.cancellable_ordered_task().is_some();
+        let operation_active = !self.running_operations.is_empty();
+        let has_activity = cancel_graph
+            || cancel_import
+            || cancel_ordered
+            || self.ordered_launch.is_some()
+            || operation_active;
+        let ordered_status = self.ordered_task_status();
+        let project = self.project.read(cx);
+        let can_recover_gradle = self.view == BuildToolView::Gradle
+            && matches!(
+                state,
+                LanguageToolTreeStatus::Empty(_)
+                    | LanguageToolTreeStatus::Partial(_)
+                    | LanguageToolTreeStatus::Loading
+                    | LanguageToolTreeStatus::Refreshing
+                    | LanguageToolTreeStatus::Stale(_)
+            )
+            && !self.host_unavailable(cx)
+            && !self.build_controls_busy()
+            && if project.is_remote() {
+                project
+                    .lsp_store()
+                    .read(cx)
+                    .can_synchronize_remote_gradle_metadata(self.selected_build_worktree_id(cx), cx)
+            } else {
+                !self.build_controls_busy() && self.selected_build_worktree(cx).is_ok()
+            };
+        let notices: Vec<(&str, String)> = [
+            ("Dependency data", status_message(state)),
+            (
+                "Selected JVM build import status",
+                self.build_phase_notice.clone(),
+            ),
+            (
+                "JVM build operation admission status",
+                self.operation_notice.clone(),
+            ),
+            (
+                "Ordered operations status",
+                ordered_status.map(|(_, detail)| detail.to_owned()),
+            ),
+            (
+                "Saved configuration run status",
+                self.configuration_notice.clone(),
+            ),
+            ("Dependency graph status", self.graph_notice.clone()),
+            (
+                "Build view preferences status",
+                self.preferences_notice.clone(),
+            ),
+            (
+                "No matching dependency facts",
+                self.graph_search_has_no_matches.then(|| {
+                    "Clear the search to show the dependency facts in this view.".to_owned()
+                }),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(label, message)| message.map(|message| (label, message)))
+        .collect();
+        if notices.is_empty() && !has_activity {
+            return None;
+        }
+        let label = match state {
+            _ if cancel_graph => "Collecting dependency graph…",
+            _ if cancel_import => "Importing build…",
+            _ if cancel_ordered || self.ordered_launch.is_some() => {
+                ordered_status.map_or("Ordered operations", |(label, _)| label)
+            }
+            _ if operation_active => "Build operation in progress…",
+            LanguageToolTreeStatus::Dormant => "Waiting for project data",
+            LanguageToolTreeStatus::Loading => "Loading dependencies…",
+            LanguageToolTreeStatus::Refreshing => "Refreshing dependencies…",
+            LanguageToolTreeStatus::Partial(_) => "Partial dependency data",
+            LanguageToolTreeStatus::Empty(_) => "No dependency data",
+            LanguageToolTreeStatus::Error(_) | LanguageToolTreeStatus::StaleError(_) => {
+                "Dependency load failed"
+            }
+            LanguageToolTreeStatus::Disconnected(_)
+            | LanguageToolTreeStatus::DisconnectedStale(_) => "Project host disconnected",
+            LanguageToolTreeStatus::Restricted(_) => "Dependency data restricted",
+            LanguageToolTreeStatus::Unsupported(_) => "Dependency data unavailable",
+            LanguageToolTreeStatus::Stale(_) | LanguageToolTreeStatus::Mismatch(_) => {
+                "Dependency data out of date"
+            }
+            LanguageToolTreeStatus::Current => ordered_status
+                .filter(|_| self.operation_notice.is_none())
+                .map_or_else(
+                    || {
+                        notices
+                            .first()
+                            .map_or("Build activity", |(label, _)| *label)
+                    },
+                    |(label, _)| label,
+                ),
+        };
+        Some(
+            h_flex()
+                .id("groovy-dependency-tree-status")
+                .debug_selector(|| "groovy-dependency-tree-status".into())
+                .key_context("GroovyDependenciesPanelControls")
+                .h_7()
+                .px_2()
+                .gap_1()
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .id("groovy-dependency-tree-summary")
+                        .role(Role::Status)
+                        .aria_label(label)
+                        .aria_live(gpui::accesskit::Live::Polite)
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .child(Label::new(label).size(LabelSize::Small).color(Color::Muted)),
+                )
+                .when(cancel_graph, |row| {
+                    row.child(
+                        Button::new("groovy-cancel-graph-collection", "Cancel")
+                            .aria_label("Cancel graph collection")
+                            .label_size(LabelSize::Small)
+                            .tab_index(0_isize)
+                            .on_click(cx.listener(|panel, _, window, cx| {
+                                panel.focus_handle.focus(window, cx);
+                                panel.cancel_graph_collection(cx);
+                            })),
+                    )
+                })
+                .when(cancel_import && !cancel_graph, |row| {
+                    row.child(
+                        Button::new("groovy-cancel-selected-import", "Cancel")
+                            .aria_label("Cancel selected import")
+                            .label_size(LabelSize::Small)
+                            .tab_index(0_isize)
+                            .on_click(cx.listener(|panel, _, window, cx| {
+                                panel.focus_handle.focus(window, cx);
+                                panel.cancel_selected_import(cx);
+                            })),
+                    )
+                })
+                .when(cancel_ordered && !cancel_graph && !cancel_import, |row| {
+                    row.child(
+                        Button::new("groovy-cancel-ordered-operations", "Cancel")
+                            .aria_label("Cancel ordered operations")
+                            .label_size(LabelSize::Small)
+                            .tab_index(0_isize)
+                            .on_click(cx.listener(|panel, _, window, cx| {
+                                panel.cancel_ordered_operations(window, cx);
+                            })),
+                    )
+                })
+                .child(
+                    ui::PopoverMenu::new("groovy-dependency-status-popover")
+                        .anchor(gpui::Anchor::TopRight)
+                        .trigger(
+                            Button::new("groovy-dependency-status-details", "Details")
+                                .aria_label("Dependency status details")
+                                .label_size(LabelSize::Small)
+                                .tab_index(0_isize),
+                        )
+                        .menu({
+                            let focus = self.focus_handle.clone();
+                            move |window, cx| {
+                                let notices = notices.clone();
+                                let focus = focus.clone();
+                                Some(ui::ContextMenu::build(window, cx, move |mut menu, _, _| {
+                                    menu = menu.context(focus);
+                                    for (label, message) in notices {
+                                        menu = menu.custom_row(move |_, cx| {
+                                            div()
+                                                .id(label)
+                                                .role(Role::Status)
+                                                .aria_label(label)
+                                                .aria_value(message.clone())
+                                                .aria_live(gpui::accesskit::Live::Polite)
+                                                .px_2()
+                                                .py_1()
+                                                .max_w(px(300.))
+                                                .whitespace_normal()
+                                                .text_ui_sm(cx)
+                                                .child(message.clone())
+                                                .into_any_element()
+                                        });
+                                    }
+                                    if cancel_graph && cancel_import {
+                                        menu = menu.action(
+                                            "Cancel selected import",
+                                            Box::new(CancelSelectedImport),
+                                        );
+                                    }
+                                    if cancel_ordered && (cancel_graph || cancel_import) {
+                                        menu = menu.action(
+                                            "Cancel ordered operations",
+                                            Box::new(CancelOrderedOperations),
+                                        );
+                                    }
+                                    if can_recover_gradle {
+                                        menu = menu.action(
+                                            "Synchronize Gradle metadata",
+                                            Box::new(SynchronizeGradleMetadata),
+                                        );
+                                    }
+                                    menu.action(
+                                        "Refresh Dependencies",
+                                        Box::new(language_tool_tree::Refresh),
+                                    )
+                                }))
+                            }
+                        }),
+                ),
+        )
+    }
+}
+
+impl DependenciesPanel {
+    fn compact_view_selector(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
+        let active = self.view;
+        let panel = cx.weak_entity();
+        let menu = ui::ContextMenu::build(window, cx, move |mut menu, _, _| {
+            for view in BuildToolView::ALL {
+                let panel = panel.clone();
+                menu = menu.toggleable_entry(
+                    format!("{} view", view.label()),
+                    active == view,
+                    ui::IconPosition::End,
+                    None,
+                    move |window, cx| {
+                        panel
+                            .update(cx, |panel, cx| panel.set_view(view, window, cx))
+                            .log_err();
+                    },
+                );
+            }
+            menu
+        });
+        div().min_w_0().flex_1().child(
+            ui::DropdownMenu::new_with_element(
+                "groovy-compact-build-tool-view",
+                div()
+                    .min_w_0()
+                    .child(Label::new(active.label()).size(LabelSize::Small).truncate())
+                    .into_any_element(),
+                menu,
+            )
+            .style(ui::DropdownStyle::Ghost)
+            .full_width(true)
+            .trigger_size(ButtonSize::Compact)
+            .aria_label("Build tool view")
+            .aria_value(active.label())
+            .tab_index(0_isize),
+        )
+    }
+
+    fn tree_expansion_menu(&self) -> ui::PopoverMenu<ui::ContextMenu> {
+        let focus = self.focus_handle.clone();
+        let can_expand = self.host.can_expand_all();
+        let can_collapse = self.host.can_collapse_all();
+        ui::PopoverMenu::new("groovy-tree-expansion-popover")
+            .trigger(
+                IconButton::new("groovy-tree-expansion", IconName::ExpandVertical)
+                    .aria_label("Tree expansion")
+                    .tooltip(Tooltip::text("Tree expansion"))
+                    .tab_index(0_isize),
+            )
+            .menu(move |window, cx| {
+                let focus = focus.clone();
+                Some(ui::ContextMenu::build(window, cx, move |menu, _, _| {
+                    menu.context(focus)
+                        .action_disabled_when(
+                            !can_expand,
+                            "Expand All",
+                            Box::new(language_tool_tree::ExpandAll),
+                        )
+                        .action_disabled_when(
+                            !can_collapse,
+                            "Collapse All",
+                            Box::new(language_tool_tree::CollapseAll),
+                        )
+                }))
+            })
+    }
+
+    fn render_tree_controls(
+        &self,
+        show_search: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let panel = cx.weak_entity();
+        let layout = self.controls_layout;
+        let show_tree_controls = self.preferences.show_toolbar(self.view);
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .on_children_prepainted(move |bounds, window, cx| {
+                let Some(header) = bounds.first() else {
+                    return;
+                };
+                let next = BuildToolControlsLayout::for_width(header.size.width, window.rem_size());
+                if next == layout {
+                    return;
+                }
+                let panel = panel.clone();
+                cx.defer(move |cx| {
+                    panel
+                        .update(cx, |panel, cx| {
+                            if panel.controls_layout != next {
+                                panel.controls_layout = next;
+                                cx.notify();
+                            }
+                        })
+                        .log_err();
+                });
+            })
+            .child(
+                h_flex()
+                    .id("groovy-build-tool-views")
+                    .debug_selector(|| "groovy-build-tool-views".into())
+                    .key_context("GroovyDependenciesPanelControls")
+                    .role(Role::Group)
+                    .aria_label("Build tool views")
+                    .w_full()
+                    .min_w_0()
+                    .px_2()
+                    .h_8()
+                    .flex_shrink_0()
+                    .gap_1()
+                    .justify_between()
+                    .when(layout == BuildToolControlsLayout::Wide, |header| {
+                        header.children(BuildToolView::ALL.into_iter().map(|view| {
+                            Button::new(format!("groovy-build-view-{}", view.label()), view.label())
+                                .aria_label(format!("{} view", view.label()))
+                                .label_size(LabelSize::Small)
+                                .toggle_state(self.view == view)
+                                .tab_index(0_isize)
+                                .on_click(cx.listener(move |panel, _, window, cx| {
+                                    panel.set_view(view, window, cx)
+                                }))
+                        }))
+                    })
+                    .when(layout != BuildToolControlsLayout::Wide, |header| {
+                        header.child(self.compact_view_selector(window, cx))
+                    })
+                    .child(
+                        div()
+                            .debug_selector(|| "groovy-panel-menu-trigger".into())
+                            .flex_shrink_0()
+                            .child(self.panel_menu(cx)),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .id("groovy-dependencies-toolbar")
+                    .debug_selector(|| "groovy-dependencies-toolbar".into())
+                    .key_context("GroovyDependenciesPanelControls")
+                    .role(Role::Group)
+                    .aria_label("Dependency tree toolbar")
+                    .w_full()
+                    .min_w_0()
+                    .h_8()
+                    .px_2()
+                    .gap_1()
+                    .flex_shrink_0()
+                    .child(
+                        IconButton::new("groovy-dependencies-refresh", IconName::RefreshTitle)
+                            .aria_label("Refresh Dependencies")
+                            .tooltip(Tooltip::text("Refresh Dependencies"))
+                            .tab_index(0_isize)
+                            .on_click(cx.listener(|panel, _, _, cx| panel.refresh(cx))),
+                    )
+                    .when(
+                        show_tree_controls && layout != BuildToolControlsLayout::Narrow,
+                        |toolbar| {
+                            toolbar
+                                .child(
+                                    IconButton::new(
+                                        "groovy-dependencies-expand-all",
+                                        IconName::ExpandVertical,
+                                    )
+                                    .aria_label("Expand All")
+                                    .tooltip(Tooltip::text("Expand All"))
+                                    .disabled(!self.host.can_expand_all())
+                                    .tab_index(0_isize)
+                                    .on_click(cx.listener(
+                                        |panel, _, _, cx| {
+                                            panel.set_all_tree_rows_expanded(true, cx)
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    IconButton::new(
+                                        "groovy-dependencies-collapse-all",
+                                        IconName::ListCollapse,
+                                    )
+                                    .aria_label("Collapse All")
+                                    .tooltip(Tooltip::text("Collapse All"))
+                                    .disabled(!self.host.can_collapse_all())
+                                    .tab_index(0_isize)
+                                    .on_click(cx.listener(
+                                        |panel, _, _, cx| {
+                                            panel.set_all_tree_rows_expanded(false, cx)
+                                        },
+                                    )),
+                                )
+                        },
+                    )
+                    .when(
+                        show_tree_controls && layout == BuildToolControlsLayout::Narrow,
+                        |toolbar| toolbar.child(self.tree_expansion_menu()),
+                    )
+                    .child(
+                        IconButton::new(
+                            "groovy-toggle-dependency-search",
+                            IconName::MagnifyingGlass,
+                        )
+                        .aria_label("Search dependency tree")
+                        .tooltip(Tooltip::text("Search dependency tree"))
+                        .toggle_state(show_search)
+                        .tab_index(0_isize)
+                        .on_click(cx.listener(|panel, _, window, cx| {
+                            if panel.show_graph_search
+                                && panel.graph_search.read(cx).text(cx).is_empty()
+                            {
+                                panel.show_graph_search = false;
+                                window.focus(&panel.focus_handle, cx);
+                            } else {
+                                panel.show_graph_search = true;
+                                window.focus(&panel.graph_search.read(cx).focus_handle(cx), cx);
+                            }
+                            cx.notify();
+                        })),
+                    ),
+            )
+    }
+}
+
 impl Render for DependenciesPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let rows = self.host.visible_rows_snapshot();
         let selected = self.host.selected().cloned();
-        let status = status_message(self.host.status());
-        let can_expand_all = self.host.can_expand_all();
-        let can_collapse_all = self.host.can_collapse_all();
-        let show_toolbar = self.preferences.show_toolbar(self.view);
-        let can_collect_graph = self.selected_graph().is_some()
-            && self.graph_query_token.is_none()
-            && !self.project.read(cx).is_remote();
-        let can_run_operation = self
-            .host
-            .selected()
-            .is_some_and(|id| self.operation_selections.contains_key(id))
-            && !self.host_unavailable(cx)
-            && !self.project.read(cx).is_remote();
-        let can_run_ordered = !self.host_unavailable(cx)
-            && !self.project.read(cx).is_remote()
-            && compose_ordered_operations(&self.ordered_operations, &self.operation_selections)
-                .is_ok();
-        let can_cancel_graph = self.graph_query_is_pending(cx);
-        let can_apply_build_selection =
-            self.build_phase_token.is_none() && self.selected_build_worktree(cx).is_ok();
-        let can_cancel_import = self.build_phase_is_pending(cx);
-        let can_inspect_graph = self
-            .selected_graph_inspection(GraphInspectionMode::Neighbours, cx)
-            .is_some();
+        let show_search = self.show_graph_search || !self.graph_search.read(cx).text(cx).is_empty();
+        let selected_operation = selected
+            .as_ref()
+            .and_then(|id| self.operation_selections.get(id));
+        let show_operation_options = selected_operation.is_some_and(|receipt| {
+            Some(receipt) == self.operation_option_target.as_ref()
+                && self.operation_host_is_available(receipt, cx)
+        });
+        let selected_gradle_task = selected_operation.is_some_and(|receipt| {
+            receipt
+                .operations
+                .iter()
+                .any(|operation| operation.gradle_task_path().is_some())
+        });
         let click_panel = cx.weak_entity();
         let toggle_panel = cx.weak_entity();
+        let menu_panel = cx.weak_entity();
+        let running_operations = self.running_operations.clone();
+        let tree_focus = self.focus_handle.clone();
         v_flex()
             .id("groovy-dependencies-panel")
             .role(Role::Group)
             .aria_label(format!("{} panel", self.view.label()))
             .key_context(PANEL_KEY)
             .track_focus(&self.focus_handle)
+            .tab_group()
+            .children(self.graph_context_menu.as_ref().map(|(menu, position, _)| {
+                deferred(
+                    anchored()
+                        .position(*position)
+                        .anchor(gpui::Anchor::TopLeft)
+                        .snap_to_window()
+                        .child(menu.clone()),
+                )
+                .with_priority(3)
+            }))
             .size_full()
+            .on_action(|_: &crate::FocusNextGroovyControl, window, cx| window.focus_next(cx))
+            .on_action(|_: &crate::FocusPreviousGroovyControl, window, cx| window.focus_prev(cx))
+            .on_action(cx.listener(|panel, _: &workspace::ToggleZoom, window, cx| panel.toggle_panel_zoom(window, cx)))
             .on_action(cx.listener(|panel, _: &RunSelectedOfflineOperation, window, cx| panel.run_selected_offline_operation(window,cx)))
+            .on_action(cx.listener(|panel, _: &ShowOrderedOperations, window, cx| {
+                panel.reveal_ordered_operations(cx);
+                window.focus(&panel.focus_handle, cx);
+            }))
+            .on_action(cx.listener(
+                |panel, _: &RunSelectedConfiguration, window, cx| {
+                    panel.run_selected_or_recent_configuration(window, cx)
+                },
+            ))
             .on_action(cx.listener(|panel, _: &AddSelectedOrderedOperation, _, cx| panel.add_selected_ordered_operation(cx)))
             .on_action(cx.listener(|panel, _: &RemoveLastOrderedOperation, _, cx| panel.remove_last_ordered_operation(cx)))
             .on_action(cx.listener(|panel, _: &ClearOrderedOperations, _, cx| panel.clear_ordered_operations(cx)))
             .on_action(cx.listener(|panel, _: &RunOrderedOfflineOperations, window, cx| panel.run_ordered_offline_operations(window, cx)))
-            .on_action(cx.listener(|panel, _: &ApplySavedMavenSelection, _, cx| panel.apply_saved_build_selection(true, cx)))
-            .on_action(cx.listener(|panel, _: &ImportGradleSelection, _, cx| panel.apply_saved_build_selection(false, cx)))
+            .on_action(cx.listener(|panel, _: &CancelOrderedOperations, window, cx| panel.cancel_ordered_operations(window, cx)))
+            .on_action(cx.listener(
+                |panel, event: &RunOrderedConfiguration, window, cx| {
+                    panel.run_ordered_configuration(event, window, cx);
+                },
+            ))
+            .on_action(cx.listener(|panel, _: &ReloadAllBuilds, window, cx| panel.run_build_import(LocalJvmBuildImport::ReloadAll, window, cx)))
+            .on_action(cx.listener(|panel, _: &ReloadMavenProjects, window, cx| panel.reload_maven_projects(window, cx)))
+            .on_action(cx.listener(|panel, _: &SynchronizeGradleMetadata, _, cx| panel.synchronize_gradle_metadata(cx)))
+            .on_action(cx.listener(|panel, _: &ConfigureSelectedOperation, window, cx| panel.configure_selected_operation(window, cx)))
+            .on_action(cx.listener(|panel, _: &ApplySavedMavenSelection, window, cx| panel.apply_saved_build_selection(true, window, cx)))
+            .on_action(cx.listener(|panel, _: &ImportGradleSelection, window, cx| panel.apply_saved_build_selection(false, window, cx)))
+            .on_action(cx.listener(|panel, _: &UnlinkSelectedGradleProject, _, cx| panel.unlink_selected_gradle_project(cx)))
             .on_action(cx.listener(|panel, _: &CancelSelectedImport, _, cx| panel.cancel_selected_import(cx)))
             .on_action(cx.listener(|panel, _: &InspectGraphNeighbours, _, cx| panel.inspect_selected_graph(GraphInspectionMode::Neighbours, cx)))
             .on_action(cx.listener(|panel, _: &InspectGraphRootPaths, _, cx| panel.inspect_selected_graph(GraphInspectionMode::ShortestRootPaths, cx)))
+            .on_action(cx.listener(|panel, _: &InspectGraphConflictOrigins, _, cx| panel.inspect_selected_graph(GraphInspectionMode::ConflictOrigins, cx)))
+            .on_action(cx.listener(|panel, _: &InspectGraphAllUsages, _, cx| panel.inspect_selected_graph(GraphInspectionMode::AllUsages, cx)))
+            .on_action(cx.listener(|panel, _: &InspectGraphAllRootPaths, _, cx| panel.inspect_selected_graph(GraphInspectionMode::AllRootPaths, cx)))
+            .on_action(cx.listener(|panel, _: &PinGraphSelection, _, cx| panel.pin_selected_graph(cx)))
+            .on_action(cx.listener(|panel, _: &InspectGraphPathsBetween, _, cx| panel.inspect_selected_graph(GraphInspectionMode::PathsBetween, cx)))
+            .on_action(cx.listener(|panel, _: &AddGraphSelectionToSet, _, cx| panel.add_graph_selection_to_set(cx)))
+            .on_action(cx.listener(|panel, _: &ClearGraphSelectionSet, _, cx| panel.clear_graph_selection_set(cx)))
+            .on_action(cx.listener(|panel, _: &InspectGraphSelectionSet, _, cx| panel.inspect_selected_graph(GraphInspectionMode::SelectionSetRelations, cx)))
             .on_action(cx.listener(|panel, _: &ClearGraphInspection, _, cx| panel.clear_graph_inspection(cx)))
             .on_action(cx.listener(|panel, _: &ClearGraphFactSearch, window, cx| panel.clear_graph_fact_search(window, cx)))
             .on_action(cx.listener(|panel, _: &CycleGraphFactFilter, _, cx| panel.cycle_graph_fact_filter(cx)))
             .on_action(cx.listener(|panel, _: &CycleMavenGraphScope, _, cx| panel.cycle_maven_graph_scope(cx)))
+            .on_action(cx.listener(|panel, _: &CycleGraphFactPresentation, _, cx| panel.cycle_graph_fact_presentation(cx)))
             .on_action(
                 cx.listener(|panel, _: &language_tool_tree::Refresh, _, cx| panel.refresh(cx)),
             )
@@ -4422,14 +10902,12 @@ impl Render for DependenciesPanel {
             .on_action(cx.listener(|panel, _: &CancelGraphCollection, _, cx| panel.cancel_graph_collection(cx)))
             .on_action(
                 cx.listener(|panel, _: &language_tool_tree::ExpandAll, _, cx| {
-                    panel.host.expand_all();
-                    cx.notify();
+                    panel.set_all_tree_rows_expanded(true, cx);
                 }),
             )
             .on_action(
                 cx.listener(|panel, _: &language_tool_tree::CollapseAll, _, cx| {
-                    panel.host.collapse_all();
-                    cx.notify();
+                    panel.set_all_tree_rows_expanded(false, cx);
                 }),
             )
             .on_action(
@@ -4470,12 +10948,37 @@ impl Render for DependenciesPanel {
                     cx.notify();
                 }),
             )
-            .on_action(cx.listener(|panel, _: &ShowDependencyDiagram, _, cx| panel.show_dependency_diagram(cx)))
+            .on_action(cx.listener(|_, _: &ShowDependencyDiagram, _, cx| Self::defer_graph_presentation(Self::show_dependency_diagram, cx)))
+            .on_action(cx.listener(|panel, _: &ShowDependencyRowMenu, window, cx| {
+                if let Some(id) = panel.host.selected().cloned()
+                    && let Some(position) = crate::selected_dependency_row_menu_position(&panel.host)
+                {
+                    panel.show_graph_context_menu(id, position, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|_, _: &ShowDependencyDiagramPopup, window, cx| {
+                let panel = cx.weak_entity();
+                window.defer(cx, move |window, cx| {
+                    if let Some(panel) = panel.upgrade() {
+                        panel.update(cx, |panel, cx| panel.show_dependency_diagram_popup(window, cx));
+                    }
+                });
+            }))
+            .on_action(cx.listener(|_, _: &AnalyzeDependencies, _, cx| Self::defer_graph_presentation(Self::analyze_dependencies, cx)))
             .on_action(cx.listener(|panel, _: &CloseDependencyDiagram, _, cx| panel.close_dependency_diagram(cx)))
+            .on_action(cx.listener(|panel, _: &ToggleDependencyDiagramPreview, _, cx| {
+                if panel.graph_diagram.is_some() {
+                    panel.show_graph_preview = !panel.show_graph_preview;
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|panel, _: &CopyDependencyDiagramSource, _, cx| panel.copy_dependency_diagram_source(cx)))
             .on_action(
                 cx.listener(|panel, _: &language_tool_tree::ToggleExpanded, _, cx| {
-                    panel.host.toggle_selected();
-                    cx.notify();
+                    match panel.host.selected().cloned() {
+                        Some(id) => panel.toggle_tree_row(id, cx),
+                        None => panel.host.toggle_selected(),
+                    }
                 }),
             )
             .on_action(cx.listener(
@@ -4483,208 +10986,11 @@ impl Render for DependenciesPanel {
                     panel.activate_selected(window, cx)
                 },
             ))
-            .child(
-                div()
-                    .key_context("GroovyDependenciesPanelControls")
-                    .min_h_9()
-                    .px_2()
-                    .py_1()
-                    .flex()
-                    .items_center()
-                    .flex_wrap()
-                    .gap_1()
-                    .justify_between()
-                    .child(self.view.label())
-                    .when(self.view != BuildToolView::Dependencies, |header| header.child(
-                        Button::new("groovy-build-view-options", "Options")
-                            .aria_label(format!("{} view options", self.view.label()))
-                            .toggle_state(self.show_options)
-                            .tab_index(0_isize)
-                            .on_click(cx.listener(|panel, _, _, cx| {
-                                panel.show_options = !panel.show_options;
-                                cx.notify();
-                            })),
-                    ))
-                    .when(self.view == BuildToolView::Gradle, |header| header.child(
-                        Button::new("groovy-gradle-synchronize-metadata", "Synchronize metadata")
-                            .aria_label(if self.project.read(cx).is_remote() {
-                                "Gradle metadata synchronization unavailable for remote projects"
-                            } else {
-                                "Synchronize local Gradle metadata; executes trusted build configuration scripts"
-                            })
-                            .disabled(self.project.read(cx).is_remote())
-                            .tab_index(0_isize)
-                            .on_click(cx.listener(|panel, _, _, cx| panel.synchronize_gradle_metadata(cx)))
-                    ))
-                    .when(self.view != BuildToolView::Gradle, |header| header.child(
-                        Button::new("groovy-apply-saved-maven-selection", "Apply saved Maven selection")
-                            .aria_label(if self.project.read(cx).is_remote() { "Saved Maven selection unavailable for remote projects" } else { "Apply saved Maven roots and exclusions for the selected local project folder; executes trusted build configuration" })
-                            .disabled(!can_apply_build_selection).tab_index(0_isize)
-                            .on_click(cx.listener(|panel, _, _, cx| panel.apply_saved_build_selection(true, cx)))
-                    ))
-                    .when(self.view != BuildToolView::Maven, |header| header.child(
-                        Button::new("groovy-import-gradle-selection", "Import Gradle selection")
-                            .aria_label(if self.project.read(cx).is_remote() { "Gradle selection import unavailable for remote projects" } else { "Import effective Gradle selection for the selected local project folder; executes trusted build configuration" })
-                            .disabled(!can_apply_build_selection).tab_index(0_isize)
-                            .on_click(cx.listener(|panel, _, _, cx| panel.apply_saved_build_selection(false, cx)))
-                    ))
-                    .child(Button::new("groovy-cancel-selected-import", "Cancel selected import")
-                        .aria_label("Cancel only the current build import started by this panel")
-                        .disabled(!can_cancel_import).tab_index(0_isize)
-                        .on_click(cx.listener(|panel, _, _, cx| panel.cancel_selected_import(cx))))
-                    .child(
-                        Button::new("groovy-graph-facts-filter", format!("Graph: {}", self.preferences.graph_fact_filter.label()))
-                            .aria_label(format!("Dependency graph fact filter: {}; activate for {}; filters admitted metadata without resolving dependencies", self.preferences.graph_fact_filter.label(), self.preferences.graph_fact_filter.next().label()))
-                            .aria_value(self.preferences.graph_fact_filter.label())
-                            .tab_index(0_isize)
-                            .on_click(cx.listener(|panel, _, _, cx| panel.cycle_graph_fact_filter(cx)))
-                    )
-                    .when(self.view != BuildToolView::Gradle, |header| header.child(
-                        Button::new("groovy-maven-graph-scope", format!("Maven scope: {}", self.preferences.maven_graph_scope.label()))
-                            .aria_label(format!("Maven dependency graph scope: {}; activate for {}; filters admitted edge scopes without resolving dependencies", self.preferences.maven_graph_scope.label(), self.preferences.maven_graph_scope.next().label()))
-                            .aria_value(self.preferences.maven_graph_scope.label())
-                            .tab_index(0_isize)
-                            .on_click(cx.listener(|panel, _, _, cx| panel.cycle_maven_graph_scope(cx)))
-                    ))
-                    .child(Button::new("groovy-inspect-graph-neighbours", "Neighbours")
-                        .aria_label("Inspect selected dependency neighbours in admitted graph facts")
-                        .aria_value(if self.graph_inspection.as_ref().is_some_and(|inspection| inspection.mode == GraphInspectionMode::Neighbours) { "Active" } else { "Inactive" })
-                        .disabled(!can_inspect_graph).tab_index(0_isize)
-                        .on_click(cx.listener(|panel, _, _, cx| panel.inspect_selected_graph(GraphInspectionMode::Neighbours, cx))))
-                    .child(Button::new("groovy-inspect-graph-root-paths", "Shortest root paths")
-                        .aria_label("Inspect all shortest root paths to the selected dependency in admitted graph facts")
-                        .aria_value(if self.graph_inspection.as_ref().is_some_and(|inspection| inspection.mode == GraphInspectionMode::ShortestRootPaths) { "Active" } else { "Inactive" })
-                        .disabled(!can_inspect_graph).tab_index(0_isize)
-                        .on_click(cx.listener(|panel, _, _, cx| panel.inspect_selected_graph(GraphInspectionMode::ShortestRootPaths, cx))))
-                    .child(Button::new("groovy-clear-graph-inspection", "Clear inspection")
-                        .aria_label("Clear selected dependency graph inspection")
-                        .disabled(self.graph_inspection.is_none()).tab_index(0_isize)
-                        .on_click(cx.listener(|panel, _, _, cx| panel.clear_graph_inspection(cx))))
-                    .child(
-                        Button::new("groovy-collect-offline-graph", "Collect offline graph")
-                            .aria_label(if self.project.read(cx).is_remote() {
-                                "Offline dependency graph collection unavailable for remote projects"
-                            } else {
-                                "Collect offline dependency graph for selected Maven project or Gradle resolvable configuration; executes trusted build configuration scripts and resolves cached metadata"
-                            })
-                            .disabled(!can_collect_graph)
-                            .tab_index(0_isize)
-                            .on_click(cx.listener(|panel, _, _, cx| panel.collect_selected_graph(cx)))
-                    )
-                    .child(
-                        Button::new("groovy-cancel-graph-collection", "Cancel graph collection")
-                            .aria_label("Cancel only this panel's current dependency graph collection")
-                            .disabled(!can_cancel_graph)
-                            .tab_index(0_isize)
-                            .on_click(cx.listener(|panel, _, _, cx| panel.cancel_graph_collection(cx)))
-                    )
-                    .when(self.view!=BuildToolView::Dependencies,|header|header.child(
-                        Button::new("groovy-run-selected-offline-operation","Run selected offline operation")
-                            .aria_label(if self.project.read(cx).is_remote(){"Discovered offline build execution unavailable for remote projects"}
-                                else{"Run selected offline Maven phase, plugin goal or Gradle task through Tasks; executes trusted local build scripts"})
-                            .disabled(!can_run_operation).tab_index(0_isize)
-                            .on_click(cx.listener(|panel,_,window,cx|panel.run_selected_offline_operation(window,cx)))))
-                    .when(self.view != BuildToolView::Dependencies, |header| header.child(
-                        v_flex().id("groovy-ordered-operation-controls").role(Role::Group).aria_label("Ordered offline operation controls")
-                            .child(Button::new("groovy-add-ordered-operation", "Add selected operation")
-                                .aria_label("Add selected current operation to the ordered offline run")
-                                .disabled(!can_run_operation || self.ordered_operations.len() >= 32).tab_index(0_isize)
-                                .on_click(cx.listener(|panel, _, _, cx| panel.add_selected_ordered_operation(cx))))
-                            .child(Button::new("groovy-remove-last-ordered-operation", "Remove last operation")
-                                .aria_label("Remove last ordered operation without starting execution")
-                                .disabled(self.ordered_operations.is_empty()).tab_index(0_isize)
-                                .on_click(cx.listener(|panel, _, _, cx| panel.remove_last_ordered_operation(cx))))
-                            .child(Button::new("groovy-clear-ordered-operations", "Clear ordered selection")
-                                .aria_label("Clear ordered operation selection; running Tasks are unchanged")
-                                .disabled(self.ordered_operations.is_empty()).tab_index(0_isize)
-                                .on_click(cx.listener(|panel, _, _, cx| panel.clear_ordered_operations(cx))))
-                            .child(Button::new("groovy-run-ordered-offline-operations", "Run ordered offline operations")
-                                .aria_label("Run ordered offline operations for the current local module through Tasks")
-                                .aria_value(format!("{} selected", self.ordered_operations.len()))
-                                .disabled(!can_run_ordered).tab_index(0_isize)
-                                .on_click(cx.listener(|panel, _, window, cx| panel.run_ordered_offline_operations(window, cx))))))
-                    .child(Button::new("groovy-show-dependency-diagram", "Show diagram")
-                        .aria_label("Show a bounded diagram of current admitted dependency graph facts")
-                        .tab_index(0_isize).toggle_state(self.graph_diagram.is_some())
-                        .on_click(cx.listener(|panel, _, _, cx| panel.show_dependency_diagram(cx))))
-                    .child(Button::new("groovy-close-dependency-diagram", "Close diagram")
-                        .aria_label("Close dependency diagram; retain current tree facts")
-                        .tab_index(0_isize).disabled(self.graph_diagram.is_none())
-                        .on_click(cx.listener(|panel, _, _, cx| panel.close_dependency_diagram(cx))))
-                    .when(show_toolbar, |header| header.child(
-                        h_flex()
-                            .gap_1()
-                            .child(
-                                IconButton::new(
-                                    "groovy-dependencies-expand-all",
-                                    IconName::ExpandVertical,
-                                )
-                                .aria_label("Expand All")
-                                .tooltip(Tooltip::text("Expand All"))
-                                .disabled(!can_expand_all)
-                                .on_click(cx.listener(
-                                    |panel, _, _, cx| {
-                                        panel.host.expand_all();
-                                        cx.notify();
-                                    },
-                                )),
-                            )
-                            .child(
-                                IconButton::new(
-                                    "groovy-dependencies-collapse-all",
-                                    IconName::ListCollapse,
-                                )
-                                .aria_label("Collapse All")
-                                .tooltip(Tooltip::text("Collapse All"))
-                                .disabled(!can_collapse_all)
-                                .on_click(cx.listener(
-                                    |panel, _, _, cx| {
-                                        panel.host.collapse_all();
-                                        cx.notify();
-                                    },
-                                )),
-                            )
-                            .child(
-                                ui::IconButton::new(
-                                    "groovy-dependencies-refresh",
-                                    ui::IconName::RefreshTitle,
-                                )
-                                .aria_label("Refresh Dependencies")
-                                .on_click(cx.listener(|panel, _, _, cx| panel.refresh(cx))),
-                            ),
-                    )),
-            )
-            .child(
-                h_flex()
-                    .id("groovy-build-tool-views")
-                    .key_context("GroovyDependenciesPanelControls")
-                    .role(Role::Group)
-                    .aria_label("Build tool views")
-                    .px_2()
-                    .gap_1()
-                    .children(
-                        [
-                            BuildToolView::Dependencies,
-                            BuildToolView::Gradle,
-                            BuildToolView::Maven,
-                        ]
-                        .into_iter()
-                        .map(|view| {
-                            Button::new(format!("groovy-build-view-{}", view.label()), view.label())
-                                .aria_label(format!("{} view", view.label()))
-                                .label_size(LabelSize::Small)
-                                .toggle_state(self.view == view)
-                                .tab_index(0_isize)
-                                .on_click(cx.listener(move |panel, _, window, cx| {
-                                    panel.set_view(view, window, cx)
-                                }))
-                        }),
-                    ),
-            )
-            .child(
+            .child(self.render_tree_controls(show_search, window, cx))
+            .when(show_search, |panel| panel.child(
                 h_flex()
                     .key_context("GroovyDependenciesPanelControls")
-                    .px_2().py_1().gap_1()
+                    .px_2().py_1().gap_1().flex_shrink_0()
                     .child(
                         div().id("groovy-graph-fact-search")
                             .role(Role::SearchInput)
@@ -4700,8 +11006,7 @@ impl Render for DependenciesPanel {
                                     }
                                 }
                             })
-                            .track_focus(&self.graph_search.read(cx).focus_handle(cx))
-                            .tab_index(0_isize)
+                            .track_focus(&self.graph_search.read(cx).focus_handle(cx).tab_stop(true))
                             .flex_1().min_w_0()
                             .child(self.graph_search.clone())
                     )
@@ -4710,61 +11015,63 @@ impl Render for DependenciesPanel {
                         .disabled(self.graph_search.read(cx).text(cx).is_empty())
                         .tab_index(0_isize)
                         .on_click(cx.listener(|panel, _, window, cx| panel.clear_graph_fact_search(window, cx))))
-            )
-            .when(self.show_options && self.view != BuildToolView::Dependencies, |panel| {
-                let options = match self.view {
-                    BuildToolView::Gradle => vec![BuildViewOption::GroupModules, BuildViewOption::GroupGradleTasks, BuildViewOption::ShowToolbar],
-                    BuildToolView::Maven => vec![BuildViewOption::GroupModules, BuildViewOption::ShowBasicMavenPhases, BuildViewOption::ShowMavenArtifactId, BuildViewOption::ShowMavenVersion, BuildViewOption::ShowToolbar],
-                    BuildToolView::Dependencies => Vec::new(),
-                };
-                panel.child(v_flex()
-                    .id("groovy-build-view-options-controls")
-                    .key_context("GroovyDependenciesPanelControls")
-                    .role(Role::Group)
-                    .aria_label(format!("{} view presentation options", self.view.label()))
-                    .px_2().gap_1()
-                    .children(options.into_iter().map(|option| {
-                        Button::new(format!("groovy-build-option-{}", option.label()), option.label())
-                            .aria_label(option.label())
-                            .toggle_state(option.enabled(&self.preferences, self.view))
-                            .tab_index(0_isize)
-                            .on_click(cx.listener(move |panel, _, _, cx| panel.toggle_option(option, cx)))
-                    }))
-                    .child(Button::new("groovy-build-option-show-ignored", "Show Ignored")
-                        .aria_label("Show Ignored unavailable: provider ignore semantics are not implemented")
-                        .disabled(true)))
-            })
-            .when_some(self.build_phase_notice.clone(), |panel, notice| panel.child(
-                div().id("groovy-selected-import-status").role(Role::Status)
-                    .aria_label("Selected JVM build import status").aria_value(notice.clone())
-                    .aria_live(gpui::accesskit::Live::Polite).px_2().child(notice)
             ))
-            .when_some(self.operation_notice.clone(), |panel,notice|panel.child(
-                div().id("groovy-build-operation-status").role(Role::Status)
-                    .aria_label("JVM build operation admission status").aria_value(notice.clone())
-                    .aria_live(gpui::accesskit::Live::Polite).px_2().child(notice)))
-            .when_some(self.graph_notice.clone(), |panel, notice| panel.child(
-                div().id("groovy-dependency-graph-status").role(Role::Status)
-                    .aria_label("Dependency graph status").aria_value(notice.clone())
-                    .aria_live(gpui::accesskit::Live::Polite).px_2().child(notice)
-            ))
-            .when_some(self.preferences_notice.clone(), |panel, notice| panel.child(
-                div().id("groovy-build-preferences-status").role(Role::Status)
-                    .aria_label("Build view preferences status").aria_value(notice.clone())
-                    .aria_live(gpui::accesskit::Live::Polite).px_2().child(notice)
-            ))
-            .when_some(self.graph_diagram.clone(), |panel, diagram| panel.child(
-                div().id("groovy-current-dependency-diagram").role(Role::Group)
-                    .aria_label("Current dependency diagram")
-                    .aria_description("Read-only full admitted graph; tree facts retain keyboard selection and source navigation. Tree fact/scope/search filters do not change this diagram. Full diagram parity and native interaction remain unverified.")
-                    .max_h(px(240.)).overflow_y_scroll().px_2()
-                    .child(markdown::MarkdownElement::new(diagram, markdown::MarkdownStyle::themed(markdown::MarkdownFont::Preview, window, cx)))
-            ))
+            .when(show_operation_options, |panel| panel.child(
+                        div().id("groovy-operation-options").px_2().py_1().flex_shrink_0()
+                            .role(Role::TextInput)
+                            .aria_label(if selected_gradle_task { "Gradle task options" } else { "Maven operation options" })
+                            .aria_value(self.operation_option_editor.read(cx).text(cx))
+                            .aria_description(if selected_gradle_task {
+                                "Enter a JSON array such as [\"--option=value\", \"--flag\", \"--no-other-flag\"]. Boolean task options use flags. Opposite spellings require complete task metadata. Gradle validates other option values."
+                            } else {
+                                "Enter a JSON array with -Pprofile, -P!profile, -DskipTests, --non-recursive, --fail-fast or --fail-at-end, and --threads=2 or --threads=0.5C. Maven options apply to the entire run."
+                            })
+                            .on_a11y_action(gpui::AccessibleAction::SetValue, {
+                                let editor = self.operation_option_editor.downgrade();
+                                move |data, window, cx| {
+                                    let Some(gpui::accesskit::ActionData::Value(text)) = data else { return; };
+                                    if let Some(editor) = editor.upgrade() {
+                                        editor.update(cx, |editor, cx| editor.set_text(text.to_string(), window, cx));
+                                    }
+                                }
+                            })
+                            .track_focus(&self.operation_option_editor.read(cx).focus_handle(cx).tab_stop(true))
+                            .child(self.operation_option_editor.clone())))
+            .children(self.render_tree_status(cx))
             .child(language_tool_tree(
                 rows,
                 selected,
-                status,
-                self.host.scroll_handle().clone(),
+                LanguageToolTreeOptions::with_row_end(None, move |row| {
+                    let handle = Self::cancellable_operation(&running_operations, &row.id)?.clone();
+                    let focus = tree_focus.clone();
+                    let label = format!("Cancel {}", row.label);
+                    Some(
+                        h_flex()
+                            .debug_selector(|| "groovy-cancel-build-operation".into())
+                            .key_context("GroovyDependenciesPanelControls")
+                            .flex_shrink_0()
+                            .pr_1()
+                            .child(
+                                IconButton::new("groovy-cancel-build-operation", IconName::Stop)
+                                    .shape(ui::IconButtonShape::Square)
+                                    .size(ButtonSize::Compact)
+                                    .icon_size(IconSize::Small)
+                                    .aria_label(label.clone())
+                                    .tooltip(Tooltip::text(label))
+                                    .tab_index(0_isize)
+                                    .on_click(move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        focus.focus(window, cx);
+                                        handle.cancel(cx);
+                                    }),
+                            )
+                            .into_any_element(),
+                    )
+                })
+                .preserve_compact_label_end(|row| {
+                    row.icon == Some(IconName::Box) || row.id.0.contains(":gradle-task:")
+                }),
+                LanguageToolTreeScrollHandle::Compact(self.host.scroll_handle().clone()),
                 move |id, click_count, window, cx| {
                     if let Err(error) = click_panel.update(cx, |panel, cx| {
                         window.focus(&panel.focus_handle, cx);
@@ -4779,15 +11086,51 @@ impl Render for DependenciesPanel {
                 },
                 move |id, _, cx| {
                     if let Err(error) = toggle_panel.update(cx, |panel, cx| {
-                        panel.host.select(id.clone());
-                        panel.host.toggle(&id);
-                        cx.notify();
+                        panel.toggle_tree_row(id, cx);
                     }) {
                         log::debug!("Dependencies panel closed during toggle: {error:#}");
                     }
                 },
-                |_, _, _, _| {},
+                move |id, position, window, cx| {
+                    if let Err(error) = menu_panel.update(cx, |panel, cx| {
+                        panel.show_graph_context_menu(id, position, window, cx);
+                    }) {
+                        log::debug!("Dependencies panel closed during context menu: {error:#}");
+                    }
+                },
             ))
+            .when_some(self.graph_diagram.clone().filter(|_| self.show_graph_preview), |panel, diagram| panel.child(
+                div().id("groovy-current-dependency-diagram").role(Role::Group)
+                    .key_context("GroovyDependenciesPanelControls")
+                    .aria_label("Current dependency diagram")
+                    .aria_description("Read-only full admitted graph; tree facts retain keyboard selection and source navigation. Tree fact/scope/search filters do not change this diagram. Full diagram parity and native interaction remain unverified.")
+                    .max_h(px(240.)).overflow_y_scroll().px_2()
+                    .child(markdown::MarkdownElement::new(diagram, markdown::MarkdownStyle::themed(markdown::MarkdownFont::Preview, window, cx)))
+            ))
+            .when(self.show_graph_preview && !self.graph_diagram_legend.is_empty(), |panel| {
+                let legend = self.graph_diagram_legend.clone();
+                panel.child(
+                    div().id("groovy-dependency-diagram-legend").role(Role::Group)
+                        .key_context("GroovyDependenciesPanelControls")
+                        .aria_label("Dependency diagram legend")
+                        .aria_description("One entry per diagram node; activating an entry selects the matching tree fact row in the shared tree. The diagram image stays inert; navigation happens through the tree.")
+                        .px_2()
+                        .children(legend.iter().enumerate().map(|(index, (row_id, label))| {
+                            let row_id = row_id.clone();
+                            Button::new(
+                                SharedString::from(format!("groovy-diagram-legend-{index}")),
+                                format!("{index}. {label}"),
+                            )
+                            .aria_label(format!(
+                                "Select the tree fact row for diagram node {index}: {label}"
+                            ))
+                            .tab_index(0_isize)
+                            .on_click(cx.listener(move |panel, _, window, cx| {
+                                panel.navigate_diagram_legend(row_id.clone(), window, cx);
+                            }))
+                        })),
+                )
+            })
     }
 }
 
@@ -4813,6 +11156,7 @@ mod tests {
     use settings::WorktreeId;
     use theme::LoadThemes;
     use util::rel_path::RelPath;
+    use workspace::dock::PanelHandle as _;
 
     use super::*;
 
@@ -4821,6 +11165,146 @@ mod tests {
             worktree_id,
             path: Arc::from(RelPath::from_unix_str(value).expect("fixture path")),
         }
+    }
+
+    fn saved_worktree_configuration(worktree_id: WorktreeId, label: String) -> SavedConfiguration {
+        SavedConfiguration {
+            worktree_id,
+            source: TaskSourceKind::Worktree {
+                id: worktree_id,
+                directory_in_worktree: RelPath::from_unix_str(".zed")
+                    .expect("fixture task directory")
+                    .into(),
+                id_base: "fixture".into(),
+            },
+            label,
+        }
+    }
+
+    #[test]
+    fn maven_operation_options_accept_cli_profile_lists_and_thread_values() {
+        let expected = MavenOperationOptions {
+            profiles: vec![
+                MavenOperationProfile {
+                    id: "ci".into(),
+                    active: true,
+                },
+                MavenOperationProfile {
+                    id: "legacy".into(),
+                    active: false,
+                },
+            ],
+            threads: Some("1C".parse().expect("thread multiplier")),
+            ..Default::default()
+        };
+        for input in [
+            r#"["--activate-profiles","+ci,!legacy","--threads","1C"]"#,
+            r#"["-P","ci,!legacy","-T","1C"]"#,
+            r#"["--activate-profiles=ci,!legacy","--threads=1C"]"#,
+            r#"["-P=ci,!legacy","-T=1C"]"#,
+            r#"["-Pci,!legacy","-T1C"]"#,
+            r#"["-Pci","-P!legacy","--threads=1C"]"#,
+        ] {
+            assert_eq!(
+                parse_maven_operation_options(input).expect("valid Maven CLI option spelling"),
+                expected,
+                "{input}"
+            );
+        }
+        for input in [
+            r#"["--activate-profiles"]"#,
+            r#"["-P","--non-recursive"]"#,
+            r#"["--activate-profiles=ci,,legacy"]"#,
+            r#"["-Pci,!"]"#,
+            r#"["-P="]"#,
+            r#"["--threads"]"#,
+            r#"["-T","--fail-fast"]"#,
+            r#"["--threads","2","-T3"]"#,
+        ] {
+            assert!(parse_maven_operation_options(input).is_err(), "{input}");
+        }
+        let profiles = (0..33)
+            .map(|index| format!("profile{index}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let too_many_profiles = serde_json::to_string(&["-P", &profiles]).expect("profile list");
+        assert!(parse_maven_operation_options(&too_many_profiles).is_err());
+    }
+
+    #[test]
+    fn dependency_menu_targets_queue_eligibility_gates() {
+        let saved = HashMap::from([
+            (
+                LanguageToolNodeId("groovy-configuration:build-a".into()),
+                saved_worktree_configuration(WorktreeId::from_usize(1), "build".into()),
+            ),
+            (
+                LanguageToolNodeId("groovy-configuration:build-b".into()),
+                saved_worktree_configuration(WorktreeId::from_usize(2), "build".into()),
+            ),
+            (
+                LanguageToolNodeId("groovy-configuration:assemble".into()),
+                saved_worktree_configuration(WorktreeId::from_usize(3), "assemble".into()),
+            ),
+        ]);
+
+        // An operation row with room and a connected host admits the family.
+        let availability = ordered_queue_menu_availability(true, 3, true, true, &saved);
+        assert!(availability.add_to_queue);
+        assert!(availability.remove_last && availability.clear_queue);
+        assert!(availability.run_ordered);
+        assert_eq!(
+            availability
+                .configurations
+                .iter()
+                .map(|target| (usize::from(target.worktree_id), target.label.as_str()))
+                .collect::<Vec<_>>(),
+            [(3, "assemble"), (1, "build"), (2, "build")]
+        );
+
+        // Add to Queue only applies to eligible operation rows.
+        assert!(
+            !ordered_queue_menu_availability(false, 3, true, true, &saved).add_to_queue,
+            "a non-operation row offers no Add to Queue"
+        );
+        assert!(
+            !ordered_queue_menu_availability(true, 32, true, true, &saved).add_to_queue,
+            "a full queue offers no Add to Queue"
+        );
+        let unavailable = ordered_queue_menu_availability(true, 3, true, false, &saved);
+        assert!(!unavailable.add_to_queue);
+        assert!(unavailable.configurations.is_empty());
+
+        // An empty queue removes nothing and cannot run.
+        let availability = ordered_queue_menu_availability(true, 0, false, true, &saved);
+        assert!(!availability.remove_last && !availability.clear_queue);
+        assert!(
+            !availability.run_ordered,
+            "an empty queue cannot run ordered operations"
+        );
+
+        // Ordered execution requires a composable run even with a host.
+        assert!(
+            !ordered_queue_menu_availability(true, 3, false, true, &saved).run_ordered,
+            "a non-composable ordered selection cannot run"
+        );
+
+        // The selector is bounded.
+        let mut saved = HashMap::new();
+        for index in 0..12 {
+            saved.insert(
+                LanguageToolNodeId(format!("groovy-configuration:c{index}")),
+                saved_worktree_configuration(
+                    WorktreeId::from_usize(index),
+                    format!("config-{index}"),
+                ),
+            );
+        }
+        assert_eq!(
+            bounded_saved_configurations(&saved).len(),
+            8,
+            "the run-configuration selector stays bounded"
+        );
     }
 
     #[gpui::test]
@@ -4869,8 +11353,8 @@ mod tests {
             panel.refresh(cx);
         });
         for maven in [true, false] {
-            panel.update(cx, |panel, cx| {
-                panel.apply_saved_build_selection(maven, cx);
+            panel.update_in(cx, |panel, window, cx| {
+                panel.apply_saved_build_selection(maven, window, cx);
                 assert!(panel.build_phase_token.is_none() && panel.build_phase_waiter.is_none());
                 assert!(
                     panel
@@ -4888,6 +11372,953 @@ mod tests {
             assert!(panel.host.visible_rows().is_empty());
             assert!(panel.navigation.is_empty());
         });
+    }
+
+    #[gpui::test]
+    async fn configuration_entry_points_run_saved_identity_and_report_stale(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            theme_settings::init(LoadThemes::JustBase, cx);
+            editor::init(cx);
+            crate::init(cx);
+            trusted_worktrees::init(DbTrustedPaths::default(), cx);
+        });
+        let fs = project::FakeFs::new(cx.executor());
+        fs.insert_tree(
+            "/groovy-config",
+            serde_json::json!({"pom.xml": "<project/>", "mvnw": "fixture", "mvnw.cmd": "fixture", "build.gradle": "", "gradlew": "fixture", "gradlew.bat": "fixture", "Main.java": "class Main {}"}),
+        )
+        .await;
+        let project = Project::test(fs, ["/groovy-config".as_ref()], cx).await;
+        let worktree_store = project.read_with(cx, |project, _| project.worktree_store());
+        let worktree_id = project.read_with(cx, |project, cx| {
+            project
+                .worktrees(cx)
+                .next()
+                .expect("fixture worktree")
+                .read(cx)
+                .id()
+        });
+        let (container, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace = container.read_with(cx, |container, _| container.workspace().clone());
+        let trusted = cx.update(|_, cx| TrustedWorktrees::try_get_global(cx).expect("trust owner"));
+        trusted.update(cx, |trusted, cx| {
+            trusted.trust(
+                &worktree_store,
+                HashSet::from_iter([PathTrust::Worktree(worktree_id)]),
+                cx,
+            );
+        });
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let launch_gate = Arc::new(std::sync::Mutex::new(None));
+        let terminal_outcomes = Arc::new(std::sync::Mutex::new(VecDeque::new()));
+        workspace.update(cx, |workspace, _| {
+            workspace.set_terminal_provider(SavedConfigurationTerminal {
+                terminal: OperationTerminal(events.clone()),
+                launch_gate: launch_gate.clone(),
+                outcomes: terminal_outcomes.clone(),
+            })
+        });
+        let async_cx = cx.update(|window, cx| window.to_async(cx));
+        let panel = DependenciesPanel::load(workspace.downgrade(), async_cx)
+            .await
+            .expect("configuration panel");
+        panel.update(cx, |panel, _| panel.active = true);
+
+        let inventory = project.read_with(cx, |project, cx| {
+            project
+                .task_store()
+                .read(cx)
+                .task_inventory()
+                .cloned()
+                .expect("inventory")
+        });
+        let zed_dir = RelPath::from_unix_str(".zed").expect(".zed");
+        let user_tasks = std::path::Path::new("/groovy-config-user/tasks.json");
+        inventory.update(cx, |inventory, _| {
+            inventory
+                .update_file_based_tasks(
+                    project::task_store::TaskSettingsLocation::Worktree(
+                        settings::SettingsLocation {
+                            worktree_id,
+                            path: &zed_dir,
+                        },
+                    ),
+                    Some(
+                        serde_json::json!([{
+                            "label": "provider-build",
+                            "command": "mvn",
+                            "args": ["--offline", "test"],
+                            "cwd": "target/",
+                            "allow_concurrent_runs": false,
+                        }])
+                        .to_string(),
+                    )
+                    .as_deref(),
+                )
+                .expect("project task");
+            inventory
+                .update_file_based_tasks(
+                    project::task_store::TaskSettingsLocation::Global(user_tasks),
+                    Some(r#"[{"label":"provider-build","command":"gradle","args":["--offline","check"]}]"#),
+                )
+                .expect("user task with the same label");
+        });
+        let listed = inventory.read_with(cx, |inventory, cx| {
+            inventory.list_tasks(None, None, Some(worktree_id), cx)
+        });
+        assert!(listed.await.iter().any(|(source, template)| {
+            source.groovy_jvm_build_worktree() == Some(worktree_id)
+                && template.label == "Build Maven project"
+        }));
+        panel.update(cx, |panel, cx| panel.rebuild(cx));
+        let (row, project_target, user_target) = panel.read_with(cx, |panel, cx| {
+            let entries = &panel.configuration_selections;
+            assert!(
+                entries
+                    .values()
+                    .all(|target| target.label != "Build Maven project")
+            );
+            let (row, project_target) = entries
+                .iter()
+                .find(|(_, target)| {
+                    target.label == "provider-build"
+                        && matches!(target.source, TaskSourceKind::Worktree { .. })
+                })
+                .expect("project configuration row");
+            let (user_row, user_target) = entries
+                .iter()
+                .find(|(_, target)| {
+                    target.label == "provider-build"
+                        && matches!(target.source, TaskSourceKind::AbsPath { .. })
+                })
+                .expect("user configuration row");
+            assert_ne!(row, user_row);
+            let queue = panel.ordered_queue_menu(cx);
+            assert!(queue.configurations.contains(project_target));
+            assert!(queue.configurations.contains(user_target));
+            (row.clone(), project_target.clone(), user_target.clone())
+        });
+        panel.update(cx, |panel, _| panel.host.select(row));
+
+        // The keyboard shortcut handler runs the selected saved identity
+        // through the existing Tasks owner. The action is registered on the
+        // panel root like every other panel action; test windows do not
+        // display dock panels, so the handler is invoked directly through the
+        // same entry point the key context listener runs.
+        panel.update_in(cx, |panel, window, cx| {
+            panel.run_selected_or_recent_configuration(window, cx)
+        });
+        cx.run_until_parked();
+        let first = {
+            let events = events.lock().expect("Task events");
+            assert_eq!(
+                events.len(),
+                1,
+                "keyboard activation dispatched the saved configuration"
+            );
+            let event = &events[0];
+            assert_eq!(event.command.as_deref(), Some("mvn"));
+            assert_eq!(event.args, ["--offline", "test"]);
+            event.id.clone()
+        };
+
+        // The quick-run entry point targets the most recent configuration and
+        // selects the same saved identity, not a second copy.
+        let quick_run_target = panel
+            .read_with(cx, |panel, _| panel.recent_configuration().cloned())
+            .expect("current quick-run target");
+        assert_eq!(quick_run_target, project_target);
+        panel.update_in(cx, |panel, window, cx| {
+            panel.run_configuration(quick_run_target.clone(), window, cx)
+        });
+        cx.run_until_parked();
+        {
+            let events = events.lock().expect("Task events");
+            assert_eq!(events.len(), 2);
+            assert_eq!(
+                events[1].id, first,
+                "quick-run selects the same saved identity"
+            );
+        }
+
+        panel.update_in(cx, |panel, window, cx| {
+            panel.run_ordered_configuration(
+                &RunOrderedConfiguration {
+                    source: None,
+                    ..project_target.queue_action()
+                },
+                window,
+                cx,
+            );
+            assert!(
+                panel.configuration_notice.as_deref().is_some_and(|notice| {
+                    notice.contains("Choose a current saved configuration")
+                })
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(events.lock().expect("Task events").len(), 2);
+
+        for target in [&user_target, &project_target] {
+            panel.update_in(cx, |panel, window, cx| {
+                panel.run_ordered_configuration(&target.queue_action(), window, cx);
+            });
+            cx.run_until_parked();
+        }
+        {
+            let events = events.lock().expect("Task events");
+            assert_eq!(events.len(), 4);
+            assert_eq!(events[2].command.as_deref(), Some("gradle"));
+            assert_eq!(events[2].args, ["--offline", "check"]);
+            assert_ne!(events[2].id, first);
+            assert_eq!(events[3].id, first);
+        }
+
+        let project_tasks = || {
+            project::task_store::TaskSettingsLocation::Worktree(settings::SettingsLocation {
+                worktree_id,
+                path: &zed_dir,
+            })
+        };
+        panel.update_in(cx, |panel, window, cx| {
+            panel.run_configuration(project_target.clone(), window, cx);
+            inventory.update(cx, |inventory, _| {
+                inventory
+                    .update_file_based_tasks(
+                        project_tasks(),
+                        Some(r#"[{"label":"provider-build","command":"mvn","args":["--offline","verify"]}]"#),
+                    )
+                    .expect("replace the selected task before its queued launch");
+            });
+        });
+        cx.run_until_parked();
+        let after_replacement = events.lock().expect("Task events").len();
+
+        inventory.update(cx, |inventory, _| {
+            inventory
+                .update_file_based_tasks(
+                    project_tasks(),
+                    Some(r#"[{"label":"provider-build","command":"mvn","args":["--offline","verify"]},
+                             {"label":"provider-build","command":"mvn","args":["--offline","clean"]}]"#),
+                )
+                .expect("duplicate labels from one saved source");
+        });
+        panel.update(cx, |panel, cx| panel.rebuild(cx));
+        panel.update_in(cx, |panel, window, cx| {
+            panel.run_configuration(project_target.clone(), window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            (after_replacement, events.lock().expect("Task events").len()),
+            (4, 4),
+            "an edited or ambiguous saved configuration must never launch"
+        );
+        panel.read_with(cx, |panel, _| {
+            assert!(
+                panel
+                    .configuration_notice
+                    .as_deref()
+                    .is_some_and(|notice| notice.contains("ambiguous"))
+            );
+        });
+
+        inventory.update(cx, |inventory, _| {
+            inventory
+                .update_file_based_tasks(
+                    project_tasks(),
+                    Some(r#"[{"label":"provider-build","command":"mvn","args":["--offline","verify"]}]"#),
+                )
+                .expect("restore the unique configuration");
+        });
+        let (reached_terminal, mut terminal_reached) = futures::channel::oneshot::channel();
+        let (release_terminal, terminal_release) = futures::channel::oneshot::channel();
+        *launch_gate.lock().expect("terminal gate") = Some((reached_terminal, terminal_release));
+        panel.update_in(cx, |panel, window, cx| {
+            panel.run_configuration(project_target.clone(), window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            terminal_reached.try_recv().expect("terminal preparing"),
+            Some(())
+        );
+        trusted.update(cx, |trusted, cx| {
+            trusted.restrict(
+                worktree_store.downgrade(),
+                HashSet::from_iter([PathTrust::Worktree(worktree_id)]),
+                cx,
+            );
+        });
+        release_terminal.send(()).expect("release terminal launch");
+        cx.run_until_parked();
+        assert_eq!(
+            events.lock().expect("Task events").len(),
+            4,
+            "the terminal check must reject trust revoked after preparation"
+        );
+        trusted.update(cx, |trusted, cx| {
+            trusted.trust(
+                &worktree_store,
+                HashSet::from_iter([PathTrust::Worktree(worktree_id)]),
+                cx,
+            );
+        });
+
+        // A removed saved task never dispatches: the entry point reports the
+        // configuration stale and drops it from the recent history.
+        inventory.update(cx, |inventory, _| {
+            inventory
+                .update_file_based_tasks(
+                    project::task_store::TaskSettingsLocation::Worktree(
+                        settings::SettingsLocation {
+                            worktree_id,
+                            path: &zed_dir,
+                        },
+                    ),
+                    None,
+                )
+                .expect("remove project task");
+        });
+        panel.update(cx, |panel, cx| panel.rebuild(cx));
+        cx.run_until_parked();
+        panel.update_in(cx, |panel, window, cx| {
+            assert_eq!(panel.recent_configuration(), Some(&user_target));
+            panel.run_configuration(quick_run_target, window, cx);
+        });
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, _| {
+            let notice = panel.configuration_notice.as_deref().expect("stale notice");
+            assert!(notice.contains("no longer saved"), "{notice}");
+            assert!(
+                !panel
+                    .recent_configurations
+                    .iter()
+                    .any(|target| target == &project_target),
+                "the removed source leaves the recent history"
+            );
+            assert!(panel.recent_configurations.contains(&user_target));
+        });
+        panel.update_in(cx, |panel, window, cx| {
+            panel.run_ordered_configuration(&project_target.queue_action(), window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            events.lock().expect("Task events").len(),
+            4,
+            "a stale configuration cannot run the same label from another source"
+        );
+
+        // The recent history is bounded and deduplicated.
+        panel.update(cx, |panel, _| {
+            for index in 0..12 {
+                panel.record_recent_configuration(saved_worktree_configuration(
+                    worktree_id,
+                    format!("config-{index}"),
+                ));
+            }
+            panel.record_recent_configuration(saved_worktree_configuration(
+                worktree_id,
+                "config-7".into(),
+            ));
+            assert_eq!(
+                panel.recent_configurations.len(),
+                RECENT_CONFIGURATION_LIMIT
+            );
+            assert_eq!(
+                panel
+                    .recent_configurations
+                    .front()
+                    .map(|target| target.label.as_str()),
+                Some("config-7"),
+                "re-activation moves the entry to the front"
+            );
+        });
+
+        let prerequisites = serde_json::json!([
+            {"label":"generate", "command":"primary", "tags":["before-launch:z-first", "before-launch:a-second"]},
+            {"label":"a-second", "command":"second", "tags":["before-launch:shared"]},
+            {"label":"z-first", "command":"first", "tags":["before-launch:shared"]},
+            {"label":"shared", "command":"common"},
+            {"label":"loop", "command":"loop", "tags":["before-launch:loop-peer"]},
+            {"label":"loop-peer", "command":"loop-peer", "tags":["before-launch:loop"]},
+            {"label":"missing", "command":"missing", "tags":["before-launch:unknown"]},
+            {"label":"duplicate", "command":"duplicate", "tags":["before-launch:shared", "before-launch:shared"]},
+            {"label":"ambiguous", "command":"ambiguous", "tags":["before-launch:two-matches"]},
+            {"label":"two-matches", "command":"first-match"},
+            {"label":"two-matches", "command":"second-match"},
+        ]);
+        let set_prerequisites = |tasks: &serde_json::Value, cx: &mut gpui::VisualTestContext| {
+            inventory.update(cx, |inventory, _| {
+                inventory
+                    .update_file_based_tasks(project_tasks(), Some(&tasks.to_string()))
+                    .expect("saved configurations and prerequisites");
+            });
+            panel.update(cx, |panel, cx| panel.rebuild(cx));
+        };
+        set_prerequisites(&prerequisites, cx);
+        let run_with_prerequisites = |label: &str, cx: &mut gpui::VisualTestContext| {
+            panel.update_in(cx, |panel, window, cx| {
+                let row = panel
+                    .configuration_selections
+                    .iter()
+                    .find_map(|(row, target)| (target.label == label).then(|| row.clone()))
+                    .expect("configuration row");
+                panel.host.select(row);
+                panel.run_selected_or_recent_configuration(window, cx);
+            });
+            cx.run_until_parked();
+        };
+        let notice_contains = |phrase: &str, cx: &mut gpui::VisualTestContext| {
+            assert!(
+                panel.read_with(cx, |panel, _| {
+                    panel
+                        .configuration_notice
+                        .as_deref()
+                        .is_some_and(|notice| notice.contains(phrase))
+                }),
+                "expected notice containing {phrase}"
+            );
+        };
+        events.lock().expect("Task events").clear();
+        for (label, phrase) in [
+            ("loop", "cycle"),
+            ("missing", "not a saved task"),
+            ("duplicate", "listed more than once"),
+            ("ambiguous", "ambiguous across saved tasks"),
+        ] {
+            run_with_prerequisites(label, cx);
+            notice_contains(phrase, cx);
+        }
+        assert!(events.lock().expect("Task events").is_empty());
+
+        let (reached, mut reached_terminal) = oneshot::channel();
+        let (release, wait) = oneshot::channel();
+        *launch_gate.lock().expect("terminal gate") = Some((reached, wait));
+        run_with_prerequisites("generate", cx);
+        assert_eq!(
+            reached_terminal
+                .try_recv()
+                .expect("first prerequisite preparing"),
+            Some(())
+        );
+        run_with_prerequisites("generate", cx);
+        notice_contains("already active", cx);
+        let mut edited = prerequisites.clone();
+        edited[2]["command"] = "changed-after-schedule".into();
+        set_prerequisites(&edited, cx);
+        release.send(()).expect("release first prerequisite");
+        cx.run_until_parked();
+        assert!(events.lock().expect("Task events").is_empty());
+        notice_contains("Remaining Tasks were skipped", cx);
+
+        set_prerequisites(&prerequisites, cx);
+        let prerequisite_commands = || {
+            events
+                .lock()
+                .expect("Task events")
+                .iter()
+                .filter_map(|event| event.command.clone())
+                .collect::<Vec<_>>()
+        };
+        #[cfg(unix)]
+        let failed_prerequisite = std::os::unix::process::ExitStatusExt::from_raw(256);
+        #[cfg(windows)]
+        let failed_prerequisite = std::os::windows::process::ExitStatusExt::from_raw(1);
+        for (outcome, phrase) in [
+            (Some(failed_prerequisite), "failed"),
+            (None, "was cancelled"),
+        ] {
+            terminal_outcomes
+                .lock()
+                .expect("terminal outcomes")
+                .push_back(outcome);
+            run_with_prerequisites("generate", cx);
+            assert_eq!(prerequisite_commands(), ["common"]);
+            notice_contains(phrase, cx);
+            events.lock().expect("Task events").clear();
+        }
+        run_with_prerequisites("generate", cx);
+        assert_eq!(
+            prerequisite_commands(),
+            ["common", "first", "second", "primary"]
+        );
+        notice_contains("before-launch Tasks completed", cx);
+        assert!(inventory.read_with(cx, |inventory, _| {
+            inventory
+                .last_scheduled_task(None)
+                .is_some_and(|(_, task)| task.original_task().label == "generate")
+        }));
+
+        let mut parallel_prerequisites = prerequisites.clone();
+        for task in parallel_prerequisites
+            .as_array_mut()
+            .expect("saved Task list")
+        {
+            task["allow_concurrent_runs"] = true.into();
+        }
+        set_prerequisites(&parallel_prerequisites, cx);
+        events.lock().expect("Task events").clear();
+        let (reached, mut reached_terminal) = oneshot::channel();
+        let (release, wait) = oneshot::channel();
+        *launch_gate.lock().expect("terminal gate") = Some((reached, wait));
+        run_with_prerequisites("generate", cx);
+        assert_eq!(
+            reached_terminal
+                .try_recv()
+                .expect("first parallel prerequisite preparing"),
+            Some(())
+        );
+        run_with_prerequisites("generate", cx);
+        assert_eq!(
+            prerequisite_commands(),
+            ["common", "first", "second", "primary"]
+        );
+        release.send(()).expect("release the first parallel launch");
+        cx.run_until_parked();
+        assert_eq!(
+            prerequisite_commands(),
+            [
+                "common", "first", "second", "primary", "common", "first", "second", "primary"
+            ]
+        );
+
+        let languages = project.read_with(cx, |project, _| project.languages().clone());
+        languages.add(Arc::new(Language::new(
+            LanguageConfig {
+                name: "Java".into(),
+                matcher: LanguageMatcher {
+                    path_suffixes: vec!["java".into()],
+                    ..Default::default()
+                }
+                .into(),
+                ..Default::default()
+            },
+            None,
+        )));
+        let mut servers = languages.register_fake_lsp(
+            "Java",
+            FakeLspAdapter {
+                name: "jdtls",
+                ..Default::default()
+            },
+        );
+        let (_buffer, _open_handle) = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer_with_lsp("/groovy-config/Main.java", cx)
+            })
+            .await
+            .expect("open Java source");
+        let _java_server = servers.next().await.expect("live JDTLS");
+        cx.run_until_parked();
+        inventory.update(cx, |inventory, _| {
+            inventory
+                .update_file_based_tasks(
+                    project_tasks(),
+                    Some(
+                        r#"[
+                    {"label":"setup-z","command":"prepare","tags":["before-run"]},
+                    {"label":"setup-a","command":"verify","tags":["before-run"]},
+                    {"label":"cleanup","command":"finish","tags":["after-run"]},
+                    {"label":"unrelated","command":"skip","tags":["after-build"]}
+                ]"#,
+                    ),
+                )
+                .expect("saved run hooks");
+        });
+        events.lock().expect("Task events").clear();
+        panel.update_in(cx, |panel, window, cx| {
+            panel.rebuild(cx);
+            let hook = panel
+                .configuration_selections
+                .values()
+                .find(|target| target.label == "setup-z")
+                .expect("saved hook")
+                .clone();
+            panel.run_configuration(hook, window, cx);
+            assert!(panel.configuration_notice.as_deref()
+                .is_some_and(|notice| notice.contains("cannot also be its own before-run Task")));
+        });
+        cx.run_until_parked();
+        assert!(events.lock().expect("Task events").is_empty());
+        let (reached, mut reached_terminal) = oneshot::channel();
+        let (release, wait) = oneshot::channel();
+        *launch_gate.lock().expect("terminal gate") = Some((reached, wait));
+        let run = |cx: &mut gpui::VisualTestContext| {
+            panel.update_in(cx, |panel, window, cx| {
+                panel.run_configuration(user_target.clone(), window, cx)
+            });
+            cx.run_until_parked();
+        };
+        run(cx);
+        assert_eq!(
+            reached_terminal.try_recv().expect("first hook preparing"),
+            Some(())
+        );
+        assert!(panel.read_with(cx, |panel, _| {
+            panel
+                .configuration_notice
+                .as_deref()
+                .is_some_and(|notice| notice == "Running before-run Task 'setup-z'")
+        }));
+        run(cx);
+        assert!(panel.read_with(cx, |panel, _| {
+            panel
+                .configuration_notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("already active"))
+        }));
+        release.send(()).expect("release first hook");
+        cx.run_until_parked();
+        let commands = || {
+            events
+                .lock()
+                .expect("Task events")
+                .iter()
+                .filter_map(|task| task.command.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(commands(), ["prepare", "verify", "gradle", "finish"]);
+        assert!(
+            inventory.read_with(cx, |inventory, _| {
+                inventory
+                    .last_scheduled_task(None)
+                    .is_some_and(|(source, task)| {
+                        source == user_target.source
+                            && task.original_task().label == user_target.label
+                    })
+            }),
+            "run hooks must not replace the user's selected Task in history"
+        );
+
+        #[cfg(unix)]
+        let failed = std::os::unix::process::ExitStatusExt::from_raw(256);
+        #[cfg(windows)]
+        let failed = std::os::windows::process::ExitStatusExt::from_raw(1);
+        terminal_outcomes
+            .lock()
+            .expect("terminal outcomes")
+            .push_back(Some(failed));
+        events.lock().expect("Task events").clear();
+        run(cx);
+        assert_eq!(commands(), ["prepare"]);
+        assert!(panel.read_with(cx, |panel, _| {
+            panel
+                .configuration_notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("before-run Task 'setup-z' failed"))
+        }));
+
+        terminal_outcomes.lock().expect("terminal outcomes").extend(
+            [Some(std::process::ExitStatus::default()); 2]
+                .into_iter()
+                .chain([None]),
+        );
+        events.lock().expect("Task events").clear();
+        run(cx);
+        assert_eq!(commands(), ["prepare", "verify", "gradle"]);
+        assert!(panel.read_with(cx, |panel, _| {
+            panel
+                .configuration_notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("run Task 'provider-build' was cancelled"))
+        }));
+        events.lock().expect("Task events").clear();
+        run(cx);
+        assert_eq!(commands(), ["prepare", "verify", "gradle", "finish"]);
+        inventory.update(cx, |inventory, _| {
+            inventory
+                .update_file_based_tasks(
+                    project_tasks(),
+                    Some(
+                        r#"[
+                    {"label":"before-built","command":"before-built","tags":["before-build"]},
+                    {"label":"after-built","command":"after-built","tags":["after-build"]},
+                    {"label":"before-rebuilt","command":"before-rebuilt","tags":["before-rebuild"]},
+                    {"label":"after-rebuilt","command":"after-rebuilt","tags":["after-rebuild"]},
+                    {"label":"unrelated","command":"skip","tags":["before-sync"]}
+                ]"#,
+                    ),
+                )
+                .expect("saved Build and Rebuild hooks");
+        });
+        let generated = inventory
+            .read_with(cx, |inventory, cx| {
+                inventory.list_tasks(None, None, Some(worktree_id), cx)
+            })
+            .await;
+        let root = project.read_with(cx, |project, cx| {
+            project
+                .worktree_for_id(worktree_id, cx)
+                .expect("worktree")
+                .read(cx)
+                .abs_path()
+        });
+        let mut task_cx = task::TaskContext {
+            cwd: Some(root.to_path_buf()),
+            ..Default::default()
+        };
+        task_cx.task_variables.insert(
+            task::VariableName::WorktreeRoot,
+            root.to_string_lossy().into_owned(),
+        );
+        let selected = |label: &str| {
+            let (source, template) = generated
+                .iter()
+                .find(|(source, task)| {
+                    source.groovy_jvm_build_worktree() == Some(worktree_id) && task.label == label
+                })
+                .expect("typed generated wrapper Task");
+            (
+                source.clone(),
+                template
+                    .resolve_task(&source.to_id_base(), &task_cx)
+                    .expect("resolve generated Task"),
+            )
+        };
+        let schedule = |label: &str, cx: &mut gpui::VisualTestContext| {
+            let (source, task) = selected(label);
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.schedule_resolved_task(source, task, false, window, cx)
+            });
+            cx.run_until_parked();
+        };
+        let (before_ready, ready) = oneshot::channel();
+        let (release_before, before_released) = oneshot::channel();
+        *launch_gate.lock().expect("terminal gate") = Some((before_ready, before_released));
+        events.lock().expect("Task events").clear();
+        schedule("Build Maven project", cx);
+        ready.await.expect("before-build Task is preparing");
+        assert!(
+            commands().is_empty(),
+            "the main build waits for its before-build Task"
+        );
+        schedule("Rebuild Gradle project", cx);
+        assert!(
+            commands().is_empty(),
+            "reentry cannot start a second build sequence"
+        );
+        release_before.send(()).expect("release before-build Task");
+        cx.run_until_parked();
+        let labels_and_args = || {
+            events
+                .lock()
+                .expect("Task events")
+                .iter()
+                .map(|task| (task.full_label.clone(), task.args.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            labels_and_args(),
+            [
+                ("before-built".to_owned(), vec![]),
+                ("Build Maven project".to_owned(), vec!["package".to_owned()]),
+                ("after-built".to_owned(), vec![]),
+            ]
+        );
+        assert!(inventory.read_with(cx, |inventory, _| {
+            inventory
+                .last_scheduled_task(None)
+                .is_some_and(|(source, task)| {
+                    source == selected("Build Maven project").0
+                        && task.original_task().label == "Build Maven project"
+                })
+        }));
+
+        for (action, before, after, args) in [
+            (
+                "Build Gradle project",
+                "before-built",
+                "after-built",
+                vec!["build"],
+            ),
+            (
+                "Rebuild Maven project",
+                "before-rebuilt",
+                "after-rebuilt",
+                vec!["clean", "package"],
+            ),
+            (
+                "Rebuild Gradle project",
+                "before-rebuilt",
+                "after-rebuilt",
+                vec!["clean", "build"],
+            ),
+        ] {
+            events.lock().expect("Task events").clear();
+            schedule(action, cx);
+            assert_eq!(
+                labels_and_args(),
+                [
+                    (before.to_owned(), vec![]),
+                    (
+                        action.to_owned(),
+                        args.into_iter().map(str::to_owned).collect()
+                    ),
+                    (after.to_owned(), vec![]),
+                ]
+            );
+        }
+        for outcome in [Some(failed), None] {
+            events.lock().expect("Task events").clear();
+            terminal_outcomes
+                .lock()
+                .expect("terminal outcomes")
+                .extend([Some(std::process::ExitStatus::default()), outcome]);
+            schedule("Rebuild Maven project", cx);
+            assert_eq!(
+                labels_and_args()
+                    .into_iter()
+                    .map(|(label, _)| label)
+                    .collect::<Vec<_>>(),
+                ["before-rebuilt", "Rebuild Maven project"],
+                "a failed or cancelled main Task skips after-rebuild"
+            );
+        }
+        events.lock().expect("Task events").clear();
+        terminal_outcomes
+            .lock()
+            .expect("terminal outcomes")
+            .push_back(Some(failed));
+        schedule("Build Gradle project", cx);
+        assert_eq!(
+            commands(),
+            ["before-built"],
+            "a failed before-build Task skips the wrapper"
+        );
+        assert!(!project.read_with(cx, |project, cx| {
+            project
+                .lsp_store()
+                .read(cx)
+                .jvm_trigger_is_armed(worktree_id, JvmTaskTrigger::BeforeBuild)
+        }));
+        events.lock().expect("Task events").clear();
+        let (_, same_label) = selected("Build Maven project");
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.schedule_resolved_task(
+                TaskSourceKind::UserInput,
+                same_label,
+                true,
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            labels_and_args()
+                .into_iter()
+                .map(|(label, _)| label)
+                .collect::<Vec<_>>(),
+            ["Build Maven project"],
+            "saved hooks are scoped to the generated Task source"
+        );
+        inventory.update(cx, |inventory, _| {
+            inventory.update_file_based_tasks(
+                project_tasks(),
+                Some(r#"[{"label":"after-built","command":"after-built","tags":["after-build"]}]"#),
+            ).expect("after-build hook");
+        });
+        let (main_ready, ready) = oneshot::channel();
+        let (release_main, main_released) = oneshot::channel();
+        *launch_gate.lock().expect("terminal gate") = Some((main_ready, main_released));
+        events.lock().expect("Task events").clear();
+        schedule("Build Maven project", cx);
+        ready.await.expect("main wrapper Task is preparing");
+        trusted.update(cx, |trusted, cx| {
+            trusted.restrict(
+                worktree_store.downgrade(),
+                HashSet::from_iter([PathTrust::Worktree(worktree_id)]),
+                cx,
+            );
+        });
+        release_main
+            .send(())
+            .expect("release wrapper after trust revocation");
+        cx.run_until_parked();
+        assert!(
+            commands().is_empty(),
+            "revoked trust blocks the main build and its after-build Task"
+        );
+        assert!(!project.read_with(cx, |project, cx| {
+            project
+                .lsp_store()
+                .read(cx)
+                .jvm_trigger_is_armed(worktree_id, JvmTaskTrigger::BeforeBuild)
+        }));
+    }
+
+    #[test]
+    fn ordered_operations_section_persists_collapsed_by_default() {
+        // The ordered-operations section is disclosure-collapsed by default.
+        assert!(!BuildViewPreferences::default().ordered_operations_expanded);
+
+        // A current-version round trip preserves an expanded section.
+        let state = BuildViewPreferences {
+            ordered_operations_expanded: true,
+            ..Default::default()
+        };
+        let serialized = serde_json::to_string(&state).expect("serialize preferences");
+        let restored = BuildViewPreferences::restore(Some(&serialized)).expect("restore");
+        assert!(restored.ordered_operations_expanded);
+
+        // A version-8 payload predates the disclosure state: every saved
+        // preference survives the migration and the section stays collapsed.
+        let mut previous: serde_json::Value =
+            serde_json::from_str(&serialized).expect("schema 8 fixture");
+        if let Some(object) = previous.as_object_mut() {
+            object.remove("ordered_operations_expanded");
+            object.insert("version".into(), serde_json::json!(8));
+        }
+        let migrated =
+            BuildViewPreferences::restore(Some(&previous.to_string())).expect("schema 8 migration");
+        assert_eq!(migrated.version, VIEW_STATE_VERSION);
+        assert!(!migrated.ordered_operations_expanded);
+        assert_eq!(migrated.view, BuildToolView::Dependencies);
+        assert_eq!(
+            migrated.ordered_operations_expanded, false,
+            "the migrated section stays collapsed"
+        );
+    }
+
+    #[test]
+    fn dock_pinning_preserves_existing_workspace_preferences() {
+        let pinned = BuildViewPreferences {
+            view: BuildToolView::Maven,
+            dock_position: settings::DockPosition::Bottom,
+            ordered_operations_expanded: true,
+            ..Default::default()
+        };
+        let mut previous = serde_json::to_value(&pinned).expect("version 9 preferences");
+        previous["version"] = serde_json::json!(9);
+        assert_eq!(
+            BuildViewPreferences::restore(Some(&previous.to_string()))
+                .expect("migrated preferences"),
+            pinned
+        );
+        let unpinned = BuildViewPreferences {
+            dock_mode: DockMode::Unpinned,
+            ..pinned
+        };
+        previous["version"] = serde_json::json!(10);
+        previous["dock_unpinned"] = serde_json::json!(true);
+        assert_eq!(
+            BuildViewPreferences::restore(Some(&previous.to_string()))
+                .expect("version 10 migration"),
+            unpinned
+        );
+        let overlay = BuildViewPreferences {
+            dock_mode: DockMode::Overlay,
+            ..unpinned
+        };
+        let serialized = serde_json::to_string(&overlay).expect("workspace preferences");
+        assert_eq!(
+            BuildViewPreferences::restore(Some(&serialized)).expect("restored preferences"),
+            overlay
+        );
     }
 
     #[test]
@@ -4925,6 +12356,10 @@ mod tests {
         previous_three["version"] = serde_json::json!(3);
         previous_three
             .as_object_mut()
+            .expect("schema fixture")
+            .remove("ordered_operations_expanded");
+        previous_three
+            .as_object_mut()
             .expect("old schema")
             .remove("graph_fact_filter");
         previous_three
@@ -4934,7 +12369,15 @@ mod tests {
         previous_three
             .as_object_mut()
             .expect("record")
+            .remove("graph_fact_presentation");
+        previous_three
+            .as_object_mut()
+            .expect("record")
             .remove("dock_position");
+        previous_three
+            .as_object_mut()
+            .expect("record")
+            .remove("show_ignored");
         let mut expected_three = state.clone();
         expected_three.dock_position = settings::DockPosition::Right;
         assert_eq!(
@@ -4947,6 +12390,10 @@ mod tests {
         previous_two["version"] = serde_json::json!(2);
         previous_two
             .as_object_mut()
+            .expect("schema fixture")
+            .remove("ordered_operations_expanded");
+        previous_two
+            .as_object_mut()
             .expect("old schema")
             .remove("graph_fact_filter");
         previous_two
@@ -4956,11 +12403,19 @@ mod tests {
         previous_two
             .as_object_mut()
             .expect("record")
+            .remove("graph_fact_presentation");
+        previous_two
+            .as_object_mut()
+            .expect("record")
             .remove("show_basic_maven_phases");
         previous_two
             .as_object_mut()
             .expect("record")
             .remove("dock_position");
+        previous_two
+            .as_object_mut()
+            .expect("record")
+            .remove("show_ignored");
         let mut expected = state;
         expected.show_basic_maven_phases = false;
         expected.dock_position = settings::DockPosition::Right;
@@ -5002,6 +12457,7 @@ mod tests {
             settings::DockPosition::Left,
             settings::DockPosition::Bottom,
             settings::DockPosition::Right,
+            settings::DockPosition::Top,
         ] {
             let preferences = BuildViewPreferences {
                 dock_position: position,
@@ -5015,7 +12471,7 @@ mod tests {
                 preferences
             );
         }
-        for position in ["top", "floating", "window", "private-canary"] {
+        for position in ["floating", "window", "private-canary"] {
             let mut foreign: serde_json::Value =
                 serde_json::from_str(&serialized).expect("position fixture");
             foreign["dock_position"] = serde_json::json!(position);
@@ -5040,6 +12496,403 @@ mod tests {
             "resolution": serde_json::from_str::<serde_json::Value>(response["projects"][0]["graphJson"].as_str().expect("graph JSON")).expect("resolution graph"),
         })).expect("captured Gradle facts");
         (maven, gradle)
+    }
+
+    fn gradle_graph_snapshot(
+        gradle: project::jvm_project::GradleDependencyGraph,
+    ) -> (JdtlsProjectSnapshot, ProjectPath) {
+        let worktree_id = WorktreeId::from_usize(1);
+        let module_root = path(worktree_id, "application");
+        (
+            JdtlsProjectSnapshot {
+                metadata: Default::default(),
+                server_id: lsp::LanguageServerId(1),
+                worktree_id,
+                generation: 2,
+                partial: false,
+                projects: vec![project::jvm_project::JdtlsProject {
+                    module_root: module_root.clone(),
+                    membership: project::jvm_project::JdtlsProjectMembership::ImportedJava,
+                    imported_build_kind: project::jvm_project::JdtlsImportedBuildKind::Gradle,
+                    source_roots: Vec::new(),
+                    project_references: Vec::new(),
+                    library_entries: 0,
+                    library_files: Vec::new(),
+                    library_artifacts: Vec::new(),
+                    project_vm_known: false,
+                    project_vm_java_major: None,
+                    server_launch_java_major: None,
+                    java_source_level: None,
+                    java_target_level: None,
+                    gradle: Some(project::jvm_project::GradleProject {
+                        dependency_graph: Some(std::sync::Arc::new(gradle)),
+                        build_root: path(worktree_id, ""),
+                        project_path: ":application".into(),
+                        tasks: Vec::new(),
+                        source_sets_known: false,
+                        source_sets: Vec::new(),
+                        configurations_known: false,
+                        configurations: Vec::new(),
+                    }),
+                    maven: None,
+                }],
+            },
+            module_root,
+        )
+    }
+
+    #[test]
+    fn conflict_origin_inspection_reports_requested_versions_and_unknown_origins() {
+        let (_, gradle) = captured_graphs();
+        let winner_id = gradle
+            .resolution
+            .components
+            .iter()
+            .find(|component| {
+                component.conflict_resolution && component.module.as_deref() == Some("shared")
+            })
+            .expect("captured conflict winner")
+            .id
+            .clone();
+        let winner_id_borrowed = winner_id.as_str();
+        // Origin navigation retains only the mediation facts that resolved
+        // into the selected winner; relation positions stay aligned with the
+        // full edge order.
+        let relations = gradle_inspection_relations(&gradle, GraphInspectionMode::ConflictOrigins);
+        let (indices, distance) = graph_inspection_edges(
+            &gradle.resolution.root_component,
+            winner_id_borrowed,
+            &relations,
+            GraphInspectionMode::ConflictOrigins,
+        );
+        assert_eq!(
+            distance, None,
+            "origin navigation does not compute distances"
+        );
+        let requested_versions = indices
+            .iter()
+            .filter_map(|index| gradle.resolution.edges.get(*index))
+            .filter_map(|edge| match &edge.requested {
+                project::jvm_project::GradleDependencySelector::Module { version, .. } => {
+                    Some(version.as_str())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            requested_versions.contains(&"1.0") && requested_versions.contains(&"2.0"),
+            "both diamond branches stay reported: {requested_versions:?}"
+        );
+        let (snapshot, module_root) = gradle_graph_snapshot(gradle);
+        let inspection = GraphInspection {
+            selection: GraphSelection {
+                server_id: lsp::LanguageServerId(1),
+                generation: 2,
+                target: GraphQueryTarget::Gradle {
+                    module: module_root,
+                    configuration: "parityGraph".into(),
+                },
+            },
+            node: winner_id,
+            anchor: None,
+            set_members: Vec::new(),
+            mode: GraphInspectionMode::ConflictOrigins,
+            maven_scope: MavenGraphScope::All,
+        };
+        let (_, row) = graph_inspection_row(&snapshot, BuildToolView::Gradle, &inspection)
+            .expect("conflict-origin inspection");
+        assert_eq!(row.label, "Conflict origins");
+        assert!(
+            row.accessibility_label
+                .contains("Conflict-origin mediation facts only")
+        );
+        assert!(
+            row.accessibility_label
+                .contains("source origin ranges and artifacts unavailable")
+        );
+        let edges = &row
+            .children
+            .iter()
+            .find(|group| group.label == "Inspected edges")
+            .expect("inspected edges group")
+            .children;
+        assert!(
+            edges.iter().any(|origin| origin.label.contains("1.0")
+                && origin.label.contains("2.0")
+                && origin.label.contains("shared")),
+            "each requested version names the winner it mediated to: {:?}",
+            edges
+                .iter()
+                .map(|origin| origin.label.clone())
+                .collect::<Vec<_>>()
+        );
+        assert!(edges.iter().all(|origin| {
+            origin.accessibility_label.contains("required")
+                && origin.accessibility_label.contains("preferred")
+                && origin.accessibility_label.contains("strict")
+                && origin.accessibility_label.contains("rejected")
+                && origin
+                    .accessibility_label
+                    .contains("source origin unavailable")
+        }));
+        assert!(
+            edges
+                .iter()
+                .all(|origin| origin.accessibility_label.contains("rejected"))
+                && edges
+                    .iter()
+                    .any(|origin| origin.accessibility_label.contains("3.0")),
+            "the rejected version fact from the captured constraint stays reported"
+        );
+    }
+
+    #[test]
+    fn all_usages_inspection_reports_transitive_users_over_admitted_facts() {
+        let (_, gradle) = captured_graphs();
+        let shared = gradle
+            .resolution
+            .components
+            .iter()
+            .find(|component| component.module.as_deref() == Some("shared"))
+            .expect("captured shared component")
+            .id
+            .clone();
+        // Reverse reachability includes the diamond branches and the root,
+        // but not components outside the selection's user set.
+        let relations = gradle_inspection_relations(&gradle, GraphInspectionMode::AllUsages);
+        let (indices, distance) = graph_inspection_edges(
+            &gradle.resolution.root_component,
+            shared.as_str(),
+            &relations,
+            GraphInspectionMode::AllUsages,
+        );
+        let user_count = distance.expect("transitive user count");
+        let used = indices
+            .iter()
+            .filter_map(|index| gradle.resolution.edges.get(*index))
+            .map(|edge| edge.from.as_str())
+            .collect::<std::collections::HashSet<_>>();
+        assert!(
+            used.iter().any(|from| from.contains(":application"))
+                && used.iter().any(|from| from.contains("\"left\""))
+                && used.iter().any(|from| from.contains("\"right\"")),
+            "root and both diamond branches reach the selection: {used:?}"
+        );
+        assert!(
+            !used.iter().any(|from| from.contains("missing")),
+            "unresolved edges never enter the usage set: {used:?}"
+        );
+        assert_eq!(used.len(), user_count, "count matches the user set");
+        // The usage subgraph stays bounded: a long user chain keeps the
+        // first bounded window of edges instead of growing unbounded.
+        let chain: Vec<(String, Option<String>)> = (0..600)
+            .map(|index| {
+                let from = format!("user-{index}");
+                let target = if index == 0 {
+                    None
+                } else {
+                    Some(format!("user-{}", index - 1))
+                };
+                (from, target)
+            })
+            .collect();
+        let borrowed = chain
+            .iter()
+            .map(|(from, target)| (from.as_str(), target.as_deref()))
+            .collect::<Vec<_>>();
+        let (indices, _) = graph_inspection_edges(
+            "user-0",
+            "user-0",
+            &borrowed,
+            GraphInspectionMode::AllUsages,
+        );
+        assert!(
+            indices.len() < 600,
+            "the usage subgraph stays bounded: {}",
+            indices.len()
+        );
+        let (snapshot, module_root) = gradle_graph_snapshot(gradle);
+        let inspection = GraphInspection {
+            selection: GraphSelection {
+                server_id: lsp::LanguageServerId(1),
+                generation: 2,
+                target: GraphQueryTarget::Gradle {
+                    module: module_root,
+                    configuration: "parityGraph".into(),
+                },
+            },
+            node: shared,
+            anchor: None,
+            set_members: Vec::new(),
+            mode: GraphInspectionMode::AllUsages,
+            maven_scope: MavenGraphScope::All,
+        };
+        let (_, row) = graph_inspection_row(&snapshot, BuildToolView::Gradle, &inspection)
+            .expect("all-usages inspection");
+        assert_eq!(row.label, "All usages");
+        assert!(
+            row.accessibility_label
+                .contains("transitively reach the selection")
+                && row.accessibility_label.contains("cannot prove absence"),
+            "coverage names the reverse-reachability scope: {}",
+            row.accessibility_label
+        );
+    }
+
+    #[test]
+    fn all_root_paths_inspection_enumerates_bounded_simple_paths() {
+        let edges: [(&str, Option<&str>); 13] = [
+            ("root", Some("left")),
+            ("root", Some("right")),
+            ("root", Some("mid")),
+            ("mid", Some("deep")),
+            ("deep", Some("selected")),
+            ("left", Some("selected")),
+            ("right", Some("selected")),
+            ("left", Some("root")),
+            ("selected", Some("selected")),
+            ("selected", Some("extra")),
+            ("extra", Some("selected")),
+            ("unreachable", Some("selected")),
+            ("left", None),
+        ];
+        let (indices, count) = graph_inspection_edges(
+            "root",
+            "selected",
+            &edges,
+            GraphInspectionMode::AllRootPaths,
+        );
+        // The diamond plus the longer mid branch; the cycle, self loop,
+        // downstream edges, unreachable branch and unresolved edge add no
+        // path beyond admitted facts.
+        assert_eq!(count, Some(3));
+        let reported = indices
+            .iter()
+            .map(|index| edges[*index])
+            .collect::<Vec<_>>();
+        for hop in [
+            ("root", "left"),
+            ("root", "right"),
+            ("root", "mid"),
+            ("mid", "deep"),
+            ("deep", "selected"),
+            ("left", "selected"),
+            ("right", "selected"),
+        ] {
+            assert!(
+                reported
+                    .iter()
+                    .any(|(from, target)| *target == Some(hop.1) && *from == hop.0),
+                "path hop stays reported: {hop:?}"
+            );
+        }
+        for absent in [
+            ("left", Some("root")),
+            ("selected", Some("selected")),
+            ("selected", Some("extra")),
+            ("extra", Some("selected")),
+            ("unreachable", Some("selected")),
+            ("left", None),
+        ] {
+            assert!(
+                !reported
+                    .iter()
+                    .any(|(from, target)| *from == absent.0 && *target == absent.1),
+                "non-path edge stays excluded: {absent:?}"
+            );
+        }
+        // A chain stays a single bounded path.
+        let chain_nodes: Vec<String> = (0..4096).map(|index| format!("chain-{index}")).collect();
+        let chain: Vec<(&str, Option<&str>)> = chain_nodes
+            .iter()
+            .map(String::as_str)
+            .zip(chain_nodes.iter().skip(1).map(|node| Some(node.as_str())))
+            .collect();
+        let (indices, count) = graph_inspection_edges(
+            chain_nodes.first().expect("chain root"),
+            chain_nodes.last().expect("chain target"),
+            &chain,
+            GraphInspectionMode::AllRootPaths,
+        );
+        assert_eq!(count, Some(1), "a chain is one path");
+        assert_eq!(indices.len(), 4095, "every chain hop stays reported");
+        // Parallel branches exceed the path cap and stay bounded.
+        let branch_nodes: Vec<String> = (0..70).map(|index| format!("branch-{index}")).collect();
+        let mut branches = Vec::new();
+        for node in &branch_nodes {
+            branches.push(("root", Some(node.as_str()) as Option<&str>));
+            branches.push((node.as_str(), Some("selected")));
+        }
+        let (indices, count, limited) = graph_inspection_edges_bounded(
+            "root",
+            "selected",
+            &branches,
+            GraphInspectionMode::AllRootPaths,
+        );
+        assert_eq!(count, Some(64), "the path cap keeps enumeration bounded");
+        assert!(
+            limited,
+            "bounded enumeration reports that it reached the limit"
+        );
+        assert_eq!(indices.len(), 128, "each capped branch keeps its two hops");
+        let parallel = [("root", Some("selected")); 65];
+        for length in [64, 65] {
+            let (indices, count, limited) = graph_inspection_edges_bounded(
+                "root",
+                "selected",
+                &parallel[..length],
+                GraphInspectionMode::AllRootPaths,
+            );
+            assert_eq!(count, Some(64));
+            assert_eq!(limited, length == 65, "only a remaining route is truncated");
+            assert_eq!(indices, (0..64).collect::<Vec<_>>());
+        }
+        // The captured diamond has exactly two root paths to the winner.
+        let (_, gradle) = captured_graphs();
+        let shared = gradle
+            .resolution
+            .components
+            .iter()
+            .find(|component| component.module.as_deref() == Some("shared"))
+            .expect("captured shared component")
+            .id
+            .clone();
+        let relations = gradle_inspection_relations(&gradle, GraphInspectionMode::AllRootPaths);
+        let (indices, count) = graph_inspection_edges(
+            &gradle.resolution.root_component,
+            shared.as_str(),
+            &relations,
+            GraphInspectionMode::AllRootPaths,
+        );
+        assert_eq!(count, Some(2), "diamond branches are the two root paths");
+        assert_eq!(indices.len(), 4, "both branch hops stay reported");
+        let (snapshot, module_root) = gradle_graph_snapshot(gradle);
+        let inspection = GraphInspection {
+            selection: GraphSelection {
+                server_id: lsp::LanguageServerId(1),
+                generation: 2,
+                target: GraphQueryTarget::Gradle {
+                    module: module_root,
+                    configuration: "parityGraph".into(),
+                },
+            },
+            node: shared,
+            anchor: None,
+            set_members: Vec::new(),
+            mode: GraphInspectionMode::AllRootPaths,
+            maven_scope: MavenGraphScope::All,
+        };
+        let (_, row) = graph_inspection_row(&snapshot, BuildToolView::Gradle, &inspection)
+            .expect("all-root-paths inspection");
+        assert_eq!(row.label, "All root paths");
+        assert!(
+            row.accessibility_label.contains("bounded simple paths")
+                && row
+                    .accessibility_label
+                    .contains("cannot add paths beyond admitted facts"),
+            "coverage names the bounded enumeration scope: {}",
+            row.accessibility_label
+        );
     }
 
     #[test]
@@ -5106,6 +12959,420 @@ mod tests {
         );
         assert_eq!(distance, Some(4095));
         assert_eq!(paths.len(), 4095);
+    }
+
+    #[test]
+    fn paths_between_inspection_reports_bounded_paths_from_the_pinned_dependency() {
+        let edges: [(&str, Option<&str>); 8] = [
+            ("left", Some("mid")),
+            ("mid", Some("selected")),
+            ("left", Some("other")),
+            ("other", Some("selected")),
+            ("selected", Some("extra")),
+            ("extra", Some("selected")),
+            ("unreachable", Some("selected")),
+            ("left", None),
+        ];
+        // Directed pair analysis: two bounded simple paths from the pinned
+        // dependency to the selection; downstream, unreachable and
+        // unresolved edges add no path beyond admitted facts.
+        let (indices, count) = graph_inspection_edges(
+            "left",
+            "selected",
+            &edges,
+            GraphInspectionMode::PathsBetween,
+        );
+        assert_eq!(count, Some(2));
+        let reported = indices
+            .iter()
+            .map(|index| edges[*index])
+            .collect::<Vec<_>>();
+        for hop in [
+            ("left", Some("mid")),
+            ("mid", Some("selected")),
+            ("left", Some("other")),
+            ("other", Some("selected")),
+        ] {
+            assert!(
+                reported
+                    .iter()
+                    .any(|(from, target)| *from == hop.0 && *target == hop.1),
+                "pair path hop stays reported: {hop:?}"
+            );
+        }
+        for absent in [
+            ("selected", Some("extra")),
+            ("extra", Some("selected")),
+            ("unreachable", Some("selected")),
+            ("left", None),
+        ] {
+            assert!(
+                !reported
+                    .iter()
+                    .any(|(from, target)| *from == absent.0 && *target == absent.1),
+                "non-path edge stays excluded: {absent:?}"
+            );
+        }
+        // No directed path in admitted facts stays explicit.
+        let (indices, count) = graph_inspection_edges(
+            "selected",
+            "left",
+            &edges,
+            GraphInspectionMode::PathsBetween,
+        );
+        assert_eq!(count, Some(0));
+        assert!(indices.is_empty());
+        // The captured fixture: one bounded path from the left branch to
+        // the conflict winner, with the row naming the pair scope.
+        let (_, gradle) = captured_graphs();
+        let left_id = gradle
+            .resolution
+            .components
+            .iter()
+            .find(|component| component.module.as_deref() == Some("left"))
+            .expect("captured left component")
+            .id
+            .clone();
+        let shared_id = gradle
+            .resolution
+            .components
+            .iter()
+            .find(|component| component.module.as_deref() == Some("shared"))
+            .expect("captured shared component")
+            .id
+            .clone();
+        let relations = gradle_inspection_relations(&gradle, GraphInspectionMode::PathsBetween);
+        let (indices, count) = graph_inspection_edges(
+            left_id.as_str(),
+            shared_id.as_str(),
+            &relations,
+            GraphInspectionMode::PathsBetween,
+        );
+        assert_eq!(count, Some(1), "the left branch mediates into the winner");
+        assert_eq!(indices.len(), 1, "only the left hop stays reported");
+        let (snapshot, module_root) = gradle_graph_snapshot(gradle);
+        let inspection = GraphInspection {
+            selection: GraphSelection {
+                server_id: lsp::LanguageServerId(1),
+                generation: 2,
+                target: GraphQueryTarget::Gradle {
+                    module: module_root,
+                    configuration: "parityGraph".into(),
+                },
+            },
+            node: shared_id,
+            anchor: Some(left_id),
+            set_members: Vec::new(),
+            mode: GraphInspectionMode::PathsBetween,
+            maven_scope: MavenGraphScope::All,
+        };
+        let (_, row) = graph_inspection_row(&snapshot, BuildToolView::Gradle, &inspection)
+            .expect("paths-between inspection");
+        assert_eq!(row.label, "Paths to pinned dependency");
+        assert!(
+            row.accessibility_label
+                .contains("Paths from the pinned dependency to the selection")
+                && row
+                    .accessibility_label
+                    .contains("cannot add paths beyond admitted facts"),
+            "coverage names the pair-analysis scope: {}",
+            row.accessibility_label
+        );
+        let group = row
+            .children
+            .iter()
+            .find(|group| group.label == "Inspected edges")
+            .expect("inspected edges group");
+        assert_eq!(group.children.len(), 1);
+        assert!(
+            group.children[0].label.contains("evidence:left:1.0")
+                && group.children[0].label.contains("evidence:shared:2.0"),
+            "the pair path names both ends: {}",
+            group.children[0].label
+        );
+    }
+
+    #[test]
+    fn selection_set_relations_report_induced_edges_and_reachability() {
+        // Induced-subgraph rule: edges leaving the selection introduce no
+        // relation, and reachability runs only over induced edges.
+        let edges: [(&str, Option<&str>); 5] = [
+            ("left", Some("shared")),
+            ("right", Some("shared")),
+            ("shared", Some("outside")),
+            ("outside", Some("left")),
+            ("left", Some("right")),
+        ];
+        let (induced, reachability) =
+            graph_selection_set_analysis(&["left", "right", "shared"], &edges);
+        assert_eq!(
+            induced,
+            vec![0, 1, 4],
+            "member-to-member edges stay induced"
+        );
+        let labels = ["left", "right", "shared"];
+        for (from_index, distances) in reachability.iter().enumerate() {
+            for (to_index, distance) in distances.iter().enumerate() {
+                let expected = match (labels[from_index], labels[to_index]) {
+                    ("left", "right") => Some(1),
+                    ("left", "shared") | ("right", "shared") => Some(1),
+                    ("shared", "left") | ("shared", "right") => None,
+                    ("right", "left") => None,
+                    _ => None,
+                };
+                let from = labels[from_index];
+                let to = labels[to_index];
+                assert_eq!(distance, &expected, "{from} -> {to}");
+            }
+        }
+        // The captured diamond: the left and right branches and the winner
+        // form the induced subgraph with two edges and two reachable pairs.
+        let (_, gradle) = captured_graphs();
+        let member_id = |name: &str| {
+            gradle
+                .resolution
+                .components
+                .iter()
+                .find(|component| component.module.as_deref() == Some(name))
+                .expect("captured component")
+                .id
+                .clone()
+        };
+        let left_id = member_id("left");
+        let right_id = member_id("right");
+        let shared_id = member_id("shared");
+        let relations =
+            gradle_inspection_relations(&gradle, GraphInspectionMode::SelectionSetRelations);
+        let borrowed = relations;
+        let (induced, reachability) = graph_selection_set_analysis(
+            &[left_id.as_str(), right_id.as_str(), shared_id.as_str()],
+            &borrowed,
+        );
+        assert_eq!(induced.len(), 2, "both branch hops stay induced");
+        assert_eq!(
+            reachability
+                .iter()
+                .flatten()
+                .filter(|distance| distance.is_some())
+                .count(),
+            2
+        );
+        let (snapshot, module_root) = gradle_graph_snapshot(gradle);
+        let inspection = GraphInspection {
+            selection: GraphSelection {
+                server_id: lsp::LanguageServerId(1),
+                generation: 2,
+                target: GraphQueryTarget::Gradle {
+                    module: module_root.clone(),
+                    configuration: "parityGraph".into(),
+                },
+            },
+            node: shared_id.clone(),
+            anchor: None,
+            set_members: vec![left_id, right_id, shared_id.clone()],
+            mode: GraphInspectionMode::SelectionSetRelations,
+            maven_scope: MavenGraphScope::All,
+        };
+        let (id, row) = graph_inspection_row(&snapshot, BuildToolView::Gradle, &inspection)
+            .expect("selection-set inspection");
+        assert_eq!(row.label, "Selected set relations");
+        assert!(
+            row.accessibility_label.contains("3 selected dependencies")
+                && row.accessibility_label.contains("2 induced edges")
+                && row.accessibility_label.contains("2 of 6 ordered pairs")
+                && row
+                    .accessibility_label
+                    .contains("absence stays unproven beyond admitted facts"),
+            "coverage names the induced-subgraph scope: {}",
+            row.accessibility_label
+        );
+        let module_id = jdtls_module_node_id(&snapshot, &module_root, BuildToolView::Gradle);
+        assert_eq!(id, graph_fact_id(&module_id, "gradle", &[]));
+        let group = |label: &str| {
+            row.children
+                .iter()
+                .find(|group| group.label == label)
+                .unwrap_or_else(|| panic!("{label} group missing"))
+        };
+        assert_eq!(group("Selected dependencies").children.len(), 3);
+        assert_eq!(group("Induced dependency edges").children.len(), 2);
+        let reachability_group = group("Reachability");
+        assert_eq!(reachability_group.children.len(), 6);
+        assert_eq!(
+            reachability_group
+                .children
+                .iter()
+                .filter(|row| row.accessibility_label.contains("at distance"))
+                .count(),
+            2,
+            "both branch-to-winner pairs stay reachable"
+        );
+        assert!(
+            reachability_group
+                .children
+                .iter()
+                .any(|row| row.accessibility_label.contains("does not reach")),
+            "unreachable pairs stay explicit"
+        );
+        // A member missing from the current graph fails the row build.
+        let stale = GraphInspection {
+            selection: inspection.selection,
+            node: shared_id.clone(),
+            anchor: None,
+            set_members: vec![shared_id, "missing".into()],
+            mode: GraphInspectionMode::SelectionSetRelations,
+            maven_scope: MavenGraphScope::All,
+        };
+        assert!(graph_inspection_row(&snapshot, BuildToolView::Gradle, &stale).is_none());
+    }
+
+    #[test]
+    fn dependency_diagram_legend_maps_nodes_to_tree_fact_rows() {
+        let (maven_graph, gradle_graph) = captured_graphs();
+        let worktree_id = WorktreeId::from_usize(1);
+        // Gradle: every captured component maps to the tree fact row
+        // identity the graph fact rows are built with.
+        let (snapshot, module_root) = gradle_graph_snapshot(gradle_graph.clone());
+        let selection = GraphSelection {
+            server_id: lsp::LanguageServerId(1),
+            generation: 2,
+            target: GraphQueryTarget::Gradle {
+                module: module_root.clone(),
+                configuration: "parityGraph".into(),
+            },
+        };
+        let legend = dependency_diagram_legend(&snapshot, true, BuildToolView::Gradle, &selection);
+        assert_eq!(
+            legend.len(),
+            gradle_graph.resolution.components.len(),
+            "every component gets a legend entry"
+        );
+        for (component, (row_id, label)) in
+            gradle_graph.resolution.components.iter().zip(legend.iter())
+        {
+            let module_id = jdtls_module_node_id(
+                &snapshot,
+                &snapshot.projects[0].module_root,
+                BuildToolView::Gradle,
+            );
+            assert_eq!(
+                row_id,
+                &graph_component_row_id(graph_fact_id(
+                    &module_id,
+                    "gradle-component",
+                    &[&gradle_graph.resolution.configuration, &component.id],
+                )),
+                "legend row matches the shared tree identity"
+            );
+            assert_eq!(label, &gradle_component_label(component));
+        }
+        // Stale receipts and mismatched configurations produce no legend.
+        assert!(
+            dependency_diagram_legend(&snapshot, false, BuildToolView::Gradle, &selection)
+                .is_empty()
+        );
+        let wrong_configuration = GraphSelection {
+            target: GraphQueryTarget::Gradle {
+                module: module_root,
+                configuration: "other".into(),
+            },
+            ..selection
+        };
+        assert!(
+            dependency_diagram_legend(&snapshot, true, BuildToolView::Gradle, &wrong_configuration)
+                .is_empty()
+        );
+        // Maven: coordinate labels match the diagram node labels and rows
+        // use the Maven occurrence row identity.
+        let pom = path(worktree_id, "application/pom.xml");
+        let maven_snapshot = JdtlsProjectSnapshot {
+            metadata: Default::default(),
+            server_id: lsp::LanguageServerId(1),
+            worktree_id,
+            generation: 2,
+            partial: false,
+            projects: vec![project::jvm_project::JdtlsProject {
+                module_root: path(worktree_id, "application"),
+                membership: project::jvm_project::JdtlsProjectMembership::ImportedJava,
+                imported_build_kind: project::jvm_project::JdtlsImportedBuildKind::Maven,
+                source_roots: Vec::new(),
+                project_references: Vec::new(),
+                library_entries: 0,
+                library_files: Vec::new(),
+                library_artifacts: Vec::new(),
+                project_vm_known: false,
+                project_vm_java_major: None,
+                server_launch_java_major: None,
+                java_source_level: None,
+                java_target_level: None,
+                gradle: None,
+                maven: Some(project::jvm_project::MavenProject {
+                    dependency_graph: Some(std::sync::Arc::new(maven_graph.clone())),
+                    pom: pom.clone(),
+                    modules: Vec::new(),
+                    group_id: "evidence".into(),
+                    artifact_id: "application".into(),
+                    version: "1.0".into(),
+                    packaging: "jar".into(),
+                    profiles: Default::default(),
+                    profile_definitions_known: false,
+                    profile_definitions: Vec::new(),
+                    reactor_position: None,
+                    reactor_order_problem: None,
+                    plugins: Vec::new(),
+                    lifecycles: Vec::new(),
+                }),
+            }],
+        };
+        let maven_selection = GraphSelection {
+            server_id: lsp::LanguageServerId(1),
+            generation: 2,
+            target: GraphQueryTarget::Maven(pom),
+        };
+        let legend = dependency_diagram_legend(
+            &maven_snapshot,
+            true,
+            BuildToolView::Maven,
+            &maven_selection,
+        );
+        assert_eq!(legend.len(), maven_graph.nodes.len());
+        let coordinates = maven_graph
+            .components
+            .iter()
+            .map(|component| {
+                (
+                    component.id.as_str(),
+                    format!(
+                        "{}:{}:{}:{}:{}",
+                        component.group_id,
+                        component.artifact_id,
+                        component.extension,
+                        component.classifier,
+                        component.version
+                    ),
+                )
+            })
+            .collect::<std::collections::HashMap<_, _>>();
+        for (node, (row_id, label)) in maven_graph.nodes.iter().zip(legend.iter()) {
+            let module_id = jdtls_module_node_id(
+                &maven_snapshot,
+                &maven_snapshot.projects[0].module_root,
+                BuildToolView::Maven,
+            );
+            assert_eq!(
+                row_id,
+                &graph_component_row_id(graph_fact_id(&module_id, "maven-node", &[&node.id])),
+            );
+            assert_eq!(
+                label,
+                &coordinates
+                    .get(node.component.as_str())
+                    .cloned()
+                    .unwrap_or_else(|| "Unavailable component".into())
+            );
+        }
+        // Legend entries stay bounded with the diagram's node budget.
+        assert!(legend.len() <= 64);
     }
 
     fn rendered_diagram(source: &str) -> String {
@@ -5350,8 +13617,13 @@ mod tests {
             (MavenGraphScope::Test, 1),
             (MavenGraphScope::Runtime, 0),
         ] {
-            let projected =
-                maven_graph_node_filtered(&module, Some(&graph), GraphFactFilter::All, scope);
+            let projected = maven_graph_node_filtered(
+                &module,
+                Some(&graph),
+                GraphFactFilter::All,
+                scope,
+                GraphFactPresentation::Tree,
+            );
             let edges = &projected
                 .children
                 .iter()
@@ -5394,7 +13666,13 @@ mod tests {
                 GraphFactFilter::Conflicts,
                 GraphFactFilter::Unavailable,
             ] {
-                let root = maven_graph_node_filtered(&module, Some(&graph), filter, scope);
+                let root = maven_graph_node_filtered(
+                    &module,
+                    Some(&graph),
+                    filter,
+                    scope,
+                    GraphFactPresentation::Tree,
+                );
                 let occurrences = &root
                     .children
                     .iter()
@@ -5464,7 +13742,10 @@ mod tests {
                         .contains("collection complete false")
                 );
                 let mut searched = vec![root];
-                search_project_graph_rows(&mut searched, "no-match-scope-fixture");
+                assert_eq!(
+                    search_project_graph_rows(&mut searched, "no-match-scope-fixture"),
+                    Some(false)
+                );
                 assert_eq!(searched.len(), 1);
                 assert!(searched[0].children.is_empty());
             }
@@ -5482,6 +13763,7 @@ mod tests {
             Some(&graph),
             GraphFactFilter::All,
             MavenGraphScope::Test,
+            GraphFactPresentation::Tree,
         );
         assert!(empty.accessibility_label.contains("0 retained edges"));
         assert_eq!(
@@ -5499,7 +13781,8 @@ mod tests {
                 &module,
                 None,
                 GraphFactFilter::All,
-                MavenGraphScope::Compile
+                MavenGraphScope::Compile,
+                GraphFactPresentation::Tree,
             )
             .accessibility_label
             .contains("Not collected")
@@ -5523,8 +13806,20 @@ mod tests {
         previous["version"] = serde_json::json!(5);
         previous
             .as_object_mut()
+            .expect("schema fixture")
+            .remove("ordered_operations_expanded");
+        previous
+            .as_object_mut()
+            .expect("schema 5")
+            .remove("show_ignored");
+        previous
+            .as_object_mut()
             .expect("schema 5")
             .remove("maven_graph_scope");
+        previous
+            .as_object_mut()
+            .expect("record")
+            .remove("graph_fact_presentation");
         let migrated =
             BuildViewPreferences::restore(Some(&previous.to_string())).expect("schema 5 migration");
         assert_eq!(migrated.maven_graph_scope, MavenGraphScope::All);
@@ -5535,6 +13830,457 @@ mod tests {
         let mut invalid = serialized;
         invalid["maven_graph_scope"] = serde_json::json!("private-canary");
         assert!(BuildViewPreferences::restore(Some(&invalid.to_string())).is_err());
+    }
+
+    #[test]
+    fn show_ignored_preferences_migrate_strict_schema_six() {
+        let state = BuildViewPreferences {
+            show_ignored: true,
+            dock_position: settings::DockPosition::Bottom,
+            ..Default::default()
+        };
+        let serialized = serde_json::to_value(&state).expect("ignored preferences");
+        assert_eq!(
+            BuildViewPreferences::restore(Some(&serialized.to_string())).expect("ignored restore"),
+            state
+        );
+        let mut previous = serialized.clone();
+        previous["version"] = serde_json::json!(6);
+        previous
+            .as_object_mut()
+            .expect("schema fixture")
+            .remove("ordered_operations_expanded");
+        previous
+            .as_object_mut()
+            .expect("schema 6")
+            .remove("show_ignored");
+        previous
+            .as_object_mut()
+            .expect("record")
+            .remove("graph_fact_presentation");
+        let migrated =
+            BuildViewPreferences::restore(Some(&previous.to_string())).expect("schema 6 migration");
+        assert!(
+            !migrated.show_ignored,
+            "migrated state hides ignored projects"
+        );
+        assert_eq!(migrated.dock_position, state.dock_position);
+        assert_eq!(migrated.maven_graph_scope, state.maven_graph_scope);
+        previous["show_ignored"] = serde_json::json!(true);
+        assert!(
+            BuildViewPreferences::restore(Some(&previous.to_string())).is_err(),
+            "a schema 6 payload cannot carry the schema 7 flag"
+        );
+        let mut invalid = serialized;
+        invalid["show_ignored"] = serde_json::json!("private-canary");
+        assert!(BuildViewPreferences::restore(Some(&invalid.to_string())).is_err());
+    }
+
+    #[test]
+    fn graph_fact_presentation_keeps_flat_and_tree_fact_parity() {
+        let rows = |root: LanguageToolNode| {
+            let mut host = LanguageToolTreeHost::default();
+            host.replace_snapshot(LanguageToolSnapshot {
+                roots: vec![root],
+                status: LanguageToolProviderStatus::Current,
+            });
+            host.expand_all();
+            host.visible_rows().to_vec()
+        };
+        let (maven, gradle) = captured_graphs();
+        let module = LanguageToolNodeId("module:application".into());
+        for (tree, flat) in [
+            (
+                gradle_graph_node_filtered(
+                    &module,
+                    Some(&gradle),
+                    GraphFactFilter::All,
+                    GraphFactPresentation::Tree,
+                ),
+                gradle_graph_node_filtered(
+                    &module,
+                    Some(&gradle),
+                    GraphFactFilter::All,
+                    GraphFactPresentation::Flat,
+                ),
+            ),
+            (
+                maven_graph_node_filtered(
+                    &module,
+                    Some(&maven),
+                    GraphFactFilter::All,
+                    MavenGraphScope::All,
+                    GraphFactPresentation::Tree,
+                ),
+                maven_graph_node_filtered(
+                    &module,
+                    Some(&maven),
+                    GraphFactFilter::All,
+                    MavenGraphScope::All,
+                    GraphFactPresentation::Flat,
+                ),
+            ),
+        ] {
+            assert_eq!(tree.id, flat.id, "presentations share the graph fact root");
+            let tree_rows = rows(tree.clone());
+            let flat_rows = rows(flat.clone());
+            let tree_facts = tree_rows
+                .iter()
+                .map(|row| (row.id.clone(), row.accessibility_label.clone()))
+                .collect::<std::collections::HashMap<_, _>>();
+            let flat_facts = flat_rows
+                .iter()
+                .map(|row| (row.id.clone(), row.accessibility_label.clone()))
+                .collect::<std::collections::HashMap<_, _>>();
+            // The root row names the presentation by design and the tree
+            // group wrappers are presentation-only; every other fact row
+            // must be identical across both presentations.
+            let is_presentation_only = |id: &LanguageToolNodeId| {
+                let id = id.0.as_str();
+                id == tree.id.0
+                    || id.contains(":gradle-components")
+                    || id.contains(":gradle-edges")
+                    || id.contains(":maven-nodes")
+                    || id.contains(":maven-edges")
+                    || id.contains(":maven-descriptors")
+            };
+            let tree_facts = tree_facts
+                .into_iter()
+                .filter(|(id, _)| !is_presentation_only(id))
+                .collect::<std::collections::HashMap<_, _>>();
+            let flat_facts = flat_facts
+                .into_iter()
+                .filter(|(id, _)| !is_presentation_only(id))
+                .collect::<std::collections::HashMap<_, _>>();
+            assert_eq!(
+                tree_facts, flat_facts,
+                "both presentations report identical facts"
+            );
+            assert!(
+                tree.accessibility_label
+                    .contains("facts presentation tree groups")
+                    && flat.accessibility_label.contains(
+                        "facts presentation flat list; the same facts as the tree groups"
+                    ),
+                "coverage names the presentation parity boundary"
+            );
+            // The group wrappers exist only in the tree presentation.
+            assert!(
+                tree.children
+                    .iter()
+                    .any(|group| group.label == "Dependency edges")
+                    && flat
+                        .children
+                        .iter()
+                        .all(|group| group.label != "Dependency edges"),
+            );
+            assert_eq!(
+                tree.children
+                    .iter()
+                    .map(|g| g.children.len())
+                    .sum::<usize>(),
+                flat.children.len(),
+                "the flat list holds every grouped fact row"
+            );
+        }
+    }
+
+    #[test]
+    fn graph_fact_presentation_preferences_migrate_strict_schema_seven() {
+        let state = BuildViewPreferences {
+            graph_fact_presentation: GraphFactPresentation::Flat,
+            dock_position: settings::DockPosition::Bottom,
+            ..Default::default()
+        };
+        let serialized = serde_json::to_value(&state).expect("presentation preferences");
+        assert_eq!(
+            BuildViewPreferences::restore(Some(&serialized.to_string())).expect("restore"),
+            state
+        );
+        let mut previous = serialized.clone();
+        previous["version"] = serde_json::json!(7);
+        previous
+            .as_object_mut()
+            .expect("schema fixture")
+            .remove("ordered_operations_expanded");
+        previous
+            .as_object_mut()
+            .expect("schema 7")
+            .remove("graph_fact_presentation");
+        let migrated =
+            BuildViewPreferences::restore(Some(&previous.to_string())).expect("schema 7 migration");
+        assert_eq!(
+            migrated.graph_fact_presentation,
+            GraphFactPresentation::Tree,
+            "a schema 7 payload cannot carry the schema 8 presentation"
+        );
+        assert_eq!(migrated.maven_graph_scope, state.maven_graph_scope);
+        assert_eq!(migrated.graph_fact_filter, state.graph_fact_filter);
+        assert_eq!(migrated.dock_position, state.dock_position);
+        previous["graph_fact_presentation"] = serde_json::json!("flat");
+        assert!(BuildViewPreferences::restore(Some(&previous.to_string())).is_err());
+        let mut invalid = serialized;
+        invalid["graph_fact_presentation"] = serde_json::json!("private-canary");
+        assert!(BuildViewPreferences::restore(Some(&invalid.to_string())).is_err());
+    }
+
+    #[test]
+    fn ignored_project_rows_preserve_saved_policy_and_nonactionability() {
+        use settings::JvmBuildSettingsContent;
+        let policy = JvmBuildSettingsContent {
+            maven: Some(settings::MavenBuildSettingsContent {
+                ignored_projects: Some(vec!["ignored".into()]),
+                ignored_pom_patterns: Some(vec!["*/other/pom.xml".into()]),
+                ..Default::default()
+            }),
+            gradle: Some(settings::GradleBuildSettingsContent {
+                ignored_projects: Some(vec!["stale-root".into()]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let row_ids =
+            |rows: &[LanguageToolNode]| rows.iter().map(|row| row.id.0.clone()).collect::<Vec<_>>();
+        let dependencies = ignored_project_rows(&policy, BuildToolView::Dependencies);
+        assert_eq!(
+            row_ids(&dependencies),
+            [
+                "ignored:maven:project:ignored",
+                "ignored:maven:pattern:*/other/pom.xml",
+                "ignored:gradle:project:stale-root",
+            ],
+            "stable identities follow the saved policy order"
+        );
+        assert!(dependencies.iter().all(|row| {
+            !row.enabled
+                && row.activation_label.is_none()
+                && row.children.is_empty()
+                && row
+                    .accessibility_label
+                    .contains("excluded by the saved import selection")
+                && row.accessibility_label.contains("activation unavailable")
+        }));
+        let maven_view = ignored_project_rows(&policy, BuildToolView::Maven);
+        assert_eq!(
+            row_ids(&maven_view),
+            [
+                "ignored:maven:project:ignored",
+                "ignored:maven:pattern:*/other/pom.xml",
+            ],
+            "the Maven view shows only Maven ignore facts"
+        );
+        let gradle_view = ignored_project_rows(&policy, BuildToolView::Gradle);
+        assert_eq!(
+            row_ids(&gradle_view),
+            ["ignored:gradle:project:stale-root"],
+            "the Gradle view shows only Gradle ignore facts"
+        );
+        let empty_policy = JvmBuildSettingsContent {
+            maven: Some(settings::MavenBuildSettingsContent {
+                ignored_projects: Some(Vec::new()),
+                ignored_pom_patterns: Some(Vec::new()),
+                ..Default::default()
+            }),
+            gradle: Some(settings::GradleBuildSettingsContent {
+                ignored_projects: Some(Vec::new()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(ignored_project_rows(&empty_policy, BuildToolView::Dependencies).is_empty());
+        let absent_policy = JvmBuildSettingsContent::default();
+        assert!(ignored_project_rows(&absent_policy, BuildToolView::Dependencies).is_empty());
+    }
+
+    #[test]
+    fn selection_review_classifies_modules_and_policy_exactly_once() {
+        use project::jvm_project::{JdtlsProject, JdtlsProjectMembership, MavenProject};
+
+        fn module(worktree_id: WorktreeId, directory: &str, references: usize) -> JdtlsProject {
+            let pom = if directory.is_empty() {
+                "pom.xml".to_string()
+            } else {
+                format!("{directory}/pom.xml")
+            };
+            JdtlsProject {
+                module_root: path(worktree_id, directory),
+                membership: JdtlsProjectMembership::ImportedJava,
+                imported_build_kind: project::jvm_project::JdtlsImportedBuildKind::Maven,
+                source_roots: Vec::new(),
+                project_references: vec!["external-dep".to_string(); references],
+                library_entries: 0,
+                library_files: Vec::new(),
+                library_artifacts: Vec::new(),
+                project_vm_known: false,
+                project_vm_java_major: None,
+                server_launch_java_major: None,
+                java_source_level: None,
+                java_target_level: None,
+                gradle: None,
+                maven: Some(MavenProject {
+                    dependency_graph: None,
+                    pom: path(worktree_id, &pom),
+                    modules: Vec::new(),
+                    group_id: "evidence".into(),
+                    artifact_id: directory.replace('/', "-"),
+                    version: "1.0".into(),
+                    packaging: "jar".into(),
+                    profiles: BTreeMap::new(),
+                    profile_definitions_known: false,
+                    profile_definitions: Vec::new(),
+                    reactor_position: None,
+                    reactor_order_problem: None,
+                    plugins: Vec::new(),
+                    lifecycles: Vec::new(),
+                }),
+            }
+        }
+        fn snapshot(worktree_id: WorktreeId, projects: Vec<JdtlsProject>) -> JdtlsProjectSnapshot {
+            JdtlsProjectSnapshot {
+                metadata: Default::default(),
+                server_id: lsp::LanguageServerId(1),
+                worktree_id,
+                generation: 2,
+                partial: false,
+                projects,
+            }
+        }
+        let worktree_id = WorktreeId::from_usize(1);
+        let policy = settings::JvmBuildSettingsContent {
+            maven: Some(settings::MavenBuildSettingsContent {
+                selected_poms: Some(vec!["pom.xml".into()]),
+                ignored_projects: Some(vec!["ignored".into(), "stale".into()]),
+                ignored_pom_patterns: Some(vec!["*/other/pom.xml".into()]),
+            }),
+            gradle: Some(settings::GradleBuildSettingsContent {
+                selected_build_files: Some(vec!["build.gradle".into()]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let review = selection_review_tree(
+            &snapshot(
+                worktree_id,
+                vec![
+                    module(worktree_id, "", 0),
+                    module(worktree_id, "application", 0),
+                    module(worktree_id, "linked-lib", 2),
+                    module(worktree_id, "ignored", 0),
+                ],
+            ),
+            &policy,
+        );
+        assert_eq!(review.label, "Selection review (4)");
+        assert!(!review.enabled && review.activation_label.is_none());
+        assert_eq!(
+            review
+                .children
+                .iter()
+                .map(|group| group.label.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "Required imports (2)",
+                "Root (1)",
+                "Nested (1)",
+                "Linked (1)",
+                "Orphaned (1)",
+                "Ignored (2)",
+            ],
+            "each provider module and policy entry lands in exactly one named category"
+        );
+        let required = &review.children[0];
+        assert_eq!(
+            required
+                .children
+                .iter()
+                .map(|row| row.label.as_str())
+                .collect::<Vec<_>>(),
+            ["Required: pom.xml", "Required: build.gradle"],
+            "required rows follow the saved selection in policy order"
+        );
+        assert_eq!(
+            review.children[1].children[0].label,
+            "Root: (worktree root)"
+        );
+        assert_eq!(review.children[2].children[0].label, "Nested: application");
+        assert_eq!(review.children[3].children[0].label, "Linked: linked-lib");
+        assert_eq!(
+            review.children[4].children[0].label,
+            "Orphaned (ignored, still active): ignored"
+        );
+        let ignored = review.children[5]
+            .children
+            .iter()
+            .map(|row| row.label.as_str())
+            .collect::<Vec<_>>();
+        assert!(
+            ignored.contains(&"Ignored: stale")
+                && ignored.contains(&"Ignored POM mask: */other/pom.xml"),
+            "policy ignores that match no active module stay visible: {ignored:?}"
+        );
+        assert!(
+            !ignored.contains(&"Ignored: ignored"),
+            "an ignored entry that matches an active module is reviewed as orphaned instead of duplicated"
+        );
+        let mut rows = Vec::new();
+        for group in &review.children {
+            rows.extend(group.children.iter());
+        }
+        for directory in ["(worktree root)", "application", "linked-lib", "ignored"] {
+            let found = rows
+                .iter()
+                .filter(|row| row.label.contains(directory))
+                .count();
+            assert_eq!(
+                found, 1,
+                "module {directory:?} appears under exactly one named category"
+            );
+        }
+        assert!(
+            review
+                .children
+                .iter()
+                .all(|group| !group.enabled && group.activation_label.is_none()),
+            "review groups are display-only"
+        );
+        assert!(rows.iter().all(|row| !row.enabled
+            && row.activation_label.is_none()
+            && row.children.is_empty()
+            && row.accessibility_label.contains("review only")));
+    }
+
+    #[test]
+    fn unlink_control_targets_gradle_modules_and_rejects_other_rows() {
+        let worktree_id = WorktreeId::from_usize(1);
+        let module = path(worktree_id, "application");
+        let gradle = GraphSelection {
+            server_id: lsp::LanguageServerId(1),
+            generation: 2,
+            target: GraphQueryTarget::Gradle {
+                module: module.clone(),
+                configuration: "runtimeClasspath".into(),
+            },
+        };
+        assert_eq!(
+            unlink_gradle_module(Some(&gradle)).expect("gradle target"),
+            module,
+            "the unlink control targets the selected Gradle module identity"
+        );
+        let maven = GraphSelection {
+            server_id: lsp::LanguageServerId(1),
+            generation: 2,
+            target: GraphQueryTarget::Maven(path(worktree_id, "application/pom.xml")),
+        };
+        assert!(
+            unlink_gradle_module(Some(&maven))
+                .err()
+                .is_some_and(|error| {
+                    error
+                        .to_string()
+                        .contains("Maven rows use the saved import selection controls")
+                })
+        );
+        assert!(unlink_gradle_module(None).is_err());
     }
 
     #[test]
@@ -5567,12 +14313,19 @@ mod tests {
         };
         for provider in [GraphFixtureProvider::Maven, GraphFixtureProvider::Gradle] {
             let build = |filter| match provider {
-                GraphFixtureProvider::Maven => {
-                    maven_graph_node_filtered(&module, Some(&maven), filter, MavenGraphScope::All)
-                }
-                GraphFixtureProvider::Gradle => {
-                    gradle_graph_node_filtered(&module, Some(&gradle), filter)
-                }
+                GraphFixtureProvider::Maven => maven_graph_node_filtered(
+                    &module,
+                    Some(&maven),
+                    filter,
+                    MavenGraphScope::All,
+                    GraphFactPresentation::Tree,
+                ),
+                GraphFixtureProvider::Gradle => gradle_graph_node_filtered(
+                    &module,
+                    Some(&gradle),
+                    filter,
+                    GraphFactPresentation::Tree,
+                ),
             };
             let all = rows(build(GraphFactFilter::All));
             let all_ids = all.iter().map(|row| row.id.clone()).collect::<HashSet<_>>();
@@ -5672,6 +14425,7 @@ mod tests {
             &module,
             Some(&gradle),
             GraphFactFilter::Conflicts,
+            GraphFactPresentation::Tree,
         ))
         .iter()
         .map(|row| row.id.clone())
@@ -5682,6 +14436,7 @@ mod tests {
             &module,
             Some(&gradle),
             GraphFactFilter::Conflicts,
+            GraphFactPresentation::Tree,
         ))
         .iter()
         .map(|row| row.id.clone())
@@ -5707,6 +14462,7 @@ mod tests {
             Some(&maven),
             GraphFactFilter::Unavailable,
             MavenGraphScope::All,
+            GraphFactPresentation::Tree,
         ));
         assert!(
             missing
@@ -5726,6 +14482,7 @@ mod tests {
             Some(&maven),
             GraphFactFilter::Conflicts,
             MavenGraphScope::All,
+            GraphFactPresentation::Tree,
         ));
         assert!(no_conflicts.iter().all(|row| !row.label.contains(" → ")));
         assert!(
@@ -5740,11 +14497,56 @@ mod tests {
                 &module,
                 None,
                 GraphFactFilter::Unavailable,
-                MavenGraphScope::All
+                MavenGraphScope::All,
+                GraphFactPresentation::Tree,
             )
             .accessibility_label
             .contains("Not collected")
         );
+    }
+
+    #[test]
+    fn dependency_paths_nest_provider_edges_and_keep_repeat_and_cycle_identities() {
+        let module = LanguageToolNodeId("dependency-tree-fixture".into());
+        let (maven, gradle) = captured_graphs();
+        let gradle_rows = gradle_dependency_path_rows(&module, &gradle.resolution);
+        let maven_rows = maven_dependency_path_rows(&module, &maven, MavenGraphScope::All);
+        for roots in [gradle_rows, maven_rows] {
+            let mut host = LanguageToolTreeHost::default();
+            host.replace_snapshot(LanguageToolSnapshot {
+                roots,
+                status: LanguageToolProviderStatus::Current,
+            });
+            host.expand_all();
+            let rows = host.visible_rows();
+            assert!(rows.iter().any(|row| row.level > 1));
+            assert!(rows.iter().any(|row| row.label.contains(" · repeated")));
+            assert_eq!(
+                rows.len(),
+                rows.iter().map(|row| &row.id).collect::<HashSet<_>>().len()
+            );
+        }
+        let mut resolution = gradle.resolution;
+        let mut back_edge = resolution
+            .edges
+            .iter()
+            .find(|edge| edge.from == resolution.root_component && edge.selected.is_some())
+            .expect("captured root edge")
+            .clone();
+        back_edge.from = back_edge.selected.take().expect("resolved component");
+        back_edge.selected = Some(resolution.root_component.clone());
+        resolution.edges.push(back_edge);
+        let rows = gradle_dependency_path_rows(&module, &resolution);
+        assert!(rows.iter().flat_map(|row| &row.children).any(|row| {
+            row.label.contains(" · cycle")
+                && row.children.is_empty()
+                && dependency_path_matches(
+                    &row.id,
+                    &module,
+                    "gradle-path",
+                    &[&resolution.configuration, &resolution.root_component],
+                )
+        }));
     }
 
     #[test]
@@ -5790,7 +14592,7 @@ mod tests {
                 enabled: true,
                 activation_label: Some("Open manifest".into()),
             }];
-            search_project_graph_rows(&mut roots, &query);
+            assert_eq!(search_project_graph_rows(&mut roots, &query), Some(true));
             let matched = flat(roots);
             assert!(matched.iter().any(|row| row.label.contains("shared")));
             assert!(matched.iter().any(|row| row.id.0 == "task:test"));
@@ -5808,7 +14610,10 @@ mod tests {
                         .contains("Matching admitted graph facts")
             }));
             let mut no_match = vec![graph.clone()];
-            search_project_graph_rows(&mut no_match, "never-present-private-canary");
+            assert_eq!(
+                search_project_graph_rows(&mut no_match, "never-present-private-canary"),
+                Some(false)
+            );
             assert_eq!(flat(no_match.clone()).len(), 1);
             assert!(
                 no_match
@@ -5835,34 +14640,26 @@ mod tests {
                     .contains("Invalid graph search")
             );
         }
-        let mut unicode = vec![graph_fact_row(
+        let mut unicode = graph_fact_row(
             graph_fact_id(&module, "unicode", &[]),
             "Dependency Härt-α 📦".into(),
             "Partial scope metadata".into(),
             vec![],
-        )];
-        search_project_graph_rows(
+        );
+        assert!(retain_graph_search_matches(
             &mut unicode,
             &graph_search_query("HÄRT-Α 📦")
                 .expect("Unicode")
                 .expect("query"),
-        );
-        assert!(
-            unicode
-                .first()
-                .expect("Unicode row")
-                .accessibility_label
-                .contains("Matching admitted graph facts")
-        );
+        ));
         let mut unknown = vec![maven_graph_node(&module, None)];
-        search_project_graph_rows(&mut unknown, "leaf");
-        assert!(
-            unknown
-                .first()
-                .expect("uncollected root")
-                .accessibility_label
-                .contains("Not collected")
-        );
+        assert_eq!(search_project_graph_rows(&mut unknown, "leaf"), None);
+        let uncollected = &unknown
+            .first()
+            .expect("uncollected root")
+            .accessibility_label;
+        assert!(uncollected.contains("Not collected"));
+        assert!(!uncollected.contains("No matching"));
         assert_eq!(graph_search_query(" ").expect("empty"), None);
         assert!(graph_search_query(&"α".repeat(MAX_GRAPH_SEARCH_BYTES / 2)).is_ok());
         for invalid in [
@@ -5875,6 +14672,55 @@ mod tests {
                 .to_string();
             assert!(!error.contains("private-canary"));
         }
+    }
+
+    #[test]
+    fn gradle_configuration_search_preserves_declared_rows() {
+        let (_, gradle) = captured_graphs();
+        let module = LanguageToolNodeId("graph-search-fixture".into());
+        let resolution = &gradle.resolution;
+        let declaration = LanguageToolNode {
+            id: LanguageToolNodeId("declared-dependency".into()),
+            label: "Declared dependency".into(),
+            secondary_label: None,
+            accessibility_label: "Declared dependency".into(),
+            icon: None,
+            children: Vec::new(),
+            enabled: false,
+            activation_label: None,
+        };
+        let declaration_id = declaration.id.clone();
+        let configuration = LanguageToolNode {
+            id: gradle_configuration_node_id(&module, &resolution.configuration),
+            label: resolution.configuration.clone(),
+            secondary_label: None,
+            accessibility_label: resolution.configuration.clone(),
+            icon: None,
+            children: std::iter::once(declaration)
+                .chain(gradle_dependency_path_rows(&module, resolution))
+                .collect(),
+            enabled: false,
+            activation_label: None,
+        };
+        let mut matched = [configuration.clone()];
+        assert_eq!(
+            search_project_graph_rows(&mut matched, "shared"),
+            Some(true)
+        );
+        assert!(matched[0].children.len() > 1);
+        let mut unmatched = [configuration.clone()];
+        assert_eq!(
+            search_project_graph_rows(&mut unmatched, "never-present-private-canary"),
+            Some(false)
+        );
+        assert_eq!(unmatched[0].id, configuration.id);
+        assert_eq!(unmatched[0].children.len(), 1);
+        assert_eq!(unmatched[0].children[0].id, declaration_id);
+        assert_eq!(search_project_graph_rows(&mut unmatched, "shared"), None);
+        let mut invalid = [configuration];
+        suppress_invalid_graph_search(&mut invalid);
+        assert_eq!(invalid[0].children.len(), 1);
+        assert_eq!(invalid[0].children[0].id, declaration_id);
     }
 
     #[test]
@@ -5895,12 +14741,24 @@ mod tests {
         previous["version"] = serde_json::json!(4);
         previous
             .as_object_mut()
+            .expect("schema fixture")
+            .remove("ordered_operations_expanded");
+        previous
+            .as_object_mut()
+            .expect("old prefs")
+            .remove("show_ignored");
+        previous
+            .as_object_mut()
             .expect("old prefs")
             .remove("graph_fact_filter");
         previous
             .as_object_mut()
             .expect("schema 4")
             .remove("maven_graph_scope");
+        previous
+            .as_object_mut()
+            .expect("record")
+            .remove("graph_fact_presentation");
         let migrated =
             BuildViewPreferences::restore(Some(&previous.to_string())).expect("schema 4 migration");
         assert_eq!(migrated.dock_position, settings::DockPosition::Bottom);
@@ -6279,12 +15137,234 @@ mod tests {
                         .iter()
                         .any(|group| group.label == "Project root · :services")
                 );
+                for (label, logical_path, build) in [
+                    (":api · Project root", ":api", "Project root"),
+                    (":api · included", ":api", "included"),
+                    (":implementation", ":implementation", "Project root"),
+                    (":services:service", ":services:service", "Project root"),
+                ] {
+                    let row = flat_rows
+                        .iter()
+                        .find(|row| row.label == label)
+                        .expect(label);
+                    for detail in [
+                        row.secondary_label.as_deref().expect("project details"),
+                        &row.accessibility_label,
+                    ] {
+                        assert!(detail.contains(&format!("Gradle project path {logical_path}")));
+                        assert!(detail.contains(&format!("containing build {build}")));
+                    }
+                }
             } else {
                 assert!(grouped_rows.iter().any(
                     |group| group.label == "Directory: libraries" && group.children.len() == 2
                 ));
             }
         }
+    }
+
+    #[test]
+    fn refresh_reconciles_rows_and_selections_with_import_generations() {
+        use project::jvm_project::MavenProject;
+        fn maven_module(worktree_id: WorktreeId, directory: &str) -> JdtlsProject {
+            JdtlsProject {
+                module_root: path(worktree_id, directory),
+                membership: JdtlsProjectMembership::Unknown,
+                imported_build_kind: project::jvm_project::JdtlsImportedBuildKind::Unknown,
+                source_roots: Vec::new(),
+                project_references: Vec::new(),
+                library_entries: 0,
+                library_files: Vec::new(),
+                library_artifacts: Vec::new(),
+                project_vm_known: false,
+                project_vm_java_major: None,
+                server_launch_java_major: None,
+                java_source_level: None,
+                java_target_level: None,
+                gradle: None,
+                maven: Some(MavenProject {
+                    dependency_graph: None,
+                    pom: path(worktree_id, &format!("{directory}/pom.xml")),
+                    modules: Vec::new(),
+                    group_id: "evidence".into(),
+                    artifact_id: directory.replace('/', "-"),
+                    version: "1.0".into(),
+                    packaging: "jar".into(),
+                    profiles: BTreeMap::new(),
+                    profile_definitions_known: false,
+                    profile_definitions: Vec::new(),
+                    reactor_position: None,
+                    reactor_order_problem: None,
+                    plugins: Vec::new(),
+                    lifecycles: Vec::new(),
+                }),
+            }
+        }
+        fn snapshot(
+            worktree_id: WorktreeId,
+            server_id: lsp::LanguageServerId,
+            generation: u64,
+            modules: Vec<JdtlsProject>,
+        ) -> JdtlsProjectSnapshot {
+            JdtlsProjectSnapshot {
+                metadata: Default::default(),
+                server_id,
+                worktree_id,
+                generation,
+                partial: false,
+                projects: modules,
+            }
+        }
+        let worktree_id = WorktreeId::from_usize(1);
+        let server_id = lsp::LanguageServerId(1);
+        let view = BuildToolView::Dependencies;
+        let preferences = BuildViewPreferences::default();
+        let before = snapshot(
+            worktree_id,
+            server_id,
+            1,
+            vec![
+                maven_module(worktree_id, "application"),
+                maven_module(worktree_id, "service"),
+            ],
+        );
+        let (before_rows, before_navigation) = project_rows_for_view(&before, view, &preferences);
+        let before_selections = graph_selections_for_snapshot(&before, true, view);
+        assert!(
+            before_selections.len() >= 2,
+            "each Maven module offers graph selections"
+        );
+        assert!(
+            before_selections
+                .values()
+                .all(|selection| selection.worktree_id() == worktree_id),
+            "selections stay scoped to the owning worktree"
+        );
+        // A reload advances the causal import generation: one module is removed,
+        // one is retained with unchanged identity and one is added.
+        let after = snapshot(
+            worktree_id,
+            server_id,
+            2,
+            vec![
+                maven_module(worktree_id, "application"),
+                maven_module(worktree_id, "tests"),
+            ],
+        );
+        let (after_rows, after_navigation) = project_rows_for_view(&after, view, &preferences);
+        let retained = |rows: &[LanguageToolNode], label: &str| {
+            rows.iter()
+                .find(|row| row.label == label)
+                .map(|row| row.id.clone())
+                .expect("module row")
+        };
+        let before_application = retained(&before_rows, "application");
+        let after_application = retained(&after_rows, "application");
+        assert_eq!(
+            before_application, after_application,
+            "refresh preserves the valid identity of a retained module"
+        );
+        assert_eq!(
+            before_navigation.get(&before_application),
+            after_navigation.get(&after_application),
+            "retained module navigation target stays identical across generations"
+        );
+        assert!(
+            after_navigation.values().all(|target| match target {
+                DependencyNavigationTarget::ModuleManifest { root, .. }
+                | DependencyNavigationTarget::MavenProfilePom(root)
+                | DependencyNavigationTarget::SourceDirectory { path: root, .. } => {
+                    root.worktree_id == worktree_id && !root.path.as_unix_str().starts_with('/')
+                }
+            }),
+            "navigation targets stay worktree-scoped and never resolve a client host path"
+        );
+        assert!(
+            !after_rows.iter().any(|row| row.label == "service"),
+            "removed modules stop being actionable after the reload"
+        );
+        assert!(after_rows.iter().any(|row| row.label == "tests"));
+        // The current projection wins and stale projections are omitted with a
+        // partial notice, so held selections cannot act on the old generation.
+        let (projections, omitted_stale) =
+            provider_projections_for_view(Some((&after, true)), None, view, &preferences);
+        assert_eq!(projections.len(), 1);
+        assert_eq!(projections[0].generation, 2);
+        assert!(!omitted_stale);
+        let kotlin_worktree = WorktreeId::from_usize(2);
+        let kotlin_current = project::jvm_project::ProviderProjectSnapshot {
+            metadata: (),
+            server_id: lsp::LanguageServerId(3),
+            worktree_id: kotlin_worktree,
+            generation: 5,
+            partial: false,
+            projects: vec![project::jvm_project::KotlinWorkspaceProject {
+                name: "kotlin".into(),
+                build_system: project::jvm_project::KotlinBuildSystem::Unknown,
+                module_root: path(kotlin_worktree, "kotlin"),
+                source_roots: Vec::new(),
+                dependencies: Vec::new(),
+                unidentified_libraries: 0,
+            }],
+        };
+        let (projections, omitted_stale) = provider_projections_for_view(
+            Some((&before, false)),
+            Some((&kotlin_current, true)),
+            view,
+            &preferences,
+        );
+        assert_eq!(
+            projections.len(),
+            1,
+            "stale projections yield to the current one"
+        );
+        assert_eq!(projections[0].generation, 5);
+        assert!(
+            omitted_stale,
+            "stale rows are reported as omitted, not silently mixed"
+        );
+        let held = before_selections
+            .values()
+            .find(|selection| selection.worktree_id() == worktree_id)
+            .expect("held selection");
+        assert!(
+            !held.matches(&after, true),
+            "a held selection from the previous import generation is denied"
+        );
+        assert!(
+            held.matches(&before, true),
+            "the same selection still matches its own generation"
+        );
+        let advanced = graph_selections_for_snapshot(&after, true, view);
+        let refreshed = advanced
+            .values()
+            .find(|selection| selection.worktree_id() == worktree_id)
+            .expect("refreshed selection");
+        assert!(
+            refreshed.matches(&after, true),
+            "the refreshed selection acts on the advanced generation"
+        );
+        // A different (remote) worktree scope never resolves on the client host.
+        let remote_worktree = WorktreeId::from_usize(9);
+        let remote = snapshot(
+            remote_worktree,
+            lsp::LanguageServerId(2),
+            3,
+            vec![maven_module(remote_worktree, "application")],
+        );
+        let (_, remote_navigation) = project_rows_for_view(&remote, view, &preferences);
+        assert!(!remote_navigation.is_empty());
+        assert!(remote_navigation.values().all(|target| match target {
+            DependencyNavigationTarget::ModuleManifest { root, .. }
+            | DependencyNavigationTarget::MavenProfilePom(root)
+            | DependencyNavigationTarget::SourceDirectory { path: root, .. } => {
+                root.worktree_id == remote_worktree
+            }
+        }));
+        let remote_selection = graph_selections_for_snapshot(&remote, true, view);
+        assert!(remote_selection.values().all(|selection| {
+            selection.worktree_id() == remote_worktree && !selection.matches(&before, true)
+        }));
     }
 
     #[test]
@@ -6371,8 +15451,8 @@ mod tests {
                 },
             ],
         };
-        let full = maven_metadata_rows(&module_id, &provider, false);
-        let basic = maven_metadata_rows(&module_id, &provider, true);
+        let full = maven_metadata_rows(&module_id, &provider, false, &mut HashMap::new());
+        let basic = maven_metadata_rows(&module_id, &provider, true, &mut HashMap::new());
         let lifecycles = |rows: &Vec<LanguageToolNode>| {
             rows.iter()
                 .find(|row| row.label == "Lifecycle")
@@ -6460,8 +15540,8 @@ mod tests {
         empty_goal.name = "compile".into();
         empty_goal.parameters.clear();
         provider.plugins[0].goals.push(empty_goal);
-        let full = maven_metadata_rows(&module_id, &provider, false);
-        let basic = maven_metadata_rows(&module_id, &provider, true);
+        let full = maven_metadata_rows(&module_id, &provider, false, &mut HashMap::new());
+        let basic = maven_metadata_rows(&module_id, &provider, true, &mut HashMap::new());
         let full_plugins = full
             .iter()
             .find(|row| row.label == "Plugins")
@@ -6521,7 +15601,7 @@ mod tests {
         let mut other_goal = provider.plugins[0].goals[0].clone();
         other_goal.name = "compile".into();
         provider.plugins[0].goals[1] = other_goal;
-        let updated = maven_metadata_rows(&module_id, &provider, false);
+        let updated = maven_metadata_rows(&module_id, &provider, false, &mut HashMap::new());
         let plugins = updated
             .iter()
             .find(|row| row.label == "Plugins")
@@ -7258,6 +16338,7 @@ mod tests {
     enum MavenGraphOutcome {
         Success,
         PanelControls,
+        LargeGraphSearch,
         OperationControls,
         OrderedOperationControls,
         Unavailable,
@@ -7269,6 +16350,172 @@ mod tests {
         Revocation,
         ScopeChange,
         OtherScope,
+    }
+
+    fn focus_tree_control(cx: &mut gpui::VisualTestContext, label: &str) {
+        let found = (0..96).any(|_| {
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let tree: serde_json::Value =
+                    serde_json::from_str(&window.debug_a11y_tree_json().expect("tree controls"))
+                        .expect("accessibility JSON");
+                if tree["gpui_focus"]
+                    .as_str()
+                    .is_some_and(|id| tree["nodes"][id]["aria"]["label"] == label)
+                {
+                    return true;
+                }
+                window.focus_next(cx);
+                false
+            })
+        });
+        assert!(found, "Tab reaches {label}");
+    }
+
+    fn press_tree_key(cx: &mut gpui::VisualTestContext, key: &str) {
+        let key = gpui::Keystroke::parse(key).expect("keyboard action");
+        cx.update(|window, cx| {
+            window.dispatch_event(
+                gpui::KeyDownEvent {
+                    keystroke: key.clone(),
+                    is_held: false,
+                    prefer_character_input: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(gpui::KeyUpEvent { keystroke: key }.to_platform_input(), cx);
+        });
+        cx.run_until_parked();
+    }
+
+    fn open_selected_row_menu(panel: &Entity<DependenciesPanel>, cx: &mut gpui::VisualTestContext) {
+        panel.update_in(cx, |panel, window, cx| {
+            panel.host.reveal_selection(ScrollStrategy::Center);
+            panel.focus_handle.focus(window, cx);
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.simulate_keystrokes("shift-f10");
+        assert!(panel.read_with(cx, |panel, _| panel.graph_context_menu.is_some()));
+    }
+
+    fn invoke_selected_row_command(
+        panel: &Entity<DependenciesPanel>,
+        cx: &mut gpui::VisualTestContext,
+        label: &str,
+    ) {
+        open_selected_row_menu(panel, cx);
+        let index = panel.read_with(cx, |panel, cx| {
+            panel
+                .graph_context_menu
+                .as_ref()
+                .expect("selected row menu")
+                .0
+                .read(cx)
+                .accessibility_contracts()
+                .iter()
+                .filter(|entry| !entry.disabled)
+                .position(|entry| entry.label == label)
+                .unwrap_or_else(|| panic!("missing eligible row command {label}"))
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            for name in std::iter::once("menu::SelectFirst")
+                .chain(std::iter::repeat_n("menu::SelectNext", index))
+                .chain(std::iter::once("menu::Confirm"))
+            {
+                window.dispatch_action(cx.build_action(name, None).expect("menu action"), cx);
+            }
+        });
+        cx.run_until_parked();
+    }
+
+    fn select_open_menu_item(cx: &mut gpui::VisualTestContext, label: &str) {
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.dispatch_action(
+                cx.build_action("menu::SelectFirst", None)
+                    .expect("first menu item"),
+                cx,
+            );
+        });
+        let found = (0..32).any(|_| {
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let tree: serde_json::Value =
+                    serde_json::from_str(&window.debug_a11y_tree_json().expect("panel menu"))
+                        .expect("menu accessibility JSON");
+                if tree["active_descendant_focus"]
+                    .as_str()
+                    .is_some_and(|id| tree["nodes"][id]["aria"]["label"] == label)
+                {
+                    return true;
+                }
+                window.dispatch_action(
+                    cx.build_action("menu::SelectNext", None)
+                        .expect("next menu item"),
+                    cx,
+                );
+                false
+            })
+        });
+        assert!(found, "keyboard reaches overflow item {label}");
+    }
+
+    fn open_panel_menu(cx: &mut gpui::VisualTestContext) {
+        focus_tree_control(cx, "Build tools panel menu");
+        press_tree_key(cx, "enter");
+        settle_tool_menu(cx);
+    }
+
+    fn settle_tool_menu(cx: &mut gpui::VisualTestContext) {
+        for _ in 0..3 {
+            cx.update(|window, cx| {
+                window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+            });
+        }
+    }
+
+    fn invoke_panel_menu_command(cx: &mut gpui::VisualTestContext, label: &str) {
+        open_panel_menu(cx);
+        select_open_menu_item(cx, label);
+        cx.update(|window, cx| {
+            window.dispatch_action(
+                cx.build_action("menu::Confirm", None)
+                    .expect("confirm menu item"),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+    }
+
+    fn open_tree_options(cx: &mut gpui::VisualTestContext) {
+        open_panel_menu(cx);
+        select_open_menu_item(cx, "Tree options");
+        cx.update(|window, cx| {
+            window.dispatch_action(
+                cx.build_action("menu::SelectChild", None)
+                    .expect("submenu action"),
+                cx,
+            );
+            window.draw(cx).clear(cx);
+        });
+        settle_tool_menu(cx);
+    }
+
+    fn invoke_tree_option(cx: &mut gpui::VisualTestContext, label: &str) {
+        open_tree_options(cx);
+        select_open_menu_item(cx, label);
+        cx.update(|window, cx| {
+            window.dispatch_action(
+                cx.build_action("menu::Confirm", None)
+                    .expect("confirm menu item"),
+                cx,
+            );
+        });
+        cx.run_until_parked();
     }
 
     #[gpui::test]
@@ -7355,55 +16602,51 @@ mod tests {
                         &window.debug_a11y_tree_json().expect("remote controls"),
                     )
                     .expect("a11y JSON");
-                    let collect = tree["nodes"]
-                    .as_object()
-                    .expect("nodes")
-                    .values()
-                    .find(|node| {
-                        node["aria"]["label"]
-                            == "Offline dependency graph collection unavailable for remote projects"
-                    })
-                    .expect("explicit nonlocal boundary");
-                    assert_eq!(collect["aria"]["disabled"], true);
-                    for (label, visible) in [
-                        (
-                            "Discovered offline build execution unavailable for remote projects",
-                            view != BuildToolView::Dependencies,
-                        ),
-                        (
-                            "Saved Maven selection unavailable for remote projects",
-                            view != BuildToolView::Gradle,
-                        ),
-                        (
-                            "Gradle selection import unavailable for remote projects",
-                            view != BuildToolView::Maven,
-                        ),
+                    let nodes = tree["nodes"].as_object().expect("nodes");
+                    assert!(nodes.values().any(|node| node["aria"]["label"]
+                        == "Held project selection; Test host-change race"));
+                    for unavailable in [
+                        "Collect offline graph",
+                        "Run offline through Tasks",
+                        "Apply saved Maven selection",
+                        "Reload Maven projects",
+                        "Reimport Gradle projects",
+                        "Synchronize Gradle metadata",
                     ] {
-                        if !visible {
-                            continue;
-                        }
                         assert!(
-                            tree["nodes"]
-                                .as_object()
-                                .expect("nodes")
+                            !nodes
                                 .values()
-                                .any(|node| node["aria"]["label"] == label
-                                    && node["aria"]["disabled"] == true)
+                                .any(|node| node["aria"]["label"] == unavailable)
                         );
                     }
                 });
             }
+            panel.update_in(cx, |panel, window, cx| {
+                let selected = panel.host.selected().cloned().expect("held selection");
+                panel.show_graph_context_menu(selected, gpui::point(px(0.), px(0.)), window, cx);
+                assert!(panel.graph_context_menu.is_none());
+            });
         }
-        for maven in [true, false] {
-            panel.update(cx, |panel, cx| {
+        for (maven, recovery) in [
+            (true, "Remote import is not supported"),
+            (
+                false,
+                "Connect directly to the Groovy project host to work with Gradle projects",
+            ),
+        ] {
+            panel.update_in(cx, |panel, window, cx| {
                 assert!(panel.selected_build_worktree(cx).is_err());
-                panel.apply_saved_build_selection(maven, cx);
+                panel.build_phase_notice = None;
+                panel.apply_saved_build_selection(maven, window, cx);
                 assert!(panel.build_phase_token.is_none() && panel.build_phase_waiter.is_none());
+                assert!(panel.remote_build_reimport.is_none());
                 assert!(
                     panel
                         .build_phase_notice
                         .as_deref()
-                        .is_some_and(|notice| notice.contains("Remote import is not supported"))
+                        .is_some_and(|notice| notice.contains(recovery)),
+                    "{:?}",
+                    panel.build_phase_notice
                 );
             });
             assert!(lsp_store.read_with(cx, |store, _| {
@@ -7428,6 +16671,7 @@ mod tests {
             worktree_id,
             generation: 1,
             module_root: path(worktree_id, ""),
+            maven_options: MavenOperationOptions::default(),
             operations: vec![project::jvm_project::JvmBuildOperation::MavenPhase {
                 lifecycle: "default".into(),
                 phase: "verify".into(),
@@ -7582,6 +16826,63 @@ mod tests {
     }
 
     struct OperationTerminal(std::sync::Arc<std::sync::Mutex<Vec<task::SpawnInTerminal>>>);
+
+    type TerminalLaunchGate = (
+        futures::channel::oneshot::Sender<()>,
+        futures::channel::oneshot::Receiver<()>,
+    );
+
+    struct SavedConfigurationTerminal {
+        terminal: OperationTerminal,
+        launch_gate: Arc<std::sync::Mutex<Option<TerminalLaunchGate>>>,
+        outcomes: Arc<std::sync::Mutex<VecDeque<Option<std::process::ExitStatus>>>>,
+    }
+
+    impl workspace::TerminalProvider for SavedConfigurationTerminal {
+        fn spawn(
+            &self,
+            task: task::SpawnInTerminal,
+            window: &mut Window,
+            cx: &mut App,
+        ) -> gpui::Task<Option<anyhow::Result<std::process::ExitStatus>>> {
+            self.terminal.spawn(task, window, cx)
+        }
+
+        fn spawn_prepared(
+            &self,
+            task: task::SpawnInTerminal,
+            _handle: Option<task::StructuredTaskHandle>,
+            prepare: workspace::TaskLaunchPreparation,
+            window: &mut Window,
+            cx: &mut App,
+        ) -> gpui::Task<Option<anyhow::Result<std::process::ExitStatus>>> {
+            let events = self.terminal.0.clone();
+            let outcomes = self.outcomes.clone();
+            let gate = self.launch_gate.lock().expect("terminal gate").take();
+            window.spawn(cx, async move |cx| {
+                let completed = async {
+                    let prepared = prepare(task.clone(), cx).await?;
+                    prepared.validate_task_identity(&task)?;
+                    if let Some((ready, release)) = gate {
+                        ready.send(()).expect("test awaits terminal readiness");
+                        release.await?;
+                    }
+                    let check = prepared
+                        .check_before_spawn
+                        .context("saved Task terminal check")?;
+                    check(cx).await?;
+                    events.lock().expect("Task events").push(prepared.launch);
+                    Ok(outcomes
+                        .lock()
+                        .expect("terminal outcomes")
+                        .pop_front()
+                        .unwrap_or(Some(std::process::ExitStatus::default())))
+                }
+                .await;
+                completed.transpose()
+            })
+        }
+    }
 
     impl workspace::TerminalProvider for OperationTerminal {
         fn spawn(
@@ -7740,6 +17041,38 @@ mod tests {
         });
         let selections = panel.read_with(cx, |panel, _| {
             assert_eq!(panel.operation_selections.len(), 2);
+            if provider == GraphFixtureProvider::Maven {
+                for id in panel.operation_selections.keys() {
+                    let row = panel
+                        .host
+                        .visible_rows()
+                        .iter()
+                        .find(|row| &row.id == id)
+                        .expect("runnable Maven row");
+                    assert!(
+                        row.secondary_label
+                            .as_deref()
+                            .is_some_and(|detail| detail.contains("run offline through Tasks")),
+                        "runnable Maven rows should show their execution status"
+                    );
+                }
+            } else {
+                let rows = panel.host.visible_rows();
+                for (id_suffix, label) in [
+                    (":gradle-tasks:group:some:12:verification", "verification"),
+                    (":gradle-tasks:group:none", "Ungrouped"),
+                ] {
+                    let row = rows
+                        .iter()
+                        .find(|row| row.id.0.ends_with(id_suffix))
+                        .expect("provider task group");
+                    assert_eq!(row.label, label);
+                    assert_eq!(
+                        row.accessibility_label,
+                        format!("Gradle task group {label}; 1 of 1 tasks available to run offline through Tasks"),
+                    );
+                }
+            }
             let mut selections = panel
                 .operation_selections
                 .iter()
@@ -7749,54 +17082,39 @@ mod tests {
             selections
         });
         cx.update(|window, _| window.activate_a11y_for_test());
-        let label = "Run selected offline Maven phase, plugin goal or Gradle task through Tasks; executes trusted local build scripts";
-        let focus = |cx: &mut gpui::VisualTestContext, label: &str| {
-            let mut found = false;
-            for _ in 0..96 {
-                found = cx.update(|window, cx| {
-                    window.draw(cx).clear(cx);
-                    let tree: serde_json::Value =
-                        serde_json::from_str(&window.debug_a11y_tree_json().expect("AX"))
-                            .expect("AX JSON");
-                    if tree["gpui_focus"]
-                        .as_str()
-                        .is_some_and(|id| tree["nodes"][id]["aria"]["label"] == label)
-                    {
-                        true
-                    } else {
-                        window.focus_next(cx);
-                        false
-                    }
-                });
-                if found {
-                    break;
-                }
-            }
-            assert!(
-                found,
-                "shared Run control receives focus with toolbar hidden"
-            );
-        };
-        let press = |cx: &mut gpui::VisualTestContext| {
-            cx.update(|window, cx| {
-                let key = gpui::Keystroke::parse("enter").expect("Enter");
-                window.dispatch_event(
-                    gpui::KeyDownEvent {
-                        keystroke: key.clone(),
-                        is_held: false,
-                        prefer_character_input: false,
-                    }
-                    .to_platform_input(),
-                    cx,
-                );
-                window.dispatch_event(gpui::KeyUpEvent { keystroke: key }.to_platform_input(), cx);
-            });
-            cx.run_until_parked();
-        };
         if ordered_only {
-            let add_label = "Add selected current operation to the ordered offline run";
-            let run_label =
-                "Run ordered offline operations for the current local module through Tasks";
+            focus_tree_control(cx, "Refresh Dependencies");
+            focus_tree_control(cx, "Search dependency tree");
+            press_tree_key(cx, "enter");
+            assert!(cx.update(|window, cx| {
+                panel
+                    .read(cx)
+                    .graph_search
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            }));
+            focus_tree_control(cx, "Search dependency tree");
+            press_tree_key(cx, "enter");
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let tree: serde_json::Value = serde_json::from_str(
+                    &window
+                        .debug_a11y_tree_json()
+                        .expect("collapsed search and queue"),
+                )
+                .expect("accessibility JSON");
+                let nodes = tree["nodes"].as_object().expect("nodes");
+                for label in [
+                    "Search admitted dependency graph facts",
+                    "Ordered operations (0)",
+                    "Run Ordered Operations Offline",
+                ] {
+                    assert!(!nodes.values().any(|node| node["aria"]["label"] == label));
+                }
+            });
+            invoke_panel_menu_command(cx, "Ordered operations (0)");
+            assert!(panel.read_with(cx, |panel, _| panel.preferences.ordered_operations_expanded));
             let add_order = |cx: &mut gpui::VisualTestContext| {
                 for index in [1, 0, 1] {
                     let (id, _) = selections
@@ -7806,8 +17124,7 @@ mod tests {
                         panel.host.select(id.clone());
                         cx.notify();
                     });
-                    focus(cx, add_label);
-                    press(cx);
+                    invoke_selected_row_command(&panel, cx, "Add to Queue");
                 }
             };
             panel.update_in(cx, |panel, window, cx| {
@@ -7816,14 +17133,64 @@ mod tests {
             cx.run_until_parked();
             assert!(events.lock().expect("events").is_empty());
             add_order(cx);
+            panel.update(cx, |panel, cx| {
+                panel.set_ordered_operations_expanded(false, cx)
+            });
+            panel.update(cx, |panel, cx| panel.rebuild(cx));
             panel.read_with(cx, |panel, _| {
+                assert!(!panel.preferences.ordered_operations_expanded);
+                assert!(!panel.host.expanded().contains(&ordered_operation_root_id()));
+                assert_eq!(panel.ordered_operations.len(), 3);
+            });
+            invoke_panel_menu_command(cx, "Ordered operations (3)");
+            let workspace_windows = cx.read(|cx| cx.windows());
+            for (mode, use_keyboard) in [("Float", true), ("Open in Window", false)] {
+                panel.update(cx, |panel, cx| {
+                    panel.set_ordered_operations_expanded(false, cx)
+                });
+                invoke_panel_menu_command(cx, mode);
+                let detached_window = cx
+                    .read(|cx| cx.windows())
+                    .into_iter()
+                    .find(|window| !workspace_windows.contains(window))
+                    .expect("detached build tool window");
+                let mut detached = gpui::VisualTestContext::from_window(detached_window, cx);
+                detached.update(|window, cx| {
+                    window.activate_a11y_for_test();
+                    window.draw(cx).clear(cx);
+                });
+                if use_keyboard {
+                    invoke_panel_menu_command(&mut detached, "Ordered operations (3)");
+                } else {
+                    open_panel_menu(&mut detached);
+                    let queue_entry = detached
+                        .debug_bounds("MENU_ITEM-Ordered operations (3)")
+                        .expect("counted queue menu entry");
+                    detached.simulate_click(queue_entry.center(), Default::default());
+                    detached.run_until_parked();
+                }
+                panel.read_with(&detached, |panel, _| {
+                    assert!(panel.preferences.ordered_operations_expanded, "{mode}");
+                    assert_eq!(panel.host.selected(), Some(&ordered_operation_root_id()));
+                    assert!(panel.host.visible_rows().iter().any(|row| {
+                        row.parent_id.as_ref() == Some(&ordered_operation_root_id())
+                    }));
+                });
+                detached.update(|window, cx| {
+                    assert!(panel.read(cx).focus_handle.contains_focused(window, cx));
+                });
+                invoke_panel_menu_command(&mut detached, "Return to Dock");
+                assert_eq!(cx.read(|cx| cx.windows()), workspace_windows);
+            }
+            panel.read_with(cx, |panel, cx| {
                 assert_eq!(panel.ordered_operations.len(), 3);
                 for (receipt, index) in panel.ordered_operations.iter().zip([1, 0, 1]) {
                     assert_eq!(receipt, &selections.get(index).expect("row").1);
                 }
                 let receipts = vec![selections.first().expect("current row").1.clone(); 32];
                 assert_eq!(
-                    compose_ordered_operations(&receipts, &panel.operation_selections)
+                    panel
+                        .current_ordered_operation(&receipts, cx)
                         .expect("32 ordered operations")
                         .operations
                         .len(),
@@ -7831,31 +17198,23 @@ mod tests {
                 );
                 let mut too_many = receipts.clone();
                 too_many.push(selections.first().expect("row").1.clone());
-                assert!(
-                    compose_ordered_operations(&too_many, &panel.operation_selections).is_err()
-                );
+                assert!(compose_ordered_operations(&too_many).is_err());
                 let mut foreign = selections.first().expect("row").1.clone();
                 foreign.module_root.path = path(worktree_id, "library").path;
-                let mut current = panel.operation_selections.clone();
-                current.insert(LanguageToolNodeId("foreign-module".into()), foreign.clone());
                 assert!(
-                    compose_ordered_operations(
-                        &[receipts.first().expect("first").clone(), foreign],
-                        &current
-                    )
+                    compose_ordered_operations(&[
+                        receipts.first().expect("first").clone(),
+                        foreign
+                    ])
                     .is_err()
                 );
                 let mut wrong_generation = receipts.first().expect("first").clone();
                 wrong_generation.generation += 1;
-                current.insert(
-                    LanguageToolNodeId("foreign-generation".into()),
-                    wrong_generation.clone(),
-                );
                 assert!(
-                    compose_ordered_operations(
-                        &[receipts.first().expect("first").clone(), wrong_generation],
-                        &current
-                    )
+                    compose_ordered_operations(&[
+                        receipts.first().expect("first").clone(),
+                        wrong_generation
+                    ])
                     .is_err()
                 );
                 let mut mixed = receipts.first().expect("first").clone();
@@ -7869,16 +17228,9 @@ mod tests {
                         phase: "verify".into(),
                     }]
                 };
-                current.insert(
-                    LanguageToolNodeId("mixed-build-system".into()),
-                    mixed.clone(),
-                );
                 assert!(
-                    compose_ordered_operations(
-                        &[receipts.first().expect("first").clone(), mixed],
-                        &current
-                    )
-                    .is_err()
+                    compose_ordered_operations(&[receipts.first().expect("first").clone(), mixed])
+                        .is_err()
                 );
                 assert!(
                     panel
@@ -7887,6 +17239,37 @@ mod tests {
                         .iter()
                         .any(|row| row.id == ordered_operation_root_id())
                 );
+            });
+            panel.update(cx, |panel, cx| {
+                panel.host.select(ordered_operation_root_id());
+                panel.host.reveal_selection(ScrollStrategy::Center);
+                cx.notify();
+            });
+            cx.update(|window, cx| {
+                panel.read(cx).focus_handle(cx).focus(window, cx);
+                window.draw(cx).clear(cx);
+            });
+            cx.simulate_keystrokes("shift-f10");
+            cx.update(|window, cx| {
+                let (menu, _, _) = panel
+                    .read(cx)
+                    .graph_context_menu
+                    .as_ref()
+                    .expect("queue menu");
+                let entries = menu.read(cx).accessibility_contracts();
+                assert!(entries.iter().any(|entry| entry.label
+                    == "Run Ordered Operations Offline"
+                    && !entry.disabled));
+                assert!(!entries.iter().any(|entry| entry.label == "Add to Queue"));
+                window.draw(cx).clear(cx);
+                let cancel = cx
+                    .build_action("menu::Cancel", None)
+                    .expect("menu cancel action");
+                window.dispatch_action(cancel, cx);
+            });
+            cx.update(|window, cx| {
+                assert!(panel.read(cx).focus_handle(cx).is_focused(window));
+                assert!(panel.read(cx).graph_context_menu.is_none());
             });
             for _ in 0..2 {
                 cx.update(|window, cx| {
@@ -7900,33 +17283,146 @@ mod tests {
                             .as_str()
                             .is_some_and(|label| label.contains("Ordered offline operations (3)"))
                     }));
-                    assert!(nodes.values().any(|node| node["aria"]["label"] == run_label
-                        && node["aria"]["role"] == "Button"
-                        && node["aria"]["value"] == "3 selected"));
+                    assert!(
+                        !nodes
+                            .values()
+                            .any(|node| node["aria"]["label"] == "Run Ordered Operations Offline")
+                    );
                 });
             }
             assert!(
                 events.lock().expect("events").is_empty(),
                 "composition is input state, not execution"
             );
-            focus(
-                cx,
-                "Remove last ordered operation without starting execution",
-            );
-            press(cx);
+            invoke_selected_row_command(&panel, cx, "Remove Last Ordered Operation");
             assert_eq!(
                 panel.read_with(cx, |panel, _| panel.ordered_operations.len()),
                 2
             );
-            focus(
-                cx,
-                "Clear ordered operation selection; running Tasks are unchanged",
-            );
-            press(cx);
+            invoke_selected_row_command(&panel, cx, "Clear Ordered Selection");
             assert!(panel.read_with(cx, |panel, _| panel.ordered_operations.is_empty()));
+            if provider == GraphFixtureProvider::Gradle {
+                panel.update(cx, |panel, cx| {
+                    let id = selections
+                        .iter()
+                        .find(|(_, receipt)| {
+                            receipt
+                                .operations
+                                .first()
+                                .and_then(JvmBuildOperation::gradle_task_path)
+                                == Some(":application:verify")
+                        })
+                        .expect("verify task")
+                        .0
+                        .clone();
+                    panel.host.select(id);
+                    cx.notify();
+                });
+                invoke_selected_row_command(&panel, cx, "Task options");
+                panel.update_in(cx, |panel, window, cx| {
+                    let input = panel.operation_option_editor.clone();
+                    input.update(cx, |editor, cx| {
+                        editor.set_text(r#"["--init-script=private-canary"]"#, window, cx)
+                    });
+                    panel.run_selected_offline_operation(window, cx);
+                    let error = panel.operation_notice.as_deref().expect("option error");
+                    assert!(error.contains("declared option") && !error.contains("private-canary"));
+                    input.update(cx, |editor, cx| {
+                        editor.set_text(r#"["--probe=false"]"#, window, cx);
+                    });
+                    panel.run_selected_offline_operation(window, cx);
+                    assert!(panel.operation_notice.as_deref().is_some_and(|notice| {
+                        notice.contains("Boolean Gradle task options")
+                    }));
+                    input.update(cx, |editor, cx| {
+                        editor.set_text(
+                            r#"["--project-dir=literal $ZED_FILE value","--no-probe","--property-switch"]"#,
+                            window,
+                            cx,
+                        )
+                    });
+                });
+                assert!(events.lock().expect("events").is_empty());
+            } else {
+                panel.update(cx, |panel, cx| {
+                    panel
+                        .host
+                        .select(selections.first().expect("Maven operation").0.clone());
+                    cx.notify();
+                });
+                invoke_selected_row_command(&panel, cx, "Task options");
+                panel.update_in(cx, |panel, window, cx| {
+                    let input = panel.operation_option_editor.clone();
+                    input.update(cx, |editor, cx| {
+                        editor.set_text(r#"["-Pci,!private-canary"]"#, window, cx)
+                    });
+                    panel.run_selected_offline_operation(window, cx);
+                    let error = panel.operation_notice.as_deref().expect("profile error");
+                    assert!(error.contains("declared") && !error.contains("private-canary"));
+                    for (options, expected) in [
+                        (
+                            r#"["--fail-fast","--fail-at-end"]"#,
+                            "Choose one Maven failure policy",
+                        ),
+                        (
+                            r#"["--threads","2","-T3"]"#,
+                            "Configure Maven threads only once",
+                        ),
+                        (
+                            r#"["--activate-profiles","ci,+ci"]"#,
+                            "Configure each Maven profile only once",
+                        ),
+                        (
+                            r#"["--threads=0"]"#,
+                            "Maven thread count must be a positive integer",
+                        ),
+                        (
+                            r#"["--threads=NaNC"]"#,
+                            "Maven threads per core must be a positive number",
+                        ),
+                        (
+                            r#"["-N","--non-recursive"]"#,
+                            "Configure non-recursive execution only once",
+                        ),
+                        (r#"["--fail-never"]"#, "Use a declared profile"),
+                    ] {
+                        input.update(cx, |editor, cx| editor.set_text(options, window, cx));
+                        panel.run_selected_offline_operation(window, cx);
+                        assert!(
+                            panel
+                                .operation_notice
+                                .as_deref()
+                                .is_some_and(|notice| notice.contains(expected))
+                        );
+                    }
+                    input.update(cx, |editor, cx| {
+                        editor.set_text(
+                            r#"["--activate-profiles","+ci,!legacy","-DskipTests","-N","-fae","-T","2"]"#,
+                            window,
+                            cx,
+                        );
+                    });
+                });
+                assert!(events.lock().expect("events").is_empty());
+            }
             add_order(cx);
-            let combined = panel.read_with(cx, |panel, _| {
-                compose_ordered_operations(&panel.ordered_operations, &panel.operation_selections)
+            let combined = panel.read_with(cx, |panel, cx| {
+                if provider == GraphFixtureProvider::Maven {
+                    let mut conflicting = panel.ordered_operations.clone();
+                    conflicting
+                        .last_mut()
+                        .expect("queued Maven operation")
+                        .maven_options
+                        .failure_policy = Some(MavenReactorFailurePolicy::FailFast);
+                    let error = compose_ordered_operations(&conflicting)
+                        .expect_err("conflicting Maven queue policies");
+                    assert_eq!(
+                        error.to_string(),
+                        "Choose the same Maven options for the entire ordered run"
+                    );
+                }
+                panel
+                    .current_ordered_operation(&panel.ordered_operations, cx)
                     .expect("combined receipt")
             });
             let expected = lsp_store.read_with(cx, |store, _| {
@@ -7936,16 +17432,107 @@ mod tests {
                     .plan(snapshot, current, util::paths::PathStyle::Unix)
                     .expect("existing plan")
             });
-            focus(cx, run_label);
-            press(cx);
+            let held = panel.read_with(cx, |panel, _| panel.ordered_operations.clone());
+            let other_view = if view == BuildToolView::Maven {
+                BuildToolView::Gradle
+            } else {
+                BuildToolView::Maven
+            };
+            for next_view in [other_view, BuildToolView::Dependencies] {
+                panel.update_in(cx, |panel, window, cx| {
+                    panel.set_view(next_view, window, cx);
+                    assert_eq!(
+                        panel.ordered_operations, held,
+                        "queue survives a view change"
+                    );
+                    assert!(panel.operation_selections.is_empty());
+                    assert!(panel.ordered_queue_menu(cx).run_ordered);
+                });
+            }
+            panel.update(cx, |panel, cx| {
+                panel.host.select(ordered_operation_root_id());
+                cx.notify();
+            });
+            invoke_selected_row_command(&panel, cx, "Run Ordered Operations Offline");
             {
                 let events = events.lock().expect("events");
                 assert_eq!(events.len(), 1);
                 let task = events.first().expect("one shared Tasks invocation");
-                assert_eq!(task.args, expected.template.args);
                 assert_eq!(task.literal_prefix_args, task.args.len());
+                if provider == GraphFixtureProvider::Gradle {
+                    assert_eq!(
+                        task.args.get(..5).expect("Gradle invocation options"),
+                        [
+                            "--offline",
+                            "--no-parallel",
+                            "--max-workers=3",
+                            "--parallel",
+                            "--"
+                        ]
+                    );
+                    assert_eq!(task.args.get(4..), expected.template.args.get(1..));
+                    assert!(task.args.windows(4).any(|arguments| arguments
+                        == [
+                            ":application:verify",
+                            "--project-dir=literal $ZED_FILE value",
+                            "--no-probe",
+                            "--property-switch"
+                        ]));
+                } else {
+                    assert_eq!(task.args, expected.template.args);
+                    assert_eq!(
+                        task.args.get(3..10).expect("Maven arguments"),
+                        [
+                            "--activate-profiles",
+                            "ci,!legacy",
+                            "-DskipTests",
+                            "--non-recursive",
+                            "--fail-at-end",
+                            "--threads",
+                            "2",
+                        ]
+                    );
+                }
             }
-            let held = panel.read_with(cx, |panel, _| panel.ordered_operations.clone());
+            if provider == GraphFixtureProvider::Gradle {
+                fs.insert_file("/groovy-graph/application/Late.kt", b"class Late".to_vec())
+                    .await;
+                let languages = project.read_with(cx, |project, _| project.languages().clone());
+                languages.add(Arc::new(Language::new(
+                    LanguageConfig {
+                        name: "Kotlin".into(),
+                        matcher: LanguageMatcher {
+                            path_suffixes: vec!["kt".into()],
+                            ..Default::default()
+                        }
+                        .into(),
+                        ..Default::default()
+                    },
+                    None,
+                )));
+                let mut kotlin_servers = languages.register_fake_lsp(
+                    "Kotlin",
+                    FakeLspAdapter {
+                        name: "kotlin-lsp",
+                        ..FakeLspAdapter::default()
+                    },
+                );
+                let _kotlin_buffer = project
+                    .update(cx, |project, cx| {
+                        project.open_local_buffer_with_lsp("/groovy-graph/application/Late.kt", cx)
+                    })
+                    .await
+                    .expect("start Kotlin after queuing Gradle Tasks");
+                let _kotlin_server = kotlin_servers.next().await.expect("late Kotlin provider");
+                cx.run_until_parked();
+                panel.read_with(cx, |panel, cx| {
+                    assert_eq!(
+                        panel.ordered_operations, held,
+                        "Kotlin startup keeps the Java-owned queue"
+                    );
+                    assert!(panel.ordered_queue_menu(cx).run_ordered);
+                });
+            }
             lsp_store.update(cx, |store, cx| store.refresh_jdtls_project(worktree_id, cx));
             panel.update_in(cx, |panel, window, cx| {
                 panel.rebuild(cx);
@@ -7964,8 +17551,8 @@ mod tests {
             cx.executor()
                 .advance_clock(std::time::Duration::from_millis(300));
             cx.run_until_parked();
-            panel.update(cx, |panel, cx| {
-                panel.rebuild(cx);
+            panel.update_in(cx, |panel, window, cx| {
+                panel.set_view(view, window, cx);
                 panel.host.expand_all();
                 assert!(panel.ordered_operations.is_empty());
             });
@@ -7997,8 +17584,11 @@ mod tests {
                 panel.read_with(cx, |panel, _| panel.ordered_operations.len()),
                 3
             );
-            focus(cx, run_label);
-            press(cx);
+            panel.update(cx, |panel, cx| {
+                panel.host.select(ordered_operation_root_id());
+                cx.notify();
+            });
+            invoke_selected_row_command(&panel, cx, "Run Ordered Operations Offline");
             assert_eq!(
                 events.lock().expect("events").len(),
                 2,
@@ -8036,24 +17626,7 @@ mod tests {
                 assert_eq!(panel.host.selected(), Some(id));
                 cx.notify();
             });
-            for _ in 0..2 {
-                cx.update(|window, cx| {
-                    window.draw(cx).clear(cx);
-                    let tree: serde_json::Value =
-                        serde_json::from_str(&window.debug_a11y_tree_json().expect("AX"))
-                            .expect("AX JSON");
-                    assert!(
-                        tree["nodes"]
-                            .as_object()
-                            .expect("nodes")
-                            .values()
-                            .any(|node| node["aria"]["label"] == label
-                                && node["aria"]["role"] == "Button")
-                    );
-                });
-            }
-            focus(cx, label);
-            press(cx);
+            invoke_selected_row_command(&panel, cx, "Run offline through Tasks");
             let plan = lsp_store.read_with(cx, |store, _| {
                 let (snapshot, current) =
                     store.jdtls_project_snapshot(worktree_id).expect("snapshot");
@@ -8155,8 +17728,7 @@ mod tests {
             panel.host.expand_all();
             panel.host.select(selections[0].0.clone());
         });
-        focus(cx, label);
-        press(cx);
+        invoke_selected_row_command(&panel, cx, "Run offline through Tasks");
         assert_eq!(events.lock().expect("events").len(), 3);
         if provider == GraphFixtureProvider::Maven {
             version.store(2, Ordering::SeqCst);
@@ -8195,6 +17767,30 @@ mod tests {
 
     async fn maven_graph_lifecycle(cx: &mut TestAppContext, outcome: MavenGraphOutcome) {
         graph_lifecycle(cx, GraphFixtureProvider::Maven, outcome).await;
+    }
+
+    #[gpui::test]
+    async fn show_dependency_diagram_opens_tab_popup_and_rejects_ineligible(
+        cx: &mut TestAppContext,
+    ) {
+        // The diagram surfaces share the provider-graph journey: tab open and
+        // focus, popup Escape dismissal, ineligible-selection rejection and
+        // no-query-on-open are asserted inside the shared lifecycle for both
+        // providers.
+        graph_lifecycle(cx, GraphFixtureProvider::Gradle, MavenGraphOutcome::Success).await;
+        graph_lifecycle(cx, GraphFixtureProvider::Maven, MavenGraphOutcome::Success).await;
+    }
+
+    #[gpui::test]
+    async fn dependency_diagram_search_reveals_a_node_outside_the_canvas_budget(
+        cx: &mut TestAppContext,
+    ) {
+        graph_lifecycle(
+            cx,
+            GraphFixtureProvider::Gradle,
+            MavenGraphOutcome::LargeGraphSearch,
+        )
+        .await;
     }
 
     #[gpui::test]
@@ -8291,7 +17887,17 @@ mod tests {
     ) {
         use settings::SettingsStore;
         cx.update(|cx| {
-            let settings = SettingsStore::test(cx);
+            let mut settings = SettingsStore::test(cx);
+            if provider == GraphFixtureProvider::Gradle
+                && outcome == MavenGraphOutcome::OrderedOperationControls
+            {
+                settings
+                    .set_user_settings(
+                        r#"{"lsp":{"jdtls":{"settings":{"java.import.gradle.arguments":["--offline","--no-parallel","--max-workers=3","--parallel"]}}}}"#,
+                        cx,
+                    )
+                    .expect("host Gradle invocation options");
+            }
             cx.set_global(settings);
             trusted_worktrees::init(DbTrustedPaths::default(), cx);
             theme_settings::init(LoadThemes::JustBase, cx);
@@ -8396,9 +18002,12 @@ mod tests {
                                         Ok(Some(serde_json::json!({"version":1,"rootUri":"file:///groovy-graph/","projects":if parameters.command == if provider == GraphFixtureProvider::Maven { "groovy.maven.importedProjects" } else { "groovy.gradle.importedProjects" } {vec![serde_json::json!({"projectUri":"file:///groovy-graph/application/","javaNature":true})]} else {vec![]},"partial":false,"fullSynchronizationKnown":false})))
                                     }
                                     "groovy.maven.projects" => Ok(Some(serde_json::json!({"version":1,"rootUri":"file:///groovy-graph/","cachedOnly":true,"unavailablePomUris":[],"lifecycles":if matches!(outcome, MavenGraphOutcome::OperationControls | MavenGraphOutcome::OrderedOperationControls) {vec![serde_json::json!({"id":"default","phases":["verify"]})]}else{vec![]},"reactorOrderKnown":false,
-                                        "projects": if provider == GraphFixtureProvider::Maven {vec![serde_json::json!({"pomUri":"file:///groovy-graph/application/pom.xml","groupId":"dev.made.groovy.fixture.graph","artifactId":"application","version":version.load(Ordering::SeqCst).to_string(),"packaging":"pom","moduleUris":[],"profiles":{},"inheritedProfileDefinitionsKnown":false,"plugins":if matches!(outcome, MavenGraphOutcome::OperationControls | MavenGraphOutcome::OrderedOperationControls) {vec![serde_json::json!({"groupId":"org.apache.maven.plugins","artifactId":"maven-surefire-plugin","version":if version.load(Ordering::SeqCst)==2 {None}else{Some("3.5.2")},"managedOnly":false,"goalsKnown":true,"goals":[{"name":"test","phase":"test","description":null}]})]}else{vec![]}})]} else {vec![]}}))),
+                                        "projects": if provider == GraphFixtureProvider::Maven {vec![serde_json::json!({"pomUri":"file:///groovy-graph/application/pom.xml","groupId":"dev.made.groovy.fixture.graph","artifactId":"application","version":version.load(Ordering::SeqCst).to_string(),"packaging":"pom","moduleUris":[],"profiles":{"ci":false,"legacy":true},"inheritedProfileDefinitionsKnown":false,"plugins":if matches!(outcome, MavenGraphOutcome::OperationControls | MavenGraphOutcome::OrderedOperationControls) {vec![serde_json::json!({"groupId":"org.apache.maven.plugins","artifactId":"maven-surefire-plugin","version":if version.load(Ordering::SeqCst)==2 {None}else{Some("3.5.2")},"managedOnly":false,"goalsKnown":true,"goals":[{"name":"test","phase":"test","description":null}]})]}else{vec![]}})]} else {vec![]}}))),
                                     "groovy.gradle.projectDetails" => {
-                                        let details = serde_json::json!({"javaSourceSetsKnown":true,"sourceSets":[],"tasks":if matches!(outcome, MavenGraphOutcome::OperationControls | MavenGraphOutcome::OrderedOperationControls) {vec![serde_json::json!({"path":":application:verify","optionsComplete":false,"options":[]}),serde_json::json!({"path":":application:日本語 $ZED_FILE $(printf private-canary)","optionsComplete":false,"options":[]})]}else{vec![]},"configurationsKnown":true,"dependencyGraphKnown":false,
+                                        let details = serde_json::json!({"javaSourceSetsKnown":true,"sourceSets":[],"tasks":if matches!(outcome, MavenGraphOutcome::OperationControls | MavenGraphOutcome::OrderedOperationControls) {vec![serde_json::json!({"path":":application:verify","optionsComplete":true,"options":[
+                                            {"name":"project-dir","description":"Fixture option","declaredType":"java.lang.String"},
+                                            {"name":"probe","description":"Fixture switch","declaredType":"boolean"},
+                                            {"name":"property-switch","description":"Fixture Boolean property","declaredType":"org.gradle.api.provider.Property<java.lang.Boolean>"}]}),serde_json::json!({"path":":application:日本語 $ZED_FILE $(printf private-canary)","optionsComplete":false,"options":[]})]}else{vec![]},"configurationsKnown":true,"dependencyGraphKnown":false,
                                             "configurations":[{"name":"parityGraph","description":null,"resolvable":true,"consumable":false,"extendsFrom":[]},
                                             {"name":"runtime 📦 α","description":null,"resolvable":true,"consumable":false,"extendsFrom":[]},
                                             {"name":"apiElements","description":null,"resolvable":false,"consumable":true,"extendsFrom":[]}]});
@@ -8423,6 +18032,39 @@ mod tests {
                                         if provider == GraphFixtureProvider::Gradle {
                                             let mut graph: serde_json::Value = serde_json::from_str(response["projects"][0]["graphJson"].as_str().expect("graph JSON")).expect("graph");
                                             graph["configuration"] = serde_json::json!(configuration);
+                                            if outcome == MavenGraphOutcome::LargeGraphSearch {
+                                                let component_template = graph["components"][1].clone();
+                                                let edge_template = graph["edges"][0].clone();
+                                                let mut parent = graph["rootComponent"].clone();
+                                                for index in 0..280 {
+                                                    let module = format!("growth-dependency-{index}");
+                                                    let id = serde_json::json!(["module", "evidence", module, "1.0"]).to_string();
+                                                    let mut component = component_template.clone();
+                                                    component["module"] = serde_json::json!(module);
+                                                    component["id"] = serde_json::json!(id);
+                                                    let mut edge = edge_template.clone();
+                                                    edge["from"] = parent;
+                                                    edge["requested"]["module"] = serde_json::json!(module);
+                                                    edge["selected"] = serde_json::json!(id);
+                                                    parent = serde_json::json!(id);
+                                                    graph["components"].as_array_mut().expect("components").push(component);
+                                                    graph["edges"].as_array_mut().expect("edges").push(edge);
+                                                }
+                                                let edges = graph["edges"].as_array_mut().expect("edges");
+                                                let mut unresolved = edges
+                                                    .iter()
+                                                    .find(|edge| edge["resolved"] == false)
+                                                    .expect("unresolved edge template")
+                                                    .clone();
+                                                unresolved["from"] = parent;
+                                                unresolved["requested"]["module"] = serde_json::json!("growth-unresolved");
+                                                edges.push(unresolved);
+                                                let mut late_edge = edge_template;
+                                                late_edge["from"] = serde_json::json!(["module", "evidence", "growth-dependency-0", "1.0"]).to_string().into();
+                                                late_edge["requested"]["module"] = "growth-dependency-240".into();
+                                                late_edge["selected"] = serde_json::json!(["module", "evidence", "growth-dependency-240", "1.0"]).to_string().into();
+                                                edges.push(late_edge);
+                                            }
                                             response["projects"][0]["graphJson"] = serde_json::json!(graph.to_string());
                                         }
                                         Ok(Some(response))
@@ -8620,7 +18262,10 @@ mod tests {
             .await;
             return;
         }
-        if outcome == MavenGraphOutcome::PanelControls {
+        if matches!(
+            outcome,
+            MavenGraphOutcome::PanelControls | MavenGraphOutcome::LargeGraphSearch
+        ) {
             let view = if provider == GraphFixtureProvider::Maven {
                 BuildToolView::Maven
             } else {
@@ -8701,48 +18346,20 @@ mod tests {
                 "mounting/selecting never resolves metadata"
             );
             cx.update(|window, _| window.activate_a11y_for_test());
-            for _ in 0..2 {
-                cx.update(|window, cx| {
-                    window.draw(cx).clear(cx);
-                    let tree: serde_json::Value =
-                        serde_json::from_str(&window.debug_a11y_tree_json().expect("panel tree"))
-                            .expect("accessibility JSON");
-                    let nodes = tree["nodes"].as_object().expect("accessible nodes");
-                    assert!(
-                        nodes
-                            .values()
-                            .any(|node| node["aria"]["label"].as_str().is_some_and(
-                                |label| label.starts_with("Collect offline dependency graph")
-                            ))
-                    );
-                    assert!(nodes.values().any(|node| node["aria"]["label"]
-                        == "Cancel only this panel's current dependency graph collection"));
-                });
-            }
-            let mut collect_focused = false;
-            for _ in 0..32 {
-                collect_focused = cx.update(|window, cx| {
-                    window.focus_next(cx);
-                    window.draw(cx).clear(cx);
-                    let tree: serde_json::Value = serde_json::from_str(
-                        &window.debug_a11y_tree_json().expect("focused controls"),
-                    )
-                    .expect("a11y JSON");
-                    let Some(focus) = tree["gpui_focus"].as_str() else {
-                        return false;
-                    };
-                    tree["nodes"][focus]["aria"]["label"]
-                        .as_str()
-                        .is_some_and(|label| label.starts_with("Collect offline dependency graph"))
-                });
-                if collect_focused {
-                    break;
-                }
-            }
-            assert!(
-                collect_focused,
-                "shared tab traversal reaches named Collect control"
-            );
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let tree: serde_json::Value =
+                    serde_json::from_str(&window.debug_a11y_tree_json().expect("panel tree"))
+                        .expect("accessibility JSON");
+                assert!(
+                    !tree["nodes"]
+                        .as_object()
+                        .expect("accessible nodes")
+                        .values()
+                        .any(|node| node["aria"]["label"] == "Collect offline graph"
+                            || node["aria"]["label"] == "Cancel graph collection")
+                );
+            });
             let press_button = |cx: &mut gpui::VisualTestContext, key: &str| {
                 let keystroke = gpui::Keystroke::parse(key).expect("activation key");
                 cx.update(|window, cx| {
@@ -8759,7 +18376,77 @@ mod tests {
                 });
                 cx.run_until_parked();
             };
-            press_button(cx, "enter");
+            if provider == GraphFixtureProvider::Gradle {
+                #[derive(Debug)]
+                enum MenuActivation {
+                    Keyboard,
+                    Pointer,
+                    Shortcut,
+                }
+                let replacement = panel.read_with(cx, |panel, _| {
+                    panel
+                        .host
+                        .visible_rows()
+                        .iter()
+                        .find(|row| row.label == "runtime 📦 α")
+                        .expect("a second eligible configuration")
+                        .id
+                        .clone()
+                });
+                for activation in [
+                    MenuActivation::Keyboard,
+                    MenuActivation::Pointer,
+                    MenuActivation::Shortcut,
+                ] {
+                    select(cx);
+                    open_selected_row_menu(&panel, cx);
+                    select_open_menu_item(cx, "Collect offline graph");
+                    let item = cx
+                        .debug_bounds("MENU_ITEM-Collect offline graph")
+                        .expect("collect command bounds");
+                    if matches!(activation, MenuActivation::Shortcut) {
+                        cx.dispatch_action(CollectSelectedGraph);
+                        cx.run_until_parked();
+                        assert_eq!(
+                            commands.load(Ordering::SeqCst),
+                            0,
+                            "the menu delays shortcut dispatch before running the command"
+                        );
+                    }
+                    panel.update(cx, |panel, cx| {
+                        assert!(panel.graph_selections.contains_key(&replacement));
+                        panel.host.select(replacement.clone());
+                        cx.notify();
+                    });
+                    match activation {
+                        MenuActivation::Keyboard => cx.update(|window, cx| {
+                            window.dispatch_action(
+                                cx.build_action("menu::Confirm", None)
+                                    .expect("confirm the previous row command"),
+                                cx,
+                            );
+                        }),
+                        MenuActivation::Pointer => {
+                            cx.simulate_click(item.center(), Default::default());
+                        }
+                        MenuActivation::Shortcut => {}
+                    }
+                    pump(cx);
+                    assert_eq!(
+                        commands.load(Ordering::SeqCst),
+                        0,
+                        "an open row menu must never collect the replacement configuration via {activation:?}"
+                    );
+                    panel.read_with(cx, |panel, _| {
+                        assert!(panel.graph_context_menu.is_none());
+                        assert_eq!(panel.host.selected(), Some(&replacement));
+                    });
+                    let focus = panel.read_with(cx, |panel, _| panel.focus_handle.clone());
+                    assert!(cx.update(|window, _| focus.is_focused(window)));
+                }
+                select(cx);
+            }
+            invoke_selected_row_command(&panel, cx, "Collect offline graph");
             cx.run_until_parked();
             assert_eq!(commands.load(Ordering::SeqCst), 1);
             assert!(panel.read_with(cx, |panel, cx| panel.graph_query_is_pending(cx)));
@@ -8774,8 +18461,7 @@ mod tests {
                     let Some(focus) = tree["gpui_focus"].as_str() else {
                         return false;
                     };
-                    tree["nodes"][focus]["aria"]["label"]
-                        == "Cancel only this panel's current dependency graph collection"
+                    tree["nodes"][focus]["aria"]["label"] == "Cancel graph collection"
                 });
                 if cancel_focused {
                     break;
@@ -8822,6 +18508,9 @@ mod tests {
                         && !notice.contains("provider-cache")
                 );
             });
+            focus_tree_control(cx, "Dependency status details");
+            press_tree_key(cx, "enter");
+            settle_tool_menu(cx);
             for _ in 0..2 {
                 cx.update(|window, cx| {
                     window.draw(cx).clear(cx);
@@ -8843,12 +18532,456 @@ mod tests {
                 });
             }
 
+            press_tree_key(cx, "escape");
+            panel.update_in(cx, |panel, window, cx| panel.focus_handle.focus(window, cx));
+
             fail.store(false, Ordering::SeqCst);
             refresh(cx);
             select(cx);
             cx.dispatch_action(CollectSelectedGraph);
             pump(cx);
             assert_eq!(commands.load(Ordering::SeqCst), 3);
+            select(cx);
+            assert!(panel.read_with(cx, |panel, cx| {
+                panel.resolve_selected_canvas_graph(cx).is_some()
+            }));
+            if outcome == MavenGraphOutcome::LargeGraphSearch {
+                use crate::dependency_diagram_item::SaveDependencyDiagramImage;
+                use crate::dependency_diagram_menu::{
+                    DependencyDiagramContextTarget, DependencyDiagramMenuCommand,
+                };
+                use crate::dependency_graph_canvas::CanvasState;
+                use project::Fs as _;
+
+                let target = r#"["module","evidence","growth-dependency-279","1.0"]"#;
+                let parent = r#"["module","evidence","growth-dependency-278","1.0"]"#;
+                let unresolved = "unresolved:1";
+                let visible = r#"["module","evidence","growth-dependency-0","1.0"]"#;
+                let neighbour = r#"["module","evidence","growth-dependency-240","1.0"]"#;
+                let assert_visible_neighbourhood = |canvas: &CanvasState| {
+                    assert_eq!(canvas.selection, BTreeSet::from([visible.to_owned()]));
+                    assert_eq!(canvas.focus.as_deref(), Some(visible));
+                    assert!(
+                        canvas.graph.node(neighbour).is_some(),
+                        "the already visible dependency brings its late neighbour into view"
+                    );
+                    assert!(canvas.graph.edges.iter().any(|edge| {
+                        edge.from == visible
+                            && edge.to == neighbour
+                            && edge.variant == CanvasEdgeVariant::Dependency
+                    }));
+                    assert!(canvas.graph.nodes.len() <= MAX_CANVAS_NODES);
+                    assert!(canvas.graph.edges.len() <= MAX_CANVAS_EDGES);
+                };
+                panel.update(cx, |panel, cx| panel.show_dependency_diagram(cx));
+                let diagram = workspace
+                    .read_with(cx, |workspace, cx| {
+                        workspace.items_of_type::<DependencyDiagramItem>(cx).next()
+                    })
+                    .expect("diagram tab");
+                diagram.read_with(cx, |item, cx| {
+                    let graph = &item.canvas().read(cx).graph;
+                    assert!(graph.truncated);
+                    assert!(graph.node(target).is_none());
+                    assert!(graph.node(unresolved).is_none());
+                    assert!(graph.node(visible).is_some());
+                    assert!(graph.node(neighbour).is_none());
+                });
+                let diagram_search = "Search dependency diagram nodes";
+                let preview_search = "Search dependency preview nodes";
+                let open_search = |cx: &mut gpui::VisualTestContext, control_label: &str| {
+                    cx.update(|window, cx| {
+                        let focus = if control_label == diagram_search {
+                            diagram.focus_handle(cx)
+                        } else {
+                            workspace
+                                .read(cx)
+                                .active_modal::<DependencyDiagramPopup>(cx)
+                                .expect("dependency preview")
+                                .focus_handle(cx)
+                        };
+                        focus.focus(window, cx);
+                        window.draw(cx).clear(cx);
+                    });
+                    let mut visited = HashSet::new();
+                    loop {
+                        let (focus, matches_control) = cx.update(|window, cx| {
+                            window.focus_next(cx);
+                            window.draw(cx).clear(cx);
+                            let tree: serde_json::Value = serde_json::from_str(
+                                &window.debug_a11y_tree_json().expect("diagram toolbar"),
+                            )
+                            .expect("accessibility JSON");
+                            let focus = tree["gpui_focus"].as_str().expect("keyboard focus");
+                            (
+                                focus.to_owned(),
+                                tree["nodes"][focus]["aria"]["label"] == control_label,
+                            )
+                        });
+                        if matches_control {
+                            break;
+                        }
+                        assert!(
+                            visited.insert(focus),
+                            "keyboard focus reaches {control_label}"
+                        );
+                    }
+                    press_button(cx, "enter");
+                    for _ in 0..2 {
+                        cx.update(|window, cx| {
+                            window.draw(cx).clear(cx);
+                            window.simulate_next_frame(cx);
+                        });
+                    }
+                };
+                let search_and_confirm = |cx: &mut gpui::VisualTestContext,
+                                          control_label: &str,
+                                          query: &str,
+                                          label: &str| {
+                    open_search(cx, control_label);
+                    cx.simulate_input(query);
+                    cx.update(|window, cx| {
+                        window.draw(cx).clear(cx);
+                        let tree: serde_json::Value = serde_json::from_str(
+                            &window.debug_a11y_tree_json().expect("dependency search"),
+                        )
+                        .expect("accessibility JSON");
+                        assert_eq!(
+                            tree["nodes"]
+                                .as_object()
+                                .expect("a11y nodes")
+                                .values()
+                                .filter(|node| node["aria"]["label"] == label)
+                                .count(),
+                            1,
+                            "search renders one matching occurrence"
+                        );
+                        let confirm = cx
+                            .build_action("menu::Confirm", None)
+                            .expect("picker confirm action");
+                        window.dispatch_action(confirm, cx);
+                    });
+                    cx.run_until_parked();
+                };
+                search_and_confirm(
+                    cx,
+                    diagram_search,
+                    "growth-dependency-0",
+                    "evidence:growth-dependency-0:1.0",
+                );
+                diagram.read_with(cx, |item, cx| {
+                    assert_visible_neighbourhood(item.canvas().read(cx));
+                });
+                search_and_confirm(
+                    cx,
+                    diagram_search,
+                    "growth-unresolved",
+                    "evidence:growth-unresolved:1.0",
+                );
+                diagram.read_with(cx, |item, cx| {
+                    let canvas = item.canvas().read(cx);
+                    assert_eq!(canvas.selection, BTreeSet::from([unresolved.to_owned()]));
+                    assert_eq!(canvas.focus.as_deref(), Some(unresolved));
+                    assert!(canvas.graph.edges.iter().any(|edge| {
+                        edge.from == target
+                            && edge.to == unresolved
+                            && edge.variant == CanvasEdgeVariant::Unresolved
+                    }));
+                    assert!(canvas.graph.nodes.len() <= MAX_CANVAS_NODES);
+                    assert!(canvas.graph.edges.len() <= MAX_CANVAS_EDGES);
+                });
+                assert_eq!(commands.load(Ordering::SeqCst), 3);
+                search_and_confirm(
+                    cx,
+                    diagram_search,
+                    "279",
+                    "evidence:growth-dependency-279:1.0",
+                );
+                diagram.read_with(cx, |item, cx| {
+                    let canvas = item.canvas().read(cx);
+                    assert_eq!(canvas.selection, BTreeSet::from([target.to_owned()]));
+                    assert_eq!(canvas.focus.as_deref(), Some(target));
+                    assert!(canvas.graph.node(parent).is_some());
+                    assert!(
+                        canvas
+                            .graph
+                            .edges
+                            .iter()
+                            .any(|edge| edge.from == parent && edge.to == target)
+                    );
+                    assert!(canvas.graph.nodes.len() <= MAX_CANVAS_NODES);
+                    assert!(canvas.graph.edges.len() <= MAX_CANVAS_EDGES);
+                });
+                let open_preview = |cx: &mut gpui::VisualTestContext| {
+                    panel.update_in(cx, |panel, window, cx| {
+                        panel.show_dependency_diagram_popup(window, cx)
+                    });
+                    cx.run_until_parked();
+                    workspace
+                        .read_with(cx, |workspace, cx| {
+                            workspace.active_modal::<DependencyDiagramPopup>(cx)
+                        })
+                        .expect("dependency preview")
+                };
+                let original_viewport = cx.update(|window, _| window.viewport_size());
+                cx.simulate_resize(gpui::size(gpui::px(480.), gpui::px(360.)));
+                let preview = open_preview(cx);
+                preview.read_with(cx, |popup, cx| {
+                    let graph = &popup.canvas().read(cx).graph;
+                    assert!(graph.node(unresolved).is_none());
+                    assert!(graph.node(visible).is_some());
+                    assert!(graph.node(neighbour).is_none());
+                });
+                search_and_confirm(
+                    cx,
+                    preview_search,
+                    "growth-dependency-0",
+                    "evidence:growth-dependency-0:1.0",
+                );
+                preview.read_with(cx, |popup, cx| {
+                    assert_visible_neighbourhood(popup.canvas().read(cx));
+                });
+                search_and_confirm(
+                    cx,
+                    preview_search,
+                    "growth-unresolved",
+                    "evidence:growth-unresolved:1.0",
+                );
+                preview.read_with(cx, |popup, cx| {
+                    let canvas = popup.canvas().read(cx);
+                    assert_eq!(canvas.selection, BTreeSet::from([unresolved.to_owned()]));
+                    assert_eq!(canvas.focus.as_deref(), Some(unresolved));
+                    assert!(canvas.graph.edges.iter().any(|edge| {
+                        edge.from == target
+                            && edge.to == unresolved
+                            && edge.variant == CanvasEdgeVariant::Unresolved
+                    }));
+                    assert!(canvas.graph.nodes.len() <= MAX_CANVAS_NODES);
+                    assert!(canvas.graph.edges.len() <= MAX_CANVAS_EDGES);
+                });
+                open_search(cx, preview_search);
+                cx.simulate_keystrokes("escape");
+                assert!(workspace.read_with(cx, |workspace, cx| {
+                    workspace
+                        .active_modal::<DependencyDiagramPopup>(cx)
+                        .is_some()
+                }));
+                cx.simulate_keystrokes("escape");
+                assert!(workspace.read_with(cx, |workspace, cx| {
+                    workspace
+                        .active_modal::<DependencyDiagramPopup>(cx)
+                        .is_none()
+                }));
+                cx.simulate_resize(original_viewport);
+                assert_eq!(
+                    diagram
+                        .read_with(cx, |item, cx| item.canvas().read(cx).focus.clone())
+                        .as_deref(),
+                    Some(target)
+                );
+                assert_eq!(commands.load(Ordering::SeqCst), 3);
+                diagram.update(cx, |item, cx| {
+                    item.canvas().update(cx, |canvas, cx| {
+                        assert!(canvas.set_layout(CanvasLayout::TopToBottom));
+                        cx.notify();
+                    });
+                    item.copy_diagram_source(cx);
+                });
+                let copied = cx
+                    .cx
+                    .update(|cx| {
+                        cx.read_from_clipboard().and_then(|item| {
+                            item.entries().iter().find_map(|entry| match entry {
+                                gpui::ClipboardEntry::String(text) => Some(text.text().to_string()),
+                                _ => None,
+                            })
+                        })
+                    })
+                    .expect("bounded Mermaid source");
+                assert!(copied.contains("Bounded diagram of the current canvas"));
+                assert!(copied.contains("flowchart TB"));
+                rendered_diagram(&copied);
+                let selected_label: String = "evidence:growth-dependency-279:1.0"
+                    .chars()
+                    .map(|character| format!("#{};", u32::from(character)))
+                    .collect();
+                assert!(copied.contains(&selected_label));
+                diagram.read_with(cx, |item, cx| {
+                    let graph = &item.canvas().read(cx).graph;
+                    assert_eq!(
+                        copied
+                            .lines()
+                            .filter(|line| line.starts_with('n') && line.contains("[\""))
+                            .count(),
+                        graph.nodes.len()
+                    );
+                    assert_eq!(
+                        copied
+                            .lines()
+                            .filter(|line| line.starts_with('n') && line.contains("->|\""))
+                            .count(),
+                        graph.edges.len()
+                    );
+                });
+                diagram.update(cx, |item, cx| {
+                    item.inspect_canvas_target(
+                        DependencyDiagramMenuCommand::AllUsages,
+                        &DependencyDiagramContextTarget::Node(target.to_owned()),
+                        cx,
+                    )
+                });
+                cx.run_until_parked();
+                let analyzer = workspace
+                    .read_with(cx, |workspace, cx| {
+                        workspace.items_of_type::<DependencyAnalyzerItem>(cx).next()
+                    })
+                    .expect("All usages opens the analyzer");
+                analyzer.update(cx, |item, cx| {
+                    item.apply_filter(
+                        crate::dependency_analyzer_item::DependencyAnalyzerFilter::Conflicts,
+                        cx,
+                    );
+                });
+                diagram.update(cx, |item, cx| {
+                    item.inspect_canvas_target(
+                        DependencyDiagramMenuCommand::AllUsages,
+                        &DependencyDiagramContextTarget::Node(target.to_owned()),
+                        cx,
+                    )
+                });
+                cx.run_until_parked();
+                analyzer.read_with(cx, |item, cx| {
+                    assert_eq!(item.selected_key(), Some(target));
+                    assert_eq!(
+                        item.usages().first().map(|usage| usage.user_node.as_str()),
+                        Some(parent)
+                    );
+                    assert!(
+                        !item
+                            .search_entries(cx)
+                            .iter()
+                            .any(|entry| entry.id.ends_with(target))
+                    );
+                });
+                assert!(
+                    (0..48).any(|_| cx.update(|window, cx| {
+                        window.focus_next(cx);
+                        window.draw(cx).clear(cx);
+                        let tree: serde_json::Value = serde_json::from_str(
+                            &window.debug_a11y_tree_json().expect("usage controls"),
+                        )
+                        .expect("accessibility JSON");
+                        tree["gpui_focus"].as_str().is_some_and(|focus| {
+                            tree["nodes"][focus]["aria"]["label"]
+                                == "Show selected dependency in diagram"
+                        })
+                    })),
+                    "keyboard focus reaches the linked dependency action"
+                );
+                press_button(cx, "enter");
+                cx.run_until_parked();
+                workspace.read_with(cx, |workspace, cx| {
+                    assert_eq!(
+                        workspace.active_item(cx).map(|item| item.item_id()),
+                        Some(diagram.entity_id())
+                    );
+                    assert_eq!(
+                        diagram.read(cx).canvas().read(cx).focus.as_deref(),
+                        Some(target)
+                    );
+                });
+                let export_image = |cx: &mut gpui::VisualTestContext| {
+                    cx.dispatch_action(SaveDependencyDiagramImage);
+                    assert!(cx.did_prompt_for_new_path());
+                };
+                let existing_image = std::path::PathBuf::from("/groovy-graph/existing.svg");
+                let saved_image = std::path::PathBuf::from("/groovy-graph/dependency-diagram.svg");
+                let unsupported_image =
+                    std::path::PathBuf::from("/groovy-graph/dependency-diagram.txt");
+                fs.insert_file(&existing_image, b"existing image".to_vec())
+                    .await;
+                for (destination, feedback) in [
+                    (None, None),
+                    (Some(unsupported_image.clone()), Some(".svg extension")),
+                    (Some(existing_image.clone()), Some("Could not export")),
+                    (Some(saved_image.clone()), Some("Saved the diagram image")),
+                ] {
+                    export_image(cx);
+                    cx.simulate_new_path_selection(|_| destination);
+                    cx.run_until_parked();
+                    diagram.read_with(cx, |item, _| match feedback {
+                        Some(text) => assert!(
+                            item.notice
+                                .as_ref()
+                                .is_some_and(|notice| notice.contains(text))
+                        ),
+                        None => assert!(item.notice.is_none()),
+                    });
+                }
+                assert!(
+                    fs.metadata(&unsupported_image)
+                        .await
+                        .expect("unsupported destination")
+                        .is_none()
+                );
+                assert_eq!(
+                    fs.load_bytes(&existing_image)
+                        .await
+                        .expect("existing image"),
+                    b"existing image"
+                );
+                let expected_svg = diagram.read_with(cx, |item, cx| {
+                    crate::dependency_graph_canvas::canvas_graph_svg(&item.canvas().read(cx).graph)
+                });
+                assert_eq!(
+                    fs.load_bytes(&saved_image).await.expect("saved image"),
+                    expected_svg.as_bytes()
+                );
+                diagram.read_with(cx, |item, cx| {
+                    let graph = &item.canvas().read(cx).graph;
+                    assert!(graph.node(visible).is_some());
+                    assert!(graph.node(neighbour).is_none());
+                });
+                analyzer.update(cx, |item, cx| item.show_in_dependency_diagram(visible, cx));
+                cx.run_until_parked();
+                diagram.read_with(cx, |item, cx| {
+                    assert_visible_neighbourhood(item.canvas().read(cx));
+                });
+                export_image(cx);
+                let revoked_preview = open_preview(cx);
+                open_search(cx, preview_search);
+                trust.update(cx, |trusted, cx| {
+                    trusted.restrict(
+                        worktree_store.downgrade(),
+                        HashSet::from_iter([PathTrust::Worktree(worktree_id)]),
+                        cx,
+                    )
+                });
+                cx.run_until_parked();
+                assert!(workspace.read_with(cx, |workspace, cx| {
+                    workspace
+                        .active_modal::<DependencyDiagramPopup>(cx)
+                        .is_none()
+                }));
+                revoked_preview.read_with(cx, |popup, cx| {
+                    assert!(popup.canvas().read(cx).graph.nodes.is_empty());
+                });
+                let revoked_image = std::path::PathBuf::from("/groovy-graph/revoked.svg");
+                cx.simulate_new_path_selection(|_| Some(revoked_image.clone()));
+                cx.run_until_parked();
+                assert!(
+                    fs.metadata(&revoked_image)
+                        .await
+                        .expect("revoked destination")
+                        .is_none()
+                );
+                analyzer.read_with(cx, |item, _| {
+                    assert_eq!(item.selected_key(), None);
+                    assert!(item.usages().is_empty());
+                });
+                assert_eq!(commands.load(Ordering::SeqCst), 3);
+                return;
+            }
             panel.update(cx, |panel, cx| {
                 panel.host.expand_all();
                 cx.notify();
@@ -8865,7 +18998,7 @@ mod tests {
                     )
                 );
             });
-            let inspection_target = lsp_store.read_with(cx, |store, _| {
+            let (module_row, inspection_target) = lsp_store.read_with(cx, |store, _| {
                 let (snapshot, current) = store
                     .jdtls_project_snapshot(worktree_id)
                     .expect("inspection snapshot");
@@ -8876,7 +19009,7 @@ mod tests {
                     .find(|module| module.module_root.path.as_unix_str() == "application")
                     .expect("inspection module");
                 let id = jdtls_module_node_id(snapshot, &module.module_root, view);
-                if provider == GraphFixtureProvider::Maven {
+                let dependency = if provider == GraphFixtureProvider::Maven {
                     let graph = module
                         .maven
                         .as_ref()
@@ -8909,9 +19042,13 @@ mod tests {
                         "gradle-component",
                         &[&graph.resolution.configuration, &component.id],
                     ))
-                }
+                };
+                (id, dependency)
             });
             panel.update(cx, |panel, cx| {
+                panel.host.select(module_row.clone());
+                assert_eq!(panel.host.selected(), Some(&module_row));
+                assert!(panel.resolve_selected_canvas_graph(cx).is_some());
                 assert!(
                     panel
                         .host
@@ -8927,40 +19064,56 @@ mod tests {
                 );
                 cx.notify();
             });
+            cx.update(|window, cx| {
+                panel.read(cx).focus_handle(cx).focus(window, cx);
+                window.draw(cx).clear(cx);
+                let tree: serde_json::Value = serde_json::from_str(
+                    &window.debug_a11y_tree_json().expect("dependency controls"),
+                ).expect("accessibility JSON");
+                let nodes = tree["nodes"].as_object().expect("accessibility nodes");
+                assert!(!nodes.values().any(|node| node["aria"]["label"] == "Dependency actions"));
+                assert!(!nodes.values().any(|node| node["aria"]["label"] == "Inspect every bounded root path to the selected dependency in admitted graph facts"));
+            });
+            cx.simulate_keystrokes("shift-f10");
+            cx.update(|window, cx| {
+                let (menu, _, _) = panel
+                    .read(cx)
+                    .graph_context_menu
+                    .as_ref()
+                    .expect("dependency menu");
+                let entries = menu.read(cx).accessibility_contracts();
+                for label in [
+                    "Show Dependency Diagram Popup",
+                    "Analyze Dependencies",
+                    "More inspections",
+                    "Compare",
+                ] {
+                    assert!(
+                        entries
+                            .iter()
+                            .any(|entry| entry.label == label && !entry.disabled),
+                        "{label}"
+                    );
+                }
+                assert!(
+                    !entries
+                        .iter()
+                        .any(|entry| entry.label == "Cancel selected import")
+                );
+                window.draw(cx).clear(cx);
+                let cancel = cx
+                    .build_action("menu::Cancel", None)
+                    .expect("menu cancel action");
+                window.dispatch_action(cancel, cx);
+            });
             for (mode, label) in [
-                (
-                    GraphInspectionMode::Neighbours,
-                    "Inspect selected dependency neighbours in admitted graph facts",
-                ),
+                (GraphInspectionMode::Neighbours, "Neighbours"),
                 (
                     GraphInspectionMode::ShortestRootPaths,
-                    "Inspect all shortest root paths to the selected dependency in admitted graph facts",
+                    "Shortest root paths",
                 ),
             ] {
-                let mut focused = false;
-                for _ in 0..64 {
-                    focused = cx.update(|window, cx| {
-                        window.draw(cx).clear(cx);
-                        let tree: serde_json::Value = serde_json::from_str(
-                            &window.debug_a11y_tree_json().expect("inspection controls"),
-                        )
-                        .expect("inspection JSON");
-                        if tree["gpui_focus"]
-                            .as_str()
-                            .is_some_and(|id| tree["nodes"][id]["aria"]["label"] == label)
-                        {
-                            true
-                        } else {
-                            window.focus_next(cx);
-                            false
-                        }
-                    });
-                    if focused {
-                        break;
-                    }
-                }
-                assert!(focused, "named shared inspection Button receives focus");
-                press_button(cx, "enter");
+                invoke_selected_row_command(&panel, cx, label);
                 panel.read_with(cx, |panel, _| {
                     assert_eq!(
                         panel
@@ -8989,20 +19142,6 @@ mod tests {
                         "inspection must not duplicate shared tree row identities"
                     );
                 });
-                for _ in 0..2 {
-                    cx.update(|window, cx| {
-                        window.draw(cx).clear(cx);
-                        let tree: serde_json::Value = serde_json::from_str(
-                            &window.debug_a11y_tree_json().expect("active inspection"),
-                        )
-                        .expect("inspection JSON");
-                        assert!(tree["nodes"].as_object().expect("nodes").values().any(
-                            |node| node["aria"]["label"] == label
-                                && node["aria"]["role"] == "Button"
-                                && node["aria"]["value"] == "Active"
-                        ));
-                    });
-                }
                 assert_eq!(
                     commands.load(Ordering::SeqCst),
                     3,
@@ -9057,11 +19196,28 @@ mod tests {
                 }
                 assert!(focused, "diagram control receives shared keyboard focus");
             };
-            focus_diagram_control(
-                "Show a bounded diagram of current admitted dependency graph facts",
-                cx,
-            );
-            press_button(cx, "enter");
+            panel.update(cx, |panel, cx| {
+                let occurrence = panel
+                    .host
+                    .visible_rows()
+                    .iter()
+                    .find(|row| {
+                        row.id
+                            .0
+                            .contains(if provider == GraphFixtureProvider::Maven {
+                                ":maven-path:"
+                            } else {
+                                ":gradle-path:"
+                            })
+                    })
+                    .expect("provider path in the ordinary dependency tree")
+                    .id
+                    .clone();
+                panel.host.select(occurrence);
+                assert!(panel.resolve_selected_graph(cx).is_some());
+                cx.notify();
+            });
+            invoke_selected_row_command(&panel, cx, "Show Diagram");
             panel.read_with(cx, |panel, cx| {
                 let diagram = panel
                     .graph_diagram
@@ -9075,6 +19231,23 @@ mod tests {
                 }));
                 rendered_diagram(source.as_ref());
             });
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let tree: serde_json::Value = serde_json::from_str(
+                    &window
+                        .debug_a11y_tree_json()
+                        .expect("tree beside open diagram"),
+                )
+                .expect("accessibility JSON");
+                assert!(
+                    !tree["nodes"]
+                        .as_object()
+                        .expect("nodes")
+                        .values()
+                        .any(|node| node["aria"]["label"] == "Current dependency diagram")
+                );
+            });
+            invoke_panel_menu_command(cx, "Show diagram preview and legend");
             for _ in 0..2 {
                 cx.update(|window, cx| {
                     window.draw(cx).clear(cx);
@@ -9108,6 +19281,10 @@ mod tests {
                     .as_ref()
                     .expect("diagram entity")
                     .entity_id()
+            });
+            cx.update(|window, cx| {
+                panel.read(cx).focus_handle(cx).focus(window, cx);
+                window.draw(cx).clear(cx);
             });
             for _ in 0..4 {
                 cx.dispatch_action(CycleGraphFactFilter);
@@ -9151,11 +19328,16 @@ mod tests {
                     );
                     panel.host.select(inspection_target.clone());
                     panel.show_dependency_diagram(cx);
-                    assert!(panel.graph_diagram.is_some());
+                    assert!(
+                        panel.graph_diagram.is_some(),
+                        "diagram recovery with selected row {:?}, filter {:?}, notice {:?}",
+                        panel.host.selected(),
+                        panel.preferences.graph_fact_filter,
+                        panel.graph_notice
+                    );
                 });
             }
-            focus_diagram_control("Close dependency diagram; retain current tree facts", cx);
-            press_button(cx, "enter");
+            invoke_panel_menu_command(cx, "Close diagram");
             panel.read_with(cx, |panel, _| {
                 assert!(panel.graph_diagram_selection.is_none() && panel.graph_diagram.is_none())
             });
@@ -9167,6 +19349,842 @@ mod tests {
             panel.update(cx, |panel, cx| {
                 panel.host.select(inspection_target.clone());
                 panel.show_dependency_diagram(cx);
+            });
+            // The canvas editor tab: exactly one focused tab for the
+            // selection, and re-show focuses the open tab instead of
+            // duplicating it, still without querying the provider.
+            let (tab_count, active_is_diagram) = workspace.read_with(cx, |workspace, cx| {
+                let items = workspace
+                    .items_of_type::<DependencyDiagramItem>(cx)
+                    .collect::<Vec<_>>();
+                let diagram_id = items.first().map(|item| item.entity_id());
+                let active_id = workspace.active_item(cx).map(|item| item.item_id());
+                (items.len(), diagram_id.is_some() && active_id == diagram_id)
+            });
+            assert_eq!(tab_count, 1, "Show diagram opens exactly one canvas tab");
+            assert!(
+                active_is_diagram,
+                "the canvas tab is focused after Show diagram"
+            );
+            let open_queue_from_active_tab = |cx: &mut gpui::VisualTestContext| {
+                let queries = commands.load(Ordering::SeqCst);
+                focus_diagram_control("Open ordered operations queue", cx);
+                press_button(cx, "enter");
+                cx.update(|window, cx| {
+                    let panel = panel.read(cx);
+                    assert!(panel.preferences.ordered_operations_expanded);
+                    assert_eq!(panel.view, view);
+                    assert!(panel.focus_handle(cx).contains_focused(window, cx));
+                });
+                assert_eq!(commands.load(Ordering::SeqCst), queries);
+                panel.update(cx, |panel, cx| {
+                    panel.set_ordered_operations_expanded(false, cx)
+                });
+            };
+            open_queue_from_active_tab(cx);
+            let diagram = workspace
+                .read_with(cx, |workspace, cx| {
+                    workspace.items_of_type::<DependencyDiagramItem>(cx).next()
+                })
+                .expect("open diagram");
+            let diagram_canvas = diagram.read_with(cx, |item, _| item.canvas().clone());
+            let prior_scale = diagram_canvas.read_with(cx, |canvas, _| canvas.viewport.scale);
+            if provider == GraphFixtureProvider::Maven {
+                diagram.update(cx, |item, cx| {
+                    item.apply_scope(MavenGraphScope::Provided.label().into(), cx)
+                });
+            }
+            for row in [&module_row, &inspection_target] {
+                let requested = panel.update(cx, |panel, cx| {
+                    panel.host.select(row.clone());
+                    cx.notify();
+                    panel
+                        .resolve_selected_canvas_graph(cx)
+                        .expect("diagram target")
+                        .1
+                });
+                invoke_selected_row_command(&panel, cx, "Show Diagram");
+                diagram_canvas.read_with(cx, |canvas, _| {
+                    assert_eq!(canvas.selection, BTreeSet::from([requested.clone()]));
+                    assert_eq!(canvas.focus.as_deref(), Some(requested.as_str()));
+                    assert_eq!(canvas.viewport.scale, prior_scale);
+                });
+                if provider == GraphFixtureProvider::Maven {
+                    diagram.read_with(cx, |item, cx| {
+                        assert_eq!(item.scope().label(), MavenGraphScope::Provided.label());
+                        let graph = &item.canvas().read(cx).graph;
+                        assert!(!graph.edges.is_empty());
+                        assert!(
+                            graph
+                                .edges
+                                .iter()
+                                .all(|edge| edge.label.starts_with("provided"))
+                        );
+                    });
+                }
+            }
+            if provider == GraphFixtureProvider::Maven {
+                panel.update(cx, |panel, cx| {
+                    panel.preferences.maven_graph_scope = MavenGraphScope::Test;
+                    panel.rebuild(cx);
+                    panel.host.select(module_row.clone());
+                    let open = panel
+                        .canvas_diagram_load(cx.weak_entity(), cx)
+                        .expect("selected Maven project for the tab and popup");
+                    assert_eq!(open.derivation.scope.label(), MavenGraphScope::Test.label());
+                });
+                invoke_selected_row_command(&panel, cx, "Show Diagram");
+                diagram.read_with(cx, |item, cx| {
+                    assert_eq!(item.scope().label(), MavenGraphScope::Test.label());
+                    let canvas = item.canvas().read(cx);
+                    assert!(!canvas.graph.edges.is_empty());
+                    assert!(
+                        canvas
+                            .graph
+                            .edges
+                            .iter()
+                            .all(|edge| edge.label.starts_with("test"))
+                    );
+                    assert_eq!(canvas.viewport.scale, prior_scale);
+                });
+                panel.update(cx, |panel, cx| {
+                    panel.preferences.maven_graph_scope = MavenGraphScope::All;
+                    panel.rebuild(cx);
+                    panel.host.expand_all();
+                });
+                diagram.update(cx, |item, cx| {
+                    item.apply_scope(MavenGraphScope::All.label().into(), cx)
+                });
+            }
+            assert_eq!(commands.load(Ordering::SeqCst), 3);
+            workspace.read_with(cx, |workspace, cx| {
+                assert_eq!(
+                    workspace.active_item(cx).map(|item| item.item_id()),
+                    Some(diagram.entity_id())
+                );
+            });
+            let tab_count_after = workspace.read_with(cx, |workspace, cx| {
+                workspace.items_of_type::<DependencyDiagramItem>(cx).count()
+            });
+            assert_eq!(
+                tab_count_after, tab_count,
+                "re-show focuses the open diagram tab"
+            );
+
+            // Popup surface: opens over the same admitted facts without a
+            // provider query, and Escape dismisses it. The entry points route
+            // through the same handler as the toolbar button and the tree
+            // context menu.
+            panel.update_in(cx, |panel, window, cx| {
+                panel.show_dependency_diagram_popup(window, cx)
+            });
+            let popup_notice = panel.read_with(cx, |panel, _| panel.graph_notice.clone());
+            assert!(
+                workspace.read_with(cx, |workspace, cx| workspace
+                    .active_modal::<DependencyDiagramPopup>(cx)
+                    .is_some()),
+                "Show diagram popup opens the modal canvas; notice: {popup_notice:?}"
+            );
+            assert_eq!(
+                commands.load(Ordering::SeqCst),
+                3,
+                "diagram surfaces must never query or execute provider"
+            );
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            assert!(
+                workspace.read_with(cx, |workspace, cx| workspace
+                    .active_modal::<DependencyDiagramPopup>(cx)
+                    .is_none()),
+                "Escape dismisses the diagram popup"
+            );
+
+            // Diagram toolbar scope admission: the scope picker offers the
+            // configurations the provider reports (including the current
+            // one), the reported scope re-derives without a provider query,
+            // and an unreported scope is rejected without changing the
+            // canvas.
+            let diagram_item = workspace
+                .read_with(cx, |workspace, cx| {
+                    workspace.items_of_type::<DependencyDiagramItem>(cx).next()
+                })
+                .expect("diagram tab item");
+            use crate::dependency_diagram_menu::{
+                DependencyDiagramContextTarget, DependencyDiagramMenuCommand,
+                stage_dependency_diagram_target,
+            };
+            let (root, node, original_selection, viewport) =
+                diagram_item.read_with(cx, |item, cx| {
+                    let canvas = item.canvas().read(cx);
+                    let root = canvas
+                        .graph
+                        .nodes
+                        .iter()
+                        .find(|node| {
+                            node.kind == crate::dependency_graph_canvas::CanvasNodeKind::Root
+                        })
+                        .expect("provider root");
+                    let node = canvas
+                        .graph
+                        .edges
+                        .iter()
+                        .find(|edge| {
+                            edge.from == root.id
+                                && edge.variant
+                                    == crate::dependency_graph_canvas::CanvasEdgeVariant::Dependency
+                        })
+                        .expect("admitted direct dependency")
+                        .to
+                        .clone();
+                    (
+                        root.id.clone(),
+                        node,
+                        canvas.selection.clone(),
+                        canvas.viewport.clone(),
+                    )
+                });
+            panel.update(cx, |panel, cx| {
+                panel.host.select_first();
+                assert!(panel.resolve_selected_graph(cx).is_none());
+            });
+            let target = DependencyDiagramContextTarget::Node(node.clone());
+            let other_view = match provider {
+                GraphFixtureProvider::Gradle => BuildToolView::Maven,
+                GraphFixtureProvider::Maven => BuildToolView::Gradle,
+            };
+            panel.update_in(cx, |panel, window, cx| {
+                panel.set_view(other_view, window, cx);
+            });
+            diagram_item.update(cx, |item, cx| {
+                item.inspect_canvas_target(
+                    DependencyDiagramMenuCommand::InspectRootPaths,
+                    &target,
+                    cx,
+                );
+                let canvas = item.canvas().read(cx);
+                assert!(canvas.inspected.contains(&node));
+                assert!(!canvas.inspected_edges.is_empty());
+                assert_eq!(canvas.selection, original_selection);
+                assert_eq!(canvas.viewport, viewport);
+            });
+            panel.update_in(cx, |panel, window, cx| {
+                assert_eq!(panel.view, other_view);
+                assert!(panel.graph_inspection.is_none());
+                panel.set_view(view, window, cx);
+            });
+            assert_eq!(commands.load(Ordering::SeqCst), 3);
+            for (command, mode) in [
+                (
+                    DependencyDiagramMenuCommand::InspectNeighbours,
+                    GraphInspectionMode::Neighbours,
+                ),
+                (
+                    DependencyDiagramMenuCommand::InspectRootPaths,
+                    GraphInspectionMode::ShortestRootPaths,
+                ),
+                (
+                    DependencyDiagramMenuCommand::InspectAllRootPaths,
+                    GraphInspectionMode::AllRootPaths,
+                ),
+            ] {
+                diagram_item.update(cx, |item, cx| {
+                    item.inspect_canvas_target(command, &target, cx)
+                });
+                panel.read_with(cx, |panel, _| {
+                    let inspection = panel
+                        .graph_inspection
+                        .as_ref()
+                        .expect("shared panel inspection");
+                    assert_eq!(inspection.node, node);
+                    assert_eq!(inspection.mode, mode);
+                });
+                diagram_item.read_with(cx, |item, cx| {
+                    let canvas = item.canvas().read(cx);
+                    assert!(canvas.inspected.contains(&node));
+                    assert!(!canvas.inspected_edges.is_empty());
+                    assert_eq!(canvas.selection, original_selection);
+                    assert_eq!(canvas.viewport.offset, viewport.offset);
+                    assert_eq!(canvas.viewport.scale, viewport.scale);
+                });
+            }
+            diagram_item.update(cx, |item, cx| {
+                item.inspect_canvas_target(
+                    DependencyDiagramMenuCommand::ClearInspection,
+                    &DependencyDiagramContextTarget::Canvas,
+                    cx,
+                );
+            });
+            diagram_item.read_with(cx, |item, cx| {
+                assert!(item.canvas().read(cx).inspected_edges.is_empty());
+            });
+            if provider == GraphFixtureProvider::Maven {
+                let (provided_node, provided_edge) = diagram_item.read_with(cx, |item, cx| {
+                    let edge = item
+                        .canvas()
+                        .read(cx)
+                        .graph
+                        .edges
+                        .iter()
+                        .find(|edge| edge.from == root && edge.label.starts_with("provided"))
+                        .expect("provider-reported provided dependency");
+                    (edge.to.clone(), edge.provider_index)
+                });
+                diagram_item.update(cx, |item, cx| {
+                    item.apply_scope(MavenGraphScope::Provided.label().into(), cx);
+                    item.inspect_canvas_target(
+                        DependencyDiagramMenuCommand::InspectRootPaths,
+                        &DependencyDiagramContextTarget::Node(provided_node),
+                        cx,
+                    );
+                });
+                diagram_item.read_with(cx, |item, cx| {
+                    assert_eq!(
+                        item.canvas().read(cx).inspected_edges,
+                        BTreeSet::from([provided_edge])
+                    );
+                    assert!(
+                        item.notice
+                            .as_ref()
+                            .is_some_and(|notice| notice.contains("Shortest distance 1"))
+                    );
+                });
+                let scoped_edges = diagram_item.read_with(cx, |item, cx| {
+                    let graph = &item.canvas().read(cx).graph;
+                    assert!(!graph.truncated);
+                    graph.edges.len()
+                });
+                diagram_item.update(cx, |item, cx| item.copy_diagram_source(cx));
+                let copied = cx
+                    .cx
+                    .update(|cx| cx.read_from_clipboard().and_then(|item| item.text()))
+                    .expect("scoped Mermaid source");
+                assert_eq!(
+                    copied.lines().filter(|line| line.contains("->|\"")).count(),
+                    scoped_edges,
+                    "Mermaid source uses the selected Maven scope"
+                );
+                rendered_diagram(&copied);
+                diagram_item.update(cx, |item, cx| {
+                    item.apply_scope("__unreported-scope__".into(), cx);
+                });
+                diagram_item.read_with(cx, |item, cx| {
+                    assert_eq!(item.scope().label(), MavenGraphScope::Provided.label());
+                    assert_eq!(
+                        item.canvas().read(cx).inspected_edges,
+                        BTreeSet::from([provided_edge])
+                    );
+                });
+                diagram_item.update(cx, |item, cx| {
+                    item.inspect_canvas_target(
+                        DependencyDiagramMenuCommand::InspectRootPaths,
+                        &target,
+                        cx,
+                    );
+                });
+                diagram_item.read_with(cx, |item, cx| {
+                    assert!(item.canvas().read(cx).inspected_edges.is_empty());
+                    assert!(item.notice.as_ref().is_some_and(|notice| {
+                        notice.contains("No root path among admitted edges in this scope")
+                    }));
+                });
+                panel.read_with(cx, |panel, _| {
+                    assert_eq!(
+                        panel
+                            .graph_inspection
+                            .as_ref()
+                            .expect("shared scoped result")
+                            .maven_scope,
+                        MavenGraphScope::Provided
+                    );
+                });
+                diagram_item.update(cx, |item, cx| {
+                    item.inspect_canvas_target(
+                        DependencyDiagramMenuCommand::ClearInspection,
+                        &DependencyDiagramContextTarget::Canvas,
+                        cx,
+                    );
+                    item.apply_scope(MavenGraphScope::All.label().into(), cx);
+                });
+                assert_eq!(
+                    commands.load(Ordering::SeqCst),
+                    3,
+                    "scoped inspection reuses admitted data"
+                );
+            }
+            let root_target = DependencyDiagramContextTarget::Node(root.clone());
+            diagram_item.update(cx, |item, cx| {
+                item.inspect_canvas_target(
+                    DependencyDiagramMenuCommand::PinSelection,
+                    &root_target,
+                    cx,
+                );
+                item.inspect_canvas_target(DependencyDiagramMenuCommand::PathsBetween, &target, cx);
+            });
+            panel.read_with(cx, |panel, _| {
+                let inspection = panel
+                    .graph_inspection
+                    .as_ref()
+                    .expect("paths from the pinned dependency");
+                assert_eq!(inspection.anchor.as_ref(), Some(&root));
+                assert_eq!(inspection.node, node);
+            });
+            diagram_item.update(cx, |item, cx| {
+                item.inspect_canvas_target(
+                    DependencyDiagramMenuCommand::ClearInspection,
+                    &DependencyDiagramContextTarget::Canvas,
+                    cx,
+                );
+                item.canvas().update(cx, |canvas, cx| {
+                    canvas.selection = BTreeSet::from([root.clone(), node.clone()]);
+                    cx.notify();
+                });
+                let menu_target =
+                    stage_dependency_diagram_target(Some(&root), &item.canvas().read(cx).selection);
+                item.canvas().update(cx, |canvas, cx| {
+                    assert!(canvas.select_node(&node, false, false));
+                    cx.notify();
+                });
+                let stale_target = stage_dependency_diagram_target(
+                    Some(&root),
+                    &BTreeSet::from([root.clone(), "retired-node".into()]),
+                );
+                assert!(!item.context_menu_snapshot(&stale_target, cx).can_add_to_set);
+                item.inspect_canvas_target(
+                    DependencyDiagramMenuCommand::AddToSelectionSet,
+                    &stale_target,
+                    cx,
+                );
+                assert!(panel.read(cx).graph_selection_set.is_empty());
+                item.inspect_canvas_target(
+                    DependencyDiagramMenuCommand::AddToSelectionSet,
+                    &menu_target,
+                    cx,
+                );
+                assert_eq!(
+                    item.canvas().read(cx).selection,
+                    BTreeSet::from([node.clone()])
+                );
+                assert!(!item.context_menu_snapshot(&menu_target, cx).can_add_to_set);
+                item.inspect_canvas_target(
+                    DependencyDiagramMenuCommand::InspectSelectionSet,
+                    &target,
+                    cx,
+                );
+            });
+            panel.read_with(cx, |panel, _| {
+                assert_eq!(panel.graph_pin.as_ref().map(|pin| &pin.node), Some(&root));
+                assert_eq!(
+                    panel.graph_selection_set.len(),
+                    2,
+                    "the menu adds its staged selection even if the canvas selection changes"
+                );
+                let inspection = panel
+                    .graph_inspection
+                    .as_ref()
+                    .expect("comparison set relations");
+                assert_eq!(inspection.mode, GraphInspectionMode::SelectionSetRelations);
+                assert_eq!(inspection.set_members.len(), 2);
+                assert!(inspection.set_members.contains(&node));
+                assert!(inspection.set_members.contains(&root));
+            });
+            diagram_item.update(cx, |item, cx| {
+                assert!(!item.canvas().read(cx).inspected_edges.is_empty());
+                item.inspect_canvas_target(
+                    DependencyDiagramMenuCommand::ClearSelectionSet,
+                    &target,
+                    cx,
+                );
+            });
+            panel.read_with(cx, |panel, _| {
+                assert!(panel.graph_selection_set.is_empty());
+                assert!(
+                    panel.graph_inspection.is_some(),
+                    "clearing comparison preserves inspection"
+                );
+                assert_eq!(panel.graph_pin.as_ref().map(|pin| &pin.node), Some(&root));
+            });
+            diagram_item.update(cx, |item, cx| {
+                item.inspect_canvas_target(
+                    DependencyDiagramMenuCommand::ClearInspection,
+                    &DependencyDiagramContextTarget::Canvas,
+                    cx,
+                );
+                item.inspect_canvas_target(
+                    DependencyDiagramMenuCommand::PinSelection,
+                    &root_target,
+                    cx,
+                );
+                item.canvas().update(cx, |canvas, cx| {
+                    canvas.selection = original_selection.clone();
+                    cx.notify();
+                });
+            });
+            panel.update(cx, |panel, cx| {
+                assert!(panel.graph_inspection.is_none());
+                panel.host.select(inspection_target.clone());
+                cx.notify();
+            });
+            assert_eq!(
+                commands.load(Ordering::SeqCst),
+                3,
+                "canvas inspection reads admitted facts"
+            );
+            panel.update_in(cx, |panel, window, cx| {
+                panel.set_view(other_view, window, cx);
+            });
+            diagram_item.update(cx, |item, cx| {
+                item.canvas().update(cx, |canvas, cx| {
+                    canvas.selection = BTreeSet::from([root.clone()]);
+                    cx.notify();
+                });
+                item.inspect_canvas_target(DependencyDiagramMenuCommand::AllUsages, &target, cx);
+            });
+            cx.run_until_parked();
+            let linked_analyzer = workspace
+                .read_with(cx, |workspace, cx| {
+                    workspace.items_of_type::<DependencyAnalyzerItem>(cx).next()
+                })
+                .expect("All usages opens the analyzer");
+            linked_analyzer.read_with(cx, |item, cx| {
+                assert_eq!(item.selected_key(), Some(node.as_str()));
+                assert_eq!(item.scope(), diagram_item.read(cx).scope());
+                assert!(item.usages().iter().any(|usage| usage.user_node == root));
+            });
+            use crate::dependency_analyzer_item::DependencyAnalyzerFilter;
+            linked_analyzer.update(cx, |item, cx| {
+                item.apply_filter(DependencyAnalyzerFilter::Unresolved, cx)
+            });
+            diagram_item.update(cx, |item, cx| {
+                item.inspect_canvas_target(DependencyDiagramMenuCommand::AllUsages, &target, cx);
+            });
+            cx.run_until_parked();
+            linked_analyzer.read_with(cx, |item, cx| {
+                assert_eq!(item.filter(), DependencyAnalyzerFilter::Unresolved);
+                assert_eq!(item.selected_key(), Some(node.as_str()));
+                assert!(item.usages().iter().any(|usage| usage.user_node == root));
+                assert!(
+                    !item
+                        .search_entries(cx)
+                        .iter()
+                        .any(|entry| entry.id.ends_with(&node))
+                );
+            });
+            linked_analyzer.update(cx, |item, cx| {
+                item.apply_filter(DependencyAnalyzerFilter::All, cx)
+            });
+            linked_analyzer.update(cx, |item, cx| item.collapse_all_rows(cx));
+            diagram_item.update(cx, |item, cx| {
+                item.inspect_canvas_target(DependencyDiagramMenuCommand::AllUsages, &target, cx);
+            });
+            cx.run_until_parked();
+            linked_analyzer.read_with(cx, |item, _| {
+                assert_eq!(
+                    item.selected_key(),
+                    Some(node.as_str()),
+                    "target is found under collapsed branches"
+                );
+            });
+            linked_analyzer.update(cx, |item, cx| item.show_in_dependency_diagram(&node, cx));
+            cx.run_until_parked();
+            diagram_item.read_with(cx, |item, cx| {
+                assert_eq!(
+                    item.canvas().read(cx).selection,
+                    BTreeSet::from([node.clone()])
+                );
+            });
+            workspace.read_with(cx, |workspace, cx| {
+                assert_eq!(
+                    workspace.items_of_type::<DependencyDiagramItem>(cx).count(),
+                    1
+                );
+                assert_eq!(
+                    workspace
+                        .items_of_type::<DependencyAnalyzerItem>(cx)
+                        .count(),
+                    1
+                );
+                assert_eq!(
+                    workspace.active_item(cx).map(|item| item.item_id()),
+                    Some(diagram_item.entity_id())
+                );
+            });
+            panel.update_in(cx, |panel, window, cx| {
+                assert_eq!(panel.view, other_view);
+                assert!(panel.graph_diagram_selection.is_none());
+                panel.set_view(view, window, cx);
+                panel.host.expand_all();
+                panel.host.select(inspection_target.clone());
+                panel.show_dependency_diagram(cx);
+            });
+            assert_eq!(
+                commands.load(Ordering::SeqCst),
+                3,
+                "linkage cannot query the provider"
+            );
+            let (scope_options, current_scope) = cx.update(|_, cx| {
+                (
+                    diagram_item.read(cx).scope_options().to_vec(),
+                    diagram_item.read(cx).scope().label(),
+                )
+            });
+            if provider == GraphFixtureProvider::Maven {
+                let previous_scope = linked_analyzer.read_with(cx, |item, _| item.scope().clone());
+                linked_analyzer.update(cx, |item, cx| {
+                    item.apply_scope("__unreported-scope__".into(), cx)
+                });
+                linked_analyzer.read_with(cx, |item, _| {
+                    assert_eq!(item.scope(), &previous_scope);
+                    assert_eq!(item.selected_key(), Some(node.as_str()));
+                });
+            }
+            assert!(
+                !scope_options.is_empty() && scope_options.contains(&current_scope),
+                "the scope picker offers reported configurations including the current one: {scope_options:?}"
+            );
+            diagram_item.update(cx, |item, cx| item.apply_scope(current_scope.clone(), cx));
+            cx.update(|_, cx| {
+                assert!(
+                    diagram_item.read(cx).notice.is_none(),
+                    "the reported scope re-derives the admitted canvas"
+                )
+            });
+            if provider == GraphFixtureProvider::Gradle {
+                let edges_before =
+                    cx.update(|_, cx| diagram_item.read(cx).canvas.read(cx).graph.edges.len());
+                diagram_item.update(cx, |item, cx| {
+                    item.apply_scope("__unreported-configuration__".into(), cx)
+                });
+                let rejected = cx.update(|_, cx| {
+                    diagram_item.read(cx).notice.as_ref().is_some_and(|notice| {
+                        notice.contains("No admitted graph facts match the chosen scope")
+                    })
+                });
+                assert!(rejected, "an unreported scope is rejected");
+                let edges_after =
+                    cx.update(|_, cx| diagram_item.read(cx).canvas.read(cx).graph.edges.len());
+                assert_eq!(
+                    edges_after, edges_before,
+                    "a rejected scope leaves the canvas unchanged"
+                );
+                let configuration = "runtime 📦 α";
+                let reveal_label = "Reveal runtime 📦 α in Gradle";
+                let assert_revealed = |cx: &mut gpui::VisualTestContext, surface: &str| {
+                    panel.read_with(cx, |panel, cx| {
+                        let selected = panel.host.selected().expect("revealed configuration");
+                        let row = panel
+                            .host
+                            .visible_rows()
+                            .iter()
+                            .find(|row| &row.id == selected)
+                            .unwrap_or_else(|| panic!(
+                                "{surface} should reveal the configuration; current selection {selected:?}, panel notice {:?}, diagram notice {:?}, analyzer notice {:?}",
+                                panel.graph_notice,
+                                diagram_item.read(cx).notice,
+                                linked_analyzer.read(cx).notice()
+                            ));
+                        assert_eq!(row.label, configuration);
+                        assert_eq!(panel.view, BuildToolView::Gradle);
+                        assert!(matches!(
+                            panel.selected_graph().as_ref().map(GraphSelection::target),
+                            Some(GraphQueryTarget::Gradle { module, configuration: name })
+                                if module == &selected_project && name == configuration
+                        ));
+                        assert!(
+                            panel
+                                .graph_notice
+                                .as_ref()
+                                .is_some_and(|notice| notice.contains("Collect offline graph"))
+                        );
+                    });
+                    assert!(
+                        cx.update(|window, cx| panel.read(cx).focus_handle.is_focused(window)),
+                        "{surface} should focus the Gradle tree"
+                    );
+                    assert_eq!(
+                        commands.load(Ordering::SeqCst),
+                        3,
+                        "scope reveal must not collect"
+                    );
+                };
+                panel.update(cx, |panel, cx| {
+                    panel.host.collapse_all();
+                    cx.notify();
+                });
+                workspace.update_in(cx, |workspace, window, cx| {
+                    assert!(workspace.activate_item(&diagram_item, true, true, window, cx));
+                });
+                focus_tree_control(cx, "Dependency diagram scope; current scope parityGraph");
+                press_tree_key(cx, "enter");
+                settle_tool_menu(cx);
+                let item = cx
+                    .debug_bounds("MENU_ITEM-Reveal runtime 📦 α in Gradle")
+                    .expect("reported alternative is available for reveal");
+                cx.simulate_click(item.center(), Default::default());
+                cx.run_until_parked();
+                assert_revealed(cx, "diagram");
+                diagram_item.read_with(cx, |item, cx| {
+                    assert_eq!(item.scope().label(), current_scope);
+                    assert_eq!(item.canvas.read(cx).graph.edges.len(), edges_before);
+                });
+
+                panel.update(cx, |panel, cx| {
+                    panel.host.collapse_all();
+                    cx.notify();
+                });
+                workspace.update_in(cx, |workspace, window, cx| {
+                    assert!(workspace.activate_item(&linked_analyzer, true, true, window, cx));
+                });
+                focus_tree_control(cx, "Dependency analyzer scope; current scope parityGraph");
+                press_tree_key(cx, "enter");
+                settle_tool_menu(cx);
+                select_open_menu_item(cx, reveal_label);
+                cx.update(|window, cx| {
+                    window.dispatch_action(
+                        cx.build_action("menu::Confirm", None).expect("confirm"),
+                        cx,
+                    );
+                });
+                cx.run_until_parked();
+                assert_revealed(cx, "analyzer");
+                linked_analyzer.read_with(cx, |item, _| {
+                    assert_eq!(item.scope().label(), current_scope);
+                    assert_eq!(item.selected_key(), Some(node.as_str()));
+                });
+                eprintln!(
+                    "Both Gradle scope menus revealed the reported configuration without collecting"
+                );
+                panel.update(cx, |panel, cx| {
+                    panel.host.expand_all();
+                    cx.notify();
+                });
+            }
+
+            // Ineligible selection: a non-graph row cannot open a diagram and
+            // the rejection never queries the provider.
+            let unrelated_rows = panel.read_with(cx, |panel, _| {
+                panel
+                    .host
+                    .visible_rows()
+                    .iter()
+                    .filter(|row| !row.id.0.starts_with("graph:") && row.id != module_row)
+                    .map(|row| row.id.clone())
+                    .collect::<Vec<_>>()
+            });
+            panel.update(cx, |panel, cx| {
+                let unrelated_row = unrelated_rows.into_iter().find(|row| {
+                    panel.host.select(row.clone());
+                    panel.resolve_selected_canvas_graph(cx).is_none()
+                });
+                assert!(
+                    unrelated_row.is_some(),
+                    "fixture has a row outside the admitted graph"
+                );
+                panel.show_dependency_diagram(cx);
+                assert!(
+                    panel
+                        .graph_notice
+                        .as_deref()
+                        .is_some_and(|notice| notice.contains("Collect offline graph")),
+                    "ineligible selection is rejected with selection or collection guidance"
+                );
+            });
+            assert_eq!(
+                workspace.read_with(cx, |workspace, cx| workspace
+                    .items_of_type::<DependencyDiagramItem>(cx)
+                    .count()),
+                tab_count,
+                "ineligible selection opens no diagram tab"
+            );
+            assert_eq!(
+                commands.load(Ordering::SeqCst),
+                3,
+                "diagram rejection must never query or execute provider"
+            );
+
+            // Refocus the panel so the export dispatch stays inside the
+            // panel's action scope after the diagram surfaces moved focus.
+            panel.update_in(cx, |panel, window, cx| {
+                window.focus(&panel.focus_handle, cx)
+            });
+
+            // Export equivalent: the copied source is the exact input the
+            // displayed diagram renders, and the legend navigates back into
+            // the shared tree while the diagram image stays inert.
+            cx.dispatch_action(CopyDependencyDiagramSource);
+            let copied = cx.cx.update(|cx| {
+                cx.read_from_clipboard().and_then(|item| {
+                    item.entries().iter().find_map(|entry| match entry {
+                        gpui::ClipboardEntry::String(text) => Some(text.text().to_string()),
+                        _ => None,
+                    })
+                })
+            });
+            panel.read_with(cx, |panel, _| {
+                let source = panel.graph_diagram_source.as_ref().expect("diagram source");
+                assert_eq!(copied.as_deref(), Some(source.as_str()));
+                assert!(source.contains("flowchart LR"));
+            });
+            // Enablement parity: the diagram toolbar's Copy Diagram Source
+            // produces the exact same payload as the panel action.
+            let diagram_item = workspace
+                .read_with(cx, |workspace, cx| {
+                    workspace.items_of_type::<DependencyDiagramItem>(cx).next()
+                })
+                .expect("diagram tab item");
+            diagram_item.update(cx, |item, cx| item.copy_diagram_source(cx));
+            let item_copied = cx.cx.update(|cx| {
+                cx.read_from_clipboard().and_then(|item| {
+                    item.entries().iter().find_map(|entry| match entry {
+                        gpui::ClipboardEntry::String(text) => Some(text.text().to_string()),
+                        _ => None,
+                    })
+                })
+            });
+            panel.read_with(cx, |panel, _| {
+                let source = panel.graph_diagram_source.as_ref().expect("diagram source");
+                assert_eq!(
+                    item_copied.as_deref(),
+                    Some(source.as_str()),
+                    "toolbar Copy Diagram Source matches the panel action"
+                );
+            });
+            diagram_item.update(cx, |item, cx| {
+                item.canvas().update(cx, |canvas, cx| {
+                    assert!(!canvas.graph.truncated);
+                    assert!(canvas.set_layout(CanvasLayout::TopToBottom));
+                    cx.notify();
+                });
+                item.copy_diagram_source(cx);
+            });
+            let rotated_source = cx
+                .cx
+                .update(|cx| cx.read_from_clipboard().and_then(|item| item.text()))
+                .expect("rotated Mermaid source");
+            assert!(
+                rotated_source.contains("flowchart TB"),
+                "Mermaid source uses the current layout"
+            );
+            rendered_diagram(&rotated_source);
+            diagram_item.update(cx, |item, cx| {
+                item.canvas().update(cx, |canvas, cx| {
+                    assert!(canvas.set_layout(CanvasLayout::LeftToRight));
+                    cx.notify();
+                });
+            });
+            let legend_row = panel.read_with(cx, |panel, _| {
+                let legend = &panel.graph_diagram_legend;
+                legend
+                    .iter()
+                    .find(|(row_id, _)| *row_id == inspection_target)
+                    .map(|(row_id, _)| row_id)
+                    .or_else(|| legend.first().map(|(row_id, _)| row_id))
+                    .expect("legend entry")
+                    .clone()
+            });
+            panel.update_in(cx, |panel, window, cx| {
+                panel.host.select_first();
+                panel.navigate_diagram_legend(legend_row.clone(), window, cx);
+                assert_eq!(panel.host.selected(), Some(&legend_row));
             });
 
             lsp_store.read_with(cx, |store, _| {
@@ -9252,65 +20270,15 @@ mod tests {
             cx.dispatch_action(ClearGraphInspection);
             panel.read_with(cx, |panel, _| assert!(panel.graph_inspection.is_none()));
             let before_filter = commands.load(Ordering::SeqCst);
-            for _ in 0..32 {
-                let focused = cx.update(|window, cx| {
-                    window.draw(cx).clear(cx);
-                    let tree: serde_json::Value =
-                        serde_json::from_str(&window.debug_a11y_tree_json().expect("filter focus"))
-                            .expect("a11y JSON");
-                    let focused = tree["gpui_focus"]
-                        .as_str()
-                        .and_then(|identity| tree["nodes"][identity]["aria"]["label"].as_str());
-                    if focused
-                        .is_some_and(|label| label.starts_with("Dependency graph fact filter:"))
-                    {
-                        true
-                    } else {
-                        window.focus_next(cx);
-                        false
-                    }
-                });
-                if focused {
-                    break;
-                }
-            }
-            cx.update(|window, cx| {
-                let keystroke = gpui::Keystroke::parse("enter").expect("Enter");
-                window.dispatch_event(
-                    gpui::KeyDownEvent {
-                        keystroke: keystroke.clone(),
-                        is_held: false,
-                        prefer_character_input: false,
-                    }
-                    .to_platform_input(),
-                    cx,
-                );
-                window.dispatch_event(gpui::KeyUpEvent { keystroke }.to_platform_input(), cx);
-            });
+            invoke_tree_option(cx, "Graph facts: All facts");
             panel.read_with(cx, |panel, _| {
                 assert_eq!(panel.preferences.graph_fact_filter, GraphFactFilter::Direct)
             });
-            for _ in 0..2 {
-                cx.update(|window, cx| {
-                    window.draw(cx).clear(cx);
-                    let tree: serde_json::Value = serde_json::from_str(
-                        &window.debug_a11y_tree_json().expect("filtered controls"),
-                    )
-                    .expect("a11y JSON");
-                    assert!(tree["nodes"].as_object().expect("nodes").values().any(
-                        |node| node["aria"]["role"] == "Button"
-                            && node["aria"]["value"] == "Direct dependencies"
-                            && node["aria"]["label"].as_str().is_some_and(|label| {
-                                label.starts_with(
-                                    "Dependency graph fact filter: Direct dependencies;",
-                                )
-                            })
-                    ));
-                });
-            }
-            for _ in 0..3 {
-                cx.dispatch_action(CycleGraphFactFilter);
-            }
+            panel.update(cx, |panel, cx| {
+                for _ in 0..3 {
+                    panel.cycle_graph_fact_filter(cx);
+                }
+            });
             panel.read_with(cx, |panel, _| {
                 assert_eq!(panel.preferences.graph_fact_filter, GraphFactFilter::All)
             });
@@ -9328,55 +20296,18 @@ mod tests {
                 cx.notify();
             });
             if provider == GraphFixtureProvider::Maven {
-                for _ in 0..40 {
-                    let focused = cx.update(|window, cx| {
-                        window.draw(cx).clear(cx);
-                        let tree: serde_json::Value = serde_json::from_str(
-                            &window.debug_a11y_tree_json().expect("scope focus"),
-                        )
-                        .expect("scope tree");
-                        let focused = tree["gpui_focus"]
-                            .as_str()
-                            .and_then(|identity| tree["nodes"][identity]["aria"]["label"].as_str());
-                        if focused
-                            .is_some_and(|label| label.starts_with("Maven dependency graph scope:"))
-                        {
-                            true
-                        } else {
-                            window.focus_next(cx);
-                            false
-                        }
-                    });
-                    if focused {
-                        break;
-                    }
-                }
-                press_button(cx, "enter");
+                invoke_tree_option(cx, "Maven scope: All scopes");
                 panel.read_with(cx, |panel, _| {
                     assert_eq!(
                         panel.preferences.maven_graph_scope,
                         MavenGraphScope::Compile
                     )
                 });
-                for _ in 0..2 {
-                    cx.update(|window, cx| {
-                        window.draw(cx).clear(cx);
-                        let tree: serde_json::Value = serde_json::from_str(
-                            &window.debug_a11y_tree_json().expect("scope metadata"),
-                        )
-                        .expect("scope tree");
-                        assert!(tree["nodes"].as_object().expect("nodes").values().any(
-                            |node| node["aria"]["role"] == "Button"
-                                && node["aria"]["value"] == "compile"
-                                && node["aria"]["label"].as_str().is_some_and(|label| {
-                                    label.starts_with("Maven dependency graph scope: compile;")
-                                })
-                        ));
-                    });
-                }
-                for _ in 0..7 {
-                    cx.dispatch_action(CycleMavenGraphScope);
-                }
+                panel.update(cx, |panel, cx| {
+                    for _ in 0..7 {
+                        panel.cycle_maven_graph_scope(cx);
+                    }
+                });
                 panel.read_with(cx, |panel, _| {
                     assert_eq!(panel.preferences.maven_graph_scope, MavenGraphScope::All)
                 });
@@ -9388,7 +20319,8 @@ mod tests {
             }
             let before_search = commands.load(Ordering::SeqCst);
             let search_editor = panel.read_with(cx, |panel, _| panel.graph_search.clone());
-            cx.update(|window, cx| window.focus(&search_editor.read(cx).focus_handle(cx), cx));
+            focus_tree_control(cx, "Search dependency tree");
+            press_tree_key(cx, "enter");
             cx.simulate_keystrokes("S H A R E D");
             cx.run_until_parked();
             for _ in 0..2 {
@@ -9426,16 +20358,42 @@ mod tests {
             });
             cx.run_until_parked();
             panel.read_with(cx, |panel, _| {
+                assert!(panel.graph_search_has_no_matches);
+                assert!(
+                    panel
+                        .host
+                        .visible_rows()
+                        .iter()
+                        .any(|row| row.id == module_row)
+                );
                 assert!(panel.host.visible_rows().iter().any(|row| {
                     row.accessibility_label
                         .contains("No matching admitted graph facts")
                 }))
             });
+            focus_tree_control(cx, "Dependency status details");
+            press_tree_key(cx, "enter");
+            settle_tool_menu(cx);
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let tree: serde_json::Value =
+                    serde_json::from_str(&window.debug_a11y_tree_json().expect("search status"))
+                        .expect("a11y JSON");
+                let nodes = tree["nodes"].as_object().expect("nodes");
+                assert!(nodes.values().any(|node| {
+                    node["aria"]["role"] == "Status"
+                        && node["aria"]["label"] == "No matching dependency facts"
+                        && node["aria"]["value"]
+                            == "Clear the search to show the dependency facts in this view."
+                }));
+            });
+            press_tree_key(cx, "escape");
             search_editor.update_in(cx, |editor, window, cx| {
                 editor.set_text("α".repeat(MAX_GRAPH_SEARCH_BYTES / 2 + 1), window, cx)
             });
             cx.run_until_parked();
             panel.read_with(cx, |panel, _| {
+                assert!(!panel.graph_search_has_no_matches);
                 assert!(matches!(
                     panel.host.status(),
                     language_tool_tree::LanguageToolTreeStatus::Error(_)
@@ -9446,12 +20404,14 @@ mod tests {
                         .host
                         .visible_rows()
                         .iter()
-                        .all(|row| !row.id.0.contains("-edge:"))
+                        .all(|row| !row.id.0.contains("-edge:")
+                            && !row.id.0.contains(":gradle-path:"))
                 );
             });
             cx.dispatch_action(ClearGraphFactSearch);
             cx.run_until_parked();
             assert!(search_editor.read_with(cx, |editor, cx| editor.text(cx).is_empty()));
+            assert!(!panel.read_with(cx, |panel, _| panel.graph_search_has_no_matches));
             assert_eq!(
                 commands.load(Ordering::SeqCst),
                 before_search,
@@ -9487,7 +20447,7 @@ mod tests {
                 "missing origin cannot open another file"
             );
             panel.update(cx, |panel, cx| {
-                panel.host.select(inspection_target);
+                panel.host.select(inspection_target.clone());
                 panel.inspect_selected_graph(GraphInspectionMode::ShortestRootPaths, cx);
                 assert!(panel.graph_inspection.is_some());
                 panel.show_dependency_diagram(cx);
@@ -9499,6 +20459,152 @@ mod tests {
                     panel.host.selected().cloned().expect("selected target"),
                     panel.selected_graph().expect("capture target"),
                 )
+            });
+            let mut foreign_receipt = captured.1.clone();
+            foreign_receipt.generation = foreign_receipt.generation.wrapping_add(1);
+            panel.read_with(cx, |panel, cx| {
+                assert!(
+                    derive_dependency_analyzer(panel.project.read(cx), &foreign_receipt, None, cx,)
+                        .is_none()
+                );
+                assert!(
+                    derive_dependency_diagram(
+                        panel.project.read(cx),
+                        &foreign_receipt,
+                        "",
+                        None,
+                        cx,
+                    )
+                    .is_none()
+                );
+                let mut wrong_configuration = captured.1.clone();
+                if let GraphQueryTarget::Gradle { configuration, .. } =
+                    &mut wrong_configuration.target
+                {
+                    let active_scope =
+                        DependencyDiagramScope::GradleConfiguration(configuration.clone());
+                    *configuration = "__different-configuration__".into();
+                    assert!(
+                        derive_dependency_analyzer(
+                            panel.project.read(cx),
+                            &wrong_configuration,
+                            Some(&active_scope),
+                            cx
+                        )
+                        .is_none()
+                    );
+                    assert!(
+                        derive_dependency_diagram(
+                            panel.project.read(cx),
+                            &wrong_configuration,
+                            "",
+                            Some(&active_scope),
+                            cx
+                        )
+                        .is_none()
+                    );
+                }
+            });
+            panel.update(cx, |panel, cx| {
+                panel.host.select(inspection_target.clone());
+                panel.analyze_dependencies(cx);
+            });
+            cx.run_until_parked();
+            open_queue_from_active_tab(cx);
+            let workspace_windows = cx.read(|cx| cx.windows());
+            for mode in ["Float", "Open in Window"] {
+                invoke_panel_menu_command(cx, mode);
+                let detached_window = cx
+                    .read(|cx| cx.windows())
+                    .into_iter()
+                    .find(|window| !workspace_windows.contains(window))
+                    .expect("detached dependency window");
+                let mut detached = gpui::VisualTestContext::from_window(detached_window, cx);
+                detached.update(|window, cx| {
+                    window.activate_a11y_for_test();
+                    window.draw(cx).clear(cx);
+                });
+                panel.update(&mut detached, |panel, cx| {
+                    panel.host.select(inspection_target.clone());
+                    cx.notify();
+                });
+                let before_popup = commands.load(Ordering::SeqCst);
+                let popup_command = "Show Dependency Diagram Popup";
+                if mode == "Float" {
+                    invoke_selected_row_command(&panel, &mut detached, popup_command);
+                } else {
+                    open_selected_row_menu(&panel, &mut detached);
+                    settle_tool_menu(&mut detached);
+                    let bounds = detached
+                        .debug_bounds("MENU_ITEM-Show Dependency Diagram Popup")
+                        .expect("popup command bounds");
+                    detached.simulate_click(bounds.center(), Default::default());
+                    detached.run_until_parked();
+                }
+                assert!(
+                    workspace.read_with(cx, |workspace, cx| {
+                        workspace
+                            .active_modal::<DependencyDiagramPopup>(cx)
+                            .is_none()
+                    }),
+                    "{mode} popup must stay in its detached window"
+                );
+                let preview_visible = |cx: &mut gpui::VisualTestContext| {
+                    cx.update(|window, cx| {
+                        window.draw(cx).clear(cx);
+                        let tree: serde_json::Value = serde_json::from_str(
+                            &window
+                                .debug_a11y_tree_json()
+                                .expect("detached popup accessibility"),
+                        )
+                        .expect("accessibility JSON");
+                        tree["nodes"]
+                            .as_object()
+                            .expect("nodes")
+                            .values()
+                            .any(|node| node["aria"]["label"] == "Search dependency preview nodes")
+                    })
+                };
+                assert!(preview_visible(&mut detached), "{mode} shows the preview");
+                press_button(&mut detached, "escape");
+                assert!(
+                    !preview_visible(&mut detached),
+                    "{mode} dismisses the preview"
+                );
+                detached.update(|window, cx| {
+                    let panel = panel.read(cx);
+                    assert!(panel.focus_handle.contains_focused(window, cx));
+                    assert_eq!(panel.host.selected(), Some(&inspection_target));
+                });
+                assert_eq!(commands.load(Ordering::SeqCst), before_popup);
+                invoke_panel_menu_command(&mut detached, "Return to Dock");
+                assert_eq!(cx.read(|cx| cx.windows()), workspace_windows);
+            }
+            panel.update_in(cx, |panel, window, cx| {
+                panel.show_dependency_diagram_popup(window, cx);
+            });
+            cx.run_until_parked();
+            let analyzer_item = workspace
+                .read_with(cx, |workspace, cx| {
+                    assert!(
+                        workspace
+                            .active_modal::<DependencyDiagramPopup>(cx)
+                            .is_some()
+                    );
+                    workspace.items_of_type::<DependencyAnalyzerItem>(cx).next()
+                })
+                .expect("current analyzer tab");
+            analyzer_item.read_with(cx, |item, cx| {
+                assert!(
+                    !item.search_entries(cx).is_empty(),
+                    "analyzer has admitted facts"
+                );
+            });
+            diagram_item.read_with(cx, |item, cx| {
+                assert!(
+                    !item.canvas().read(cx).graph.nodes.is_empty(),
+                    "diagram has admitted facts"
+                );
             });
             fs.insert_file(
                 std::path::Path::new(if provider == GraphFixtureProvider::Maven {
@@ -9520,6 +20626,25 @@ mod tests {
                     "external build changes invalidate the diagram receipt"
                 )
             });
+            diagram_item.read_with(cx, |item, cx| {
+                let canvas = item.canvas().read(cx);
+                assert!(canvas.graph.nodes.is_empty());
+                assert!(canvas.graph.edges.is_empty());
+                assert!(canvas.selection.is_empty());
+                assert!(item.scope_options().is_empty());
+            });
+            analyzer_item.read_with(cx, |item, cx| {
+                assert!(item.search_entries(cx).is_empty());
+                assert!(item.usages().is_empty());
+                assert!(item.scope_options().is_empty());
+            });
+            workspace.read_with(cx, |workspace, cx| {
+                assert!(
+                    workspace
+                        .active_modal::<DependencyDiagramPopup>(cx)
+                        .is_none()
+                );
+            });
             panel.update(cx, |panel, cx| {
                 panel
                     .graph_selections
@@ -9533,6 +20658,31 @@ mod tests {
                 3,
                 "stale captured target must not dispatch"
             );
+            refresh(cx);
+            lsp_store
+                .update(cx, |store, cx| {
+                    query_fixture_graph(
+                        store,
+                        worktree_id,
+                        selected_project.clone(),
+                        cx,
+                        provider,
+                        "parityGraph",
+                    )
+                })
+                .expect("fresh graph query")
+                .await
+                .expect("fresh graph receipt");
+            pump(cx);
+            assert_eq!(commands.load(Ordering::SeqCst), 4);
+            diagram_item.read_with(cx, |item, cx| {
+                assert!(!item.canvas().read(cx).graph.nodes.is_empty());
+                assert!(!item.scope_options().is_empty());
+            });
+            analyzer_item.read_with(cx, |item, cx| {
+                assert!(!item.search_entries(cx).is_empty());
+                assert!(!item.scope_options().is_empty());
+            });
             trust.update(cx, |trusted, cx| {
                 trusted.restrict(
                     worktree_store.downgrade(),
@@ -9551,9 +20701,15 @@ mod tests {
             cx.run_until_parked();
             assert_eq!(
                 commands.load(Ordering::SeqCst),
-                3,
+                4,
                 "revoked trust cannot resolve metadata"
             );
+            diagram_item.read_with(cx, |item, cx| {
+                assert!(item.canvas().read(cx).graph.nodes.is_empty());
+            });
+            analyzer_item.read_with(cx, |item, cx| {
+                assert!(item.search_entries(cx).is_empty());
+            });
             return;
         }
         let generation = lsp_store.read_with(cx, |store, _| {
@@ -10052,6 +21208,20 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn single_provider_startup_discards_enabled_fact_after_settings_removal(
+        cx: &mut TestAppContext,
+    ) {
+        saved_gradle_startup_lifecycle(cx, None, StartupFixtureOutcome::SettingsRemoval).await;
+    }
+
+    #[gpui::test]
+    async fn single_provider_startup_discards_enabled_fact_after_settings_round_trip(
+        cx: &mut TestAppContext,
+    ) {
+        saved_gradle_startup_lifecycle(cx, None, StartupFixtureOutcome::SettingsRoundTrip).await;
+    }
+
+    #[gpui::test]
     async fn saved_mixed_startup_read_failure_discards_pending_gradle(cx: &mut TestAppContext) {
         saved_gradle_startup_lifecycle(
             cx,
@@ -10068,6 +21238,8 @@ mod tests {
         ReadFailure,
         Cancellation,
         Revocation,
+        SettingsRemoval,
+        SettingsRoundTrip,
     }
 
     async fn saved_gradle_startup_lifecycle(
@@ -10117,6 +21289,15 @@ mod tests {
             initial_settings["jvm_builds"]["maven"] =
                 serde_json::json!({"selected_poms":selection,"ignored_projects":[]});
         }
+        let settings_removed = initial_settings.to_string();
+        let changes_importer_settings = matches!(
+            outcome,
+            StartupFixtureOutcome::SettingsRemoval | StartupFixtureOutcome::SettingsRoundTrip
+        );
+        if changes_importer_settings {
+            initial_settings["lsp"] =
+                serde_json::json!({"jdtls":{"settings":{"java.import.maven.enabled":true}}});
+        }
         set_user(cx, &initial_settings.to_string());
         cx.update(|cx| TrustedWorktrees::try_get_global(cx).expect("trust owner"))
             .update(cx, |trusted, cx| {
@@ -10132,6 +21313,7 @@ mod tests {
         let fail_read = Arc::new(AtomicBool::new(false));
         let (release, held) = oneshot::channel();
         let gate = Arc::new(std::sync::Mutex::new(Some(held)));
+        let default_reads = Arc::new(AtomicUsize::new(0));
         let languages = project.read_with(cx, |project, _| project.languages().clone());
         languages.add(Arc::new(Language::new(
             LanguageConfig {
@@ -10148,18 +21330,32 @@ mod tests {
         let mut servers = languages.register_fake_lsp("Java", FakeLspAdapter {
             name: "jdtls", capabilities: lsp::ServerCapabilities {
                 execute_command_provider: Some(lsp::ExecuteCommandOptions {
-                    commands: ["java.project.getAll", "java.project.getSettings", "groovy.maven.importedProjects", "groovy.gradle.importedProjects", "groovy.maven.importReactor", "groovy.gradle.importSelected", "groovy.gradle.rootState", "groovy.gradle.applyRootState", "groovy.gradle.moduleStates", "groovy.gradle.applyModuleStates"].into_iter().map(str::to_owned).collect(),
+                    commands: ["java.project.getAll", "java.project.getSettings", "groovy.maven.importedProjects", "groovy.gradle.importedProjects", "groovy.maven.defaultImportRoots.v2", "groovy.java.importPlainProjects", "groovy.maven.importReactor", "groovy.gradle.importSelected", "groovy.gradle.rootState", "groovy.gradle.applyRootState", "groovy.gradle.moduleStates", "groovy.gradle.applyModuleStates"].into_iter().map(str::to_owned).collect(),
                     ..Default::default()
                 }), ..Default::default()
             }, initializer: Some(Box::new({
-                let commands = commands.clone(); let active = active.clone(); let fail = fail.clone(); let fail_read = fail_read.clone(); let gate = gate.clone();
+                let commands = commands.clone(); let active = active.clone(); let fail = fail.clone(); let fail_read = fail_read.clone(); let gate = gate.clone(); let default_reads = default_reads.clone();
                 move |server| {
                     server.set_request_handler::<lsp::request::ExecuteCommand, _, _>({
-                        let commands = commands.clone(); let active = active.clone(); let fail = fail.clone(); let fail_read = fail_read.clone(); let gate = gate.clone();
+                        let commands = commands.clone(); let active = active.clone(); let fail = fail.clone(); let fail_read = fail_read.clone(); let gate = gate.clone(); let default_reads = default_reads.clone();
                         move |parameters, _| {
-                            let commands = commands.clone(); let active = active.clone(); let fail = fail.clone(); let fail_read = fail_read.clone(); let gate = gate.clone();
+                            let commands = commands.clone(); let active = active.clone(); let fail = fail.clone(); let fail_read = fail_read.clone(); let gate = gate.clone(); let default_reads = default_reads.clone();
                             async move {
                                 match parameters.command.as_str() {
+                                    "groovy.maven.defaultImportRoots.v2" => {
+                                        let held = if changes_importer_settings {
+                                            default_reads.fetch_add(1, Ordering::SeqCst);
+                                            gate.lock().expect("gate").take()
+                                        } else { None };
+                                        let enabled = changes_importer_settings;
+                                        let retained = held.is_none();
+                                        if let Some(held) = held { held.await.expect("release enabled fact"); }
+                                        Ok(Some(serde_json::json!({
+                                        "version":2,"rootUri":"file:///saved-gradle/","rootPomUris":["file:///saved-gradle/maven/pom.xml"],
+                                        "retainedPomUris":if retained { vec!["file:///saved-gradle/maven/pom.xml"] } else { vec![] },"cachedOnly":true,
+                                        "readOnly":true,"partial":false,"fullSynchronizationKnown":false,"importEnabled":enabled
+                                        })))
+                                    },
                                     "java.project.getAll" => {
                                         if fail_read.load(Ordering::SeqCst) { anyhow::bail!("private-read-canary at /secret/provider-cache"); }
                                         Ok(Some(serde_json::json!(["file:///saved-gradle/", "file:///saved-gradle/maven/"])))
@@ -10211,6 +21407,50 @@ mod tests {
                 .advance_clock(std::time::Duration::from_millis(300));
             cx.run_until_parked();
         };
+        if changes_importer_settings {
+            pump(cx);
+            assert_eq!(default_reads.load(Ordering::SeqCst), 1);
+            assert!(commands.lock().expect("commands").is_empty());
+            set_user(cx, &settings_removed);
+            pump(cx);
+            if outcome == StartupFixtureOutcome::SettingsRoundTrip {
+                set_user(cx, &initial_settings.to_string());
+                pump(cx);
+            }
+            assert!(
+                servers.next().now_or_never().is_none(),
+                "settings removal keeps the same JDTLS process"
+            );
+            if release.send(()).is_err() {
+                assert!(lsp_store.read_with(cx, |store, _| {
+                    store.jdtls_project_import_token(worktree_id).is_none()
+                }));
+            }
+            pump(cx);
+            assert!(lsp_store.read_with(cx, |store, _| {
+                store.jdtls_project_import_token(worktree_id).is_none()
+            }));
+            assert!(commands.lock().expect("commands").is_empty());
+            lsp_store.update(cx, |store, cx| {
+                store.restart_language_servers_for_buffers(
+                    vec![buffer],
+                    HashSet::default(),
+                    true,
+                    cx,
+                )
+            });
+            let replacement = servers.next().await.expect("replacement JDTLS");
+            assert_ne!(server.server.server_id(), replacement.server.server_id());
+            for _ in 0..4 {
+                pump(cx);
+            }
+            assert_eq!(default_reads.load(Ordering::SeqCst), 2);
+            assert_eq!(
+                *commands.lock().expect("commands"),
+                ["groovy.gradle.importSelected"]
+            );
+            return;
+        }
         if outcome == StartupFixtureOutcome::Revocation {
             cx.run_until_parked();
             let trust = cx.update(|cx| cx.remove_global::<TrustedWorktrees>());
@@ -10227,6 +21467,9 @@ mod tests {
             return;
         }
         pump(cx);
+        if maven_selection.is_none() {
+            pump(cx);
+        }
         let first = if maven_selection.is_some_and(|selection| !selection.is_empty()) {
             "groovy.maven.importReactor"
         } else {
@@ -10510,16 +21753,22 @@ mod tests {
             cx.run_until_parked();
         };
         let label = if maven {
-            "Apply saved Maven roots and exclusions for the selected local project folder; executes trusted build configuration"
+            "Apply saved Maven selection"
         } else {
-            "Import effective Gradle selection for the selected local project folder; executes trusted build configuration"
+            "Import Gradle selection"
         };
-        focus_button(label, cx);
-        press_button(cx);
+        panel.update(cx, |panel, cx| {
+            panel.host.select_first();
+            cx.notify();
+        });
+        invoke_selected_row_command(&panel, cx, label);
         let cancelled_receipt = panel.read_with(cx, |panel, cx| {
-            assert!(panel.build_phase_is_pending(cx));
+            assert!(panel.cancellable_import_worktree(cx).is_some());
             panel.build_phase_token.expect("owned UI receipt")
         });
+        focus_button("Dependency status details", cx);
+        press_button(cx);
+        settle_tool_menu(cx);
         for _ in 0..2 {
             cx.update(|window, cx| {
                 window.draw(cx).clear(cx);
@@ -10541,10 +21790,8 @@ mod tests {
                 );
             });
         }
-        focus_button(
-            "Cancel only the current build import started by this panel",
-            cx,
-        );
+        press_tree_key(cx, "escape");
+        focus_button("Cancel selected import", cx);
         press_button(cx);
         release.cancellation().await;
         assert!(
@@ -10552,13 +21799,15 @@ mod tests {
             "UI receipt cancels only its owned provider request"
         );
         panel.read_with(cx, |panel, cx| {
-            assert!(!panel.build_phase_is_pending(cx));
+            assert!(panel.cancellable_import_worktree(cx).is_none());
             assert!(panel.build_phase_token.is_none());
             assert!(
                 panel
                     .build_phase_notice
                     .as_deref()
-                    .is_some_and(|notice| notice.contains("cancelled"))
+                    .is_some_and(|notice| notice.contains("cancelled")),
+                "owned cancellation status: {:?}",
+                panel.build_phase_notice
             );
         });
         let refresh = |cx: &mut TestAppContext| {
@@ -10568,7 +21817,9 @@ mod tests {
             cx.run_until_parked();
         };
         refresh(cx);
-        panel.update(cx, |panel, cx| panel.apply_saved_build_selection(maven, cx));
+        panel.update_in(cx, |panel, window, cx| {
+            panel.apply_saved_build_selection(maven, window, cx)
+        });
         cx.run_until_parked();
         refresh(cx);
         panel.read_with(cx, |panel, _| {
@@ -10615,7 +21866,9 @@ mod tests {
             .expect("replacement survives late UI cancellation");
         refresh(cx);
         failure.store(true, Ordering::SeqCst);
-        panel.update(cx, |panel, cx| panel.apply_saved_build_selection(maven, cx));
+        panel.update_in(cx, |panel, window, cx| {
+            panel.apply_saved_build_selection(maven, window, cx)
+        });
         cx.run_until_parked();
         refresh(cx);
         panel.read_with(cx, |panel, _| {
@@ -10628,7 +21881,9 @@ mod tests {
             );
         });
         failure.store(false, Ordering::SeqCst);
-        panel.update(cx, |panel, cx| panel.apply_saved_build_selection(maven, cx));
+        panel.update_in(cx, |panel, window, cx| {
+            panel.apply_saved_build_selection(maven, window, cx)
+        });
         cx.run_until_parked();
         refresh(cx);
         panel.read_with(cx, |panel, _| {
@@ -10639,6 +21894,148 @@ mod tests {
                     .is_some_and(|notice| notice.contains("completed"))
             )
         });
+        let inventory = project.read_with(cx, |project, cx| {
+            project
+                .task_store()
+                .read(cx)
+                .task_inventory()
+                .cloned()
+                .expect("saved Task inventory")
+        });
+        inventory.update(cx, |inventory, _| {
+            inventory
+                .update_file_based_tasks(
+                    project::task_store::TaskSettingsLocation::Worktree(
+                        settings::SettingsLocation {
+                            worktree_id,
+                            path: RelPath::from_unix_str(".zed").expect("saved Task folder"),
+                        },
+                    ),
+                    Some(
+                        r#"[
+                    {"label":"prepare-sync","command":"prepare-sync","tags":["before-sync"]},
+                    {"label":"finish-sync","command":"finish-sync","tags":["after-sync"]},
+                    {"label":"unrelated","command":"unrelated","tags":["before-build"]}
+                ]"#,
+                    ),
+                )
+                .expect("sync Task definitions");
+        });
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (before_ready, ready) = oneshot::channel();
+        let (release_before, before_released) = oneshot::channel();
+        let launch_gate = Arc::new(std::sync::Mutex::new(Some((before_ready, before_released))));
+        let outcomes = Arc::new(std::sync::Mutex::new(VecDeque::new()));
+        workspace.update(cx, |workspace, _| {
+            workspace.set_terminal_provider(SavedConfigurationTerminal {
+                terminal: OperationTerminal(events.clone()),
+                launch_gate: launch_gate.clone(),
+                outcomes: outcomes.clone(),
+            });
+        });
+        let invoke_sync = |cx: &mut gpui::VisualTestContext| {
+            panel.update_in(cx, |panel, window, cx| {
+                if maven {
+                    panel.reload_maven_projects(window, cx);
+                } else {
+                    panel.apply_saved_build_selection(false, window, cx);
+                }
+            });
+        };
+        let task_labels = || {
+            events
+                .lock()
+                .expect("terminal events")
+                .iter()
+                .map(|event| event.full_label.clone())
+                .collect::<Vec<_>>()
+        };
+        invoke_sync(cx);
+        ready
+            .await
+            .expect("before-sync Task parked before terminal spawn");
+        assert!(lsp_store.read_with(cx, |store, _| {
+            store.jdtls_project_import_token(worktree_id).is_none()
+        }));
+        assert!(task_labels().is_empty());
+        invoke_sync(cx);
+        release_before.send(()).expect("release before-sync Task");
+        cx.run_until_parked();
+        refresh(cx);
+        assert_eq!(task_labels(), ["prepare-sync", "finish-sync"]);
+        panel.read_with(cx, |panel, _| {
+            assert!(!panel.build_controls_busy());
+            assert!(
+                panel
+                    .build_phase_notice
+                    .as_deref()
+                    .is_some_and(|notice| notice.contains("sync hooks completed"))
+            );
+        });
+        events.lock().expect("terminal events").clear();
+        lsp_store
+            .update(cx, |store, cx| {
+                if maven {
+                    store.reload_local_maven_projects(worktree_id, cx)
+                } else {
+                    store.import_selected_local_gradle_project(worktree_id, cx)
+                }
+            })
+            .expect("provider-only import")
+            .await
+            .expect("reload completed");
+        refresh(cx);
+        assert!(
+            task_labels().is_empty(),
+            "provider-only reload cannot run saved hooks"
+        );
+
+        outcomes.lock().expect("terminal outcomes").push_back(None);
+        invoke_sync(cx);
+        cx.run_until_parked();
+        assert_eq!(task_labels(), ["prepare-sync"]);
+        panel.read_with(cx, |panel, _| {
+            assert!(!panel.build_controls_busy());
+            assert!(panel.build_phase_notice.as_deref().is_some_and(|notice| {
+                notice.contains("before-sync") && notice.contains("cancelled")
+            }));
+        });
+
+        events.lock().expect("terminal events").clear();
+        failure.store(true, Ordering::SeqCst);
+        invoke_sync(cx);
+        cx.run_until_parked();
+        refresh(cx);
+        assert_eq!(
+            task_labels(),
+            ["prepare-sync"],
+            "provider failure skips the after-sync Task"
+        );
+        panel.read_with(cx, |panel, _| {
+            assert!(!panel.build_controls_busy());
+            let notice = panel
+                .build_phase_notice
+                .as_deref()
+                .expect("import failure notice");
+            assert!(notice.contains("did not complete") && !notice.contains("secret"));
+        });
+        failure.store(false, Ordering::SeqCst);
+        events.lock().expect("terminal events").clear();
+        invoke_sync(cx);
+        cx.run_until_parked();
+        refresh(cx);
+        assert_eq!(task_labels(), ["prepare-sync", "finish-sync"]);
+        assert!(!lsp_store.read_with(cx, |store, _| {
+            store.jvm_trigger_is_armed(worktree_id, JvmTaskTrigger::BeforeSync)
+        }));
+        events.lock().expect("terminal events").clear();
+        let (late_ready, ready) = oneshot::channel();
+        let (release_late, late_released) = oneshot::channel();
+        *launch_gate.lock().expect("terminal gate") = Some((late_ready, late_released));
+        invoke_sync(cx);
+        ready
+            .await
+            .expect("before-sync Task awaiting final trust check");
         let worktrees = project.read_with(cx, |project, _| project.worktree_store());
         cx.update(|_, cx| TrustedWorktrees::try_get_global(cx).expect("trust owner"))
             .update(cx, |trusted, cx| {
@@ -10649,8 +22046,32 @@ mod tests {
                 )
             });
         cx.run_until_parked();
-        panel.update(cx, |panel, cx| {
-            panel.apply_saved_build_selection(maven, cx);
+        release_late
+            .send(())
+            .expect("release Task after trust changes");
+        cx.run_until_parked();
+        assert!(
+            task_labels().is_empty(),
+            "revoked trust prevents terminal dispatch"
+        );
+        assert!(!lsp_store.read_with(cx, |store, _| {
+            store.jvm_trigger_is_armed(worktree_id, JvmTaskTrigger::BeforeSync)
+        }));
+        inventory.update(cx, |inventory, _| {
+            inventory
+                .update_file_based_tasks(
+                    project::task_store::TaskSettingsLocation::Worktree(
+                        settings::SettingsLocation {
+                            worktree_id,
+                            path: RelPath::from_unix_str(".zed").expect("saved Task folder"),
+                        },
+                    ),
+                    None,
+                )
+                .expect("remove sync Task definitions");
+        });
+        panel.update_in(cx, |panel, window, cx| {
+            panel.apply_saved_build_selection(maven, window, cx);
             assert!(panel.build_phase_token.is_none());
             assert!(
                 panel
@@ -10867,6 +22288,8 @@ mod tests {
                     "groovy.maven.importReactor",
                     "groovy.maven.importReactorWithMasks",
                     "groovy.maven.defaultImportRoots",
+                    "groovy.gradle.defaultImportRoots.v2",
+                    "groovy.java.importPlainProjects",
                 ]
                 .into_iter()
                 .filter(|command| {
@@ -10914,6 +22337,10 @@ mod tests {
                             let inventory_empty = inventory_empty.clone(); let resources_unavailable = resources_unavailable.clone(); let private_inventory = private_inventory.clone(); let semantic_partial = semantic_partial.clone(); let ignored_present = ignored_present.clone(); let other_present = other_present.clone(); let partial = partial.clone(); let failure = failure.clone(); let commands = commands.clone(); let gate = gate.clone(); let private_reply = private_reply.clone(); let default_root_reads = default_root_reads.clone(); let discovery_gate = discovery_gate.clone();
                             async move {
                                 match parameters.command.as_str() {
+                                    "groovy.gradle.defaultImportRoots.v2" => Ok(Some(serde_json::json!({
+                                        "version":2,"rootUri":"file:///saved-maven/","buildRootUris":["file:///saved-maven/gradle/"],
+                                        "cachedOnly":true,"readOnly":true,"partial":false,"fullSynchronizationKnown":false,"importEnabled":false
+                                    }))),
                                     "groovy.maven.defaultImportRoots" => {
                                         default_root_reads.fetch_add(1, Ordering::SeqCst);
                                         assert_eq!(parameters.arguments.len(), 1);
@@ -11053,6 +22480,9 @@ mod tests {
             return;
         }
         if startup {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(300));
+            cx.run_until_parked();
             assert_eq!(
                 commands.lock().expect("startup commands").len(),
                 if default_roots { 1 } else { 3 }
@@ -11361,7 +22791,7 @@ mod tests {
                     if release.send(()).is_err() {
                         assert!(matches!(
                             outcome,
-                            "settings" | "cancel" | "visibility" | "new-input"
+                            "settings" | "lsp-settings" | "cancel" | "visibility" | "new-input"
                         ));
                     }
                     let error = format!(
@@ -11741,6 +23171,37 @@ mod tests {
                 .jdtls_project_snapshot(worktree_id)
                 .is_some_and(|(_, current)| current)
         }));
+        if mask_capability.is_none() && !coverage_checks {
+            set_user(cx, original);
+            ignored_present.store(true, Ordering::SeqCst);
+            refresh(cx);
+            commands.lock().expect("commands").clear();
+            let (release, receiver) = oneshot::channel();
+            *gate.lock().expect("gate") = Some(receiver);
+            let application = lsp_store
+                .update(cx, |store, cx| {
+                    store.apply_saved_local_maven_selection(worktree_id, cx)
+                })
+                .expect("application");
+            cx.run_until_parked();
+            assert_eq!(commands.lock().expect("commands").len(), 1);
+            let mut settings: serde_json::Value = serde_json::from_str(original).expect("settings");
+            settings["lsp"] =
+                serde_json::json!({"jdtls":{"settings":{"java.import.gradle.enabled": false}}});
+            set_user(cx, &settings.to_string());
+            release.send(()).expect("release");
+            let error = application
+                .await
+                .expect_err("dynamic JDTLS settings changed while unlink was held")
+                .to_string();
+            assert!(error.contains("refresh") && !error.contains("private-canary"));
+            assert_eq!(commands.lock().expect("commands").len(), 1);
+            assert!(!lsp_store.read_with(cx, |store, _| {
+                store
+                    .jdtls_project_snapshot(worktree_id)
+                    .is_some_and(|(_, current)| current)
+            }));
+        }
         set_user(cx, original);
         ignored_present.store(true, Ordering::SeqCst);
         refresh(cx);
@@ -11757,7 +23218,24 @@ mod tests {
         assert!(
             error.contains("refresh") && !error.contains(".env") && !error.contains("saved-maven")
         );
-        assert_eq!(commands.lock().expect("commands").len(), 2);
+        {
+            let observed = commands.lock().expect("commands");
+            assert_eq!(
+                observed.last().expect("rejected reactor").command,
+                "groovy.maven.importReactor"
+            );
+            assert_eq!(
+                observed.last().expect("rejected reactor").arguments[0]["pomUri"],
+                "file:///saved-maven/pom.xml"
+            );
+            assert_eq!(
+                observed
+                    .iter()
+                    .filter(|request| request.command == "groovy.maven.importReactor")
+                    .count(),
+                1
+            );
+        }
         assert!(!lsp_store.read_with(cx, |store, _| {
             store
                 .jdtls_project_snapshot(worktree_id)
@@ -11765,6 +23243,7 @@ mod tests {
         }));
         private_reply.store(false, Ordering::SeqCst);
         ignored_present.store(true, Ordering::SeqCst);
+        refresh(cx);
         refresh(cx);
         commands.lock().expect("commands").clear();
         lsp_store
@@ -12195,27 +23674,42 @@ mod tests {
     async fn scoped_gradle_metadata_selected_and_default_builds_use_shared_refresh(
         cx: &mut TestAppContext,
     ) {
-        scoped_gradle_metadata_lifecycle(cx, false, true).await;
+        scoped_gradle_metadata_lifecycle(cx, false, true, false).await;
     }
 
     #[gpui::test]
     async fn scoped_gradle_metadata_rejects_late_module_and_permission_changes(
         cx: &mut TestAppContext,
     ) {
-        scoped_gradle_metadata_lifecycle(cx, true, true).await;
+        scoped_gradle_metadata_lifecycle(cx, true, true, false).await;
     }
 
     #[gpui::test]
     async fn scoped_gradle_metadata_v3_only_nested_provider_refuses_before_configuration(
         cx: &mut TestAppContext,
     ) {
-        scoped_gradle_metadata_lifecycle(cx, false, false).await;
+        scoped_gradle_metadata_lifecycle(cx, false, false, false).await;
+    }
+
+    #[gpui::test]
+    async fn scoped_gradle_composite_metadata_uses_shared_refresh_and_stable_tree(
+        cx: &mut TestAppContext,
+    ) {
+        scoped_gradle_metadata_lifecycle(cx, false, true, true).await;
+    }
+
+    #[gpui::test]
+    async fn scoped_gradle_composite_metadata_rejects_late_participant_and_permission_changes(
+        cx: &mut TestAppContext,
+    ) {
+        scoped_gradle_metadata_lifecycle(cx, true, true, true).await;
     }
 
     async fn scoped_gradle_metadata_lifecycle(
         cx: &mut TestAppContext,
         faults: bool,
         module_fence: bool,
+        composite: bool,
     ) {
         use project::Fs as _;
         use settings::SettingsStore;
@@ -12234,6 +23728,13 @@ mod tests {
             "first":{"build.gradle":"plugins {}","child":{"build.gradle":"plugins {}","C.java":"class C {}"}},
             "second":{"settings.gradle":"rootProject.name='second'"}
         })).await;
+        if composite {
+            fs.insert_tree(
+                "/scoped-metadata/first/included",
+                serde_json::json!({"build.gradle":"plugins {}"}),
+            )
+            .await;
+        }
         let project =
             Project::test_with_worktree_trust(fs.clone(), ["/scoped-metadata".as_ref()], cx).await;
         let worktrees = project.read_with(cx, |project, _| project.worktree_store());
@@ -12268,7 +23769,7 @@ mod tests {
         let (entered, mut entries) = futures::channel::mpsc::unbounded();
         let mut servers = languages.register_fake_lsp("Java", FakeLspAdapter {
             name:"jdtls", capabilities:lsp::ServerCapabilities {
-                execute_command_provider:Some(lsp::ExecuteCommandOptions {commands:["java.project.getAll","java.project.getSettings","groovy.maven.importedProjects","groovy.gradle.importedProjects","groovy.gradle.importedBuildRoots","groovy.gradle.projectDetails.v4","groovy.gradle.projectDetails.v3","groovy.gradle.projectDetails"].into_iter().filter(|command|module_fence || *command != "groovy.gradle.projectDetails.v4").map(str::to_owned).collect(),..Default::default()}),..Default::default()
+                execute_command_provider:Some(lsp::ExecuteCommandOptions {commands:["java.project.getAll","java.project.getSettings","groovy.maven.importedProjects","groovy.gradle.importedProjects","groovy.gradle.importedBuildRoots","groovy.gradle.importedBuildRoots.v2","groovy.gradle.projectDetails.v4","groovy.gradle.projectDetails.v3","groovy.gradle.projectDetails"].into_iter().filter(|command|module_fence || *command != "groovy.gradle.projectDetails.v4").map(str::to_owned).collect(),..Default::default()}),..Default::default()
             }, initializer:Some(Box::new({
                 let models=models.clone();let gate=gate.clone();let namespace_changed=namespace_changed.clone();
                 move |server| {
@@ -12278,14 +23779,22 @@ mod tests {
                             let models=models.clone();let gate=gate.clone();let namespace_changed=namespace_changed.clone();let entered=entered.clone();
                             async move {
                                 let uri = |module:&str| format!("file:///scoped-metadata/{module}/");
-                                let gradle = ["first", "first/child", "second"];
+                                let gradle = if composite {vec!["first", "first/child", "first/included", "second"]} else {vec!["first", "first/child", "second"]};
                                 let scope = parameters.arguments.first().and_then(|value|value.get("rootUri")).and_then(serde_json::Value::as_str).unwrap_or("file:///scoped-metadata/").to_owned();
                                 match parameters.command.as_str() {
-                                    "java.project.getAll" => Ok(Some(serde_json::json!(gradle.into_iter().chain(["plain","maven"]).map(uri).collect::<Vec<_>>()))),
+                                    "java.project.getAll" => {
+                                        let resources = parameters.arguments == [serde_json::json!(r#"{"includeNonJava":true}"#)];
+                                        assert!(parameters.arguments.is_empty() || resources);
+                                        Ok(Some(serde_json::json!(gradle.into_iter().filter(|module| resources || (*module != "first/included" && (!composite || *module != "first"))).chain(["plain","maven"]).map(uri).collect::<Vec<_>>())))
+                                    }
                                     "java.project.getSettings" => Ok(Some(serde_json::json!({"org.eclipse.jdt.ls.core.sourcePaths":[],"org.eclipse.jdt.ls.core.classpathEntries":[]}))),
-                                    "groovy.maven.importedProjects" | "groovy.gradle.importedProjects" => Ok(Some(serde_json::json!({"version":1,"rootUri":scope,"projects":if parameters.command.contains("maven") {if uri("maven").starts_with(&scope) {vec![serde_json::json!({"projectUri":uri("maven"),"javaNature":true})]}else{vec![]}} else {gradle.into_iter().filter(|module|uri(module).starts_with(&scope)).map(|module| serde_json::json!({"projectUri":uri(module),"javaNature":true})).collect()},"partial":false,"fullSynchronizationKnown":false}))),
+                                    "groovy.maven.importedProjects" | "groovy.gradle.importedProjects" => Ok(Some(serde_json::json!({"version":1,"rootUri":scope,"projects":if parameters.command.contains("maven") {if uri("maven").starts_with(&scope) {vec![serde_json::json!({"projectUri":uri("maven"),"javaNature":true})]}else{vec![]}} else {gradle.into_iter().filter(|module|uri(module).starts_with(&scope)).map(|module| serde_json::json!({"projectUri":uri(module),"javaNature":module != "first/included" && (!composite || module != "first")})).collect()},"partial":false,"fullSynchronizationKnown":false}))),
                                     "groovy.gradle.importedBuildRoots" => Ok(Some(serde_json::json!({"version":1,"rootUri":scope,"cachedOnly":true,"readOnly":true,"partial":false,"fullSynchronizationKnown":false,
-                                        "projects":gradle.into_iter().filter(|module| uri(module).starts_with(&scope) && (!namespace_changed.load(Ordering::SeqCst) || *module != "first/child")).map(|module|serde_json::json!({"projectUri":uri(module),"buildRootUri":uri(if module.starts_with("first") {"first"} else {"second"}),"javaNature":true})).collect::<Vec<_>>()}))),
+                                        "projects":gradle.into_iter().filter(|module| uri(module).starts_with(&scope) && (!namespace_changed.load(Ordering::SeqCst) || *module != "first/child")).map(|module|serde_json::json!({"projectUri":uri(module),"buildRootUri":uri(if module.starts_with("first") {"first"} else {"second"}),"javaNature":module != "first/included" && (!composite || module != "first")})).collect::<Vec<_>>()}))),
+                                    "groovy.gradle.importedBuildRoots.v2" => Ok(Some(serde_json::json!({"version":2,"rootUri":scope,"cachedOnly":true,"readOnly":true,"partial":false,"fullSynchronizationKnown":false,
+                                        "projects":gradle.iter().filter(|module| uri(module).starts_with(&scope) && (!namespace_changed.load(Ordering::SeqCst) || **module != "first/child")).map(|module|serde_json::json!({"projectUri":uri(module),"buildRootUri":uri(if module.starts_with("first") {"first"} else {"second"}),"javaNature":*module != "first/included" && (!composite || *module != "first")})).collect::<Vec<_>>(),
+                                        "topologies":[{"connectionRootUri":scope,"topologyKnown":true,
+                                            "projects":gradle.iter().filter(|module| uri(module).starts_with(&scope)).map(|module|serde_json::json!({"buildRootUri":uri(if module.starts_with("first") {"first"} else {"second"}),"projectUri":uri(module),"projectPath":if *module=="first/child" {":child"} else {":"}})).collect::<Vec<_>>()}]}))),
                                     "groovy.gradle.projectDetails.v4" => {
                                         let build = parameters.arguments[0]["buildRootUri"].as_str().expect("build").to_owned();
                                         let workspace=parameters.arguments[0]["workspaceRootUri"].as_str().expect("workspace").to_owned();
@@ -12295,12 +23804,15 @@ mod tests {
                                         models.lock().expect("models").push(build.clone());
                                         let held = gate.lock().expect("gate").take();
                                         if let Some(held)=held {entered.unbounded_send(()).expect("observer");held.await.expect("release metadata");}
-                                        let modules = if build == uri("first") {vec![("first",":"),("first/child",":child")]} else {vec![("second",":")]};
+                                        let mut modules = if build == uri("first") {vec![("first",":"),("first/child",":child")]} else {vec![("second",":")]};
+                                        if composite && build == uri("first") { modules.push(("first/included", ":")); }
                                         Ok(Some(serde_json::json!({"version":4,"workspaceRootUri":workspace,"buildRootUri":build,"modelQueryComplete":true,"fullSynchronizationKnown":false,
                                             "model":{"version":2,"rootUri":build,"sourceSetsKnown":false,"projects":modules.into_iter().map(|(module,project_path)| {
                                                 let task = if project_path == ":" {":verify".to_owned()} else {format!("{project_path}:verify")};
-                                                serde_json::json!({"buildRootUri":build.replacen("file://","file:",1),"moduleUri":uri(module).replacen("file://","file:",1),"projectPath":project_path,"name":module,"tasks":[{"path":task,"name":"verify","group":"verification","description":null,"optionsKnown":false}],
-                                                    "detailsJson":serde_json::json!({"javaSourceSetsKnown":true,"sourceSets":[{"name":"main","roots":[uri(module),uri("shared")],"generatednessKnown":false}],"tasks":[{"path":task,"optionsComplete":false,"options":[]}]}).to_string()})
+                                                let grouping = composite && matches!(module, "first" | "first/included");
+                                                let source_sets = if grouping {vec![]} else {vec![serde_json::json!({"name":"main","roots":[uri(module),uri("shared")],"generatednessKnown":false})]};
+                                                serde_json::json!({"buildRootUri":if module == "first/included" {uri(module).replacen("file://","file:",1)} else {build.replacen("file://","file:",1)},"moduleUri":uri(module).replacen("file://","file:",1),"projectPath":project_path,"name":module,"tasks":[{"path":task,"name":"verify","group":"verification","description":null,"optionsKnown":false}],
+                                                    "detailsJson":serde_json::json!({"javaSourceSetsKnown":!grouping,"sourceSets":source_sets,"tasks":[{"path":task,"optionsComplete":false,"options":[]}]}).to_string()})
                                             }).collect::<Vec<_>>()}})))
                                     }
                                     _ => anyhow::bail!("Unexpected metadata fixture command"),
@@ -12426,10 +23938,10 @@ mod tests {
                         .iter()
                         .filter(|project| project.gradle.is_some())
                         .count(),
-                    if expected.len() == 1 {
-                        2
+                    if expected.is_empty() {
+                        0
                     } else {
-                        expected.len() + usize::from(expected.len() == 2)
+                        expected.len() + 1 + usize::from(composite)
                     }
                 );
                 for project in snapshot
@@ -12438,15 +23950,37 @@ mod tests {
                     .filter(|project| project.gradle.is_some())
                 {
                     let gradle = project.gradle.as_ref().expect("model");
-                    assert!(gradle.source_sets_known);
-                    assert_eq!(gradle.source_sets.len(), 1);
-                    assert_eq!(gradle.source_sets[0].roots.len(), 2);
-                    assert_eq!(
-                        gradle.source_sets[0].roots[1].path,
-                        path(worktree_id, "shared")
-                    );
-                    assert_eq!(gradle.source_sets[0].roots[0].path, project.module_root);
+                    let grouping = composite
+                        && matches!(
+                            project.module_root.path.as_unix_str(),
+                            "first" | "first/included"
+                        );
+                    assert_eq!(gradle.source_sets_known, !grouping);
+                    if grouping {
+                        assert!(
+                            gradle.source_sets.is_empty(),
+                            "grouping resources retain unknown Java source-set coverage"
+                        );
+                    } else {
+                        assert_eq!(gradle.source_sets.len(), 1);
+                        assert_eq!(gradle.source_sets[0].roots.len(), 2);
+                        assert_eq!(
+                            gradle.source_sets[0].roots[1].path,
+                            path(worktree_id, "shared")
+                        );
+                        assert_eq!(gradle.source_sets[0].roots[0].path, project.module_root);
+                    }
                     assert_eq!(gradle.tasks.len(), 1);
+                }
+                if composite && !expected.is_empty() {
+                    for grouping in ["first", "first/included"] {
+                        let resource = snapshot
+                            .projects
+                            .iter()
+                            .find(|project| project.module_root.path.as_unix_str() == grouping)
+                            .expect("non-Java grouping metadata");
+                        assert_eq!(resource.membership, JdtlsProjectMembership::ImportedNonJava);
+                    }
                 }
                 assert!(
                     snapshot
@@ -12514,8 +24048,8 @@ mod tests {
         );
         store.read_with(cx,|store,_|{
             let (snapshot,current)=store.jdtls_project_snapshot(worktree_id).expect("per-build snapshot");assert!(current);
-            assert_eq!(snapshot.projects.iter().filter(|project|project.gradle.is_some()).count(),3);
-            for gradle in snapshot.projects.iter().filter_map(|project|project.gradle.as_ref()) {
+            assert_eq!(snapshot.projects.iter().filter(|project|project.gradle.is_some()).count(),3 + usize::from(composite));
+            for gradle in snapshot.projects.iter().filter_map(|project|project.gradle.as_ref()).filter(|gradle|gradle.source_sets_known) {
                 assert_eq!(gradle.source_sets[0].roots[1].path,path(worktree_id,"shared"),"declared source remains within its trusted worktree, outside the narrower initialization scope");
             }
         });
@@ -12549,6 +24083,13 @@ mod tests {
             false
         };
         if faults {
+            let changed_module = if composite {
+                "/scoped-metadata/first/included"
+            } else {
+                "/scoped-metadata/first/child"
+            };
+            let changed_build = format!("{changed_module}/build.gradle");
+            let changed_settings = format!("{changed_module}/settings.gradle");
             for mode in 0..13 {
                 let client_server = store.read_with(cx, |store, _| {
                     store
@@ -12572,39 +24113,30 @@ mod tests {
                 assert!(wait_for_model(cx), "model entered for change mode {mode}");
                 match mode {
                     0 => {
-                        fs.insert_file(
-                            "/scoped-metadata/first/child/build.gradle",
-                            b"edited".to_vec(),
-                        )
-                        .await
+                        fs.insert_file(changed_build.as_str(), b"edited".to_vec())
+                            .await
                     }
                     1 => {
-                        fs.insert_file(
-                            "/scoped-metadata/first/child/settings.gradle",
-                            b"added".to_vec(),
-                        )
-                        .await
+                        fs.insert_file(changed_settings.as_str(), b"added".to_vec())
+                            .await
                     }
                     2 => fs
                         .remove_file(
-                            std::path::Path::new("/scoped-metadata/first/child/build.gradle"),
+                            std::path::Path::new(changed_build.as_str()),
                             Default::default(),
                         )
                         .await
                         .expect("remove"),
                     3 => {
                         fs.rename(
-                            std::path::Path::new("/scoped-metadata/first/child"),
+                            std::path::Path::new(changed_module),
                             std::path::Path::new("/scoped-metadata/first/old-child"),
                             Default::default(),
                         )
                         .await
                         .expect("move module");
-                        fs.insert_tree(
-                            "/scoped-metadata/first/child",
-                            serde_json::json!({"C.java":"class C {}"}),
-                        )
-                        .await;
+                        fs.insert_tree(changed_module, serde_json::json!({"C.java":"class C {}"}))
+                            .await;
                     }
                     4 => settings(cx, Some(vec!["second/settings.gradle"]), false),
                     5 => settings(cx, Some(vec!["first/build.gradle"]), true),
@@ -12668,22 +24200,19 @@ mod tests {
                 );
                 match mode {
                     0 | 2 => {
-                        fs.insert_file(
-                            "/scoped-metadata/first/child/build.gradle",
-                            b"plugins {}".to_vec(),
-                        )
-                        .await
+                        fs.insert_file(changed_build.as_str(), b"plugins {}".to_vec())
+                            .await
                     }
                     1 => fs
                         .remove_file(
-                            std::path::Path::new("/scoped-metadata/first/child/settings.gradle"),
+                            std::path::Path::new(changed_settings.as_str()),
                             Default::default(),
                         )
                         .await
                         .expect("restore absent descriptor"),
                     3 => {
                         fs.rename(
-                            std::path::Path::new("/scoped-metadata/first/child"),
+                            std::path::Path::new(changed_module),
                             std::path::Path::new("/scoped-metadata/first/discarded-child"),
                             Default::default(),
                         )
@@ -12691,7 +24220,7 @@ mod tests {
                         .expect("retire replacement");
                         fs.rename(
                             std::path::Path::new("/scoped-metadata/first/old-child"),
-                            std::path::Path::new("/scoped-metadata/first/child"),
+                            std::path::Path::new(changed_module),
                             Default::default(),
                         )
                         .await
@@ -12781,6 +24310,59 @@ mod tests {
                     .any(|row| row.label.contains("verify")),
                 "current provider tasks reach the shared tree"
             );
+        });
+        let row_identity = |panel: &DependenciesPanel| {
+            panel
+                .host
+                .visible_rows()
+                .iter()
+                .map(|row| {
+                    (
+                        row.id.clone(),
+                        row.label.clone(),
+                        row.accessibility_label.clone(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let first_rows = panel.read_with(cx, |panel, _| row_identity(panel));
+        assert_eq!(
+            first_rows
+                .iter()
+                .map(|(id, _, _)| id)
+                .collect::<HashSet<_>>()
+                .len(),
+            first_rows.len(),
+            "shared tree identities remain distinct"
+        );
+        if composite {
+            assert!(
+                first_rows
+                    .iter()
+                    .any(|(_, label, accessibility)| label == "first/included"
+                        && accessibility
+                            .contains("Gradle project path :; containing build first/included")),
+                "included participant reaches the shared accessible tree"
+            );
+            assert!(
+                first_rows
+                    .iter()
+                    .any(|(_, label, accessibility)| label == "first"
+                        && accessibility
+                            .ends_with("Gradle project path :; containing build first")),
+                "connection root remains distinct"
+            );
+        }
+        panel.update(cx, |panel, cx| {
+            panel.rebuild(cx);
+            panel.host.expand_all();
+        });
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(
+                row_identity(panel),
+                first_rows,
+                "same snapshot preserves shared tree identity and accessibility metadata"
+            )
         });
         assert_eq!(
             models.lock().expect("models").len(),
@@ -13502,6 +25084,8 @@ mod tests {
             "java.project.getAll",
             "java.project.getSettings",
             "groovy.maven.importedProjects",
+            "groovy.maven.defaultImportRoots.v2",
+            "groovy.java.importPlainProjects",
             "groovy.gradle.importedProjects",
         ];
         if case != ScopedGradleCase::MissingCapability {
@@ -13583,6 +25167,13 @@ mod tests {
                                     futures::future::pending::<()>().await;
                                 }
                                 match params.command.as_str() {
+                                    "groovy.maven.defaultImportRoots.v2" => Ok(Some(serde_json::json!({
+                                        "version":2,"rootUri":"file:///scoped-gradle/","rootPomUris":[],"retainedPomUris":[],
+                                        "cachedOnly":true,"readOnly":true,"partial":false,"fullSynchronizationKnown":false,"importEnabled":false
+                                    }))),
+                                    "groovy.java.importPlainProjects" => Ok(Some(serde_json::json!({
+                                        "version":1,"rootUri":"file:///scoped-gradle/","importedProjectUris":[]
+                                    }))),
                                     "groovy.gradle.importedBuildRoots" => {
                                         let input=params.arguments.first().expect("cached read");
                                         assert_eq!(input.as_object().expect("request").len(), 2);
@@ -15266,6 +26857,8 @@ mod tests {
             "java.project.getAll",
             "java.project.getSettings",
             "groovy.maven.importedProjects",
+            "groovy.maven.defaultImportRoots.v2",
+            "groovy.java.importPlainProjects",
             "groovy.gradle.importedProjects",
             "groovy.gradle.rootState",
             "groovy.gradle.applyRootState",
@@ -15353,6 +26946,13 @@ mod tests {
                                     };
                                     match params.command.as_str() {
                                         "java.project.getAll" => Ok(Some(serde_json::json!(active()))),
+                                        "groovy.maven.defaultImportRoots.v2" => Ok(Some(serde_json::json!({
+                                            "version":2,"rootUri":"file:///module-policy/","rootPomUris":[],"retainedPomUris":[],
+                                            "cachedOnly":true,"readOnly":true,"partial":false,"fullSynchronizationKnown":false,"importEnabled":false
+                                        }))),
+                                        "groovy.java.importPlainProjects" => Ok(Some(serde_json::json!({
+                                            "version":1,"rootUri":"file:///module-policy/","importedProjectUris":[]
+                                        }))),
                                         "java.project.getSettings" => Ok(Some(serde_json::json!({
                                             "org.eclipse.jdt.ls.core.sourcePaths": [],
                                             "org.eclipse.jdt.ls.core.classpathEntries": []
@@ -16925,8 +28525,27 @@ mod tests {
 
     #[gpui::test]
     async fn local_panel_uses_current_jdtls_data_and_shared_tree_status(cx: &mut TestAppContext) {
+        assert_local_panel_jdtls_data(cx, false).await;
+    }
+
+    #[gpui::test]
+    async fn maven_external_settings_follow_user_configuration(cx: &mut TestAppContext) {
+        assert_local_panel_jdtls_data(cx, true).await;
+    }
+
+    async fn assert_local_panel_jdtls_data(cx: &mut TestAppContext, check_external_settings: bool) {
+        let workspace_settings = r#"{"lsp":{"jdtls":{"settings":{
+            "java":{"configuration":{"maven":{
+                "userSettings":"/groovy-panel/maven/default-user.xml",
+                "globalSettings":"/groovy-panel/maven/global.xml"
+            }}},
+            "java.configuration.maven.userSettings":"/groovy-panel/maven/active-user.xml"
+        }}}}"#;
         cx.update(|cx| {
-            let settings = settings::SettingsStore::test(cx);
+            let mut settings = settings::SettingsStore::test(cx);
+            settings
+                .set_user_settings(workspace_settings, cx)
+                .expect("Maven settings fixture");
             cx.set_global(settings);
             trusted_worktrees::init(DbTrustedPaths::default(), cx);
             theme_settings::init(LoadThemes::JustBase, cx);
@@ -16937,6 +28556,11 @@ mod tests {
         fs.insert_tree(
             "/groovy-panel",
             serde_json::json!({
+                "maven": {
+                    "global.xml": "<settings/>",
+                    "default-user.xml": "<settings/>",
+                    "active-user.xml": "<settings/>"
+                },
                 "application": {
                     "pom.xml": "<project/>",
                     "Main.java": "class Main {}",
@@ -17158,6 +28782,10 @@ mod tests {
                                                     "profileDefinitions": [
                                                         {"id": "parity", "sourceGroupId": "evidence", "sourceArtifactId": "application", "sourceVersion": "1.0",
                                                             "sourcePomUri": "file:///groovy-panel/application/pom.xml", "inherited": false, "activeAtSource": false},
+                                                        {"id": "parent-profile", "sourceGroupId": "evidence", "sourceArtifactId": "parent", "sourceVersion": "1.0",
+                                                            "sourcePomUri": "file:///groovy-panel/pom.xml", "inherited": true, "activeAtSource": true},
+                                                        {"id": "cached-parent-profile", "sourceGroupId": "evidence", "sourceArtifactId": "cached-parent", "sourceVersion": "1.0",
+                                                            "inherited": true, "activeAtSource": false},
                                                         {"id": "private", "sourceGroupId": "evidence", "sourceArtifactId": "parent", "sourceVersion": "1.0",
                                                             "sourcePomUri": "file:///groovy-panel/application/.env/missing-parent/pom.xml", "inherited": true, "activeAtSource": false}
                                                     ],
@@ -17261,7 +28889,7 @@ mod tests {
                 assert_eq!(maven.reactor_position, Some(0));
                 assert_eq!(
                     maven.profile_definitions.len(),
-                    1,
+                    3,
                     "private profile origin omitted"
                 );
                 assert!(
@@ -17352,6 +28980,7 @@ mod tests {
         );
         for position in [
             DockPosition::Bottom,
+            DockPosition::Top,
             DockPosition::Left,
             DockPosition::Right,
         ] {
@@ -17361,12 +28990,7 @@ mod tests {
             });
             cx.run_until_parked();
             workspace.update_in(cx, |workspace, window, cx| {
-                let dock = match position {
-                    DockPosition::Left => workspace.left_dock(),
-                    DockPosition::Bottom => workspace.bottom_dock(),
-                    DockPosition::Right => workspace.right_dock(),
-                }
-                .read(cx);
+                let dock = workspace.dock_at_position(position).read(cx);
                 assert!(dock.is_open());
                 assert!(dock.panel_for_id(panel.entity_id()).is_some());
                 assert!(panel.read(cx).focus_handle.is_focused(window));
@@ -17396,8 +29020,8 @@ mod tests {
                     .expect("tool-specific manifest navigation");
                 match view {
                     BuildToolView::Gradle => {
-                        assert!(labels.contains(&"Gradle tasks"));
-                        assert!(labels.contains(&"Configurations"));
+                        assert!(labels.contains(&"Tasks"));
+                        assert!(labels.contains(&"Dependencies"));
                         assert!(labels.contains(&"runtimeClasspath"));
                         assert_eq!(
                             labels
@@ -17426,9 +29050,29 @@ mod tests {
                         ] {
                             assert!(labels.contains(&label), "Maven row {label}");
                         }
-                        assert!(!labels.contains(&"Gradle tasks"));
+                        assert!(!labels.contains(&"Tasks"));
                         assert!(!labels.contains(&"private"));
                         assert_eq!(navigation.path.path.as_unix_str(), "application/pom.xml");
+                        let rows = panel.host.visible_rows();
+                        let cached = rows
+                            .iter()
+                            .find(|row| row.label == "cached-parent-profile")
+                            .expect("cached declaration");
+                        assert!(!panel.navigation.contains_key(&cached.id));
+                        let local = rows
+                            .iter()
+                            .find(|row| row.label == "parity" && row.id.0.contains(":profile:"))
+                            .expect("local definition");
+                        assert_eq!(
+                            panel
+                                .navigation
+                                .get(&local.id)
+                                .expect("local definition POM")
+                                .path
+                                .path
+                                .as_unix_str(),
+                            "application/pom.xml"
+                        );
                         assert!(
                             panel
                                 .host
@@ -17442,6 +29086,314 @@ mod tests {
                     BuildToolView::Dependencies => unreachable!("build view fixture"),
                 }
             });
+            if view == BuildToolView::Maven {
+                let reads_before_navigation = project_queries.load(Ordering::SeqCst);
+                panel.update(cx, |panel, cx| {
+                    let parent = panel
+                        .host
+                        .visible_rows()
+                        .iter()
+                        .find(|row| row.label == "parent-profile")
+                        .expect("visible parent declaration");
+                    assert!(parent.accessibility_label.contains("opens profile POM"));
+                    let id = parent.id.clone();
+                    panel.host.select(id);
+                    panel.host.reveal_selection(ScrollStrategy::Center);
+                    cx.notify();
+                });
+                cx.simulate_keystrokes("enter");
+                cx.run_until_parked();
+                workspace.read_with(cx, |workspace, cx| {
+                    use project::ProjectItem as _;
+                    let active = workspace
+                        .active_item_as::<Editor>(cx)
+                        .expect("profile declaration opens the editor");
+                    let path = active
+                        .read(cx)
+                        .buffer()
+                        .read(cx)
+                        .as_singleton()
+                        .expect("POM buffer")
+                        .read(cx)
+                        .project_path(cx)
+                        .expect("parent POM");
+                    assert_eq!(path.worktree_id, worktree_id);
+                    assert_eq!(path.path.as_unix_str(), "pom.xml");
+                });
+                assert_eq!(
+                    project_queries.load(Ordering::SeqCst),
+                    reads_before_navigation
+                );
+                let invoke_settings_command = |cx: &mut gpui::VisualTestContext, label: &str| {
+                    workspace.update_in(cx, |workspace, window, cx| {
+                        workspace.focus_panel::<DependenciesPanel>(window, cx);
+                    });
+                    panel.update(cx, |panel, cx| {
+                        let module = panel.host.visible_rows().first().expect("Maven module");
+                        panel.host.select(module.id.clone());
+                        panel.host.reveal_selection(ScrollStrategy::Center);
+                        cx.notify();
+                    });
+                    cx.simulate_keystrokes("shift-f10");
+                    let entry = panel.read_with(cx, |panel, cx| {
+                        let (menu, _, _) = panel
+                            .graph_context_menu
+                            .as_ref()
+                            .expect("Maven project menu");
+                        menu.read(cx)
+                            .accessibility_contracts()
+                            .iter()
+                            .filter(|entry| !entry.disabled)
+                            .position(|entry| entry.label == label)
+                            .expect("configured settings command")
+                    });
+                    cx.update(|window, cx| {
+                        window.draw(cx).clear(cx);
+                        let actions = std::iter::once("menu::SelectFirst")
+                            .chain(std::iter::repeat_n("menu::SelectNext", entry))
+                            .chain(std::iter::once("menu::Confirm"));
+                        for action in actions {
+                            let action = cx.build_action(action, None).expect("menu action");
+                            window.dispatch_action(action, cx);
+                        }
+                    });
+                    cx.run_until_parked();
+                };
+                for (label, expected) in [
+                    ("Open Maven global settings", "maven/global.xml"),
+                    ("Open Maven user settings", "maven/active-user.xml"),
+                ] {
+                    invoke_settings_command(cx, label);
+                    workspace.read_with(cx, |workspace, cx| {
+                        let path = workspace
+                            .active_item(cx)
+                            .and_then(|item| item.project_path(cx))
+                            .expect("configured settings open in the editor");
+                        assert_eq!(path.worktree_id, worktree_id);
+                        assert_eq!(path.path.as_unix_str(), expected);
+                    });
+                }
+                let global = panel.read_with(cx, |panel, cx| {
+                    panel
+                        .selected_maven_settings_file(MavenSettingsFile::Global, cx)
+                        .expect("captured global settings target")
+                });
+                project::Fs::remove_file(
+                    fs.as_ref(),
+                    std::path::Path::new("/groovy-panel/maven/global.xml"),
+                    Default::default(),
+                )
+                .await
+                .expect("remove the synthetic settings file");
+                cx.run_until_parked();
+                panel.update_in(cx, |panel, window, cx| {
+                    assert!(matches!(
+                        panel
+                            .selected_maven_settings_file(MavenSettingsFile::Global, cx)
+                            .map(|target| target.destination),
+                        Some(MavenSettingsDestination::Worktree {
+                            operation: MavenSettingsOperation::Create { .. },
+                            ..
+                        })
+                    ));
+                    panel.open_maven_settings_file(MavenSettingsFile::Global, &global, window, cx);
+                });
+                cx.run_until_parked();
+                workspace.read_with(cx, |workspace, cx| {
+                    let path = workspace
+                        .active_item(cx)
+                        .and_then(|item| item.project_path(cx))
+                        .expect("previous editor remains open");
+                    assert_eq!(path.path.as_unix_str(), "maven/active-user.xml");
+                });
+                let absent = panel.read_with(cx, |panel, cx| {
+                    panel
+                        .selected_maven_settings_file(MavenSettingsFile::Global, cx)
+                        .expect("captured creation target")
+                });
+                let created_path = std::path::Path::new("/groovy-panel/maven/global.xml");
+                let occupied_contents = b"<settings><!-- created by another writer --></settings>";
+                fs.pause_events();
+                fs.insert_file(created_path, occupied_contents.to_vec())
+                    .await;
+                invoke_settings_command(cx, "Create Maven global settings");
+                assert!(
+                    cx.pending_prompt()
+                        .is_some_and(|(title, _)| title == "Could not create Maven settings")
+                );
+                assert_eq!(
+                    project::Fs::load_bytes(fs.as_ref(), created_path)
+                        .await
+                        .expect("settings created by another writer"),
+                    occupied_contents
+                );
+                cx.simulate_prompt_answer("OK");
+                project::Fs::remove_file(fs.as_ref(), created_path, Default::default())
+                    .await
+                    .expect("restore missing settings fixture");
+                fs.unpause_events_and_flush();
+                cx.run_until_parked();
+                invoke_settings_command(cx, "Create Maven global settings");
+                assert_eq!(
+                    project::Fs::load_bytes(fs.as_ref(), created_path)
+                        .await
+                        .expect("created Maven settings"),
+                    b"<settings xmlns=\"http://maven.apache.org/SETTINGS/1.2.0\">\n</settings>\n"
+                );
+                workspace.read_with(cx, |workspace, cx| {
+                    let path = workspace
+                        .active_item(cx)
+                        .and_then(|item| item.project_path(cx))
+                        .expect("created settings open in the editor");
+                    assert_eq!(path.worktree_id, worktree_id);
+                    assert_eq!(path.path.as_unix_str(), "maven/global.xml");
+                });
+                let preserved_contents = b"<settings><!-- saved user content --></settings>";
+                fs.insert_file(created_path, preserved_contents.to_vec())
+                    .await;
+                cx.run_until_parked();
+                panel.update_in(cx, |panel, window, cx| {
+                    panel.activate_maven_settings_file(
+                        MavenSettingsFile::Global,
+                        absent,
+                        window,
+                        cx,
+                    );
+                });
+                cx.run_until_parked();
+                assert_eq!(
+                    project::Fs::load_bytes(fs.as_ref(), created_path)
+                        .await
+                        .expect("existing Maven settings"),
+                    preserved_contents
+                );
+                assert_eq!(
+                    project_queries.load(Ordering::SeqCst),
+                    reads_before_navigation
+                );
+
+                if check_external_settings {
+                    let existing_settings = b"<settings><!-- host-owned settings --></settings>";
+                    fs.insert_tree(
+                        "/groovy-host-maven",
+                        serde_json::json!({
+                            "global.xml": std::str::from_utf8(existing_settings).expect("fixture XML")
+                        }),
+                    )
+                    .await;
+                    cx.update(|_, cx| {
+                        cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+                            store.set_user_settings(r#"{"lsp":{"jdtls":{"settings":{
+                                "java.configuration.maven.userSettings":"/groovy-host-maven/user.xml",
+                                "java.configuration.maven.globalSettings":"/groovy-host-maven/global.xml"
+                            }}}}"#, cx)
+                        }).expect("configure host Maven settings");
+                    });
+                    panel.update(cx, |panel, cx| panel.refresh(cx));
+                    cx.executor()
+                        .advance_clock(std::time::Duration::from_millis(300));
+                    cx.run_until_parked();
+                    let external_reads = project_queries.load(Ordering::SeqCst);
+                    for (label, external_path, expected) in [
+                        (
+                            "Open or Create Maven user settings",
+                            "/groovy-host-maven/user.xml",
+                            MAVEN_SETTINGS_TEMPLATE,
+                        ),
+                        (
+                            "Open or Create Maven global settings",
+                            "/groovy-host-maven/global.xml",
+                            existing_settings.as_slice(),
+                        ),
+                    ] {
+                        invoke_settings_command(cx, label);
+                        let external_path = std::path::Path::new(external_path);
+                        assert_eq!(
+                            project::Fs::load_bytes(fs.as_ref(), external_path)
+                                .await
+                                .expect("host Maven settings"),
+                            expected
+                        );
+                        project.read_with(cx, |project, cx| {
+                            assert!(project.find_worktree(external_path, cx).is_none());
+                        });
+                        assert!(
+                            cx.update(|_, cx| {
+                                cx.windows()
+                                    .iter()
+                                    .filter_map(|window| {
+                                        window.downcast::<workspace::MultiWorkspace>()
+                                    })
+                                    .filter_map(|window| window.read(cx).ok())
+                                    .any(|multi| {
+                                        let workspace = multi.workspace().read(cx);
+                                        let project = workspace.project().read(cx);
+                                        workspace
+                                            .active_item(cx)
+                                            .and_then(|item| item.project_path(cx))
+                                            .and_then(|path| project.absolute_path(&path, cx))
+                                            .as_deref()
+                                            == Some(external_path)
+                                            && project.is_local()
+                                    })
+                            }),
+                            "the settings file opens in a separate local workspace"
+                        );
+                    }
+                    assert_eq!(project_queries.load(Ordering::SeqCst), external_reads);
+                    cx.update(|_, cx| {
+                        cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+                            store.set_local_settings(
+                                worktree_id,
+                                settings::LocalSettingsPath::InWorktree(RelPath::empty_arc()),
+                                settings::LocalSettingsKind::Settings,
+                                Some(r#"{"lsp":{"jdtls":{"settings":{
+                                    "java.configuration.maven.userSettings":"/groovy-host-maven/repository-only.xml"
+                                }}}}"#),
+                                cx,
+                            )
+                        }).expect("repository-only external override");
+                    });
+                    panel.update(cx, |panel, cx| panel.refresh(cx));
+                    cx.executor()
+                        .advance_clock(std::time::Duration::from_millis(300));
+                    cx.run_until_parked();
+                    panel.update(cx, |panel, cx| {
+                        panel.host.expand_all();
+                        let module = panel
+                            .host
+                            .visible_rows()
+                            .first()
+                            .expect("current Maven module");
+                        panel.host.select(module.id.clone());
+                        assert!(
+                            admitted_dependency_snapshot(panel.project.read(cx), worktree_id, cx)
+                                .is_some()
+                        );
+                        assert_eq!(
+                            MavenSettingsFile::User
+                                .configured_path(worktree_id, util::paths::PathStyle::Unix, cx)
+                                .expect("valid effective override"),
+                            Some("/groovy-host-maven/repository-only.xml")
+                        );
+                        assert!(
+                            panel
+                                .selected_maven_settings_file(MavenSettingsFile::User, cx)
+                                .is_none()
+                        );
+                    });
+                    assert!(
+                        project::Fs::metadata(
+                            fs.as_ref(),
+                            std::path::Path::new("/groovy-host-maven/repository-only.xml")
+                        )
+                        .await
+                        .expect("unapproved settings path")
+                        .is_none()
+                    );
+                    return;
+                }
+            }
             if view == BuildToolView::Gradle {
                 let configuration_id = panel.read_with(cx, |panel, _| {
                     let row = panel
@@ -17497,7 +29449,11 @@ mod tests {
                             tree["active_descendant_focus"].as_str(),
                             Some(identity.as_str())
                         );
-                        assert!(nodes.values().any(|node| node["aria"]["role"] == "Button" && node["aria"]["label"] == "Synchronize local Gradle metadata; executes trusted build configuration scripts"));
+                        assert!(
+                            !nodes
+                                .values()
+                                .any(|node| node["aria"]["label"] == "Synchronize Gradle metadata")
+                        );
                         let focus = tree["gpui_focus"].as_str().expect("panel keyboard focus");
                         assert_eq!(nodes[focus]["aria"]["label"], "Gradle panel");
                         if let Some(previous) = &previous_configuration_node {
@@ -17568,7 +29524,7 @@ mod tests {
                             .host
                             .visible_rows()
                             .iter()
-                            .find(|row| row.label == "Configurations")
+                            .find(|row| row.label == "Dependencies")
                             .expect("configuration coverage");
                         match mode {
                             0 => assert!(
@@ -17896,6 +29852,165 @@ mod tests {
                 });
             }
         }
+        let queries_before_zoom = project_queries.load(Ordering::SeqCst);
+        let dock = workspace.read_with(cx, |workspace, _| workspace.right_dock().clone());
+        dock.update_in(cx, |dock, window, cx| {
+            dock.resize_active_panel(Some(px(324.)), None, window, cx);
+        });
+        let dock_size = dock.read_with(cx, |dock, _| dock.active_panel_size());
+        assert_eq!(dock_size.expect("active dock size").size, Some(px(324.)));
+        let activate_dock_control = invoke_panel_menu_command;
+        for (label, maximized) in [("Maximize panel", true), ("Restore panel size", false)] {
+            activate_dock_control(cx, label);
+            workspace.read_with(cx, |workspace, _| {
+                assert_eq!(
+                    workspace.zoomed_item(),
+                    maximized.then(|| panel.to_any().downgrade()).as_ref()
+                );
+            });
+            panel.read_with(cx, |panel, _| {
+                assert_eq!(panel.zoomed, maximized);
+                assert_eq!(panel.view, BuildToolView::Gradle);
+                assert_eq!(panel.host.selected(), Some(&member_id));
+            });
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                assert!(panel.read(cx).focus_handle.contains_focused(window, cx));
+            });
+        }
+        assert_eq!(
+            dock.read_with(cx, |dock, _| dock.active_panel_size()),
+            dock_size
+        );
+        assert_eq!(
+            project_queries.load(Ordering::SeqCst),
+            queries_before_zoom,
+            "changing dock size does not query the provider"
+        );
+        let focus_editor = |cx: &mut gpui::VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.active_pane().focus_handle(cx).focus(window, cx);
+            });
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.run_until_parked();
+        };
+        let focus_groovy = |cx: &mut gpui::VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.focus_panel::<DependenciesPanel>(window, cx);
+            });
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.run_until_parked();
+        };
+
+        focus_editor(cx);
+        assert!(dock.read_with(cx, |dock, _| dock.is_open()));
+        focus_groovy(cx);
+        activate_dock_control(cx, "Unpin panel");
+        assert_eq!(
+            panel.read_with(cx, |panel, _| panel.preferences.dock_mode),
+            DockMode::Unpinned
+        );
+        focus_groovy(cx);
+        assert!(dock.read_with(cx, |dock, _| dock.is_open()));
+
+        struct DockModeTestModal(FocusHandle);
+
+        impl Focusable for DockModeTestModal {
+            fn focus_handle(&self, _: &App) -> FocusHandle {
+                self.0.clone()
+            }
+        }
+
+        impl Render for DockModeTestModal {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().track_focus(&self.0)
+            }
+        }
+
+        impl EventEmitter<gpui::DismissEvent> for DockModeTestModal {}
+        impl workspace::ModalView for DockModeTestModal {}
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_modal(window, cx, |_, cx| DockModeTestModal(cx.focus_handle()));
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(dock.read_with(cx, |dock, _| dock.is_open()));
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(workspace.hide_modal(window, cx));
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        focus_editor(cx);
+        assert!(!dock.read_with(cx, |dock, _| dock.is_open()));
+        focus_groovy(cx);
+        assert!(dock.read_with(cx, |dock, _| dock.is_open()));
+        assert_eq!(
+            dock.read_with(cx, |dock, _| dock.active_panel_size()),
+            dock_size
+        );
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.host.selected(), Some(&member_id));
+        });
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            let captured = workspace.capture_dock_state(window, cx);
+            assert!(captured.right.visible);
+            workspace.set_dock_structure(captured, window, cx);
+        });
+        assert!(!dock.read_with(cx, |dock, _| dock.is_open()));
+        focus_groovy(cx);
+        let docked_editor = cx
+            .debug_bounds("editor-region")
+            .expect("docked editor bounds");
+        activate_dock_control(cx, "Undock panel");
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let overlay_editor = cx
+            .debug_bounds("editor-region")
+            .expect("overlay editor bounds");
+        let right_overlay = cx.debug_bounds("right-dock").expect("right overlay bounds");
+        assert!(overlay_editor.size.width > docked_editor.size.width);
+        assert_eq!(right_overlay.size.width, px(324.));
+        assert_eq!(right_overlay.right(), overlay_editor.right());
+        for (position, selector) in [
+            (DockPosition::Left, "left-dock"),
+            (DockPosition::Right, "right-dock"),
+        ] {
+            panel.update_in(cx, |panel, window, cx| {
+                panel.set_position(position, window, cx)
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            assert_eq!(cx.debug_bounds("editor-region"), Some(overlay_editor));
+            let overlay = cx
+                .debug_bounds(selector)
+                .expect("overlay at the moved edge");
+            assert_eq!(overlay.size.width, px(324.));
+            if position == DockPosition::Left {
+                assert_eq!(overlay.left(), overlay_editor.left());
+            } else {
+                assert_eq!(overlay.right(), overlay_editor.right());
+            }
+        }
+        focus_editor(cx);
+        assert!(!dock.read_with(cx, |dock, _| dock.is_open()));
+        assert_eq!(cx.debug_bounds("editor-region"), Some(overlay_editor));
+        focus_groovy(cx);
+        assert_eq!(cx.debug_bounds("editor-region"), Some(overlay_editor));
+        assert_eq!(cx.debug_bounds("right-dock"), Some(right_overlay));
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.host.selected(), Some(&member_id))
+        });
+        activate_dock_control(cx, "Dock panel");
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(cx.debug_bounds("editor-region"), Some(docked_editor));
+        assert_eq!(
+            panel.read_with(cx, |panel, _| panel.preferences.dock_mode),
+            DockMode::Unpinned
+        );
+        activate_dock_control(cx, "Pin panel");
+        focus_editor(cx);
+        assert!(dock.read_with(cx, |dock, _| dock.is_open()));
+        focus_groovy(cx);
+        panel.update_in(cx, |panel, window, cx| panel.focus_handle.focus(window, cx));
         panel.update_in(cx, |panel, window, cx| {
             panel.set_view(BuildToolView::Dependencies, window, cx)
         });
@@ -17953,6 +30068,209 @@ mod tests {
                 });
             }
         }
+        dock.update_in(cx, |dock, window, cx| {
+            dock.resize_active_panel(Some(px(274.)), None, window, cx);
+        });
+        for view in [
+            BuildToolView::Dependencies,
+            BuildToolView::Gradle,
+            BuildToolView::Maven,
+        ] {
+            panel.update_in(cx, |panel, window, cx| panel.set_view(view, window, cx));
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            let selector = cx
+                .debug_bounds("groovy-build-tool-views")
+                .expect("view selector");
+            let toolbar = cx
+                .debug_bounds("groovy-dependencies-toolbar")
+                .expect("toolbar");
+            let tree = cx.debug_bounds("language-tool-tree").expect("project tree");
+            assert!((px(268.)..=px(274.)).contains(&selector.size.width));
+            assert_eq!(selector.bottom(), toolbar.top());
+            assert!(tree.top() - toolbar.bottom() <= px(28.));
+            assert!(tree.size.height > px(200.));
+            if view == BuildToolView::Dependencies {
+                let status = cx
+                    .debug_bounds("groovy-dependency-tree-status")
+                    .expect("partial status line");
+                assert_eq!(status.top(), toolbar.bottom());
+                assert_eq!(status.bottom(), tree.top());
+            }
+        }
+        dock.update_in(cx, |dock, window, cx| {
+            dock.resize_active_panel(Some(px(324.)), None, window, cx);
+        });
+        dock.update_in(cx, |dock, window, cx| {
+            dock.resize_active_panel(Some(px(180.)), None, window, cx);
+        });
+        panel.update_in(cx, |panel, window, cx| {
+            panel.set_view(BuildToolView::Dependencies, window, cx)
+        });
+        for _ in 0..3 {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.run_until_parked();
+        }
+        let compact_header = cx
+            .debug_bounds("groovy-build-tool-views")
+            .expect("compact header");
+        assert!((px(174.)..=px(180.)).contains(&compact_header.size.width));
+        cx.update(|window, _| {
+            let tree: serde_json::Value = serde_json::from_str(
+                &window
+                    .debug_a11y_tree_json()
+                    .expect("compact header accessibility"),
+            )
+            .expect("accessibility JSON");
+            let nodes = tree["nodes"].as_object().expect("nodes");
+            assert!(
+                nodes.values().any(|node| {
+                    node["aria"]["label"] == "Build tool view"
+                        && node["aria"]["role"] == "ComboBox"
+                        && node["aria"]["value"] == "Dependencies"
+                }),
+                "an 180-pixel dock needs a compact view selector with its current value"
+            );
+        });
+        let queries_before_compact_controls = project_queries.load(Ordering::SeqCst);
+        let control_tree = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                serde_json::from_str::<serde_json::Value>(
+                    &window
+                        .debug_a11y_tree_json()
+                        .expect("build controls accessibility"),
+                )
+                .expect("accessibility JSON")
+            })
+        };
+        cx.update(|_, cx| {
+            let menu_context = std::rc::Rc::new(
+                gpui::KeyBindingContextPredicate::parse("menu").expect("menu key context"),
+            );
+            for (key, action) in [("escape", "menu::Cancel"), ("enter", "menu::Confirm")] {
+                let action = cx.build_action(action, None).expect("standard menu action");
+                cx.bind_keys([gpui::KeyBinding::load(
+                    key,
+                    action,
+                    Some(menu_context.clone()),
+                    false,
+                    None,
+                    &gpui::DummyKeyboardMapper,
+                )
+                .expect("standard menu key binding")]);
+            }
+        });
+        focus_tree_control(cx, "Build tool view");
+        press_tree_key(cx, "enter");
+        settle_tool_menu(cx);
+        select_open_menu_item(cx, "Gradle view");
+        press_tree_key(cx, "escape");
+        settle_tool_menu(cx);
+        let tree = control_tree(cx);
+        let focus = tree["gpui_focus"]
+            .as_str()
+            .expect("focus after dismissing view menu");
+        assert_eq!(tree["nodes"][focus]["aria"]["label"], "Build tool view");
+
+        focus_tree_control(cx, "Search dependency tree");
+        press_tree_key(cx, "enter");
+        cx.simulate_input("application");
+        cx.run_until_parked();
+        for view in [
+            BuildToolView::Gradle,
+            BuildToolView::Maven,
+            BuildToolView::Dependencies,
+        ] {
+            focus_tree_control(cx, "Build tool view");
+            press_tree_key(cx, "enter");
+            settle_tool_menu(cx);
+            select_open_menu_item(cx, &format!("{} view", view.label()));
+            press_tree_key(cx, "enter");
+            panel.read_with(cx, |panel, _| assert_eq!(panel.view, view));
+            let tree = control_tree(cx);
+            let nodes = tree["nodes"].as_object().expect("nodes");
+            assert!(nodes.values().any(|node| {
+                node["aria"]["label"] == "Build tool view" && node["aria"]["value"] == view.label()
+            }));
+            assert!(nodes.values().any(|node| {
+                node["aria"]["label"] == "Search admitted dependency graph facts"
+                    && node["aria"]["value"] == "application"
+            }));
+        }
+
+        let narrow_width = cx.update(|window, _| window.rem_size() * 8.);
+        dock.update_in(cx, |dock, window, cx| {
+            dock.resize_active_panel(Some(narrow_width), None, window, cx);
+        });
+        for _ in 0..3 {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.run_until_parked();
+        }
+        let tree = control_tree(cx);
+        let nodes = tree["nodes"].as_object().expect("nodes");
+        for label in [
+            "Build tool view",
+            "Build tools panel menu",
+            "Refresh Dependencies",
+            "Tree expansion",
+            "Search dependency tree",
+        ] {
+            assert!(
+                nodes.values().any(|node| node["aria"]["label"] == label),
+                "narrow panel keeps {label} reachable"
+            );
+        }
+        assert!(nodes.values().any(|node| {
+            node["aria"]["label"] == "Search admitted dependency graph facts"
+                && node["aria"]["value"] == "application"
+        }));
+        focus_tree_control(cx, "Clear dependency graph fact search");
+        press_tree_key(cx, "enter");
+        focus_tree_control(cx, "Search dependency tree");
+        press_tree_key(cx, "enter");
+        panel.update(cx, |panel, cx| panel.set_all_tree_rows_expanded(false, cx));
+        for (label, expanded) in [("Expand All", true), ("Collapse All", false)] {
+            focus_tree_control(cx, "Tree expansion");
+            press_tree_key(cx, "enter");
+            settle_tool_menu(cx);
+            select_open_menu_item(cx, label);
+            press_tree_key(cx, "enter");
+            panel.read_with(cx, |panel, _| {
+                assert_eq!(panel.host.can_collapse_all(), expanded)
+            });
+        }
+        let header = cx
+            .debug_bounds("groovy-build-tool-views")
+            .expect("narrow header");
+        let menu_trigger = cx
+            .debug_bounds("groovy-panel-menu-trigger")
+            .expect("panel menu trigger");
+        assert!(header.left() <= menu_trigger.left() && menu_trigger.right() <= header.right());
+        cx.simulate_click(menu_trigger.center(), Default::default());
+        settle_tool_menu(cx);
+        select_open_menu_item(cx, "Float");
+        press_tree_key(cx, "escape");
+        let toolbar = cx
+            .debug_bounds("groovy-dependencies-toolbar")
+            .expect("narrow toolbar");
+        let tree = cx
+            .debug_bounds("language-tool-tree")
+            .expect("narrow project tree");
+        assert!(tree.top() - toolbar.bottom() <= px(28.));
+        assert_eq!(
+            project_queries.load(Ordering::SeqCst),
+            queries_before_compact_controls
+        );
+
+        dock.update_in(cx, |dock, window, cx| {
+            dock.resize_active_panel(Some(px(324.)), None, window, cx);
+        });
+        panel.update_in(cx, |panel, window, cx| {
+            panel.set_view(BuildToolView::Maven, window, cx)
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+
         let queries_before_options = project_queries.load(Ordering::SeqCst);
         let navigation_before_options = panel.read_with(cx, |panel, _| {
             panel.navigation.keys().cloned().collect::<HashSet<_>>()
@@ -17968,7 +30286,6 @@ mod tests {
             );
         });
         panel.update(cx, |panel, cx| {
-            panel.show_options = true;
             panel.toggle_option(BuildViewOption::ShowBasicMavenPhases, cx);
             panel.toggle_option(BuildViewOption::GroupModules, cx);
             panel.host.expand_all();
@@ -17978,42 +30295,31 @@ mod tests {
             panel.cycle_graph_fact_filter(cx);
             panel.cycle_maven_graph_scope(cx);
         });
-        for _ in 0..2 {
-            cx.update(|window, cx| {
-                window.draw(cx).clear(cx);
-                let tree: serde_json::Value =
-                    serde_json::from_str(&window.debug_a11y_tree_json().expect("options tree"))
-                        .expect("valid options JSON");
-                let nodes = tree["nodes"].as_object().expect("options nodes");
-                for label in [
-                    "Maven view options",
-                    "Group Modules",
-                    "Show Basic Phases Only",
-                    "Always Show ArtifactId",
-                    "Show Version",
-                    "Show Toolbar",
-                    "Maven view",
-                    "Gradle view",
-                ] {
-                    assert!(
-                        nodes.values().any(|node| node["aria"]["label"] == label
-                            && node["aria"]["role"] == "Button"),
-                        "named option {label}"
-                    );
-                }
-                assert!(
-                    !nodes
-                        .values()
-                        .any(|node| node["aria"]["label"] == "Refresh Dependencies")
-                );
-                assert!(
-                    nodes
-                        .values()
-                        .any(|node| node["aria"]["label"] == "Show Toolbar"
-                            && node["aria"]["toggled"] == "False")
-                );
-            });
-        }
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let tree: serde_json::Value = serde_json::from_str(
+                &window
+                    .debug_a11y_tree_json()
+                    .expect("toolbar accessibility"),
+            )
+            .expect("accessibility JSON");
+            let nodes = tree["nodes"].as_object().expect("nodes");
+            for label in [
+                "Maven view",
+                "Gradle view",
+                "Refresh Dependencies",
+                "Build tools panel menu",
+                "Search dependency tree",
+            ] {
+                assert!(nodes.values().any(|node| node["aria"]["label"] == label));
+            }
+            assert!(
+                !nodes
+                    .values()
+                    .any(|node| node["aria"]["label"] == "Expand All"
+                        || node["aria"]["label"] == "Show Toolbar")
+            );
+        });
         panel.read_with(cx, |panel, _| {
             assert_eq!(
                 panel.navigation.keys().cloned().collect::<HashSet<_>>(),
@@ -18069,10 +30375,172 @@ mod tests {
         panel.update_in(cx, |panel, window, _| {
             assert!(panel.focus_handle.is_focused(window));
         });
+        for maximized in [true, false] {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.dispatch_action(workspace::ToggleZoom);
+            cx.run_until_parked();
+            workspace.read_with(cx, |workspace, _| {
+                assert_eq!(
+                    workspace.zoomed_item(),
+                    maximized.then(|| panel.to_any().downgrade()).as_ref()
+                );
+            });
+            panel.read_with(cx, |panel, _| {
+                assert_eq!(panel.zoomed, maximized);
+                assert_eq!(panel.view, BuildToolView::Maven);
+                assert_eq!(panel.position, DockPosition::Bottom);
+            });
+        }
         assert_eq!(
             project_queries.load(Ordering::SeqCst),
             queries_before_options
         );
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let docked_editor = cx
+            .debug_bounds("editor-region")
+            .expect("editor above bottom dock");
+        activate_dock_control(cx, "Undock panel");
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let overlay_editor = cx
+            .debug_bounds("editor-region")
+            .expect("editor behind bottom overlay");
+        let bottom_overlay = cx
+            .debug_bounds("bottom-dock")
+            .expect("bottom overlay bounds");
+        assert!(overlay_editor.size.height > docked_editor.size.height);
+        assert_eq!(bottom_overlay.bottom(), overlay_editor.bottom());
+        assert_eq!(bottom_overlay.size.width, overlay_editor.size.width);
+        activate_dock_control(cx, "Pin panel");
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(cx.debug_bounds("editor-region"), Some(docked_editor));
+
+        panel.update_in(cx, |panel, window, cx| {
+            panel.set_position(DockPosition::Top, window, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let initial_top_size = cx.debug_bounds("top-dock").expect("top dock bounds").size;
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.resize_pane(gpui::Axis::Vertical, px(24.), window, cx);
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let top_docked_editor = cx
+            .debug_bounds("editor-region")
+            .expect("editor below top dock");
+        let top_dock = cx.debug_bounds("top-dock").expect("top dock bounds");
+        assert_eq!(top_dock.size.height, initial_top_size.height + px(24.));
+        assert_eq!(top_dock.bottom(), top_docked_editor.top());
+        assert_eq!(top_dock.size.width, top_docked_editor.size.width);
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert_eq!(
+                workspace.focused_dock_position(window, cx),
+                Some(DockPosition::Top)
+            );
+            let captured = workspace.capture_dock_state(window, cx);
+            assert!(captured.top.visible);
+            assert_eq!(
+                captured.top.active_panel.as_deref(),
+                Some(DependenciesPanel::persistent_name())
+            );
+            assert!(!captured.bottom.visible);
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        activate_dock_control(cx, "Undock panel");
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(cx.debug_bounds("editor-region"), Some(overlay_editor));
+        let top_overlay = cx.debug_bounds("top-dock").expect("top overlay bounds");
+        assert_eq!(top_overlay.top(), overlay_editor.top());
+        assert_eq!(top_overlay.size, top_dock.size);
+        activate_dock_control(cx, "Pin panel");
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(cx.debug_bounds("editor-region"), Some(top_docked_editor));
+
+        let workspace_windows = cx.read(|cx| cx.windows());
+        let owner_window = cx.update(|window, _| window.window_handle());
+        let retained_selection = panel.update(cx, |panel, cx| {
+            let selection = panel
+                .host
+                .visible_rows()
+                .iter()
+                .find(|row| row.label == "pre-integration-test")
+                .expect("visible Maven phase")
+                .id
+                .clone();
+            panel.host.select(selection.clone());
+            cx.notify();
+            selection
+        });
+        for (mode, label) in [
+            (DockMode::Window, "Open in Window"),
+            (DockMode::Floating, "Float"),
+        ] {
+            activate_dock_control(cx, label);
+            let detached_window = cx
+                .read(|cx| cx.windows())
+                .into_iter()
+                .find(|window| !workspace_windows.contains(window))
+                .expect("separate Groovy window");
+            assert_eq!(
+                cx.read(|cx| cx.windows()).len(),
+                workspace_windows.len() + 1
+            );
+            assert!(
+                !workspace.read_with(cx, |workspace, cx| workspace.top_dock().read(cx).is_open())
+            );
+            panel.read_with(cx, |panel, _| {
+                assert_eq!(panel.preferences.dock_mode, mode);
+                assert_eq!(panel.host.selected(), Some(&retained_selection));
+                assert!(panel.active);
+            });
+            detached_window
+                .update(cx, |_, window, cx| {
+                    window.draw(cx).clear(cx);
+                    assert!(panel.read(cx).focus_handle.contains_focused(window, cx));
+                    window.dispatch_action(Box::new(workspace::CloseWindow), cx);
+                })
+                .expect("close the separate tool window");
+            cx.run_until_parked();
+            assert_eq!(cx.read(|cx| cx.windows()), workspace_windows);
+            assert!(!panel.read_with(cx, |panel, _| panel.active));
+
+            cx.dispatch_action(ToggleDependenciesPanel);
+            cx.run_until_parked();
+            let reopened_window = cx
+                .read(|cx| cx.windows())
+                .into_iter()
+                .find(|window| !workspace_windows.contains(window))
+                .expect("reopened Groovy window");
+            assert_ne!(reopened_window, detached_window);
+            let mut reopened = gpui::VisualTestContext::from_window(reopened_window, cx);
+            reopened.update(|window, cx| {
+                window.activate_a11y_for_test();
+                window.draw(cx).clear(cx);
+            });
+            panel.update_in(&mut reopened, |panel, window, cx| {
+                assert_eq!(window.window_handle(), reopened_window);
+                let routed_window = panel
+                    .with_workspace_window(window, cx, |_, window, _| window.window_handle())
+                    .expect("route detached panel actions to their workspace");
+                assert_eq!(routed_window, owner_window);
+            });
+            panel.update_in(cx, |panel, window, cx| {
+                let routed_window = panel
+                    .with_workspace_window(window, cx, |_, window, _| window.window_handle())
+                    .expect("keep actions already dispatched from the workspace in that window");
+                assert_eq!(routed_window, owner_window);
+            });
+            activate_dock_control(&mut reopened, "Return to Dock");
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            assert_eq!(cx.read(|cx| cx.windows()), workspace_windows);
+            assert_eq!(cx.debug_bounds("editor-region"), Some(top_docked_editor));
+            panel.read_with(cx, |panel, _| {
+                assert_eq!(panel.preferences.dock_mode, DockMode::Pinned);
+                assert_eq!(panel.host.selected(), Some(&retained_selection));
+                assert!(panel.active);
+            });
+        }
+
         let write = panel
             .update(cx, |panel, _| panel.preferences_write.take())
             .expect("ordered preferences write");
@@ -18092,7 +30560,7 @@ mod tests {
         .expect("restore workspace presentation");
         restored.read_with(cx, |panel, _| {
             assert_eq!(panel.preferences, expected_preferences);
-            assert_eq!(panel.position, DockPosition::Bottom);
+            assert_eq!(panel.position, DockPosition::Top);
             assert_eq!(panel.view, BuildToolView::Maven);
             assert!(!panel.active);
             assert!(
@@ -18222,7 +30690,6 @@ mod tests {
         );
         panel.update(cx, |panel, cx| {
             panel.toggle_option(BuildViewOption::ShowToolbar, cx);
-            panel.show_options = false;
         });
         panel.update_in(cx, |panel, window, cx| {
             panel.set_view(BuildToolView::Dependencies, window, cx);
@@ -18531,6 +30998,29 @@ mod tests {
             directory_reveals.read_with(cx, |reveals, _| reveals.len()),
             reveals_before_stale
         );
+        panel.update_in(cx, |panel, window, cx| {
+            panel.set_view(BuildToolView::Maven, window, cx);
+            panel.host.expand_all();
+            let parent = panel
+                .host
+                .visible_rows()
+                .iter()
+                .find(|row| row.label == "parent-profile")
+                .expect("stale profile remains readable");
+            assert!(!panel.navigation.contains_key(&parent.id));
+            let module = panel
+                .host
+                .visible_rows()
+                .first()
+                .expect("stale Maven module");
+            panel.host.select(module.id.clone());
+            assert!(
+                panel
+                    .selected_maven_settings_file(MavenSettingsFile::User, cx)
+                    .is_none()
+            );
+            panel.set_view(BuildToolView::Gradle, window, cx);
+        });
         fail_queries.store(true, Ordering::SeqCst);
         panel.update(cx, |panel, cx| panel.refresh(cx));
         cx.executor()

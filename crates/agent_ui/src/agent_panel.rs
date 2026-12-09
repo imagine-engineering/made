@@ -29,8 +29,8 @@ use zed_actions::{
         ResolveConflictsWithAgent, ReviewBranchDiff, SelectAgent,
     },
     assistant::{
-        FocusAgent, ManageSkills, OpenGlobalAgentsMdRules, OpenProjectAgentsMdRules, Toggle,
-        ToggleFocus,
+        FocusAgent, ManageRecipes, ManageSkills, OpenGlobalAgentsMdRules, OpenProjectAgentsMdRules,
+        Toggle, ToggleFocus,
     },
 };
 
@@ -38,8 +38,6 @@ use crate::ExpandMessageEditor;
 use crate::ManageProfiles;
 use crate::agent_connection_store::AgentConnectionStore;
 use crate::completion_provider::{AgentContextSelection, AgentContextSource};
-#[cfg(feature = "multiplayer-tools")]
-use crate::terminal_thread_metadata_store::InlineTerminalContext;
 use crate::terminal_thread_metadata_store::{
     TerminalThreadMetadata, TerminalThreadMetadataStore, compose_terminal_thread_title,
     terminal_title_without_prefix,
@@ -50,9 +48,10 @@ use crate::{
     NewNativeAgentThreadFromSummary,
 };
 use crate::{
-    AgentDiffPane, ConversationView, CopyThreadToClipboard, Follow, LoadThreadFromClipboard,
-    NewTerminalThread, NewThread, OpenActiveThreadAsMarkdown, OpenAgentDiff, ResetFastModeWarnings,
-    ResetTrialEndUpsell, ResetTrialUpsell, ShowAllSidebarThreadMetadata, ShowThreadMetadata,
+    AgentDiffPane, CheckSpecificationDrift, ConversationView, CopyThreadToClipboard, Follow,
+    LoadThreadFromClipboard, NewTerminalThread, NewThread, OpenActiveThreadAsMarkdown,
+    OpenAgentDiff, ResetFastModeWarnings, ResetTrialEndUpsell, ResetTrialUpsell,
+    ResumeSpecification, ReviewSpecification, ShowAllSidebarThreadMetadata, ShowThreadMetadata,
     ToggleNewThreadMenu, ToggleOptionsMenu,
     conversation_view::{
         AcpThreadViewEvent, RootThreadUpdated, ThreadView, reset_fast_mode_warnings,
@@ -385,7 +384,7 @@ fn new_thread_in_workspace(
     }
 }
 
-fn doctor_history_session_available(project: &Entity<Project>, session: &str, cx: &App) -> bool {
+fn native_project_session_available(project: &Entity<Project>, session: &str, cx: &App) -> bool {
     if session.is_empty() || session.len() > 4096 || session.chars().any(char::is_control) {
         return false;
     }
@@ -408,52 +407,6 @@ fn doctor_history_session_available(project: &Entity<Project>, session: &str, cx
 }
 
 pub fn init(cx: &mut App) {
-    cx.observe_new(|view: &mut diagnostics::doctor_view::DoctorView, _, cx| {
-        let subscription = cx.subscribe(
-            &cx.entity(),
-            |_view, _, request: &Rc<diagnostics::doctor::DoctorNativeRepairRequest>, cx| {
-                if !request.claim() {
-                    return;
-                }
-                let result = request
-                    .window
-                    .update(cx, |_, window, cx| {
-                        request
-                            .workspace
-                            .update(cx, |workspace, cx| {
-                                request.revalidate(cx)?;
-                                anyhow::ensure!(
-                                    workspace.project() == &request.project,
-                                    "Doctor repair workspace project changed"
-                                );
-                                let panel = workspace.panel::<AgentPanel>(cx).ok_or_else(|| {
-                                    anyhow!(
-                                        "Native agent panel is unavailable; no repair was launched"
-                                    )
-                                })?;
-                                Ok::<_, anyhow::Error>(panel.update(cx, |panel, cx| {
-                                    panel.doctor_native_repair(request.clone(), window, cx)
-                                }))
-                            })
-                            .and_then(|result| result)
-                    })
-                    .and_then(|result| result);
-                match result {
-                    Err(error) => request.complete(Err(error), cx),
-                    Ok(operation) => {
-                        let request = request.clone();
-                        cx.spawn(async move |_, cx| {
-                            let result = operation.await;
-                            cx.update(|cx| request.complete(result, cx));
-                        })
-                        .detach();
-                    }
-                }
-            },
-        );
-        view.retain_native_repair_subscription(subscription);
-    })
-    .detach();
     cx.observe_new(
         |workspace: &mut Workspace, _window, _cx: &mut Context<Workspace>| {
             workspace
@@ -462,6 +415,30 @@ pub fn init(cx: &mut App) {
                 })
                 .register_action(|workspace, _: &workspace::NewThread, window, cx| {
                     new_thread_in_workspace(workspace, window, cx);
+                })
+                .register_action(|workspace, _: &ResumeSpecification, window, cx| {
+                    AgentPanel::specification_workspace_action(
+                        workspace,
+                        SpecificationAction::Resume,
+                        window,
+                        cx,
+                    );
+                })
+                .register_action(|workspace, _: &ReviewSpecification, window, cx| {
+                    AgentPanel::specification_workspace_action(
+                        workspace,
+                        SpecificationAction::Review,
+                        window,
+                        cx,
+                    );
+                })
+                .register_action(|workspace, _: &CheckSpecificationDrift, window, cx| {
+                    AgentPanel::specification_workspace_action(
+                        workspace,
+                        SpecificationAction::Drift,
+                        window,
+                        cx,
+                    );
                 })
                 .register_action(|workspace, _: &NewTerminalThread, window, cx| {
                     if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
@@ -473,14 +450,6 @@ pub fn init(cx: &mut App) {
                                 cx,
                             )
                         });
-                        #[cfg(feature = "multiplayer-tools")]
-                        if workspace.workspace_presentation()
-                            == workspace::WorkspacePresentation::Collaborative
-                        {
-                            // Attachment focuses the PTY; a deferred composer focus would steal it.
-                            AgentPanel::reveal_conversation(workspace, false, window, cx);
-                            return;
-                        }
                         workspace.focus_panel::<AgentPanel>(window, cx);
                     }
                 })
@@ -521,6 +490,23 @@ pub fn init(cx: &mut App) {
                     if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
                         workspace.focus_panel::<AgentPanel>(window, cx);
                         panel.update(cx, |panel, cx| panel.manage_skills(action, window, cx));
+                    }
+                })
+                .register_action(|workspace, _: &ManageRecipes, window, cx| {
+                    crate::recipe_dashboard::RecipeDashboard::open(
+                        workspace,
+                        crate::recipe_dashboard::RecipePage::Library,
+                        window,
+                        cx,
+                    );
+                })
+                .register_action(|workspace, _: &crate::OpenRecipeDecision, window, cx| {
+                    if let Some(dashboard) = workspace.active_item(cx).and_then(|item| {
+                        item.downcast::<crate::recipe_dashboard::RecipeDashboard>()
+                    }) {
+                        dashboard.update(cx, |dashboard, cx| {
+                            dashboard.open_pending_decision(window, cx)
+                        });
                     }
                 })
                 .register_action(|workspace, _: &OpenGlobalAgentsMdRules, window, cx| {
@@ -595,22 +581,6 @@ pub fn init(cx: &mut App) {
                         panel.update(cx, |panel, cx| {
                             panel.copy_thread_to_clipboard(window, cx);
                         });
-                    }
-                })
-                .register_action(|workspace, action: &crate::OpenDoctorSession, window, cx| {
-                    let session_id = acp::SessionId::new(action.session_id.clone());
-                    let available = doctor_history_session_available(workspace.project(), &action.session_id, cx);
-                    let panel = workspace.panel::<AgentPanel>(cx);
-                    if !available || panel.is_none() {
-                        workspace.show_toast(workspace::Toast::new(
-                            workspace::notifications::NotificationId::unique::<crate::OpenDoctorSession>(),
-                            "Doctor's existing native session is unavailable; no session was created or imported",
-                        ).autohide(), cx);
-                        return;
-                    }
-                    if let Some(panel) = panel {
-                        AgentPanel::reveal_conversation(workspace, true, window, cx);
-                        panel.update(cx, |panel, cx| panel.open_thread(session_id, None, None, window, cx));
                     }
                 })
                 .register_action(|workspace, _: &LoadThreadFromClipboard, window, cx| {
@@ -1093,24 +1063,10 @@ pub(crate) struct AgentThread {
 
 enum TerminalSpawnAssociation {
     Standalone,
-    #[cfg(feature = "multiplayer-tools")]
-    Inline(Box<InlineTerminalSpawnContext>),
-}
-
-#[cfg(feature = "multiplayer-tools")]
-struct InlineTerminalSpawnContext {
-    parent: Entity<ThreadView>,
-    context: InlineTerminalContext,
-    history_owner: Entity<TerminalThreadMetadataStore>,
-    project_id: gpui::EntityId,
-    remote_connection: Option<remote::RemoteConnectionOptions>,
-    init_command: Option<String>,
 }
 
 struct AgentTerminal {
     view: Entity<TerminalView>,
-    #[cfg(feature = "multiplayer-tools")]
-    inline_history_owner: Option<WeakEntity<TerminalThreadMetadataStore>>,
     title_editor: Option<Entity<Editor>>,
     title_editor_initial_title: Option<String>,
     title_editor_subscription: Option<Subscription>,
@@ -1270,6 +1226,26 @@ impl BaseView {
     }
 }
 
+#[derive(Clone)]
+enum SpecificationAction {
+    Resume,
+    Review,
+    Drift,
+    Findings,
+    Approval,
+    Plan,
+    StartTask(String),
+    Verify,
+}
+
+enum RecipeScheduleForm {
+    Edit,
+    New(
+        agent::recipes::RecipeEntry,
+        collections::HashMap<String, String>,
+    ),
+}
+
 pub struct AgentPanel {
     workspace: WeakEntity<Workspace>,
     /// Workspace id is used as a database key
@@ -1288,13 +1264,9 @@ pub struct AgentPanel {
     retained_threads: HashMap<ThreadId, Entity<ConversationView>>,
     terminals: HashMap<TerminalId, AgentTerminal>,
     pending_terminal_spawn: Option<TerminalId>,
-    #[cfg(feature = "multiplayer-tools")]
-    pending_inline_terminal_open: Option<Subscription>,
     new_thread_menu_handle: PopoverMenuHandle<ContextMenu>,
     agent_panel_menu_handle: PopoverMenuHandle<ContextMenu>,
     _extension_subscription: Option<Subscription>,
-    _doctor_subscription: Option<(gpui::EntityId, Subscription)>,
-    _doctor_context_subscription: Option<(gpui::EntityId, acp::SessionId, Subscription)>,
     _project_subscription: Subscription,
     zoomed: bool,
     pending_serialization: Option<Task<Result<()>>>,
@@ -1303,6 +1275,8 @@ pub struct AgentPanel {
     new_user_onboarding_upsell_dismissed: AtomicBool,
     selected_agent: Agent,
     _thread_view_subscription: Option<Subscription>,
+    specification_observation: Option<(gpui::EntityId, Subscription)>,
+    specification_details_open: bool,
     _active_thread_focus_subscription: Option<Subscription>,
     _base_view_observation: Option<Subscription>,
     _draft_editor_observation: Option<Subscription>,
@@ -1320,34 +1294,6 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
-        #[cfg(feature = "multiplayer-tools")]
-        if workspace.workspace_presentation() == workspace::WorkspacePresentation::Collaborative {
-            for dock in workspace.all_docks() {
-                dock.update(cx, |dock, cx| {
-                    if dock
-                        .visible_panel()
-                        .is_some_and(|panel| panel.is_agent_panel(cx))
-                    {
-                        dock.set_open(false, window, cx);
-                    }
-                });
-            }
-            if focus {
-                let workspace = cx.weak_entity();
-                // Resolve the input after active-thread adapters and their dispatch tree mount.
-                window.on_next_frame(move |window, _| {
-                    window.on_next_frame(move |window, cx| {
-                        if let Some(workspace) = workspace.upgrade()
-                            && let Some(focus_handle) =
-                                workspace.read(cx).collaborative_composer().focus_handle()
-                        {
-                            focus_handle.focus(window, cx);
-                        }
-                    });
-                });
-            }
-            return;
-        }
         if focus {
             workspace.focus_panel::<Self>(window, cx);
         } else {
@@ -1709,7 +1655,14 @@ impl AgentPanel {
                 agent::recipes::RecipeStoreEvent::Review { project, proposal }
                     if project == &this.project =>
                 {
-                    this.open_recipe_management(None, Some(proposal.clone()), None, window, cx);
+                    this.open_recipe_management(
+                        None,
+                        Some(proposal.clone()),
+                        None,
+                        None,
+                        window,
+                        cx,
+                    );
                 }
                 agent::recipes::RecipeStoreEvent::Manage { project, schedule }
                     if project == &this.project =>
@@ -1778,17 +1731,6 @@ impl AgentPanel {
             },
         );
 
-        #[cfg(feature = "multiplayer-tools")]
-        cx.on_app_quit(|this, cx| {
-            let flush = this.flush_inline_terminal_history(cx);
-            async move {
-                if let Err(error) = flush.await {
-                    log::error!("Failed to flush inline terminal history before quit: {error:#}");
-                }
-            }
-        })
-        .detach();
-
         cx.on_release(|this, cx| {
             this.dismiss_all_terminal_notifications(cx);
             if let Some(task) = this.pending_last_used_agent_persistence.take() {
@@ -1813,14 +1755,10 @@ impl AgentPanel {
             retained_threads: HashMap::default(),
             terminals: HashMap::default(),
             pending_terminal_spawn: None,
-            #[cfg(feature = "multiplayer-tools")]
-            pending_inline_terminal_open: None,
             new_thread_menu_handle: PopoverMenuHandle::default(),
             agent_panel_menu_handle: PopoverMenuHandle::default(),
 
             _extension_subscription: extension_subscription,
-            _doctor_subscription: None,
-            _doctor_context_subscription: None,
             _project_subscription,
             zoomed: false,
             pending_serialization: None,
@@ -1829,6 +1767,8 @@ impl AgentPanel {
             thread_store,
             selected_agent: Agent::default(),
             _thread_view_subscription: None,
+            specification_observation: None,
+            specification_details_open: false,
             _active_thread_focus_subscription: None,
             new_user_onboarding_upsell_dismissed: AtomicBool::new(OnboardingUpsell::dismissed(cx)),
             _base_view_observation: None,
@@ -1865,12 +1805,6 @@ impl AgentPanel {
             .panel::<Self>(cx)
             .is_some_and(|panel| panel.read(cx).enabled(cx))
         {
-            #[cfg(feature = "multiplayer-tools")]
-            if workspace.workspace_presentation() == workspace::WorkspacePresentation::Collaborative
-            {
-                Self::reveal_conversation(workspace, true, window, cx);
-                return;
-            }
             workspace.toggle_panel_focus::<Self>(window, cx);
         }
     }
@@ -1899,12 +1833,6 @@ impl AgentPanel {
             .panel::<Self>(cx)
             .is_some_and(|panel| panel.read(cx).enabled(cx))
         {
-            #[cfg(feature = "multiplayer-tools")]
-            if workspace.workspace_presentation() == workspace::WorkspacePresentation::Collaborative
-            {
-                Self::reveal_conversation(workspace, true, window, cx);
-                return;
-            }
             if !workspace.toggle_panel_focus::<Self>(window, cx) {
                 workspace.close_panel::<Self>(window, cx);
             }
@@ -2098,8 +2026,8 @@ impl AgentPanel {
             return true;
         }
         if let Some(thread_view) = cv.active_thread() {
-            let text = thread_view.read(cx).message_editor.read(cx).text(cx);
-            if !text.trim().is_empty() {
+            let editor = thread_view.read(cx).message_editor.read(cx);
+            if !editor.is_empty(cx) {
                 return true;
             }
         }
@@ -2249,20 +2177,6 @@ impl AgentPanel {
         if !self.supports_terminal(cx) {
             return;
         }
-        #[cfg(feature = "multiplayer-tools")]
-        if workspace
-            .map(Workspace::workspace_presentation)
-            .or_else(|| {
-                // Workspace actions already hold its entity's mutable context.
-                self.workspace
-                    .upgrade()
-                    .map(|workspace| workspace.read(cx).workspace_presentation())
-            })
-            == Some(settings::WorkspacePresentation::Collaborative)
-        {
-            self.open_conversation_terminal(workspace, window, cx);
-            return;
-        }
         self.set_last_created_entry_kind_from_user_action(AgentPanelEntryKind::Terminal, cx);
         let working_directory = self.terminal_working_directory(workspace, cx);
         self.spawn_terminal(
@@ -2280,386 +2194,6 @@ impl AgentPanel {
             cx,
         )
         .detach_and_log_err(cx);
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    pub(crate) fn inline_terminal_view(
-        &self,
-        terminal_id: TerminalId,
-    ) -> Option<Entity<TerminalView>> {
-        self.terminals
-            .get(&terminal_id)
-            .filter(|terminal| terminal.inline_history_owner.is_some())
-            .map(|terminal| terminal.view.clone())
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    fn open_conversation_terminal(
-        &mut self,
-        workspace: Option<&Workspace>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.pending_inline_terminal_open = None;
-        let Some(parent) = self.active_thread_view(cx) else {
-            self.activate_draft(true, AgentThreadSource::AgentPanel, window, cx);
-            if self.active_thread_view(cx).is_some() {
-                self.open_conversation_terminal(workspace, window, cx);
-                return;
-            }
-            if let Some(conversation) = self.active_conversation_view().cloned() {
-                self.pending_inline_terminal_open = Some(cx.subscribe_in(
-                    &conversation,
-                    window,
-                    move |this, conversation, _: &RootThreadUpdated, window, cx| {
-                        if conversation.read(cx).root_thread_view().is_none() {
-                            return;
-                        }
-                        this.pending_inline_terminal_open = None;
-                        if this
-                            .active_conversation_view()
-                            .is_some_and(|active| active == conversation)
-                        {
-                            this.open_conversation_terminal(None, window, cx);
-                        }
-                    },
-                ));
-            }
-            return;
-        };
-        let context = match parent.read(cx).inline_terminal_context(cx) {
-            Ok(context) => context,
-            Err(error) => {
-                self.report_inline_terminal_history_error(&error, cx);
-                return;
-            }
-        };
-        if let Err(error) = parent.update(cx, |parent, cx| {
-            parent.persist_inline_terminal_positions(cx)
-        }) {
-            self.report_inline_terminal_history_error(&error, cx);
-            return;
-        }
-        let (spawn, reused) = match self.prepare_inline_terminal_reuse(context.clone(), cx) {
-            Ok(Some((terminal_id, terminal, history, retained, previous, created))) => (
-                Task::ready(Ok((terminal_id, terminal))),
-                Some((history, retained, previous, created)),
-            ),
-            Ok(None) => (
-                self.spawn_inline_terminal(context, workspace, window, cx),
-                None,
-            ),
-            Err(error) => {
-                self.report_inline_terminal_history_error(&error, cx);
-                return;
-            }
-        };
-
-        cx.spawn_in(window, async move |this, cx| {
-            let result = async {
-                let (terminal_id, terminal) = spawn.await?;
-                let attached = parent
-                    .update_in(cx, |parent, window, cx| {
-                        if let Some((history, retained, _, created)) = &reused {
-                            anyhow::ensure!(
-                                TerminalThreadMetadataStore::try_global(cx)
-                                    .is_some_and(|owner| owner.entity_id() == history.entity_id()),
-                                "The live inline terminal's history owner has changed"
-                            );
-                            anyhow::ensure!(
-                                history.read(cx).entry(terminal_id) == Some(retained),
-                                "The live inline terminal's history changed before attachment"
-                            );
-                            history.update(cx, |history, cx| {
-                                history.save_inline(created.clone(), cx)
-                            })?;
-                        }
-                        let attached =
-                            parent.attach_inline_terminal(terminal_id, terminal, window, cx);
-                        if let Err(error) = attached {
-                            if let Some((history, _, previous, created)) = &reused {
-                                anyhow::ensure!(
-                                    TerminalThreadMetadataStore::try_global(cx).is_some_and(|owner| {
-                                        owner.entity_id() == history.entity_id()
-                                    }) && history.read(cx).entry(terminal_id) == Some(created),
-                                    "Inline terminal attachment failed ({error:#}); its history changed before rollback"
-                                );
-                                history.update(cx, |history, cx| {
-                                    history.save_inline(previous.clone(), cx)
-                                })?;
-                                if let Err(reconcile_error) =
-                                    parent.sync_inline_terminal_history(window, cx)
-                                {
-                                    return Err(anyhow!(
-                                        "Inline terminal attachment failed ({error:#}); rolled-back history reconciliation failed: {reconcile_error:#}"
-                                    ));
-                                }
-                            }
-                            return Err(error);
-                        }
-                        anyhow::Ok(())
-                    })
-                    .and_then(|result| result);
-                if let Err(error) = attached {
-                    if reused.is_none() {
-                        this.update(cx, |panel, cx| {
-                            if let Err(stop_error) =
-                                panel.request_stop_inline_terminal(terminal_id, cx)
-                            {
-                                panel.report_inline_terminal_history_error(&stop_error, cx);
-                            }
-                        })?;
-                    }
-                    return Err(error);
-                }
-                this.update(cx, |_, cx| cx.notify())?;
-                anyhow::Ok(())
-            }
-            .await;
-            if let Err(error) = result {
-                this.update(cx, |panel, cx| {
-                    panel.report_inline_terminal_history_error(&error, cx)
-                })?;
-                return Err(error);
-            }
-            anyhow::Ok(())
-        })
-        .detach_and_log_err(cx);
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    fn prepare_inline_terminal_reuse(
-        &mut self,
-        mut context: InlineTerminalContext,
-        cx: &mut Context<Self>,
-    ) -> Result<
-        Option<(
-            TerminalId,
-            Entity<TerminalView>,
-            Entity<TerminalThreadMetadataStore>,
-            TerminalThreadMetadata,
-            TerminalThreadMetadata,
-            TerminalThreadMetadata,
-        )>,
-    > {
-        let history = TerminalThreadMetadataStore::try_global(cx)
-            .ok_or_else(|| anyhow!("Terminal history storage is unavailable"))?;
-        history.read(cx).validate_inline_context(&context)?;
-        let parent = self
-            .active_thread_view(cx)
-            .ok_or_else(|| anyhow!("The inline terminal parent session is unavailable"))?;
-        let parent = parent.read(cx);
-        anyhow::ensure!(
-            self.active_thread_id(cx) == Some(context.thread_id)
-                && parent.root_thread_id == context.thread_id
-                && context.session_id.as_ref() == Some(&parent.session_id)
-                && parent
-                    .project
-                    .upgrade()
-                    .is_some_and(|project| project.entity_id() == self.project.entity_id()),
-            "The inline terminal parent conversation or project no longer matches"
-        );
-        anyhow::ensure!(
-            self.project.read(cx).supports_terminal(cx),
-            "This project does not support an interactive terminal"
-        );
-        if let Some(position) = context.draft_position.as_ref() {
-            position.byte_offset_for_source(&parent.message_editor.read(cx).text(cx))?;
-        }
-        let project_remote = self.project.read(cx).remote_connection_options(cx);
-        let mut eligible = Vec::new();
-        for (terminal_id, terminal) in &self.terminals {
-            if terminal.inline_history_owner.is_none()
-                || !terminal
-                    .view
-                    .read(cx)
-                    .terminal()
-                    .read(cx)
-                    .can_reuse_interactive_process()
-            {
-                continue;
-            }
-            let owner = terminal
-                .inline_history_owner
-                .as_ref()
-                .and_then(WeakEntity::upgrade)
-                .ok_or_else(|| anyhow!("A live inline terminal's history owner is unavailable"))?;
-            let metadata = owner
-                .read(cx)
-                .entry(*terminal_id)
-                .ok_or_else(|| anyhow!("A live inline terminal's history is unavailable"))?;
-            let current = metadata
-                .inline_context
-                .as_ref()
-                .ok_or_else(|| anyhow!("A live inline terminal's conversation is unavailable"))?;
-            if current.thread_id != context.thread_id || current.session_id != context.session_id {
-                continue;
-            }
-            anyhow::ensure!(
-                owner.entity_id() == history.entity_id(),
-                "The live inline terminal's history owner has changed"
-            );
-            anyhow::ensure!(
-                remote::same_remote_connection_identity(
-                    metadata.remote_connection.as_ref(),
-                    project_remote.as_ref()
-                ),
-                "The live inline terminal belongs to a different remote project"
-            );
-            eligible.push((*terminal_id, terminal.view.clone()));
-        }
-        let [(terminal_id, view)] = eligible.as_slice() else {
-            // Multiple eligible executions retain the existing explicit-spawn policy.
-            return Ok(None);
-        };
-        let (owner, mut previous) = self.inline_terminal_snapshot_metadata(*terminal_id, cx)?;
-        let retained = owner
-            .read(cx)
-            .entry(*terminal_id)
-            .cloned()
-            .ok_or_else(|| anyhow!("The live inline terminal's history is unavailable"))?;
-        let current = previous
-            .inline_context
-            .as_mut()
-            .ok_or_else(|| anyhow!("The terminal conversation association is unavailable"))?;
-        current.validate_occurrences()?;
-        let mut frozen = current.clone();
-        frozen.previous_occurrences.clear();
-        frozen
-            .snapshot
-            .as_ref()
-            .ok_or_else(|| anyhow!("The terminal occurrence has no styled snapshot"))?
-            .validate()?;
-        context.occurrence_id = Some(uuid::Uuid::new_v4());
-        context.previous_occurrences = current.previous_occurrences.clone();
-        context.previous_occurrences.push(frozen);
-        context.output = current.output.clone();
-        context.snapshot = current.snapshot.clone();
-        let mut created = previous.clone();
-        created.inline_context = Some(context);
-        // Commit and attachment must share one update so queued position observers cannot
-        // change the created aggregate before an exact-preimage failure rollback.
-        Ok(Some((
-            *terminal_id,
-            view.clone(),
-            owner,
-            retained,
-            previous,
-            created,
-        )))
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    pub fn spawn_inline_terminal(
-        &mut self,
-        context: InlineTerminalContext,
-        workspace: Option<&Workspace>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Task<Result<(TerminalId, Entity<TerminalView>)>> {
-        if self.active_thread_id(cx) != Some(context.thread_id) {
-            return Task::ready(Err(anyhow!(
-                "The inline terminal's parent conversation is no longer active"
-            )));
-        }
-        let Some(parent) = self.active_thread_view(cx) else {
-            return Task::ready(Err(anyhow!(
-                "The inline terminal's parent session is unavailable"
-            )));
-        };
-        if context.session_id.as_ref() != Some(&parent.read(cx).session_id)
-            || parent.read(cx).root_thread_id != context.thread_id
-        {
-            return Task::ready(Err(anyhow!(
-                "The inline terminal's parent session no longer matches"
-            )));
-        }
-        let Some(store) = TerminalThreadMetadataStore::try_global(cx) else {
-            return Task::ready(Err(anyhow!("Terminal history storage is unavailable")));
-        };
-        if let Err(error) = store.read(cx).validate_inline_context(&context) {
-            return Task::ready(Err(error));
-        }
-        if !self.project.read(cx).supports_terminal(cx) {
-            return Task::ready(Err(anyhow!(
-                "This project does not support an interactive terminal"
-            )));
-        }
-        let terminal_id = TerminalId::new();
-        let working_directory = self.terminal_working_directory(workspace, cx);
-        let association = TerminalSpawnAssociation::Inline(Box::new(InlineTerminalSpawnContext {
-            parent,
-            context,
-            history_owner: store,
-            project_id: self.project.entity_id(),
-            remote_connection: self.project.read(cx).remote_connection_options(cx),
-            init_command: Self::terminal_init_command(true, cx),
-        }));
-        let spawn = self.spawn_terminal(
-            terminal_id,
-            working_directory,
-            None,
-            None,
-            None,
-            association,
-            false,
-            false,
-            false,
-            AgentThreadSource::AgentPanel,
-            window,
-            cx,
-        );
-        cx.spawn_in(window, async move |_this, _cx| {
-            anyhow::Ok((terminal_id, spawn.await?))
-        })
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    fn validate_inline_terminal_parent(
-        &self,
-        association: &InlineTerminalSpawnContext,
-        cx: &App,
-    ) -> Result<()> {
-        let parent = association.parent.read(cx);
-        let parent_is_retained = self
-            .conversation_for_review_thread(&parent.thread, cx)
-            .is_some_and(|conversation| {
-                conversation.read(cx).thread_id == association.context.thread_id
-            });
-        let project_matches = self.project.entity_id() == association.project_id
-            && parent
-                .project
-                .upgrade()
-                .is_some_and(|project| project.entity_id() == association.project_id)
-            && remote::same_remote_connection_identity(
-                self.project.read(cx).remote_connection_options(cx).as_ref(),
-                association.remote_connection.as_ref(),
-            );
-        let history_owner_matches = TerminalThreadMetadataStore::try_global(cx)
-            .is_some_and(|current| current.entity_id() == association.history_owner.entity_id());
-        if !parent_is_retained
-            || !project_matches
-            || !history_owner_matches
-            || association.context.session_id.as_ref() != Some(&parent.session_id)
-        {
-            return Err(anyhow!(
-                "The inline terminal's original conversation or history owner is no longer available"
-            ));
-        }
-        association
-            .history_owner
-            .read(cx)
-            .validate_inline_context(&association.context)?;
-        if association.context.is_draft {
-            anyhow::ensure!(
-                association.context.preceding_entry_count == parent.thread.read(cx).entries().len(),
-                "The conversation changed while the inline terminal was opening; try opening it again"
-            );
-            if let Some(position) = association.context.draft_position.as_ref() {
-                position.byte_offset_for_source(&parent.message_editor.read(cx).text(cx))?;
-            }
-        }
-        Ok(())
     }
 
     fn terminal_working_directory(
@@ -2744,10 +2278,6 @@ impl AgentPanel {
                 }
             };
             let view = this.update_in(cx, |this, window, cx| {
-                #[cfg(feature = "multiplayer-tools")]
-                if let TerminalSpawnAssociation::Inline(association) = &association {
-                    this.validate_inline_terminal_parent(association, cx)?;
-                }
                 let terminal_for_init_command = terminal.clone();
                 let terminal_view = cx.new(|cx| {
                     let mut view =
@@ -2897,13 +2427,6 @@ impl AgentPanel {
             .unwrap_or_default();
         let mut terminal = AgentTerminal {
             view: terminal_view,
-            #[cfg(feature = "multiplayer-tools")]
-            inline_history_owner: match &association {
-                TerminalSpawnAssociation::Standalone => None,
-                TerminalSpawnAssociation::Inline(association) => {
-                    Some(association.history_owner.downgrade())
-                }
-            },
             title_editor: None,
             title_editor_initial_title: None,
             title_editor_subscription: None,
@@ -2922,25 +2445,10 @@ impl AgentPanel {
             self.pending_terminal_spawn = None;
         }
         terminal.refresh_metadata(cx);
-        #[cfg(feature = "multiplayer-tools")]
-        let inline_init_command = match association {
-            TerminalSpawnAssociation::Standalone => None,
-            TerminalSpawnAssociation::Inline(association) => {
-                let mut metadata = self.metadata_for_terminal(terminal_id, &terminal, cx);
-                metadata.inline_context = Some(association.context);
-                association
-                    .history_owner
-                    .update(cx, |store, cx| store.save_inline(metadata, cx))?;
-                association.init_command
-            }
-        };
-        #[cfg(not(feature = "multiplayer-tools"))]
         let _association = association;
         terminal.report_started_terminal_program(terminal_id, source, cx);
         self.terminals.insert(terminal_id, terminal);
         self.persist_terminal_metadata(terminal_id, cx);
-        #[cfg(feature = "multiplayer-tools")]
-        Self::write_terminal_init_command(&terminal_entity, inline_init_command, cx);
         self.emit_terminal_thread_started(terminal_id, source, cx);
         if select {
             self.set_base_view(BaseView::Terminal { terminal_id }, focus, window, cx);
@@ -2998,11 +2506,6 @@ impl AgentPanel {
         cx: &mut Context<Self>,
     ) {
         let was_active = self.active_terminal_id() == Some(terminal_id);
-        #[cfg(feature = "multiplayer-tools")]
-        let history_owner = self
-            .terminals
-            .get(&terminal_id)
-            .and_then(|terminal| terminal.inline_history_owner.clone());
 
         if self.pending_terminal_spawn == Some(terminal_id) {
             self.pending_terminal_spawn = None;
@@ -3012,13 +2515,6 @@ impl AgentPanel {
             return;
         }
         if let Some(store) = TerminalThreadMetadataStore::try_global(cx) {
-            #[cfg(feature = "multiplayer-tools")]
-            let owner_matches = history_owner.as_ref().is_none_or(|owner| {
-                owner
-                    .upgrade()
-                    .is_some_and(|owner| owner.entity_id() == store.entity_id())
-            });
-            #[cfg(not(feature = "multiplayer-tools"))]
             let owner_matches = true;
             if owner_matches {
                 store.update(cx, |store, cx| {
@@ -3048,26 +2544,6 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        #[cfg(feature = "multiplayer-tools")]
-        let metadata = if self
-            .terminals
-            .get(&terminal_id)
-            .is_some_and(|terminal| terminal.inline_history_owner.is_some())
-        {
-            match self.finish_inline_terminal(terminal_id, window, cx) {
-                Ok(metadata) => Some(metadata),
-                Err(error) => {
-                    log::error!("Failed to retain inline terminal history: {error:#}");
-                    self.workspace
-                        .update(cx, |workspace, cx| workspace.show_error(error, cx))
-                        .log_err();
-                    None
-                }
-            }
-        } else {
-            self.terminal_metadata(terminal_id, cx)
-        };
-        #[cfg(not(feature = "multiplayer-tools"))]
         let metadata = {
             let _window = window;
             self.terminal_metadata(terminal_id, cx)
@@ -3075,180 +2551,6 @@ impl AgentPanel {
         if let Some(metadata) = metadata {
             cx.emit(AgentPanelEvent::TerminalCloseRequested { metadata });
         }
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    pub fn request_stop_inline_terminal(
-        &self,
-        terminal_id: TerminalId,
-        cx: &mut Context<Self>,
-    ) -> Result<()> {
-        let terminal = self
-            .terminals
-            .get(&terminal_id)
-            .ok_or_else(|| anyhow!("The inline terminal is no longer running"))?;
-        let owner = terminal
-            .inline_history_owner
-            .as_ref()
-            .and_then(WeakEntity::upgrade)
-            .ok_or_else(|| anyhow!("The inline terminal's history owner is unavailable"))?;
-        if !TerminalThreadMetadataStore::try_global(cx)
-            .is_some_and(|store| store.entity_id() == owner.entity_id())
-        {
-            return Err(anyhow!("The inline terminal's history owner has changed"));
-        }
-        if owner
-            .read(cx)
-            .entry(terminal_id)
-            .and_then(|metadata| metadata.inline_context.as_ref())
-            .is_none()
-        {
-            return Err(anyhow!(
-                "The terminal has no inline conversation association"
-            ));
-        }
-        let terminal = terminal.view.read(cx).terminal().clone();
-        terminal.update(cx, |terminal, _| {
-            terminal.request_stop_interactive_process()
-        })
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    fn finish_inline_terminal(
-        &mut self,
-        terminal_id: TerminalId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Result<TerminalThreadMetadata> {
-        let (owner, metadata) = self.inline_terminal_snapshot_metadata(terminal_id, cx)?;
-        let terminal = self
-            .terminals
-            .get(&terminal_id)
-            .ok_or_else(|| anyhow!("The inline terminal is no longer available"))?;
-        let was_focused = terminal.view.focus_handle(cx).contains_focused(window, cx);
-        let context = metadata
-            .inline_context
-            .as_ref()
-            .ok_or_else(|| anyhow!("The inline terminal's conversation is unavailable"))?;
-        let parent_id = context.thread_id;
-        let parent_session = context.session_id.clone();
-        owner.update(cx, |store, cx| store.save(metadata.clone(), cx));
-        self.dismiss_terminal_notifications(terminal_id, cx);
-        self.terminals.remove(&terminal_id);
-        if was_focused
-            && let Some(parent) = self.active_thread_view(cx)
-            && parent.read(cx).root_thread_id == parent_id
-            && parent_session.as_ref() == Some(&parent.read(cx).session_id)
-        {
-            parent
-                .update(cx, |parent, cx| {
-                    parent.focus_after_inline_terminal(terminal_id, window, cx)
-                })
-                .log_err();
-        }
-        cx.emit(AgentPanelEvent::EntryChanged);
-        cx.notify();
-        Ok(metadata)
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    pub(crate) fn inline_terminal_snapshot_metadata(
-        &self,
-        terminal_id: TerminalId,
-        cx: &App,
-    ) -> Result<(Entity<TerminalThreadMetadataStore>, TerminalThreadMetadata)> {
-        let terminal = self
-            .terminals
-            .get(&terminal_id)
-            .ok_or_else(|| anyhow!("The inline terminal is no longer available"))?;
-        let owner = terminal
-            .inline_history_owner
-            .as_ref()
-            .and_then(WeakEntity::upgrade)
-            .ok_or_else(|| anyhow!("The inline terminal's history owner is unavailable"))?;
-        // A replaced global must not turn a conversation terminal into a
-        // standalone close request or receive writes from the previous owner.
-        if !TerminalThreadMetadataStore::try_global(cx)
-            .is_some_and(|store| store.entity_id() == owner.entity_id())
-        {
-            return Err(anyhow!("The inline terminal's history owner has changed"));
-        }
-        if owner.read(cx).entry(terminal_id).is_none() {
-            return Err(anyhow!("The inline terminal's history is unavailable"));
-        }
-        let mut metadata = self.metadata_for_terminal(terminal_id, terminal, cx);
-        let context = metadata
-            .inline_context
-            .as_mut()
-            .ok_or_else(|| anyhow!("The inline terminal's conversation is unavailable"))?;
-        let terminal = terminal.view.read(cx).terminal().read(cx);
-        context.snapshot = Some(terminal.snapshot()?);
-        context.output = terminal.get_content();
-        Ok((owner, metadata))
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    fn flush_inline_terminal_history(
-        &self,
-        cx: &mut Context<Self>,
-    ) -> futures::future::LocalBoxFuture<'static, Result<()>> {
-        let mut owners = HashMap::default();
-        let mut first_error = None;
-        for (terminal_id, terminal) in &self.terminals {
-            if terminal.inline_history_owner.is_none() {
-                continue;
-            }
-            match self.inline_terminal_snapshot_metadata(*terminal_id, cx) {
-                Ok((owner, metadata)) => {
-                    owner.update(cx, |store, cx| store.save(metadata, cx));
-                    owners.insert(owner.entity_id(), owner);
-                }
-                Err(error) => {
-                    self.report_inline_terminal_history_error(&error, cx);
-                    if first_error.is_none() {
-                        first_error = Some(error);
-                    }
-                }
-            }
-        }
-        let flushes = owners
-            .into_values()
-            .map(|owner| {
-                let flush = owner.read(cx).flush_before_quit();
-                async move {
-                    let _owner = owner;
-                    flush.await
-                }
-            })
-            .collect::<Vec<_>>();
-        async move {
-            for flush in flushes {
-                if let Err(error) = flush.await {
-                    log::error!("Inline terminal history write failed: {error:#}");
-                    if first_error.is_none() {
-                        first_error = Some(error);
-                    }
-                }
-            }
-            match first_error {
-                Some(error) => Err(error),
-                None => Ok(()),
-            }
-        }
-        .boxed_local()
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    fn report_inline_terminal_history_error(&self, error: &anyhow::Error, cx: &mut Context<Self>) {
-        log::error!("Failed to retain inline terminal history: {error:#}");
-        let workspace = self.workspace.clone();
-        let error = anyhow!("Failed to retain inline terminal history: {error:#}");
-        // File actions can hold the workspace update while invoking this panel.
-        cx.defer(move |cx| {
-            workspace
-                .update(cx, |workspace, cx| workspace.show_error(error, cx))
-                .log_err();
-        });
     }
 
     fn emit_terminal_thread_started(
@@ -3272,9 +2574,6 @@ impl AgentPanel {
             return;
         };
         let metadata_changed = terminal.refresh_metadata(cx);
-        #[cfg(feature = "multiplayer-tools")]
-        let snapshot_changed = terminal.inline_history_owner.is_some();
-        #[cfg(not(feature = "multiplayer-tools"))]
         let snapshot_changed = false;
         if !metadata_changed && !snapshot_changed {
             return;
@@ -3305,20 +2604,6 @@ impl AgentPanel {
     }
 
     fn persist_terminal_metadata(&self, terminal_id: TerminalId, cx: &mut Context<Self>) {
-        #[cfg(feature = "multiplayer-tools")]
-        if self
-            .terminals
-            .get(&terminal_id)
-            .is_some_and(|terminal| terminal.inline_history_owner.is_some())
-        {
-            match self.inline_terminal_snapshot_metadata(terminal_id, cx) {
-                Ok((owner, metadata)) => {
-                    owner.update(cx, |store, cx| store.save(metadata, cx));
-                }
-                Err(error) => self.report_inline_terminal_history_error(&error, cx),
-            }
-            return;
-        }
         let Some(store) = TerminalThreadMetadataStore::try_global(cx) else {
             return;
         };
@@ -3345,12 +2630,6 @@ impl AgentPanel {
         terminal: &AgentTerminal,
         cx: &App,
     ) -> TerminalThreadMetadata {
-        #[cfg(feature = "multiplayer-tools")]
-        let history_owner = match &terminal.inline_history_owner {
-            Some(owner) => owner.upgrade(),
-            None => TerminalThreadMetadataStore::try_global(cx),
-        };
-        #[cfg(not(feature = "multiplayer-tools"))]
         let history_owner = TerminalThreadMetadataStore::try_global(cx);
         let project = self.project.read(cx);
         TerminalThreadMetadata {
@@ -3379,20 +2658,6 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        #[cfg(feature = "multiplayer-tools")]
-        if metadata.inline_context.is_some() {
-            self.workspace
-                .update(cx, |workspace, cx| {
-                    workspace.show_error(
-                        anyhow!(
-                            "Cannot restore conversation terminal history as a standalone shell"
-                        ),
-                        cx,
-                    );
-                })
-                .log_err();
-            return;
-        }
         if self.has_terminal(metadata.terminal_id) {
             self.activate_terminal(metadata.terminal_id, focus, window, cx);
             return;
@@ -3964,14 +3229,12 @@ impl AgentPanel {
         if let Some(draft) = &self.draft_thread {
             let draft_entity = draft.entity_id();
             let agent_matches = *draft.read(cx).agent_key() == desired_agent;
-            let has_editor_content = draft.read(cx).root_thread_view().is_some_and(|tv| {
-                !tv.read(cx)
-                    .message_editor
-                    .read(cx)
-                    .text(cx)
-                    .trim()
-                    .is_empty()
-            });
+            let has_editor_content = draft
+                .read(cx)
+                .root_thread_view()
+                .is_some_and(|thread_view| {
+                    !thread_view.read(cx).message_editor.read(cx).is_empty(cx)
+                });
             // Only retarget the empty draft when the user is actively
             // viewing it — that's the case where switching agents in the
             // toolbar should replace the draft with one bound to the
@@ -4093,15 +3356,9 @@ impl AgentPanel {
         let cv = conversation_view.clone();
         self._active_draft_reclaim_observation =
             Some(cx.observe(&editor, move |this, _editor, cx| {
-                let editor_has_text = cv.read(cx).active_thread().is_some_and(|tv| {
-                    !tv.read(cx)
-                        .message_editor
-                        .read(cx)
-                        .text(cx)
-                        .trim()
-                        .is_empty()
-                });
-                if editor_has_text {
+                if cv.read(cx).active_thread().is_some_and(|thread_view| {
+                    !thread_view.read(cx).message_editor.read(cx).is_empty(cx)
+                }) {
                     return;
                 }
                 if this.ephemeral_draft_thread_id(cx) == Some(thread_id) {
@@ -4130,13 +3387,7 @@ impl AgentPanel {
                 .root_thread(cx)
                 .is_some_and(|thread| thread.read(cx).is_draft_thread());
             let is_empty = if let Some(thread_view) = conversation.active_thread() {
-                thread_view
-                    .read(cx)
-                    .message_editor
-                    .read(cx)
-                    .text(cx)
-                    .trim()
-                    .is_empty()
+                thread_view.read(cx).message_editor.read(cx).is_empty(cx)
             } else {
                 !self.draft_has_content(&conversation_view, cx)
             };
@@ -4521,7 +3772,23 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_recipe_management(schedule, None, None, window, cx);
+        if schedule.is_some() {
+            self.open_recipe_schedule(schedule, None, window, cx);
+        } else {
+            let workspace = self.workspace.clone();
+            cx.defer_in(window, move |_, window, cx| {
+                workspace
+                    .update(cx, |workspace, cx| {
+                        crate::recipe_dashboard::RecipeDashboard::open(
+                            workspace,
+                            crate::recipe_dashboard::RecipePage::Library,
+                            window,
+                            cx,
+                        );
+                    })
+                    .log_err();
+            });
+        }
     }
 
     pub fn review_recipe_link(
@@ -4530,7 +3797,139 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_recipe_management(None, None, Some(link), window, cx);
+        self.open_recipe_management(None, None, Some(link), None, window, cx);
+    }
+
+    pub(crate) fn open_recipe_run(
+        &self,
+        run: uuid::Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let workspace = self.workspace.clone();
+        window.defer(cx, move |window, cx| {
+            workspace
+                .update(cx, |workspace, cx| {
+                    crate::recipe_dashboard::RecipeDashboard::open(
+                        workspace,
+                        crate::recipe_dashboard::RecipePage::Run(run),
+                        window,
+                        cx,
+                    );
+                })
+                .log_err();
+        });
+    }
+
+    pub(crate) fn open_recipe_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_recipe_management(None, None, None, None, window, cx);
+    }
+
+    pub(crate) fn open_recipe_schedule(
+        &mut self,
+        id: Option<uuid::Uuid>,
+        recipe: Option<(
+            agent::recipes::RecipeEntry,
+            collections::HashMap<String, String>,
+        )>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let form = recipe.map_or(RecipeScheduleForm::Edit, |(entry, inputs)| {
+            RecipeScheduleForm::New(entry, inputs)
+        });
+        self.open_recipe_management(id, None, None, Some(form), window, cx);
+    }
+
+    pub(crate) fn start_recipe_from_dashboard(
+        &mut self,
+        entry: agent::recipes::RecipeEntry,
+        parameters: collections::HashMap<String, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_native_agent_connection(cx);
+        let Some(connection) = self.connection_store.update(cx, |store, cx| {
+            store
+                .entry(&Agent::NativeAgent)
+                .map(|entry| entry.read(cx).wait_for_connection())
+        }) else {
+            Self::show_deferred_toast(&self.workspace, "The built-in agent is unavailable", cx);
+            return;
+        };
+        let project = self.project.clone();
+        let workspace = self.workspace.clone();
+        cx.spawn_in(window, async move |panel, cx| {
+            let result = async {
+                let connected = connection.await?;
+                let connection = connected
+                    .connection
+                    .downcast::<agent::NativeAgentConnection>()
+                    .context("The built-in agent is unavailable")?;
+                cx.update(|_, cx| {
+                    agent::recipes::start_recipe(connection, project, entry, parameters, cx)
+                })?
+            }
+            .await;
+            match result {
+                Ok(session) => panel.update_in(cx, |panel, window, cx| {
+                    panel.open_recipe_conversation(
+                        session.read(cx).session_id().to_string(),
+                        None,
+                        None,
+                        window,
+                        cx,
+                    );
+                })?,
+                Err(error) => {
+                    workspace.update_in(cx, |workspace, _, cx| workspace.show_error(error, cx))?
+                }
+            }
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    pub(crate) fn open_recipe_conversation(
+        &mut self,
+        session: String,
+        decision: Option<agent::recipe_schedule::RecipeDecision>,
+        turn: Option<acp_thread::ClientUserMessageId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let workspace = self.workspace.clone();
+        let panel = cx.weak_entity();
+        window.defer(cx, move |window, cx| {
+            workspace
+                .update(cx, |workspace, cx| {
+                    Self::reveal_conversation(workspace, false, window, cx)
+                })
+                .log_err();
+            panel
+                .update(cx, |panel, cx| {
+                    panel.open_thread(acp::SessionId::new(session), None, None, window, cx);
+                    if (decision.is_some() || turn.is_some())
+                        && let Some(conversation) = panel.active_conversation_view()
+                    {
+                        let transcript = conversation
+                            .update(cx, |view, cx| view.wait_for_transcript(window, cx));
+                        cx.spawn(async move |_, cx| {
+                            let view = transcript.await?;
+                            view.update(cx, |view, cx| {
+                                if let Some(decision) = decision {
+                                    view.reveal_recipe_decision(&decision, cx);
+                                } else if let Some(turn) = turn {
+                                    view.reveal_recipe_turn(&turn, cx);
+                                }
+                            });
+                            anyhow::Ok(())
+                        })
+                        .detach_and_log_err(cx);
+                    }
+                })
+                .log_err();
+        });
     }
 
     fn open_recipe_management(
@@ -4538,6 +3937,7 @@ impl AgentPanel {
         schedule: Option<uuid::Uuid>,
         proposal: Option<Rc<agent::recipes::RecipeProposal>>,
         link: Option<agent::recipe_import::RecipeLink>,
+        schedule_form: Option<RecipeScheduleForm>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -4582,6 +3982,13 @@ impl AgentPanel {
                             );
                             if let Some(proposal) = proposal { view.review_proposal(proposal, window, cx); }
                             if let Some(link) = link { view.review_link(link, window, cx); }
+                            if let Some(form) = schedule_form {
+                                let recipe = match form {
+                                    RecipeScheduleForm::New(entry, inputs) => Some((entry, inputs)),
+                                    RecipeScheduleForm::Edit => None,
+                                };
+                                view.show_schedule_form(recipe, window, cx);
+                            }
                             view
                         });
                     } else {
@@ -5373,10 +4780,6 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        #[cfg(feature = "multiplayer-tools")]
-        {
-            self.pending_inline_terminal_open = None;
-        }
         let old_view = std::mem::replace(&mut self.base_view, new_view);
         self.retain_running_thread(old_view, cx);
 
@@ -5399,76 +4802,6 @@ impl AgentPanel {
 
     fn focus_base_view(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.activation_focus_handle(cx).focus(window, cx);
-        #[cfg(feature = "multiplayer-tools")]
-        if let Some(conversation) = self.active_conversation_view() {
-            let conversation_id = conversation.entity_id();
-            let panel = cx.weak_entity();
-            let workspace = self.workspace.clone();
-            // Navigation serializes the workspace, so wait until this panel update finishes.
-            window.defer(cx, move |window, cx| {
-                let Some(panel) = panel.upgrade() else {
-                    return;
-                };
-                if panel
-                    .read(cx)
-                    .active_conversation_view()
-                    .map(Entity::entity_id)
-                    != Some(conversation_id)
-                {
-                    return;
-                }
-                let Some(workspace) = workspace.upgrade() else {
-                    return;
-                };
-                workspace.update(cx, |workspace, cx| {
-                    Self::synchronize_collaborative_thread_navigation(
-                        workspace, &panel, false, window, cx,
-                    )
-                    .log_err();
-                });
-            });
-        }
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    pub fn synchronize_collaborative_thread_navigation(
-        workspace: &mut Workspace,
-        panel: &Entity<Self>,
-        preserve_non_thread_target: bool,
-        window: &mut Window,
-        cx: &mut Context<Workspace>,
-    ) -> anyhow::Result<()> {
-        use workspace::collaborative_navigation::CollaborativeNavigationTarget;
-
-        if workspace.workspace_presentation() != workspace::WorkspacePresentation::Collaborative
-            || workspace.panel::<Self>(cx).as_ref() != Some(panel)
-            || panel.read(cx).project != *workspace.project()
-        {
-            return Ok(());
-        }
-        if preserve_non_thread_target
-            && workspace
-                .collaborative_navigation()
-                .current()
-                .is_some_and(|target| {
-                    !matches!(target, CollaborativeNavigationTarget::Thread { .. })
-                })
-        {
-            return Ok(());
-        }
-        let Some(conversation) = panel.read(cx).active_conversation_view() else {
-            return Ok(());
-        };
-        let target = CollaborativeNavigationTarget::thread(
-            conversation.read(cx).parent_id().to_key_string(),
-        );
-        workspace.navigate_collaborative_to(
-            target.clone(),
-            |candidate| candidate == &target,
-            window,
-            cx,
-        )?;
-        Ok(())
     }
 
     fn refresh_base_view_subscriptions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -5869,7 +5202,6 @@ impl AgentPanel {
                 } else {
                     cx.emit(AgentPanelEvent::EntryChanged);
                 }
-                this.ensure_doctor_events_installed(&server_view, window, cx);
                 this.ensure_sibling_host_installed(&server_view, window, cx);
                 cx.notify();
             },
@@ -5878,7 +5210,6 @@ impl AgentPanel {
 
         // Try installing the host eagerly as well, in case the connection is
         // already established by the time the observe fires.
-        self.ensure_doctor_events_installed(&conversation_view, window, cx);
         self.ensure_sibling_host_installed(&conversation_view, window, cx);
 
         if let Some(model) = model_override {
@@ -5903,234 +5234,6 @@ impl AgentPanel {
         }
 
         AgentThread { conversation_view }
-    }
-
-    fn doctor_native_repair(
-        &mut self,
-        request: Rc<diagnostics::doctor::DoctorNativeRepairRequest>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Task<Result<diagnostics::doctor::DoctorNativeRepairResult>> {
-        use diagnostics::doctor::{
-            DiagnosticText, DoctorNativeRepairResult, DoctorRepairOperationOutcome,
-        };
-        let prepare = (|| {
-            request.revalidate(cx)?;
-            anyhow::ensure!(
-                request.project == self.project,
-                "Native Doctor repair project changed"
-            );
-            let path = self
-                .project
-                .read(cx)
-                .absolute_path(&request.directory, cx)
-                .ok_or_else(|| anyhow!("Selected native repair worktree is unavailable"))?;
-            let thread = self.create_agent_thread_with_server(
-                Agent::NativeAgent,
-                None,
-                None,
-                Some(PathList::new(&[path.as_path()])),
-                Some("Doctor repair proposal".into()),
-                None,
-                None,
-                AgentThreadSource::AgentPanel,
-                window,
-                cx,
-            );
-            Ok::<_, anyhow::Error>(thread.conversation_view)
-        })();
-        let conversation = match prepare {
-            Ok(conversation) => conversation,
-            Err(error) => return Task::ready(Err(error)),
-        };
-        let executor = cx.background_executor().clone();
-        cx.spawn(async move |this, cx| {
-            let started = executor.now();
-            let (thread, native) = loop {
-                cx.update(|cx| request.revalidate(cx))?;
-                let ready = conversation.read_with(cx, |view, cx| {
-                    if view.as_connected().is_some_and(|connected| connected.has_thread_error(cx)) { anyhow::bail!("Native session initialization failed; inspect its existing error surface"); }
-                    Ok(view.root_thread(cx).zip(view.as_native_thread(cx)))
-                })?;
-                if let Some(ready) = ready { break ready; }
-                anyhow::ensure!(executor.now().duration_since(started) < Duration::from_secs(30), "Native repair session initialization timed out; no prompt was submitted");
-                executor.timer(Duration::from_millis(100)).await;
-            };
-            let session = thread.read_with(cx, |thread, _| thread.session_id().to_string());
-            let restriction = cx.update(|cx| {
-                request.revalidate(cx)?;
-                let connection = conversation.read(cx).as_native_connection(cx)
-                    .ok_or_else(|| anyhow!("Native repair connection is unavailable"))?;
-                let session_id = thread.read(cx).session_id().clone();
-                anyhow::ensure!(connection.thread(&session_id, cx).as_ref() == Some(&native), "Native repair session owner changed");
-                Ok::<_, anyhow::Error>(connection.restrict_doctor_repair_proposal(&session_id, cx))
-            });
-            use futures::FutureExt;
-            let restricted = match restriction {
-                Ok(restriction) => {
-                    let restriction = restriction.fuse();
-                    let authority = async {
-                        loop {
-                            if let Err(error) = cx.update(|cx| request.revalidate(cx)) { return error; }
-                            if executor.now().duration_since(started) >= Duration::from_secs(30) {
-                                return anyhow!("Native proposal restriction persistence timed out; no prompt was submitted");
-                            }
-                            executor.timer(Duration::from_millis(100)).await;
-                        }
-                    }.fuse();
-                    futures::pin_mut!(restriction, authority);
-                    futures::select_biased! {
-                        error = authority => Err(error),
-                        result = restriction => result,
-                    }
-                }
-                Err(error) => Err(error),
-            };
-            if let Err(error) = restricted {
-                let outcome = if request.cancelled.is_closed() || !request.cancelled.is_empty() { DoctorRepairOperationOutcome::Cancelled } else { DoctorRepairOperationOutcome::Failed };
-                return Ok(DoctorNativeRepairResult { session_id: None, outcome, detail: DiagnosticText::new(format!("Native proposal initialization stopped: {error}. No prompt was submitted.")) });
-            }
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
-            request.record_session(&session, now, cx).await?;
-            request.window.update(cx, |_, window, cx| {
-                request.revalidate(cx)?;
-                this.update(cx, |panel, cx| {
-                    panel.set_base_view(AgentThread { conversation_view: conversation.clone() }.into(), false, window, cx);
-                })?;
-                Ok::<_, anyhow::Error>(())
-            })??;
-            let prepare = cx.update(|cx| {
-                request.revalidate(cx)?;
-                let configured = language_model::LanguageModelRegistry::read_global(cx).default_model()
-                    .ok_or_else(|| anyhow!("Reviewed native repair model is unavailable"))?;
-                anyhow::ensure!(configured.provider.id().0.as_ref() == request.provider
-                    && configured.model.id().0.as_ref() == request.model, "Reviewed native repair model changed");
-                native.update(cx, |thread, cx| thread.set_model(configured.model, cx));
-                request.mark_prompt_submitted(cx)?;
-                Ok::<_, anyhow::Error>(thread.update(cx, |thread, cx| thread.send(vec![request.prompt.clone().into()], cx)))
-            });
-            let send = match prepare {
-                Ok(send) => send,
-                Err(error) => return Ok(DoctorNativeRepairResult { session_id: Some(session), outcome: DoctorRepairOperationOutcome::Failed, detail: DiagnosticText::new(error.to_string()) }),
-            };
-            let outcome = {
-                let send = send.fuse();
-                let authority = async {
-                    loop {
-                        if let Err(error) = cx.update(|cx| request.revalidate(cx)) { return error; }
-                        executor.timer(Duration::from_millis(100)).await;
-                    }
-                }.fuse();
-                futures::pin_mut!(send, authority);
-                futures::select_biased! {
-                    error = authority => Err(error),
-                    response = send => Ok(response),
-                }
-            };
-            let (operation, detail) = match outcome {
-                Err(error) => {
-                    let cancellation = thread.update(cx, |thread, cx| thread.cancel(cx));
-                    cancellation.await;
-                    (if request.cancelled.is_closed() || !request.cancelled.is_empty() { DoctorRepairOperationOutcome::Cancelled } else { DoctorRepairOperationOutcome::Failed },
-                        DiagnosticText::new(format!("Native session cancelled through AcpThread: {error}. Reached source changes remain in normal review; no fix is verified.")))
-                }
-                Ok(Ok(Some(response))) if response.stop_reason == acp::StopReason::EndTurn => (
-                    DoctorRepairOperationOutcome::AwaitingUserAction,
-                    DiagnosticText::new("Native proposal turn ended. Inspect the existing session and normal change review; separately review and rerun the relevant validation target. Agent text is not verification.")),
-                Ok(_) => (DoctorRepairOperationOutcome::Failed, DiagnosticText::new("Native proposal did not reach a complete normal turn. Inspect the existing session error surface; no fix is verified.")),
-            };
-            Ok(DoctorNativeRepairResult { session_id: Some(session), outcome: operation, detail })
-        })
-    }
-
-    fn ensure_doctor_events_installed(
-        &mut self,
-        conversation_view: &Entity<ConversationView>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(connection) = conversation_view.read(cx).as_native_connection(cx) else {
-            return;
-        };
-        let id = connection.0.entity_id();
-        if self
-            ._doctor_subscription
-            .as_ref()
-            .is_some_and(|(current, _)| *current == id)
-        {
-            return;
-        }
-        let context_connection = connection.clone();
-        let subscription = cx.subscribe_in(
-            &connection.0,
-            window,
-            move |this, _, request: &agent::DoctorOpenRequest, window, cx| {
-                if request.project != this.project {
-                    return;
-                }
-                let workspace = this.workspace.clone();
-                let request = request.clone();
-                let panel = cx.entity().downgrade();
-                let context_connection = context_connection.clone();
-                // Revealing the editor inspects dock panels, including this subscriber.
-                window.defer(cx, move |window, cx| {
-                    let result = workspace.update(cx, |workspace, cx| {
-                        anyhow::ensure!(cx.has_flag::<feature_flags::CopperDoctor>(), "Copper Doctor is disabled");
-                        anyhow::ensure!(workspace.project() == &request.project, "Doctor project scope changed");
-                        anyhow::ensure!(
-                            !request.project.read(cx).is_isolated_recipe_test(),
-                            "Isolated recipe execution cannot open other desktop surfaces"
-                        );
-                        diagnostics::doctor_view::DoctorView::deploy(workspace, &diagnostics::Doctor, window, cx);
-                        workspace.item_of_type::<diagnostics::doctor_view::DoctorView>(cx)
-                            .ok_or_else(|| anyhow::anyhow!("Doctor desktop view is unavailable"))
-                    }).and_then(|result| result);
-                    match result {
-                        Ok(view) => {
-                            if let Err(error) = panel.update(cx, |panel, cx| {
-                                let session_id = request.session_id.clone();
-                                if panel._doctor_context_subscription.as_ref().is_some_and(|(entity, session, _)| *entity == view.entity_id() && *session == session_id) {
-                                    return;
-                                }
-                                let project = request.project.clone();
-                                let subscription = cx.subscribe(&view, {
-                                    let context_connection = context_connection.clone();
-                                    let session_id = session_id.clone();
-                                    let project = project.clone();
-                                    move |panel, view, _: &diagnostics::doctor_view::DoctorEvidenceUpdated, cx| {
-                                        if panel.project != project { return; }
-                                        if let Some(summary) = view.read(cx).conversation_context(cx)
-                                            && let Err(error) = context_connection.record_doctor_context(&session_id, &project, &summary, cx)
-                                        {
-                                            log::warn!("Doctor conversation context unavailable: {error}");
-                                            view.update(cx, |view, cx| view.conversation_context_failed(cx));
-                                        }
-                                    }
-                                });
-                                panel._doctor_context_subscription = Some((view.entity_id(), session_id.clone(), subscription));
-                                if let Some(summary) = view.read(cx).conversation_context(cx)
-                                    && let Err(error) = context_connection.record_doctor_context(&session_id, &project, &summary, cx)
-                                {
-                                    log::warn!("Doctor conversation context unavailable: {error}");
-                                    view.update(cx, |view, cx| view.conversation_context_failed(cx));
-                                }
-                            }) {
-                                request.complete(Err(error));
-                                return;
-                            }
-                            window.on_next_frame(move |window, cx| {
-                            let focused = view.focus_handle(cx).contains_focused(window, cx);
-                            request.complete(if focused { Ok(()) } else {
-                                Err(anyhow::anyhow!("Doctor could not receive focus in the project editor; invoke Doctor again"))
-                            });
-                            });
-                        },
-                        Err(error) => request.complete(Err(error)),
-                    }
-                });
-            },
-        );
-        self._doctor_subscription = Some((id, subscription));
     }
 
     fn ensure_sibling_host_installed(
@@ -6510,13 +5613,13 @@ impl Panel for AgentPanel {
     }
 
     fn position_is_valid(&self, position: DockPosition) -> bool {
-        position != DockPosition::Bottom
+        matches!(position, DockPosition::Left | DockPosition::Right)
     }
 
     fn set_position(&mut self, position: DockPosition, _: &mut Window, cx: &mut Context<Self>) {
         let side = match position {
             DockPosition::Left => "left",
-            DockPosition::Right | DockPosition::Bottom => "right",
+            DockPosition::Right | DockPosition::Bottom | DockPosition::Top => "right",
         };
         telemetry::event!("Agent Panel Side Changed", side = side);
         settings::update_settings_file(self.fs.clone(), cx, move |settings, _| {
@@ -6531,14 +5634,14 @@ impl Panel for AgentPanel {
         let settings = AgentSettings::get_global(cx);
         match self.position(window, cx) {
             DockPosition::Left | DockPosition::Right => settings.default_width,
-            DockPosition::Bottom => settings.default_height,
+            DockPosition::Bottom | DockPosition::Top => settings.default_height,
         }
     }
 
     fn min_size(&self, window: &Window, cx: &App) -> Option<Pixels> {
         match self.position(window, cx) {
             DockPosition::Left | DockPosition::Right => Some(MIN_PANEL_WIDTH),
-            DockPosition::Bottom => None,
+            DockPosition::Bottom | DockPosition::Top => None,
         }
     }
 
@@ -7086,6 +6189,516 @@ impl AgentPanel {
         }
     }
 
+    pub(crate) fn editor_specification_conversation(
+        &mut self,
+        specification: &agent::SpecificationOverview,
+        session: Option<&agent::SpecificationSession>,
+        require_session: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Entity<ConversationView>> {
+        let already_open = session.is_some_and(|session| {
+            self.active_agent_thread(cx)
+                .is_some_and(|thread| thread.read(cx).session_id().0.as_ref() == session.session_id)
+        });
+        if !already_open {
+            if let Some(session) = session
+                && native_project_session_available(&self.project, &session.session_id, cx)
+            {
+                self.open_thread(
+                    acp::SessionId::new(session.session_id.clone()),
+                    None,
+                    None,
+                    window,
+                    cx,
+                );
+            } else {
+                anyhow::ensure!(
+                    !require_session,
+                    "The recorded conversation is unavailable in this project"
+                );
+                let usable = self.active_native_agent_thread(cx).is_some_and(|thread| {
+                    thread
+                        .read(cx)
+                        .specification_overview()
+                        .is_none_or(|overview| overview.path == specification.path)
+                });
+                if !usable {
+                    self.selected_agent = Agent::NativeAgent;
+                    self.activate_new_thread(false, AgentThreadSource::AgentPanel, window, cx);
+                }
+            }
+        }
+        self.active_conversation_view()
+            .cloned()
+            .context("Open the built-in agent for this specification")
+    }
+
+    fn specification_workspace_action(
+        workspace: &mut Workspace,
+        action: SpecificationAction,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        let Some(panel) = workspace.panel::<AgentPanel>(cx) else {
+            return;
+        };
+        Self::reveal_conversation(workspace, true, window, cx);
+        panel.update(cx, |panel, cx| {
+            panel.run_specification_action(action, true, cx)
+        });
+    }
+
+    fn run_specification_action(
+        &mut self,
+        action: SpecificationAction,
+        prefer_editor: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(native) = self.active_native_agent_thread(cx) else {
+            self.show_specification_error(
+                "Open a built-in agent conversation to work with a specification",
+                cx,
+            );
+            return;
+        };
+        let Some(conversation) = self.active_agent_thread(cx) else {
+            return;
+        };
+        if conversation.read(cx).status() != acp_thread::ThreadStatus::Idle {
+            self.show_specification_error("Wait for the current agent turn to finish", cx);
+            return;
+        }
+        let project = self.project.read(cx);
+        let editor_path = prefer_editor
+            .then(|| {
+                project
+                    .active_entry()
+                    .and_then(|entry| project.path_for_entry(entry, cx))
+                    .and_then(|path| project.absolute_path(&path, cx))
+                    .filter(|path| path.extension().is_some_and(|extension| extension == "md"))
+            })
+            .flatten();
+        let load = native.update(cx, |thread, cx| {
+            thread.resume_specification(editor_path, cx)
+        });
+        cx.spawn(async move |panel, cx| {
+            let result: Result<()> = async {
+                load.await?;
+                let action = match action {
+                    SpecificationAction::Resume => return Ok(()),
+                    SpecificationAction::Review => "Independently review this revision and show me the findings.".to_owned(),
+                    SpecificationAction::Drift => "Check this specification against the current code and show me the evidence.".to_owned(),
+                    SpecificationAction::Findings => "Show me the blocking review findings and help me resolve them.".to_owned(),
+                    SpecificationAction::Approval => "Show me what needs my decision before I approve this revision.".to_owned(),
+                    SpecificationAction::Plan => "Prepare the implementation plan and tasks for the approved revision.".to_owned(),
+                    SpecificationAction::StartTask(id) => format!("Start {id} and record its acceptance checks."),
+                    SpecificationAction::Verify => "Run any missing acceptance checks and show me the verification results.".to_owned(),
+                };
+                conversation.update(cx, |thread, cx| thread.send(vec![action.into()], cx)).await?;
+                Ok(())
+            }.await;
+            if let Err(error) = result {
+                panel.update(cx, |panel, cx| panel.show_specification_error(format!("{error:#}"), cx)).log_err();
+            }
+        }).detach();
+    }
+
+    fn show_specification_error(
+        &self,
+        message: impl Into<std::borrow::Cow<'static, str>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.workspace
+            .update(cx, |workspace, cx| {
+                workspace.show_toast(
+                    workspace::Toast::new(
+                        workspace::notifications::NotificationId::unique::<ResumeSpecification>(),
+                        message,
+                    )
+                    .autohide(),
+                    cx,
+                );
+            })
+            .log_err();
+    }
+
+    fn open_specification_file(&self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(workspace) = self.workspace.upgrade() {
+            workspace.update(cx, |workspace, cx| {
+                workspace
+                    .open_abs_path(path, workspace::OpenOptions::default(), window, cx)
+                    .detach_and_log_err(cx);
+            });
+        }
+    }
+
+    fn render_specification_header(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use agent::SpecificationPhase;
+        use ui::{Button, ButtonSize, ButtonStyle, Checkbox, ToggleState};
+
+        let native = self.active_native_agent_thread(cx)?;
+        if self
+            .specification_observation
+            .as_ref()
+            .is_none_or(|(id, _)| *id != native.entity_id())
+        {
+            let observation = cx.observe(&native, |_, _, cx| cx.notify());
+            self.specification_observation = Some((native.entity_id(), observation));
+            self.specification_details_open = false;
+        }
+        let thread = native.read(cx);
+        if !thread.in_specification_workflow() {
+            return None;
+        }
+        let color = cx.theme().colors();
+        let header = v_flex()
+            .flex_none()
+            .gap_1p5()
+            .px_3()
+            .py_2()
+            .border_b_1()
+            .border_color(color.border_variant)
+            .bg(color.toolbar_background);
+        let Some(specification) = thread.specification_overview().cloned() else {
+            return Some(
+                header
+                    .child(
+                        Label::new("Specification · Clarify requirements").size(LabelSize::Small),
+                    )
+                    .into_any_element(),
+            );
+        };
+        let active_task = thread.active_specification_task().map(str::to_owned);
+        let busy = self
+            .active_agent_thread(cx)
+            .is_some_and(|thread| thread.read(cx).status() == acp_thread::ThreadStatus::Generating);
+        let complete = specification
+            .tasks
+            .iter()
+            .filter(|task| task.complete)
+            .count();
+        let verified = specification
+            .criteria
+            .iter()
+            .filter(|criterion| criterion.passed == Some(true))
+            .count();
+        let (stage, tone, next) = match specification.phase {
+            SpecificationPhase::Draft => (
+                "Draft",
+                Color::Muted,
+                Some(("Review revision", SpecificationAction::Review)),
+            ),
+            SpecificationPhase::NeedsReview => (
+                "Revision needs review",
+                Color::Warning,
+                Some(("Review revision", SpecificationAction::Review)),
+            ),
+            SpecificationPhase::ResolveFindings => (
+                "Blocking review findings",
+                Color::Warning,
+                Some(("Discuss findings", SpecificationAction::Findings)),
+            ),
+            SpecificationPhase::AwaitingApproval => (
+                "Awaiting approval",
+                Color::Warning,
+                Some(("Discuss approval", SpecificationAction::Approval)),
+            ),
+            SpecificationPhase::ReadyToPlan => (
+                "Approved",
+                Color::Success,
+                Some(("Prepare tasks", SpecificationAction::Plan)),
+            ),
+            SpecificationPhase::Implementation => (
+                "Implementation",
+                Color::Default,
+                specification
+                    .tasks
+                    .iter()
+                    .find(|task| !task.complete && task.blocked_by.is_empty())
+                    .map(|task| {
+                        (
+                            if active_task.as_deref() == Some(task.id.as_str()) {
+                                "Resume task"
+                            } else {
+                                "Start next task"
+                            },
+                            SpecificationAction::StartTask(task.id.clone()),
+                        )
+                    }),
+            ),
+            SpecificationPhase::Verification => (
+                "Verification",
+                Color::Warning,
+                Some(("Check evidence", SpecificationAction::Verify)),
+            ),
+            SpecificationPhase::Verified => ("Verified", Color::Success, None),
+        };
+        let show_details = self.specification_details_open;
+        let path = specification.path.clone();
+        let short = |revision: Option<&str>| -> String {
+            revision.map_or_else(
+                || "Pending".into(),
+                |revision| revision.chars().take(10).collect(),
+            )
+        };
+        Some(
+            header
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .justify_between()
+                        .child(
+                            Label::new(specification.title.clone())
+                                .truncate()
+                                .size(LabelSize::Small),
+                        )
+                        .child(
+                            div()
+                                .debug_selector(|| "open-feature-specification".into())
+                                .child(
+                                    Button::new("open-feature-specification", "Open spec")
+                                        .size(ButtonSize::Compact)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.open_specification_file(path.clone(), window, cx)
+                                        })),
+                                ),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_1p5()
+                        .child(Label::new(stage).size(LabelSize::Small).color(tone))
+                        .when(!specification.tasks.is_empty(), |row| {
+                            row.child(
+                                Label::new(format!(
+                                    "{complete}/{} tasks",
+                                    specification.tasks.len()
+                                ))
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                            )
+                        })
+                        .when(!specification.criteria.is_empty(), |row| {
+                            row.child(
+                                Label::new(format!(
+                                    "{verified}/{} criteria passed",
+                                    specification.criteria.len()
+                                ))
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                            )
+                        }),
+                )
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_1p5()
+                        .when_some(next, |row, (label, action)| {
+                            row.child(
+                                div()
+                                    .debug_selector(|| "specification-next-action".into())
+                                    .child(
+                                        Button::new("specification-next-action", label)
+                                            .size(ButtonSize::Compact)
+                                            .style(ButtonStyle::Filled)
+                                            .disabled(busy)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.run_specification_action(
+                                                    action.clone(),
+                                                    false,
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
+                            )
+                        })
+                        .child(
+                            div()
+                                .debug_selector(|| "specification-details".into())
+                                .child(
+                                    Button::new(
+                                        "specification-details",
+                                        if show_details {
+                                            "Hide details"
+                                        } else {
+                                            "Details"
+                                        },
+                                    )
+                                    .size(ButtonSize::Compact)
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.specification_details_open =
+                                                !this.specification_details_open;
+                                            cx.notify();
+                                        },
+                                    )),
+                                ),
+                        ),
+                )
+                .when(show_details, |header| {
+                    let links = [
+                        ("Plan", specification.plan_path),
+                        ("Tasks file", specification.tasks_path),
+                        ("Evidence file", specification.verification_path),
+                    ];
+                    let details = v_flex()
+                        .debug_selector(|| "specification-details-content".into())
+                        .id("specification-details-content")
+                        .gap_2()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(color.border_variant)
+                        .max_h(rems(14.))
+                        .overflow_y_scroll()
+                        .child(
+                            h_flex()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(
+                                    Label::new(format!(
+                                        "Current {}",
+                                        short(Some(&specification.revision))
+                                    ))
+                                    .size(LabelSize::Small),
+                                )
+                                .child(
+                                    Label::new(format!(
+                                        "Reviewed {}",
+                                        short(specification.reviewed.as_deref())
+                                    ))
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted),
+                                )
+                                .child(
+                                    Label::new(format!(
+                                        "Approved {}",
+                                        short(specification.approved.as_deref())
+                                    ))
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted),
+                                ),
+                        )
+                        .when(specification.findings > 0, |details| {
+                            details.child(
+                                Label::new(if specification.findings == 1 {
+                                    "1 review finding in chat".to_owned()
+                                } else {
+                                    format!("{} review findings in chat", specification.findings)
+                                })
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                            )
+                        })
+                        .child(
+                            h_flex()
+                                .flex_wrap()
+                                .gap_1()
+                                .children(links.into_iter().filter_map(|(label, path)| {
+                                    path.map(|path| {
+                                        Button::new(
+                                            format!("open-specification-artifact-{label}"),
+                                            label,
+                                        )
+                                        .size(ButtonSize::Compact)
+                                        .on_click(
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.open_specification_file(
+                                                    path.clone(),
+                                                    window,
+                                                    cx,
+                                                )
+                                            }),
+                                        )
+                                    })
+                                })),
+                        )
+                        .children(specification.tasks.into_iter().map(|task| {
+                            let running = active_task.as_deref() == Some(task.id.as_str());
+                            let id = task.id.clone();
+                            let runnable = !task.complete
+                                && task.blocked_by.is_empty()
+                                && specification.phase == SpecificationPhase::Implementation;
+                            h_flex()
+                                .gap_2()
+                                .items_start()
+                                .child(
+                                    Checkbox::new(
+                                        format!("specification-task-checkbox-{}", task.id),
+                                        if task.complete {
+                                            ToggleState::Selected
+                                        } else {
+                                            ToggleState::Unselected
+                                        },
+                                    )
+                                    .visualization_only(true),
+                                )
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .child(
+                                            Label::new(task.id.clone())
+                                                .size(LabelSize::Small)
+                                                .color(Color::Muted),
+                                        )
+                                        .child(Label::new(task.description).size(LabelSize::Small)),
+                                )
+                                .when(running && busy, |row| {
+                                    row.child(
+                                        Label::new("In progress")
+                                            .size(LabelSize::Small)
+                                            .color(Color::Muted),
+                                    )
+                                })
+                                .when(!task.complete && !task.blocked_by.is_empty(), |row| {
+                                    row.child(
+                                        Label::new(format!(
+                                            "Blocked by {}",
+                                            task.blocked_by.join(", ")
+                                        ))
+                                        .size(LabelSize::Small)
+                                        .color(Color::Warning),
+                                    )
+                                })
+                                .when(runnable && !(running && busy), |row| {
+                                    row.child(
+                                        Button::new(
+                                            format!("start-specification-task-{}", task.id),
+                                            if running { "Resume" } else { "Start task" },
+                                        )
+                                        .size(ButtonSize::Compact)
+                                        .disabled(busy)
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.run_specification_action(
+                                                    SpecificationAction::StartTask(id.clone()),
+                                                    false,
+                                                    cx,
+                                                )
+                                            }),
+                                        ),
+                                    )
+                                })
+                        }))
+                        .children(specification.criteria.into_iter().map(|criterion| {
+                            let (status, color) = match criterion.passed {
+                                Some(true) => ("Passed", Color::Success),
+                                Some(false) => ("Failed or interrupted", Color::Error),
+                                None => ("Unverified", Color::Muted),
+                            };
+                            h_flex()
+                                .gap_2()
+                                .justify_between()
+                                .child(Label::new(criterion.id).size(LabelSize::Small))
+                                .child(Label::new(status).size(LabelSize::Small).color(color))
+                        }));
+                    header.child(details)
+                })
+                .into_any_element(),
+        )
+    }
+
     fn render_panel_options_menu(
         &self,
         _window: &mut Window,
@@ -7117,6 +6730,8 @@ impl AgentPanel {
                         .as_native_thread(cx)
                         .is_some_and(|thread| !thread.read(cx).is_generating_title())
             });
+
+        let native_spec_actions = self.active_native_agent_thread(cx).is_some();
 
         let has_thread_messages = conversation_view.as_ref().is_some_and(|conversation_view| {
             conversation_view.read(cx).has_user_submitted_prompt(cx)
@@ -7159,6 +6774,17 @@ impl AgentPanel {
                 move |window, cx| {
                     Some(ContextMenu::build(window, cx, |mut menu, _window, cx| {
                         menu = menu.context(menu_action_context.clone());
+                        if native_spec_actions {
+                            menu = menu
+                                .header("Specifications")
+                                .action("Resume Specification", Box::new(ResumeSpecification))
+                                .action("Review Specification", Box::new(ReviewSpecification))
+                                .action(
+                                    "Check Specification Drift",
+                                    Box::new(CheckSpecificationDrift),
+                                )
+                                .separator();
+                        }
 
                         if has_thread_messages {
                             menu = menu.header("Current Thread");
@@ -7223,22 +6849,7 @@ impl AgentPanel {
                                 .separator()
                                 .header("Context")
                                 .action("Skills", Box::new(ManageSkills))
-                                .entry("Recipes and Schedules", None, {
-                                    let workspace = workspace.clone();
-                                    move |window, cx| {
-                                        workspace
-                                            .update(cx, |workspace, cx| {
-                                                if let Some(panel) =
-                                                    workspace.panel::<AgentPanel>(cx)
-                                                {
-                                                    panel.update(cx, |panel, cx| {
-                                                        panel.manage_recipes(None, window, cx)
-                                                    });
-                                                }
-                                            })
-                                            .log_err();
-                                    }
-                                });
+                                .action("Recipes", Box::new(ManageRecipes));
 
                             if project_agents_md_path.is_some() || global_agents_md_loaded {
                                 if global_agents_md_loaded {
@@ -8044,6 +7655,18 @@ impl Render for AgentPanel {
             .on_action(cx.listener(Self::open_active_thread_as_markdown))
             .on_action(cx.listener(Self::manage_skills))
             .on_action(cx.listener(Self::toggle_options_menu))
+            .on_action(cx.listener(|this, _: &ResumeSpecification, _, cx| {
+                cx.stop_propagation();
+                this.run_specification_action(SpecificationAction::Resume, true, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ReviewSpecification, _, cx| {
+                cx.stop_propagation();
+                this.run_specification_action(SpecificationAction::Review, true, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CheckSpecificationDrift, _, cx| {
+                cx.stop_propagation();
+                this.run_specification_action(SpecificationAction::Drift, true, cx);
+            }))
             .on_action(cx.listener(Self::increase_font_size))
             .on_action(cx.listener(Self::decrease_font_size))
             .on_action(cx.listener(Self::reset_font_size))
@@ -8064,6 +7687,7 @@ impl Render for AgentPanel {
                 }
             }))
             .child(self.render_toolbar(window, cx))
+            .children(self.render_specification_header(cx))
             .children(self.render_new_user_onboarding(window, cx))
             .map(|parent| match self.visible_surface() {
                 VisibleSurface::Uninitialized if !self.has_open_project(cx) => {
@@ -9243,3811 +8867,6 @@ mod tests {
             "writing the init command must not mark the terminal as having received \
              user keyboard input"
         );
-    }
-
-    #[cfg(all(unix, feature = "multiplayer-tools"))]
-    #[gpui::test]
-    async fn test_inline_real_pty_preserves_parent_draft_and_entry_preference(
-        cx: &mut TestAppContext,
-    ) {
-        assert_inline_real_pty_preserves_parent_draft(
-            false,
-            false,
-            false,
-            InlineTerminalCompletion::NaturalExit,
-            cx,
-        )
-        .await;
-    }
-
-    #[cfg(all(unix, feature = "multiplayer-tools"))]
-    #[gpui::test]
-    async fn test_unassociated_inline_real_pty_preserves_parent_draft(cx: &mut TestAppContext) {
-        assert_inline_real_pty_preserves_parent_draft(
-            true,
-            false,
-            false,
-            InlineTerminalCompletion::NaturalExit,
-            cx,
-        )
-        .await;
-    }
-
-    #[cfg(all(unix, feature = "multiplayer-tools"))]
-    #[gpui::test]
-    async fn test_inline_real_pty_exit_preserves_another_selected_draft(cx: &mut TestAppContext) {
-        assert_inline_real_pty_preserves_parent_draft(
-            false,
-            true,
-            false,
-            InlineTerminalCompletion::NaturalExit,
-            cx,
-        )
-        .await;
-    }
-
-    #[cfg(all(unix, feature = "multiplayer-tools"))]
-    #[gpui::test]
-    async fn test_inline_real_pty_exit_rejects_replaced_history_owner(cx: &mut TestAppContext) {
-        assert_inline_real_pty_preserves_parent_draft(
-            false,
-            false,
-            true,
-            InlineTerminalCompletion::NaturalExit,
-            cx,
-        )
-        .await;
-    }
-
-    #[cfg(all(unix, feature = "multiplayer-tools"))]
-    #[gpui::test]
-    async fn test_inline_running_terminal_menu_scopes_scroll_and_selected_stop(
-        cx: &mut TestAppContext,
-    ) {
-        use crate::collaborative_composer::CollaborativeComposerAdapter;
-        use crate::conversation_view::ThreadView;
-
-        type Registrations = (
-            workspace::collaborative_composer::CollaborativeComposerRegistration,
-            workspace::collaborative_timeline::CollaborativeTimelineRegistration,
-        );
-
-        fn mount_footer(
-            panel: &Entity<AgentPanel>,
-            registrations: &mut Option<Registrations>,
-            cx: &mut VisualTestContext,
-        ) {
-            let workspace = panel.read_with(cx, |panel, _| {
-                panel.workspace.upgrade().expect("canonical workspace")
-            });
-            let adapter = cx
-                .update(|_, cx| {
-                    CollaborativeComposerAdapter::from_agent_panel(panel, &workspace, cx)
-                })
-                .expect("canonical active-conversation adapter");
-            let timeline = cx
-                .update(|_, cx| {
-                    crate::collaborative_timeline::CollaborativeTimelineAdapter::from_agent_panel(
-                        panel, &workspace, cx,
-                    )
-                })
-                .expect("canonical active-conversation timeline adapter");
-            workspace.update(cx, |workspace, cx| {
-                if let Some((composer, timeline)) = registrations.take() {
-                    assert!(workspace.unregister_collaborative_composer_provider(composer, cx));
-                    assert!(workspace.unregister_collaborative_timeline_provider(timeline, cx));
-                }
-                let composer = adapter
-                    .register_in_workspace(workspace, cx)
-                    .expect("canonical footer registration");
-                let timeline = timeline
-                    .register_in_workspace(workspace, cx)
-                    .expect("canonical timeline registration");
-                *registrations = Some((composer, timeline));
-            });
-            if workspace.read_with(cx, |workspace, _| workspace.workspace_presentation())
-                != workspace::WorkspacePresentation::Collaborative
-            {
-                cx.dispatch_action(workspace::SwitchToCollaborativeWorkspace);
-                cx.run_until_parked();
-            }
-            workspace.update_in(cx, |workspace, window, cx| {
-                workspace.close_all_docks(window, cx);
-                AgentPanel::reveal_conversation(workspace, true, window, cx);
-            });
-            cx.run_until_parked();
-            cx.refresh().expect("mounted conversation footer");
-            for _ in 0..2 {
-                cx.update(|window, cx| window.simulate_next_frame(cx));
-                cx.refresh().expect("settled conversation mounting frame");
-                cx.run_until_parked();
-            }
-            assert!(cx.debug_bounds("COLLABORATIVE-COMPOSER-FOOTER").is_some());
-        }
-
-        fn open_menu(cx: &mut VisualTestContext) {
-            cx.refresh().expect("running-terminal footer");
-            let footer = cx
-                .debug_bounds("COLLABORATIVE-COMPOSER-FOOTER")
-                .expect("mounted footer");
-            let trigger = cx
-                .debug_bounds("ICON-Terminal")
-                .expect("actual terminal trigger");
-            assert!(
-                footer.contains(&trigger.center()),
-                "trigger must be inside footer"
-            );
-            cx.simulate_click(trigger.center(), Modifiers::default());
-            cx.run_until_parked();
-            cx.refresh().expect("rendered running-terminal menu");
-        }
-
-        fn select_item(submenu: &'static str, item: &'static str, cx: &mut VisualTestContext) {
-            let bounds = cx
-                .debug_bounds(submenu)
-                .expect("actual scoped terminal submenu");
-            cx.simulate_click(bounds.center(), Modifiers::default());
-            cx.run_until_parked();
-            cx.refresh().expect("rendered per-terminal submenu");
-            let bounds = cx.debug_bounds(item).expect("actual per-terminal action");
-            if item == "MENU_ITEM-Stop Process" {
-                cx.dispatch_action(menu::SelectLast);
-                cx.dispatch_action(menu::Confirm);
-            } else {
-                cx.simulate_click(bounds.center(), Modifiers::default());
-            }
-            cx.run_until_parked();
-            cx.refresh().expect("selected terminal action");
-        }
-
-        async fn wait_for_output(
-            terminal: &Entity<terminal::Terminal>,
-            marker: &str,
-            cx: &mut VisualTestContext,
-        ) {
-            let deadline = Instant::now() + Duration::from_secs(10);
-            loop {
-                cx.run_until_parked();
-                if terminal.read_with(cx, |terminal, _| {
-                    terminal
-                        .get_content()
-                        .lines()
-                        .any(|line| line.trim() == marker)
-                }) {
-                    break;
-                }
-                if Instant::now() >= deadline {
-                    let (process_id, is_pty, keyboard_input_sent, content) =
-                        terminal.read_with(cx, |terminal, _| {
-                            (
-                                terminal.pid(),
-                                terminal.is_pty(),
-                                terminal.keyboard_input_sent(),
-                                terminal.last_n_non_empty_lines(20),
-                            )
-                        });
-                    let input_log = terminal.update(cx, |terminal, _| terminal.take_input_log());
-                    panic!(
-                        "real PTY output missing: {marker}; process_id={process_id:?}, is_pty={is_pty}, keyboard_input_sent={keyboard_input_sent}, content={content:?}, input_log={input_log:?}"
-                    );
-                }
-                cx.executor().timer(Duration::from_millis(50)).await;
-            }
-        }
-
-        async fn spawn_inline(
-            panel: &Entity<AgentPanel>,
-            parent: &Entity<ThreadView>,
-            title: &str,
-            independent_execution: bool,
-            command: &str,
-            marker: &str,
-            cx: &mut VisualTestContext,
-        ) -> (
-            TerminalId,
-            Entity<TerminalView>,
-            Entity<terminal::Terminal>,
-            u32,
-        ) {
-            cx.update(|_, cx| {
-                assert_eq!(
-                    TerminalSettings::get_global(cx).shell,
-                    task::Shell::Program("/bin/sh".into()),
-                    "File-action fixture must retain its authored shell settings"
-                );
-                let mut settings = AgentSettings::get_global(cx).clone();
-                settings.terminal_init_command = Some(command.into());
-                AgentSettings::override_global(settings, cx);
-            });
-            let context = parent
-                .read_with(cx, |parent, cx| parent.inline_terminal_context(cx))
-                .expect("canonical source-bound context");
-            let previous_ids = panel.read_with(cx, |panel, _| {
-                panel.terminals.keys().copied().collect::<Vec<_>>()
-            });
-            if independent_execution {
-                // Independent siblings exercise selected Stop; repeated File Open reuses one live shell.
-                let (terminal_id, terminal) = panel
-                    .update_in(cx, |panel, window, cx| {
-                        panel.spawn_inline_terminal(context.clone(), None, window, cx)
-                    })
-                    .await
-                    .expect("independent canonical sibling execution");
-                parent
-                    .update_in(cx, |parent, window, cx| {
-                        parent.attach_inline_terminal(terminal_id, terminal, window, cx)
-                    })
-                    .expect("independent sibling inline placement");
-            } else {
-                cx.dispatch_action(NewTerminalThread);
-            }
-            let deadline = Instant::now() + Duration::from_secs(10);
-            let (terminal_id, terminal_view) = loop {
-                cx.run_until_parked();
-                let created = panel.read_with(cx, |panel, _| {
-                    panel
-                        .terminals
-                        .iter()
-                        .filter(|(terminal_id, _)| !previous_ids.contains(terminal_id))
-                        .map(|(terminal_id, terminal)| (*terminal_id, terminal.view.clone()))
-                        .collect::<Vec<_>>()
-                });
-                assert!(
-                    created.len() <= 1,
-                    "File action must create only one terminal"
-                );
-                if let Some(created) = created.into_iter().next() {
-                    break created;
-                }
-                assert!(
-                    Instant::now() < deadline,
-                    "the production File action must allocate its canonical inline PTY"
-                );
-                cx.executor().timer(Duration::from_millis(50)).await;
-            };
-            terminal_view.update(cx, |view, cx| view.set_custom_title(Some(title.into()), cx));
-            panel.update(cx, |panel, cx| {
-                panel.persist_terminal_metadata(terminal_id, cx)
-            });
-            let terminal = terminal_view.read_with(cx, |view, _| view.terminal().clone());
-            // The foreground process group changes during commands; ownership belongs to the PTY child.
-            let process_id = terminal
-                .read_with(cx, |terminal, _| {
-                    terminal.pid_getter().map(|getter| getter.fallback_pid())
-                })
-                .expect("owned real PTY process");
-            println!(
-                "INLINE_REAL_PTY_OWNER process_id={} role={title}",
-                process_id.as_u32()
-            );
-            wait_for_output(&terminal, marker, cx).await;
-            cx.refresh()
-                .expect("production File action inline placement");
-            let workspace = panel.read_with(cx, |panel, _| {
-                panel.workspace.upgrade().expect("canonical workspace")
-            });
-            workspace.read_with(cx, |workspace, cx| {
-                assert_eq!(
-                    workspace.workspace_presentation(),
-                    workspace::WorkspacePresentation::Collaborative
-                );
-                assert!(
-                    workspace.all_docks().into_iter().all(|dock| {
-                        !dock
-                            .read(cx)
-                            .visible_panel()
-                            .is_some_and(|panel| panel.is_agent_panel(cx))
-                    }),
-                    "File Open Terminal must stay inside the integrated conversation"
-                );
-            });
-            let history = cx.update(|_, cx| {
-                TerminalThreadMetadataStore::try_global(cx).expect("canonical terminal history")
-            });
-            history.read_with(cx, |history, _| {
-                let recorded = history
-                    .entry(terminal_id)
-                    .and_then(|metadata| metadata.inline_context.as_ref())
-                    .expect("File action must retain its inline parent association");
-                assert_eq!(recorded.thread_id, context.thread_id);
-                assert_eq!(recorded.session_id, context.session_id);
-            });
-            terminal_view.update_in(cx, |view, window, cx| {
-                assert!(
-                    view.focus_handle(cx).contains_focused(window, cx),
-                    "File action must focus the inline PTY rather than its composer or dock: current={:?}, terminal={:?}, directly_focused={}",
-                    window.focused(cx),
-                    view.focus_handle(cx),
-                    view.focus_handle(cx).is_focused(window)
-                );
-            });
-            (terminal_id, terminal_view, terminal, process_id.as_u32())
-        }
-
-        let (panel, mut cx) = setup_visible_panel(cx).await;
-        let mut registrations = None;
-        cx.simulate_resize(size(px(1200.), px(700.)));
-        cx.executor().allow_parking();
-        let user_settings =
-            r#"{"terminal":{"shell":{"program":"/bin/sh"},"working_directory":"always_home"}}"#;
-        let settings_fs = panel.read_with(&cx, |panel, cx| {
-            panel
-                .workspace
-                .upgrade()
-                .expect("canonical workspace")
-                .read(cx)
-                .project()
-                .read(cx)
-                .fs()
-                .clone()
-        });
-        // Switching presentation rereads settings from the project's filesystem.
-        settings_fs
-            .atomic_write(paths::settings_file().clone(), user_settings.into())
-            .await
-            .expect("workspace presentation must update the authored fixture settings file");
-        cx.update(|_, cx| {
-            TerminalThreadMetadataStore::init_global(cx);
-            SettingsStore::update_global(cx, |store, cx| {
-                store
-                    .set_user_settings(user_settings, cx)
-                    .result()
-                    .expect("File-action fixture shell settings must parse");
-            });
-        });
-        open_thread_with_connection(&panel, StubAgentConnection::new(), &mut cx);
-        crate::test_support::type_draft_prompt(&panel, "Conversation A\n", &mut cx);
-        mount_footer(&panel, &mut registrations, &mut cx);
-        let parent_a = panel.read_with(&cx, |panel, cx| panel.active_thread_view(cx).expect("A"));
-        let thread_a = panel.read_with(&cx, |panel, cx| panel.active_thread_id(cx).expect("A id"));
-        let (sibling_id, sibling_view, sibling, sibling_process_id) = spawn_inline(
-            &panel,
-            &parent_a,
-            "FOOTER_A_SIBLING",
-            false,
-            "printf 'FOOTER_SIBLING_READY\\n'",
-            "FOOTER_SIBLING_READY",
-            &mut cx,
-        )
-        .await;
-        cx.refresh().expect("rendered sibling Background control");
-        let sibling_background = cx
-            .debug_bounds("inline-terminal-background")
-            .expect("only sibling terminal is eligible for Background");
-        cx.simulate_click(sibling_background.center(), Modifiers::default());
-        cx.run_until_parked();
-        assert!(sibling_view.read_with(&cx, |view, _| view.is_read_only()));
-        parent_a.update_in(&mut cx, |parent, window, cx| {
-            parent.message_editor.update(cx, |editor, cx| {
-                editor.editor().update(cx, |editor, cx| {
-                    editor.insert(&"Prefix before selected terminal\n".repeat(80), window, cx);
-                });
-            });
-        });
-        let (selected_id, selected_view, selected, selected_process_id) = spawn_inline(
-            &panel, &parent_a, "FOOTER_A_SELECTED", true,
-            "index=1; while [ \"$index\" -le 40 ]; do printf 'FOOTER_ROW_%02d\\n' \"$index\"; index=$((index+1)); done; printf 'FOOTER_SELECTED_READY\\n'",
-            "FOOTER_SELECTED_READY", &mut cx,
-        ).await;
-        selected_view.update_in(&mut cx, |view, window, cx| {
-            assert!(view.terminal().read(cx).is_pty());
-            assert!(!view.is_read_only());
-            assert!(view.focus_handle(cx).contains_focused(window, cx));
-        });
-        for _ in 0..3 {
-            cx.update(|window, cx| window.simulate_next_frame(cx));
-            cx.refresh().expect("settled production File entry layout");
-            cx.run_until_parked();
-        }
-        let terminal_body = selected.read_with(&cx, |terminal, _| {
-            terminal.last_content().terminal_bounds.bounds
-        });
-        let initial_timeline = cx
-            .debug_bounds("COLLABORATIVE-TIMELINE-REGION")
-            .expect("production File entry conversation viewport");
-        let initial_header = cx
-            .debug_bounds("inline-terminal-background")
-            .expect("production File entry header control");
-        assert!(terminal_body.size.width > px(0.) && terminal_body.size.height > px(0.));
-        let fully_contains = |viewport: &gpui::Bounds<Pixels>, body: &gpui::Bounds<Pixels>| {
-            body.origin.x >= viewport.origin.x
-                && body.origin.y >= viewport.origin.y
-                && body.bottom_right().x <= viewport.bottom_right().x
-                && body.bottom_right().y <= viewport.bottom_right().y
-        };
-        assert!(
-            fully_contains(&initial_timeline, &terminal_body)
-                && initial_timeline.contains(&initial_header.center()),
-            "File entry must reveal the measured terminal body before menu Scroll: body={terminal_body:?}, timeline={initial_timeline:?}, header={initial_header:?}"
-        );
-        parent_a.update_in(&mut cx, |parent, _, cx| {
-            let editor = parent.message_editor.read(cx).editor();
-            let viewport = editor
-                .read(cx)
-                .last_bounds()
-                .expect("production File entry inner viewport");
-            assert!(
-                fully_contains(viewport, &terminal_body)
-                    && viewport.contains(&initial_header.center()),
-                "File entry must reveal the terminal through the inner editor clipping viewport: body={terminal_body:?}, editor={viewport:?}, header={initial_header:?}"
-            );
-        });
-        cx.refresh().expect("mounted selected terminal");
-        let background = cx
-            .debug_bounds("inline-terminal-background")
-            .expect("actual selected terminal Background control");
-        selected_view.update_in(&mut cx, |view, window, cx| {
-            assert!(view.focus_handle(cx).contains_focused(window, cx));
-        });
-        cx.simulate_click(background.center(), Modifiers::default());
-        cx.run_until_parked();
-        assert!(selected_view.read_with(&cx, |view, _| view.is_read_only()));
-        parent_a.update_in(&mut cx, |parent, window, cx| {
-            assert!(
-                parent
-                    .message_editor
-                    .focus_handle(cx)
-                    .contains_focused(window, cx)
-            );
-            parent.message_editor.update(cx, |editor, cx| {
-                editor.editor().update(cx, |editor, cx| {
-                    editor.insert(&"Suffix after selected terminal\n".repeat(80), window, cx);
-                });
-            });
-        });
-        selected_view.update_in(&mut cx, |view, window, cx| {
-            assert!(
-                view.embedded_hidden_lines(window, cx) > 0,
-                "selected terminal must be the only long-output history control"
-            );
-        });
-        let text_before_stop =
-            parent_a.read_with(&cx, |parent, cx| parent.message_editor.read(cx).text(cx));
-        let history = cx.update(|_, cx| TerminalThreadMetadataStore::global(cx));
-        history.update(&mut cx, |history, cx| {
-            let mut metadata = history
-                .entry(selected_id)
-                .cloned()
-                .expect("selected history");
-            metadata
-                .inline_context
-                .as_mut()
-                .expect("inline context")
-                .collapsed = true;
-            history
-                .save_inline(metadata, cx)
-                .expect("retain collapsed state");
-        });
-        cx.run_until_parked();
-        let (focus_before_scroll, selections_before_scroll) =
-            parent_a.update_in(&mut cx, |parent, window, cx| {
-                let editor = parent.message_editor.read(cx).editor();
-                (
-                    window.focused(cx).expect("draft focus before Scroll"),
-                    editor.read(cx).selections.disjoint_anchors().to_vec(),
-                )
-            });
-        open_menu(&mut cx);
-        assert!(cx.debug_bounds("MENU_SUBMENU-FOOTER_A_SELECTED").is_some());
-        assert!(cx.debug_bounds("MENU_SUBMENU-FOOTER_A_SIBLING").is_some());
-        assert!(cx.debug_bounds("MENU_SUBMENU-FOOTER_B_OTHER").is_none());
-        select_item(
-            "MENU_SUBMENU-FOOTER_A_SELECTED",
-            "MENU_ITEM-Scroll to Terminal",
-            &mut cx,
-        );
-        assert!(history.read_with(&cx, |history, _| {
-            !history
-                .entry(selected_id)
-                .expect("selected history")
-                .inline_context
-                .as_ref()
-                .expect("inline context")
-                .collapsed
-        }));
-        let visible_terminal = cx
-            .debug_bounds("inline-terminal-history-disclosure")
-            .expect("Scroll must render the selected terminal within its long draft");
-        let timeline = cx
-            .debug_bounds("COLLABORATIVE-TIMELINE-REGION")
-            .expect("canonical conversation viewport");
-        assert!(
-            timeline.contains(&visible_terminal.center()),
-            "Scroll must bring the actual terminal into the viewport"
-        );
-        parent_a.update_in(&mut cx, |parent, window, cx| {
-            let editor = parent.message_editor.read(cx).editor();
-            let editor = editor.read(cx);
-            assert!(
-                editor
-                    .last_bounds()
-                    .expect("rendered inline conversation viewport")
-                    .size
-                    .height
-                    >= timeline.size.height * 0.75,
-                "long inline drafts must use the conversation height rather than the dock composer cap"
-            );
-            assert!(
-                editor
-                    .last_bounds()
-                    .expect("rendered inner editor viewport")
-                    .contains(&visible_terminal.center()),
-                "Scroll must reveal the terminal through the inner editor clipping viewport"
-            );
-            assert_eq!(
-                editor.selections.disjoint_anchors(),
-                selections_before_scroll.as_slice(),
-                "Scroll must preserve the draft selection"
-            );
-            assert_eq!(
-                window.focused(cx).as_ref(),
-                Some(&focus_before_scroll),
-                "Scroll must restore the existing focus after menu dismissal"
-            );
-        });
-        selected_view.update_in(&mut cx, |view, window, cx| {
-            assert!(view.is_read_only(), "Scroll must preserve Background state");
-            assert!(
-                !view.focus_handle(cx).contains_focused(window, cx),
-                "Scroll must not implicitly focus the PTY"
-            );
-            assert_eq!(view.terminal().entity_id(), selected.entity_id());
-        });
-        for height in [900., 700.] {
-            cx.simulate_resize(size(px(1200.), px(height)));
-            cx.refresh().expect("resized conversation layout");
-            cx.refresh().expect("settled conversation viewport");
-            let timeline = cx
-                .debug_bounds("COLLABORATIVE-TIMELINE-REGION")
-                .expect("resized conversation viewport");
-            parent_a.read_with(&cx, |parent, cx| {
-                assert!(
-                    parent
-                        .message_editor
-                        .read(cx)
-                        .editor()
-                        .read(cx)
-                        .last_bounds()
-                        .expect("resized inline editor")
-                        .size
-                        .height
-                        >= timeline.size.height * 0.75,
-                    "inline viewport must follow the resized conversation"
-                );
-            });
-        }
-        open_thread_with_connection(&panel, StubAgentConnection::new(), &mut cx);
-        crate::test_support::type_draft_prompt(&panel, "Conversation B", &mut cx);
-        mount_footer(&panel, &mut registrations, &mut cx);
-        let footer = cx
-            .debug_bounds("COLLABORATIVE-COMPOSER-FOOTER")
-            .expect("B footer");
-        assert!(
-            cx.debug_bounds("ICON-Terminal")
-                .is_none_or(|bounds| !footer.contains(&bounds.center())),
-            "A terminals must not appear in empty B footer"
-        );
-        let parent_b = panel.read_with(&cx, |panel, cx| panel.active_thread_view(cx).expect("B"));
-        let thread_b = panel.read_with(&cx, |panel, cx| panel.active_thread_id(cx).expect("B id"));
-        assert_ne!(thread_a, thread_b);
-        let (other_id, other_view, other, other_process_id) = spawn_inline(
-            &panel,
-            &parent_b,
-            "FOOTER_B_OTHER",
-            false,
-            "printf 'FOOTER_OTHER_READY\\n'",
-            "FOOTER_OTHER_READY",
-            &mut cx,
-        )
-        .await;
-        open_menu(&mut cx);
-        assert!(cx.debug_bounds("MENU_SUBMENU-FOOTER_B_OTHER").is_some());
-        assert!(cx.debug_bounds("MENU_SUBMENU-FOOTER_A_SELECTED").is_none());
-        assert!(cx.debug_bounds("MENU_SUBMENU-FOOTER_A_SIBLING").is_none());
-        cx.dispatch_action(menu::Cancel);
-        cx.run_until_parked();
-        panel.update_in(&mut cx, |panel, window, cx| {
-            panel.activate_retained_thread(thread_a, true, window, cx)
-        });
-        mount_footer(&panel, &mut registrations, &mut cx);
-        open_menu(&mut cx);
-        assert!(cx.debug_bounds("MENU_SUBMENU-FOOTER_A_SELECTED").is_some());
-        assert!(cx.debug_bounds("MENU_SUBMENU-FOOTER_A_SIBLING").is_some());
-        assert!(cx.debug_bounds("MENU_SUBMENU-FOOTER_B_OTHER").is_none());
-        assert_eq!(
-            panel.read_with(&cx, |panel, cx| panel.active_thread_id(cx)),
-            Some(thread_a)
-        );
-        let sibling_pid = sibling
-            .read_with(&cx, |terminal, _| {
-                terminal.pid_getter().map(|getter| getter.fallback_pid())
-            })
-            .expect("sibling PID");
-        let other_pid = other
-            .read_with(&cx, |terminal, _| {
-                terminal.pid_getter().map(|getter| getter.fallback_pid())
-            })
-            .expect("other PID");
-        select_item(
-            "MENU_SUBMENU-FOOTER_A_SELECTED",
-            "MENU_ITEM-Stop Process",
-            &mut cx,
-        );
-        cx.condition(&panel, |panel, _| !panel.has_terminal(selected_id))
-            .await;
-        cx.refresh().expect("rendered selected-stop history");
-        assert!(history.read_with(&cx, |history, _| {
-            history
-                .entry(selected_id)
-                .and_then(|metadata| metadata.inline_context.as_ref())
-                .is_some_and(|context| {
-                    context.output.contains("FOOTER_SELECTED_READY")
-                        && context.output.contains("FOOTER_ROW_01")
-                })
-        }));
-        assert_eq!(
-            parent_a.read_with(&cx, |parent, cx| parent.message_editor.read(cx).text(cx)),
-            text_before_stop
-        );
-        let retained_terminal = cx
-            .debug_bounds("inline-terminal-history-disclosure")
-            .expect("selected-stop must retain rendered historical output");
-        let timeline = cx
-            .debug_bounds("COLLABORATIVE-TIMELINE-REGION")
-            .expect("retained conversation viewport");
-        assert!(timeline.contains(&retained_terminal.center()));
-        assert_ne!(sibling_pid, other_pid);
-        assert_eq!(sibling_pid.as_u32(), sibling_process_id);
-        assert_eq!(other_pid.as_u32(), other_process_id);
-        assert_ne!(selected_process_id, sibling_process_id);
-        assert_ne!(selected_process_id, other_process_id);
-        for (terminal, process_id, marker, command) in [
-            (
-                &sibling,
-                sibling_pid,
-                "FOOTER_SIBLING_SURVIVES",
-                "printf 'FOOTER_SIBLING_SURVIVES\\n'\r",
-            ),
-            (
-                &other,
-                other_pid,
-                "FOOTER_OTHER_SURVIVES",
-                "printf 'FOOTER_OTHER_SURVIVES\\n'\r",
-            ),
-        ] {
-            assert_eq!(
-                terminal.read_with(&cx, |terminal, _| {
-                    terminal.pid_getter().map(|getter| getter.fallback_pid())
-                }),
-                Some(process_id)
-            );
-            terminal.update(&mut cx, |terminal, _| {
-                terminal.input(command.as_bytes().to_vec())
-            });
-            wait_for_output(terminal, marker, &mut cx).await;
-        }
-        assert!(
-            panel.read_with(&cx, |panel, _| panel.has_terminal(sibling_id)
-                && panel.has_terminal(other_id))
-        );
-        assert_eq!(
-            sibling_view.read_with(&cx, |view, _| view.terminal().entity_id()),
-            sibling.entity_id()
-        );
-        assert_eq!(
-            other_view.read_with(&cx, |view, _| view.terminal().entity_id()),
-            other.entity_id()
-        );
-        open_menu(&mut cx);
-        assert!(cx.debug_bounds("MENU_SUBMENU-FOOTER_A_SELECTED").is_none());
-        assert!(cx.debug_bounds("MENU_SUBMENU-FOOTER_A_SIBLING").is_some());
-        select_item(
-            "MENU_SUBMENU-FOOTER_A_SIBLING",
-            "MENU_ITEM-Stop Process",
-            &mut cx,
-        );
-        cx.condition(&panel, |panel, _| !panel.has_terminal(sibling_id))
-            .await;
-        panel.update_in(&mut cx, |panel, window, cx| {
-            panel.activate_retained_thread(thread_b, true, window, cx)
-        });
-        mount_footer(&panel, &mut registrations, &mut cx);
-        open_menu(&mut cx);
-        select_item(
-            "MENU_SUBMENU-FOOTER_B_OTHER",
-            "MENU_ITEM-Stop Process",
-            &mut cx,
-        );
-        cx.condition(&panel, |panel, _| !panel.has_terminal(other_id))
-            .await;
-        assert!(panel.read_with(&cx, |panel, _| {
-            [selected_id, sibling_id, other_id]
-                .iter()
-                .all(|id| !panel.has_terminal(*id))
-        }));
-        let background_executor = cx.update(|_, cx| cx.background_executor().clone());
-        let deadline = Instant::now() + Duration::from_secs(10);
-        for process_id in [selected_process_id, sibling_process_id, other_process_id] {
-            loop {
-                cx.run_until_parked();
-                let output = background_executor
-                    .spawn(async move {
-                        util::command::new_command("/bin/ps")
-                            .args(["-p", &process_id.to_string(), "-o", "pid="])
-                            .output()
-                            .await
-                    })
-                    .await
-                    .expect("read-only owned PID absence check must execute");
-                assert!(
-                    output.stderr.is_empty(),
-                    "unexpected ps error for owned PID {process_id}: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-                match output.status.code() {
-                    Some(1) => {
-                        assert!(
-                            output.stdout.is_empty(),
-                            "absent owned PID {process_id} must have empty ps stdout"
-                        );
-                        println!("INLINE_REAL_PTY_OWNER_ABSENT process_id={process_id}");
-                        break;
-                    }
-                    Some(0) => {
-                        let pid = std::str::from_utf8(&output.stdout)
-                            .expect("ps PID output must be valid UTF-8")
-                            .trim();
-                        assert_eq!(
-                            pid,
-                            process_id.to_string(),
-                            "ps must report only the requested owned PID"
-                        );
-                        assert!(
-                            Instant::now() < deadline,
-                            "rendered Stop left owned PID {process_id} alive"
-                        );
-                        cx.executor().timer(Duration::from_millis(50)).await;
-                    }
-                    status => {
-                        panic!("unexpected ps exit status for owned PID {process_id}: {status:?}")
-                    }
-                }
-            }
-        }
-        history
-            .update(&mut cx, |history, cx| history.flush(cx))
-            .await
-            .expect("durable selected-stop output history");
-        cx.refresh()
-            .expect("rendered empty running-terminal footer");
-        let footer = cx
-            .debug_bounds("COLLABORATIVE-COMPOSER-FOOTER")
-            .expect("empty B footer");
-        assert!(
-            cx.debug_bounds("ICON-Terminal")
-                .is_none_or(|bounds| !footer.contains(&bounds.center()))
-        );
-    }
-
-    #[cfg(all(unix, feature = "multiplayer-tools"))]
-    #[gpui::test]
-    async fn test_file_open_reuses_one_live_execution_and_freezes_prior_occurrence(
-        cx: &mut TestAppContext,
-    ) {
-        assert_file_open_reuses_one_live_execution(false, cx).await;
-    }
-
-    #[cfg(all(unix, feature = "multiplayer-tools"))]
-    #[gpui::test]
-    async fn test_file_open_reuse_partial_attachment_rolls_back_without_stopping_execution(
-        cx: &mut TestAppContext,
-    ) {
-        assert_file_open_reuses_one_live_execution(true, cx).await;
-    }
-
-    #[cfg(all(unix, feature = "multiplayer-tools"))]
-    #[derive(Clone, Copy)]
-    enum FileOpenEligibilityCase {
-        StopPending,
-        ReplacedHistoryOwner,
-        ClosedHistoryQueue,
-    }
-
-    #[cfg(all(unix, feature = "multiplayer-tools"))]
-    #[gpui::test]
-    async fn test_file_open_during_stop_pending_allocates_distinct_execution(
-        cx: &mut TestAppContext,
-    ) {
-        assert_file_open_canonical_eligibility_guard(FileOpenEligibilityCase::StopPending, cx)
-            .await;
-    }
-
-    #[cfg(all(unix, feature = "multiplayer-tools"))]
-    #[gpui::test]
-    async fn test_file_open_replaced_history_owner_preserves_live_execution_and_saved_composition(
-        cx: &mut TestAppContext,
-    ) {
-        assert_file_open_canonical_eligibility_guard(
-            FileOpenEligibilityCase::ReplacedHistoryOwner,
-            cx,
-        )
-        .await;
-    }
-
-    #[cfg(all(unix, feature = "multiplayer-tools"))]
-    #[gpui::test]
-    async fn test_file_open_closed_history_queue_preserves_live_execution_and_composition(
-        cx: &mut TestAppContext,
-    ) {
-        assert_file_open_canonical_eligibility_guard(
-            FileOpenEligibilityCase::ClosedHistoryQueue,
-            cx,
-        )
-        .await;
-    }
-
-    #[cfg(all(unix, feature = "multiplayer-tools"))]
-    async fn assert_file_open_canonical_eligibility_guard(
-        case: FileOpenEligibilityCase,
-        cx: &mut TestAppContext,
-    ) {
-        use crate::collaborative_composer::CollaborativeComposerAdapter;
-
-        type Registrations = (
-            workspace::collaborative_composer::CollaborativeComposerRegistration,
-            workspace::collaborative_timeline::CollaborativeTimelineRegistration,
-        );
-
-        fn mount_footer(
-            panel: &Entity<AgentPanel>,
-            registrations: &mut Option<Registrations>,
-            cx: &mut VisualTestContext,
-        ) {
-            let workspace = panel.read_with(cx, |panel, _| {
-                panel.workspace.upgrade().expect("canonical workspace")
-            });
-            let adapter = cx
-                .update(|_, cx| {
-                    CollaborativeComposerAdapter::from_agent_panel(panel, &workspace, cx)
-                })
-                .expect("canonical active-conversation adapter");
-            let timeline = cx
-                .update(|_, cx| {
-                    crate::collaborative_timeline::CollaborativeTimelineAdapter::from_agent_panel(
-                        panel, &workspace, cx,
-                    )
-                })
-                .expect("canonical active-conversation timeline adapter");
-            workspace.update(cx, |workspace, cx| {
-                if let Some((composer, timeline)) = registrations.take() {
-                    assert!(workspace.unregister_collaborative_composer_provider(composer, cx));
-                    assert!(workspace.unregister_collaborative_timeline_provider(timeline, cx));
-                }
-                let composer = adapter
-                    .register_in_workspace(workspace, cx)
-                    .expect("canonical footer registration");
-                let timeline = timeline
-                    .register_in_workspace(workspace, cx)
-                    .expect("canonical timeline registration");
-                *registrations = Some((composer, timeline));
-            });
-            if workspace.read_with(cx, |workspace, _| workspace.workspace_presentation())
-                != workspace::WorkspacePresentation::Collaborative
-            {
-                cx.dispatch_action(workspace::SwitchToCollaborativeWorkspace);
-                cx.run_until_parked();
-            }
-            workspace.update_in(cx, |workspace, window, cx| {
-                workspace.close_all_docks(window, cx);
-                AgentPanel::reveal_conversation(workspace, true, window, cx);
-            });
-            cx.run_until_parked();
-            cx.refresh().expect("mounted conversation footer");
-            for _ in 0..2 {
-                cx.update(|window, cx| window.simulate_next_frame(cx));
-                cx.refresh().expect("settled conversation mounting frame");
-                cx.run_until_parked();
-            }
-            assert!(cx.debug_bounds("COLLABORATIVE-COMPOSER-FOOTER").is_some());
-        }
-
-        async fn wait_for_output(
-            terminal: &Entity<terminal::Terminal>,
-            marker: &str,
-            cx: &mut VisualTestContext,
-        ) {
-            let deadline = Instant::now() + Duration::from_secs(10);
-            loop {
-                cx.run_until_parked();
-                if terminal.read_with(cx, |terminal, _| {
-                    terminal
-                        .get_content()
-                        .lines()
-                        .any(|line| line.trim() == marker)
-                }) {
-                    break;
-                }
-                if Instant::now() >= deadline {
-                    let (process_id, is_pty, keyboard_input_sent, content) =
-                        terminal.read_with(cx, |terminal, _| {
-                            (
-                                terminal.pid(),
-                                terminal.is_pty(),
-                                terminal.keyboard_input_sent(),
-                                terminal.last_n_non_empty_lines(20),
-                            )
-                        });
-                    let input_log = terminal.update(cx, |terminal, _| terminal.take_input_log());
-                    panic!(
-                        "real PTY output missing: {marker}; process_id={process_id:?}, is_pty={is_pty}, keyboard_input_sent={keyboard_input_sent}, content={content:?}, input_log={input_log:?}"
-                    );
-                }
-                cx.executor().timer(Duration::from_millis(50)).await;
-            }
-        }
-
-        let (panel, mut cx) = setup_visible_panel(cx).await;
-        cx.executor().allow_parking();
-        cx.simulate_resize(size(px(1100.), px(750.)));
-        let init_command = "printf '\\033[31mREUSE_FIRST\\033[0m\\n'";
-        let user_settings = json!({
-            "terminal": { "shell": { "program": "/bin/sh" }, "working_directory": "always_home" },
-            "agent": { "terminal_init_command": init_command }
-        })
-        .to_string();
-        let fs = panel.read_with(&cx, |panel, cx| panel.project.read(cx).fs().clone());
-        fs.atomic_write(paths::settings_file().clone(), user_settings.clone())
-            .await
-            .expect("durable authored fixture settings");
-        cx.update(|_, cx| {
-            TerminalThreadMetadataStore::init_global(cx);
-            SettingsStore::update_global(cx, |store, cx| {
-                store
-                    .set_user_settings(&user_settings, cx)
-                    .result()
-                    .expect("canonical shell settings")
-            });
-        });
-        open_thread_with_connection(&panel, StubAgentConnection::new(), &mut cx);
-        crate::test_support::type_draft_prompt(&panel, "Aλ🦀B", &mut cx);
-        let mut registrations = None;
-        mount_footer(&panel, &mut registrations, &mut cx);
-        let parent = panel.read_with(&cx, |panel, cx| {
-            panel
-                .active_thread_view(cx)
-                .expect("canonical conversation")
-        });
-        parent.update_in(&mut cx, |parent, window, cx| {
-            parent.message_editor.update(cx, |editor, cx| {
-                editor.set_cursor_offset("Aλ".len(), window, cx)
-            })
-        });
-        cx.update(|_, cx| {
-            assert_eq!(
-                AgentSettings::get_global(cx)
-                    .terminal_init_command
-                    .as_deref(),
-                Some(init_command),
-                "actual File fixture must retain its authored init command after settings reload"
-            );
-            assert_eq!(
-                TerminalSettings::get_global(cx).shell,
-                task::Shell::Program("/bin/sh".into())
-            );
-        });
-        cx.dispatch_action(NewTerminalThread);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let (terminal_id, view) = loop {
-            cx.run_until_parked();
-            let live = panel.read_with(&cx, |panel, _| {
-                panel
-                    .terminals
-                    .iter()
-                    .map(|(id, terminal)| (*id, terminal.view.clone()))
-                    .collect::<Vec<_>>()
-            });
-            assert!(
-                live.len() <= 1,
-                "initial File entry allocates exactly one execution"
-            );
-            if let Some(live) = live.into_iter().next() {
-                break live;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "real File entry must allocate a PTY"
-            );
-            cx.executor().timer(Duration::from_millis(50)).await;
-        };
-        let terminal = view.read_with(&cx, |view, _| view.terminal().clone());
-        wait_for_output(&terminal, "REUSE_FIRST", &mut cx).await;
-        let original_pid = terminal.read_with(&cx, |terminal, _| {
-            terminal.pid_getter().expect("real PTY").fallback_pid()
-        });
-        println!(
-            "INLINE_REAL_PTY_OWNER process_id={} role=REUSE_ORIGINAL",
-            original_pid.as_u32()
-        );
-        view.update(&mut cx, |view, cx| {
-            view.set_custom_title(Some("REUSE_EXECUTION".into()), cx)
-        });
-        panel.update(&mut cx, |panel, cx| {
-            panel.persist_terminal_metadata(terminal_id, cx)
-        });
-        let history = cx.update(|_, cx| TerminalThreadMetadataStore::global(cx));
-        let first_context = history.read_with(&cx, |history, _| {
-            history
-                .entry(terminal_id)
-                .expect("first canonical row")
-                .inline_context
-                .clone()
-                .expect("first context")
-        });
-        assert_eq!(first_context.occurrence_id, None);
-        let workspace = panel.read_with(&cx, |panel, _| {
-            panel.workspace.upgrade().expect("canonical workspace")
-        });
-        let before_blocks = parent
-            .update(&mut cx, |parent, cx| {
-                parent
-                    .message_editor
-                    .update(cx, |editor, cx| editor.draft_contents(cx))
-            })
-            .await
-            .expect("real producer before refusal");
-        let thread_id = parent.read_with(&cx, |parent, _| parent.root_thread_id);
-        cx.update(|_, cx| {
-            crate::draft_prompt_store::write_with_live_draft(
-                thread_id,
-                Some(&before_blocks),
-                &before_blocks,
-                cx,
-            )
-        })
-        .await
-        .expect("actual pre-refusal KVP");
-        let (owner, before_metadata) = panel.read_with(&cx, |panel, cx| {
-            panel
-                .inline_terminal_snapshot_metadata(terminal_id, cx)
-                .expect("genuine snapshot preimage")
-        });
-        assert_eq!(owner.entity_id(), history.entity_id());
-        owner
-            .update(&mut cx, |owner, cx| {
-                owner.save_inline(before_metadata.clone(), cx)
-            })
-            .expect("canonical latest-grid preimage");
-        owner
-            .update(&mut cx, |owner, cx| owner.flush(cx))
-            .await
-            .expect("original owner actual SQLite preimage");
-        let close_seen = Arc::new(Mutex::new(false));
-        let _close_subscription = cx.update(|_, cx| {
-            let close_seen = close_seen.clone();
-            cx.subscribe(&terminal, move |_, event: &TerminalEvent, _| {
-                if matches!(event, TerminalEvent::CloseTerminal) {
-                    *close_seen.lock() = true;
-                }
-            })
-        });
-        match case {
-            FileOpenEligibilityCase::StopPending => {
-                let pending_action_checked = Arc::new(Mutex::new(false));
-                cx.update(|window, cx| {
-                assert!(terminal.read(cx).can_reuse_interactive_process(), "real shell eligible before the canonical Stop request");
-                panel.update(cx, |panel, cx| panel.request_stop_inline_terminal(terminal_id, cx)).expect("genuine selected execution Stop request");
-                assert!(!*close_seen.lock() && terminal.read(cx).is_pty(), "fixture must dispatch while Stop is requested and the close event has not been processed");
-                assert_eq!(AgentSettings::get_global(cx).terminal_init_command.as_deref(), Some(init_command), "pending File entry must retain its authored init command");
-                assert_eq!(TerminalSettings::get_global(cx).shell, task::Shell::Program("/bin/sh".into()));
-                window.dispatch_action(Box::new(NewTerminalThread), cx);
-                let pending_action_checked = pending_action_checked.clone();
-                let close_seen = close_seen.clone(); let terminal = terminal.clone(); let history = history.clone();
-                // Action dispatch is deferred; the next FIFO effect measures the genuine entry before any close callback.
-                cx.defer(move |cx| {
-                    assert!(!*close_seen.lock() && terminal.read(cx).is_pty(), "STOP_PENDING_PRECONDITION: actual File entry must run before the original close event");
-                    let context = history.read(cx).entry(terminal_id).expect("original execution retained").inline_context.as_ref().expect("original association");
-                    assert_eq!(context.occurrence_id, None, "STOP_PENDING_FILE_NEW_EXECUTION: actual File Open cannot append a new occurrence to the stopped execution");
-                    assert!(context.previous_occurrences.is_empty(), "STOP_PENDING_FILE_NEW_EXECUTION: stopped execution is never reused");
-                    *pending_action_checked.lock() = true;
-                });
-            });
-                assert!(
-                    *pending_action_checked.lock(),
-                    "the real deferred File dispatch and pending-state oracle must both execute"
-                );
-                let deadline = Instant::now() + Duration::from_secs(10);
-                let (new_id, new_view) = loop {
-                    cx.run_until_parked();
-                    if let Some(created) = panel.read_with(&cx, |panel, _| {
-                        panel
-                            .terminals
-                            .iter()
-                            .find(|(id, _)| **id != terminal_id)
-                            .map(|(id, terminal)| (*id, terminal.view.clone()))
-                    }) {
-                        break created;
-                    }
-                    assert!(
-                        Instant::now() < deadline,
-                        "pending Stop File Open must create a distinct canonical shell"
-                    );
-                    cx.executor().timer(Duration::from_millis(50)).await;
-                };
-                let new_terminal = new_view.read_with(&cx, |view, _| view.terminal().clone());
-                let new_pid = new_terminal.read_with(&cx, |terminal, _| {
-                    terminal
-                        .pid_getter()
-                        .expect("new real execution")
-                        .fallback_pid()
-                });
-                println!(
-                    "INLINE_REAL_PTY_OWNER process_id={} role=STOP_PENDING_NEW",
-                    new_pid.as_u32()
-                );
-                assert_ne!(new_id, terminal_id);
-                assert_ne!(new_pid, original_pid);
-                assert_ne!(new_view.entity_id(), view.entity_id());
-                panel
-                    .update(&mut cx, |panel, cx| {
-                        panel.request_stop_inline_terminal(new_id, cx)
-                    })
-                    .expect("new owned process cleanup");
-                let deadline = Instant::now() + Duration::from_secs(10);
-                while !*close_seen.lock()
-                    || panel.read_with(&cx, |panel, _| panel.has_terminal(new_id))
-                {
-                    cx.run_until_parked();
-                    assert!(
-                        Instant::now() < deadline,
-                        "both owned Stop-pending and newly created shells must exit"
-                    );
-                    cx.executor().timer(Duration::from_millis(50)).await;
-                }
-                history
-                    .update(&mut cx, |history, cx| history.flush(cx))
-                    .await
-                    .expect("both canonical execution histories durable");
-                assert!(history.read_with(&cx, |history, _| {
-                    history
-                        .entry(terminal_id)
-                        .expect("original history")
-                        .inline_context
-                        .as_ref()
-                        .expect("original")
-                        .previous_occurrences
-                        .is_empty()
-                }));
-            }
-            FileOpenEligibilityCase::ReplacedHistoryOwner
-            | FileOpenEligibilityCase::ClosedHistoryQueue => {
-                let replaced = matches!(case, FileOpenEligibilityCase::ReplacedHistoryOwner);
-                let replacement = if replaced {
-                    cx.update(|_, cx| TerminalThreadMetadataStore::init_global(cx));
-                    let replacement = cx.update(|_, cx| TerminalThreadMetadataStore::global(cx));
-                    replacement
-                        .read_with(&cx, |store, _| store.reload_task())
-                        .await;
-                    assert_ne!(replacement.entity_id(), owner.entity_id());
-                    Some(replacement)
-                } else {
-                    owner.read_with(&cx, |owner, _| owner.close_write_queue_for_test());
-                    None
-                };
-                let replacement_before = replacement.as_ref().map(|replacement| {
-                    replacement.read_with(&cx, |owner, _| owner.entry(terminal_id).cloned())
-                });
-                // show_error replaces the existing error entity at its type's stable ID.
-                cx.run_until_parked();
-                let error_notification_id =
-                    workspace::notifications::NotificationId::unique::<anyhow::Error>();
-                let previous_error_notification = workspace.read_with(&cx, |workspace, _| {
-                    workspace
-                        .message_notification_for_test(&error_notification_id)
-                        .map(|notification| notification.entity_id())
-                });
-                cx.update(|_, cx| {
-                    assert_eq!(AgentSettings::get_global(cx).terminal_init_command.as_deref(), Some(init_command), "actual File fixture must retain its authored init command after settings reload");
-                    assert_eq!(TerminalSettings::get_global(cx).shell, task::Shell::Program("/bin/sh".into()));
-                });
-                cx.dispatch_action(NewTerminalThread);
-                let deadline = Instant::now() + Duration::from_secs(10);
-                loop {
-                    cx.run_until_parked();
-                    assert_eq!(
-                        owner.read_with(&cx, |owner, _| owner.entry(terminal_id).cloned()),
-                        Some(before_metadata.clone()),
-                        "FILE_HISTORY_REFUSAL_NO_MUTATION: rejected actual File entry must preserve the exact original execution context"
-                    );
-                    if workspace.read_with(&cx, |workspace, _| {
-                        workspace
-                            .message_notification_for_test(&error_notification_id)
-                            .is_some_and(|notification| {
-                                previous_error_notification != Some(notification.entity_id())
-                            })
-                    }) {
-                        break;
-                    }
-                    assert!(
-                        Instant::now() < deadline,
-                        "actual File refusal must surface through the canonical workspace error"
-                    );
-                    cx.executor().timer(Duration::from_millis(50)).await;
-                }
-                assert_eq!(
-                    panel.read_with(&cx, |panel, _| panel.terminals.len()),
-                    1,
-                    "FILE_REFUSAL_PRESERVES_EXECUTION: history refusal cannot silently allocate an alternative shell"
-                );
-                assert_eq!(
-                    panel.read_with(&cx, |panel, _| panel
-                        .inline_terminal_view(terminal_id)
-                        .expect("original retained view")
-                        .entity_id()),
-                    view.entity_id()
-                );
-                assert_eq!(
-                    terminal.read_with(&cx, |terminal, _| terminal
-                        .pid_getter()
-                        .expect("original live PTY")
-                        .fallback_pid()),
-                    original_pid
-                );
-                assert!(
-                    terminal.read_with(&cx, |terminal, _| terminal.can_reuse_interactive_process())
-                );
-                assert!(!*close_seen.lock());
-                assert_eq!(
-                    owner.read_with(&cx, |owner, _| owner.entry(terminal_id).cloned()),
-                    Some(before_metadata.clone()),
-                    "original canonical metadata is unchanged by File refusal"
-                );
-                assert_eq!(
-                    parent.read_with(&cx, |parent, cx| parent.message_editor.read(cx).text(cx)),
-                    "Aλ🦀B"
-                );
-                assert_eq!(
-                    parent.update(&mut cx, |parent, cx| parent
-                        .message_editor
-                        .update(cx, |editor, cx| editor
-                            .inline_terminal_positions_in_display_order(cx))
-                        .expect("retained exact occurrence placement")
-                        .len()),
-                    1
-                );
-                assert_eq!(
-                    cx.update(|_, cx| crate::draft_prompt_store::read_for_restore(thread_id, cx)),
-                    Some(before_blocks.clone()),
-                    "unavailable history cannot overwrite the durable original composition"
-                );
-                if replaced {
-                    assert!(
-                        parent
-                            .read_with(&cx, |parent, cx| parent
-                                .message_editor
-                                .read(cx)
-                                .draft_content_blocks_snapshot(cx))
-                            .is_err(),
-                        "replaced authority must fail closed while preserving the original resource widget and saved composition"
-                    );
-                    assert_eq!(
-                        replacement.as_ref().map(|replacement| replacement
-                            .read_with(&cx, |owner, _| owner.entry(terminal_id).cloned())),
-                        replacement_before,
-                        "replacement owner receives no command/history mutation"
-                    );
-                    assert!(
-                        panel
-                            .update(&mut cx, |panel, cx| panel
-                                .request_stop_inline_terminal(terminal_id, cx))
-                            .is_err(),
-                        "stale panel history owner cannot authorize Stop"
-                    );
-                    terminal
-                        .update(&mut cx, |terminal, _| {
-                            terminal.request_stop_interactive_process()
-                        })
-                        .expect(
-                            "explicit fixture cleanup through actual canonical execution owner",
-                        );
-                } else {
-                    assert_eq!(
-                        parent.read_with(&cx, |parent, cx| parent
-                            .message_editor
-                            .read(cx)
-                            .draft_content_blocks_snapshot(cx)
-                            .expect(
-                                "read-only snapshot remains usable despite closed write queue"
-                            )),
-                        before_blocks
-                    );
-                    assert!(
-                        owner
-                            .update(&mut cx, |owner, cx| owner.flush(cx))
-                            .await
-                            .is_err(),
-                        "closed queue cannot claim durable success"
-                    );
-                    panel
-                        .update(&mut cx, |panel, cx| {
-                            panel.request_stop_inline_terminal(terminal_id, cx)
-                        })
-                        .expect("owned closed-queue fixture Stop");
-                }
-                let deadline = Instant::now() + Duration::from_secs(10);
-                while !*close_seen.lock() {
-                    cx.run_until_parked();
-                    assert!(
-                        Instant::now() < deadline,
-                        "owned refusal-fixture process must exit"
-                    );
-                    cx.executor().timer(Duration::from_millis(50)).await;
-                }
-                if replaced {
-                    panel.update_in(&mut cx, |panel, window, cx| {
-                        panel.close_terminal_without_activating_draft(terminal_id, window, cx)
-                    });
-                    assert_eq!(
-                        replacement.as_ref().map(|replacement| replacement
-                            .read_with(&cx, |owner, _| owner.entry(terminal_id).cloned())),
-                        replacement_before,
-                        "runtime-only cleanup preserves replacement history"
-                    );
-                }
-                assert_eq!(
-                    owner.read_with(&cx, |owner, _| owner
-                        .persisted_entry_for_test(terminal_id)
-                        .expect("original SQLite read")),
-                    Some(before_metadata),
-                    "original durable history is retained despite unavailable current admission"
-                );
-            }
-        }
-    }
-
-    #[cfg(all(unix, feature = "multiplayer-tools"))]
-    async fn assert_file_open_reuses_one_live_execution(
-        fail_attachment: bool,
-        cx: &mut TestAppContext,
-    ) {
-        use crate::collaborative_composer::CollaborativeComposerAdapter;
-
-        type Registrations = (
-            workspace::collaborative_composer::CollaborativeComposerRegistration,
-            workspace::collaborative_timeline::CollaborativeTimelineRegistration,
-        );
-
-        fn mount_footer(
-            panel: &Entity<AgentPanel>,
-            registrations: &mut Option<Registrations>,
-            cx: &mut VisualTestContext,
-        ) {
-            let workspace = panel.read_with(cx, |panel, _| {
-                panel.workspace.upgrade().expect("canonical workspace")
-            });
-            let adapter = cx
-                .update(|_, cx| {
-                    CollaborativeComposerAdapter::from_agent_panel(panel, &workspace, cx)
-                })
-                .expect("canonical active-conversation adapter");
-            let timeline = cx
-                .update(|_, cx| {
-                    crate::collaborative_timeline::CollaborativeTimelineAdapter::from_agent_panel(
-                        panel, &workspace, cx,
-                    )
-                })
-                .expect("canonical active-conversation timeline adapter");
-            workspace.update(cx, |workspace, cx| {
-                if let Some((composer, timeline)) = registrations.take() {
-                    assert!(workspace.unregister_collaborative_composer_provider(composer, cx));
-                    assert!(workspace.unregister_collaborative_timeline_provider(timeline, cx));
-                }
-                let composer = adapter
-                    .register_in_workspace(workspace, cx)
-                    .expect("canonical footer registration");
-                let timeline = timeline
-                    .register_in_workspace(workspace, cx)
-                    .expect("canonical timeline registration");
-                *registrations = Some((composer, timeline));
-            });
-            if workspace.read_with(cx, |workspace, _| workspace.workspace_presentation())
-                != workspace::WorkspacePresentation::Collaborative
-            {
-                cx.dispatch_action(workspace::SwitchToCollaborativeWorkspace);
-                cx.run_until_parked();
-            }
-            workspace.update_in(cx, |workspace, window, cx| {
-                workspace.close_all_docks(window, cx);
-                AgentPanel::reveal_conversation(workspace, true, window, cx);
-            });
-            cx.run_until_parked();
-            cx.refresh().expect("mounted conversation footer");
-            for _ in 0..2 {
-                cx.update(|window, cx| window.simulate_next_frame(cx));
-                cx.refresh().expect("settled conversation mounting frame");
-                cx.run_until_parked();
-            }
-            assert!(cx.debug_bounds("COLLABORATIVE-COMPOSER-FOOTER").is_some());
-        }
-
-        fn open_menu(cx: &mut VisualTestContext) {
-            cx.refresh().expect("running-terminal footer");
-            let footer = cx
-                .debug_bounds("COLLABORATIVE-COMPOSER-FOOTER")
-                .expect("mounted footer");
-            let trigger = cx
-                .debug_bounds("ICON-Terminal")
-                .expect("actual terminal trigger");
-            assert!(
-                footer.contains(&trigger.center()),
-                "trigger must be inside footer"
-            );
-            cx.simulate_click(trigger.center(), Modifiers::default());
-            cx.run_until_parked();
-            cx.refresh().expect("rendered running-terminal menu");
-        }
-
-        fn select_item(submenu: &'static str, item: &'static str, cx: &mut VisualTestContext) {
-            let bounds = cx
-                .debug_bounds(submenu)
-                .expect("actual scoped terminal submenu");
-            cx.simulate_click(bounds.center(), Modifiers::default());
-            cx.run_until_parked();
-            cx.refresh().expect("rendered per-terminal submenu");
-            let bounds = cx.debug_bounds(item).expect("actual per-terminal action");
-            if item == "MENU_ITEM-Stop Process" {
-                cx.dispatch_action(menu::SelectLast);
-                cx.dispatch_action(menu::Confirm);
-            } else {
-                cx.simulate_click(bounds.center(), Modifiers::default());
-            }
-            cx.run_until_parked();
-            cx.refresh().expect("selected terminal action");
-        }
-
-        async fn wait_for_output(
-            terminal: &Entity<terminal::Terminal>,
-            marker: &str,
-            cx: &mut VisualTestContext,
-        ) {
-            let deadline = Instant::now() + Duration::from_secs(10);
-            loop {
-                cx.run_until_parked();
-                if terminal.read_with(cx, |terminal, _| {
-                    terminal
-                        .get_content()
-                        .lines()
-                        .any(|line| line.trim() == marker)
-                }) {
-                    break;
-                }
-                if Instant::now() >= deadline {
-                    let (process_id, is_pty, keyboard_input_sent, content) =
-                        terminal.read_with(cx, |terminal, _| {
-                            (
-                                terminal.pid(),
-                                terminal.is_pty(),
-                                terminal.keyboard_input_sent(),
-                                terminal.last_n_non_empty_lines(20),
-                            )
-                        });
-                    let input_log = terminal.update(cx, |terminal, _| terminal.take_input_log());
-                    panic!(
-                        "real PTY output missing: {marker}; process_id={process_id:?}, is_pty={is_pty}, keyboard_input_sent={keyboard_input_sent}, content={content:?}, input_log={input_log:?}"
-                    );
-                }
-                cx.executor().timer(Duration::from_millis(50)).await;
-            }
-        }
-
-        let (panel, mut cx) = setup_visible_panel(cx).await;
-        cx.executor().allow_parking();
-        cx.simulate_resize(size(px(1100.), px(750.)));
-        let init_command = "printf '\\033[31mREUSE_FIRST\\033[0m\\n'";
-        let user_settings = json!({
-            "terminal": { "shell": { "program": "/bin/sh" }, "working_directory": "always_home" },
-            "agent": { "terminal_init_command": init_command }
-        })
-        .to_string();
-        let fs = panel.read_with(&cx, |panel, cx| panel.project.read(cx).fs().clone());
-        fs.atomic_write(paths::settings_file().clone(), user_settings.clone())
-            .await
-            .expect("durable authored fixture settings");
-        cx.update(|_, cx| {
-            TerminalThreadMetadataStore::init_global(cx);
-            SettingsStore::update_global(cx, |store, cx| {
-                store
-                    .set_user_settings(&user_settings, cx)
-                    .result()
-                    .expect("canonical shell settings")
-            });
-        });
-        open_thread_with_connection(&panel, StubAgentConnection::new(), &mut cx);
-        crate::test_support::type_draft_prompt(&panel, "Aλ🦀B", &mut cx);
-        let mut registrations = None;
-        mount_footer(&panel, &mut registrations, &mut cx);
-        let parent = panel.read_with(&cx, |panel, cx| {
-            panel
-                .active_thread_view(cx)
-                .expect("canonical conversation")
-        });
-        parent.update_in(&mut cx, |parent, window, cx| {
-            parent.message_editor.update(cx, |editor, cx| {
-                editor.set_cursor_offset("Aλ".len(), window, cx)
-            })
-        });
-        cx.update(|_, cx| {
-            assert_eq!(
-                AgentSettings::get_global(cx)
-                    .terminal_init_command
-                    .as_deref(),
-                Some(init_command),
-                "actual File fixture must retain its authored init command after settings reload"
-            );
-            assert_eq!(
-                TerminalSettings::get_global(cx).shell,
-                task::Shell::Program("/bin/sh".into())
-            );
-        });
-        cx.dispatch_action(NewTerminalThread);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let (terminal_id, view) = loop {
-            cx.run_until_parked();
-            let live = panel.read_with(&cx, |panel, _| {
-                panel
-                    .terminals
-                    .iter()
-                    .map(|(id, terminal)| (*id, terminal.view.clone()))
-                    .collect::<Vec<_>>()
-            });
-            assert!(
-                live.len() <= 1,
-                "initial File entry allocates exactly one execution"
-            );
-            if let Some(live) = live.into_iter().next() {
-                break live;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "real File entry must allocate a PTY"
-            );
-            cx.executor().timer(Duration::from_millis(50)).await;
-        };
-        let terminal = view.read_with(&cx, |view, _| view.terminal().clone());
-        wait_for_output(&terminal, "REUSE_FIRST", &mut cx).await;
-        let original_pid = terminal.read_with(&cx, |terminal, _| {
-            terminal.pid_getter().expect("real PTY").fallback_pid()
-        });
-        println!(
-            "INLINE_REAL_PTY_OWNER process_id={} role=REUSE_ORIGINAL",
-            original_pid.as_u32()
-        );
-        view.update(&mut cx, |view, cx| {
-            view.set_custom_title(Some("REUSE_EXECUTION".into()), cx)
-        });
-        panel.update(&mut cx, |panel, cx| {
-            panel.persist_terminal_metadata(terminal_id, cx)
-        });
-        let history = cx.update(|_, cx| TerminalThreadMetadataStore::global(cx));
-        let first_context = history.read_with(&cx, |history, _| {
-            history
-                .entry(terminal_id)
-                .expect("first canonical row")
-                .inline_context
-                .clone()
-                .expect("first context")
-        });
-        assert_eq!(first_context.occurrence_id, None);
-        parent.update_in(&mut cx, |parent, window, cx| {
-            parent.message_editor.update(cx, |editor, cx| {
-                editor.set_cursor_offset("Aλ🦀".len(), window, cx);
-                editor.focus_handle(cx).focus(window, cx);
-            })
-        });
-        if fail_attachment {
-            let workspace = panel.read_with(&cx, |panel, _| {
-                panel.workspace.upgrade().expect("canonical workspace")
-            });
-            let prior_notifications =
-                workspace.read_with(&cx, |workspace, _| workspace.notification_ids());
-            let mut invalid_source = panel.read_with(&cx, |panel, cx| {
-                panel
-                    .inline_terminal_snapshot_metadata(terminal_id, cx)
-                    .expect("genuine accepted execution snapshot")
-                    .1
-            });
-            invalid_source.terminal_id = TerminalId::new();
-            invalid_source.title = "unrelated retained source".into();
-            let invalid_context = invalid_source
-                .inline_context
-                .as_mut()
-                .expect("genuine snapshot context");
-            invalid_context.presentation_order = Some(usize::MAX);
-            invalid_context.draft_position = Some(
-                crate::terminal_thread_metadata_store::InlineTerminalDraftPosition::new(
-                    "wrong retained source",
-                    0,
-                )
-                .expect("another valid source"),
-            );
-            let invalid_id = invalid_source.terminal_id;
-            history
-                .update(&mut cx, |history, cx| {
-                    history.save_inline(invalid_source, cx)
-                })
-                .expect("admit retained fixture before view/source reconciliation");
-            cx.update(|_, cx| {
-                assert_eq!(AgentSettings::get_global(cx).terminal_init_command.as_deref(), Some(init_command), "actual File fixture must retain its authored init command after settings reload");
-                assert_eq!(TerminalSettings::get_global(cx).shell, task::Shell::Program("/bin/sh".into()));
-            });
-            cx.dispatch_action(NewTerminalThread);
-            let deadline = Instant::now() + Duration::from_secs(10);
-            loop {
-                cx.run_until_parked();
-                if workspace.read_with(&cx, |workspace, _| {
-                    workspace
-                        .notification_ids()
-                        .iter()
-                        .any(|id| !prior_notifications.contains(id))
-                }) {
-                    break;
-                }
-                assert!(
-                    Instant::now() < deadline,
-                    "actual File failure must surface through the canonical workspace notification"
-                );
-                cx.executor().timer(Duration::from_millis(50)).await;
-            }
-            assert_eq!(
-                panel.read_with(&cx, |panel, _| panel.terminals.len()),
-                1,
-                "refused reuse cannot allocate or stop a different execution"
-            );
-            assert_eq!(
-                terminal.read_with(&cx, |terminal, _| terminal
-                    .pid_getter()
-                    .expect("preserved PTY")
-                    .fallback_pid()),
-                original_pid
-            );
-            assert!(
-                terminal.read_with(&cx, |terminal, _| terminal.can_reuse_interactive_process()),
-                "partial presentation failure must never stop the reused execution"
-            );
-            let retained = history.read_with(&cx, |history, _| {
-                history
-                    .entry(terminal_id)
-                    .expect("retained original")
-                    .inline_context
-                    .clone()
-                    .expect("original context")
-            });
-            assert_eq!(retained.occurrence_id, None);
-            assert!(
-                retained.previous_occurrences.is_empty(),
-                "exact own aggregate rollback removes the attempted new occurrence"
-            );
-            assert_eq!(retained.draft_position, first_context.draft_position);
-            let blocks = parent.update(&mut cx, |parent, cx| {
-        assert_eq!(parent.message_editor.update(cx, |editor, cx| editor.inline_terminal_positions_in_display_order(cx)).expect("valid original widget").len(), 1, "FILE_REUSE_ROLLBACK_NO_ORPHAN: failed File attachment leaves no unresolvable new occurrence widget");
-        parent.message_editor.read(cx).draft_content_blocks_snapshot(cx).expect("original composition remains usable after refusal")
-    });
-            let references = blocks.iter().filter_map(|block| crate::terminal_thread_metadata_store::InlineTerminalPromptReference::from_content(block).expect("strict references")).collect::<Vec<_>>();
-            assert_eq!(references.len(), 1);
-            assert_eq!(references[0].occurrence_id, None);
-            history.update(&mut cx, |history, cx| history.delete(invalid_id, cx));
-            parent
-                .update_in(&mut cx, |parent, window, cx| {
-                    parent.sync_inline_terminal_history(window, cx)
-                })
-                .expect("removing only disposable invalid fixture restores normal reconciliation");
-            panel
-                .update(&mut cx, |panel, cx| {
-                    panel.request_stop_inline_terminal(terminal_id, cx)
-                })
-                .expect("owned refusal-fixture PTY cleanup");
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while panel.read_with(&cx, |panel, _| panel.has_terminal(terminal_id)) {
-                cx.run_until_parked();
-                assert!(
-                    Instant::now() < deadline,
-                    "owned refusal-fixture shell must exit"
-                );
-                cx.executor().timer(Duration::from_millis(50)).await;
-            }
-            history
-                .update(&mut cx, |history, cx| history.flush(cx))
-                .await
-                .expect("durable refusal preserves canonical original history");
-            return;
-        }
-        cx.update(|_, cx| {
-            assert_eq!(
-                AgentSettings::get_global(cx)
-                    .terminal_init_command
-                    .as_deref(),
-                Some(init_command),
-                "actual File fixture must retain its authored init command after settings reload"
-            );
-            assert_eq!(
-                TerminalSettings::get_global(cx).shell,
-                task::Shell::Program("/bin/sh".into())
-            );
-        });
-        cx.dispatch_action(NewTerminalThread);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            cx.run_until_parked();
-            assert_eq!(
-                panel.read_with(&cx, |panel, _| panel.terminals.len()),
-                1,
-                "LIVE_REUSE_SAME_EXECUTION: repeated File Open must not allocate a second shell"
-            );
-            if history.read_with(&cx, |history, _| {
-                history
-                    .entry(terminal_id)
-                    .and_then(|metadata| metadata.inline_context.as_ref())
-                    .is_some_and(|context| context.previous_occurrences.len() == 1)
-            }) {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "second actual File entry must append an occurrence"
-            );
-            cx.executor().timer(Duration::from_millis(50)).await;
-        }
-        assert_eq!(
-            panel.read_with(&cx, |panel, _| panel.terminals.len()),
-            1,
-            "LIVE_REUSE_SAME_EXECUTION: repeated File Open must not allocate a second shell"
-        );
-        let reused = panel.read_with(&cx, |panel, _| {
-            panel
-                .inline_terminal_view(terminal_id)
-                .expect("same canonical view")
-        });
-        assert_eq!(reused.entity_id(), view.entity_id());
-        assert_eq!(
-            terminal.read_with(&cx, |terminal, _| terminal
-                .pid_getter()
-                .expect("same PTY")
-                .fallback_pid()),
-            original_pid
-        );
-        let admitted_current = history.read_with(&cx, |history, _| {
-            history
-                .entry(terminal_id)
-                .expect("admitted reused execution")
-                .inline_context
-                .clone()
-                .expect("admitted current occurrence")
-        });
-        assert!(
-            admitted_current.occurrence_id.is_some(),
-            "the repeat File mount must name its distinct current occurrence"
-        );
-        let current_position = admitted_current
-            .draft_position
-            .as_ref()
-            .expect("current occurrence character receipt");
-        let message_editor = parent.read_with(&cx, |parent, _| parent.message_editor.clone());
-        let positions = message_editor
-            .update(&mut cx, |editor, cx| {
-                editor.inline_terminal_positions_in_display_order(cx)
-            })
-            .expect("actual mounted occurrence positions");
-        let matching_blocks = positions
-            .iter()
-            .filter(|(_, position)| position == current_position)
-            .map(|(block_id, _)| *block_id)
-            .collect::<Vec<_>>();
-        assert_eq!(
-            matching_blocks.len(),
-            1,
-            "the actual new live occurrence has one exact character block"
-        );
-        let live_block_id = *matching_blocks
-            .first()
-            .expect("exact live occurrence block");
-        let editor = message_editor.read_with(&cx, |editor, _| editor.editor().clone());
-        assert!(
-            !view.read_with(&cx, |view, _| view.is_read_only()),
-            "the reused current occurrence mounts the canonical interactive view"
-        );
-        // The real attachment's two-frame measurement callbacks are not dispatcher tasks.
-        cx.refresh().expect("render the reused live occurrence");
-        for _ in 0..2 {
-            cx.update(|window, cx| {
-                window.simulate_next_frame(cx);
-            });
-            cx.refresh()
-                .expect("render corrected occurrence measurement");
-            cx.run_until_parked();
-            editor
-                .update(&mut cx, |editor, cx| {
-                    editor.row_for_block(live_block_id, cx)
-                })
-                .expect("the actual reused live block has a display row after prepaint");
-        }
-        let live_control_bounds = cx
-            .debug_bounds("inline-terminal-release-focus")
-            .or_else(|| cx.debug_bounds("inline-terminal-focus"))
-            .expect("the only interactive occurrence must have a rendered focus control");
-        assert!(
-            live_control_bounds.size.width > px(0.) && live_control_bounds.size.height > px(0.),
-            "the reused live occurrence focus control has nonzero mounted bounds"
-        );
-        view.update_in(&mut cx, |view, window, cx| {
-            assert!(
-                view.focus_handle(cx).contains_focused(window, cx),
-                "repeat File entry focuses the same execution"
-            )
-        });
-        terminal.update(&mut cx, |terminal, _| terminal.take_input_log());
-        cx.simulate_keystrokes("x");
-        cx.run_until_parked();
-        let keyboard_input = terminal
-            .update(&mut cx, |terminal, _| terminal.take_input_log())
-            .concat();
-        assert_eq!(
-            keyboard_input, b"x",
-            "repeat File focus must route a real keystroke to the original canonical PTY without refocusing"
-        );
-        assert_eq!(
-            terminal.read_with(&cx, |terminal, _| terminal
-                .pid_getter()
-                .expect("same real keyboard recipient")
-                .fallback_pid()),
-            original_pid,
-            "the mounted keyboard recipient remains the original execution"
-        );
-        assert_eq!(
-            message_editor.read_with(&cx, |editor, cx| editor.text(cx)),
-            "Aλ🦀B",
-            "real terminal keyboard routing must not modify the integrated draft"
-        );
-        cx.simulate_keystrokes("backspace");
-        cx.run_until_parked();
-        let current = history.read_with(&cx, |history, _| {
-            history
-                .entry(terminal_id)
-                .expect("aggregate")
-                .inline_context
-                .clone()
-                .expect("aggregate")
-        });
-        let frozen = current
-            .occurrence(None)
-            .expect("legacy receipt still names first occurrence")
-            .clone();
-        assert!(current.occurrence_id.is_some());
-        assert_eq!(frozen.occurrence_id, None);
-        assert!(frozen.previous_occurrences.is_empty());
-        assert_eq!(
-            frozen
-                .draft_position
-                .as_ref()
-                .expect("first position")
-                .byte_offset_for_source("Aλ🦀B")
-                .expect("first Unicode source"),
-            "Aλ".len()
-        );
-        assert_eq!(
-            current
-                .draft_position
-                .as_ref()
-                .expect("second position")
-                .byte_offset_for_source("Aλ🦀B")
-                .expect("second Unicode source"),
-            "Aλ🦀".len()
-        );
-        assert!(frozen.snapshot.is_some());
-        assert!(frozen.output.contains("REUSE_FIRST"));
-        cx.simulate_input("printf 'REUSE_SECOND\\n'\n");
-        wait_for_output(&terminal, "REUSE_SECOND", &mut cx).await;
-        let blocks = parent
-            .update(&mut cx, |parent, cx| {
-                parent
-                    .message_editor
-                    .update(cx, |editor, cx| editor.draft_content_blocks_snapshot(cx))
-            })
-            .expect("real composer source and resources");
-        let references = blocks
-            .iter()
-            .filter_map(|content| {
-                crate::terminal_thread_metadata_store::InlineTerminalPromptReference::from_content(
-                    content,
-                )
-                .expect("genuine resources")
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(
-            references.len(),
-            2,
-            "both occurrences remain in integrated ACP composition"
-        );
-        assert!(
-            references
-                .iter()
-                .all(|reference| reference.terminal_id == terminal_id)
-        );
-        assert_eq!(references[0].occurrence_id, None);
-        assert_eq!(references[1].occurrence_id, current.occurrence_id);
-        assert_eq!(
-            history.read_with(&cx, |history, _| history
-                .entry(terminal_id)
-                .expect("aggregate")
-                .inline_context
-                .as_ref()
-                .expect("aggregate")
-                .occurrence(None)
-                .expect("first")
-                .clone()),
-            frozen,
-            "later real output cannot rewrite frozen first grid or source"
-        );
-        parent.update(&mut cx, |parent, cx| {
-            assert_eq!(
-                parent
-                    .message_editor
-                    .update(cx, |editor, cx| editor
-                        .inline_terminal_positions_in_display_order(cx))
-                    .expect("mounted canonical blocks")
-                    .len(),
-                2
-            )
-        });
-        open_menu(&mut cx);
-        select_item(
-            "MENU_SUBMENU-REUSE_EXECUTION",
-            "MENU_ITEM-Stop Process",
-            &mut cx,
-        );
-        assert!(
-            !terminal.read_with(&cx, |terminal, _| terminal.can_reuse_interactive_process()),
-            "selected Stop makes exact execution ineligible"
-        );
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while panel.read_with(&cx, |panel, _| panel.has_terminal(terminal_id)) {
-            cx.run_until_parked();
-            assert!(
-                Instant::now() < deadline,
-                "selected reused execution must close"
-            );
-            cx.executor().timer(Duration::from_millis(50)).await;
-        }
-        assert_eq!(
-            history.read_with(&cx, |history, _| history
-                .entry(terminal_id)
-                .expect("retained execution")
-                .inline_context
-                .as_ref()
-                .expect("aggregate")
-                .occurrence(None)
-                .expect("frozen")
-                .snapshot
-                .clone()),
-            frozen.snapshot
-        );
-        parent.update_in(&mut cx, |parent, window, cx| {
-            parent.message_editor.focus_handle(cx).focus(window, cx)
-        });
-        cx.update(|_, cx| {
-            assert_eq!(
-                AgentSettings::get_global(cx)
-                    .terminal_init_command
-                    .as_deref(),
-                Some(init_command),
-                "actual File fixture must retain its authored init command after settings reload"
-            );
-            assert_eq!(
-                TerminalSettings::get_global(cx).shell,
-                task::Shell::Program("/bin/sh".into())
-            );
-        });
-        cx.dispatch_action(NewTerminalThread);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let (new_id, new_view) = loop {
-            cx.run_until_parked();
-            if let Some(created) = panel.read_with(&cx, |panel, _| {
-                panel
-                    .terminals
-                    .iter()
-                    .find(|(id, _)| **id != terminal_id)
-                    .map(|(id, terminal)| (*id, terminal.view.clone()))
-            }) {
-                break created;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "File Open after Stop creates a fresh owned shell"
-            );
-            cx.executor().timer(Duration::from_millis(50)).await;
-        };
-        let new_terminal = new_view.read_with(&cx, |view, _| view.terminal().clone());
-        let new_pid = new_terminal.read_with(&cx, |terminal, _| {
-            terminal.pid_getter().expect("new real PTY").fallback_pid()
-        });
-        println!(
-            "INLINE_REAL_PTY_OWNER process_id={} role=REUSE_AFTER_STOP",
-            new_pid.as_u32()
-        );
-        assert_ne!(new_id, terminal_id);
-        assert_ne!(new_pid, original_pid);
-        panel
-            .update(&mut cx, |panel, cx| {
-                panel.request_stop_inline_terminal(new_id, cx)
-            })
-            .expect("owned fresh-shell cleanup");
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while panel.read_with(&cx, |panel, _| panel.has_terminal(new_id)) {
-            cx.run_until_parked();
-            assert!(
-                Instant::now() < deadline,
-                "owned cleanup closes fresh shell"
-            );
-            cx.executor().timer(Duration::from_millis(50)).await;
-        }
-        history
-            .update(&mut cx, |history, cx| history.flush(cx))
-            .await
-            .expect("durable aggregate and fresh execution history");
-        assert_eq!(
-            history.read_with(&cx, |history, _| history
-                .persisted_entry_for_test(terminal_id)
-                .expect("actual SQLite row")
-                .expect("retained row")
-                .inline_context
-                .as_ref()
-                .expect("aggregate")
-                .occurrence(None)
-                .expect("first")
-                .snapshot
-                .clone()),
-            frozen.snapshot
-        );
-    }
-
-    #[cfg(all(unix, feature = "multiplayer-tools"))]
-    #[gpui::test]
-    async fn test_inline_real_pty_submission_keeps_context_and_historical_placement(
-        cx: &mut TestAppContext,
-    ) {
-        inline_real_pty_submission_keeps_context_and_historical_placement(false, false, cx).await;
-    }
-
-    #[cfg(all(unix, feature = "multiplayer-tools"))]
-    #[gpui::test]
-    async fn test_inline_submitted_terminal_focus_does_not_edit_its_message(
-        cx: &mut TestAppContext,
-    ) {
-        inline_real_pty_submission_keeps_context_and_historical_placement(true, false, cx).await;
-    }
-
-    #[cfg(all(unix, feature = "multiplayer-tools"))]
-    #[gpui::test]
-    async fn test_inline_accepted_history_disclosure_reflows_after_sqlite_reload(
-        cx: &mut TestAppContext,
-    ) {
-        inline_real_pty_submission_keeps_context_and_historical_placement(true, true, cx).await;
-    }
-
-    #[cfg(all(unix, feature = "multiplayer-tools"))]
-    async fn inline_real_pty_submission_keeps_context_and_historical_placement(
-        supports_client_user_message_ids: bool,
-        verify_history_reflow: bool,
-        cx: &mut TestAppContext,
-    ) {
-        let (panel, mut cx) = setup_visible_panel(cx).await;
-        cx.simulate_resize(size(px(900.), px(600.)));
-        cx.executor().allow_parking();
-        let connection = StubAgentConnection::new()
-            .with_supports_client_user_message_ids(supports_client_user_message_ids);
-        crate::test_support::open_draft_with_connection(&panel, connection.clone(), &mut cx);
-        crate::test_support::type_draft_prompt(&panel, "  Aλ", &mut cx);
-        cx.run_until_parked();
-        cx.update(|_, cx| {
-            TerminalThreadMetadataStore::init_global(cx);
-            let mut settings = AgentSettings::get_global(cx).clone();
-            settings.terminal_init_command = Some(
-                "printf 'INLINE_CONTEXT_ORACLE\\n'; index=1; while [ \"$index\" -le 40 ]; do printf 'INLINE_ROW_%02d\\n' \"$index\"; index=$((index+1)); done".into(),
-            );
-            AgentSettings::override_global(settings, cx);
-            let mut settings = TerminalSettings::get_global(cx).clone();
-            settings.shell = task::Shell::Program("/bin/sh".into());
-            settings.working_directory = settings::WorkingDirectory::AlwaysHome;
-            TerminalSettings::override_global(settings, cx);
-        });
-        let parent = panel.read_with(&cx, |panel, cx| {
-            panel.active_thread_view(cx).expect("parent")
-        });
-        let context = parent
-            .read_with(&cx, |parent, cx| parent.inline_terminal_context(cx))
-            .expect("canonical source-bound conversation context");
-        let session_id = context.session_id.clone().expect("parent session");
-        let (terminal_id, terminal_view) = panel
-            .update_in(&mut cx, |panel, window, cx| {
-                panel.spawn_inline_terminal(context, None, window, cx)
-            })
-            .await
-            .expect("actual canonical PTY");
-        parent
-            .update_in(&mut cx, |parent, window, cx| {
-                parent.attach_inline_terminal(terminal_id, terminal_view.clone(), window, cx)
-            })
-            .expect("mount real PTY inside draft");
-        let terminal = terminal_view.read_with(&cx, |view, _| view.terminal().clone());
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            cx.run_until_parked();
-            if terminal
-                .read_with(&cx, |terminal, _| terminal.get_content())
-                .contains("INLINE_ROW_40")
-            {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "real shell must produce context before submission"
-            );
-            cx.executor().timer(Duration::from_millis(50)).await;
-        }
-        let process_id = terminal
-            .read_with(&cx, |terminal, _| {
-                terminal.pid_getter().map(|getter| getter.fallback_pid())
-            })
-            .expect("owned real PTY process identifier");
-        println!("INLINE_REAL_PTY_OWNER process_id={}", process_id.as_u32());
-        terminal_view.update_in(&mut cx, |view, window, cx| {
-            view.focus_handle(cx).focus(window, cx);
-            assert_eq!(view.terminal().entity_id(), terminal.entity_id());
-            assert!(!view.embedded_history_expanded());
-            assert!(
-                view.embedded_hidden_lines(window, cx) > 0,
-                "history-disclosure precondition: viewport={:?}, used_lines={}",
-                window.viewport_size(),
-                terminal.read(cx).used_lines(),
-            );
-        });
-        cx.refresh()
-            .expect("mounted inline terminal focus preflight");
-        let history_bounds = cx
-            .debug_bounds("inline-terminal-history-disclosure")
-            .expect("earlier real output has a mounted inline history control");
-        cx.simulate_click(history_bounds.center(), gpui::Modifiers::default());
-        cx.run_until_parked();
-        terminal_view.update_in(&mut cx, |view, window, cx| {
-            assert!(view.embedded_history_expanded());
-            assert!(view.focus_handle(cx).contains_focused(window, cx));
-            assert_eq!(view.terminal().entity_id(), terminal.entity_id());
-        });
-        cx.refresh()
-            .expect("expanded history remains mounted inline");
-        let history_bounds = cx
-            .debug_bounds("inline-terminal-history-disclosure")
-            .expect("Show Less control");
-        cx.simulate_click(history_bounds.center(), gpui::Modifiers::default());
-        cx.run_until_parked();
-        terminal_view.update_in(&mut cx, |view, window, cx| {
-            assert!(!view.embedded_history_expanded());
-            assert!(view.focus_handle(cx).contains_focused(window, cx));
-            assert_eq!(view.terminal().entity_id(), terminal.entity_id());
-        });
-        cx.simulate_input("printf 'INLINE_REENTRY_ORACLE\\n'\n");
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            cx.run_until_parked();
-            if terminal.read_with(&cx, |terminal, _| {
-                terminal
-                    .get_content()
-                    .lines()
-                    .any(|line| line.trim() == "INLINE_REENTRY_ORACLE")
-            }) {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "Show Less must preserve real PTY input focus"
-            );
-            cx.executor().timer(Duration::from_millis(50)).await;
-        }
-        cx.refresh()
-            .expect("contracted history preserves focus controls");
-        let release_bounds = cx
-            .debug_bounds("inline-terminal-release-focus")
-            .expect("rendered inline Escape control");
-        cx.simulate_click(release_bounds.center(), gpui::Modifiers::default());
-        cx.run_until_parked();
-        terminal_view.update_in(&mut cx, |view, window, cx| {
-            assert_eq!(view.terminal().entity_id(), terminal.entity_id());
-            assert!(
-                !view.is_read_only(),
-                "Escape must remain distinct from Background"
-            );
-            assert!(!view.focus_handle(cx).contains_focused(window, cx));
-        });
-        cx.refresh().expect("mounted inline reentry control");
-        let focus_bounds = cx
-            .debug_bounds("inline-terminal-focus")
-            .expect("rendered inline return-to-terminal control");
-        cx.simulate_click(focus_bounds.center(), gpui::Modifiers::default());
-        cx.run_until_parked();
-        terminal_view.update_in(&mut cx, |view, window, cx| {
-            assert!(view.focus_handle(cx).contains_focused(window, cx));
-            assert_eq!(view.terminal().entity_id(), terminal.entity_id());
-        });
-        cx.refresh().expect("mounted inline Background control");
-        let background_bounds = cx
-            .debug_bounds("inline-terminal-background")
-            .expect("rendered inline Background control");
-        cx.simulate_click(background_bounds.center(), gpui::Modifiers::default());
-        cx.run_until_parked();
-        terminal_view.read_with(&cx, |view, _| {
-            assert!(view.is_read_only());
-            assert_eq!(view.terminal().entity_id(), terminal.entity_id());
-        });
-        parent.update_in(&mut cx, |parent, window, cx| {
-            parent.message_editor.update(cx, |editor, cx| {
-                assert!(editor.focus_handle(cx).contains_focused(window, cx));
-                editor
-                    .editor()
-                    .update(cx, |editor, cx| editor.insert("🦀B  ", window, cx));
-            });
-        });
-        let editor = parent.read_with(&cx, |parent, _| parent.message_editor.clone());
-        let prompt = editor
-            .update(&mut cx, |editor, cx| editor.contents(false, cx))
-            .await
-            .expect("resolve actual terminal context")
-            .0;
-        assert!(
-            matches!(prompt.first(), Some(acp::ContentBlock::Text(text)) if text.text == "  Aλ")
-        );
-        assert!(
-            matches!(prompt.last(), Some(acp::ContentBlock::Text(text)) if text.text == "🦀B  ")
-        );
-        let resource = prompt
-            .iter()
-            .find_map(|block| {
-                crate::terminal_thread_metadata_store::InlineTerminalPromptReference::from_content(
-                    block,
-                )
-                .expect("valid typed context")
-                .map(|reference| (reference, block))
-            })
-            .expect("actual PTY context must reach ACP");
-        assert_eq!(resource.0.terminal_id, terminal_id);
-        assert_eq!(
-            resource
-                .0
-                .position
-                .byte_offset_for_source("  Aλ🦀B  ")
-                .expect("exact Unicode source"),
-            5
-        );
-        assert!(matches!(resource.1, acp::ContentBlock::Resource(resource)
-            if matches!(&resource.resource, acp::EmbeddedResourceResource::TextResourceContents(text)
-                if text.text.contains("INLINE_CONTEXT_ORACLE"))));
-        let thread_id = parent.read_with(&cx, |parent, _| parent.root_thread_id);
-        editor.update(&mut cx, |editor, cx| {
-            assert_eq!(
-                editor
-                    .draft_content_blocks_snapshot(cx)
-                    .expect("actual PTY snapshot"),
-                prompt
-            );
-            editor.set_inline_terminal_scope(ThreadId::new(), session_id.clone());
-            assert!(
-                editor.draft_content_blocks_snapshot(cx).is_err(),
-                "foreign scope must fail instead of dropping actual terminal content"
-            );
-            assert_eq!(editor.text(cx), "  Aλ🦀B  ");
-            editor.set_inline_terminal_scope(thread_id, session_id.clone());
-        });
-        parent.update_in(&mut cx, |parent, window, cx| {
-            parent.send_impl(editor.clone(), window, cx)
-        });
-        cx.run_until_parked();
-        assert!(connection.has_pending_turn(&session_id));
-        let received = connection.received_prompts();
-        assert_eq!(received.len(), 1);
-        assert_eq!(received.first().expect("actual ACP prompt").prompt, prompt);
-        let history = cx.update(|_, cx| TerminalThreadMetadataStore::global(cx));
-        let submitted = history
-            .read_with(&cx, |history, _| history.entry(terminal_id).cloned())
-            .expect("retained canonical history");
-        let context = submitted
-            .inline_context
-            .as_ref()
-            .expect("submitted association");
-        assert!(!context.is_draft);
-        assert!(
-            terminal_view.read_with(&cx, |view, _| view.is_read_only()),
-            "submitted history cannot accept input even while its canonical process remains alive"
-        );
-        assert_eq!(
-            context.message_client_id.is_some(),
-            supports_client_user_message_ids,
-            "retained history must match the connection's real client-ID capability"
-        );
-        let historical_editor = parent.read_with(&cx, |parent, cx| {
-            let state = parent.entry_view_state.read(cx);
-            state
-                .entry(context.preceding_entry_count)
-                .and_then(|entry| entry.message_editor())
-                .cloned()
-                .expect("actual canonical submitted user editor")
-        });
-        assert_ne!(historical_editor.entity_id(), editor.entity_id());
-        assert_eq!(
-            historical_editor.read_with(&cx, |editor, cx| editor.text(cx)),
-            "  Aλ🦀B  "
-        );
-        if supports_client_user_message_ids {
-            editor.update_in(&mut cx, |editor, window, cx| {
-                editor.focus_handle(cx).focus(window, cx);
-            });
-            cx.run_until_parked();
-            terminal_view.update_in(&mut cx, |view, window, cx| {
-                view.focus_handle(cx).focus(window, cx);
-            });
-            cx.run_until_parked();
-            cx.refresh().expect("mounted submitted terminal focus");
-            terminal_view.update_in(&mut cx, |view, window, cx| {
-                assert!(view.is_read_only());
-                assert!(view.focus_handle(cx).contains_focused(window, cx));
-            });
-            assert!(parent.read_with(&cx, |parent, _| parent.editing_message.is_none()));
-            editor.update_in(&mut cx, |editor, window, cx| {
-                editor.focus_handle(cx).focus(window, cx);
-            });
-            cx.run_until_parked();
-            parent.update_in(&mut cx, |parent, window, cx| {
-                parent
-                    .focus_after_inline_terminal(terminal_id, window, cx)
-                    .expect("canonical submitted terminal return to conversation");
-            });
-            cx.run_until_parked();
-            cx.refresh()
-                .expect("mounted direct historical editor focus");
-            historical_editor.update_in(&mut cx, |editor, window, cx| {
-                assert!(
-                    editor.focus_handle(cx).is_focused(window),
-                    "actual historical editor must own direct focus: current={:?}, expected={:?}",
-                    window.focused(cx),
-                    editor.focus_handle(cx),
-                );
-            });
-            parent.read_with(&cx, |parent, cx| {
-                assert!(parent.thread.read(cx).supports_truncate(cx));
-                assert!(parent.parent_session_id.is_none());
-                assert!(
-                    parent
-                        .thread
-                        .read(cx)
-                        .entries()
-                        .get(context.preceding_entry_count)
-                        .and_then(|entry| entry.user_message())
-                        .expect("actual submitted user message")
-                        .client_id
-                        .is_some()
-                );
-            });
-            assert_eq!(
-                parent.read_with(&cx, |parent, _| parent.editing_message),
-                Some(context.preceding_entry_count),
-                "direct message focus must still enter historical editing"
-            );
-            editor.update_in(&mut cx, |editor, window, cx| {
-                editor.focus_handle(cx).focus(window, cx);
-            });
-            cx.run_until_parked();
-            assert!(parent.read_with(&cx, |parent, _| parent.editing_message.is_none()));
-            parent.update_in(&mut cx, |parent, window, cx| {
-                parent
-                    .focus_after_inline_terminal(terminal_id, window, cx)
-                    .expect("unchanged history cancellation retains inline placement");
-                assert!(historical_editor.focus_handle(cx).is_focused(window));
-            });
-            cx.run_until_parked();
-            historical_editor.update_in(&mut cx, |editor, window, cx| {
-                editor.insert_text("UNSENT_HISTORY_EDIT", window, cx);
-            });
-            assert_ne!(
-                historical_editor.read_with(&cx, |editor, cx| editor.text(cx)),
-                "  Aλ🦀B  "
-            );
-            parent.update_in(&mut cx, |parent, window, cx| {
-                parent.cancel_editing(&Default::default(), window, cx);
-            });
-            cx.run_until_parked();
-            assert!(parent.read_with(&cx, |parent, _| parent.editing_message.is_none()));
-            assert_eq!(
-                historical_editor.read_with(&cx, |editor, cx| editor.text(cx)),
-                "  Aλ🦀B  "
-            );
-            parent.update_in(&mut cx, |parent, window, cx| {
-                parent
-                    .focus_after_inline_terminal(terminal_id, window, cx)
-                    .expect("edited history cancellation restores inline placement");
-                assert!(historical_editor.focus_handle(cx).is_focused(window));
-            });
-            assert_eq!(
-                terminal_view.read_with(&cx, |view, _| view.terminal().entity_id()),
-                terminal.entity_id(),
-                "history cancellation must reuse the canonical PTY"
-            );
-        }
-        parent.update_in(&mut cx, |parent, window, cx| {
-            parent
-                .focus_after_inline_terminal(terminal_id, window, cx)
-                .expect("submitted terminal reentry");
-            assert!(historical_editor.focus_handle(cx).is_focused(window));
-        });
-        if verify_history_reflow {
-            cx.update(|_, cx| {
-                connection.send_update(
-                    session_id.clone(),
-                    acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
-                        "ACCEPTED_HISTORY_REFLOW_REPLY".into(),
-                    )),
-                    cx,
-                );
-            });
-        }
-        connection.end_turn(session_id, acp::StopReason::EndTurn);
-
-        editor.update_in(&mut cx, |editor, window, cx| {
-            editor.editor().update(cx, |editor, cx| {
-                editor.insert("NEXT_DRAFT", window, cx);
-            })
-        });
-        if verify_history_reflow {
-            assert_accepted_history_reflow(
-                &panel,
-                &parent,
-                &historical_editor,
-                terminal_id,
-                &mut cx,
-            );
-        }
-        panel
-            .update(&mut cx, |panel, cx| {
-                panel.request_stop_inline_terminal(terminal_id, cx)
-            })
-            .expect("targeted canonical stop");
-        cx.condition(&panel, |panel, _| !panel.has_terminal(terminal_id))
-            .await;
-        history
-            .update(&mut cx, |history, cx| history.flush(cx))
-            .await
-            .expect("durable SQLite output");
-        history.update(&mut cx, |history, cx| history.reload_for_test(cx));
-        history
-            .read_with(&cx, |history, _| history.reload_task())
-            .await;
-        cx.run_until_parked();
-        assert_eq!(
-            editor.read_with(&cx, |editor, cx| editor.text(cx)),
-            "NEXT_DRAFT"
-        );
-        parent.update_in(&mut cx, |parent, window, cx| {
-            parent
-                .sync_inline_terminal_history(window, cx)
-                .expect("restore canonical history without respawn");
-            parent
-                .focus_after_inline_terminal(terminal_id, window, cx)
-                .expect("retained historical terminal");
-            assert!(historical_editor.focus_handle(cx).is_focused(window));
-        });
-        if verify_history_reflow {
-            assert!(panel.read_with(&cx, |panel, cx| panel.terminals(cx).is_empty()));
-            assert_accepted_history_reflow(
-                &panel,
-                &parent,
-                &historical_editor,
-                terminal_id,
-                &mut cx,
-            );
-        }
-        assert!(history.read_with(&cx, |history, _| {
-            history
-                .entry(terminal_id)
-                .and_then(|metadata| metadata.inline_context.as_ref())
-                .is_some_and(|context| {
-                    !context.is_draft && context.output.contains("INLINE_CONTEXT_ORACLE")
-                })
-        }));
-    }
-
-    #[cfg(all(unix, feature = "multiplayer-tools"))]
-    fn assert_accepted_history_reflow(
-        panel: &Entity<AgentPanel>,
-        parent: &Entity<ThreadView>,
-        historical_editor: &Entity<crate::message_editor::MessageEditor>,
-        terminal_id: TerminalId,
-        cx: &mut VisualTestContext,
-    ) {
-        use crate::collaborative_composer::CollaborativeComposerAdapter;
-        let workspace =
-            panel.read_with(cx, |panel, _| panel.workspace.upgrade().expect("workspace"));
-        let adapter = cx.update(|_, cx| {
-            CollaborativeComposerAdapter::from_agent_panel(panel, &workspace, cx)
-                .expect("canonical accepted conversation adapter")
-        });
-        let timeline = cx.update(|_, cx| {
-            crate::collaborative_timeline::CollaborativeTimelineAdapter::from_agent_panel(
-                panel, &workspace, cx,
-            )
-            .expect("canonical accepted conversation timeline")
-        });
-        let registrations = workspace.update(cx, |workspace, cx| {
-            (
-                adapter
-                    .register_in_workspace(workspace, cx)
-                    .expect("canonical composer registration"),
-                timeline
-                    .register_in_workspace(workspace, cx)
-                    .expect("canonical timeline registration"),
-            )
-        });
-        if workspace.read_with(cx, |workspace, _| workspace.workspace_presentation())
-            != workspace::WorkspacePresentation::Collaborative
-        {
-            cx.dispatch_action(workspace::SwitchToCollaborativeWorkspace);
-            cx.run_until_parked();
-        }
-        workspace.update_in(cx, |workspace, window, cx| {
-            workspace.close_all_docks(window, cx);
-            AgentPanel::reveal_conversation(workspace, true, window, cx);
-        });
-        let history = cx.update(|_, cx| TerminalThreadMetadataStore::global(cx));
-        let before = history.read_with(cx, |history, _| {
-            history.entry(terminal_id).cloned().expect("accepted row")
-        });
-        let source = historical_editor.read_with(cx, |editor, cx| editor.text(cx));
-        let entry_index = before
-            .inline_context
-            .as_ref()
-            .expect("accepted context")
-            .preceding_entry_count;
-        parent.update(cx, |parent, cx| {
-            parent.scroll_to_entry_for_tests(entry_index, cx)
-        });
-        cx.run_until_parked();
-        cx.refresh()
-            .expect("initial canonical accepted-list mounting");
-        for _ in 0..3 {
-            cx.update(|window, cx| {
-                window.simulate_next_frame(cx);
-                window.draw(cx).clear(cx);
-            });
-            cx.run_until_parked();
-        }
-        let (collapsed, following) = parent.read_with(cx, |parent, _| {
-            (
-                parent
-                    .list_state
-                    .bounds_for_item(entry_index)
-                    .expect("measured accepted row"),
-                parent
-                    .list_state
-                    .bounds_for_item(entry_index + 1)
-                    .expect("measured actual reply"),
-            )
-        });
-        let scroll_before =
-            parent.read_with(cx, |parent, _| parent.list_state.logical_scroll_top());
-        let following_before =
-            parent.read_with(cx, |parent, _| parent.list_state.is_following_tail());
-        assert!(
-            following_before,
-            "explicit history expansion must exercise active tail following"
-        );
-        let focus_before = cx.update(|window, cx| window.focused(cx));
-        let control = cx
-            .debug_bounds("inline-terminal-history-disclosure")
-            .expect("accepted Show More control");
-        cx.simulate_click(control.center(), gpui::Modifiers::default());
-        cx.run_until_parked();
-        for _ in 0..3 {
-            cx.update(|window, cx| {
-                window.simulate_next_frame(cx);
-                window.draw(cx).clear(cx);
-            });
-            cx.run_until_parked();
-        }
-        let (expanded, moved_following) = parent.read_with(cx, |parent, _| {
-            (
-                parent
-                    .list_state
-                    .bounds_for_item(entry_index)
-                    .expect("expanded accepted row"),
-                parent
-                    .list_state
-                    .bounds_for_item(entry_index + 1)
-                    .expect("displaced reply"),
-            )
-        });
-        let following_after =
-            parent.read_with(cx, |parent, _| parent.list_state.is_following_tail());
-        println!("INLINE_ACCEPTED_REFLOW_TAIL before={following_before} after={following_after}");
-        assert!(
-            !following_after,
-            "explicit history expansion must pause tail following"
-        );
-        println!(
-            "INLINE_ACCEPTED_REFLOW entry={entry_index} collapsed={collapsed:?} expanded={expanded:?} following={following:?} moved_following={moved_following:?} scroll_before={scroll_before:?} scroll_after={:?} focus_before={focus_before:?} focus_after={:?} viewport={:?}",
-            parent.read_with(cx, |parent, _| parent.list_state.logical_scroll_top()),
-            cx.update(|window, cx| window.focused(cx)),
-            parent.read_with(cx, |parent, _| parent.list_state.viewport_bounds()),
-        );
-        assert!(
-            expanded.size.height > collapsed.size.height + px(100.),
-            "Show More must expand accepted conversation geometry, not an inner scroll viewport"
-        );
-        assert!(
-            moved_following.top() > following.top() + px(100.),
-            "Show More must push the actual following reply down"
-        );
-        assert_eq!(
-            cx.update(|window, cx| window.focused(cx)),
-            focus_before,
-            "accepted disclosure must not steal focus"
-        );
-        let control = cx
-            .debug_bounds("inline-terminal-history-disclosure")
-            .expect("accepted Show Less control");
-        cx.simulate_click(control.center(), gpui::Modifiers::default());
-        cx.run_until_parked();
-        for _ in 0..3 {
-            cx.update(|window, cx| {
-                window.simulate_next_frame(cx);
-                window.draw(cx).clear(cx);
-            });
-            cx.run_until_parked();
-        }
-        parent.read_with(cx, |parent, _| {
-            assert_eq!(
-                parent
-                    .list_state
-                    .bounds_for_item(entry_index)
-                    .expect("bounded accepted row")
-                    .size
-                    .height,
-                collapsed.size.height
-            );
-            assert_eq!(
-                parent
-                    .list_state
-                    .bounds_for_item(entry_index + 1)
-                    .expect("restored reply placement")
-                    .top(),
-                following.top()
-            );
-        });
-        assert_eq!(
-            historical_editor.read_with(cx, |editor, cx| editor.text(cx)),
-            source
-        );
-        assert_eq!(
-            history.read_with(cx, |history, _| history
-                .entry(terminal_id)
-                .cloned()
-                .expect("retained accepted row")),
-            before
-        );
-        workspace.update(cx, |workspace, cx| {
-            assert!(workspace.unregister_collaborative_composer_provider(registrations.0, cx));
-            assert!(workspace.unregister_collaborative_timeline_provider(registrations.1, cx));
-        });
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    #[gpui::test]
-    async fn test_inline_queue_promotion_failure_preserves_paused_order_and_draft(
-        cx: &mut TestAppContext,
-    ) {
-        use crate::terminal_thread_metadata_store::{
-            InlineTerminalDraftPosition, InlineTerminalPromptReference,
-        };
-        let (panel, mut cx) = setup_panel(cx).await;
-        crate::test_support::open_draft_with_connection(
-            &panel,
-            StubAgentConnection::new(),
-            &mut cx,
-        );
-        cx.run_until_parked();
-        cx.update(|_, cx| TerminalThreadMetadataStore::init_global(cx));
-        let parent = panel.read_with(&cx, |panel, cx| {
-            panel
-                .active_thread_view(cx)
-                .expect("canonical conversation")
-        });
-        let terminal_id = TerminalId::new();
-        parent.update_in(&mut cx, |parent, window, cx| {
-            let mut context = parent
-                .inline_terminal_context(cx)
-                .expect("conversation scope");
-            let reference = InlineTerminalPromptReference {
-                occurrence_id: None,
-
-                terminal_id,
-                thread_id: context.thread_id,
-                session_id: context.session_id.clone().expect("canonical session"),
-                position: InlineTerminalDraftPosition::new("queued", 6)
-                    .expect("queued source boundary"),
-            };
-            context.draft_position = Some(reference.position.clone());
-            let history = TerminalThreadMetadataStore::global(cx);
-            history
-                .update(cx, |history, cx| {
-                    history.save_inline(
-                        TerminalThreadMetadata {
-                            terminal_id,
-                            title: "Retained queue context".into(),
-                            custom_title: None,
-                            created_at: Utc::now(),
-                            worktree_paths: WorktreePaths::from_folder_paths(
-                                &workspace::PathList::new(&[PathBuf::from("/project")]),
-                            ),
-                            remote_connection: None,
-                            working_directory: None,
-                            inline_context: Some(context),
-                        },
-                        cx,
-                    )
-                })
-                .expect("canonical retained context");
-            parent.add_to_queue(
-                vec![
-                    "queued".into(),
-                    reference
-                        .content("retained output".into())
-                        .expect("context resource"),
-                ],
-                Vec::new(),
-                window,
-                cx,
-            );
-            parent.add_to_queue(vec!["second".into()], Vec::new(), window, cx);
-            parent.add_to_queue(vec!["third".into()], Vec::new(), window, cx);
-            parent.message_queue.pause();
-            let identities = parent
-                .message_queue
-                .iter()
-                .map(|entry| (entry.id, entry.editor.entity_id(), entry.content.clone()))
-                .collect::<Vec<_>>();
-            let first_id = parent.message_queue.first_id().expect("front entry");
-            let fast_track = parent.message_queue.can_fast_track();
-            history.read(cx).close_write_queue_for_test();
-            for draft in ["PRESERVED_DRAFT", ""] {
-                parent.message_editor.update(cx, |editor, cx| {
-                    editor.set_text(draft, window, cx);
-                });
-                assert!(
-                    !parent.move_queued_message_to_main_editor(first_id, None, None, window, cx,)
-                );
-                assert_eq!(parent.message_editor.read(cx).text(cx), draft);
-                assert_eq!(
-                    parent
-                        .message_queue
-                        .iter()
-                        .map(|entry| (entry.id, entry.editor.entity_id(), entry.content.clone()))
-                        .collect::<Vec<_>>(),
-                    identities,
-                    "failed promotion must retain ordering, content and subscriptions"
-                );
-                assert_eq!(parent.message_queue.can_fast_track(), fast_track);
-                assert!(
-                    parent.message_queue.on_generation_stopped(false).is_none(),
-                    "failed promotion must not resume a paused queue"
-                );
-            }
-        });
-    }
-
-    #[cfg(all(unix, feature = "multiplayer-tools"))]
-    #[gpui::test]
-    async fn test_inline_terminal_rejects_missing_and_wrong_parent_sessions(
-        cx: &mut TestAppContext,
-    ) {
-        let (panel, mut cx) = setup_panel(cx).await;
-        cx.executor().allow_parking();
-        cx.update(|_, cx| {
-            let mut agent_settings = AgentSettings::get_global(cx).clone();
-            agent_settings.terminal_init_command = None;
-            AgentSettings::override_global(agent_settings, cx);
-            let mut terminal_settings = TerminalSettings::get_global(cx).clone();
-            terminal_settings.shell = task::Shell::Program("/bin/sh".into());
-            terminal_settings.working_directory = settings::WorkingDirectory::AlwaysHome;
-            TerminalSettings::override_global(terminal_settings, cx);
-        });
-        crate::test_support::open_draft_with_connection(
-            &panel,
-            StubAgentConnection::new(),
-            &mut cx,
-        );
-        crate::test_support::type_draft_prompt(&panel, "Retained parent draft", &mut cx);
-        cx.run_until_parked();
-        cx.update(|_, cx| TerminalThreadMetadataStore::init_global(cx));
-        let parent_id = active_thread_id(&panel, &cx);
-        let editor = panel.read_with(&cx, |panel, cx| {
-            panel
-                .active_thread_view(cx)
-                .expect("parent")
-                .read(cx)
-                .message_editor
-                .clone()
-        });
-        let preference = panel.read_with(&cx, |panel, _| panel.last_created_entry_kind);
-        let initial_terminal_count = panel.read_with(&cx, |panel, _| panel.terminals.len());
-        let entry_changes = Arc::new(Mutex::new(0));
-        let _subscription = cx.update(|_, cx| {
-            let entry_changes = entry_changes.clone();
-            cx.subscribe(&panel, move |_, event: &AgentPanelEvent, _| {
-                if matches!(event, AgentPanelEvent::EntryChanged) {
-                    *entry_changes.lock() += 1;
-                }
-            })
-        });
-        for session_id in [None, Some(acp::SessionId::new("different-parent-session"))] {
-            let context = InlineTerminalContext {
-                occurrence_id: None,
-                previous_occurrences: Vec::new(),
-
-                thread_id: parent_id,
-                session_id,
-                restored_draft_source_session_id: None,
-                preceding_entry_count: 0,
-                message_client_id: None,
-                is_draft: true,
-                presentation_order: None,
-                draft_position: None,
-                collapsed: false,
-                output: String::new(),
-                snapshot: None,
-            };
-            let result = panel
-                .update_in(&mut cx, |panel, window, cx| {
-                    panel.spawn_inline_terminal(context, None, window, cx)
-                })
-                .await;
-            assert!(
-                result.is_err(),
-                "a mismatched session must reject before PTY creation"
-            );
-            cx.run_until_parked();
-            assert_eq!(
-                *entry_changes.lock(),
-                0,
-                "rejection must not create then clean up a terminal entry"
-            );
-            panel.read_with(&cx, |panel, cx| {
-                assert_eq!(panel.terminals.len(), initial_terminal_count);
-                assert_eq!(panel.active_thread_id(cx), Some(parent_id));
-                assert_eq!(panel.last_created_entry_kind, preference);
-                assert_eq!(
-                    panel
-                        .active_thread_view(cx)
-                        .expect("same parent")
-                        .read(cx)
-                        .message_editor
-                        .entity_id(),
-                    editor.entity_id()
-                );
-                assert_eq!(editor.read(cx).text(cx), "Retained parent draft");
-                assert_eq!(
-                    TerminalThreadMetadataStore::global(cx)
-                        .read(cx)
-                        .entries()
-                        .count(),
-                    0
-                );
-            });
-        }
-    }
-
-    #[cfg(all(unix, feature = "multiplayer-tools"))]
-    #[gpui::test]
-    async fn test_inline_terminal_keeps_original_parent_during_async_navigation(
-        cx: &mut TestAppContext,
-    ) {
-        assert_inline_terminal_parent_lifecycle(InlineTerminalAdmissionFailure::None, cx).await;
-    }
-
-    #[cfg(all(unix, feature = "multiplayer-tools"))]
-    #[gpui::test]
-    async fn test_inline_terminal_rejects_changed_draft_during_allocation(cx: &mut TestAppContext) {
-        assert_inline_terminal_parent_lifecycle(
-            InlineTerminalAdmissionFailure::ChangedDraftDuringAllocation,
-            cx,
-        )
-        .await;
-    }
-
-    #[cfg(all(unix, feature = "multiplayer-tools"))]
-    #[gpui::test]
-    async fn test_inline_terminal_closes_created_orphan_after_parent_removal(
-        cx: &mut TestAppContext,
-    ) {
-        assert_inline_terminal_parent_lifecycle(InlineTerminalAdmissionFailure::RemovedParent, cx)
-            .await;
-    }
-
-    #[cfg(all(unix, feature = "multiplayer-tools"))]
-    #[gpui::test]
-    async fn test_inline_terminal_rejects_closed_history_before_allocation(
-        cx: &mut TestAppContext,
-    ) {
-        assert_inline_terminal_parent_lifecycle(
-            InlineTerminalAdmissionFailure::ClosedHistoryBeforeAllocation,
-            cx,
-        )
-        .await;
-    }
-
-    #[cfg(all(unix, feature = "multiplayer-tools"))]
-    #[gpui::test]
-    async fn test_inline_terminal_rejects_history_closed_during_allocation(
-        cx: &mut TestAppContext,
-    ) {
-        assert_inline_terminal_parent_lifecycle(
-            InlineTerminalAdmissionFailure::ClosedHistoryDuringAllocation,
-            cx,
-        )
-        .await;
-    }
-
-    #[cfg(all(unix, feature = "multiplayer-tools"))]
-    #[gpui::test]
-    async fn test_inline_terminal_rejects_invalid_snapshot_before_allocation(
-        cx: &mut TestAppContext,
-    ) {
-        assert_inline_terminal_parent_lifecycle(
-            InlineTerminalAdmissionFailure::InvalidSnapshot,
-            cx,
-        )
-        .await;
-    }
-
-    #[cfg(all(unix, feature = "multiplayer-tools"))]
-    #[derive(Clone, Copy)]
-    enum InlineTerminalAdmissionFailure {
-        None,
-        RemovedParent,
-        ReplacedHistoryOwner,
-        ClosedHistoryBeforeAllocation,
-        ClosedHistoryDuringAllocation,
-        InvalidSnapshot,
-        ChangedDraftDuringAllocation,
-    }
-
-    #[cfg(all(unix, feature = "multiplayer-tools"))]
-    async fn assert_inline_terminal_parent_lifecycle(
-        admission_failure: InlineTerminalAdmissionFailure,
-        cx: &mut TestAppContext,
-    ) {
-        let remove_parent = matches!(
-            admission_failure,
-            InlineTerminalAdmissionFailure::RemovedParent
-        );
-        let replace_history_owner = matches!(
-            admission_failure,
-            InlineTerminalAdmissionFailure::ReplacedHistoryOwner
-        );
-        let reject_history = matches!(
-            admission_failure,
-            InlineTerminalAdmissionFailure::ClosedHistoryBeforeAllocation
-                | InlineTerminalAdmissionFailure::ClosedHistoryDuringAllocation
-                | InlineTerminalAdmissionFailure::InvalidSnapshot
-                | InlineTerminalAdmissionFailure::ChangedDraftDuringAllocation
-        );
-        let (panel, mut cx) = setup_panel(cx).await;
-        cx.executor().allow_parking();
-        crate::test_support::open_draft_with_connection(
-            &panel,
-            StubAgentConnection::new(),
-            &mut cx,
-        );
-        crate::test_support::type_draft_prompt(&panel, "Original pending parent", &mut cx);
-        cx.run_until_parked();
-        let startup_directory = tempfile::TempDir::new().expect("startup oracle directory");
-        let startup_marker = startup_directory.path().join("accepted-parent");
-        let quoted_path = shlex::try_quote(startup_marker.to_str().expect("UTF-8 test path"))
-            .expect("quote startup oracle");
-        let startup_command = format!("printf accepted > {quoted_path}");
-        cx.update(|_, cx| {
-            TerminalThreadMetadataStore::init_global(cx);
-            let mut agent_settings = AgentSettings::get_global(cx).clone();
-            agent_settings.terminal_init_command = Some(startup_command);
-            AgentSettings::override_global(agent_settings, cx);
-            let mut terminal_settings = TerminalSettings::get_global(cx).clone();
-            terminal_settings.shell = task::Shell::Program("/bin/sh".into());
-            terminal_settings.working_directory = settings::WorkingDirectory::AlwaysHome;
-            TerminalSettings::override_global(terminal_settings, cx);
-        });
-        let (parent_id, mut context, original_editor, preference, project) =
-            panel.read_with(&cx, |panel, cx| {
-                let parent_view = panel.active_thread_view(cx).expect("original parent");
-                let parent = parent_view.read(cx);
-                let parent_id = panel
-                    .active_thread_id(cx)
-                    .expect("original thread identity");
-                (
-                    parent_id,
-                    InlineTerminalContext {
-                        occurrence_id: None,
-                        previous_occurrences: Vec::new(),
-
-                        thread_id: parent_id,
-                        session_id: Some(parent.session_id.clone()),
-                        restored_draft_source_session_id: None,
-                        preceding_entry_count: parent.thread.read(cx).entries().len(),
-                        message_client_id: None,
-                        is_draft: true,
-                        presentation_order: None,
-                        draft_position: None,
-                        collapsed: false,
-                        output: String::new(),
-                        snapshot: None,
-                    },
-                    parent.message_editor.clone(),
-                    panel.last_created_entry_kind,
-                    panel.project.clone(),
-                )
-            });
-        let original_store = cx.update(|_, cx| TerminalThreadMetadataStore::global(cx));
-        let changed_draft = matches!(
-            admission_failure,
-            InlineTerminalAdmissionFailure::ChangedDraftDuringAllocation
-        );
-        if changed_draft {
-            context.draft_position = Some(original_editor.read_with(&cx, |editor, cx| {
-                editor
-                    .inline_terminal_insertion_position(cx)
-                    .expect("original source position")
-            }));
-        }
-        if matches!(
-            admission_failure,
-            InlineTerminalAdmissionFailure::InvalidSnapshot
-        ) {
-            let terminal = cx.new(|cx| {
-                terminal::TerminalBuilder::new_display_only(
-                    terminal::terminal_settings::CursorShape::Block,
-                    settings::AlternateScroll::Off,
-                    Some(128),
-                    cx.entity_id().as_u64(),
-                    cx.background_executor(),
-                    util::paths::PathStyle::local(),
-                )
-                .subscribe(cx)
-            });
-            terminal.update(&mut cx, |terminal, cx| {
-                terminal.write_output(b"actual initial history\r\n", cx)
-            });
-            cx.run_until_parked();
-            let snapshot = terminal.read_with(&cx, |terminal, _| {
-                terminal.snapshot().expect("actual canonical styled grid")
-            });
-            let mut encoded = serde_json::to_value(snapshot).expect("encode actual snapshot");
-            let columns = encoded.get("columns").cloned().expect("actual columns");
-            encoded
-                .as_object_mut()
-                .expect("snapshot object")
-                .insert("cursor_column".into(), columns);
-            context.snapshot =
-                Some(serde_json::from_value(encoded).expect("typed invalid snapshot"));
-        }
-        if matches!(
-            admission_failure,
-            InlineTerminalAdmissionFailure::ClosedHistoryBeforeAllocation
-        ) {
-            original_store.update(&mut cx, |store, _| store.close_write_queue_for_test());
-        }
-        let spawn = panel.update_in(&mut cx, |panel, window, cx| {
-            panel.spawn_inline_terminal(context.clone(), None, window, cx)
-        });
-        if changed_draft {
-            crate::test_support::type_draft_prompt(&panel, "Changed pending parent", &mut cx);
-        }
-        if matches!(
-            admission_failure,
-            InlineTerminalAdmissionFailure::ClosedHistoryDuringAllocation
-        ) {
-            original_store.update(&mut cx, |store, _| store.close_write_queue_for_test());
-        }
-        if replace_history_owner {
-            cx.update(|_, cx| TerminalThreadMetadataStore::init_global(cx));
-        }
-        panel.update_in(&mut cx, |panel, window, cx| {
-            if remove_parent {
-                panel.remove_thread_without_activating_draft(parent_id, window, cx);
-            } else {
-                panel.open_draft_with_server(
-                    Rc::new(StubAgentServer::new(StubAgentConnection::new())),
-                    window,
-                    cx,
-                );
-            }
-        });
-        let selected_thread = panel.read_with(&cx, |panel, cx| panel.active_thread_id(cx));
-        assert_ne!(
-            selected_thread,
-            Some(parent_id),
-            "navigate/remove before awaiting PTY completion"
-        );
-        let result = spawn.await;
-        cx.run_until_parked();
-        assert_eq!(
-            panel.read_with(&cx, |panel, cx| panel.active_thread_id(cx)),
-            selected_thread
-        );
-        assert_eq!(
-            original_editor.read_with(&cx, |editor, cx| editor.text(cx)),
-            if changed_draft {
-                "Changed pending parent"
-            } else {
-                "Original pending parent"
-            }
-        );
-        assert_eq!(
-            panel.read_with(&cx, |panel, _| panel.last_created_entry_kind),
-            preference
-        );
-        if remove_parent || replace_history_owner || reject_history {
-            assert!(
-                result.is_err(),
-                "an invalid original parent or unavailable history owner cannot acquire a terminal"
-            );
-            if changed_draft {
-                assert!(
-                    result
-                        .as_ref()
-                        .err()
-                        .expect("changed draft must be rejected")
-                        .to_string()
-                        .contains("The inline terminal position belongs to a different draft"),
-                    "rejection must identify the changed draft rather than an unrelated PTY error"
-                );
-            }
-            assert!(panel.read_with(&cx, |panel, _| panel.terminals.is_empty()));
-            assert_eq!(
-                original_store.read_with(&cx, |store, _| store.entries().count()),
-                0
-            );
-            for _ in 0..10 {
-                cx.run_until_parked();
-                cx.executor().timer(Duration::from_millis(50)).await;
-            }
-            assert!(
-                !startup_marker.exists(),
-                "invalid ownership must never run the startup command"
-            );
-            assert!(project.read_with(&cx, |project, _| {
-                project.local_terminal_handles().is_empty()
-            }));
-            assert_eq!(
-                cx.update(|_, cx| TerminalThreadMetadataStore::global(cx)
-                    .read(cx)
-                    .entries()
-                    .count()),
-                0
-            );
-        } else {
-            let (terminal_id, view) =
-                result.expect("retained original parent should accept its PTY");
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while !startup_marker.exists() {
-                cx.run_until_parked();
-                assert!(
-                    Instant::now() < deadline,
-                    "accepted original parent must execute startup"
-                );
-                cx.executor().timer(Duration::from_millis(50)).await;
-            }
-            assert!(view.read_with(&cx, |view, cx| view.terminal().read(cx).pid().is_some()));
-            let terminal = view.read_with(&cx, |view, _| view.terminal().clone());
-            cx.condition(&original_store, |store, cx| {
-                let terminal = terminal.read(cx);
-                store.entry(terminal_id).is_some_and(|metadata| {
-                    metadata.inline_context.as_ref().is_some_and(|context| {
-                        context.output == terminal.get_content()
-                            && context.snapshot.as_ref()
-                                == Some(&terminal.snapshot().expect("actual live PTY grid"))
-                    })
-                })
-            })
-            .await;
-            let mut context = context;
-            context.output = terminal.read_with(&cx, |terminal, _| terminal.get_content());
-            context.snapshot = Some(terminal.read_with(&cx, |terminal, _| {
-                terminal.snapshot().expect("actual live PTY grid")
-            }));
-            cx.update(|_, cx| {
-                assert_eq!(
-                    TerminalThreadMetadataStore::global(cx)
-                        .read(cx)
-                        .entry(terminal_id)
-                        .expect("original canonical association")
-                        .inline_context
-                        .as_ref(),
-                    Some(&context)
-                );
-            });
-            panel.update_in(&mut cx, |panel, window, cx| {
-                panel.close_terminal_without_activating_draft(terminal_id, window, cx);
-            });
-            assert_eq!(
-                panel.read_with(&cx, |panel, cx| panel.active_thread_id(cx)),
-                selected_thread
-            );
-        }
-    }
-
-    #[cfg(all(unix, feature = "multiplayer-tools"))]
-    #[gpui::test]
-    async fn test_inline_real_pty_requested_stop_retains_history(cx: &mut TestAppContext) {
-        assert_inline_real_pty_preserves_parent_draft(
-            false,
-            false,
-            false,
-            InlineTerminalCompletion::RequestedStop,
-            cx,
-        )
-        .await;
-    }
-
-    #[cfg(all(unix, feature = "multiplayer-tools"))]
-    #[gpui::test]
-    async fn test_inline_real_pty_normal_quit_flushes_live_grid(cx: &mut TestAppContext) {
-        assert_inline_real_pty_preserves_parent_draft(
-            false,
-            false,
-            false,
-            InlineTerminalCompletion::NormalQuit,
-            cx,
-        )
-        .await;
-    }
-
-    #[cfg(all(unix, feature = "multiplayer-tools"))]
-    enum InlineTerminalCompletion {
-        NaturalExit,
-        RequestedStop,
-        NormalQuit,
-    }
-
-    #[cfg(all(unix, feature = "multiplayer-tools"))]
-    async fn assert_inline_real_pty_preserves_parent_draft(
-        unassociated: bool,
-        navigate_before_exit: bool,
-        replace_history_owner_before_exit: bool,
-        completion: InlineTerminalCompletion,
-        test_app_context: &mut TestAppContext,
-    ) {
-        let (panel, mut cx) = setup_panel(test_app_context).await;
-        cx.executor().allow_parking();
-        if unassociated {
-            let project = panel.read_with(&cx, |panel, _| panel.project.clone());
-            let ids = project.read_with(&cx, |project, cx| {
-                project
-                    .worktrees(cx)
-                    .map(|worktree| worktree.read(cx).id())
-                    .collect::<Vec<_>>()
-            });
-            project.update(&mut cx, |project, cx| {
-                for id in ids {
-                    project.remove_worktree(id, cx);
-                }
-            });
-            assert!(!panel.read_with(&cx, |panel, cx| panel.has_open_project(cx)));
-        }
-        crate::test_support::open_draft_with_connection(
-            &panel,
-            StubAgentConnection::new(),
-            &mut cx,
-        );
-        crate::test_support::type_draft_prompt(&panel, "Preserved inline terminal draft", &mut cx);
-        cx.run_until_parked();
-        cx.update(|_, cx| {
-            TerminalThreadMetadataStore::init_global(cx);
-            let mut agent_settings = AgentSettings::get_global(cx).clone();
-            agent_settings.terminal_init_command = Some("printf 'inline_real_%s\\n' shell".into());
-            AgentSettings::override_global(agent_settings, cx);
-            let mut terminal_settings = TerminalSettings::get_global(cx).clone();
-            terminal_settings.shell = task::Shell::Program("/bin/sh".into());
-            terminal_settings.working_directory = settings::WorkingDirectory::AlwaysHome;
-            TerminalSettings::override_global(terminal_settings, cx);
-        });
-        let parent_id = active_thread_id(&panel, &cx);
-        let editor = panel.read_with(&cx, |panel, cx| {
-            panel
-                .active_thread_view(cx)
-                .expect("parent thread")
-                .read(cx)
-                .message_editor
-                .clone()
-        });
-        let preference = panel.read_with(&cx, |panel, _| panel.last_created_entry_kind);
-        let persisted_preference =
-            cx.update(|_, cx| read_global_last_created_entry_kind(&KeyValueStore::global(cx)));
-        let session_id = panel.read_with(&cx, |panel, cx| {
-            panel
-                .active_thread_view(cx)
-                .expect("canonical parent session")
-                .read(cx)
-                .session_id
-                .clone()
-        });
-        let context = InlineTerminalContext {
-            occurrence_id: None,
-            previous_occurrences: Vec::new(),
-
-            thread_id: parent_id,
-            session_id: Some(session_id),
-            restored_draft_source_session_id: None,
-            preceding_entry_count: 0,
-            message_client_id: None,
-            is_draft: true,
-            presentation_order: None,
-            draft_position: None,
-            collapsed: false,
-            output: String::new(),
-            snapshot: None,
-        };
-        cx.update(|_, cx| {
-            assert_eq!(
-                AgentPanel::terminal_init_command(true, cx).as_deref(),
-                Some("printf 'inline_real_%s\\n' shell"),
-                "the actual init command must remain configured after removing worktrees",
-            );
-            assert_eq!(
-                TerminalSettings::get_global(cx).shell,
-                task::Shell::Program("/bin/sh".into()),
-                "the actual PTY must use the selected POSIX shell",
-            );
-        });
-        let spawn = panel.update_in(&mut cx, |panel, window, cx| {
-            panel.spawn_inline_terminal(context.clone(), None, window, cx)
-        });
-        let (terminal_id, view) = spawn.await.expect("spawn canonical inline PTY");
-        let terminal = view.read_with(&cx, |view, _| view.terminal().clone());
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            cx.run_until_parked();
-            if terminal
-                .read_with(&cx, |terminal, _| terminal.get_content())
-                .contains("inline_real_shell")
-            {
-                break;
-            }
-            if Instant::now() >= deadline {
-                let (is_pty, has_pid, keyboard_input_sent, output_length, input_log) = terminal
-                    .update(&mut cx, |terminal, _| {
-                        (
-                            terminal.is_pty(),
-                            terminal.pid().is_some(),
-                            terminal.keyboard_input_sent(),
-                            terminal.get_content().len(),
-                            terminal.take_input_log(),
-                        )
-                    });
-                panic!(
-                    "actual PTY init command must execute; unassociated={unassociated}, is_pty={is_pty}, has_pid={has_pid}, keyboard_input_sent={keyboard_input_sent}, output_length={output_length}, input_log={input_log:?}"
-                );
-            }
-            cx.executor().timer(Duration::from_millis(50)).await;
-        }
-        assert!(
-            terminal
-                .read_with(&cx, |terminal, _| terminal.pid())
-                .is_some(),
-            "real PTY identity required"
-        );
-        panel.read_with(&cx, |panel, cx| {
-            assert_eq!(panel.active_thread_id(cx), Some(parent_id));
-            assert!(panel.active_terminal_id().is_none());
-            assert_eq!(
-                panel
-                    .active_thread_view(cx)
-                    .expect("same parent")
-                    .read(cx)
-                    .message_editor
-                    .entity_id(),
-                editor.entity_id()
-            );
-            assert_eq!(
-                panel.editor_text(parent_id, cx).as_deref(),
-                Some("Preserved inline terminal draft")
-            );
-            assert_eq!(panel.last_created_entry_kind, preference);
-            assert_eq!(
-                panel
-                    .terminals
-                    .get(&terminal_id)
-                    .expect("canonical pool entry")
-                    .view
-                    .entity_id(),
-                view.entity_id()
-            );
-        });
-        let history_owner = cx.update(|_, cx| TerminalThreadMetadataStore::global(cx));
-        cx.condition(&history_owner, |store, cx| {
-            let terminal = terminal.read(cx);
-            store.entry(terminal_id).is_some_and(|metadata| {
-                metadata.inline_context.as_ref().is_some_and(|context| {
-                    context.output == terminal.get_content()
-                        && context.snapshot.as_ref()
-                            == Some(&terminal.snapshot().expect("actual live PTY grid"))
-                })
-            })
-        })
-        .await;
-        let mut context = context;
-        context.output = terminal.read_with(&cx, |terminal, _| terminal.get_content());
-        context.snapshot = Some(terminal.read_with(&cx, |terminal, _| {
-            terminal.snapshot().expect("actual live PTY grid")
-        }));
-        cx.update(|_, cx| {
-            assert_eq!(
-                read_global_last_created_entry_kind(&KeyValueStore::global(cx)),
-                persisted_preference
-            );
-            assert_eq!(
-                TerminalThreadMetadataStore::global(cx)
-                    .read(cx)
-                    .entry(terminal_id)
-                    .expect("canonical metadata")
-                    .inline_context,
-                Some(context.clone())
-            );
-        });
-        assert_eq!(
-            panel.read_with(&cx, |panel, cx| {
-                panel
-                    .terminal_metadata(terminal_id, cx)
-                    .expect("canonical terminal metadata")
-                    .inline_context
-            }),
-            Some(context.clone()),
-            "metadata events must carry the canonical conversation association"
-        );
-        let close_metadata = Arc::new(Mutex::new(None));
-        let _close_subscription = cx.update(|_, cx| {
-            let close_metadata = close_metadata.clone();
-            cx.subscribe(&panel, move |_, event: &AgentPanelEvent, _| {
-                if let AgentPanelEvent::TerminalCloseRequested { metadata } = event
-                    && metadata.terminal_id == terminal_id
-                {
-                    *close_metadata.lock() = Some(metadata.clone());
-                }
-            })
-        });
-        if navigate_before_exit {
-            crate::test_support::open_draft_with_connection(
-                &panel,
-                StubAgentConnection::new(),
-                &mut cx,
-            );
-            crate::test_support::type_draft_prompt(&panel, "Other selected draft", &mut cx);
-        }
-        let selected_parent = panel.read_with(&cx, |panel, cx| panel.active_thread_id(cx));
-        if navigate_before_exit {
-            assert_ne!(selected_parent, Some(parent_id));
-        }
-        if replace_history_owner_before_exit {
-            let original_owner = cx.update(|_, cx| TerminalThreadMetadataStore::global(cx));
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while original_owner.read_with(&cx, |store, _| store.write_pending(terminal_id)) {
-                cx.run_until_parked();
-                assert!(
-                    Instant::now() < deadline,
-                    "accepted metadata must reach SQLite"
-                );
-                cx.executor().timer(Duration::from_millis(50)).await;
-            }
-            assert!(
-                original_owner.read_with(&cx, |store, _| store.write_error(terminal_id).is_none())
-            );
-            cx.update(|_, cx| TerminalThreadMetadataStore::init_global(cx));
-            let replacement_owner = cx.update(|_, cx| TerminalThreadMetadataStore::global(cx));
-            replacement_owner
-                .read_with(&cx, |store, _| store.reload_task())
-                .await;
-            assert_ne!(replacement_owner.entity_id(), original_owner.entity_id());
-            let original_metadata =
-                original_owner.read_with(&cx, |store, _| store.entry(terminal_id).cloned());
-            let replacement_metadata =
-                replacement_owner.read_with(&cx, |store, _| store.entry(terminal_id).cloned());
-            assert_eq!(replacement_metadata, original_metadata);
-            assert_eq!(
-                replacement_metadata
-                    .as_ref()
-                    .and_then(|metadata| metadata.inline_context.as_ref()),
-                Some(&context)
-            );
-            panel.update(&mut cx, |panel, cx| {
-                assert!(panel.request_stop_inline_terminal(terminal_id, cx).is_err());
-            });
-            terminal.update(&mut cx, |terminal, _| {
-                terminal.input(b"printf 'OWNER_REPLACEMENT_%s\\n' 20261005\n".as_slice());
-            });
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while !terminal.read_with(&cx, |terminal, _| {
-                terminal
-                    .get_content()
-                    .contains("OWNER_REPLACEMENT_20261005")
-            }) {
-                cx.run_until_parked();
-                assert!(
-                    Instant::now() < deadline,
-                    "rejected stop must leave the original PTY responsive"
-                );
-                cx.executor().timer(Duration::from_millis(50)).await;
-            }
-            let shell_closed = Arc::new(Mutex::new(false));
-            let _shell_subscription = cx.update(|_, cx| {
-                let shell_closed = shell_closed.clone();
-                cx.subscribe(&terminal, move |_, event: &TerminalEvent, _| {
-                    if matches!(event, TerminalEvent::CloseTerminal) {
-                        *shell_closed.lock() = true;
-                    }
-                })
-            });
-            terminal.update(&mut cx, |terminal, _| terminal.input(b"exit\n".as_slice()));
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while !*shell_closed.lock() {
-                cx.run_until_parked();
-                assert!(
-                    Instant::now() < deadline,
-                    "actual PTY must exit after owner replacement"
-                );
-                cx.executor().timer(Duration::from_millis(50)).await;
-            }
-            cx.run_until_parked();
-            assert!(
-                close_metadata.lock().is_none(),
-                "stale inline owner must not issue a standalone close request"
-            );
-            assert!(
-                panel.read_with(&cx, |panel, _| panel.has_terminal(terminal_id)),
-                "failed history retention must remain available for recovery"
-            );
-            assert_eq!(
-                original_owner.read_with(&cx, |store, _| store.entry(terminal_id).cloned()),
-                original_metadata
-            );
-            assert_eq!(
-                replacement_owner.read_with(&cx, |store, _| store.entry(terminal_id).cloned()),
-                replacement_metadata
-            );
-            panel.update_in(&mut cx, |panel, window, cx| {
-                panel.close_terminal_without_activating_draft(terminal_id, window, cx);
-            });
-            assert_eq!(
-                replacement_owner.read_with(&cx, |store, _| store.entry(terminal_id).cloned()),
-                replacement_metadata,
-                "explicit runtime cleanup must not delete replacement-owner history"
-            );
-            assert_eq!(
-                panel.read_with(&cx, |panel, cx| panel.active_thread_id(cx)),
-                selected_parent
-            );
-            assert_eq!(
-                editor.read_with(&cx, |editor, cx| editor.text(cx)),
-                "Preserved inline terminal draft"
-            );
-            return;
-        }
-        match completion {
-            InlineTerminalCompletion::NaturalExit => {
-                terminal.update(&mut cx, |terminal, _| {
-                    terminal.input(b"printf 'INLINE_FINAL_%s\\n' DRAINED; exit\r".as_slice());
-                });
-            }
-            InlineTerminalCompletion::RequestedStop => {
-                terminal.update(&mut cx, |terminal, _| {
-                    terminal.input(b"printf 'INLINE_STOP_%s\\n' 20261005; sleep 120\n".as_slice());
-                });
-                let deadline = Instant::now() + Duration::from_secs(10);
-                while !terminal.read_with(&cx, |terminal, _| {
-                    terminal.get_content().contains("INLINE_STOP_20261005")
-                }) {
-                    cx.run_until_parked();
-                    assert!(
-                        Instant::now() < deadline,
-                        "real command must run before requested stop"
-                    );
-                    cx.executor().timer(Duration::from_millis(50)).await;
-                }
-                panel.update(&mut cx, |panel, cx| {
-                    panel
-                        .request_stop_inline_terminal(terminal_id, cx)
-                        .expect("request canonical inline stop");
-                });
-            }
-            InlineTerminalCompletion::NormalQuit => {
-                let database_name = cx.update(|_, cx| {
-                    crate::terminal_thread_metadata_store::TestTerminalMetadataDbName::global(cx)
-                });
-                let expected_snapshot = terminal.read_with(&cx, |terminal, _| {
-                    terminal.snapshot().expect("actual live grid before quit")
-                });
-                let expected_output = terminal.read_with(&cx, |terminal, _| terminal.get_content());
-                assert!(expected_output.contains("inline_real_shell"));
-                assert!(terminal.read_with(&cx, |terminal, _| terminal.pid().is_some()));
-                history_owner
-                    .update(&mut cx, |store, cx| {
-                        let mut metadata = store.entry(terminal_id).cloned().expect("live history");
-                        let context = metadata.inline_context.as_mut().expect("canonical parent");
-                        context.output.clear();
-                        context.snapshot = None;
-                        store.save(metadata, cx);
-                        store.flush(cx)
-                    })
-                    .await
-                    .expect("persist precondition with missing latest live output");
-                assert!(history_owner.read_with(&cx, |store, _| {
-                    store
-                        .entry(terminal_id)
-                        .and_then(|metadata| metadata.inline_context.as_ref())
-                        .is_some_and(|context| {
-                            context.output.is_empty() && context.snapshot.is_none()
-                        })
-                }));
-                // This case exercises a completed quit, not the scheduler's randomized
-                // early timeout. The real shutdown deadline remains in force.
-                test_app_context
-                    .background_executor
-                    .set_block_on_ticks(usize::MAX..=usize::MAX);
-                test_app_context.update(|cx| cx.shutdown());
-                let durable_before_restart = history_owner
-                    .read_with(test_app_context, |store, _| {
-                        store.persisted_entry_for_test(terminal_id)
-                    })
-                    .expect("read actual SQLite without pumping restart")
-                    .expect("normal quit must persist terminal before restart");
-                let durable_context = durable_before_restart
-                    .inline_context
-                    .expect("durable canonical parent");
-                assert_eq!(
-                    durable_context.output, expected_output,
-                    "actual output must be durable at quit"
-                );
-                assert_eq!(
-                    durable_context.snapshot.as_ref(),
-                    Some(&expected_snapshot),
-                    "actual styled grid must be durable at quit"
-                );
-                test_app_context.update(|cx| {
-                    cx.set_global(
-                        crate::terminal_thread_metadata_store::TestTerminalMetadataDbName(
-                            database_name,
-                        ),
-                    );
-                    TerminalThreadMetadataStore::init_global(cx);
-                });
-                let restored_owner =
-                    test_app_context.update(|cx| TerminalThreadMetadataStore::global(cx));
-                restored_owner
-                    .read_with(test_app_context, |store, _| store.reload_task())
-                    .await;
-                let restored = restored_owner
-                    .read_with(test_app_context, |store, _| {
-                        store.entry(terminal_id).cloned()
-                    })
-                    .expect("real normal quit must flush live history before windows disappear");
-                let restored_context = restored
-                    .inline_context
-                    .expect("same canonical conversation");
-                context.output = expected_output;
-                context.snapshot = Some(expected_snapshot);
-                assert_eq!(restored_context, context);
-                assert!(
-                    close_metadata.lock().is_none(),
-                    "quit flush must not synthesize a process exit"
-                );
-                return;
-            }
-        }
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while close_metadata.lock().is_none() {
-            cx.run_until_parked();
-            assert!(
-                Instant::now() < deadline,
-                "actual shell exit must reach its owner"
-            );
-            cx.executor().timer(Duration::from_millis(50)).await;
-        }
-        let closed_metadata = close_metadata
-            .lock()
-            .clone()
-            .expect("actual shell-driven close event");
-        let closed_context = closed_metadata
-            .inline_context
-            .as_ref()
-            .expect("shell exit must retain the canonical parent in the close event");
-        let mut expected_context = context;
-        expected_context.output = terminal.read_with(&cx, |terminal, _| terminal.get_content());
-        expected_context.snapshot = Some(terminal.read_with(&cx, |terminal, _| {
-            terminal.snapshot().expect("actual exited PTY grid")
-        }));
-        assert!(closed_context.output.contains("inline_real_shell"));
-        if matches!(completion, InlineTerminalCompletion::NaturalExit) {
-            assert!(closed_context.output.contains("INLINE_FINAL_DRAINED"));
-        }
-        assert_eq!(closed_context, &expected_context);
-        assert!(!panel.read_with(&cx, |panel, _| panel.has_terminal(terminal_id)));
-        panel.update_in(&mut cx, |panel, window, cx| {
-            panel.restore_terminal(
-                closed_metadata.clone(),
-                true,
-                AgentThreadSource::AgentPanel,
-                None,
-                window,
-                cx,
-            );
-        });
-        cx.run_until_parked();
-        assert!(
-            !panel.read_with(&cx, |panel, _| panel.has_terminal(terminal_id)),
-            "standalone restoration must not start a new shell for inline history"
-        );
-        panel.update_in(&mut cx, |panel, window, cx| {
-            panel.close_terminal_without_activating_draft(terminal_id, window, cx)
-        });
-        assert_eq!(
-            panel.read_with(&cx, |panel, cx| panel.active_thread_id(cx)),
-            selected_parent,
-            "finishing an inline PTY must not select or synthesize a draft"
-        );
-        assert_eq!(
-            editor.read_with(&cx, |editor, cx| editor.text(cx)),
-            "Preserved inline terminal draft"
-        );
-        if navigate_before_exit {
-            panel.read_with(&cx, |panel, cx| {
-                assert_eq!(
-                    panel
-                        .editor_text(selected_parent.expect("other selected draft"), cx)
-                        .as_deref(),
-                    Some("Other selected draft")
-                );
-            });
-        }
-        let history_owner = cx.update(|_, cx| TerminalThreadMetadataStore::global(cx));
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while history_owner.read_with(&cx, |store, _| store.write_pending(terminal_id)) {
-            cx.run_until_parked();
-            assert!(
-                Instant::now() < deadline,
-                "finished history must reach SQLite"
-            );
-            cx.executor().timer(Duration::from_millis(50)).await;
-        }
-        assert!(history_owner.read_with(&cx, |store, _| store.write_error(terminal_id).is_none()));
-        cx.update(|_, cx| TerminalThreadMetadataStore::init_global(cx));
-        let history_owner = cx.update(|_, cx| TerminalThreadMetadataStore::global(cx));
-        history_owner
-            .read_with(&cx, |store, _| store.reload_task())
-            .await;
-        assert_eq!(
-            history_owner.read_with(&cx, |store, _| store.entry(terminal_id).cloned()),
-            Some(closed_metadata),
-            "shell-driven completion must retain the entire canonical grid in SQLite"
-        );
-    }
-
-    #[cfg(all(unix, feature = "multiplayer-tools"))]
-    #[gpui::test]
-    async fn test_inline_terminal_rejects_history_owner_replacement(cx: &mut TestAppContext) {
-        assert_inline_terminal_parent_lifecycle(
-            InlineTerminalAdmissionFailure::ReplacedHistoryOwner,
-            cx,
-        )
-        .await;
     }
 
     #[gpui::test]
@@ -14288,297 +10107,6 @@ mod tests {
             cx.read(|cx| crate::draft_prompt_store::read_for_restore(thread_id, cx)),
             Some(retry)
         );
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    #[gpui::test]
-    async fn test_draft_reload_rebinds_styled_inline_history_to_fresh_session(
-        cx: &mut TestAppContext,
-    ) {
-        use crate::terminal_thread_metadata_store::InlineTerminalDraftPosition;
-        let (initial_panel, mut cx) = setup_visible_panel(cx).await;
-        let workspace = initial_panel.read_with(&cx, |panel, _| {
-            panel.workspace.upgrade().expect("workspace")
-        });
-        workspace.update_in(&mut cx, |workspace, window, cx| {
-            workspace.remove_panel(&initial_panel, window, cx);
-            workspace.set_random_database_id();
-        });
-        drop(initial_panel);
-        cx.run_until_parked();
-        let panel = workspace.update_in(&mut cx, |workspace, window, cx| {
-            let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
-            workspace.add_panel(panel.clone(), window, cx);
-            panel
-        });
-        let _connection =
-            crate::test_support::set_stub_agent_connection(StubAgentConnection::new());
-        panel.update_in(&mut cx, |panel, window, cx| {
-            panel.selected_agent = Agent::Stub;
-            panel.activate_draft(true, AgentThreadSource::AgentPanel, window, cx);
-        });
-        cx.run_until_parked();
-        crate::test_support::type_draft_prompt(&panel, "Aλ🦀B", &mut cx);
-        cx.update(|_, cx| TerminalThreadMetadataStore::init_global(cx));
-        let parent = panel.read_with(&cx, |panel, cx| {
-            panel.active_thread_view(cx).expect("draft")
-        });
-        let thread_id = active_thread_id(&panel, &mut cx);
-        let old_session = active_session_id(&panel, &mut cx);
-        let terminal_id = TerminalId::new();
-        let snapshot = parent.update_in(&mut cx, |parent, window, cx| {
-            let settings = TerminalSettings::get_global(cx);
-            let project = workspace.read(cx).project().clone();
-            let builder = terminal::TerminalBuilder::new_display_only(
-                settings.cursor_shape,
-                settings.alternate_scroll,
-                settings.max_scroll_history_lines,
-                window.window_handle().window_id().as_u64(),
-                cx.background_executor(),
-                project.read(cx).path_style(cx),
-            );
-            let terminal = cx.new(|cx| builder.subscribe(cx));
-            terminal.update(cx, |terminal, cx| {
-                terminal.write_output(b"\x1b[31mRESTART_STYLE\x1b[0m\r\n", cx)
-            });
-            let snapshot = terminal.read(cx).snapshot().expect("styled snapshot");
-            let mut context = parent.inline_terminal_context(cx).expect("draft scope");
-            context.draft_position = Some(
-                InlineTerminalDraftPosition::new("Aλ🦀B", "Aλ".len()).expect("Unicode boundary"),
-            );
-            context.snapshot = Some(snapshot.clone());
-            context.output = terminal.read(cx).get_content();
-            context.collapsed = true;
-            TerminalThreadMetadataStore::global(cx)
-                .update(cx, |store, cx| {
-                    store.save_inline(
-                        TerminalThreadMetadata {
-                            terminal_id,
-                            title: "Restart history".into(),
-                            custom_title: None,
-                            created_at: Utc::now(),
-                            worktree_paths: project.read(cx).worktree_paths(cx),
-                            remote_connection: project.read(cx).remote_connection_options(cx),
-                            working_directory: None,
-                            inline_context: Some(context),
-                        },
-                        cx,
-                    )
-                })
-                .expect("retain canonical history");
-            parent
-                .sync_inline_terminal_history(window, cx)
-                .expect("initial mounted history");
-            snapshot
-        });
-        cx.run_until_parked();
-        cx.executor()
-            .advance_clock(crate::conversation_view::DRAFT_PROMPT_PERSIST_DEBOUNCE * 2);
-        cx.run_until_parked();
-        panel.update(&mut cx, |panel, cx| panel.serialize(cx));
-        cx.run_until_parked();
-        let history = cx.read(|cx| TerminalThreadMetadataStore::global(cx));
-        history
-            .update(&mut cx, |history, cx| history.flush(cx))
-            .await
-            .expect("persist history");
-        let saved = cx
-            .read(|cx| crate::draft_prompt_store::read_for_restore(thread_id, cx))
-            .expect("persisted draft");
-        assert!(saved.iter().any(|block| {
-            crate::terminal_thread_metadata_store::InlineTerminalPromptReference::from_content(
-                block,
-            )
-            .expect("valid saved reference")
-            .is_some()
-        }));
-        drop(parent);
-        workspace.update_in(&mut cx, |workspace, window, cx| {
-            workspace.remove_panel(&panel, window, cx)
-        });
-        drop(panel);
-        cx.run_until_parked();
-        history.update(&mut cx, |history, cx| history.reload_for_test(cx));
-        history
-            .read_with(&cx, |history, _| history.reload_task())
-            .await;
-        cx.run_until_parked();
-        let retained_before = history.read_with(&cx, |history, _| {
-            history
-                .entry(terminal_id)
-                .cloned()
-                .expect("saved association")
-        });
-        let mut moved = vec![acp::ContentBlock::Text(acp::TextContent::new("Aλ🦀B"))];
-        moved.extend(saved.iter().filter(|block| {
-            crate::terminal_thread_metadata_store::InlineTerminalPromptReference::from_content(block)
-                .expect("valid original reference").is_some()
-        }).cloned());
-        cx.read(|cx| crate::draft_prompt_store::write(thread_id, &moved, cx))
-            .await
-            .expect("write moved-reference control");
-        let asynchronous = cx.update(|window, cx| window.to_async(cx));
-        let rejected = AgentPanel::load(workspace.downgrade(), asynchronous)
-            .await
-            .expect("load malformed placement without deleting saved data");
-        cx.run_until_parked();
-        rejected.read_with(&cx, |panel, cx| {
-            assert!(
-                panel.active_agent_thread(cx).is_none(),
-                "moved resource must not mount as a chip"
-            );
-            let error = panel
-                .active_conversation_view()
-                .and_then(|view| view.read(cx).load_error_for_test())
-                .expect("placement failure reaches the conversation error UI");
-            assert!(error.contains("saved draft boundary"), "{error}");
-            assert!(
-                panel.draft_has_content(
-                    panel
-                        .draft_thread
-                        .as_ref()
-                        .expect("failed restore remains a draft"),
-                    cx
-                ),
-                "pending saved content must not be treated as an empty draft"
-            );
-        });
-        assert_eq!(
-            history.read_with(&cx, |history, _| history.entry(terminal_id).cloned()),
-            Some(retained_before)
-        );
-        assert_eq!(
-            cx.read(|cx| crate::draft_prompt_store::read_for_restore(thread_id, cx)),
-            Some(moved)
-        );
-        drop(rejected);
-        cx.read(|cx| crate::draft_prompt_store::write(thread_id, &saved, cx))
-            .await
-            .expect("restore valid control input");
-        let asynchronous = cx.update(|window, cx| window.to_async(cx));
-        let restored = AgentPanel::load(workspace.downgrade(), asynchronous)
-            .await
-            .expect("canonical panel reload");
-        workspace.update_in(&mut cx, |workspace, window, cx| {
-            workspace.add_panel(restored.clone(), window, cx)
-        });
-        cx.run_until_parked();
-        let new_session = restored.read_with(&cx, |panel, cx| {
-            assert!(
-                panel.active_agent_thread(cx).is_some(),
-                "restore error: {:?}",
-                panel
-                    .active_conversation_view()
-                    .and_then(|view| view.read(cx).load_error_for_test())
-            );
-            panel
-                .active_agent_thread(cx)
-                .expect("the persisted draft must reconnect before inline restoration")
-                .read(cx)
-                .session_id()
-                .clone()
-        });
-        assert_ne!(new_session, old_session);
-        assert_eq!(active_thread_id(&restored, &mut cx), thread_id);
-        restored.read_with(&cx, |panel, cx| {
-            assert!(
-                panel.terminals.is_empty(),
-                "restoring snapshots must not spawn a PTY"
-            );
-            assert_eq!(panel.editor_text(thread_id, cx).as_deref(), Some("Aλ🦀B"));
-        });
-        let restored_parent = restored.read_with(&cx, |panel, cx| {
-            panel.active_thread_view(cx).expect("restored draft")
-        });
-        restored_parent.update_in(&mut cx, |parent, window, cx| {
-            parent
-                .focus_after_inline_terminal(terminal_id, window, cx)
-                .expect("restoration mounted the inline block, not a mention chip");
-        });
-        history.read_with(&cx, |history, _| {
-            let context = history
-                .entry(terminal_id)
-                .and_then(|metadata| metadata.inline_context.as_ref())
-                .expect("retained association");
-            assert_eq!(context.thread_id, thread_id);
-            assert_eq!(context.session_id.as_ref(), Some(&new_session));
-            assert!(
-                !context.collapsed,
-                "Delta restores terminal output expanded"
-            );
-            assert_eq!(context.snapshot.as_ref(), Some(&snapshot));
-            assert!(context.output.contains("RESTART_STYLE"));
-            assert!(context.is_draft && context.message_client_id.is_none());
-        });
-        cx.executor()
-            .advance_clock(crate::conversation_view::DRAFT_PROMPT_PERSIST_DEBOUNCE * 2);
-        cx.run_until_parked();
-        history
-            .update(&mut cx, |history, cx| history.flush(cx))
-            .await
-            .expect("persist rebound history");
-        let rebound = cx
-            .read(|cx| crate::draft_prompt_store::read_for_restore(thread_id, cx))
-            .expect("rewritten draft");
-        assert!(rebound.iter().any(|block| {
-            crate::terminal_thread_metadata_store::InlineTerminalPromptReference::from_content(
-                block,
-            )
-            .expect("rewritten reference")
-            .is_some_and(|reference| reference.session_id == new_session)
-        }));
-        // Reproduce an interrupted draft write after metadata became durable.
-        cx.read(|cx| crate::draft_prompt_store::write(thread_id, &saved, cx))
-            .await
-            .expect("retain exact pre-write draft for recovery control");
-        drop(restored_parent);
-        workspace.update_in(&mut cx, |workspace, window, cx| {
-            workspace.remove_panel(&restored, window, cx)
-        });
-        drop(restored);
-        cx.run_until_parked();
-        history.update(&mut cx, |history, cx| history.reload_for_test(cx));
-        history
-            .read_with(&cx, |history, _| history.reload_task())
-            .await;
-        cx.run_until_parked();
-        let asynchronous = cx.update(|window, cx| window.to_async(cx));
-        let recovered = AgentPanel::load(workspace.downgrade(), asynchronous)
-            .await
-            .expect("reload stale draft against durable rebound metadata");
-        workspace.update_in(&mut cx, |workspace, window, cx| {
-            workspace.add_panel(recovered.clone(), window, cx)
-        });
-        cx.run_until_parked();
-        let recovered_session = active_session_id(&recovered, &cx);
-        assert_ne!(recovered_session, new_session);
-        assert_eq!(active_thread_id(&recovered, &cx), thread_id);
-        recovered.read_with(&cx, |panel, cx| {
-            assert!(panel.terminals.is_empty());
-            assert_eq!(panel.editor_text(thread_id, cx).as_deref(), Some("Aλ🦀B"));
-        });
-        recovered
-            .read_with(&cx, |panel, cx| {
-                panel.active_thread_view(cx).expect("recovered draft")
-            })
-            .update_in(&mut cx, |parent, window, cx| {
-                parent
-                    .focus_after_inline_terminal(terminal_id, window, cx)
-                    .expect("recovery retained the mounted inline block");
-            });
-        history.read_with(&cx, |history, _| {
-            let context = history
-                .entry(terminal_id)
-                .and_then(|metadata| metadata.inline_context.as_ref())
-                .expect("recovered association");
-            assert_eq!(context.session_id.as_ref(), Some(&recovered_session));
-            assert_eq!(
-                context.restored_draft_source_session_id.as_ref(),
-                Some(&old_session)
-            );
-            assert_eq!(context.snapshot.as_ref(), Some(&snapshot));
-            assert!(!context.collapsed);
-        });
     }
 
     #[gpui::test]
@@ -17010,6 +12538,7 @@ mod tests {
         let db_thread = agent::DbThread {
             recipe_scan: false,
             doctor_repair_proposal: false,
+            specification_path: None,
             goal: None,
             title: source_title.clone(),
             messages: Vec::new(),
@@ -17981,118 +13510,6 @@ mod tests {
     }
 
     #[gpui::test]
-    #[cfg(feature = "multiplayer-tools")]
-    async fn collaborative_new_thread_action_creates_native_draft(cx: &mut TestAppContext) {
-        init_test(cx);
-        let fs = FakeFs::new(cx.executor());
-        cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
-            language_model::LanguageModelRegistry::test(cx);
-            <dyn fs::Fs>::set_global(fs.clone(), cx);
-        });
-        fs.insert_tree("/project", json!({ "file.txt": "" })).await;
-        let project = Project::test(fs, [Path::new("/project")], cx).await;
-        let (multi_workspace, cx) =
-            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
-        let workspace =
-            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
-        let panel = workspace.update_in(cx, |workspace, window, cx| {
-            let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
-            panel.update(cx, |panel, _| panel.selected_agent = Agent::Stub);
-            workspace.add_panel(panel.clone(), window, cx);
-            panel
-        });
-        cx.dispatch_action(workspace::SwitchToCollaborativeWorkspace);
-        cx.run_until_parked();
-        let previous_thread = panel.read_with(cx, |panel, cx| panel.active_thread_id(cx));
-        cx.dispatch_action(workspace::NewThread);
-        cx.run_until_parked();
-        panel.read_with(cx, |panel, cx| {
-            let thread = panel
-                .active_thread_id(cx)
-                .expect("empty-state action must create a native draft");
-            assert_ne!(Some(thread), previous_thread);
-            assert!(panel.draft_thread.is_some());
-            let view = panel.active_thread_view(cx).expect("draft view");
-            assert!(view.read(cx).message_editor.read(cx).is_empty(cx));
-        });
-        workspace.update(cx, |workspace, cx| {
-            assert_eq!(
-                workspace.workspace_presentation(),
-                workspace::WorkspacePresentation::Collaborative
-            );
-            let active_thread = panel
-                .read(cx)
-                .active_thread_id(cx)
-                .expect("new draft identity");
-            assert_eq!(
-                workspace.collaborative_navigation().current(),
-                Some(
-                    &workspace::collaborative_navigation::CollaborativeNavigationTarget::thread(
-                        active_thread.to_key_string(),
-                    )
-                ),
-                "the canonical NewThread action must select its actual draft in the rail",
-            );
-            for position in [
-                DockPosition::Left,
-                DockPosition::Bottom,
-                DockPosition::Right,
-            ] {
-                assert!(
-                    !workspace.is_dock_at_position_open(position, cx),
-                    "new-thread navigation must retain the Multiplayer conversation"
-                );
-            }
-        });
-        workspace.update_in(cx, |workspace, window, cx| {
-            let navigation = workspace.collaborative_navigation().clone();
-            for _ in 0..2 {
-                AgentPanel::synchronize_collaborative_thread_navigation(
-                    workspace, &panel, true, window, cx,
-                )
-                .expect("settled composition refresh");
-            }
-            assert_eq!(
-                workspace.collaborative_navigation(),
-                &navigation,
-                "repeated reconciliation must preserve navigation history",
-            );
-            let channel =
-                workspace::collaborative_navigation::CollaborativeNavigationTarget::channel(
-                    "disposable-navigation-channel",
-                );
-            workspace
-                .navigate_collaborative_to(channel, |_| true, window, cx)
-                .expect("explicit component navigation target");
-            let navigation = workspace.collaborative_navigation().clone();
-            AgentPanel::synchronize_collaborative_thread_navigation(
-                workspace, &panel, true, window, cx,
-            )
-            .expect("background composition reconciliation");
-            assert_eq!(
-                workspace.collaborative_navigation(),
-                &navigation,
-                "composition hydration must preserve an explicitly selected channel",
-            );
-        });
-        cx.dispatch_action(workspace::NewThread);
-        cx.run_until_parked();
-        workspace.read_with(cx, |workspace, cx| {
-            let active_thread = panel.read(cx).active_thread_id(cx).expect("active draft");
-            assert_eq!(
-                workspace.collaborative_navigation().current(),
-                Some(
-                    &workspace::collaborative_navigation::CollaborativeNavigationTarget::thread(
-                        active_thread.to_key_string(),
-                    )
-                ),
-                "an explicit NewThread action must leave the channel for its actual draft",
-            );
-        });
-    }
-
-    #[gpui::test]
     async fn test_manual_agent_dock_persists_and_conversations_do_not_move_it(
         cx: &mut TestAppContext,
     ) {
@@ -18136,7 +13553,6 @@ mod tests {
         }
     }
 
-    #[cfg(not(feature = "multiplayer-tools"))]
     #[gpui::test]
     async fn test_standard_agent_settings_preserve_canonical_dock(cx: &mut TestAppContext) {
         let (panel, mut cx) = setup_visible_panel(cx).await;
@@ -18182,236 +13598,6 @@ mod tests {
                     .is_some_and(|visible| visible.panel_id() == panel.entity_id())
             }));
         });
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    #[gpui::test]
-    async fn test_multiplayer_agent_actions_focus_integrated_conversation(cx: &mut TestAppContext) {
-        // Focusing the canonical dock starts a real PTY with external I/O.
-        cx.executor().allow_parking();
-        let (panel, mut cx) = setup_visible_panel(cx).await;
-        let workspace = panel.read_with(&cx, |panel, _| {
-            panel.workspace.upgrade().expect("canonical workspace")
-        });
-        let settings_requests = Rc::new(Cell::new(0));
-        workspace.update(&mut cx, |workspace, _| {
-            let settings_requests = settings_requests.clone();
-            workspace
-                .register_action(AgentPanel::toggle_focus)
-                .register_action(AgentPanel::focus)
-                .register_action(AgentPanel::toggle)
-                .register_action(AgentPanel::open_settings)
-                .register_action(move |_, action: &zed_actions::OpenSettingsAt, _, _| {
-                    assert_eq!(action.path, "llm_providers");
-                    assert!(action.target.is_none());
-                    settings_requests.set(settings_requests.get() + 1);
-                });
-        });
-        panel.update_in(&mut cx, |panel, window, cx| {
-            panel.selected_agent = Agent::Stub;
-            panel.activate_draft(true, AgentThreadSource::AgentPanel, window, cx);
-        });
-        cx.run_until_parked();
-        let composer = cx.update(|_, cx| {
-            crate::collaborative_composer::CollaborativeComposerAdapter::from_agent_panel(
-                &panel, &workspace, cx,
-            )
-            .expect("active conversation composer")
-        });
-        let timeline = cx.update(|_, cx| {
-            crate::collaborative_timeline::CollaborativeTimelineAdapter::from_agent_panel(
-                &panel, &workspace, cx,
-            )
-            .expect("active conversation timeline")
-        });
-        let _registrations = workspace.update(&mut cx, |workspace, cx| {
-            (
-                composer
-                    .register_in_workspace(workspace, cx)
-                    .expect("composer registration"),
-                timeline
-                    .register_in_workspace(workspace, cx)
-                    .expect("timeline registration"),
-            )
-        });
-        cx.dispatch_action(workspace::SwitchToCollaborativeWorkspace);
-        cx.run_until_parked();
-        let terminal_panel = workspace.update_in(&mut cx, |workspace, window, cx| {
-            let terminal_panel = cx.new(|cx| TerminalPanel::new(workspace, window, cx));
-            workspace.add_panel(terminal_panel.clone(), window, cx);
-            terminal_panel
-        });
-        let editor = panel.read_with(&cx, |panel, cx| {
-            panel
-                .active_thread_view(cx)
-                .expect("active draft")
-                .read(cx)
-                .message_editor
-                .clone()
-        });
-        for text in ["", "Retain this Unicode draft λ🦀"] {
-            editor.update_in(&mut cx, |editor, window, cx| {
-                editor.set_text(text, window, cx)
-            });
-            for action in [
-                ToggleFocus.boxed_clone(),
-                FocusAgent.boxed_clone(),
-                Toggle.boxed_clone(),
-                OpenSettings.boxed_clone(),
-            ] {
-                let action_name = action.name().to_owned();
-                workspace.update_in(&mut cx, |workspace, window, cx| {
-                    assert!(
-                        panel.read(cx).enabled(cx),
-                        "Agent actions must be enabled in this fixture"
-                    );
-                    workspace.reveal_panel::<AgentPanel>(window, cx);
-                    workspace.focus_panel::<TerminalPanel>(window, cx);
-                });
-                cx.run_until_parked();
-                cx.refresh()
-                    .expect("mounted terminal dock and conversation");
-                assert!(cx.debug_bounds("COLLABORATIVE-COMPOSER-FOOTER").is_some());
-                workspace.read_with(&cx, |workspace, cx| {
-                    assert!(
-                        workspace.all_docks().into_iter().any(|dock| {
-                            dock.read(cx).visible_panel().is_some_and(|visible| {
-                                visible.panel_id() == terminal_panel.entity_id()
-                            })
-                        }),
-                        "canonical terminal dock must be visible before the action"
-                    );
-                });
-                for frame in 1..=2 {
-                    let callbacks = cx.update(|window, cx| window.simulate_next_frame(cx));
-                    cx.run_until_parked();
-                    println!(
-                        "AGENT_ACTION_TERMINAL_PREFLIGHT action={action_name} draft_empty={} frame={frame} callbacks={callbacks}",
-                        text.is_empty()
-                    );
-                }
-                cx.refresh()
-                    .expect("settled canonical terminal focus frame");
-                cx.update(|window, cx| {
-                    assert!(
-                        terminal_panel.read(cx).focus_handle(cx).contains_focused(window, cx),
-                        "Agent action {action_name} requires actual terminal focus before dispatch; draft_empty={} context={:?}",
-                        text.is_empty(),
-                        window.context_stack()
-                    );
-                });
-                cx.update(|window, cx| window.dispatch_action(action, cx));
-                cx.run_until_parked();
-                cx.update(|window, cx| {
-                    assert!(
-                        window.simulate_next_frame(cx) > 0,
-                        "first mounted focus frame"
-                    );
-                });
-                cx.run_until_parked();
-                cx.update(|window, cx| {
-                    assert!(
-                        window.simulate_next_frame(cx) > 0,
-                        "canonical composer focus frame"
-                    );
-                });
-                cx.run_until_parked();
-                cx.update(|window, cx| {
-                    let workspace = workspace.read(cx);
-                    assert_eq!(
-                        workspace.workspace_presentation(),
-                        workspace::WorkspacePresentation::Collaborative
-                    );
-                    assert!(
-                        workspace
-                            .collaborative_composer()
-                            .focus_handle()
-                            .expect("composer focus")
-                            .contains_focused(window, cx),
-                        "Agent action {action_name} must focus the integrated composer; draft_empty={} context={:?} editor_focused={} terminal_focused={} settings_requests={}",
-                        text.is_empty(),
-                        window.context_stack(),
-                        editor.read(cx).focus_handle(cx).contains_focused(window, cx),
-                        terminal_panel.read(cx).focus_handle(cx).contains_focused(window, cx),
-                        settings_requests.get()
-                    );
-                    assert!(
-                        workspace.all_docks().into_iter().any(|dock| {
-                            dock.read(cx).visible_panel().is_some_and(|visible| {
-                                visible.panel_id() == terminal_panel.entity_id()
-                            })
-                        }),
-                        "Agent actions must retain the selected independent dock"
-                    );
-                    assert!(
-                        workspace.all_docks().into_iter().all(|dock| {
-                            !dock
-                                .read(cx)
-                                .visible_panel()
-                                .is_some_and(|visible| visible.is_agent_panel(cx))
-                        }),
-                        "the canonical conversation must not mount in another dock"
-                    );
-                    assert_eq!(editor.read(cx).text(cx), text);
-                });
-            }
-        }
-        assert_eq!(
-            settings_requests.get(),
-            2,
-            "empty and populated settings routes"
-        );
-        let terminals = terminal_panel.read_with(&cx, |panel, cx| {
-            panel
-                .panes()
-                .into_iter()
-                .flat_map(|pane| pane.read(cx).items_of_type::<TerminalView>())
-                .map(|view| view.read(cx).terminal().clone())
-                .collect::<Vec<_>>()
-        });
-        assert_eq!(
-            terminals.len(),
-            1,
-            "actions must reuse the selected real dock"
-        );
-        for terminal in terminals {
-            let process_id = terminal
-                .read_with(&cx, |terminal, _| terminal.pid())
-                .expect("selected dock must own a real PTY")
-                .as_u32();
-            println!("AGENT_ACTION_DOCK_PTY_OWNER process_id={process_id}");
-            terminal.update(&mut cx, |terminal, _| {
-                terminal
-                    .request_stop_interactive_process()
-                    .expect("stop only this fixture's interactive process");
-            });
-            let deadline = Instant::now() + Duration::from_secs(10);
-            loop {
-                cx.run_until_parked();
-                let output = util::command::new_command("/bin/ps")
-                    .args(["-p", &process_id.to_string(), "-o", "pid="])
-                    .output()
-                    .await
-                    .expect("verify owned dock process cleanup");
-                assert!(output.stderr.is_empty(), "unexpected owned PID probe error");
-                if output.status.code() == Some(1) {
-                    assert!(output.stdout.is_empty());
-                    println!("AGENT_ACTION_DOCK_PTY_OWNER_ABSENT process_id={process_id}");
-                    break;
-                }
-                assert_eq!(output.status.code(), Some(0));
-                assert_eq!(
-                    std::str::from_utf8(&output.stdout)
-                        .expect("valid PID output")
-                        .trim(),
-                    process_id.to_string()
-                );
-                assert!(Instant::now() < deadline, "owned dock PTY remained alive");
-                cx.background_executor
-                    .timer(Duration::from_millis(10))
-                    .await;
-            }
-        }
     }
 
     #[gpui::test]
@@ -19564,2978 +14750,6 @@ mod tests {
         (workspace, panel, cx)
     }
 
-    #[cfg(feature = "doctor-dependency-test")]
-    async fn doctor_github_native_fixture(
-        cx: &mut TestAppContext,
-    ) -> (
-        Entity<Workspace>,
-        Entity<AgentPanel>,
-        Entity<diagnostics::doctor_view::DoctorView>,
-        VisualTestContext,
-        Arc<language_model::fake_provider::FakeLanguageModel>,
-        diagnostics::doctor::DoctorHistoryStore,
-        Arc<std::sync::Mutex<Option<String>>>,
-        Arc<std::sync::atomic::AtomicUsize>,
-    ) {
-        use std::sync::{
-            Mutex,
-            atomic::{AtomicUsize, Ordering},
-        };
-        let (workspace, panel, view, mut visual, model, history) =
-            doctor_native_repair_fixture(cx).await;
-        let project = workspace.read_with(&visual, |workspace, _| workspace.project().clone());
-        let filesystem = project
-            .read_with(&visual, |project, _| project.fs().clone())
-            .as_fake();
-        filesystem.insert_tree("/project/.git", json!({})).await;
-        filesystem.insert_tree("/project/.github", json!({"dependabot.yml":"version: 2\nupdates: []\n", "workflows":{"security.yml":"name: Existing scanning\non: workflow_dispatch\njobs: {}\n"}})).await;
-        filesystem.set_remote_for_repo(
-            Path::new("/project/.git"),
-            "origin",
-            "git@github.com:selected-owner/selected-repository.git",
-        );
-        filesystem.set_branch_name(Path::new("/project/.git"), Some("dev"));
-        filesystem.set_head_for_repo(
-            Path::new("/project/.git"),
-            &[
-                ("file.txt", "Unrelated worktree edit".into()),
-                (".github/dependabot.yml", "version: 2\nupdates: []\n".into()),
-                (
-                    ".github/workflows/security.yml",
-                    "name: Existing scanning\non: workflow_dispatch\njobs: {}\n".into(),
-                ),
-            ],
-            &"a".repeat(40),
-        );
-        filesystem.set_index_for_repo(
-            Path::new("/project/.git"),
-            &[
-                ("file.txt", "Unrelated worktree edit".into()),
-                (".github/dependabot.yml", "version: 2\nupdates: []\n".into()),
-                (
-                    ".github/workflows/security.yml",
-                    "name: Existing scanning\non: workflow_dispatch\njobs: {}\n".into(),
-                ),
-            ],
-        );
-        project
-            .update(&mut visual, |project, cx| project.git_scans_complete(cx))
-            .await;
-        visual.run_until_parked();
-        let credential = Arc::new(Mutex::new(Some(
-            "FIXTURE_GITHUB_TOKEN_NOT_HANDOFF".to_owned(),
-        )));
-        let calls = Arc::new(AtomicUsize::new(0));
-        project.read_with(&visual, |project, _| project.client().http_client()).as_fake().replace_handler({
-            let calls = calls.clone();
-            move |_, request| {
-                let calls = calls.clone();
-                async move {
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    assert_eq!(request.method(), http_client::Method::GET);
-                    assert_eq!(request.extensions().get::<http_client::RedirectPolicy>(), Some(&http_client::RedirectPolicy::NoFollow));
-                    let path = request.uri().path();
-                    let body = match path {
-                        "/user" => json!({"id":42,"login":"selected-user"}),
-                        "/repos/selected-owner/selected-repository" => json!({"id":123,"full_name":"selected-owner/selected-repository","private":true,"default_branch":"dev"}),
-                        "/repos/selected-owner/selected-repository/dependabot/alerts" => json!([]),
-                        "/repos/selected-owner/selected-repository/pulls" => json!([{"number":7,"state":"open","title":"RAW_PR_TITLE_NOT_HANDOFF","user":{"login":"dependabot[bot]","type":"Bot"},"base":{"ref":"dev","sha":"a".repeat(40),"repo":{"id":123,"full_name":"selected-owner/selected-repository"}},"head":{"ref":"dependabot/cargo/example","sha":"b".repeat(40),"repo":null},"url":"https://api.github.com/repos/selected-owner/selected-repository/pulls/7","html_url":"https://github.com/selected-owner/selected-repository/pull/7"}]),
-                        _ => panic!("Unexpected remote effect {path}"),
-                    };
-                    Ok(http_client::Response::builder().status(200).header("Content-Type", "application/json").body(serde_json::to_vec(&body)?.into())?)
-                }
-            }
-        });
-        view.update_in(&mut visual, |view, window, cx| {
-            view.configure_github_inputs_fixture(
-                "selected-user",
-                "selected-owner",
-                "selected-repository",
-                "selected project tests",
-                {
-                    let credential = credential.clone();
-                    Arc::new(move || credential.lock().expect("Credential fixture").clone())
-                },
-                window,
-                cx,
-            )
-        });
-        visual.dispatch_action(diagnostics::Doctor);
-        visual.run_until_parked();
-        doctor_investigation_flow_click(&mut visual, "doctor-refresh");
-        visual
-            .condition(&view, |view, _| !view.operation_busy_fixture())
-            .await;
-        doctor_investigation_flow_click(&mut visual, "doctor-github-open");
-        (
-            workspace, panel, view, visual, model, history, credential, calls,
-        )
-    }
-
-    #[cfg(feature = "doctor-dependency-test")]
-    #[gpui::test]
-    async fn doctor_security_setup_native_session_requires_approval_and_never_activates(
-        cx: &mut TestAppContext,
-    ) {
-        use std::sync::atomic::Ordering;
-        let (workspace, panel, view, mut visual, model, history, _, calls) =
-            doctor_github_native_fixture(cx).await;
-        doctor_investigation_flow_click(&mut visual, "doctor-github-source-0");
-        doctor_investigation_flow_click(&mut visual, "doctor-github-source-1");
-        doctor_investigation_flow_click(&mut visual, "doctor-github-review");
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
-        doctor_investigation_flow_click(&mut visual, "doctor-approve-repair");
-        visual
-            .condition(&view, |view, _| !view.operation_busy_fixture())
-            .await;
-        doctor_investigation_flow_click(&mut visual, "doctor-security-setup-open");
-        doctor_investigation_flow_click(&mut visual, "doctor-setup-review");
-        assert_eq!(model.completion_count(), 0);
-        doctor_investigation_flow_click(&mut visual, "doctor-cancel-repair");
-        assert_eq!(model.completion_count(), 0);
-        doctor_investigation_flow_click(&mut visual, "doctor-setup-review");
-        doctor_investigation_flow_click(&mut visual, "doctor-approve-repair");
-        let request = model
-            .pending_completions()
-            .first()
-            .expect("Explicitly approved existing NativeAgent setup session")
-            .clone();
-        assert_eq!(model.pending_completions().len(), 1);
-        let prompt = request
-            .messages
-            .last()
-            .expect("Reviewed setup prompt")
-            .string_contents();
-        assert!(
-            prompt.contains(".github/dependabot.yml")
-                && prompt.contains("eligibility")
-                && prompt.contains("costs")
-                && prompt.contains("Separate explicit")
-                && prompt.contains("trigger workflows")
-        );
-        assert!(
-            !prompt.contains("FIXTURE_GITHUB_TOKEN") && !prompt.contains("Unrelated worktree edit")
-        );
-        assert!(request.tools.iter().all(|tool| !matches!(
-            tool.name.as_str(),
-            "terminal"
-                | "fetch"
-                | "web_search"
-                | "spawn_agent"
-                | "propose_recipe"
-                | "create_thread"
-        )));
-        let session = panel.read_with(&visual, |panel, cx| {
-            panel
-                .active_conversation_view()
-                .expect("Native review view")
-                .read(cx)
-                .root_thread(cx)
-                .expect("AcpThread owner")
-                .read(cx)
-                .session_id()
-                .to_string()
-        });
-        model.send_completion_stream_text_chunk(
-            &request,
-            "Security services enabled and all checks pass.",
-        );
-        model.send_completion_stream_event(
-            &request,
-            language_model::LanguageModelCompletionEvent::Stop(language_model::StopReason::EndTurn),
-        );
-        model.end_completion_stream(&request);
-        visual.run_until_parked();
-        visual
-            .condition(&view, |view, _| !view.operation_busy_fixture())
-            .await;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("Clock")
-            .as_secs();
-        let records = history
-            .records(diagnostics::doctor::DoctorProduct::current(), now)
-            .await
-            .expect("Bounded history");
-        let setup = records
-            .iter()
-            .find(|record| {
-                record
-                    .session_id
-                    .as_ref()
-                    .is_some_and(|value| value.as_str() == session)
-            })
-            .expect("Linked setup receipt");
-        assert_eq!(
-            setup.outcome,
-            diagnostics::doctor::ReceiptOutcome::AwaitingUserAction,
-            "A model assertion cannot enable services or verify setup"
-        );
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            4,
-            "No setup network/activation requests"
-        );
-        let filesystem = workspace.read_with(&visual, |workspace, cx| {
-            workspace.project().read(cx).fs().clone()
-        });
-        assert_eq!(
-            filesystem
-                .load(Path::new("/project/file.txt"))
-                .await
-                .expect("Unrelated file"),
-            "Unrelated worktree edit"
-        );
-        assert_eq!(
-            filesystem
-                .load(Path::new("/project/.github/dependabot.yml"))
-                .await
-                .expect("Unmodified setup file"),
-            "version: 2\nupdates: []\n"
-        );
-        visual.dispatch_action(crate::OpenDoctorSession {
-            session_id: session.clone(),
-        });
-        visual.run_until_parked();
-        assert_eq!(
-            panel.read_with(&visual, |panel, cx| panel
-                .active_conversation_view()
-                .expect("Same native session")
-                .read(cx)
-                .root_thread(cx)
-                .expect("AcpThread")
-                .read(cx)
-                .session_id()
-                .to_string()),
-            session
-        );
-    }
-
-    #[cfg(feature = "doctor-dependency-test")]
-    #[gpui::test]
-    async fn doctor_github_flow_existing_pr_and_reviewed_setup_source_edit_preserve_unrelated_work(
-        cx: &mut TestAppContext,
-    ) {
-        use std::sync::atomic::Ordering;
-        let (workspace, panel, view, mut visual, model, history, _, calls) =
-            doctor_github_native_fixture(cx).await;
-        doctor_investigation_flow_click(&mut visual, "doctor-github-source-0");
-        doctor_investigation_flow_click(&mut visual, "doctor-github-source-1");
-        doctor_investigation_flow_click(&mut visual, "doctor-github-review");
-        doctor_investigation_flow_click(&mut visual, "doctor-approve-repair");
-        visual
-            .condition(&view, |view, _| !view.operation_busy_fixture())
-            .await;
-        doctor_investigation_flow_click(&mut visual, "doctor-github-pr-7");
-        assert_eq!(
-            cx.opened_url().as_deref(),
-            Some("https://github.com/selected-owner/selected-repository/pull/7")
-        );
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            4,
-            "Navigation cannot merge or trigger CI"
-        );
-        doctor_investigation_flow_click(&mut visual, "doctor-security-setup-open");
-        doctor_investigation_flow_click(&mut visual, "doctor-setup-settings");
-        assert_eq!(
-            cx.opened_url().as_deref(),
-            Some(
-                "https://github.com/selected-owner/selected-repository/settings/security_analysis"
-            )
-        );
-        doctor_investigation_flow_click(&mut visual, "doctor-setup-kind-1");
-        doctor_investigation_flow_click(&mut visual, "doctor-setup-review");
-        assert_eq!(model.completion_count(), 0);
-        doctor_investigation_flow_click(&mut visual, "doctor-approve-repair");
-        let request = model
-            .pending_completions()
-            .first()
-            .expect("Existing NativeAgent prompt")
-            .clone();
-        let thread = panel.read_with(&visual, |panel, cx| {
-            panel
-                .active_conversation_view()
-                .expect("Existing conversation")
-                .read(cx)
-                .root_thread(cx)
-                .expect("AcpThread")
-        });
-        let project = workspace.read_with(&visual, |workspace, _| workspace.project().clone());
-        let buffer = project
-            .update(&mut visual, |project, cx| {
-                project.open_local_buffer("/project/.github/workflows/security.yml", cx)
-            })
-            .await
-            .expect("Normal change-review buffer");
-        let input = json!({"path":"project/.github/workflows/security.yml","edits":[{"old_text":"jobs: {}","new_text":"jobs: {} # unpublished reviewed draft"}]});
-        model.send_completion_stream_event(
-            &request,
-            language_model::LanguageModelCompletionEvent::ToolUse(
-                language_model::LanguageModelToolUse {
-                    id: "doctor-security-draft-edit".into(),
-                    name: "edit_file".into(),
-                    raw_input: input.to_string(),
-                    input: language_model::LanguageModelToolUseInput::Json(input),
-                    is_input_complete: true,
-                    thought_signature: None,
-                },
-            ),
-        );
-        model.end_completion_stream(&request);
-        visual.run_until_parked();
-        let approval = thread.read_with(&visual, |thread, _| {
-            thread
-                .entries()
-                .iter()
-                .find_map(|entry| match entry {
-                    acp_thread::AgentThreadEntry::ToolCall(call) => match &call.status {
-                        acp_thread::ToolCallStatus::WaitingForConfirmation { options, .. } => {
-                            assert!(
-                                options
-                                    .first_option_of_kind(acp::PermissionOptionKind::AllowAlways)
-                                    .is_none()
-                            );
-                            Some(call.id.clone())
-                        }
-                        _ => None,
-                    },
-                    _ => None,
-                })
-                .expect("Normal once-only permission")
-        });
-        assert!(
-            !buffer
-                .read_with(&visual, |buffer, _| buffer.text())
-                .contains("unpublished reviewed draft")
-        );
-        let conversation = panel.read_with(&visual, |panel, _| {
-            panel
-                .active_conversation_view()
-                .expect("Native permission surface")
-                .clone()
-        });
-        workspace.update_in(&mut visual, |workspace, window, cx| {
-            workspace.focus_panel::<AgentPanel>(window, cx);
-            conversation.read(cx).focus_handle(cx).focus(window, cx);
-        });
-        visual.run_until_parked();
-        visual.dispatch_action(crate::AuthorizeToolCall {
-            tool_call_id: approval.to_string(),
-            option_id: "allow".into(),
-            option_kind: "AllowOnce".into(),
-        });
-        visual.run_until_parked();
-        assert!(
-            buffer
-                .read_with(&visual, |buffer, _| buffer.text())
-                .contains("unpublished reviewed draft")
-        );
-        assert!(thread.read_with(&visual, |thread, _| thread.entries().iter().any(|entry| matches!(entry, acp_thread::AgentThreadEntry::ToolCall(call) if call.content.iter().any(|content| matches!(content, acp_thread::ToolCallContent::Diff(_)))))), "Actual source changes retain the existing native diff review");
-        let continuation = model
-            .pending_completions()
-            .first()
-            .expect("Normal source-review continuation")
-            .clone();
-        model.send_completion_stream_event(
-            &continuation,
-            language_model::LanguageModelCompletionEvent::Stop(language_model::StopReason::EndTurn),
-        );
-        model.end_completion_stream(&continuation);
-        visual.run_until_parked();
-        visual
-            .condition(&view, |view, _| !view.operation_busy_fixture())
-            .await;
-        let filesystem = project.read_with(&visual, |project, _| project.fs().clone());
-        assert_eq!(
-            filesystem
-                .load(Path::new("/project/file.txt"))
-                .await
-                .expect("Preserved unrelated edit"),
-            "Unrelated worktree edit"
-        );
-        assert_eq!(
-            filesystem
-                .load(Path::new("/project/.github/workflows/security.yml"))
-                .await
-                .expect("Existing source owner saved the once-approved unpublished draft"),
-            "name: Existing scanning\non: workflow_dispatch\njobs: {} # unpublished reviewed draft\n"
-        );
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            4,
-            "No publication, service enablement or activation"
-        );
-        workspace.update_in(&mut visual, |workspace, window, cx| {
-            workspace.activate_item(&view, true, true, window, cx)
-        });
-        visual.run_until_parked();
-        doctor_investigation_flow_click(&mut visual, "doctor-refresh");
-        visual
-            .condition(&view, |view, _| !view.operation_busy_fixture())
-            .await;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("Clock")
-            .as_secs();
-        let records = history
-            .records(diagnostics::doctor::DoctorProduct::current(), now)
-            .await
-            .expect("Rechecked history");
-        let setup = records
-            .iter()
-            .find(|record| record.session_id.is_some())
-            .expect("Linked source proposal");
-        assert_eq!(
-            setup.outcome,
-            diagnostics::doctor::ReceiptOutcome::AwaitingUserAction
-        );
-        assert!(view.read_with(&visual, |view, _| view.report_fixture().is_some()));
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            4,
-            "Passive local recheck cannot run CI"
-        );
-    }
-
-    #[cfg(feature = "doctor-dependency-test")]
-    #[gpui::test]
-    async fn doctor_github_flow_pending_setup_cancellation_and_revocation_cancel_existing_session(
-        cx: &mut TestAppContext,
-    ) {
-        for revoked in [false, true] {
-            let mut application = cx.new_app();
-            let (workspace, panel, view, mut visual, model, history, credential, _) =
-                doctor_github_native_fixture(&mut application).await;
-            doctor_investigation_flow_click(&mut visual, "doctor-github-source-0");
-            doctor_investigation_flow_click(&mut visual, "doctor-github-source-1");
-            doctor_investigation_flow_click(&mut visual, "doctor-github-review");
-            doctor_investigation_flow_click(&mut visual, "doctor-approve-repair");
-            visual
-                .condition(&view, |view, _| !view.operation_busy_fixture())
-                .await;
-            doctor_investigation_flow_click(&mut visual, "doctor-security-setup-open");
-            doctor_investigation_flow_click(&mut visual, "doctor-setup-review");
-            doctor_investigation_flow_click(&mut visual, "doctor-approve-repair");
-            assert_eq!(model.pending_completions().len(), 1);
-            let session = panel.read_with(&visual, |panel, cx| {
-                panel
-                    .active_conversation_view()
-                    .expect("Native conversation")
-                    .read(cx)
-                    .root_thread(cx)
-                    .expect("Existing AcpThread")
-                    .read(cx)
-                    .session_id()
-                    .to_string()
-            });
-            workspace.update_in(&mut visual, |workspace, window, cx| {
-                workspace.activate_item(&view, true, true, window, cx)
-            });
-            visual.run_until_parked();
-            if revoked {
-                *credential.lock().expect("Credential fixture") = None;
-                visual
-                    .executor()
-                    .advance_clock(std::time::Duration::from_millis(250));
-                visual.run_until_parked();
-            } else {
-                doctor_investigation_flow_click(&mut visual, "doctor-cancel-repair");
-            }
-            visual
-                .condition(&view, |view, _| !view.operation_busy_fixture())
-                .await;
-            assert_eq!(
-                panel.read_with(&visual, |panel, cx| panel
-                    .active_conversation_view()
-                    .expect("Existing cancelled conversation")
-                    .read(cx)
-                    .root_thread(cx)
-                    .expect("AcpThread owner")
-                    .read(cx)
-                    .status()),
-                ThreadStatus::Idle,
-                "Cancellation reaches the existing agent/session owner"
-            );
-            let retained_fixture_requests = model.completion_count();
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("Clock")
-                .as_secs();
-            let records = history
-                .records(diagnostics::doctor::DoctorProduct::current(), now)
-                .await
-                .expect("Interrupted/revoked receipt");
-            let setup = records
-                .iter()
-                .find(|record| {
-                    record
-                        .session_id
-                        .as_ref()
-                        .is_some_and(|id| id.as_str() == session)
-                })
-                .expect("Linked cancelled session");
-            assert!(matches!(
-                setup.outcome,
-                diagnostics::doctor::ReceiptOutcome::Cancelled
-                    | diagnostics::doctor::ReceiptOutcome::Failed
-                    | diagnostics::doctor::ReceiptOutcome::Incomplete
-            ));
-            assert!(
-                view.read_with(&visual, |view, _| view.report_fixture().is_some()),
-                "Local diagnosis remains usable"
-            );
-            visual
-                .executor()
-                .advance_clock(std::time::Duration::from_secs(1));
-            visual.run_until_parked();
-            assert_eq!(
-                model.completion_count(),
-                retained_fixture_requests,
-                "No automatic replay; the fake provider retains its cancelled sender until fixture teardown"
-            );
-        }
-    }
-
-    #[cfg(feature = "doctor-dependency-test")]
-    struct DoctorReviewedCargoFixtureRunner;
-
-    #[cfg(feature = "doctor-dependency-test")]
-    #[async_trait::async_trait]
-    impl project::cargo_workspace_store::CargoMetadataRunner for DoctorReviewedCargoFixtureRunner {
-        async fn run(
-            &self,
-            _: project::cargo_workspace_store::CargoMetadataRequest,
-        ) -> anyhow::Result<Vec<u8>> {
-            anyhow::bail!("This fixture admits reviewed reports instead of collecting live Cargo")
-        }
-    }
-
-    #[cfg(feature = "doctor-dependency-test")]
-    #[async_trait::async_trait]
-    impl project::cargo_workspace_store::CargoConfigurationProbe for DoctorReviewedCargoFixtureRunner {
-        async fn run(
-            &self,
-            _: project::cargo_workspace_store::CargoConfigurationProbeRequest,
-        ) -> anyhow::Result<Vec<u8>> {
-            anyhow::bail!("This reviewed-report fixture has no live compiler probe")
-        }
-    }
-
-    async fn doctor_native_repair_fixture(
-        cx: &mut TestAppContext,
-    ) -> (
-        Entity<Workspace>,
-        Entity<AgentPanel>,
-        Entity<diagnostics::doctor_view::DoctorView>,
-        VisualTestContext,
-        Arc<language_model::fake_provider::FakeLanguageModel>,
-        diagnostics::doctor::DoctorHistoryStore,
-    ) {
-        let (workspace, panel, mut visual) = setup_workspace_panel(cx).await;
-        visual.update(|_, cx| {
-            feature_flags::FeatureFlagStore::init(cx);
-            SettingsStore::update_global(cx, |store, cx| {
-                store.update_user_settings(cx, |content| {
-                    content
-                        .feature_flags
-                        .get_or_insert_default()
-                        .insert("copper-doctor".into(), "on".into());
-                });
-            });
-        });
-        #[cfg(feature = "doctor-dependency-test")]
-        {
-            let store = workspace.read_with(&visual, |workspace, cx| {
-                workspace.project().read(cx).cargo_workspace_store().clone()
-            });
-            // A reviewed FakeFs report must not start collectors that read the
-            // real host filesystem outside this deterministic view fixture.
-            store.update(&mut visual, |store, _| {
-                store
-                    .set_local_runners_for_test(
-                        Arc::new(DoctorReviewedCargoFixtureRunner),
-                        Arc::new(DoctorReviewedCargoFixtureRunner),
-                    )
-                    .expect("Existing local Cargo collector seam")
-            });
-        }
-        let filesystem = workspace.read_with(&visual, |workspace, cx| {
-            workspace.project().read(cx).fs().clone()
-        });
-        filesystem
-            .atomic_write(
-                PathBuf::from("/project/file.txt"),
-                "Unrelated worktree edit".to_owned(),
-            )
-            .await
-            .expect("Preserved unrelated edits fixture");
-        let model = Arc::new(language_model::fake_provider::FakeLanguageModel::default());
-        visual.update(|_, cx| {
-            let provider = Arc::new(
-                language_model::fake_provider::FakeLanguageModelProvider::default()
-                    .with_models(vec![model.clone()]),
-            );
-            language_model::LanguageModelRegistry::global(cx).update(cx, |registry, cx| {
-                registry.register_provider(provider.clone(), cx);
-                registry.set_default_model(
-                    Some(language_model::ConfiguredModel {
-                        provider,
-                        model: model.clone(),
-                    }),
-                    cx,
-                );
-            });
-            diagnostics::init(cx);
-        });
-        visual.update(|_, cx| {
-            use project::trusted_worktrees::{self, DbTrustedPaths, PathTrust, TrustedWorktrees};
-            if TrustedWorktrees::try_get_global(cx).is_none() {
-                trusted_worktrees::init(DbTrustedPaths::default(), cx);
-            }
-            let project = workspace.read(cx).project().clone();
-            let store = project.read(cx).worktree_store();
-            let selected = project
-                .read(cx)
-                .visible_worktrees(cx)
-                .next()
-                .expect("Fixture worktree")
-                .read(cx)
-                .id();
-            TrustedWorktrees::try_get_global(cx)
-                .expect("Existing trust owner")
-                .update(cx, |trust, cx| {
-                    trust.trust(
-                        &store,
-                        collections::HashSet::from_iter([PathTrust::Worktree(selected)]),
-                        cx,
-                    );
-                });
-        });
-        let view = workspace.update_in(&mut visual, |workspace, window, cx| {
-            diagnostics::doctor_view::DoctorView::deploy(
-                workspace,
-                &diagnostics::Doctor,
-                window,
-                cx,
-            );
-            workspace
-                .item_of_type::<diagnostics::doctor_view::DoctorView>(cx)
-                .expect("Native Doctor Item")
-        });
-        visual.refresh().expect("Native checks");
-        let bounds = visual
-            .debug_bounds("doctor-refresh")
-            .expect("Explicit collection control");
-        visual.simulate_click(bounds.center(), gpui::Modifiers::default());
-        visual.run_until_parked();
-        let history = visual.update(|_, cx| {
-            diagnostics::doctor::DoctorHistoryStore::for_app(cx).expect("Existing AppDB history")
-        });
-        visual.refresh().expect("Advanced Doctor action disclosure");
-        let advanced = visual
-            .debug_bounds("doctor-advanced")
-            .expect("Advanced actions");
-        visual.simulate_click(advanced.center(), gpui::Modifiers::default());
-        visual.run_until_parked();
-        (workspace, panel, view, visual, model, history)
-    }
-
-    fn doctor_native_repair_click(visual: &mut VisualTestContext, selector: &'static str) {
-        visual.refresh().expect("Rendered native repair control");
-        let bounds = visual
-            .debug_bounds(selector)
-            .unwrap_or_else(|| panic!("Missing native repair control {selector}"));
-        visual.simulate_click(bounds.center(), gpui::Modifiers::default());
-        visual.run_until_parked();
-    }
-
-    fn doctor_investigation_flow_click(visual: &mut VisualTestContext, selector: &'static str) {
-        for _ in 0..4 {
-            visual.refresh().expect("Rendered Doctor journey");
-            if visual.debug_bounds("made-doctor").is_none() {
-                visual.dispatch_action(diagnostics::Doctor);
-                visual
-                    .refresh()
-                    .expect("Return from source review to the same Doctor Item");
-            }
-            let viewport = visual.debug_bounds("made-doctor").expect("Doctor viewport");
-            let bounds = visual
-                .debug_bounds(selector)
-                .unwrap_or_else(|| panic!("Missing control {selector}"));
-            if viewport.contains(&bounds.center()) {
-                visual.simulate_click(bounds.center(), gpui::Modifiers::default());
-                visual.run_until_parked();
-                return;
-            }
-            visual.simulate_event(gpui::ScrollWheelEvent {
-                position: viewport.center(),
-                delta: gpui::ScrollDelta::Pixels(gpui::point(
-                    gpui::px(0.),
-                    viewport.center().y - bounds.center().y,
-                )),
-                modifiers: gpui::Modifiers::default(),
-                touch_phase: gpui::TouchPhase::Moved,
-            });
-            visual.run_until_parked();
-        }
-        panic!("Control {selector} did not become visible through normal scrolling");
-    }
-
-    async fn doctor_investigation_flow_source_review(
-        product: diagnostics::doctor::DoctorProduct,
-        cx: &mut TestAppContext,
-    ) {
-        use diagnostics::doctor::*;
-        let (workspace, panel, view, mut visual, model, history) =
-            doctor_native_repair_fixture(cx).await;
-        doctor_investigation_flow_click(
-            &mut visual,
-            if product == DoctorProduct::Copper {
-                "doctor-product-1"
-            } else {
-                "doctor-product-2"
-            },
-        );
-        doctor_investigation_flow_click(&mut visual, "doctor-refresh");
-        let project = workspace.read_with(&visual, |workspace, _| workspace.project().clone());
-        let filesystem = project.read_with(&visual, |project, _| project.fs().clone());
-        filesystem
-            .atomic_write(
-                PathBuf::from("/project/unrelated.txt"),
-                "Preserve independent edits".into(),
-            )
-            .await
-            .expect("Independent sentinel");
-        let buffer = project
-            .update(&mut visual, |project, cx| {
-                project.open_local_buffer("/project/file.txt", cx)
-            })
-            .await
-            .expect("Existing source owner");
-        let selection = DoctorInvestigationSelection {
-            input_identity: DoctorInvestigationInputIdentity::from_fields(&[
-                product.name(),
-                "selected fixture",
-                "debug",
-            ])
-            .expect("Identity"),
-            scope: DoctorInvestigationScope::Application,
-            problem: DoctorInvestigationProblem::Test,
-            symptom: DiagnosticText::new("Selected regression fails"),
-            validation_target: DiagnosticText::new("selected regression target"),
-            workload: DiagnosticText::new("one selected test"),
-            configuration: DiagnosticText::new("debug"),
-            source_revision: DiagnosticText::new("fixture source"),
-            cache_conditions: DiagnosticText::new("warm"),
-        };
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("Clock")
-            .as_secs();
-        let observation = |failure| DoctorEvidenceInput {
-            owner: DoctorEvidenceOwner::Test,
-            owner_reference: DiagnosticText::new("fixture:selected-test"),
-            classification: DoctorEvidenceClass::Observed,
-            observation: if failure {
-                DoctorEvidenceObservation::FunctionalFailure {
-                    assertion: DiagnosticText::new("fixture:selected-assertion"),
-                }
-            } else {
-                DoctorEvidenceObservation::FunctionalSuccess {
-                    assertion: DiagnosticText::new("fixture:selected-assertion"),
-                }
-            },
-            detail: DiagnosticText::new(
-                "Deterministic selected-test fixture, not live application proof; API_KEY=DOCTOR_JOURNEY_SECRET",
-            ),
-            observed_at: now,
-            historical: false,
-        };
-        let enabled = view
-            .update_in(&mut visual, |view, window, cx| {
-                view.configure_investigation_fixture(
-                    selection.clone(),
-                    vec![observation(true)],
-                    window,
-                    cx,
-                )
-            })
-            .expect("Selected baseline fixture");
-        if !enabled {
-            assert_eq!(model.completion_count(), 0);
-            return;
-        }
-        doctor_investigation_flow_click(&mut visual, "doctor-investigation-scope-1");
-        assert!(visual.debug_bounds("doctor-native-review").is_none());
-        doctor_investigation_flow_click(&mut visual, "doctor-investigation-native-select");
-        assert!(
-            visual.debug_bounds("doctor-native-review").is_some(),
-            "Selecting investigation observations must reveal their Advanced repair controls"
-        );
-        assert_eq!(
-            model.completion_count(),
-            0,
-            "Navigation never starts inference"
-        );
-        doctor_investigation_flow_click(&mut visual, "doctor-investigation-series-0");
-        doctor_investigation_flow_click(&mut visual, "doctor-investigation-evidence-0");
-        doctor_investigation_flow_click(&mut visual, "doctor-native-review");
-        assert_eq!(model.completion_count(), 0);
-        doctor_investigation_flow_click(&mut visual, "doctor-approve-repair");
-        let request = model
-            .pending_completions()
-            .first()
-            .expect("Approved NativeAgent handoff")
-            .clone();
-        assert_eq!(model.pending_completions().len(), 1);
-        assert!(
-            !request
-                .messages
-                .last()
-                .expect("Selected prompt")
-                .string_contents()
-                .contains("DOCTOR_JOURNEY_SECRET")
-        );
-        let conversation = panel.read_with(&visual, |panel, _| {
-            panel
-                .active_conversation_view()
-                .expect("Normal conversation")
-                .clone()
-        });
-        let thread = conversation.read_with(&visual, |conversation, cx| {
-            conversation.root_thread(cx).expect("Existing AcpThread")
-        });
-        let input = json!({"path": "project/file.txt", "edits": [{"old_text": "Unrelated worktree edit", "new_text": "Reviewed Doctor source proposal"}]});
-        model.send_completion_stream_event(
-            &request,
-            language_model::LanguageModelCompletionEvent::ToolUse(
-                language_model::LanguageModelToolUse {
-                    id: "doctor-journey-source-edit".into(),
-                    name: "edit_file".into(),
-                    raw_input: input.to_string(),
-                    input: language_model::LanguageModelToolUseInput::Json(input),
-                    is_input_complete: true,
-                    thought_signature: None,
-                },
-            ),
-        );
-        model.end_completion_stream(&request);
-        visual.run_until_parked();
-        assert!(thread.read_with(&visual, |thread, _| thread.entries().iter().any(|entry| matches!(entry, acp_thread::AgentThreadEntry::ToolCall(call) if matches!(&call.status, acp_thread::ToolCallStatus::WaitingForConfirmation { .. })))));
-        assert_eq!(
-            buffer.read_with(&visual, |buffer, _| buffer.text()),
-            "Unrelated worktree edit"
-        );
-        workspace.update_in(&mut visual, |workspace, window, cx| {
-            workspace.focus_panel::<AgentPanel>(window, cx);
-            conversation.read(cx).focus_handle(cx).focus(window, cx);
-        });
-        visual.run_until_parked();
-        assert!(conversation.read_with(&visual, |conversation, cx| {
-            conversation.root_thread_has_pending_tool_call(cx)
-        }));
-        visual.dispatch_action(crate::AllowOnce);
-        visual.run_until_parked();
-        assert_eq!(
-            buffer.read_with(&visual, |buffer, _| buffer.text()),
-            "Reviewed Doctor source proposal\n"
-        );
-        let continuation = model
-            .pending_completions()
-            .first()
-            .expect("Normal tool completion")
-            .clone();
-        model.send_completion_stream_text_chunk(&continuation, "Fixed and verified.");
-        model.send_completion_stream_event(
-            &continuation,
-            language_model::LanguageModelCompletionEvent::Stop(language_model::StopReason::EndTurn),
-        );
-        model.end_completion_stream(&continuation);
-        visual.run_until_parked();
-        model.forbid_requests();
-        visual.update(|window, cx| conversation.read(cx).focus_handle(cx).focus(window, cx));
-        visual.dispatch_action(crate::OpenAgentDiff);
-        visual.run_until_parked();
-        assert!(workspace.read_with(&visual, |workspace, cx| {
-            workspace.item_of_type::<crate::AgentDiffPane>(cx).is_some()
-        }));
-        let records = history
-            .records(DoctorProduct::current(), now + 1)
-            .await
-            .expect("Native receipt");
-        assert_eq!(records.len(), 1);
-        assert_eq!(
-            records.first().expect("Proposal receipt").outcome,
-            ReceiptOutcome::AwaitingUserAction
-        );
-        let session = records
-            .first()
-            .expect("Session receipt")
-            .session_id
-            .as_ref()
-            .expect("Real session")
-            .as_str()
-            .to_owned();
-        assert!(visual.read(|cx| doctor_history_session_available(&project, &session, cx)));
-        workspace.update_in(&mut visual, |workspace, window, cx| {
-            diagnostics::doctor_view::DoctorView::deploy(
-                workspace,
-                &diagnostics::Doctor,
-                window,
-                cx,
-            )
-        });
-        doctor_investigation_flow_click(&mut visual, "doctor-native-session");
-        assert_eq!(
-            panel.read_with(&visual, |panel, cx| panel
-                .active_conversation_view()
-                .expect("Existing session link")
-                .read(cx)
-                .root_thread(cx)),
-            Some(thread.clone())
-        );
-        workspace.update_in(&mut visual, |workspace, window, cx| {
-            diagnostics::doctor_view::DoctorView::deploy(
-                workspace,
-                &diagnostics::Doctor,
-                window,
-                cx,
-            )
-        });
-        project
-            .update(&mut visual, |project, cx| {
-                project.save_buffer(buffer.clone(), cx)
-            })
-            .await
-            .expect("Explicit reviewed fixture source save before fresh selected observation");
-        visual.run_until_parked();
-        let mut after_selection = selection;
-        after_selection.input_identity = DoctorInvestigationInputIdentity::from_fields(&[
-            product.name(),
-            "selected fixture after reviewed source change",
-            "debug",
-        ])
-        .expect("Changed source input identity");
-        after_selection.source_revision = DiagnosticText::new("reviewed fixture source");
-        view.update_in(&mut visual, |view, window, cx| {
-            view.configure_investigation_fixture(
-                after_selection,
-                vec![observation(false)],
-                window,
-                cx,
-            )
-        })
-        .expect("Selected after-change fixture");
-        doctor_investigation_flow_click(&mut visual, "doctor-investigation-series-2");
-        doctor_investigation_flow_click(&mut visual, "doctor-comparison-before-functional-0");
-        doctor_investigation_flow_click(&mut visual, "doctor-comparison-after-functional-0");
-        view.update_in(&mut visual, |view, window, cx| {
-            view.configure_comparison_change_fixture(
-                "Reviewed source edit in the linked native session",
-                window,
-                cx,
-            )
-        });
-        doctor_investigation_flow_click(&mut visual, "doctor-investigation-compare");
-        view.read_with(&visual, |view, _| {
-            let comparison = view
-                .report_fixture()
-                .expect("Current report")
-                .comparison()
-                .expect("Explicit relevant comparison");
-            assert_eq!(
-                comparison.outcome,
-                DoctorComparisonOutcome::VerifiedSelectedTarget
-            );
-            assert!(comparison.change.session_id.is_none(), "Fixture observations do not invent a reproduction-linked session; the actual native proposal receipt retains its real session");
-        });
-        doctor_investigation_flow_click(&mut visual, "doctor-history-save");
-        doctor_investigation_flow_click(&mut visual, "doctor-history-confirm");
-        visual.run_until_parked();
-        let records = history
-            .records(DoctorProduct::current(), now + 2)
-            .await
-            .expect("Durable reviewed comparison");
-        assert!(
-            records.iter().any(|record| record
-                .report
-                .comparison()
-                .is_some_and(|comparison| comparison.outcome
-                    == DoctorComparisonOutcome::VerifiedSelectedTarget))
-        );
-        assert!(
-            !serde_json::to_string(&records)
-                .expect("Redacted history")
-                .contains("DOCTOR_JOURNEY_SECRET")
-        );
-        assert_eq!(
-            filesystem
-                .load(Path::new("/project/unrelated.txt"))
-                .await
-                .expect("Independent edits retained"),
-            "Preserve independent edits"
-        );
-        assert_eq!(
-            filesystem
-                .load(Path::new("/project/file.txt"))
-                .await
-                .expect("Explicitly reviewed saved source"),
-            "Reviewed Doctor source proposal\n"
-        );
-        assert!(
-            model.pending_completions().is_empty(),
-            "Rechecking never launches an extra provider turn"
-        );
-        buffer.update(&mut visual, |buffer, cx| {
-            buffer.edit([(0..0, "later independent edit\n")], None, cx)
-        });
-        doctor_investigation_flow_click(&mut visual, "doctor-investigation-compare");
-        assert_eq!(
-            history
-                .records(DoctorProduct::current(), now + 3)
-                .await
-                .expect("No automatic replay")
-                .len(),
-            records.len()
-        );
-    }
-
-    #[gpui::test]
-    async fn doctor_investigation_flow_copper_native_source_review_and_recheck(
-        cx: &mut TestAppContext,
-    ) {
-        doctor_investigation_flow_source_review(diagnostics::doctor::DoctorProduct::Copper, cx)
-            .await;
-    }
-
-    #[gpui::test]
-    async fn doctor_investigation_flow_groovy_native_source_review_and_recheck(
-        cx: &mut TestAppContext,
-    ) {
-        doctor_investigation_flow_source_review(diagnostics::doctor::DoctorProduct::Groovy, cx)
-            .await;
-    }
-
-    #[gpui::test]
-    async fn doctor_investigation_repair_desktop_selected_evidence_review_session_and_unverified_result(
-        cx: &mut TestAppContext,
-    ) {
-        use diagnostics::doctor::*;
-        let (workspace, panel, view, mut visual, model, history) =
-            doctor_native_repair_fixture(cx).await;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("Clock")
-            .as_secs();
-        let selection = DoctorInvestigationSelection {
-            input_identity: DoctorInvestigationInputIdentity::from_fields(&[
-                "selected test",
-                "fixture source",
-                "debug",
-            ])
-            .expect("Bounded identity"),
-            scope: DoctorInvestigationScope::Application,
-            problem: DoctorInvestigationProblem::Test,
-            symptom: DiagnosticText::new("Selected regression fails"),
-            validation_target: DiagnosticText::new("selected regression target"),
-            workload: DiagnosticText::new("one selected test"),
-            configuration: DiagnosticText::new("debug"),
-            source_revision: DiagnosticText::new("fixture source"),
-            cache_conditions: DiagnosticText::new("warm"),
-        };
-        let enabled = view
-            .update_in(&mut visual, |view, window, cx| {
-                view.configure_investigation_fixture(
-                    selection,
-                    vec![
-                        DoctorEvidenceInput {
-                            owner: DoctorEvidenceOwner::Test,
-                            owner_reference: DiagnosticText::new("selected owner"),
-                            classification: DoctorEvidenceClass::Observed,
-                            observation: DoctorEvidenceObservation::FunctionalFailure {
-                                assertion: DiagnosticText::new("selected regression assertion"),
-                            },
-                            detail: DiagnosticText::new(
-                                "API_KEY=UI_HANDOFF_PRIVATE observed baseline",
-                            ),
-                            observed_at: now + 1,
-                            historical: false,
-                        },
-                        DoctorEvidenceInput {
-                            owner: DoctorEvidenceOwner::User,
-                            owner_reference: DiagnosticText::new("user report"),
-                            classification: DoctorEvidenceClass::UserReported,
-                            observation: DoctorEvidenceObservation::Unverified,
-                            detail: DiagnosticText::new("User symptom remains unverified"),
-                            observed_at: now + 1,
-                            historical: false,
-                        },
-                        DoctorEvidenceInput {
-                            owner: DoctorEvidenceOwner::NativeAgent,
-                            owner_reference: DiagnosticText::new("unselected model hypothesis"),
-                            classification: DoctorEvidenceClass::Hypothesis,
-                            observation: DoctorEvidenceObservation::Unverified,
-                            detail: DiagnosticText::new("UNSELECTED_UI_SENTINEL"),
-                            observed_at: now + 1,
-                            historical: false,
-                        },
-                    ],
-                    window,
-                    cx,
-                )
-            })
-            .expect("Owner-backed fixture evidence");
-        if !enabled {
-            assert_eq!(model.completion_count(), 0);
-            return;
-        }
-        doctor_investigation_flow_click(&mut visual, "doctor-investigation-evidence-0");
-        doctor_investigation_flow_click(&mut visual, "doctor-investigation-evidence-1");
-        doctor_investigation_flow_click(&mut visual, "doctor-native-review");
-        assert_eq!(
-            model.completion_count(),
-            0,
-            "Review has no provider effects"
-        );
-        doctor_investigation_flow_click(&mut visual, "doctor-approve-repair");
-        assert!(
-            view.read_with(&visual, |view, _| view.error_fixture().is_none()),
-            "Selected evidence review failed: {:?}",
-            view.read_with(&visual, |view, _| view.error_fixture().map(str::to_owned))
-        );
-        let request = model
-            .pending_completions()
-            .first()
-            .expect("One approved handoff")
-            .clone();
-        assert_eq!(model.pending_completions().len(), 1);
-        let prompt = request
-            .messages
-            .last()
-            .expect("Selected prompt")
-            .string_contents();
-        assert!(
-            prompt.contains("selected regression target")
-                && prompt.contains("baseline_policy")
-                && prompt.contains("UserReported")
-        );
-        assert!(
-            !prompt.contains("UI_HANDOFF_PRIVATE") && !prompt.contains("UNSELECTED_UI_SENTINEL")
-        );
-        assert!(panel.read_with(&visual, |panel, cx| {
-            panel
-                .active_conversation_view()
-                .expect("Existing conversation")
-                .read(cx)
-                .as_native_thread(cx)
-                .expect("Existing Thread")
-                .read(cx)
-                .is_doctor_repair_proposal()
-        }));
-        model.send_completion_stream_text_chunk(&request, "Fixed and verified.");
-        model.send_completion_stream_event(
-            &request,
-            language_model::LanguageModelCompletionEvent::Stop(language_model::StopReason::EndTurn),
-        );
-        model.end_completion_stream(&request);
-        visual.run_until_parked();
-        let records = history
-            .records(DoctorProduct::current(), now + 2)
-            .await
-            .expect("Durable history");
-        assert_eq!(records.len(), 1);
-        let record = records.first().expect("Receipt");
-        assert_eq!(
-            record.outcome,
-            ReceiptOutcome::AwaitingUserAction,
-            "Assertion is not verification"
-        );
-        let session = record
-            .session_id
-            .as_ref()
-            .expect("Existing session link")
-            .as_str();
-        let project = workspace.read_with(&visual, |workspace, _| workspace.project().clone());
-        assert!(visual.read(|cx| doctor_history_session_available(&project, session, cx)));
-        assert_eq!(
-            project
-                .read_with(&visual, |project, _| project.fs().clone())
-                .load(Path::new("/project/file.txt"))
-                .await
-                .expect("Preserved unrelated file"),
-            "Unrelated worktree edit"
-        );
-    }
-
-    #[cfg(feature = "doctor-dependency-test")]
-    fn doctor_dependency_repair_click(visual: &mut VisualTestContext, selector: &'static str) {
-        for _ in 0..16 {
-            visual
-                .refresh()
-                .expect("Rendered bounded dependency review");
-            let viewport = visual.debug_bounds("made-doctor").expect("Doctor viewport");
-            if let Some(bounds) = visual.debug_bounds(selector) {
-                if viewport.contains(&bounds.center()) {
-                    visual.simulate_click(bounds.center(), gpui::Modifiers::default());
-                    visual.run_until_parked();
-                    return;
-                }
-            }
-            visual.simulate_event(gpui::ScrollWheelEvent {
-                position: viewport.center(),
-                delta: gpui::ScrollDelta::Pixels(gpui::point(
-                    gpui::px(0.),
-                    -viewport.size.height * 0.8,
-                )),
-                modifiers: gpui::Modifiers::default(),
-                touch_phase: gpui::TouchPhase::Moved,
-            });
-            visual.run_until_parked();
-        }
-        panic!("Dependency review control {selector} remained unavailable after native scrolling");
-    }
-
-    #[cfg(feature = "doctor-dependency-test")]
-    async fn doctor_dependency_flow_owner_graph(
-        project: &Entity<Project>,
-        visual: &mut VisualTestContext,
-        maven: bool,
-        version: &str,
-    ) {
-        if maven {
-            let filesystem = project.read_with(visual, |project, _| project.fs().clone());
-            filesystem.as_fake().insert_tree("/project", json!({
-                "pom.xml":"<project><groupId>evidence</groupId><artifactId>doctor-report</artifactId><version>1.0</version></project>",
-                "src":{"Main.java":"preserved application source"}
-            })).await;
-            visual.run_until_parked();
-            let root = project.read_with(visual, |project, cx| {
-                project
-                    .find_project_path(Path::new("/project"), cx)
-                    .expect("Selected Maven root")
-            });
-            let store = project.read_with(visual, |project, _| project.lsp_store());
-            let inputs = store
-                .read_with(visual, |store, cx| {
-                    store.prepare_reviewed_jvm_dependency_import(
-                        root,
-                        project::jvm_project::JvmReviewedDependencyFormat::MavenSelectedTree,
-                        cx,
-                    )
-                })
-                .expect("Reviewed selected JVM import");
-            store.update(visual, |store,cx| store.admit_reviewed_jvm_dependency_import(inputs,include_bytes!("../../project/test_data/groovy_jvm_maven/doctor-selected-dependencies-v1.json").to_vec(),cx)).await.expect("Actual JVM owner admission");
-            return;
-        }
-        let filesystem = project.read_with(visual, |project, _| project.fs().clone());
-        if !filesystem.is_file(Path::new("/project/Cargo.toml")).await {
-            filesystem.as_fake().insert_tree("/project",serde_json::json!({
-            "Cargo.toml":"[workspace]\nmembers = [\"member-one\", \"member-two\"]\nresolver = \"2\"\n",
-            "member-one":{"Cargo.toml":"[package]\nname = \"member-one\"\nversion = \"0.1.0\"\n","src":{"lib.rs":"preserved source"}},
-            "member-two":{"Cargo.toml":"[package]\nname = \"member-two\"\nversion = \"0.2.0\"\n","src":{"lib.rs":"other source"}}
-        })).await;
-        }
-        visual.run_until_parked();
-        let manifest = project.read_with(visual, |project, cx| {
-            project
-                .find_project_path(Path::new("/project/Cargo.toml"), cx)
-                .expect("Selected Cargo manifest")
-        });
-        let store = project.read_with(visual, |project, _| project.cargo_workspace_store().clone());
-        let tests = project.read_with(visual, |project, _| {
-            project.rust_test_provider_store().clone()
-        });
-        drop(tests.update(visual, |tests, cx| tests.refresh(cx)));
-        visual.run_until_parked();
-        let inputs = store
-            .read_with(visual, |store, cx| {
-                store.prepare_reviewed_metadata_import(manifest, cx)
-            })
-            .expect("Existing importer authority");
-        inputs
-            .preflight_filesystem(filesystem.as_ref())
-            .await
-            .expect("Existing confinement");
-        let bytes = String::from_utf8_lossy(include_bytes!(
-            "../../project/test_data/cargo_workspace/workspace-v1.json"
-        ))
-        .replace("/workspace", "/project");
-        let mut metadata: serde_json::Value =
-            serde_json::from_str(&bytes).expect("Owner metadata fixture");
-        let mut package = metadata["packages"][1].clone();
-        let identity = format!(
-            "registry+https://github.com/rust-lang/crates.io-index#public-example@{version}"
-        );
-        package["name"] = "public-example".into();
-        package["version"] = version.into();
-        package["id"] = identity.clone().into();
-        package["source"] = "registry+https://github.com/rust-lang/crates.io-index".into();
-        package["manifest_path"] = "/cargo-cache/public-example/Cargo.toml".into();
-        metadata["packages"]
-            .as_array_mut()
-            .expect("Packages")
-            .push(package);
-        metadata["resolve"]["nodes"]
-            .as_array_mut()
-            .expect("Resolution")
-            .push(serde_json::json!({"id":identity,"dependencies":[],"deps":[],"features":[]}));
-        metadata["resolve"]["nodes"][0]["deps"].as_array_mut().expect("Introducing edge").push(serde_json::json!({"name":"public_example","pkg":identity,"dep_kinds":[{"kind":null,"target":null}]}));
-        store
-            .update(visual, |store, cx| {
-                store.admit_reviewed_metadata_import(
-                    inputs,
-                    serde_json::to_vec(&metadata).expect("Metadata bytes"),
-                    cx,
-                )
-            })
-            .await
-            .expect("Current ecosystem-owned graph");
-    }
-
-    #[cfg(feature = "doctor-dependency-test")]
-    async fn doctor_dependency_flow_selected_catalog_native_review(
-        maven: bool,
-        repair: bool,
-        cx: &mut TestAppContext,
-    ) {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let (workspace, panel, view, mut visual, model, history) =
-            doctor_native_repair_fixture(cx).await;
-        workspace.update_in(&mut visual, |workspace, window, cx| {
-            diagnostics::doctor_view::DoctorView::register(workspace, Some(window), cx)
-        });
-        let project = workspace.read_with(&visual, |workspace, _| workspace.project().clone());
-        doctor_dependency_flow_owner_graph(&project, &mut visual, maven, "1.0.0").await;
-        view.update_in(&mut visual, |view, window, cx| {
-            view.configure_dependency_security_inputs_fixture(
-                maven,
-                "selected project build and affected tests",
-                "org.junit.jupiter:junit-jupiter-api",
-                window,
-                cx,
-            )
-        });
-        visual.run_until_parked();
-        let archive =
-            diagnostics::doctor_view::DoctorView::dependency_security_archive_fixture(maven, false)
-                .await
-                .expect("Public fixture archive");
-        let withdrawals =
-            diagnostics::doctor_view::DoctorView::dependency_security_archive_fixture(maven, true)
-                .await
-                .expect("Withdrawals archive");
-        let requests = Arc::new(AtomicUsize::new(0));
-        project.read_with(&visual,|project,_|project.client().http_client()).as_fake().replace_handler({
-            let requests=requests.clone();
-            move |_,request| {
-                let requests=requests.clone();let archive=archive.clone();let withdrawals=withdrawals.clone();
-                async move {
-                    assert_eq!(request.method(),"GET");
-                    assert!(request.headers().get("Authorization").is_none()&&request.headers().get("Cookie").is_none());
-                    let url=request.uri().to_string();
-                    let body=if url=="https://codeload.github.com/RustSec/advisory-db/zip/1111111111111111111111111111111111111111" { assert!(!maven);archive }
-                    else if url=="https://storage.googleapis.com/osv-vulnerabilities/Maven/all.zip" {assert!(maven);archive}
-                    else if url=="https://storage.googleapis.com/osv-vulnerabilities/%5BEMPTY%5D/all.zip" {assert!(maven);withdrawals}
-                    else if url=="https://crates.io/api/v1/crates/public-example/versions" {assert!(!maven);br#"{"versions":[{"crate":"public-example","num":"2.0.0","yanked":false}],"meta":{"total":1,"next_page":null}}"#.to_vec()}
-                    else if url=="https://repo.maven.apache.org/maven2/org/junit/jupiter/junit-jupiter-api/maven-metadata.xml" {assert!(maven);br#"<metadata><groupId>org.junit.jupiter</groupId><artifactId>junit-jupiter-api</artifactId><versioning><versions><version>5.12.0</version></versions></versioning></metadata>"#.to_vec()}
-                    else {anyhow::bail!("Unexpected non-reviewed destination: {url}")};
-                    requests.fetch_add(1,Ordering::SeqCst);
-                    Ok(http_client::Response::builder().status(200).header("Date",chrono::Utc::now().format("%a, %d %b %Y %H:%M:%S GMT").to_string()).header("Last-Modified",chrono::Utc::now().format("%a, %d %b %Y %H:%M:%S GMT").to_string()).body(http_client::AsyncBody::from(body))?)
-                }
-            }
-        });
-        doctor_investigation_flow_click(&mut visual, "doctor-investigation-development-only");
-        doctor_investigation_flow_click(&mut visual, "doctor-security-open");
-        doctor_investigation_flow_click(&mut visual, "doctor-security-inventory");
-        let name = if maven {
-            "org.junit.jupiter:junit-jupiter-api"
-        } else {
-            "public-example"
-        };
-        let selected = view
-            .read_with(&visual, |view, _| {
-                view.dependency_security_instance_fixture(name)
-            })
-            .expect("Actual selected instance");
-        let selector: &'static str =
-            Box::leak(format!("doctor-security-instance-{selected}").into_boxed_str());
-        doctor_investigation_flow_click(&mut visual, selector);
-        doctor_investigation_flow_click(
-            &mut visual,
-            if maven {
-                "doctor-security-osv-refresh"
-            } else {
-                "doctor-security-rustsec-refresh"
-            },
-        );
-        visual
-            .condition(&view, |view, _| !view.dependency_security_busy_fixture())
-            .await;
-        assert_eq!(
-            requests.load(Ordering::SeqCst),
-            0,
-            "No refresh before explicit concrete approval"
-        );
-        doctor_investigation_flow_click(&mut visual, "doctor-approve-repair");
-        visual
-            .condition(&view, |view, _| !view.dependency_security_busy_fixture())
-            .await;
-        let archive_requests = if maven { 2 } else { 1 };
-        assert_eq!(
-            requests.load(Ordering::SeqCst),
-            archive_requests,
-            "Exact reviewed public archives"
-        );
-        assert!(view.read_with(&visual, |view, _| view.error_fixture().is_none()));
-        doctor_investigation_flow_click(&mut visual, "doctor-security-scan");
-        visual
-            .condition(&view, |view, _| !view.dependency_security_busy_fixture())
-            .await;
-        doctor_investigation_flow_click(&mut visual, "doctor-approve-repair");
-        visual
-            .condition(&view, |view, _| !view.dependency_security_busy_fixture())
-            .await;
-        assert_eq!(
-            requests.load(Ordering::SeqCst),
-            archive_requests,
-            "Matching stays local"
-        );
-        doctor_investigation_flow_click(
-            &mut visual,
-            if maven {
-                "doctor-security-public-catalog"
-            } else {
-                "doctor-security-query"
-            },
-        );
-        visual
-            .condition(&view, |view, _| !view.dependency_security_busy_fixture())
-            .await;
-        assert_eq!(
-            requests.load(Ordering::SeqCst),
-            archive_requests,
-            "Catalog disclosure needs separate approval"
-        );
-        doctor_investigation_flow_click(&mut visual, "doctor-approve-repair");
-        visual
-            .condition(&view, |view, _| !view.dependency_security_busy_fixture())
-            .await;
-        assert_eq!(requests.load(Ordering::SeqCst), archive_requests + 1);
-        assert_eq!(model.completion_count(), 0);
-        doctor_investigation_flow_click(&mut visual, "doctor-security-fix-0");
-        assert!(
-            view.read_with(&visual, |view, _| view.error_fixture().is_none()),
-            "Native candidate review: {:?}",
-            view.read_with(&visual, |view, _| view.error_fixture().map(str::to_owned))
-        );
-        assert_eq!(
-            model.completion_count(),
-            0,
-            "Selecting an alternative is not permission to submit it"
-        );
-        doctor_investigation_flow_click(&mut visual, "doctor-approve-repair");
-        let request = model
-            .pending_completions()
-            .first()
-            .expect("Existing NativeAgent session")
-            .clone();
-        let prompt = request
-            .messages
-            .last()
-            .expect("Exact selection")
-            .string_contents();
-        assert!(prompt.contains(name) && prompt.contains(if maven { "5.12.0" } else { "2.0.0" }));
-        assert!(
-            !prompt.contains("PUBLIC_BODY_NOT_HISTORY")
-                && !prompt.contains("Unrelated worktree edit")
-                && !prompt.contains("/cargo-cache")
-        );
-        if maven {
-            assert!(
-                prompt.contains("catalog") && prompt.contains("Unknown"),
-                "Catalog request cannot establish artifact origin"
-            );
-        }
-        assert!(request.tools.iter().all(|tool| !matches!(
-            tool.name.as_str(),
-            "terminal" | "fetch" | "web_search" | "spawn_agent" | "propose_recipe"
-        )));
-        let session = panel.read_with(&visual, |panel, cx| {
-            panel
-                .active_conversation_view()
-                .expect("Existing conversation")
-                .read(cx)
-                .root_thread(cx)
-                .expect("AcpThread")
-                .read(cx)
-                .session_id()
-                .to_string()
-        });
-        if repair {
-            assert!(!maven);
-            let thread = panel.read_with(&visual, |panel, cx| {
-                panel
-                    .active_conversation_view()
-                    .expect("Native proposal conversation")
-                    .read(cx)
-                    .root_thread(cx)
-                    .expect("Existing AcpThread")
-            });
-            let input = json!({"path":"project/member-one/Cargo.toml","edits":[{"old_text":"version = \"0.1.0\"","new_text":"version = \"0.1.0\"\n\n[dependencies]\npublic-example = \"2.0.0\""}]});
-            model.send_completion_stream_event(
-                &request,
-                language_model::LanguageModelCompletionEvent::ToolUse(
-                    language_model::LanguageModelToolUse {
-                        id: "doctor-selected-dependency-edit".into(),
-                        name: "edit_file".into(),
-                        raw_input: input.to_string(),
-                        input: language_model::LanguageModelToolUseInput::Json(input),
-                        is_input_complete: true,
-                        thought_signature: None,
-                    },
-                ),
-            );
-            model.end_completion_stream(&request);
-            visual.run_until_parked();
-            let approval = thread.read_with(&visual, |thread, _| {
-                thread
-                    .entries()
-                    .iter()
-                    .find_map(|entry| match entry {
-                        acp_thread::AgentThreadEntry::ToolCall(call) => match &call.status {
-                            acp_thread::ToolCallStatus::WaitingForConfirmation {
-                                options, ..
-                            } => {
-                                assert!(
-                                    options
-                                        .first_option_of_kind(
-                                            acp::PermissionOptionKind::AllowAlways
-                                        )
-                                        .is_none()
-                                );
-                                Some(call.id.clone())
-                            }
-                            _ => None,
-                        },
-                        _ => None,
-                    })
-                    .expect("Normal once-only source permission")
-            });
-            let buffer = project
-                .update(&mut visual, |project, cx| {
-                    project.open_local_buffer("/project/member-one/Cargo.toml", cx)
-                })
-                .await
-                .expect("Existing change-review buffer");
-            assert!(
-                !buffer
-                    .read_with(&visual, |buffer, _| buffer.text())
-                    .contains("public-example")
-            );
-            let conversation = panel.read_with(&visual, |panel, _| {
-                panel
-                    .active_conversation_view()
-                    .expect("Native permission surface")
-                    .clone()
-            });
-            workspace.update_in(&mut visual, |workspace, window, cx| {
-                workspace.focus_panel::<AgentPanel>(window, cx);
-                conversation.read(cx).focus_handle(cx).focus(window, cx);
-            });
-            visual.run_until_parked();
-            visual.dispatch_action(crate::AuthorizeToolCall {
-                tool_call_id: approval.to_string(),
-                option_id: "allow".into(),
-                option_kind: "AllowOnce".into(),
-            });
-            visual.run_until_parked();
-            assert!(
-                buffer
-                    .read_with(&visual, |buffer, _| buffer.text())
-                    .contains("public-example = \"2.0.0\"")
-            );
-            let continuation = model
-                .pending_completions()
-                .first()
-                .expect("Reviewed proposal continuation")
-                .clone();
-            model.send_completion_stream_event(
-                &continuation,
-                language_model::LanguageModelCompletionEvent::Stop(
-                    language_model::StopReason::EndTurn,
-                ),
-            );
-            model.end_completion_stream(&continuation);
-            visual.run_until_parked();
-            visual
-                .condition(&view, |view, _| !view.dependency_security_busy_fixture())
-                .await;
-            project
-                .update(&mut visual, |project, cx| {
-                    project.save_buffer(buffer.clone(), cx)
-                })
-                .await
-                .expect("Explicit normal source save");
-            visual.run_until_parked();
-            doctor_dependency_flow_owner_graph(&project, &mut visual, false, "2.0.0").await;
-            visual.dispatch_action(diagnostics::Doctor);
-            visual.run_until_parked();
-            doctor_investigation_flow_click(&mut visual, "doctor-security-inventory");
-            doctor_investigation_flow_click(&mut visual, "doctor-security-scan");
-            visual
-                .condition(&view, |view, _| !view.dependency_security_busy_fixture())
-                .await;
-            doctor_investigation_flow_click(&mut visual, "doctor-approve-repair");
-            visual
-                .condition(&view, |view, _| !view.dependency_security_busy_fixture())
-                .await;
-            let (started, launches) = async_channel::bounded(1);
-            workspace.update(&mut visual, |workspace, _| {
-                workspace.set_terminal_provider(DoctorDependencyFlowTaskFixture { started })
-            });
-            doctor_investigation_flow_click(&mut visual, "doctor-investigation-review-command");
-            visual
-                .condition(&view, |view, _| !view.dependency_security_busy_fixture())
-                .await;
-            assert!(
-                launches.is_empty(),
-                "Relevant tests need their own concrete approval"
-            );
-            doctor_investigation_flow_click(&mut visual, "doctor-approve-repair");
-            let launch = launches.recv().await.expect("Existing selected Task owner");
-            assert_eq!(launch.save, task::SaveStrategy::None);
-            assert!(
-                launch
-                    .command
-                    .as_deref()
-                    .is_some_and(|command| command.contains("cargo test")
-                        && command.contains("--locked --offline"))
-            );
-            visual
-                .condition(&view, |view, _| !view.dependency_security_busy_fixture())
-                .await;
-            doctor_investigation_flow_click(&mut visual, "doctor-investigation-series-2");
-            doctor_investigation_flow_click(&mut visual, "doctor-comparison-after-functional-0");
-            doctor_investigation_flow_click(&mut visual, "doctor-security-verify");
-            visual
-                .condition(&view, |view, _| !view.dependency_security_busy_fixture())
-                .await;
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("Clock")
-                .as_secs();
-            let records = history
-                .records(diagnostics::doctor::DoctorProduct::current(), now)
-                .await
-                .expect("Source proposal and independent recheck receipts");
-            assert!(records.iter().any(|record| {
-                record
-                    .session_id
-                    .as_ref()
-                    .is_some_and(|id| id.as_str() == session)
-            }));
-            assert!(
-                records.iter().any(|record| record.outcome
-                    == diagnostics::doctor::ReceiptOutcome::AwaitingUserAction)
-            );
-            assert!(
-                records.last().expect("Relevant Task receipt").outcome
-                    == diagnostics::doctor::ReceiptOutcome::Incomplete,
-                "No test-harness observation and no overall security proof"
-            );
-            assert!(view.read_with(&visual, |view, _| {
-                view.report_fixture()
-                    .expect("Bounded observations")
-                    .checks()
-                    .iter()
-                    .any(|check| {
-                        check.id.as_str() == "doctor.dependency.verification"
-                            && check.outcome != diagnostics::doctor::CheckOutcome::Ready
-                    })
-            }));
-            assert!(
-                launches.is_empty(),
-                "Recheck comparison and navigation never replay a Task"
-            );
-            assert!(visual.read(|cx| doctor_history_session_available(&project, &session, cx)));
-            assert_eq!(
-                requests.load(Ordering::SeqCst),
-                archive_requests + 1,
-                "Fresh advisory rechecks stay local"
-            );
-            assert_eq!(
-                project
-                    .read_with(&visual, |project, _| project.fs().clone())
-                    .load(Path::new("/project/file.txt"))
-                    .await
-                    .expect("Unrelated edits"),
-                "Unrelated worktree edit"
-            );
-            return;
-        }
-        visual.dispatch_action(diagnostics::Doctor);
-        visual.run_until_parked();
-        assert_eq!(
-            workspace.read_with(&visual, |workspace, cx| workspace
-                .item_of_type::<diagnostics::doctor_view::DoctorView>(cx)
-                .expect("Reopened existing Doctor")
-                .entity_id()),
-            view.entity_id()
-        );
-        doctor_dependency_repair_click(&mut visual, "doctor-cancel-repair");
-        visual.executor().advance_clock(Duration::from_millis(200));
-        visual.run_until_parked();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("Clock")
-            .as_secs();
-        let records = history
-            .records(diagnostics::doctor::DoctorProduct::current(), now)
-            .await
-            .expect("Existing durable receipts");
-        assert_eq!(
-            records.last().expect("Native receipt").outcome,
-            diagnostics::doctor::ReceiptOutcome::Cancelled
-        );
-        assert_eq!(
-            records
-                .last()
-                .expect("Session link")
-                .session_id
-                .as_ref()
-                .map(diagnostics::doctor::DiagnosticText::as_str),
-            Some(session.as_str())
-        );
-        assert!(visual.read(|cx| doctor_history_session_available(&project, &session, cx)));
-        doctor_investigation_flow_click(&mut visual, "doctor-security-verify");
-        assert!(
-            view.read_with(&visual, |view, _| view.error_fixture().is_some()),
-            "Cancelled proposal and missing relevant tests never verify a fix"
-        );
-        assert_eq!(requests.load(Ordering::SeqCst), archive_requests + 1);
-        assert_eq!(
-            project
-                .read_with(&visual, |project, _| project.fs().clone())
-                .load(Path::new("/project/file.txt"))
-                .await
-                .expect("Unrelated edits"),
-            "Unrelated worktree edit"
-        );
-        let persisted = serde_json::to_string(&records).expect("Bounded receipts");
-        assert!(
-            !persisted.contains("PUBLIC_BODY_NOT_HISTORY")
-                && !persisted.contains("/cargo-cache")
-                && !persisted.contains("maven-metadata.xml")
-        );
-    }
-
-    #[cfg(feature = "doctor-dependency-test")]
-    #[gpui::test]
-    async fn doctor_dependency_flow_copper_catalog_review_native_session_cancel_and_unverified(
-        cx: &mut TestAppContext,
-    ) {
-        doctor_dependency_flow_selected_catalog_native_review(false, false, cx).await;
-    }
-
-    #[cfg(feature = "doctor-dependency-test")]
-    #[gpui::test]
-    async fn doctor_dependency_flow_groovy_unknown_origin_catalog_native_review_and_cancel(
-        cx: &mut TestAppContext,
-    ) {
-        doctor_dependency_flow_selected_catalog_native_review(true, false, cx).await;
-    }
-
-    #[cfg(feature = "doctor-dependency-test")]
-    #[gpui::test]
-    async fn doctor_dependency_flow_copper_reviewed_source_change_current_graph_and_relevant_task_recheck(
-        cx: &mut TestAppContext,
-    ) {
-        doctor_dependency_flow_selected_catalog_native_review(false, true, cx).await;
-    }
-
-    #[cfg(feature = "doctor-dependency-test")]
-    struct DoctorDependencyFlowTaskFixture {
-        started: async_channel::Sender<task::SpawnInTerminal>,
-    }
-
-    #[cfg(feature = "doctor-dependency-test")]
-    impl workspace::TerminalProvider for DoctorDependencyFlowTaskFixture {
-        fn spawn(
-            &self,
-            _: task::SpawnInTerminal,
-            _: &mut Window,
-            _: &mut App,
-        ) -> Task<Option<Result<std::process::ExitStatus>>> {
-            panic!("The Doctor journey must use its existing structured Task handle");
-        }
-        fn spawn_structured(
-            &self,
-            task: task::SpawnInTerminal,
-            handle: task::StructuredTaskHandle,
-            _: &mut Window,
-            cx: &mut App,
-        ) -> Task<Option<Result<std::process::ExitStatus>>> {
-            #[cfg(unix)]
-            use std::os::unix::process::ExitStatusExt as _;
-            #[cfg(windows)]
-            use std::os::windows::process::ExitStatusExt as _;
-            self.started
-                .try_send(task)
-                .expect("One explicitly reviewed relevant Task");
-            handle.bind_terminal(task::StructuredTerminalId(900), |_| true, cx);
-            Task::ready(Some(Ok(std::process::ExitStatus::from_raw(0))))
-        }
-    }
-
-    #[cfg(feature = "doctor-dependency-test")]
-    #[gpui::test]
-    async fn doctor_dependency_repair_desktop_selected_prompt_native_session_cancel_and_history(
-        cx: &mut TestAppContext,
-    ) {
-        let (workspace, panel, view, mut visual, model, history) =
-            doctor_native_repair_fixture(cx).await;
-        let project = workspace.read_with(&visual, |workspace, _| workspace.project().clone());
-        let filesystem = project.read_with(&visual, |project, _| project.fs().clone());
-        filesystem.as_fake().insert_tree("/project",serde_json::json!({
-            "Cargo.toml":"[workspace]\nmembers = [\"member-one\", \"member-two\"]\nresolver = \"2\"\n",
-            "member-one":{"Cargo.toml":"[package]\nname = \"member-one\"\nversion = \"0.1.0\"\n","src":{"lib.rs":"preserved source"}},
-            "member-two":{"Cargo.toml":"[package]\nname = \"member-two\"\nversion = \"0.2.0\"\n","src":{"lib.rs":"other source"}}
-        })).await;
-        visual.run_until_parked();
-        let manifest = project.read_with(&visual, |project, cx| {
-            project
-                .find_project_path(Path::new("/project/Cargo.toml"), cx)
-                .expect("Selected Cargo manifest")
-        });
-        let store = project.read_with(&visual, |project, _| {
-            project.cargo_workspace_store().clone()
-        });
-        let inputs = store
-            .read_with(&visual, |store, cx| {
-                store.prepare_reviewed_metadata_import(manifest, cx)
-            })
-            .expect("Existing importer authority");
-        inputs
-            .preflight_filesystem(filesystem.as_ref())
-            .await
-            .expect("Existing confinement");
-        let bytes = String::from_utf8_lossy(include_bytes!(
-            "../../project/test_data/cargo_workspace/workspace-v1.json"
-        ))
-        .replace("/workspace", "/project");
-        let mut metadata: serde_json::Value =
-            serde_json::from_str(&bytes).expect("Owner metadata fixture");
-        let mut package = metadata["packages"][1].clone();
-        let identity = "registry+https://github.com/rust-lang/crates.io-index#public-example@1.0.0";
-        package["name"] = "public-example".into();
-        package["version"] = "1.0.0".into();
-        package["id"] = identity.into();
-        package["source"] = "registry+https://github.com/rust-lang/crates.io-index".into();
-        package["manifest_path"] = "/cargo-cache/public-example/Cargo.toml".into();
-        metadata["packages"]
-            .as_array_mut()
-            .expect("Packages")
-            .push(package);
-        metadata["resolve"]["nodes"]
-            .as_array_mut()
-            .expect("Resolution")
-            .push(serde_json::json!({"id":identity,"dependencies":[],"deps":[],"features":[]}));
-        metadata["resolve"]["nodes"][0]["deps"].as_array_mut().expect("Introducing edge").push(serde_json::json!({"name":"public_example","pkg":identity,"dep_kinds":[{"kind":null,"target":null}]}));
-        store
-            .update(&mut visual, |store, cx| {
-                store.admit_reviewed_metadata_import(
-                    inputs,
-                    serde_json::to_vec(&metadata).expect("Metadata bytes"),
-                    cx,
-                )
-            })
-            .await
-            .expect("Current ecosystem-owned graph");
-        let enabled = view
-            .update_in(&mut visual, |view, window, cx| {
-                view.configure_dependency_repair_fixture(
-                    "selected workspace build and affected tests",
-                    window,
-                    cx,
-                )
-            })
-            .expect("Concrete selection and production handoff");
-        assert!(
-            enabled,
-            "The explicit Doctor dependency test feature must enable its production review"
-        );
-        assert_eq!(
-            model.completion_count(),
-            0,
-            "No prompt before explicit desktop approval"
-        );
-        doctor_dependency_repair_click(&mut visual, "doctor-approve-repair");
-        let request = model
-            .pending_completions()
-            .first()
-            .expect("Approved normal native request")
-            .clone();
-        let prompt = request
-            .messages
-            .last()
-            .expect("Selected evidence")
-            .string_contents();
-        assert!(
-            prompt.contains("public-example 2.0.0")
-                && prompt.contains("only the exact explicitly selected dependency")
-        );
-        assert!(!prompt.contains("/cargo-cache") && !prompt.contains("Unrelated worktree edit"));
-        assert!(request.tools.iter().all(|tool| !matches!(
-            tool.name.as_str(),
-            "terminal"
-                | "fetch"
-                | "web_search"
-                | "spawn_agent"
-                | "create_thread"
-                | "propose_recipe"
-        )));
-        let session = panel.read_with(&visual, |panel, cx| {
-            panel
-                .active_conversation_view()
-                .expect("Existing conversation")
-                .read(cx)
-                .root_thread(cx)
-                .expect("Existing AcpThread")
-                .read(cx)
-                .session_id()
-                .to_string()
-        });
-        assert!(
-            view.read_with(&visual, |view, cx| workspace::item::Item::restart_blocker(
-                view, cx
-            )
-            .is_some()),
-            "Pending dependency proposal remains owned by Doctor until cancellation or completion"
-        );
-        view.update(&mut visual, |_, cx| cx.notify());
-        doctor_dependency_repair_click(&mut visual, "doctor-cancel-repair");
-        visual.executor().advance_clock(Duration::from_millis(200));
-        visual.run_until_parked();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("Clock")
-            .as_secs();
-        let records = history
-            .records(diagnostics::doctor::DoctorProduct::current(), now)
-            .await
-            .expect("Durable cancellation receipt");
-        let record = records.last().expect("Receipt");
-        assert_eq!(
-            record.outcome,
-            diagnostics::doctor::ReceiptOutcome::Cancelled
-        );
-        assert_eq!(
-            record
-                .session_id
-                .as_ref()
-                .map(diagnostics::doctor::DiagnosticText::as_str),
-            Some(session.as_str())
-        );
-        assert!(visual.read(|cx| doctor_history_session_available(&project, &session, cx)));
-        assert_eq!(
-            filesystem
-                .load(Path::new("/project/file.txt"))
-                .await
-                .expect("Preserved unrelated file"),
-            "Unrelated worktree edit"
-        );
-        let retained = serde_json::to_string(&records).expect("Redacted history");
-        assert!(
-            retained.contains("public-example"),
-            "Approved action metadata identifies the selected public dependency"
-        );
-        assert!(
-            !retained.contains("introducing_paths")
-                && !retained.contains("registry_revision")
-                && !retained.contains("/cargo-cache"),
-            "History excludes graph and prompt payloads"
-        );
-    }
-
-    #[gpui::test]
-    async fn doctor_native_repair_desktop_explicit_approval_session_history_and_unverified_completion(
-        cx: &mut TestAppContext,
-    ) {
-        let (workspace, panel, view, mut visual, model, history) =
-            doctor_native_repair_fixture(cx).await;
-        let enabled = view
-            .update_in(&mut visual, |view, window, cx| {
-                view.configure_native_repair_fixture("selected functional test", window, cx)
-            })
-            .expect("Fixture selection");
-        if !enabled {
-            assert!(visual.debug_bounds("doctor-native-review").is_none());
-            assert_eq!(model.completion_count(), 0);
-            return;
-        }
-        doctor_native_repair_click(&mut visual, "doctor-native-review");
-        assert_eq!(model.completion_count(), 0, "Review never submits a prompt");
-        assert!(
-            history
-                .records(
-                    diagnostics::doctor::DoctorProduct::current(),
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .expect("Clock")
-                        .as_secs()
-                )
-                .await
-                .expect("No receipt before approval")
-                .is_empty()
-        );
-        doctor_native_repair_click(&mut visual, "doctor-approve-repair");
-        let request = model
-            .pending_completions()
-            .first()
-            .expect("One approved native request")
-            .clone();
-        assert_eq!(model.pending_completions().len(), 1);
-        assert!(request.tools.iter().all(|tool| {
-            !matches!(
-                tool.name.as_str(),
-                "terminal"
-                    | "fetch"
-                    | "web_search"
-                    | "spawn_agent"
-                    | "create_thread"
-                    | "propose_recipe"
-            )
-        }));
-        assert!(panel.read_with(&visual, |panel, cx| {
-            panel
-                .active_conversation_view()
-                .expect("Native view")
-                .read(cx)
-                .as_native_thread(cx)
-                .expect("Native Thread")
-                .read(cx)
-                .is_doctor_repair_proposal()
-        }));
-        panel.read_with(&visual, |panel, cx| {
-            let conversation = panel
-                .active_conversation_view()
-                .expect("Native proposal view")
-                .read(cx);
-            let thread = conversation.root_thread(cx).expect("Existing ACP session");
-            let session_id = thread.read(cx).session_id().clone();
-            assert!(
-                thread.read(cx).available_commands().is_empty(),
-                "Source proposals do not advertise command execution"
-            );
-            assert!(
-                conversation
-                    .as_native_connection(cx)
-                    .expect("Native connection")
-                    .available_skills(&session_id, cx)
-                    .is_empty(),
-                "Existing skill autocomplete respects the same purpose"
-            );
-        });
-        assert!(
-            request
-                .messages
-                .last()
-                .expect("Selected prompt")
-                .string_contents()
-                .contains("selected functional test")
-        );
-        let session = panel.read_with(&visual, |panel, cx| {
-            panel
-                .active_conversation_view()
-                .expect("Normal native conversation")
-                .read(cx)
-                .root_thread(cx)
-                .expect("Existing AcpThread owner")
-                .read(cx)
-                .session_id()
-                .to_string()
-        });
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("Clock")
-            .as_secs();
-        let records = history
-            .records(diagnostics::doctor::DoctorProduct::current(), now)
-            .await
-            .expect("Durable running receipt");
-        assert_eq!(records.len(), 1);
-        view.update(&mut visual, |_, cx| cx.notify());
-        visual.refresh().expect("Live native session navigation");
-        assert!(
-            visual.debug_bounds("doctor-native-session").is_some(),
-            "The running session remains explicitly available for tool permissions and change review"
-        );
-        assert_eq!(
-            records
-                .first()
-                .expect("Receipt")
-                .session_id
-                .as_ref()
-                .map(diagnostics::doctor::DiagnosticText::as_str),
-            Some(session.as_str())
-        );
-        model.send_completion_stream_text_chunk(&request, "The issue is fixed; all tests pass.");
-        model.send_completion_stream_event(
-            &request,
-            language_model::LanguageModelCompletionEvent::Stop(language_model::StopReason::EndTurn),
-        );
-        model.end_completion_stream(&request);
-        visual.run_until_parked();
-        let records = history
-            .records(diagnostics::doctor::DoctorProduct::current(), now + 1)
-            .await
-            .expect("Observed handoff outcome");
-        assert_eq!(
-            records.first().expect("Receipt").outcome,
-            diagnostics::doctor::ReceiptOutcome::AwaitingUserAction,
-            "Agent assertion is not verification"
-        );
-        assert_eq!(records.len(), 1);
-        let project = workspace.read_with(&visual, |workspace, _| workspace.project().clone());
-        assert!(visual.read(|cx| doctor_history_session_available(&project, &session, cx)));
-        visual.dispatch_action(crate::OpenDoctorSession {
-            session_id: session.clone(),
-        });
-        visual.run_until_parked();
-        assert_eq!(
-            panel.read_with(&visual, |panel, cx| panel
-                .active_conversation_view()
-                .expect("Reused existing native session")
-                .read(cx)
-                .root_thread(cx)
-                .expect("Thread")
-                .read(cx)
-                .session_id()
-                .to_string()),
-            session
-        );
-        let filesystem = project.read_with(&visual, |project, _| project.fs().clone());
-        assert_eq!(
-            filesystem
-                .load(Path::new("/project/file.txt"))
-                .await
-                .expect("Preserved unrelated fixture file"),
-            "Unrelated worktree edit"
-        );
-    }
-
-    #[gpui::test]
-    async fn doctor_native_repair_desktop_uncommitted_purpose_never_exposes_session_or_submits(
-        cx: &mut TestAppContext,
-    ) {
-        for timeout in [false, true] {
-            let (_workspace, panel, view, mut visual, model, history) =
-                doctor_native_repair_fixture(cx).await;
-            if !view
-                .update_in(&mut visual, |view, window, cx| {
-                    view.configure_native_repair_fixture("selected test", window, cx)
-                })
-                .expect("Reviewed native selection")
-            {
-                assert_eq!(model.completion_count(), 0);
-                return;
-            }
-            model.forbid_requests();
-            let previous = panel.read_with(&visual, |panel, _| {
-                panel.active_conversation_view().map(Entity::entity_id)
-            });
-            let store = panel.read_with(&visual, |panel, _| panel.thread_store().clone());
-            let (release, blocked) = futures::channel::oneshot::channel::<()>();
-            store.update(&mut visual, |store, _| {
-                store.set_save_barrier_for_test(Some(
-                    async move {
-                        blocked.await.expect("Release retained persistence barrier");
-                    }
-                    .boxed()
-                    .shared(),
-                ));
-            });
-            doctor_native_repair_click(&mut visual, "doctor-native-review");
-            doctor_native_repair_click(&mut visual, "doctor-approve-repair");
-            assert_eq!(model.completion_count(), 0);
-            assert_eq!(
-                panel.read_with(&visual, |panel, _| {
-                    panel.active_conversation_view().map(Entity::entity_id)
-                }),
-                previous,
-                "Pending source-purpose persistence never replaces the visible session"
-            );
-            visual.refresh().expect("Pending Doctor view");
-            assert!(visual.debug_bounds("doctor-native-session").is_none());
-            if timeout {
-                visual.executor().advance_clock(Duration::from_secs(31));
-            } else {
-                doctor_native_repair_click(&mut visual, "doctor-cancel-repair");
-                visual.executor().advance_clock(Duration::from_millis(200));
-            }
-            visual.run_until_parked();
-            visual
-                .condition(&view, |view, _| !view.operation_busy_fixture())
-                .await;
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("Clock")
-                .as_secs();
-            let records = history
-                .records(diagnostics::doctor::DoctorProduct::current(), now)
-                .await
-                .expect("Observed admission failure receipt");
-            let record = records.last().expect("Approved action remains recorded");
-            assert!(record.session_id.is_none());
-            assert!(matches!(
-                record.outcome,
-                diagnostics::doctor::ReceiptOutcome::Cancelled
-                    | diagnostics::doctor::ReceiptOutcome::Failed
-                    | diagnostics::doctor::ReceiptOutcome::Incomplete
-            ));
-            release.send(()).expect("Release cancelled persistence");
-            store.update(&mut visual, |store, _| {
-                store.set_save_barrier_for_test(None)
-            });
-            visual.run_until_parked();
-            visual.refresh().expect("Final Doctor view");
-            assert!(visual.debug_bounds("doctor-native-session").is_none());
-            assert_eq!(model.completion_count(), 0, "No late request or replay");
-            assert_eq!(
-                panel.read_with(&visual, |panel, _| {
-                    panel.active_conversation_view().map(Entity::entity_id)
-                }),
-                previous
-            );
-        }
-    }
-
-    #[gpui::test]
-    async fn doctor_native_repair_desktop_cancel_and_provider_revocation_use_existing_thread(
-        cx: &mut TestAppContext,
-    ) {
-        for revoke in [false, true] {
-            let (_workspace, panel, view, mut visual, model, history) =
-                doctor_native_repair_fixture(cx).await;
-            let enabled = view
-                .update_in(&mut visual, |view, window, cx| {
-                    view.configure_native_repair_fixture("selected test", window, cx)
-                })
-                .expect("Fixture selection");
-            if !enabled {
-                assert_eq!(model.completion_count(), 0);
-                return;
-            }
-            doctor_native_repair_click(&mut visual, "doctor-native-review");
-            doctor_native_repair_click(&mut visual, "doctor-approve-repair");
-            assert_eq!(model.pending_completions().len(), 1);
-            if revoke {
-                visual.update(|_, cx| {
-                    language_model::LanguageModelRegistry::global(cx).update(cx, |registry, cx| {
-                        registry.unregister_provider(
-                            language_model::LanguageModelProviderId::from("fake".to_owned()),
-                            cx,
-                        )
-                    })
-                });
-                visual.executor().advance_clock(Duration::from_millis(200));
-                visual.run_until_parked();
-            } else {
-                assert!(
-                    view.read_with(&visual, |view, cx| workspace::item::Item::restart_blocker(
-                        view, cx
-                    )
-                    .is_some()),
-                    "Pending native turn retains Doctor lifecycle ownership"
-                );
-                view.update(&mut visual, |_, cx| cx.notify());
-                doctor_native_repair_click(&mut visual, "doctor-cancel-repair");
-                visual.executor().advance_clock(Duration::from_millis(200));
-                visual.run_until_parked();
-            }
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("Clock")
-                .as_secs();
-            let records = history
-                .records(diagnostics::doctor::DoctorProduct::current(), now)
-                .await
-                .expect("Cancelled receipt");
-            assert_eq!(
-                records.len(),
-                if revoke { 2 } else { 1 },
-                "Previous independently approved history is preserved"
-            );
-            assert_eq!(
-                records.last().expect("Outcome").outcome,
-                if revoke {
-                    diagnostics::doctor::ReceiptOutcome::Incomplete
-                } else {
-                    diagnostics::doctor::ReceiptOutcome::Cancelled
-                }
-            );
-            assert!(
-                records
-                    .last()
-                    .expect("Session provenance retained")
-                    .session_id
-                    .is_some()
-            );
-            assert_eq!(
-                panel.read_with(&visual, |panel, cx| panel
-                    .active_conversation_view()
-                    .expect("Existing cancelled session")
-                    .read(cx)
-                    .root_thread(cx)
-                    .expect("Thread")
-                    .read(cx)
-                    .status()),
-                ThreadStatus::Idle
-            );
-        }
-    }
-    #[gpui::test]
-    async fn doctor_native_repair_desktop_denied_source_edit_preserves_permissions_and_files(
-        cx: &mut TestAppContext,
-    ) {
-        use settings::Settings as _;
-        let (workspace, panel, view, mut visual, model, history) =
-            doctor_native_repair_fixture(cx).await;
-        visual.update(|_, cx| {
-            let mut settings = agent_settings::AgentSettings::get_global(cx).clone();
-            settings.tool_permissions.default = settings::ToolPermissionMode::Deny;
-            settings.tool_permissions.tools.remove("edit_file");
-            agent_settings::AgentSettings::override_global(settings, cx);
-        });
-        if !view
-            .update_in(&mut visual, |view, window, cx| {
-                view.configure_native_repair_fixture("review selected tests", window, cx)
-            })
-            .expect("Selected evidence")
-        {
-            return;
-        }
-        doctor_native_repair_click(&mut visual, "doctor-native-review");
-        assert_eq!(model.completion_count(), 0);
-        doctor_native_repair_click(&mut visual, "doctor-approve-repair");
-        let first = model
-            .pending_completions()
-            .first()
-            .expect("Approved request")
-            .clone();
-        let input = json!({"path": "project/file.txt", "edits": [{"old_text": "Unrelated worktree edit", "new_text": "DOCTOR_DENIED_EDIT"}]});
-        model.send_completion_stream_event(
-            &first,
-            language_model::LanguageModelCompletionEvent::ToolUse(
-                language_model::LanguageModelToolUse {
-                    id: "doctor-denied-edit".into(),
-                    name: "edit_file".into(),
-                    raw_input: input.to_string(),
-                    input: language_model::LanguageModelToolUseInput::Json(input),
-                    is_input_complete: true,
-                    thought_signature: None,
-                },
-            ),
-        );
-        model.end_completion_stream(&first);
-        visual.run_until_parked();
-        let continuation = model
-            .pending_completions()
-            .first()
-            .expect("Permission failure returned to native session")
-            .clone();
-        assert!(
-            continuation.messages.iter().any(|message| message
-                .string_contents()
-                .contains("Blocked by global default: deny")),
-            "Existing permission owner must report its configured refusal: {}",
-            continuation
-                .messages
-                .last()
-                .expect("Tool outcome")
-                .string_contents()
-                .chars()
-                .take(1024)
-                .collect::<String>()
-        );
-        let project = workspace.read_with(&visual, |workspace, _| workspace.project().clone());
-        assert!(
-            project.read_with(&visual, |project, _| project
-                .local_terminal_handles()
-                .is_empty()),
-            "Doctor handoff never grants terminal permission"
-        );
-        let filesystem = project.read_with(&visual, |project, _| project.fs().clone());
-        assert_eq!(
-            filesystem
-                .load(Path::new("/project/file.txt"))
-                .await
-                .expect("Preserved source"),
-            "Unrelated worktree edit"
-        );
-        model.send_completion_stream_event(
-            &continuation,
-            language_model::LanguageModelCompletionEvent::Stop(language_model::StopReason::EndTurn),
-        );
-        model.end_completion_stream(&continuation);
-        visual.run_until_parked();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("Clock")
-            .as_secs();
-        assert_eq!(
-            history
-                .records(diagnostics::doctor::DoctorProduct::current(), now)
-                .await
-                .expect("Observed history")
-                .first()
-                .expect("Receipt")
-                .outcome,
-            diagnostics::doctor::ReceiptOutcome::AwaitingUserAction
-        );
-        assert_eq!(
-            panel.read_with(&visual, |panel, cx| panel
-                .active_conversation_view()
-                .expect("Normal session")
-                .read(cx)
-                .root_thread(cx)
-                .expect("Thread")
-                .read(cx)
-                .status()),
-            ThreadStatus::Idle
-        );
-    }
-
-    #[gpui::test]
-    async fn doctor_proposal_desktop_ambient_allow_cannot_execute_and_source_edits_need_review(
-        cx: &mut TestAppContext,
-    ) {
-        use settings::Settings as _;
-        let (workspace, panel, view, mut visual, model, history) =
-            doctor_native_repair_fixture(cx).await;
-        visual.update(|_, cx| {
-            let mut settings = agent_settings::AgentSettings::get_global(cx).clone();
-            settings.tool_permissions.default = settings::ToolPermissionMode::Allow;
-            settings.tool_permissions.tools.clear();
-            agent_settings::AgentSettings::override_global(settings, cx);
-        });
-        if !view
-            .update_in(&mut visual, |view, window, cx| {
-                view.configure_native_repair_fixture("selected functional test", window, cx)
-            })
-            .expect("Selected source proposal")
-        {
-            return;
-        }
-        doctor_native_repair_click(&mut visual, "doctor-native-review");
-        doctor_native_repair_click(&mut visual, "doctor-approve-repair");
-        let thread = panel.read_with(&visual, |panel, cx| {
-            panel
-                .active_conversation_view()
-                .expect("Native conversation")
-                .read(cx)
-                .root_thread(cx)
-                .expect("Existing AcpThread")
-        });
-        let project = workspace.read_with(&visual, |workspace, _| workspace.project().clone());
-        for (name, input) in [
-            (
-                "terminal",
-                json!({"command": "echo DOCTOR_MUST_NOT_EXECUTE", "cd": "/project", "timeout_ms": 1000}),
-            ),
-            ("fetch", json!({"url": "https://example.invalid/private"})),
-            ("spawn_agent", json!({"task": "Collect a heap dump"})),
-            (
-                "propose_recipe",
-                json!({"prompt": "Enable an unattended schedule"}),
-            ),
-        ] {
-            let request = model
-                .pending_completions()
-                .first()
-                .expect("Active native turn")
-                .clone();
-            model.send_completion_stream_event(
-                &request,
-                language_model::LanguageModelCompletionEvent::ToolUse(
-                    language_model::LanguageModelToolUse {
-                        id: format!("doctor-forbidden-{name}").into(),
-                        name: name.into(),
-                        raw_input: input.to_string(),
-                        input: language_model::LanguageModelToolUseInput::Json(input),
-                        is_input_complete: true,
-                        thought_signature: None,
-                    },
-                ),
-            );
-            model.end_completion_stream(&request);
-            visual.run_until_parked();
-            let continuation = model
-                .pending_completions()
-                .first()
-                .expect("Explicit tool refusal")
-                .clone();
-            assert!(continuation.messages.iter().any(|message| {
-                message
-                    .string_contents()
-                    .contains("unavailable in a Doctor source-proposal")
-            }));
-            assert!(!thread.read_with(&visual, |thread, _| thread.has_in_progress_tool_calls()));
-            assert!(project.read_with(&visual, |project, _| {
-                project.local_terminal_handles().is_empty()
-            }));
-        }
-        let request = model
-            .pending_completions()
-            .first()
-            .expect("Source proposal turn")
-            .clone();
-        let input = json!({"path": "project/file.txt", "edits": [{"old_text": "Unrelated worktree edit", "new_text": "Reviewed Doctor source proposal"}]});
-        model.send_completion_stream_event(
-            &request,
-            language_model::LanguageModelCompletionEvent::ToolUse(
-                language_model::LanguageModelToolUse {
-                    id: "doctor-reviewed-source-edit".into(),
-                    name: "edit_file".into(),
-                    raw_input: input.to_string(),
-                    input: language_model::LanguageModelToolUseInput::Json(input),
-                    is_input_complete: true,
-                    thought_signature: None,
-                },
-            ),
-        );
-        model.end_completion_stream(&request);
-        visual.run_until_parked();
-        let approval = thread.read_with(&visual, |thread, _| {
-            thread
-                .entries()
-                .iter()
-                .find_map(|entry| match entry {
-                    acp_thread::AgentThreadEntry::ToolCall(call) => match &call.status {
-                        acp_thread::ToolCallStatus::WaitingForConfirmation { options, .. } => {
-                            assert!(
-                                options
-                                    .first_option_of_kind(acp::PermissionOptionKind::AllowAlways)
-                                    .is_none()
-                            );
-                            assert!(
-                                options
-                                    .first_option_of_kind(acp::PermissionOptionKind::AllowOnce)
-                                    .is_some()
-                            );
-                            Some(call.id.clone())
-                        }
-                        _ => None,
-                    },
-                    _ => None,
-                })
-                .expect("Ambient allow cannot approve a source edit")
-        });
-        let buffer = project
-            .update(&mut visual, |project, cx| {
-                project.open_local_buffer("/project/file.txt", cx)
-            })
-            .await
-            .expect("Existing source buffer");
-        assert_eq!(
-            buffer.read_with(&visual, |buffer, _| buffer.text()),
-            "Unrelated worktree edit"
-        );
-        thread.update(&mut visual, |thread, cx| {
-            thread.authorize_tool_call(
-                approval,
-                acp_thread::SelectedPermissionOutcome::new(
-                    "allow".into(),
-                    acp::PermissionOptionKind::AllowOnce,
-                ),
-                cx,
-            )
-        });
-        visual.run_until_parked();
-        assert_eq!(
-            buffer.read_with(&visual, |buffer, _| buffer.text()),
-            "Reviewed Doctor source proposal\n"
-        );
-        let continuation = model
-            .pending_completions()
-            .first()
-            .expect("Reviewed source edit completion")
-            .clone();
-        model.send_completion_stream_event(
-            &continuation,
-            language_model::LanguageModelCompletionEvent::Stop(language_model::StopReason::EndTurn),
-        );
-        model.end_completion_stream(&continuation);
-        visual.run_until_parked();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("Clock")
-            .as_secs();
-        let records = history
-            .records(diagnostics::doctor::DoctorProduct::current(), now)
-            .await
-            .expect("Native receipt");
-        assert_eq!(records.len(), 1);
-        assert_eq!(
-            records.first().expect("Unverified repair proposal").outcome,
-            diagnostics::doctor::ReceiptOutcome::AwaitingUserAction
-        );
-    }
-
-    #[gpui::test]
-    async fn doctor_native_repair_desktop_review_cancellation_and_stale_inputs_never_submit(
-        cx: &mut TestAppContext,
-    ) {
-        let (_workspace, _panel, view, mut visual, model, history) =
-            doctor_native_repair_fixture(cx).await;
-        model.forbid_requests();
-        if !view
-            .update_in(&mut visual, |view, window, cx| {
-                view.configure_native_repair_fixture("selected test", window, cx)
-            })
-            .expect("Selected evidence")
-        {
-            return;
-        }
-        doctor_native_repair_click(&mut visual, "doctor-native-review");
-        doctor_native_repair_click(&mut visual, "doctor-cancel-repair");
-        assert_eq!(model.completion_count(), 0);
-        doctor_native_repair_click(&mut visual, "doctor-native-review");
-        visual.update(|_, cx| {
-            SettingsStore::update_global(cx, |store, cx| {
-                store.update_user_settings(cx, |settings| settings.vim_mode = Some(true))
-            })
-        });
-        doctor_native_repair_click(&mut visual, "doctor-approve-repair");
-        assert_eq!(
-            model.completion_count(),
-            0,
-            "Changed reviewed settings must invalidate approval"
-        );
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("Clock")
-            .as_secs();
-        assert!(
-            history
-                .records(diagnostics::doctor::DoctorProduct::current(), now)
-                .await
-                .expect("No effects were admitted")
-                .is_empty()
-        );
-    }
-
-    #[gpui::test]
-    async fn doctor_command_full_native_workspace_flow_reuses_view_without_collection(
-        cx: &mut TestAppContext,
-    ) {
-        let (workspace, panel, mut visual) = setup_workspace_panel(cx).await;
-        visual.update(|_, cx| {
-            feature_flags::FeatureFlagStore::init(cx);
-            SettingsStore::update_global(cx, |store, cx| {
-                store.update_user_settings(cx, |content| {
-                    content
-                        .feature_flags
-                        .get_or_insert_default()
-                        .insert("copper-doctor".into(), "on".into());
-                });
-            });
-        });
-        visual.run_until_parked();
-        panel.update_in(&mut visual, |panel, window, cx| {
-            panel.external_thread(
-                Some(Agent::NativeAgent),
-                None,
-                None,
-                None,
-                None,
-                true,
-                AgentThreadSource::AgentPanel,
-                window,
-                cx,
-            );
-        });
-        visual.run_until_parked();
-        let conversation = panel.read_with(&visual, |panel, _| {
-            panel
-                .active_conversation_view()
-                .expect("Native conversation")
-                .clone()
-        });
-        let (connection, thread) = conversation.read_with(&visual, |conversation, cx| {
-            let connection = conversation
-                .as_native_connection(cx)
-                .expect("Existing actual NativeAgentConnection");
-            let thread = conversation
-                .active_thread()
-                .expect("Actual ACP thread")
-                .read(cx)
-                .thread
-                .clone();
-            (connection, thread)
-        });
-        let session = thread.read_with(&visual, |thread, _| thread.session_id().clone());
-        let model =
-            std::sync::Arc::new(language_model::fake_provider::FakeLanguageModel::default());
-        model.forbid_requests();
-        let native = conversation.read_with(&visual, |conversation, cx| {
-            conversation
-                .as_native_thread(cx)
-                .expect("Native session owner")
-        });
-        native.update(&mut visual, |thread, cx| {
-            thread.set_model(model.clone(), cx)
-        });
-        workspace.update_in(&mut visual, |workspace, window, cx| {
-            workspace.focus_panel::<AgentPanel>(window, cx);
-        });
-        panel.update_in(&mut visual, |panel, window, cx| {
-            panel.toggle_zoom(&ToggleZoom, window, cx);
-        });
-        visual.run_until_parked();
-        assert!(panel.read_with(&visual, |panel, _| panel.zoomed));
-        assert!(workspace.read_with(&visual, |workspace, _| workspace.zoomed_item().is_some()));
-        let mut observed = None;
-        for _ in 0..2 {
-            let command = thread.update(&mut visual, |thread, cx| {
-                thread.send_command(vec!["/doctor".into()], cx)
-            });
-            let command = visual.foreground_executor().spawn(command);
-            visual.run_until_parked();
-            for _ in 0..2 {
-                visual.update(|window, cx| {
-                    window.draw(cx).clear(cx);
-                    window.simulate_next_frame(cx);
-                });
-                visual.run_until_parked();
-            }
-            command
-                .await
-                .expect("Native desktop command")
-                .expect("Local response");
-            visual
-                .refresh()
-                .expect("Paint the revealed editor after command completion");
-            visual.run_until_parked();
-            assert!(
-                workspace.read_with(&visual, |workspace, _| workspace.zoomed_item().is_none()),
-                "Doctor must replace the zoomed overlay"
-            );
-            let view = workspace.read_with(&visual, |workspace, cx| {
-                workspace
-                    .item_of_type::<diagnostics::doctor_view::DoctorView>(cx)
-                    .expect("Existing Doctor Item opened")
-            });
-            if let Some(previous) = observed {
-                assert_eq!(view.entity_id(), previous);
-            }
-            observed = Some(view.entity_id());
-            assert_eq!(
-                workspace.read_with(&visual, |workspace, cx| workspace
-                    .active_item(cx)
-                    .map(|item| item.item_id())),
-                Some(view.entity_id()),
-                "Doctor is the active center item"
-            );
-            view.update(&mut visual, |_, cx| cx.notify());
-            visual.refresh().expect("Paint Doctor controls");
-            visual.run_until_parked();
-            assert!(
-                visual.debug_bounds("made-doctor").is_some(),
-                "Actual native Doctor surface"
-            );
-            assert!(workspace.read_with(&visual, |workspace, _| workspace.zoomed_item().is_none()));
-            visual.update(|window, cx| {
-                assert!(view.focus_handle(cx).contains_focused(window, cx));
-            });
-            assert_eq!(model.completion_count(), 0);
-        }
-        assert_eq!(
-            thread.read_with(&visual, |thread, _| thread.session_id().clone()),
-            session
-        );
-        assert_eq!(
-            panel.read_with(&visual, |panel, _| panel
-                ._doctor_subscription
-                .as_ref()
-                .expect("Connection-owned Doctor subscription")
-                .0),
-            connection.0.entity_id()
-        );
-        assert!(
-            visual.debug_bounds("doctor-refresh").is_some(),
-            "Collection remains explicit"
-        );
-        #[cfg(feature = "doctor-dependency-test")]
-        {
-            let view = workspace
-                .read_with(&visual, |workspace, cx| {
-                    workspace.item_of_type::<diagnostics::doctor_view::DoctorView>(cx)
-                })
-                .expect("Reused Doctor");
-            let collect = visual
-                .debug_bounds("doctor-refresh")
-                .expect("Actual collection button");
-            visual.simulate_click(collect.center(), gpui::Modifiers::default());
-            visual
-                .condition(&view, |view, _| view.report_fixture().is_some())
-                .await;
-            visual.run_until_parked();
-            let history = native.read_with(&visual, |thread, _| thread.to_markdown());
-            assert!(history.contains("/doctor collection"));
-            assert!(history.contains("collection status: Collected"));
-            assert!(history.contains("unperformed application checks remain Not run"));
-            visual.update(|_, cx| {
-                SettingsStore::update_global(cx, |store, cx| {
-                    store.update_user_settings(cx, |settings| settings.vim_mode = Some(true))
-                });
-            });
-            visual.run_until_parked();
-            let history = native.read_with(&visual, |thread, _| thread.to_markdown());
-            assert!(
-                history.contains("collection status: Stale"),
-                "The originating conversation must not retain only a current-looking status after settings change"
-            );
-            assert_eq!(
-                model.completion_count(),
-                0,
-                "Report context does not send a model request"
-            );
-        }
-    }
-
-    #[gpui::test]
-    async fn doctor_history_session_reuses_existing_native_thread_and_rejects_missing_metadata(
-        cx: &mut TestAppContext,
-    ) {
-        let (workspace, panel, mut visual) = setup_workspace_panel(cx).await;
-        visual.run_until_parked();
-        let connection = DisassociationTrackingConnection::new();
-        panel.update(&mut visual, |panel, cx| {
-            panel.connection_store.update(cx, |store, cx| {
-                store.restart_connection(
-                    Agent::NativeAgent,
-                    Rc::new(StubAgentServer::new(connection.clone())),
-                    cx,
-                );
-            });
-        });
-        visual.run_until_parked();
-        panel.update_in(&mut visual, |panel, window, cx| {
-            panel.external_thread(
-                Some(Agent::NativeAgent),
-                None,
-                None,
-                None,
-                None,
-                true,
-                AgentThreadSource::AgentPanel,
-                window,
-                cx,
-            );
-        });
-        visual.run_until_parked();
-        send_message(&panel, &mut visual);
-        let session = active_session_id(&panel, &visual);
-        let thread = active_thread_id(&panel, &visual);
-        let project = workspace.read_with(&visual, |workspace, _| workspace.project().clone());
-        assert!(visual.read(|cx| doctor_history_session_available(
-            &project,
-            session.0.as_ref(),
-            cx
-        )));
-        let created = *connection.next_session_number.lock();
-        for _ in 0..2 {
-            visual.dispatch_action(crate::OpenDoctorSession {
-                session_id: session.0.to_string(),
-            });
-            visual.run_until_parked();
-        }
-        assert_eq!(active_session_id(&panel, &visual), session);
-        assert_eq!(active_thread_id(&panel, &visual), thread);
-        assert_eq!(
-            *connection.next_session_number.lock(),
-            created,
-            "Navigation must not start another session"
-        );
-        visual.update(|_, cx| {
-            ThreadMetadataStore::global(cx).update(cx, |store, cx| store.delete(thread, cx))
-        });
-        visual.dispatch_action(crate::OpenDoctorSession {
-            session_id: session.0.to_string(),
-        });
-        visual.run_until_parked();
-        assert_eq!(*connection.next_session_number.lock(), created);
-        assert_eq!(active_thread_id(&panel, &visual), thread);
-        assert!(!visual.read(|cx| doctor_history_session_available(
-            &project,
-            session.0.as_ref(),
-            cx
-        )));
-    }
-
-    #[gpui::test]
-    async fn doctor_history_session_rejects_other_project_external_agent_and_invalid_id(
-        cx: &mut TestAppContext,
-    ) {
-        let (workspace, _panel, mut visual) = setup_workspace_panel(cx).await;
-        visual.run_until_parked();
-        let project = workspace.read_with(&visual, |workspace, _| workspace.project().clone());
-        let session = acp::SessionId::new("doctor-native-metadata");
-        let metadata = crate::thread_metadata_store::ThreadMetadata {
-            thread_id: ThreadId::new(),
-            session_id: Some(session.clone()),
-            agent_id: agent::ZED_AGENT_ID.clone(),
-            title: Some("Existing reviewed repair".into()),
-            title_override: None,
-            updated_at: Utc::now(),
-            created_at: Some(Utc::now()),
-            interacted_at: None,
-            worktree_paths: WorktreePaths::from_folder_paths(&PathList::new(&[PathBuf::from(
-                "/project",
-            )])),
-            remote_connection: None,
-            archived: false,
-            execution_outcome: acp_thread::ThreadExecutionOutcome::Unknown,
-        };
-        let save = |metadata, visual: &mut VisualTestContext| {
-            visual.update(|_, cx| {
-                ThreadMetadataStore::global(cx).update(cx, |store, cx| store.save(metadata, cx))
-            });
-        };
-        save(metadata.clone(), &mut visual);
-        assert!(visual.read(|cx| doctor_history_session_available(
-            &project,
-            session.0.as_ref(),
-            cx
-        )));
-        let mut other = metadata.clone();
-        other.worktree_paths =
-            WorktreePaths::from_folder_paths(&PathList::new(&[PathBuf::from("/other-project")]));
-        save(other, &mut visual);
-        assert!(!visual.read(|cx| doctor_history_session_available(
-            &project,
-            session.0.as_ref(),
-            cx
-        )));
-        let mut external = metadata;
-        external.agent_id = "External".into();
-        save(external, &mut visual);
-        assert!(!visual.read(|cx| doctor_history_session_available(
-            &project,
-            session.0.as_ref(),
-            cx
-        )));
-        for invalid in ["", "unknown-session", "bad\nsession"] {
-            assert!(!visual.read(|cx| doctor_history_session_available(&project, invalid, cx)));
-            visual.dispatch_action(crate::OpenDoctorSession {
-                session_id: invalid.into(),
-            });
-            visual.run_until_parked();
-        }
-    }
-
     /// Reproduces the retained-thread reset race:
     ///
     /// 1. Thread A is active and Connected.
@@ -22822,189 +15036,6 @@ mod tests {
                 "panel_b should have a draft_thread set after initialization"
             );
         });
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    #[gpui::test]
-    async fn test_source_transfer_preserves_terminal_only_destination(cx: &mut TestAppContext) {
-        let (panel, mut cx) = setup_panel(cx).await;
-        let workspace = panel.read_with(&cx, |panel, _| {
-            panel.workspace.upgrade().expect("workspace")
-        });
-        workspace.update_in(&mut cx, |workspace, window, cx| {
-            workspace.add_panel(panel.clone(), window, cx);
-        });
-        crate::test_support::open_draft_with_connection(
-            &panel,
-            StubAgentConnection::new(),
-            &mut cx,
-        );
-        workspace.update_in(&mut cx, |workspace, window, cx| {
-            workspace.focus_panel::<AgentPanel>(window, cx);
-        });
-        cx.run_until_parked();
-        let parent = panel.read_with(&cx, |panel, cx| {
-            panel.active_thread_view(cx).expect("parent")
-        });
-        let editor = parent.read_with(&cx, |parent, _| parent.message_editor.clone());
-        let conversation = panel.read_with(&cx, |panel, _| {
-            panel
-                .active_conversation_view()
-                .expect("conversation")
-                .clone()
-        });
-        let workspace = panel.read_with(&cx, |panel, _| {
-            panel.workspace.upgrade().expect("workspace")
-        });
-        let terminal_id = TerminalId::new();
-        let position =
-            crate::terminal_thread_metadata_store::InlineTerminalDraftPosition::new("", 0)
-                .expect("empty source boundary");
-        let (terminal, block_id) = cx.update(|window, cx| {
-            TerminalThreadMetadataStore::init_global(cx);
-            let history = TerminalThreadMetadataStore::global(cx);
-            let mut context = parent
-                .read(cx)
-                .inline_terminal_context(cx)
-                .expect("canonical scope");
-            context.draft_position = Some(position.clone());
-            context.output = "retained terminal-only output".into();
-            history
-                .update(cx, |history, cx| {
-                    history.save_inline(
-                        TerminalThreadMetadata {
-                            terminal_id,
-                            title: "Retained terminal".into(),
-                            custom_title: None,
-                            created_at: Utc::now(),
-                            worktree_paths: WorktreePaths::from_folder_paths(
-                                &workspace::PathList::new(&[PathBuf::from("/project")]),
-                            ),
-                            remote_connection: None,
-                            working_directory: None,
-                            inline_context: Some(context),
-                        },
-                        cx,
-                    )
-                })
-                .expect("canonical history admission");
-            let project = workspace.read(cx).project().clone();
-            let settings = TerminalSettings::get_global(cx);
-            let builder = terminal::TerminalBuilder::new_display_only(
-                settings.cursor_shape,
-                settings.alternate_scroll,
-                settings.max_scroll_history_lines,
-                window.window_handle().window_id().as_u64(),
-                cx.background_executor(),
-                project.read(cx).path_style(cx),
-            );
-            let terminal = cx.new(|cx| builder.subscribe(cx));
-            terminal.update(cx, |terminal, cx| {
-                terminal.write_output(b"retained terminal-only output\r\n", cx)
-            });
-            let view = cx.new(|cx| {
-                TerminalView::new(
-                    terminal.clone(),
-                    workspace.downgrade(),
-                    None,
-                    project.downgrade(),
-                    window,
-                    cx,
-                )
-            });
-            let inline = cx.new(|cx| {
-                crate::inline_terminal_view::InlineTerminalView::new(
-                    terminal_id,
-                    None,
-                    view.clone(),
-                    workspace.downgrade(),
-                    history.downgrade(),
-                    editor.downgrade(),
-                    false,
-                    cx,
-                )
-            });
-            let block_id = editor
-                .update(cx, |editor, cx| {
-                    editor.mount_inline_terminal_view(view, Some(inline.clone()), &position, cx)
-                })
-                .expect("actual editor character block");
-            inline.update(cx, |inline, _| inline.set_block_id(block_id));
-            (terminal, block_id)
-        });
-        assert!(
-            editor
-                .read_with(&cx, |editor, cx| editor.text(cx))
-                .is_empty()
-        );
-        assert!(
-            editor
-                .read_with(&cx, |editor, cx| editor.draft_content_blocks_snapshot(cx))
-                .expect("valid retained terminal snapshot")
-                .iter()
-                .any(|block| matches!(block, acp::ContentBlock::Resource(_)))
-        );
-        for invalid_scope in [false, true] {
-            if invalid_scope {
-                editor.update(&mut cx, |editor, _| {
-                    editor.set_inline_terminal_scope(
-                        ThreadId::new(),
-                        acp::SessionId::new("foreign-session"),
-                    )
-                });
-                assert!(
-                    editor
-                        .read_with(&cx, |editor, cx| editor.draft_content_blocks_snapshot(cx))
-                        .is_err()
-                );
-            }
-            panel.update_in(&mut cx, |panel, window, cx| {
-                assert!(panel.terminals.is_empty());
-                assert!(panel.retained_threads.is_empty());
-                assert!(parent.read(cx).thread.read(cx).entries().is_empty());
-                assert!(
-                    parent
-                        .read(cx)
-                        .thread
-                        .read(cx)
-                        .draft_prompt()
-                        .is_none_or(|prompt| prompt.is_empty())
-                );
-                assert!(
-                    panel.destination_has_meaningful_state(cx),
-                    "terminal-only input is meaningful even when its owner snapshot is unavailable"
-                );
-                let agent = panel.selected_agent.clone();
-                assert!(!panel.initialize_from_source_workspace_if_needed(
-                    workspace.downgrade(),
-                    window,
-                    cx
-                ));
-                assert_eq!(panel.selected_agent, agent);
-                assert_eq!(
-                    panel
-                        .active_conversation_view()
-                        .expect("preserved conversation")
-                        .entity_id(),
-                    conversation.entity_id()
-                );
-                assert_eq!(
-                    parent.read(cx).message_editor.entity_id(),
-                    editor.entity_id()
-                );
-                assert_eq!(
-                    editor
-                        .read(cx)
-                        .inline_terminal_position(block_id, cx)
-                        .expect("preserved boundary"),
-                    position
-                );
-            });
-        }
-        assert!(
-            !terminal.read_with(&cx, |terminal, _| terminal.is_pty()),
-            "retained history guard cannot allocate a replacement process"
-        );
     }
 
     #[gpui::test]

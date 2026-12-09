@@ -114,6 +114,13 @@ pub enum ExecutionUiEvent {
         queue_batch_count: Option<usize>,
         outcome: sim_runtime::ExecutionCommandOutcome,
     },
+    OutputOperationCompleted {
+        profile_id: ProfileId,
+        attempt_id: AttemptId,
+        output_id: Uuid,
+        action: ExecutionOutputOperationAction,
+        result: Result<(), ExecutionFailure>,
+    },
     Error(ExecutionDiagnostic),
 }
 
@@ -446,7 +453,7 @@ impl ExecutionUiModel {
             let result = background.await;
             if let Err(error) = this.update(cx, |this, cx| {
                 this.output_operation_tasks.remove(&key);
-                match result {
+                match &result {
                     Ok(_) => this.emit_changed([profile_id], cx),
                     Err(failure) => this.record_error(
                         ExecutionDiagnostic {
@@ -463,6 +470,13 @@ impl ExecutionUiModel {
                         cx,
                     ),
                 }
+                cx.emit(ExecutionUiEvent::OutputOperationCompleted {
+                    profile_id,
+                    attempt_id,
+                    output_id,
+                    action,
+                    result: result.map(|_| ()),
+                });
             }) {
                 log::debug!("execution output operation stopped after model teardown: {error}");
             }
@@ -1206,6 +1220,18 @@ impl ExecutionOutputOperationHandler for NativeOutputService {
                     .with_origin(ExecutionFailureOrigin::Filesystem)
                     .retryable(true));
                 };
+                if output
+                    .metadata
+                    .get("sha256")
+                    .is_some_and(|expected| expected.as_str() != Some(recovered.sha256.as_str()))
+                {
+                    return Err(ExecutionFailure::new(
+                        "native_output_recovery_digest_mismatch",
+                        "the output file does not match the original committed content",
+                    )
+                    .with_origin(ExecutionFailureOrigin::Filesystem)
+                    .retryable(true));
+                }
                 let availability = ExecutionOutputAvailability::Ready {
                     reference: reference.to_owned(),
                     byte_length: recovered.byte_size,
@@ -1226,10 +1252,8 @@ impl ExecutionOutputOperationHandler for NativeOutputService {
                 let availability = ExecutionOutputAvailability::Removed {
                     reason: "removed from the native execution output record".to_owned(),
                 };
-                if !matches!(
-                    output.availability,
-                    ExecutionOutputAvailability::Ready { .. }
-                ) {
+                let ExecutionOutputAvailability::Ready { byte_length, .. } = &output.availability
+                else {
                     smol::block_on(presentation.apply_output_operation_durable(
                         profile_id,
                         attempt_id,
@@ -1239,12 +1263,31 @@ impl ExecutionOutputOperationHandler for NativeOutputService {
                     ))
                     .map_err(output_presentation_failure)?;
                     return Ok(availability);
-                }
+                };
+                let expected_sha256 = output
+                    .metadata
+                    .get("sha256")
+                    .map(|digest| {
+                        digest.as_str().ok_or_else(|| {
+                            ExecutionFailure::new(
+                                "native_output_remove_failed",
+                                "the recorded output digest is invalid",
+                            )
+                            .with_origin(ExecutionFailureOrigin::Filesystem)
+                        })
+                    })
+                    .transpose()?;
                 let prepared = self
                     .output_committer
                     .lock()
                     .map_err(output_committer_lock_failure)?
-                    .prepare_removal(&identity, &self.authorization, cancellation)
+                    .prepare_removal(
+                        &identity,
+                        *byte_length,
+                        expected_sha256,
+                        &self.authorization,
+                        cancellation,
+                    )
                     .map_err(output_filesystem_failure)?;
                 let operation_id = prepared.operation_id;
                 let commit_committer = self.output_committer.clone();

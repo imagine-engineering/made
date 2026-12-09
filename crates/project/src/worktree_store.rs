@@ -227,6 +227,7 @@ pub enum WorktreeStoreEvent {
     WorktreeOrderChanged,
     WorktreeUpdateSent(Entity<Worktree>),
     WorktreeUpdatedEntries(WorktreeId, UpdatedEntriesSet),
+    WorktreePathPrivacyChanged(WorktreeId),
     WorktreeUpdatedGitRepositories(WorktreeId, UpdatedGitRepositoriesSet),
     WorktreeDeletedEntry(WorktreeId, ProjectEntryId),
     WorktreeUpdatedRootRepoCommonDir(WorktreeId),
@@ -988,6 +989,9 @@ impl WorktreeStore {
                         changes.clone(),
                     ));
                 }
+                worktree::Event::PathPrivacyChanged => {
+                    cx.emit(WorktreeStoreEvent::WorktreePathPrivacyChanged(worktree_id));
+                }
                 worktree::Event::UpdatedGitRepositories(set) => {
                     cx.emit(WorktreeStoreEvent::WorktreeUpdatedGitRepositories(
                         worktree_id,
@@ -1057,6 +1061,18 @@ impl WorktreeStore {
                 worktree.abs_path().as_ref() == path
             }
         })
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    pub(crate) fn is_direct_remote_host(&self) -> bool {
+        matches!(
+            &self.state,
+            WorktreeStoreState::Remote {
+                upstream_client,
+                upstream_project_id: REMOTE_SERVER_PROJECT_ID,
+                ..
+            } if !upstream_client.is_via_collab()
+        )
     }
 
     fn upstream_client(&self) -> Option<(AnyProtoClient, u64)> {

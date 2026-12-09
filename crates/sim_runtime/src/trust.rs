@@ -1058,7 +1058,9 @@ fn capture_native_library_image_with_limit(
     maximum_bytes: u64,
     check_cancellation: &mut impl FnMut() -> Result<(), CancellationError>,
 ) -> Result<CapturedNativeLibraryImage, NativeLibraryImageError> {
-    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use cap_fs_ext::MetadataExt as _;
+    use cap_std::fs::{Metadata, MetadataExt as _};
+    use std::os::windows::fs::OpenOptionsExt;
 
     const FILE_SHARE_READ: u32 = 0x0000_0001;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
@@ -1077,8 +1079,7 @@ fn capture_native_library_image_with_limit(
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN)
         .open(path)
         .map_err(|error| NativeLibraryImageError::Invalid(error.to_string()))?;
-    let before = file
-        .metadata()
+    let before = Metadata::from_file(&file)
         .map_err(|error| NativeLibraryImageError::Invalid(error.to_string()))?;
     if !before.is_file()
         || before.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
@@ -1086,7 +1087,7 @@ fn capture_native_library_image_with_limit(
         || before.len() > maximum_bytes
     {
         return Err(NativeLibraryImageError::Invalid(format!(
-            "image must be a nonempty non-reparse regular file no larger than {maximum_bytes} bytes"
+            "image must be a nonempty regular file with no reparse point, no larger than {maximum_bytes} bytes"
         )));
     }
     let first = read_bounded_native_library_image(
@@ -1108,11 +1109,10 @@ fn capture_native_library_image_with_limit(
             "image changed while it was captured".to_owned(),
         ));
     }
-    let after = file
-        .metadata()
+    let after = Metadata::from_file(&file)
         .map_err(|error| NativeLibraryImageError::Invalid(error.to_string()))?;
-    if before.volume_serial_number() != after.volume_serial_number()
-        || before.file_index() != after.file_index()
+    if before.dev() != after.dev()
+        || before.ino() != after.ino()
         || before.len() != after.len()
         || before.last_write_time() != after.last_write_time()
         || before.creation_time() != after.creation_time()
@@ -4638,6 +4638,7 @@ pub struct VideoCodecElfLibraryIdentity {
     exported_symbols: BTreeSet<String>,
     callable_symbols: BTreeMap<String, VideoCodecCallableElfSymbolIdentity>,
     needed_libraries: BTreeSet<String>,
+    pub(crate) dynamic_layout: crate::native_ffi_elf::NativeElfDynamicLayout,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -4989,6 +4990,7 @@ fn capture_video_codec_package_internal(
                     exported_symbols: dynamic.symbols().clone(),
                     callable_symbols,
                     needed_libraries: dynamic.needed().clone(),
+                    dynamic_layout: dynamic.layout,
                 },
             );
         }
@@ -5579,6 +5581,7 @@ fn certify_video_codec_dependency_closure_with_limits(
                 exported_symbols: dynamic.symbols().clone(),
                 callable_symbols: BTreeMap::new(),
                 needed_libraries: dynamic.needed().clone(),
+                dynamic_layout: dynamic.layout,
             },
         );
         let retained = captured
@@ -8031,7 +8034,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
     #[test]
     fn video_codec_dependency_closure_certifies_retains_and_orders_exact_graph()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -8110,7 +8113,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
     #[test]
     fn video_codec_dependency_closure_rejects_contract_path_and_resource_drift()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -8180,7 +8183,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
     #[test]
     fn video_codec_dependency_closure_cancellation_is_atomic_and_retryable()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -8200,6 +8203,26 @@ mod tests {
             &CancellationToken::default(),
         )?;
         assert_eq!(closure.dependency_certificates().len(), 3);
+        Ok(())
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        not(all(target_arch = "x86_64", target_env = "gnu"))
+    ))]
+    #[test]
+    fn video_codec_dependency_closure_rejects_unsupported_linux_target()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_directory, primary, contract, paths) = video_codec_dependency_closure_fixture()?;
+        assert!(matches!(
+            certify_video_codec_dependency_closure(
+                primary,
+                contract,
+                paths,
+                &CancellationToken::default(),
+            ),
+            Err(VideoCodecDependencyClosureError::UnsupportedTarget)
+        ));
         Ok(())
     }
 

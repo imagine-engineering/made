@@ -38,8 +38,12 @@ use gpui::{
 use language::Buffer;
 use loaded_source_list::LoadedSourceList;
 use module_list::ModuleList;
+#[cfg(feature = "jvm-tools")]
+use project::task_store::{
+    JvmTaskTrigger, PreparedSavedJvmTask, SavedJvmTask, prepare_jvm_hook_tasks,
+};
 use project::{
-    DebugScenarioContext, Project, WorktreeId,
+    DebugScenarioContext, LocalJavaTestDebugTask, Project, RemoteJavaTestDebugTask, WorktreeId,
     debugger::session::{self, Session, SessionEvent, SessionStateEvent, ThreadId, ThreadStatus},
 };
 use rpc::proto::ViewId;
@@ -48,7 +52,7 @@ use settings::Settings;
 use stack_frame_list::StackFrameList;
 use task::{
     BuildTaskDefinition, DebugScenario, SharedTaskContext, Shell, ShellBuilder, SpawnInTerminal,
-    TaskContext, ZedDebugConfig, substitute_variables_in_str,
+    StructuredTaskHandle, TaskContext, ZedDebugConfig, substitute_variables_in_str,
 };
 use terminal_view::TerminalView;
 use ui::{
@@ -61,9 +65,115 @@ use workspace::{
     ActivePaneDecorator, DraggedTab, Item, ItemHandle, Member, Pane, PaneGroup, SplitDirection,
     Workspace, item::TabContentParams, move_item, pane::Event,
 };
+#[cfg(feature = "jvm-tools")]
+use workspace::{Toast, notifications::NotificationId, tasks::ScheduledTaskResult};
 
 static PROCESS_ID_PLACEHOLDER: LazyLock<String> =
     LazyLock::new(|| task::VariableName::PickProcessId.template_value());
+
+#[cfg(feature = "jvm-tools")]
+struct SelectedJavaDebugHooks {
+    store: WeakEntity<project::LspStore>,
+    worktree_id: WorktreeId,
+    project_id: EntityId,
+    after: Vec<(SavedJvmTask, PreparedSavedJvmTask)>,
+    active_hook: Option<StructuredTaskHandle>,
+    terminal: Option<Entity<terminal::Terminal>>,
+}
+
+enum SelectedJavaTestBuild {
+    Local {
+        worktree_id: WorktreeId,
+        node_id: String,
+        generation: u64,
+        port: u16,
+        plan: LocalJavaTestDebugTask,
+    },
+    Remote(RemoteJavaTestDebugTask),
+}
+
+async fn wait_for_java_test_debugger(
+    terminal: &Entity<terminal::Terminal>,
+    port: u16,
+    use_terminal_output: bool,
+    remote: Option<(&Entity<Project>, &RemoteJavaTestDebugTask)>,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    let ready = format!("Listening for transport dt_socket at address: {port}");
+    let deadline = cx.background_executor().timer(Duration::from_secs(60));
+    let wait = async {
+        loop {
+            let completed = terminal.read_with(cx, |terminal, cx| {
+                let task = terminal
+                    .task()
+                    .context("The selected Java test Debug terminal no longer has a Task")?;
+                if task.structured_task.as_ref().is_some_and(|handle| {
+                    matches!(handle.state(), task::StructuredTaskState::Cancelled { .. })
+                }) {
+                    bail!("The selected Java test Task was cancelled before the JVM suspended.");
+                }
+                Ok::<_, anyhow::Error>(
+                    (task.status != terminal::TaskStatus::Running)
+                        .then(|| terminal.wait_for_completed_task(cx)),
+                )
+            })?;
+            if let Some(completion) = completed {
+                match completion.await {
+                    Some(status) if status.success() => bail!(
+                        "The selected Java test Task finished successfully before the JVM suspended. Check the Debug terminal for the build output."
+                    ),
+                    Some(status) => bail!(
+                        "The selected Java test Task failed before the JVM suspended ({status}). Check the Debug terminal for the build output."
+                    ),
+                    None => bail!(
+                        "The selected Java test Task stopped before the JVM suspended. Check the Debug terminal for the build output."
+                    ),
+                }
+            }
+            let announced = !use_terminal_output
+                || terminal.read_with(cx, |terminal, _| {
+                    terminal
+                        .last_n_non_empty_lines(32)
+                        .iter()
+                        .any(|line| line.trim() == ready)
+                });
+            let is_ready = if !announced {
+                false
+            } else if let Some((project, plan)) = remote {
+                project
+                    .update(cx, |project, cx| {
+                        project.check_remote_java_test_debug_task(plan, true, cx)
+                    })
+                    .await?
+            } else if use_terminal_output {
+                true
+            } else {
+                // Surefire can buffer the fork's stdout while it is suspended.
+                match std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)) {
+                    Ok(_) => false,
+                    Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => true,
+                    Err(error) => {
+                        return Err(error)
+                            .context("Could not check the selected Maven test Debug port");
+                    }
+                }
+            };
+            if is_ready {
+                return Ok(());
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(100))
+                .await;
+        }
+    };
+    futures::pin_mut!(wait);
+    match futures::future::select(wait, deadline).await {
+        futures::future::Either::Left((result, _)) => result,
+        futures::future::Either::Right(_) => {
+            bail!("The selected Java test did not open its Debug port within 60 seconds")
+        }
+    }
+}
 
 pub struct RunningState {
     session: Entity<Session>,
@@ -78,6 +188,9 @@ pub struct RunningState {
     stack_frame_list: Entity<stack_frame_list::StackFrameList>,
     loaded_sources_list: Entity<LoadedSourceList>,
     pub debug_terminal: Entity<DebugTerminal>,
+    selected_java_test_task: Option<StructuredTaskHandle>,
+    #[cfg(feature = "jvm-tools")]
+    selected_java_debug_hooks: Option<SelectedJavaDebugHooks>,
     module_list: Entity<module_list::ModuleList>,
     console: Entity<Console>,
     breakpoint_list: Entity<BreakpointList>,
@@ -875,7 +988,12 @@ impl RunningState {
         );
 
         let _subscriptions = vec![
+            #[cfg(feature = "jvm-tools")]
+            cx.on_release(|this, cx| this.cancel_selected_java_debug_hooks(cx)),
             cx.on_app_quit(move |this, cx| {
+                #[cfg(feature = "jvm-tools")]
+                this.cancel_selected_java_debug_hooks(cx);
+                this.stop_selected_java_test(cx);
                 let shutdown = this
                     .session
                     .update(cx, |session, cx| session.on_app_quit(cx));
@@ -934,6 +1052,14 @@ impl RunningState {
                         .handle_run_in_terminal(request, sender.clone(), window, cx)
                         .detach_and_log_err(cx),
 
+                    SessionEvent::DebuggeeTerminated { natural: _natural } => {
+                        this.selected_java_test_task = None;
+                        #[cfg(feature = "jvm-tools")]
+                        if *_natural {
+                            this.finish_selected_java_debug_hooks(window, cx);
+                        }
+                    }
+
                     _ => {}
                 }
                 cx.notify()
@@ -944,8 +1070,14 @@ impl RunningState {
             cx.subscribe(
                 &session,
                 |this, session, event: &SessionStateEvent, cx| match event {
-                    SessionStateEvent::Shutdown if session.read(cx).is_building() => {
-                        this.shutdown(cx);
+                    SessionStateEvent::Shutdown => {
+                        #[cfg(feature = "jvm-tools")]
+                        this.cancel_selected_java_debug_hooks(cx);
+                        if session.read(cx).is_building() {
+                            this.shutdown(cx);
+                        } else {
+                            this.stop_selected_java_test(cx);
+                        }
                     }
                     _ => {}
                 },
@@ -1014,6 +1146,9 @@ impl RunningState {
             loaded_sources_list: loaded_source_list,
             pane_close_subscriptions,
             debug_terminal,
+            selected_java_test_task: None,
+            #[cfg(feature = "jvm-tools")]
+            selected_java_debug_hooks: None,
             dock_axis,
             _schedule_serialize: None,
             scenario: None,
@@ -1049,7 +1184,191 @@ impl RunningState {
     }
 
     pub(crate) fn ensure_experimental_access(&self, cx: &App) -> Result<()> {
+        #[cfg(feature = "jvm-tools")]
+        if let Some(hooks) = &self.selected_java_debug_hooks {
+            anyhow::ensure!(
+                !self.session.read(cx).is_terminated()
+                    && hooks.store.read_with(cx, |store, _| {
+                        store.jvm_trigger_provider_is_current(
+                            hooks.worktree_id,
+                            JvmTaskTrigger::BeforeDebug,
+                        )
+                    })?,
+                "The Java provider changed or Debug stopped during its saved Task sequence"
+            );
+        }
         self.session.read(cx).ensure_experimental_access(cx)
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    async fn run_before_selected_java_debug(
+        running: &WeakEntity<Self>,
+        project: &Entity<Project>,
+        worktree_id: WorktreeId,
+        cx: &mut gpui::AsyncWindowContext,
+    ) -> Result<bool> {
+        let activation = JvmTaskTrigger::BeforeDebug;
+        let (before, has_hooks) = running.update(cx, |running, cx| {
+            anyhow::ensure!(
+                !running.session.read(cx).is_terminated(),
+                "The selected Java Debug session stopped"
+            );
+            let project_id = project.entity_id();
+            let project = project.read(cx);
+            let store = project.lsp_store();
+            anyhow::ensure!(
+                !store.read(cx).jvm_trigger_is_armed(worktree_id, activation),
+                "A selected Java Debug Task sequence is already active for this project"
+            );
+            let before = prepare_jvm_hook_tasks(project, worktree_id, activation, cx)?;
+            let after =
+                prepare_jvm_hook_tasks(project, worktree_id, JvmTaskTrigger::AfterDebug, cx)?;
+            if !before.is_empty() || !after.is_empty() {
+                store.update(cx, |store, cx| {
+                    store.arm_jvm_trigger(worktree_id, activation, cx)
+                })?;
+                running.selected_java_debug_hooks = Some(SelectedJavaDebugHooks {
+                    store: store.downgrade(),
+                    worktree_id,
+                    project_id,
+                    after,
+                    active_hook: None,
+                    terminal: None,
+                });
+            }
+            anyhow::Ok((before, running.selected_java_debug_hooks.is_some()))
+        })??;
+        for (target, prepared) in before {
+            let label = target.label.clone();
+            let handle = StructuredTaskHandle::new(prepared.task.id.clone());
+            let outcome = running
+                .update_in(cx, |running, window, cx| {
+                    running.ensure_experimental_access(cx)?;
+                    let hooks = running
+                        .selected_java_debug_hooks
+                        .as_mut()
+                        .context("The selected Java Debug sequence stopped")?;
+                    hooks.active_hook = Some(handle.clone());
+                    running.workspace.update(cx, |workspace, cx| {
+                        workspace.show_toast(
+                            Toast::new(
+                                NotificationId::composite::<JvmTaskTrigger>(usize::from(
+                                    worktree_id,
+                                )),
+                                format!("Running before-debug Task '{label}'"),
+                            ),
+                            cx,
+                        );
+                        workspace.schedule_saved_jvm_task(
+                            hooks.project_id,
+                            (target, prepared),
+                            Some(activation),
+                            true,
+                            Some(handle),
+                            None,
+                            window,
+                            cx,
+                        )
+                    })
+                })??
+                .await?;
+            running.update(cx, |running, _| {
+                if let Some(hooks) = &mut running.selected_java_debug_hooks {
+                    hooks.active_hook = None;
+                }
+            })?;
+            anyhow::ensure!(
+                outcome == ScheduledTaskResult::Success,
+                "before-debug Task '{label}' {}. The selected Java Debug session was skipped.",
+                match outcome {
+                    ScheduledTaskResult::Cancelled => "was cancelled",
+                    ScheduledTaskResult::Failure => "failed",
+                    _ => "could not start",
+                }
+            );
+        }
+        Ok(has_hooks)
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    fn cancel_selected_java_debug_hooks(&mut self, cx: &mut App) {
+        if let Some(hooks) = self.selected_java_debug_hooks.take() {
+            if let Some(handle) = hooks.active_hook {
+                handle.cancel(cx);
+            }
+            hooks
+                .store
+                .update(cx, |store, _| {
+                    store.cancel_jvm_trigger(hooks.worktree_id, JvmTaskTrigger::BeforeDebug);
+                })
+                .log_err();
+        }
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    fn finish_selected_java_debug_hooks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(hooks) = self.selected_java_debug_hooks.take() else {
+            return;
+        };
+        let workspace = self.workspace.clone();
+        window
+            .spawn(cx, async move |cx| {
+                let activation = JvmTaskTrigger::BeforeDebug;
+                let result = async {
+                    let terminal = hooks
+                        .terminal
+                        .context("The selected Java Debug Task is unavailable")?;
+                    // The Debug panel may remove the session before the build wrapper exits.
+                    let exit = terminal
+                        .read_with(cx, |terminal, cx| terminal.wait_for_completed_task(cx))
+                        .await
+                        .context("The selected Java Debug Task did not report its exit status")?;
+                    drop(terminal);
+                    anyhow::ensure!(
+                        exit.success(),
+                        "The selected Java Debug Task failed. After-debug Tasks were skipped."
+                    );
+                    Workspace::run_saved_jvm_hook_tasks(
+                        &workspace,
+                        hooks.after,
+                        hooks.project_id,
+                        activation,
+                        JvmTaskTrigger::AfterDebug,
+                        cx,
+                    )
+                    .await?;
+                    hooks.store.update(cx, |store, cx| {
+                    anyhow::ensure!(
+                        store.complete_jvm_trigger(hooks.worktree_id, activation, cx),
+                        "The Java provider or project trust changed during the Debug Task sequence"
+                    );
+                    Ok(())
+                })?
+                }
+                .await;
+                if let Err(error) = result {
+                    hooks
+                        .store
+                        .update(cx, |store, _| {
+                            store.cancel_jvm_trigger(hooks.worktree_id, activation);
+                        })
+                        .log_err();
+                    workspace
+                        .update(cx, |workspace, cx| {
+                            workspace.show_toast(
+                                Toast::new(
+                                    NotificationId::composite::<JvmTaskTrigger>(usize::from(
+                                        hooks.worktree_id,
+                                    )),
+                                    error.to_string(),
+                                ),
+                                cx,
+                            );
+                        })
+                        .log_err();
+                }
+            })
+            .detach();
     }
 
     pub(crate) fn resolve_scenario(
@@ -1129,11 +1448,16 @@ impl RunningState {
                 Self::substitute_process_id_in_config(&mut config, process_id);
             }
 
-            let request_type = match dap_registry
-                .adapter(&adapter)
-                .with_context(|| format!("{adapter}: is not a valid adapter name")) {
+            let remote_selected_test = matches!(build, Some(BuildTaskDefinition::SelectedJavaTest { .. }))
+                && project.read_with(cx, |project, _| project.is_remote());
+            let request_type = if remote_selected_test {
+                Ok(dap::StartDebuggingRequestArgumentsRequest::Attach)
+            } else {
+                match dap_registry.adapter(&adapter)
+                    .with_context(|| format!("{adapter}: is not a valid adapter name")) {
                     Ok(adapter) => adapter.request_kind(&config).await,
-                    Err(e) => Err(e)
+                    Err(error) => Err(error),
+                }
                 };
 
 
@@ -1141,11 +1465,52 @@ impl RunningState {
             let config_is_valid = request_type.is_ok();
             let mut extra_config = Value::Null;
             let build_output = if let Some(build) = build {
+                let mut selected_java_test = None;
                 let (task_template, locator_name) = match build {
                     BuildTaskDefinition::Template {
                         task_template,
                         locator_name,
                     } => (task_template, locator_name),
+                    BuildTaskDefinition::SelectedJavaTest { node_id, discovery_generation } => {
+                        let worktree_id = worktree_id.context("Select a Java test worktree")?;
+                        anyhow::ensure!(
+                            config_is_valid && adapter.as_ref() == "Java"
+                                && config["request"] == "attach"
+                                && config["hostName"] == "127.0.0.1",
+                            "The selected Java test Debug endpoint changed; reselect it in Tests"
+                        );
+                        let (port, source_root, template, build) = if remote_selected_test {
+                            let plan = project.update(cx, |project, cx| {
+                                project.prepare_remote_java_test_debug_task(worktree_id, node_id, discovery_generation, cx)
+                            }).await?;
+                            (plan.port, plan.source_root.clone(), plan.template.clone(), SelectedJavaTestBuild::Remote(plan))
+                        } else {
+                            let mut plan = project.update(cx, |project, cx| {
+                                project.selected_java_test_debug_task(worktree_id, &node_id, discovery_generation, None, cx)
+                            })?;
+                            let port = match plan.fixed_port {
+                                Some(port) => port,
+                                None => {
+                                    let port = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                                        .context("Could not allocate a local Maven Debug port")?
+                                        .local_addr()?.port();
+                                    plan = project.update(cx, |project, cx| {
+                                        project.selected_java_test_debug_task(worktree_id, &node_id, discovery_generation, Some(port), cx)
+                                    })?;
+                                    port
+                                }
+                            };
+                            (port, plan.source_root.clone(), plan.template.clone(), SelectedJavaTestBuild::Local {
+                                worktree_id, node_id, generation: discovery_generation, port, plan,
+                            })
+                        };
+                        config["port"] = port.into();
+                        config["sourcePaths"] = serde_json::json!([
+                            source_root.to_str().context("The Java test source path is not Unicode")?
+                        ]);
+                        selected_java_test = Some(build);
+                        (template, None)
+                    }
                     BuildTaskDefinition::ByName(ref label) => {
                         let task = task_store.update(cx, |this, cx| {
                             this.task_inventory().map(|inventory| {
@@ -1171,7 +1536,14 @@ impl RunningState {
                         session.ensure_experimental_access(cx)
                     })
                 })??;
-                let Some(mut task) = task_template.resolve_task("debug-build-task", &task_context) else {
+                let task = if remote_selected_test {
+                    let mut template = task_template;
+                    template.label = template.label.replace('$', "$$");
+                    template.resolve_task_with_literal_arguments("debug-build-task", &task_context)
+                } else {
+                    task_template.resolve_task("debug-build-task", &task_context)
+                };
+                let Some(mut task) = task else {
                     anyhow::bail!("Could not resolve task variables within a debug scenario");
                 };
 
@@ -1218,23 +1590,72 @@ impl RunningState {
                 let (command, args) =
                     builder.build(task.resolved.command.clone(), &task.resolved.args);
 
-                let task_with_shell = SpawnInTerminal {
+                let task_with_shell = if remote_selected_test {
+                    task.resolved.clone()
+                } else { SpawnInTerminal {
                     command_label,
                     command: Some(command),
                     args,
                     ..task.resolved.clone()
-                };
+                }};
 
                 Workspace::save_for_task(&weak_workspace, task_with_shell.save, cx).await;
                 this.read_with(cx, |this, cx| this.ensure_experimental_access(cx))??;
+                if let Some(SelectedJavaTestBuild::Local { worktree_id, node_id, generation, port, plan }) = &selected_java_test {
+                    let current = project.update(cx, |project, cx| {
+                        project.selected_java_test_debug_task(*worktree_id, node_id, *generation, Some(*port), cx)
+                    })?;
+                    anyhow::ensure!(
+                        current == *plan,
+                        "The selected Java test changed before Debug could start; refresh Tests"
+                    );
+                    std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, *port))
+                        .with_context(|| format!("Java test Debug port {port} is unavailable"))?;
+                    #[cfg(feature = "jvm-tools")]
+                    if Self::run_before_selected_java_debug(&this, &project, *worktree_id, cx).await? {
+                        this.read_with(cx, |this, cx| this.ensure_experimental_access(cx))??;
+                        let current = project.update(cx, |project, cx| {
+                            project.selected_java_test_debug_task(*worktree_id, node_id, *generation, Some(*port), cx)
+                        })?;
+                        anyhow::ensure!(current == *plan, "The selected Java test changed before Debug could start; refresh Tests");
+                    }
+                } else if remote_selected_test {
+                    #[cfg(feature = "jvm-tools")]
+                    Self::run_before_selected_java_debug(
+                        &this,
+                        &project,
+                        worktree_id.context("Select a Java test worktree")?,
+                        cx,
+                    )
+                    .await?;
+                }
 
-                let terminal = project
-                    .update(cx, |project, cx| {
-                        project.create_terminal_task(
-                            task_with_shell.clone(),
-                            cx,
-                        )
-                    }).await?;
+                let creation = if selected_java_test.is_some() {
+                    let preflight = if let Some(SelectedJavaTestBuild::Remote(plan)) = &selected_java_test {
+                        let project = project.downgrade();
+                        let plan = plan.clone();
+                        let check: project::terminals::TaskTerminalCheck = Box::new(move |cx| {
+                            cx.spawn(async move |cx| {
+                                let verification = project.update(cx, |project, cx| {
+                                    project.check_remote_java_test_debug_task(&plan, false, cx)
+                                })?;
+                                anyhow::ensure!(!verification.await?, "The Java test Debug port opened before the Task started");
+                                Ok(())
+                            })
+                        });
+                        Some(check)
+                    } else {
+                        None
+                    };
+                    this.update(cx, |this, cx| {
+                        this.create_selected_java_test_terminal(&project, task_with_shell, preflight, cx)
+                    })?
+                } else {
+                    project.update(cx, |project, cx| {
+                        project.create_terminal_task(task_with_shell, cx)
+                    })
+                };
+                let terminal = creation.await?;
 
                 let terminal_view = cx.new_window_entity(|window, cx| {
                     TerminalView::new(
@@ -1247,6 +1668,12 @@ impl RunningState {
                     )
                 })?;
 
+                #[cfg(feature = "jvm-tools")]
+                this.update(cx, |this, _| {
+                    if let Some(hooks) = &mut this.selected_java_debug_hooks {
+                        hooks.terminal = Some(terminal.clone());
+                    }
+                })?;
                 this.update_in(cx, |this, window, cx| {
                     this.ensure_pane_item(DebuggerPaneItem::Terminal, window, cx);
                     this.debug_terminal.update(cx, |debug_terminal, cx| {
@@ -1255,15 +1682,26 @@ impl RunningState {
                     });
                 })?;
 
-                let exit_status = terminal
-                    .read_with(cx, |terminal, cx| terminal.wait_for_completed_task(cx))
-                    .await
-                    .context("Failed to wait for completed task")?;
-
-                this.read_with(cx, |this, cx| this.ensure_experimental_access(cx))??;
-                if !exit_status.success() {
-                    anyhow::bail!("Build failed");
+                if let Some(SelectedJavaTestBuild::Local { worktree_id, node_id, generation, port, plan }) = selected_java_test {
+                    // The selected JVM is suspended until DAP attaches. Waiting for Task exit would deadlock.
+                    wait_for_java_test_debugger(&terminal, port, plan.fixed_port.is_some(), None, cx).await?;
+                    let current = project.update(cx, |project, cx| {
+                        project.selected_java_test_debug_task(worktree_id, &node_id, generation, Some(port), cx)
+                    })?;
+                    anyhow::ensure!(
+                        current == plan,
+                        "The selected Java test changed while waiting for Debug; refresh Tests"
+                    );
+                } else if let Some(SelectedJavaTestBuild::Remote(plan)) = selected_java_test {
+                    wait_for_java_test_debugger(&terminal, plan.port, plan.announces_port, Some((&project, &plan)), cx).await?;
+                } else {
+                    let exit_status = terminal
+                        .read_with(cx, |terminal, cx| terminal.wait_for_completed_task(cx))
+                        .await
+                        .context("Failed to wait for completed task")?;
+                    anyhow::ensure!(exit_status.success(), "Build failed");
                 }
+                this.read_with(cx, |this, cx| this.ensure_experimental_access(cx))??;
                 Some((task.resolved.clone(), locator_name, extra_config))
             } else {
                 None
@@ -1954,6 +2392,10 @@ impl RunningState {
     }
 
     pub(crate) fn shutdown(&mut self, cx: &mut Context<Self>) {
+        #[cfg(feature = "jvm-tools")]
+        self.cancel_selected_java_debug_hooks(cx);
+        let owns_selected_java_test = self.selected_java_test_task.is_some();
+        self.stop_selected_java_test(cx);
         self.workspace
             .update(cx, |workspace, cx| {
                 workspace
@@ -1971,7 +2413,7 @@ impl RunningState {
             matches!(session.state, session::SessionState::Booting(_))
         });
 
-        if is_building {
+        if is_building && !owns_selected_java_test {
             self.debug_terminal.update(cx, |terminal, cx| {
                 if let Some(view) = terminal.terminal.as_ref() {
                     view.update(cx, |view, cx| {
@@ -1981,6 +2423,56 @@ impl RunningState {
                 }
             })
         }
+    }
+
+    fn stop_selected_java_test(&mut self, cx: &mut Context<Self>) {
+        if let Some(task) = self.selected_java_test_task.take() {
+            task.cancel(cx);
+        }
+    }
+
+    fn create_selected_java_test_terminal(
+        &mut self,
+        project: &Entity<Project>,
+        spawn_task: SpawnInTerminal,
+        preflight: Option<project::terminals::TaskTerminalCheck>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Entity<terminal::Terminal>>> {
+        if self.session.read(cx).is_terminated() {
+            return Task::ready(Err(anyhow!("The selected Java test Debug session stopped")));
+        }
+        #[cfg(feature = "jvm-tools")]
+        let preflight = if self.selected_java_debug_hooks.is_some() && preflight.is_none() {
+            let state = cx.weak_entity();
+            let check: project::terminals::TaskTerminalCheck = Box::new(move |cx| {
+                Task::ready(
+                    state
+                        .read_with(cx, |state, cx| {
+                            anyhow::ensure!(
+                                state.selected_java_debug_hooks.is_some(),
+                                "The selected Java Debug sequence stopped"
+                            );
+                            state.ensure_experimental_access(cx)
+                        })
+                        .and_then(|result| result),
+                )
+            });
+            Some(check)
+        } else {
+            preflight
+        };
+        let task = StructuredTaskHandle::new(spawn_task.id.clone());
+        self.selected_java_test_task = Some(task.clone());
+        project.update(cx, |project, cx| {
+            project.create_terminal_task_with_preflight(
+                spawn_task,
+                Some(task),
+                None,
+                None,
+                preflight,
+                cx,
+            )
+        })
     }
 
     pub fn stop_thread(&self, cx: &mut Context<Self>) {
@@ -2005,7 +2497,9 @@ impl RunningState {
         });
     }
 
-    pub fn detach_client(&self, cx: &mut Context<Self>) {
+    pub fn detach_client(&mut self, cx: &mut Context<Self>) {
+        #[cfg(feature = "jvm-tools")]
+        self.cancel_selected_java_debug_hooks(cx);
         self.session().update(cx, |state, cx| {
             state.disconnect_client(cx);
         });
@@ -2143,6 +2637,574 @@ mod tests {
     use project::{FakeFs, Project};
     use serde_json::json;
     use util::path;
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn java_test_debug_readiness_precedes_task_exit(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (_, cx) = cx.add_window_view(|_, _| gpui::EmptyView);
+        for (script, error_message) in [
+            (
+                "printf '%s\\n' 'Listening for transport dt_socket at address: 50051' 'Fixture test build failed'; exit 3",
+                Some("failed before the JVM suspended (exit status: 3)"),
+            ),
+            (
+                "printf '%s\\n' 'Fixture test completed without suspending'; exit 0",
+                Some("finished successfully before the JVM suspended"),
+            ),
+            (
+                "printf '%s\\n' 'Listening for transport dt_socket at address: 5005'; read answer",
+                None,
+            ),
+        ] {
+            let spawn_task = SpawnInTerminal {
+                command: Some("/bin/sh".into()),
+                args: vec!["-c".into(), script.into()],
+                ..Default::default()
+            };
+            let handle = error_message
+                .is_none()
+                .then(|| StructuredTaskHandle::new(spawn_task.id.clone()));
+            let terminal = project
+                .update(cx, |project, cx| {
+                    project.create_terminal_task_with_structured_handle(
+                        spawn_task,
+                        handle.clone(),
+                        cx,
+                    )
+                })
+                .await
+                .expect("test Debug terminal");
+            let mut window = cx.update(|window, cx| window.to_async(cx));
+            let result =
+                wait_for_java_test_debugger(&terminal, 5005, true, None, &mut window).await;
+            if let Some(expected) = error_message {
+                let error = result.expect_err("only a suspended JVM authorizes attachment");
+                let error = error.to_string();
+                assert!(error.contains(expected), "{error}");
+                assert!(error.contains("Check the Debug terminal"), "{error}");
+                terminal.read_with(cx, |terminal, _| {
+                    assert!(terminal.get_content().contains("Fixture test"));
+                });
+            } else {
+                result.expect("attached while the Task was still waiting");
+                terminal.read_with(cx, |terminal, _| {
+                    assert!(
+                        terminal
+                            .task()
+                            .is_some_and(|task| task.status == terminal::TaskStatus::Running)
+                    );
+                });
+                assert!(cx.update(|_, cx| handle.expect("selected test Task handle").cancel(cx)));
+                let error = wait_for_java_test_debugger(&terminal, 5005, true, None, &mut window)
+                    .await
+                    .expect_err("the cancelled Task cannot authorize attachment");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("was cancelled before the JVM suspended")
+                );
+            }
+            assert!(
+                terminal
+                    .read_with(cx, |terminal, cx| terminal.wait_for_completed_task(cx))
+                    .await
+                    .is_some()
+            );
+        }
+    }
+
+    #[cfg(all(unix, feature = "jvm-workflow-tests"))]
+    #[gpui::test]
+    #[expect(clippy::result_large_err)]
+    async fn selected_java_debug_hooks_wait_for_natural_termination_and_task_success(
+        cx: &mut TestAppContext,
+    ) {
+        use dap::{
+            StartDebuggingRequestArguments, StartDebuggingRequestArgumentsRequest,
+            adapters::DebugAdapterBinary,
+        };
+        use futures::StreamExt as _;
+        use language::{FakeLspAdapter, Language, LanguageConfig, LanguageMatcher};
+        use project::trusted_worktrees::{self, DbTrustedPaths, PathTrust, TrustedWorktrees};
+        use util::rel_path::RelPath;
+
+        cx.executor().allow_parking();
+        init_test(cx);
+        cx.update(|cx| trusted_worktrees::init(DbTrustedPaths::default(), cx));
+        let root = tempfile::tempdir().expect("disposable selected Debug worktree");
+        let root_path = root.path().canonicalize().expect("canonical project root");
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            &root_path,
+            json!({"pom.xml": "<project/>", "Main.java": "class Main {}"}),
+        )
+        .await;
+        let project = Project::test_with_worktree_trust(fs, [root_path.as_path()], cx).await;
+        let window = init_test_workspace(&project, cx).await;
+        let (dap, lsp, worktrees, worktree, languages, inventory) =
+            project.read_with(cx, |project, cx| {
+                (
+                    project.dap_store(),
+                    project.lsp_store(),
+                    project.worktree_store(),
+                    project.visible_worktrees(cx).next().expect("Java worktree"),
+                    project.languages().clone(),
+                    project
+                        .task_store()
+                        .read(cx)
+                        .task_inventory()
+                        .cloned()
+                        .expect("Task inventory"),
+                )
+            });
+        let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
+        let trust = cx.read(|cx| TrustedWorktrees::try_get_global(cx).expect("Trust owner"));
+        trust.update(cx, |trust, cx| {
+            trust.trust(
+                &worktrees,
+                collections::HashSet::from_iter([PathTrust::Worktree(worktree_id)]),
+                cx,
+            )
+        });
+        languages.add(Arc::new(Language::new(
+            LanguageConfig {
+                name: "Java".into(),
+                matcher: LanguageMatcher {
+                    path_suffixes: vec!["java".into()],
+                    ..Default::default()
+                }
+                .into(),
+                ..Default::default()
+            },
+            None,
+        )));
+        let mut servers = languages.register_fake_lsp(
+            "Java",
+            FakeLspAdapter {
+                name: "jdtls",
+                ..Default::default()
+            },
+        );
+        let (_buffer, _open) = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer_with_lsp(root_path.join("Main.java"), cx)
+            })
+            .await
+            .expect("Java source");
+        let _server = servers.next().await.expect("live Java provider");
+        cx.run_until_parked();
+        let save_tasks = |contents: &str, cx: &mut TestAppContext| {
+            inventory.update(cx, |inventory, _| {
+                inventory
+                    .update_file_based_tasks(
+                        project::task_store::TaskSettingsLocation::Worktree(
+                            settings::SettingsLocation {
+                                worktree_id,
+                                path: RelPath::from_unix_str(".zed").expect("Task settings folder"),
+                            },
+                        ),
+                        Some(contents),
+                    )
+                    .expect("saved Task definitions");
+            });
+        };
+        let _dap = project::debugger::test::intercept_debug_sessions(cx, |client| {
+            client.on_request::<dap::requests::Attach, _>(|_, _| Ok(()));
+        });
+        let create_session = |cx: &mut TestAppContext| {
+            let session = dap.update(cx, |dap, cx| {
+                dap.new_session(
+                    Some("Selected Java test".into()),
+                    "Java".into(),
+                    SharedTaskContext::default(),
+                    None,
+                    Default::default(),
+                    cx,
+                )
+            });
+            let running = window
+                .update(cx, |multi, window, cx| {
+                    let workspace = multi.workspace().downgrade();
+                    cx.new(|cx| {
+                        RunningState::new(
+                            session.clone(),
+                            project.clone(),
+                            workspace,
+                            None,
+                            None,
+                            Axis::Horizontal,
+                            window,
+                            cx,
+                        )
+                    })
+                })
+                .expect("Debug window");
+            (session, running)
+        };
+        let armed = |cx: &mut TestAppContext| {
+            lsp.read_with(cx, |lsp, _| {
+                lsp.jvm_trigger_is_armed(worktree_id, JvmTaskTrigger::BeforeDebug)
+            })
+        };
+
+        for (attempt, exit_code, natural) in [(0, 0, true), (1, 7, true), (2, 0, false)] {
+            let before_marker = format!("before-{attempt}");
+            let after_marker = format!("after-{attempt}");
+            let release_marker = format!("release-{attempt}");
+            save_tasks(&json!([
+                {"label":"prepare-test","command":"/usr/bin/touch","args":[before_marker],"tags":["before-debug"]},
+                {"label":"finish-test","command":"/usr/bin/touch","args":[after_marker],"tags":["after-debug"]},
+                {"label":"unrelated","command":"/usr/bin/touch","args":["unrelated"],"tags":["after-run"]}
+            ]).to_string(), cx);
+            let (session, running) = create_session(cx);
+            let mut async_window = window
+                .update(cx, |_, window, cx| window.to_async(cx))
+                .expect("async Debug window");
+            assert!(
+                RunningState::run_before_selected_java_debug(
+                    &running.downgrade(),
+                    &project,
+                    worktree_id,
+                    &mut async_window
+                )
+                .await
+                .expect("before-debug Tasks")
+            );
+            assert!(root_path.join(&before_marker).is_file());
+            assert!(armed(cx));
+            let terminal = running.update(cx, |running, cx| {
+                running.create_selected_java_test_terminal(
+                    &project,
+                    SpawnInTerminal {
+                        cwd: Some(root_path.clone()),
+                        command: Some("/bin/sh".into()),
+                        args: vec!["-c".into(), format!("while [ ! -f {release_marker} ]; do sleep 0.02; done; exit {exit_code}")],
+                        ..Default::default()
+                    },
+                    None,
+                    cx
+                )
+            }).await.expect("selected Java wrapper terminal");
+            running.update(cx, |running, _| {
+                running
+                    .selected_java_debug_hooks
+                    .as_mut()
+                    .expect("owned Debug hooks")
+                    .terminal = Some(terminal.clone());
+            });
+            session
+                .update(cx, |session, cx| {
+                    session.boot(
+                        DebugAdapterBinary {
+                            command: Some("command".into()),
+                            arguments: Vec::new(),
+                            envs: Default::default(),
+                            cwd: None,
+                            connection: None,
+                            request_args: StartDebuggingRequestArguments {
+                                request: StartDebuggingRequestArgumentsRequest::Attach,
+                                configuration: json!({"request":"attach"}),
+                            },
+                        },
+                        worktree.clone(),
+                        dap.downgrade(),
+                        cx,
+                    )
+                })
+                .await
+                .expect("Mock Java adapter attached");
+            let client = session
+                .read_with(cx, |session, _| session.adapter_client())
+                .expect("attached client");
+            if natural {
+                client
+                    .fake_event(dap::messages::Events::Terminated(None))
+                    .await;
+            } else {
+                running.update(cx, |running, cx| running.shutdown(cx));
+            }
+            cx.run_until_parked();
+            assert!(
+                !root_path.join(&after_marker).exists(),
+                "the after Task must wait for wrapper exit"
+            );
+            std::fs::write(root_path.join(&release_marker), "")
+                .expect("release selected wrapper fixture");
+            terminal
+                .read_with(cx, |terminal, cx| terminal.wait_for_completed_task(cx))
+                .await;
+            let deadline = std::time::Instant::now() + Duration::from_secs(8);
+            while armed(cx) && std::time::Instant::now() < deadline {
+                cx.background_executor
+                    .timer(Duration::from_millis(10))
+                    .await;
+                cx.run_until_parked();
+            }
+            assert!(
+                !armed(cx),
+                "Debug must release the activation after completion or Stop"
+            );
+            assert_eq!(
+                root_path.join(&after_marker).is_file(),
+                natural && exit_code == 0
+            );
+            assert!(!root_path.join("unrelated").exists());
+        }
+
+        use std::os::unix::fs::PermissionsExt as _;
+        let blocked_setup = root_path.join("block-debug-setup");
+        std::fs::write(
+            &blocked_setup,
+            "#!/bin/sh\n/usr/bin/touch before-blocking\nread resume\n",
+        )
+        .expect("write the disposable blocking setup Task");
+        std::fs::set_permissions(&blocked_setup, std::fs::Permissions::from_mode(0o755))
+            .expect("make the fixture Task executable");
+        save_tasks(
+            r#"[
+                {"label":"blocked-setup","command":"./block-debug-setup","tags":["before-debug"]},
+                {"label":"finish-test","command":"/usr/bin/touch","args":["after-stop"],"tags":["after-debug"]}
+            ]"#,
+            cx,
+        );
+        let (_session, running) = create_session(cx);
+        let pending = window
+            .update(cx, |_, window, cx| {
+                let running = running.downgrade();
+                let project = project.clone();
+                window.spawn(cx, async move |cx| {
+                    RunningState::run_before_selected_java_debug(
+                        &running,
+                        &project,
+                        worktree_id,
+                        cx,
+                    )
+                    .await
+                })
+            })
+            .expect("start the blocking setup Task");
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        while !root_path.join("before-blocking").exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the setup Task never started"
+            );
+            cx.background_executor
+                .timer(Duration::from_millis(10))
+                .await;
+            cx.run_until_parked();
+        }
+        let handle = running.read_with(cx, |running, _| {
+            running
+                .selected_java_debug_hooks
+                .as_ref()
+                .and_then(|hooks| hooks.active_hook.clone())
+                .expect("the Debug session owns its active setup Task")
+        });
+        running.update(cx, |running, cx| running.shutdown(cx));
+        let completion = futures::future::select(
+            pending,
+            cx.background_executor.timer(Duration::from_secs(8)),
+        )
+        .await;
+        assert!(
+            matches!(completion, futures::future::Either::Left((Err(_), _))),
+            "Stop must cancel the pending Debug"
+        );
+        assert!(matches!(
+            handle.state(),
+            task::StructuredTaskState::Cancelled { .. }
+        ));
+        assert!(!armed(cx));
+        assert!(!root_path.join("after-stop").exists());
+
+        save_tasks(
+            r#"[
+            {"label":"failed-setup","command":"/usr/bin/false","tags":["before-debug"]},
+            {"label":"finish-test","command":"/usr/bin/touch","args":["after-launch-failure"],"tags":["after-debug"]}
+        ]"#,
+            cx,
+        );
+        let (session, running) = create_session(cx);
+        let mut async_window = window
+            .update(cx, |_, window, cx| window.to_async(cx))
+            .expect("async Debug window");
+        let error = RunningState::run_before_selected_java_debug(
+            &running.downgrade(),
+            &project,
+            worktree_id,
+            &mut async_window,
+        )
+        .await
+        .expect_err("the failed setup must prevent launch");
+        assert!(
+            error
+                .to_string()
+                .contains("before-debug Task 'failed-setup' failed")
+        );
+        session.update(cx, |session, cx| session.shutdown(cx)).await;
+        cx.run_until_parked();
+        assert!(!armed(cx));
+        assert!(!root_path.join("after-launch-failure").exists());
+    }
+
+    #[cfg(all(unix, feature = "jvm-workflow-tests"))]
+    #[gpui::test]
+    #[expect(clippy::result_large_err)]
+    async fn restricting_java_debug_cancels_preparing_and_attached_tasks(cx: &mut TestAppContext) {
+        use dap::{
+            StartDebuggingRequestArguments, StartDebuggingRequestArgumentsRequest,
+            adapters::DebugAdapterBinary,
+        };
+        use futures::channel::oneshot;
+        use project::trusted_worktrees::{self, DbTrustedPaths, PathTrust, TrustedWorktrees};
+
+        cx.executor().allow_parking();
+        init_test(cx);
+        cx.update(|cx| trusted_worktrees::init(DbTrustedPaths::default(), cx));
+        let root = std::env::temp_dir();
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(&root, json!({"pom.xml": "<project/>"}))
+            .await;
+        let project = Project::test_with_worktree_trust(fs, [root.as_path()], cx).await;
+        let window = init_test_workspace(&project, cx).await;
+        let (store, worktrees, worktree, environment) = project.read_with(cx, |project, cx| {
+            (
+                project.dap_store(),
+                project.worktree_store(),
+                project.visible_worktrees(cx).next().expect("Java worktree"),
+                project.environment().clone(),
+            )
+        });
+        let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
+        let trust = cx.read(|cx| TrustedWorktrees::try_get_global(cx).expect("Trust owner"));
+        let paths = || collections::HashSet::from_iter([PathTrust::Worktree(worktree_id)]);
+        trust.update(cx, |trust, cx| trust.trust(&worktrees, paths(), cx));
+        let ordinary = start_debug_session(&window, cx, |_| {}).expect("Unrelated Debug session");
+        let _intercept = project::debugger::test::intercept_debug_sessions(cx, |client| {
+            client.on_request::<dap::requests::Attach, _>(|_, _| Ok(()));
+        });
+
+        for hold_preparation in [true, false] {
+            trust.update(cx, |trust, cx| trust.trust(&worktrees, paths(), cx));
+            let session = store.update(cx, |store, cx| {
+                store.new_session(
+                    Some("Selected Java test".into()),
+                    "Java".into(),
+                    SharedTaskContext::default(),
+                    None,
+                    Default::default(),
+                    cx,
+                )
+            });
+            let running = window
+                .update(cx, |multi, window, cx| {
+                    let workspace = multi.workspace().downgrade();
+                    cx.new(|cx| {
+                        RunningState::new(
+                            session.clone(),
+                            project.clone(),
+                            workspace,
+                            None,
+                            None,
+                            Axis::Horizontal,
+                            window,
+                            cx,
+                        )
+                    })
+                })
+                .expect("Debug window");
+            let held_environment = hold_preparation.then(|| {
+                let (entered, entered_receiver) = oneshot::channel();
+                let (resume, resume_receiver) = oneshot::channel();
+                environment.update(cx, |environment, _| {
+                    environment
+                        .delay_next_local_directory_environment_for_test(
+                            Arc::from(root.as_path()),
+                            entered,
+                            resume_receiver,
+                        )
+                        .expect("Hold terminal preparation");
+                });
+                (entered_receiver, resume)
+            });
+            let (creation, handle) = running.update(cx, |running, cx| {
+                let creation = running.create_selected_java_test_terminal(
+                    &project,
+                    SpawnInTerminal {
+                        cwd: Some(root.clone()),
+                        command: Some("/bin/sh".into()),
+                        args: vec!["-c".into(), "read answer".into()],
+                        ..Default::default()
+                    },
+                    None,
+                    cx,
+                );
+                let handle = running.selected_java_test_task.clone().expect("Owned Task");
+                (creation, handle)
+            });
+
+            if let Some((entered, resume)) = held_environment {
+                entered.await.expect("Terminal preparation entered");
+                trust.update(cx, |trust, cx| {
+                    trust.restrict(worktrees.downgrade(), paths(), cx)
+                });
+                cx.run_until_parked();
+                resume.send(None).expect("Resume terminal preparation");
+                assert!(
+                    creation.await.is_err(),
+                    "Restricted preparation spawned a terminal"
+                );
+            } else {
+                let terminal = creation.await.expect("Running selected test terminal");
+                session
+                    .update(cx, |session, cx| {
+                        session.boot(
+                            DebugAdapterBinary {
+                                command: Some("command".into()),
+                                arguments: Vec::new(),
+                                envs: Default::default(),
+                                cwd: None,
+                                connection: None,
+                                request_args: StartDebuggingRequestArguments {
+                                    request: StartDebuggingRequestArgumentsRequest::Attach,
+                                    configuration: json!({"request": "attach"}),
+                                },
+                            },
+                            worktree.clone(),
+                            store.downgrade(),
+                            cx,
+                        )
+                    })
+                    .await
+                    .expect("Mock adapter attached");
+                assert!(session.read_with(cx, |session, _| session.is_started()));
+                trust.update(cx, |trust, cx| {
+                    trust.restrict(worktrees.downgrade(), paths(), cx)
+                });
+                let status = terminal
+                    .read_with(cx, |terminal, cx| terminal.wait_for_completed_task(cx))
+                    .await
+                    .expect("Owned terminal process exited");
+                assert!(!status.success());
+            }
+            assert!(matches!(
+                handle.state(),
+                task::StructuredTaskState::Cancelled {
+                    termination_confirmed: true,
+                    ..
+                }
+            ));
+            assert!(session.read_with(cx, |session, _| session.is_terminated()));
+            assert!(!ordinary.read_with(cx, |session, _| session.is_terminated()));
+        }
+        store
+            .update(cx, |store, cx| store.shutdown_sessions(cx))
+            .await;
+    }
 
     struct HeldNamedDebugAdapter {
         resume: std::sync::Mutex<Option<futures::channel::oneshot::Receiver<()>>>,

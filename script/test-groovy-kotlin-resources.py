@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -38,8 +39,43 @@ def main():
             raise AssertionError("The owned resource fixture did not start")
         return process
 
+    gradle_fixture_ids = set()
+    real_check_output = subprocess.check_output
+
+    def fixture_inventory(*arguments, **keywords):
+        inventory = real_check_output(*arguments, **keywords)
+        return "\n".join(
+            f"{' '.join(fields[:9])} /fixture/bin/java -Xmx512m {probe.GRADLE_DAEMON_ENTRYPOINT}"
+            if int(fields[0]) in gradle_fixture_ids else line
+            for line in inventory.splitlines()
+            if (fields := line.split(maxsplit=9))
+        )
+
+    def register_daemon(directory, process, started):
+        stamp = started.isoformat(timespec="milliseconds")
+        registry = directory.parent.resolve()
+        (directory / f"daemon-{process.pid}.out.log").write_text(
+            f"{stamp} [INFO] [org.gradle.launcher.daemon.server.Daemon] "
+            "start() called on daemon - DefaultDaemonContext[uid=fixture,"
+            f"daemonRegistryDir={registry},pid={process.pid},idleTimeout=10800000]\n"
+        )
+
+    def peak_processes(resources, included, excluded):
+        processes = resources["processesAtSampledCombinedPeak"]
+        identifiers = [process["processId"] for process in processes]
+        assert identifiers == sorted(set(identifiers)), processes
+        assert included <= set(identifiers), processes
+        assert excluded.isdisjoint(identifiers), processes
+        assert sum(process["residentBytes"] for process in processes) == resources[
+            "sampledPeakCombinedResidentBytes"
+        ], resources
+        return {process["processId"]: process for process in processes}
+
     try:
-        with tempfile.TemporaryDirectory(prefix="groovy-resource-control-") as directory:
+        # Keep the real process table and RSS, independent of whether Python rewrites argv[0].
+        with tempfile.TemporaryDirectory(prefix="groovy-resource-control-") as directory, mock.patch.object(
+            probe.subprocess, "check_output", side_effect=fixture_inventory
+        ):
             home = Path(directory)
             daemon_directory = home / "daemon/8.13"
             daemon_directory.mkdir(parents=True)
@@ -53,17 +89,30 @@ def main():
                 'import time; allocation=b"x"*(40*1024*1024); '
                 'print("ready",flush=True); time.sleep(60)'
             )
-            (daemon_directory / f"daemon-{daemon.pid}.out.log").write_text("owned fixture daemon")
+            register_daemon(daemon_directory, daemon, datetime.now(timezone.utc))
+            stale_daemon = start(
+                'import time; allocation=b"x"*(40*1024*1024); '
+                'print("ready",flush=True); time.sleep(60)'
+            )
+            register_daemon(daemon_directory, stale_daemon, datetime.now(timezone.utc) - timedelta(days=1))
+            gradle_fixture_ids.update((daemon.pid, stale_daemon.pid))
             unrelated = start(
                 'import time; allocation=b"x"*(256*1024*1024); '
                 'print("ready",flush=True); time.sleep(60)'
             )
+            (daemon_directory / f"daemon-{unrelated.pid}.out.log").write_text("stale registry PID")
             sampler = probe.KotlinResourceSampler(server, home, interval=0.1)
             time.sleep(0.8)
             resources = sampler.finish()
             assert resources["successfulSamples"] >= 2, resources
             assert resources["observedIsolatedGradleDaemonPids"] == [daemon.pid], resources
+            assert resources["unverifiedIsolatedGradleRegistryPids"] == sorted([unrelated.pid, stale_daemon.pid]), resources
             assert resources["sampledPeakOwnedProcessCount"] == 3, resources
+            owned = peak_processes(resources, {server.pid, daemon.pid}, {unrelated.pid, stale_daemon.pid})
+            assert owned[daemon.pid]["ownership"] == ["gradle"], owned
+            assert owned[server.pid]["ownership"] == ["server"], owned
+            children = set(owned) - {server.pid, daemon.pid}
+            assert len(children) == 1 and owned[children.pop()]["parentProcessId"] == server.pid, owned
             assert 65 * 1024 * 1024 < resources["sampledPeakCombinedResidentBytes"] < 200 * 1024 * 1024, resources
             assert resources["sampledPeakIsolatedGradleResidentBytes"] > 25 * 1024 * 1024, resources
             assert resources["sampledPeakServerGroupResidentBytes"] > 35 * 1024 * 1024, resources
@@ -79,6 +128,8 @@ def main():
             editor_resources = sampler.finish()
             assert editor_resources["explicitEditorProcessId"] == editor.pid, editor_resources
             assert editor_resources["sampledPeakOwnedProcessCount"] == 4, editor_resources
+            editor_peak = peak_processes(editor_resources, {server.pid, daemon.pid, editor.pid}, {unrelated.pid, stale_daemon.pid})
+            assert editor_peak[editor.pid]["ownership"] == ["editor"], editor_peak
             assert editor_resources["sampledPeakEditorTreeResidentBytes"] > 15 * 1024 * 1024, editor_resources
             assert editor_resources["sampledPeakCombinedResidentBytes"] < 230 * 1024 * 1024, editor_resources
 
@@ -88,8 +139,62 @@ def main():
             time.sleep(0.4)
             overlapping_resources = sampler.finish()
             assert overlapping_resources["sampledPeakOwnedProcessCount"] == 3, overlapping_resources
+            overlap_peak = peak_processes(overlapping_resources, {server.pid, daemon.pid}, {unrelated.pid, stale_daemon.pid, editor.pid})
+            assert overlap_peak[server.pid]["ownership"] == ["server", "editor"], overlap_peak
             assert overlapping_resources["sampledPeakCombinedResidentBytes"] < 200 * 1024 * 1024, overlapping_resources
             assert overlapping_resources["sampledPeakEditorTreeResidentBytes"] == overlapping_resources["sampledPeakServerGroupResidentBytes"], overlapping_resources
+
+            detach = home / "detach-worker"
+            finish = home / "finish-worker"
+            ready = home / "worker-ready"
+            reparented = home / "worker-reparented"
+            worker_source = f"""
+import os, time
+from pathlib import Path
+
+parent = os.getppid()
+Path({str(ready)!r}).touch()
+deadline = time.monotonic() + 15
+while os.getppid() == parent and not Path({str(finish)!r}).exists():
+    if time.monotonic() >= deadline:
+        raise TimeoutError('worker was not reparented')
+    time.sleep(0.02)
+allocation = b'x' * (96 * 1024 * 1024)
+Path({str(reparented)!r}).touch()
+while not Path({str(finish)!r}).exists() and time.monotonic() < deadline:
+    time.sleep(0.02)
+"""
+            parent_source = f"""
+import subprocess, sys, time
+from pathlib import Path
+
+worker = subprocess.Popen([sys.executable, '-c', {worker_source!r}], start_new_session=True)
+while not Path({str(ready)!r}).exists() and worker.poll() is None:
+    time.sleep(0.02)
+Path({str(home / 'worker-pid')!r}).write_text(str(worker.pid))
+print('ready', flush=True)
+while not Path({str(detach)!r}).exists() and worker.poll() is None:
+    time.sleep(0.02)
+"""
+            parent = start(parent_source)
+            try:
+                worker = int((home / "worker-pid").read_text())
+                sampler = probe.KotlinResourceSampler(parent, None, interval=0.1)
+                detach.touch()
+                parent.wait(timeout=5)
+                deadline = time.monotonic() + 5
+                while not reparented.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                assert reparented.is_file()
+                time.sleep(0.3)
+                detached_resources = sampler.finish()
+                detached_peak = peak_processes(detached_resources, {worker}, {parent.pid, unrelated.pid})
+                assert detached_peak[worker]["ownership"] == ["server"], detached_peak
+                assert detached_peak[worker]["parentProcessId"] != parent.pid, detached_peak
+                assert detached_peak[worker]["residentBytes"] > 80 * 1024 * 1024, detached_peak
+                assert detached_resources["observedPreviouslyOwnedProcessesOutsideCurrentTree"] == [worker]
+            finally:
+                finish.touch()
 
             sampler = probe.KotlinResourceSampler(
                 server, home, interval=0.1, editor_process_id=editor.pid
@@ -138,9 +243,11 @@ def main():
                 "ownedServerAndChild": server.pid,
                 "ownedDetachedDaemon": daemon.pid,
                 "unrelatedExcluded": unrelated.pid,
+                "staleGradlePidExcluded": stale_daemon.pid,
                 "resources": resources,
                 "editorResources": editor_resources,
                 "overlappingResources": overlapping_resources,
+                "reparentedWorkerResources": detached_resources,
             }, indent=2))
     finally:
         for process in processes:
@@ -150,7 +257,7 @@ def main():
                 pass
             process.wait(timeout=5)
             process.stdout.close()
-    print("PASS owned server/daemon/editor aggregation and overlapping PID deduplication; unrelated process excluded; exited editor, denied inventory and malformed registry are actionable errors")
+    print("PASS owned server/daemon/editor aggregation, reparented workers and overlapping PID deduplication; unrelated and reused registry processes excluded; exited editor, denied inventory and malformed registry are actionable errors")
 
 
 if __name__ == "__main__":

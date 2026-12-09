@@ -2,40 +2,6 @@
 extern crate self as workspace;
 
 pub mod active_file_name;
-#[cfg(feature = "multiplayer-tools")]
-pub mod collaborative_accessibility;
-#[cfg(feature = "multiplayer-tools")]
-pub mod collaborative_composer;
-#[cfg(feature = "multiplayer-tools")]
-pub mod collaborative_focus;
-#[cfg(feature = "multiplayer-tools")]
-mod collaborative_layout;
-#[cfg(feature = "multiplayer-tools")]
-mod collaborative_layout_persistence;
-#[cfg(feature = "multiplayer-tools")]
-pub mod collaborative_navigation;
-#[cfg(all(test, feature = "multiplayer-tools"))]
-#[path = "../tests/collaborative_ownership_invariants.rs"]
-mod collaborative_ownership_invariants;
-#[cfg(feature = "multiplayer-tools")]
-pub mod collaborative_participants;
-#[cfg(feature = "multiplayer-tools")]
-pub mod collaborative_review;
-#[cfg(feature = "multiplayer-tools")]
-pub mod collaborative_review_actions;
-#[cfg(all(test, feature = "multiplayer-tools", not(feature = "test-support")))]
-#[path = "../tests/collaborative_review.rs"]
-mod collaborative_review_regression;
-#[cfg(feature = "multiplayer-tools")]
-pub mod collaborative_review_summary;
-#[cfg(feature = "multiplayer-tools")]
-mod collaborative_shell_state;
-#[cfg(feature = "multiplayer-tools")]
-pub mod collaborative_timeline;
-#[cfg(feature = "multiplayer-tools")]
-mod collaborative_top_bar;
-#[cfg(feature = "multiplayer-tools")]
-mod collaborative_workspace;
 pub mod dock;
 pub mod history_manager;
 pub mod invalid_item_view;
@@ -44,7 +10,6 @@ mod modal_layer;
 mod multi_workspace;
 #[cfg(test)]
 mod multi_workspace_tests;
-pub mod multiplayer_capability;
 pub mod notifications;
 pub mod pane;
 pub mod pane_group;
@@ -66,7 +31,6 @@ mod toolbar;
 pub mod welcome;
 pub mod workspace_error;
 mod workspace_presentation;
-mod workspace_presentation_actions;
 mod workspace_settings;
 
 pub use dock::Panel;
@@ -82,55 +46,19 @@ pub use multi_workspace::{
     ProjectGroupKey, RemovalIntent, SerializedProjectGroupState, Sidebar, SidebarEvent,
     SidebarHandle, SidebarRenderState, SidebarSide,
 };
-pub use multiplayer_capability::{
-    MULTIPLAYER_TOOLS_CAPABILITY, MultiplayerCapabilityAdvertisement, MultiplayerCapabilityError,
-    admit_multiplayer_operation, multiplayer_tools_available,
-};
 pub use path_list::{PathList, SerializedPathList};
 pub use remote::{
     RemoteConnectionIdentity, remote_connection_identity, same_remote_connection_identity,
 };
 pub use toast_layer::{ToastAction, ToastLayer, ToastView};
 
-#[cfg(all(test, feature = "multiplayer-tools"))]
-use crate::collaborative_participants::CollaborativeParticipantProviderState;
 use anyhow::{Context as _, Result, anyhow};
 use client::{
     ChannelId, Client, ErrorExt, ParticipantIndex, Status, TypedEnvelope, User, UserStore,
     proto::{self, ErrorCode, PanelId, PeerId},
 };
-#[cfg(feature = "multiplayer-tools")]
-use collaborative_composer::{
-    CollaborativeComposerActionError, CollaborativeComposerHost, CollaborativeComposerProvider,
-    CollaborativeComposerRegistration, CollaborativeComposerRegistrationError,
-};
-#[cfg(feature = "multiplayer-tools")]
-use collaborative_focus::{
-    CollaborativeFocusOrder, CollaborativeFocusRegion, FocusNextCollaborativeRegion,
-    FocusPreviousCollaborativeRegion, RestoreCollaborativeFocus,
-};
-#[cfg(feature = "multiplayer-tools")]
-use collaborative_navigation::CollaborativeNavigation;
-#[cfg(feature = "multiplayer-tools")]
-use collaborative_participants::{
-    CollaborativeParticipantHost, CollaborativeParticipantProvider,
-    CollaborativeParticipantProviderError, CollaborativeParticipantRegistration,
-};
-#[cfg(feature = "multiplayer-tools")]
-use collaborative_review::{
-    CollaborativeReviewHost, CollaborativeReviewRegistration, CollaborativeReviewRegistrationError,
-    CollaborativeReviewSelectionError, CollaborativeReviewSlot, SelectAgentReview,
-    SelectProjectReview, ShowCollaborativeReview,
-};
-#[cfg(feature = "multiplayer-tools")]
-use collaborative_timeline::{
-    CollaborativeTimelineHost, CollaborativeTimelineProvider, CollaborativeTimelineRegistration,
-    CollaborativeTimelineRegistrationError,
-};
-#[cfg(feature = "multiplayer-tools")]
-use collaborative_workspace::CollaborativeWorkspace;
 use collections::{HashMap, HashSet, TypeIdHashMap, hash_map};
-use dock::{Dock, DockPosition, PanelButtons, PanelHandle, RESIZE_HANDLE_SIZE};
+use dock::{Dock, DockMode, DockPosition, PanelButtons, PanelHandle, RESIZE_HANDLE_SIZE};
 use fs::Fs;
 use futures::{
     Future, FutureExt, StreamExt,
@@ -140,8 +68,6 @@ use futures::{
     },
     future::{Shared, try_join_all},
 };
-#[cfg(feature = "multiplayer-tools")]
-use gpui::KeyDownEvent;
 use gpui::{
     Action, AnyEntity, AnyView, AnyWeakView, App, AppContext, AsyncApp, AsyncWindowContext, Axis,
     Bounds, Context, CursorStyle, Decorations, DragMoveEvent, Entity, EntityId, EventEmitter,
@@ -199,8 +125,6 @@ use settings::{
     update_settings_file,
 };
 
-#[cfg(feature = "multiplayer-tools")]
-pub use collaborative_review::ToggleCollaborativeReview;
 use sqlez::{
     bindable::{Bind, Column, StaticColumnCount},
     statement::Statement,
@@ -241,9 +165,6 @@ use util::{
 };
 use uuid::Uuid;
 pub use workspace_presentation::{WorkspacePresentation, effective_workspace_presentation};
-#[cfg(feature = "multiplayer-tools")]
-pub use workspace_presentation_actions::SwitchToCollaborativeWorkspace;
-pub use workspace_presentation_actions::SwitchToEditorWorkspace;
 pub use workspace_settings::{
     AccessibleMode, AutosaveSetting, BottomDockLayout, EncodingDisplayOptions, FocusFollowsMouse,
     RestoreOnStartupBehavior, StatusBarSettings, TabBarSettings, WorkspaceSettings,
@@ -303,6 +224,7 @@ pub struct PreparedTaskLaunch {
     pub completion: Option<TaskLaunchCompletion>,
     pub native_terminal: Option<project::terminals::PreparedNativeTerminalLaunch>,
     pub pending_launch: Option<project::task_store::PendingExperimentalTaskLaunch>,
+    pub check_before_spawn: Option<project::terminals::TaskTerminalCheck>,
 }
 
 impl PreparedTaskLaunch {
@@ -332,6 +254,20 @@ pub trait TerminalProvider {
         window: &mut Window,
         cx: &mut App,
     ) -> Task<Option<Result<ExitStatus>>>;
+
+    #[cfg(target_os = "linux")]
+    fn attach_task_terminal(
+        &self,
+        _terminal: Entity<project::terminals::Terminal>,
+        _reveal: task::RevealStrategy,
+        _target: task::RevealTarget,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Task<Result<()>> {
+        Task::ready(Err(anyhow::anyhow!(
+            "Task terminal presentation is unavailable"
+        )))
+    }
 
     fn spawn_prepared(
         &self,
@@ -517,6 +453,8 @@ actions!(
         SuppressNotification,
         /// Toggles the bottom dock.
         ToggleBottomDock,
+        /// Toggles the top dock.
+        ToggleTopDock,
         /// Toggles centered layout mode.
         ToggleCenteredLayout,
         /// Toggles edit prediction feature globally for all files.
@@ -1502,8 +1440,6 @@ pub enum Event {
     ModalOpened,
     Activate,
     PanelAdded(AnyView),
-    #[cfg(feature = "multiplayer-tools")]
-    PresentationChanged,
     WorktreeCreationChanged,
 }
 
@@ -1572,6 +1508,7 @@ pub struct Workspace {
     center: PaneGroup,
     left_dock: Entity<Dock>,
     bottom_dock: Entity<Dock>,
+    top_dock: Entity<Dock>,
     right_dock: Entity<Dock>,
     panes: Vec<Entity<Pane>>,
     panes_by_item: HashMap<EntityId, WeakEntity<Pane>>,
@@ -1608,26 +1545,6 @@ pub struct Workspace {
     bounds: Bounds<Pixels>,
     pub centered_layout: bool,
     workspace_presentation: WorkspacePresentation,
-    #[cfg(feature = "multiplayer-tools")]
-    collaborative_workspace: Entity<CollaborativeWorkspace>,
-    #[cfg(feature = "multiplayer-tools")]
-    collaborative_navigation: CollaborativeNavigation,
-    #[cfg(feature = "multiplayer-tools")]
-    collaborative_composer: CollaborativeComposerHost,
-    #[cfg(feature = "multiplayer-tools")]
-    collaborative_participants: CollaborativeParticipantHost,
-    #[cfg(feature = "multiplayer-tools")]
-    collaborative_timeline: CollaborativeTimelineHost,
-    #[cfg(feature = "multiplayer-tools")]
-    collaborative_channel_timeline: Option<(u64, AnyView)>,
-    #[cfg(feature = "multiplayer-tools")]
-    collaborative_channel_composer: Option<(u64, CollaborativeComposerProvider)>,
-    #[cfg(feature = "multiplayer-tools")]
-    collaborative_channel_participants: Option<(u64, CollaborativeParticipantProvider)>,
-    #[cfg(feature = "multiplayer-tools")]
-    collaborative_review: CollaborativeReviewHost,
-    #[cfg(feature = "multiplayer-tools")]
-    collaborative_focus_order: CollaborativeFocusOrder,
     bounds_save_task_queued: Option<Task<()>>,
     on_prompt_for_new_path: Option<PromptForNewPath>,
     on_prompt_for_open_path: Option<PromptForOpenPath>,
@@ -1961,9 +1878,11 @@ impl Workspace {
 
         let left_dock = Dock::new(DockPosition::Left, modal_layer.clone(), window, cx);
         let bottom_dock = Dock::new(DockPosition::Bottom, modal_layer.clone(), window, cx);
+        let top_dock = Dock::new(DockPosition::Top, modal_layer.clone(), window, cx);
         let right_dock = Dock::new(DockPosition::Right, modal_layer.clone(), window, cx);
         let left_dock_buttons = cx.new(|cx| PanelButtons::new(left_dock.clone(), cx));
         let bottom_dock_buttons = cx.new(|cx| PanelButtons::new(bottom_dock.clone(), cx));
+        let top_dock_buttons = cx.new(|cx| PanelButtons::new(top_dock.clone(), cx));
         let right_dock_buttons = cx.new(|cx| PanelButtons::new(right_dock.clone(), cx));
         let multi_workspace = window
             .root::<MultiWorkspace>()
@@ -1980,6 +1899,7 @@ impl Workspace {
             status_bar.add_left_item(left_dock_buttons, window, cx);
             status_bar.add_right_item(right_dock_buttons, window, cx);
             status_bar.add_right_item(bottom_dock_buttons, window, cx);
+            status_bar.add_right_item(top_dock_buttons, window, cx);
             status_bar
         });
 
@@ -2039,8 +1959,6 @@ impl Workspace {
                 }
             }),
         ];
-        #[cfg(feature = "multiplayer-tools")]
-        let mut subscriptions = subscriptions;
 
         cx.defer_in(window, move |this, window, cx| {
             this.update_window_title(window, cx);
@@ -2052,50 +1970,6 @@ impl Workspace {
         center.mark_positions(cx);
 
         let workspace_presentation = WorkspaceSettings::get_global(cx).workspace_presentation;
-        #[cfg(feature = "multiplayer-tools")]
-        if workspace_presentation == WorkspacePresentation::Collaborative {
-            status_bar.update(cx, |status_bar, cx| {
-                status_bar.set_collaborative_participants(true, None, cx);
-            });
-        }
-        #[cfg(feature = "multiplayer-tools")]
-        let collaborative_layout_state = workspace_id
-            .map(|workspace_id| {
-                collaborative_layout_persistence::read_collaborative_layout_state(
-                    &db::kvp::KeyValueStore::global(cx),
-                    workspace_id,
-                )
-            })
-            .unwrap_or_default();
-        #[cfg(feature = "multiplayer-tools")]
-        let collaborative_navigation = workspace_id
-            .map(|workspace_id| {
-                collaborative_navigation::read_collaborative_navigation(
-                    &db::kvp::KeyValueStore::global(cx),
-                    workspace_id,
-                )
-            })
-            .unwrap_or_default();
-        #[cfg(feature = "multiplayer-tools")]
-        let collaborative_workspace = cx.new(|cx| {
-            CollaborativeWorkspace::new(
-                project.clone(),
-                weak_handle.clone(),
-                cx.focus_handle(),
-                collaborative_layout_state.clone(),
-                status_bar.clone(),
-                cx,
-            )
-        });
-        #[cfg(feature = "multiplayer-tools")]
-        subscriptions.push(cx.observe_in(
-            &collaborative_workspace,
-            window,
-            |workspace, _, window, cx| {
-                workspace.serialize_workspace(window, cx);
-                cx.notify();
-            },
-        ));
 
         Workspace {
             weak_self: weak_handle.clone(),
@@ -2119,6 +1993,7 @@ impl Workspace {
             suppressed_notifications: HashSet::default(),
             left_dock,
             bottom_dock,
+            top_dock,
             right_dock,
             _panels_task: None,
             project: project.clone(),
@@ -2145,31 +2020,6 @@ impl Workspace {
             bounds: Default::default(),
             centered_layout: false,
             workspace_presentation,
-            #[cfg(feature = "multiplayer-tools")]
-            collaborative_workspace,
-            #[cfg(feature = "multiplayer-tools")]
-            collaborative_navigation,
-            #[cfg(feature = "multiplayer-tools")]
-            collaborative_composer: CollaborativeComposerHost::new(project.clone()),
-            #[cfg(feature = "multiplayer-tools")]
-            collaborative_participants: CollaborativeParticipantHost::new(project.clone()),
-            #[cfg(feature = "multiplayer-tools")]
-            collaborative_timeline: CollaborativeTimelineHost::new(project.clone()),
-            #[cfg(feature = "multiplayer-tools")]
-            collaborative_channel_timeline: None,
-            #[cfg(feature = "multiplayer-tools")]
-            collaborative_channel_composer: None,
-            #[cfg(feature = "multiplayer-tools")]
-            collaborative_channel_participants: None,
-            #[cfg(feature = "multiplayer-tools")]
-            collaborative_review: {
-                let mut review_host = CollaborativeReviewHost::new(project.clone());
-                review_host
-                    .restore_selected_slot(collaborative_layout_state.selected_review_slot());
-                review_host
-            },
-            #[cfg(feature = "multiplayer-tools")]
-            collaborative_focus_order: CollaborativeFocusOrder::default(),
             bounds_save_task_queued: None,
             on_prompt_for_new_path: None,
             on_prompt_for_open_path: None,
@@ -2477,6 +2327,7 @@ impl Workspace {
                                     (&workspace.right_dock, &default_docks.right),
                                     (&workspace.left_dock, &default_docks.left),
                                     (&workspace.bottom_dock, &default_docks.bottom),
+                                    (&workspace.top_dock, &default_docks.top),
                                 ] {
                                     dock.update(cx, |dock, cx| {
                                         dock.serialized_dock = Some(serialized_dock.clone());
@@ -2558,50 +2409,35 @@ impl Workspace {
         &self.right_dock
     }
 
-    pub fn all_docks(&self) -> [&Entity<Dock>; 3] {
-        [&self.left_dock, &self.bottom_dock, &self.right_dock]
+    pub fn top_dock(&self) -> &Entity<Dock> {
+        &self.top_dock
+    }
+
+    pub fn all_docks(&self) -> [&Entity<Dock>; 4] {
+        [
+            &self.left_dock,
+            &self.bottom_dock,
+            &self.right_dock,
+            &self.top_dock,
+        ]
     }
 
     pub fn capture_dock_state(&self, _window: &Window, cx: &App) -> DockStructure {
-        let left_dock = self.left_dock.read(cx);
-        let left_visible = left_dock.is_open();
-        let left_active_panel = left_dock
-            .active_panel()
-            .map(|panel| panel.persistent_name().to_string());
-        // `zoomed_position` is kept in sync with individual panel zoom state
-        // by the dock code in `Dock::new` and `Dock::add_panel`.
-        let left_dock_zoom = self.zoomed_position == Some(DockPosition::Left);
-
-        let right_dock = self.right_dock.read(cx);
-        let right_visible = right_dock.is_open();
-        let right_active_panel = right_dock
-            .active_panel()
-            .map(|panel| panel.persistent_name().to_string());
-        let right_dock_zoom = self.zoomed_position == Some(DockPosition::Right);
-
-        let bottom_dock = self.bottom_dock.read(cx);
-        let bottom_visible = bottom_dock.is_open();
-        let bottom_active_panel = bottom_dock
-            .active_panel()
-            .map(|panel| panel.persistent_name().to_string());
-        let bottom_dock_zoom = self.zoomed_position == Some(DockPosition::Bottom);
-
+        let dock_data = |position| {
+            let dock = self.dock_at_position(position).read(cx);
+            DockData {
+                visible: dock.is_open(),
+                active_panel: dock
+                    .active_panel()
+                    .map(|panel| panel.persistent_name().to_string()),
+                zoom: self.zoomed_position == Some(position),
+            }
+        };
         DockStructure {
-            left: DockData {
-                visible: left_visible,
-                active_panel: left_active_panel,
-                zoom: left_dock_zoom,
-            },
-            right: DockData {
-                visible: right_visible,
-                active_panel: right_active_panel,
-                zoom: right_dock_zoom,
-            },
-            bottom: DockData {
-                visible: bottom_visible,
-                active_panel: bottom_active_panel,
-                zoom: bottom_dock_zoom,
-            },
+            left: dock_data(DockPosition::Left),
+            right: dock_data(DockPosition::Right),
+            bottom: dock_data(DockPosition::Bottom),
+            top: dock_data(DockPosition::Top),
         }
     }
 
@@ -2615,6 +2451,7 @@ impl Workspace {
             (&self.left_dock, docks.left),
             (&self.bottom_dock, docks.bottom),
             (&self.right_dock, docks.right),
+            (&self.top_dock, docks.top),
         ] {
             dock.update(cx, |dock, cx| {
                 dock.serialized_dock = Some(data);
@@ -2630,6 +2467,7 @@ impl Workspace {
             (DockPosition::Left, &self.left_dock),
             (DockPosition::Right, &self.right_dock),
             (DockPosition::Bottom, &self.bottom_dock),
+            (DockPosition::Top, &self.top_dock),
         ]
         .into_iter()
         .find(|(_, dock)| {
@@ -2701,6 +2539,7 @@ impl Workspace {
         match position {
             DockPosition::Left => &self.left_dock,
             DockPosition::Bottom => &self.bottom_dock,
+            DockPosition::Top => &self.top_dock,
             DockPosition::Right => &self.right_dock,
         }
     }
@@ -2875,10 +2714,13 @@ impl Workspace {
         let opposite_position = match position {
             DockPosition::Left => DockPosition::Right,
             DockPosition::Right => DockPosition::Left,
-            DockPosition::Bottom => return None,
+            DockPosition::Top | DockPosition::Bottom => return None,
         };
 
         let opposite_dock = self.dock_at_position(opposite_position).read(cx);
+        if opposite_dock.is_overlay_visible(cx) {
+            return None;
+        }
         let panel = opposite_dock.visible_panel()?;
         let mut size_state = opposite_dock
             .stored_panel_size_state(panel.as_ref())
@@ -2948,7 +2790,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        for dock in [&self.left_dock, &self.bottom_dock, &self.right_dock] {
+        for dock in self.all_docks() {
             dock.update(cx, |dock, cx| dock.remove_panel(panel, window, cx));
         }
     }
@@ -4507,43 +4349,7 @@ impl Workspace {
     }
 
     pub fn is_dock_at_position_open(&self, position: DockPosition, cx: &mut Context<Self>) -> bool {
-        #[cfg(feature = "multiplayer-tools")]
-        if self.workspace_presentation() == WorkspacePresentation::Collaborative
-            && !self.collaborative_dock_requested(position, cx)
-        {
-            return false;
-        }
         self.dock_at_position(position).read(cx).is_open()
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    pub(crate) fn collaborative_dock_requested(&self, position: DockPosition, cx: &App) -> bool {
-        self.collaborative_workspace
-            .read(cx)
-            .layout_state(cx)
-            .dock_requested(position)
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    fn request_collaborative_dock(&mut self, position: DockPosition, cx: &mut Context<Self>) {
-        if self.workspace_presentation() == WorkspacePresentation::Collaborative {
-            self.collaborative_workspace
-                .update(cx, |workspace, cx| workspace.request_dock(position, cx));
-            cx.notify();
-        }
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    pub(crate) fn dispatch_collaborative_panel_action(
-        &mut self,
-        position: DockPosition,
-        action: Box<dyn gpui::Action>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.request_collaborative_dock(position, cx);
-        self.focus_handle(cx).focus(window, cx);
-        window.dispatch_action(action, cx);
     }
 
     fn focus_panel_after_mount(
@@ -4552,16 +4358,6 @@ impl Workspace {
         window: &mut Window,
         cx: &mut App,
     ) {
-        #[cfg(feature = "multiplayer-tools")]
-        if self.workspace_presentation() == WorkspacePresentation::Collaborative {
-            // Pane focus handlers need the mounted dispatch tree to reach the active item.
-            window.on_next_frame(move |window, _| {
-                window.on_next_frame(move |window, cx| {
-                    panel.activation_focus_handle(cx).focus(window, cx);
-                });
-            });
-            return;
-        }
         panel.activation_focus_handle(cx).focus(window, cx);
     }
 
@@ -4576,8 +4372,6 @@ impl Workspace {
 
         let other_is_zoomed = self.zoomed.is_some() && self.zoomed_position != Some(dock_side);
         let was_visible = self.is_dock_at_position_open(dock_side, cx) && !other_is_zoomed;
-        #[cfg(feature = "multiplayer-tools")]
-        self.request_collaborative_dock(dock_side, cx);
 
         if let Some(panel) = self.dock_at_position(dock_side).read(cx).active_panel() {
             telemetry::event!(
@@ -4732,6 +4526,54 @@ impl Workspace {
         panel.to_any().downcast().ok()
     }
 
+    pub fn set_panel_dock_mode<T: Panel>(
+        &mut self,
+        panel: &Entity<T>,
+        mode: DockMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        let dock = self
+            .dock_at_position(panel.read(cx).position(window, cx))
+            .clone();
+        let panel_id = panel.entity_id();
+        let handle = dock
+            .read(cx)
+            .panel_for_id(panel_id)
+            .cloned()
+            .context("Panel is unavailable in its dock")?;
+        dock.update(cx, |dock, cx| {
+            if mode.is_detached() {
+                dock.open_panel_window(handle.clone(), mode, true, window, cx)?;
+                handle.set_zoomed(false, window, cx);
+            } else {
+                dock.close_panel_window(panel_id, cx)?;
+                let index = dock
+                    .panel_index_for_type::<T>()
+                    .context("Panel is unavailable in its dock")?;
+                dock.activate_panel(index, window, cx);
+                dock.set_open(true, window, cx);
+            }
+            Ok::<_, anyhow::Error>(())
+        })?;
+        if mode.is_detached() {
+            if self.zoomed_position == Some(dock.read(cx).position()) {
+                self.zoomed = None;
+                self.zoomed_position = None;
+                cx.emit(Event::ZoomChanged);
+            }
+        } else {
+            window.activate_window();
+            window.on_next_frame({
+                let panel = panel.clone();
+                move |window, cx| panel.read(cx).activation_focus_handle(cx).focus(window, cx)
+            });
+        }
+        self.serialize_workspace(window, cx);
+        cx.notify();
+        Ok(())
+    }
+
     /// Focus the panel of the given type if it isn't already focused. If it is
     /// already focused, then transfer focus back to the workspace center.
     /// When the `close_panel_on_toggle` setting is enabled, also closes the
@@ -4762,12 +4604,6 @@ impl Workspace {
 
     pub fn reveal_center_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_zoomed_items_to_reveal(None, window, cx);
-        #[cfg(feature = "multiplayer-tools")]
-        if self.workspace_presentation() == WorkspacePresentation::Collaborative {
-            self.collaborative_workspace.update(cx, |workspace, cx| {
-                workspace.set_native_editor_active(true, cx);
-            });
-        }
         if let Some(pane) = self
             .last_active_center_pane
             .as_ref()
@@ -4779,11 +4615,6 @@ impl Workspace {
     }
 
     pub fn focus_center_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        #[cfg(feature = "multiplayer-tools")]
-        if self.workspace_presentation() == WorkspacePresentation::Collaborative {
-            self.focus_handle(cx).focus(window, cx);
-            return;
-        }
         if let Some(item) = self.active_item(cx) {
             item.item_focus_handle(cx).focus(window, cx);
         } else {
@@ -4792,12 +4623,6 @@ impl Workspace {
     }
 
     fn focus_content_after_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        #[cfg(feature = "multiplayer-tools")]
-        if self.workspace_presentation() == WorkspacePresentation::Collaborative {
-            // The editor pane is retained for review but may not be mounted.
-            self.focus_handle(cx).focus(window, cx);
-            return;
-        }
         self.active_pane
             .update(cx, |pane, cx| window.focus(&pane.focus_handle(cx), cx));
     }
@@ -4811,8 +4636,6 @@ impl Workspace {
         let mut panel = None;
         for dock in self.all_docks().map(Clone::clone) {
             if let Some(panel_index) = dock.read(cx).panel_index_for_proto_id(panel_id) {
-                #[cfg(feature = "multiplayer-tools")]
-                self.request_collaborative_dock(dock.read(cx).position(), cx);
                 panel = dock.update(cx, |dock, cx| {
                     dock.activate_panel(panel_index, window, cx);
                     dock.set_open(true, window, cx);
@@ -4841,8 +4664,21 @@ impl Workspace {
         let mut serialize = false;
         for dock in self.all_docks().map(Clone::clone) {
             if let Some(panel_index) = dock.read(cx).panel_index_for_type::<T>() {
-                #[cfg(feature = "multiplayer-tools")]
-                self.request_collaborative_dock(dock.read(cx).position(), cx);
+                if let Some(panel) = dock.read(cx).panel_at(panel_index)
+                    && panel.dock_mode(cx).is_detached()
+                {
+                    let mode = panel.dock_mode(cx);
+                    let result = dock.update(cx, |dock, cx| {
+                        if should_focus(panel.as_ref(), window, cx) {
+                            dock.open_panel_window(panel.clone(), mode, true, window, cx)?;
+                        }
+                        Ok::<_, anyhow::Error>(())
+                    });
+                    if let Err(error) = result {
+                        self.show_error(format!("Could not open the tool window: {error}"), cx);
+                    }
+                    return Some(panel);
+                }
                 let mut focus_center = false;
                 let panel = dock.update(cx, |dock, cx| {
                     dock.activate_panel(panel_index, window, cx);
@@ -4881,8 +4717,17 @@ impl Workspace {
     pub fn open_panel<T: Panel>(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for dock in self.all_docks().map(Clone::clone) {
             if let Some(panel_index) = dock.read(cx).panel_index_for_type::<T>() {
-                #[cfg(feature = "multiplayer-tools")]
-                self.request_collaborative_dock(dock.read(cx).position(), cx);
+                if let Some(panel) = dock.read(cx).panel_at(panel_index)
+                    && panel.dock_mode(cx).is_detached()
+                {
+                    let mode = panel.dock_mode(cx);
+                    if let Err(error) = dock.update(cx, |dock, cx| {
+                        dock.open_panel_window(panel, mode, false, window, cx)
+                    }) {
+                        self.show_error(format!("Could not open the tool window: {error}"), cx);
+                    }
+                    return;
+                }
                 dock.update(cx, |dock, cx| {
                     dock.activate_panel(panel_index, window, cx);
                     dock.set_open(true, window, cx);
@@ -4905,8 +4750,14 @@ impl Workspace {
     pub fn close_panel<T: Panel>(&self, window: &mut Window, cx: &mut Context<Self>) {
         for dock in self.all_docks().iter() {
             dock.update(cx, |dock, cx| {
-                if dock.panel::<T>().is_some() {
-                    dock.set_open(false, window, cx)
+                if let Some(panel) = dock.panel::<T>() {
+                    if panel.read(cx).dock_mode().is_detached() {
+                        if dock.close_panel_window(panel.entity_id(), cx).log_err() == Some(true) {
+                            PanelHandle::set_active(&panel, false, window, cx);
+                        }
+                    } else {
+                        dock.set_open(false, window, cx);
+                    }
                 }
             })
         }
@@ -5663,6 +5514,7 @@ impl Workspace {
             LeftDock,
             RightDock,
             BottomDock,
+            TopDock,
             Center,
         }
 
@@ -5677,6 +5529,7 @@ impl Workspace {
                 (&self.left_dock, Origin::LeftDock),
                 (&self.right_dock, Origin::RightDock),
                 (&self.bottom_dock, Origin::BottomDock),
+                (&self.top_dock, Origin::TopDock),
             ]
             .into_iter()
             .find_map(|(dock, origin)| {
@@ -5739,6 +5592,10 @@ impl Workspace {
 
             (Origin::Sidebar, _) => None,
 
+            (Origin::TopDock, SplitDirection::Down) => get_last_active_pane()
+                .map(Target::Pane)
+                .or_else(|| try_dock(&self.bottom_dock)),
+
             // We're in the center, so we first try to go to a different pane,
             // otherwise try to go to a dock.
             (Origin::Center, direction) => {
@@ -5746,7 +5603,7 @@ impl Workspace {
                     Some(Target::Pane(pane))
                 } else {
                     match direction {
-                        SplitDirection::Up => None,
+                        SplitDirection::Up => try_dock(&self.top_dock),
                         SplitDirection::Down => try_dock(&self.bottom_dock),
                         SplitDirection::Left => {
                             let dock_target = try_dock(&self.left_dock);
@@ -5948,11 +5805,7 @@ impl Workspace {
             let Some(panel_size) = self.dock_size(&dock, window, cx) else {
                 return;
             };
-            match dock.position() {
-                DockPosition::Left => self.resize_left_dock(panel_size + amount, window, cx),
-                DockPosition::Bottom => self.resize_bottom_dock(panel_size + amount, window, cx),
-                DockPosition::Right => self.resize_right_dock(panel_size + amount, window, cx),
-            }
+            self.resize_dock(dock.position(), panel_size + amount, window, cx);
         } else {
             self.center
                 .resize(&self.active_pane, axis, amount, &self.bounds, cx);
@@ -6114,15 +5967,6 @@ impl Workspace {
                 } else if *local {
                     self.set_active_pane(pane, window, cx);
                 }
-                #[cfg(feature = "multiplayer-tools")]
-                if *local
-                    && *focus_changed
-                    && self.workspace_presentation == WorkspacePresentation::Collaborative
-                {
-                    self.collaborative_workspace.update(cx, |workspace, cx| {
-                        workspace.set_native_editor_active(true, cx);
-                    });
-                }
             }
             pane::Event::UserSavedItem { item, save_intent } => {
                 cx.emit(Event::UserSavedItem {
@@ -6150,8 +5994,6 @@ impl Workspace {
                 cx.emit(Event::ItemRemoved {
                     item_id: item.item_id(),
                 });
-                #[cfg(feature = "multiplayer-tools")]
-                self.release_empty_collaborative_native_editor(window, cx);
             }
             pane::Event::Focus => {
                 window.invalidate_character_coordinates();
@@ -6558,13 +6400,6 @@ impl Workspace {
 
         // if you're already following, find the right pane and focus it.
         if let Some(follower_state) = self.follower_states.get(&leader_id) {
-            #[cfg(feature = "multiplayer-tools")]
-            if leader_id == CollaboratorId::Agent
-                && self.workspace_presentation() == WorkspacePresentation::Collaborative
-            {
-                // The native follower pane is hidden here; focusing it invalidates keyboard ownership.
-                return;
-            }
             window.focus(&follower_state.pane().focus_handle(cx), cx);
 
             return;
@@ -7408,693 +7243,6 @@ impl Workspace {
         workspace_presentation::effective_workspace_presentation(self.workspace_presentation)
     }
 
-    pub fn collaborative_title_bar(&self, _cx: &App) -> Option<gpui::AnyElement> {
-        #[cfg(feature = "multiplayer-tools")]
-        if self.workspace_presentation() == WorkspacePresentation::Collaborative {
-            return Some(
-                self.collaborative_workspace
-                    .read(_cx)
-                    .top_bar(_cx)
-                    .into_any_element(),
-            );
-        }
-
-        None
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    pub fn collaborative_timeline_width(&self, window: &Window, cx: &App) -> Pixels {
-        self.collaborative_workspace
-            .read(cx)
-            .timeline_width(window, cx)
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    pub fn collaborative_rail_width(&self, cx: &App) -> Pixels {
-        self.collaborative_workspace.read(cx).rail_width(cx)
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    pub(crate) fn collaborative_rail_requested(&self, cx: &App) -> bool {
-        self.collaborative_workspace.read(cx).rail_requested(cx)
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    pub(crate) fn set_collaborative_rail_requested(
-        &mut self,
-        requested: bool,
-        cx: &mut Context<Self>,
-    ) {
-        self.collaborative_workspace.update(cx, |workspace, cx| {
-            workspace.set_rail_requested(requested, cx);
-        });
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    pub fn collaborative_navigation(&self) -> &CollaborativeNavigation {
-        &self.collaborative_navigation
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    pub fn toggle_collaborative_pin(
-        &mut self,
-        target: collaborative_navigation::CollaborativeNavigationTarget,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> std::result::Result<bool, collaborative_navigation::CollaborativeNavigationError> {
-        let pinned = self.collaborative_navigation.toggle_pin(target)?;
-        self.serialize_workspace(window, cx);
-        cx.notify();
-        Ok(pinned)
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    pub fn collaborative_composer(&self) -> &CollaborativeComposerHost {
-        &self.collaborative_composer
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    pub fn register_collaborative_composer_provider(
-        &mut self,
-        provider: CollaborativeComposerProvider,
-        cx: &mut Context<Self>,
-    ) -> std::result::Result<
-        CollaborativeComposerRegistration,
-        CollaborativeComposerRegistrationError,
-    > {
-        let registration = self.collaborative_composer.register(provider)?;
-        self.synchronize_collaborative_composer_view(cx);
-        cx.notify();
-        Ok(registration)
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    pub fn unregister_collaborative_composer_provider(
-        &mut self,
-        registration: CollaborativeComposerRegistration,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let removed = self.collaborative_composer.unregister(registration);
-        if removed {
-            self.synchronize_collaborative_composer_view(cx);
-            cx.notify();
-        }
-        removed
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    pub fn submit_collaborative_composer(
-        &self,
-        cx: &mut App,
-    ) -> std::result::Result<(), CollaborativeComposerActionError> {
-        if let Some((_, provider)) = &self.collaborative_channel_composer {
-            provider.submit(cx)
-        } else {
-            self.collaborative_composer.submit(cx)
-        }
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    pub fn cancel_collaborative_composer(
-        &self,
-        cx: &mut App,
-    ) -> std::result::Result<(), CollaborativeComposerActionError> {
-        if let Some((_, provider)) = &self.collaborative_channel_composer {
-            provider.cancel(cx)
-        } else {
-            self.collaborative_composer.cancel(cx)
-        }
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    fn synchronize_collaborative_composer_view(&mut self, cx: &mut Context<Self>) {
-        let selected_channel_id = match self.collaborative_navigation.current() {
-            Some(collaborative_navigation::CollaborativeNavigationTarget::Channel {
-                channel_id,
-            }) => channel_id.parse::<u64>().ok(),
-            _ => None,
-        };
-        let channel_provider = self
-            .collaborative_channel_composer
-            .as_ref()
-            .filter(|(channel_id, _)| Some(*channel_id) == selected_channel_id)
-            .map(|(_, provider)| provider);
-        let composer_view = channel_provider
-            .map(|provider| provider.view().clone())
-            .or_else(|| {
-                selected_channel_id
-                    .is_none()
-                    .then(|| self.collaborative_composer.view())
-                    .flatten()
-            });
-        let composer_focus_handle = channel_provider
-            .and_then(CollaborativeComposerProvider::focus_handle)
-            .or_else(|| {
-                selected_channel_id
-                    .is_none()
-                    .then(|| self.collaborative_composer.focus_handle())
-                    .flatten()
-            });
-        let input_in_timeline = channel_provider
-            .is_some_and(CollaborativeComposerProvider::input_in_timeline)
-            || (selected_channel_id.is_none() && self.collaborative_composer.input_in_timeline());
-        let unavailable_message = (selected_channel_id.is_some() && channel_provider.is_none())
-            .then(|| "Loading authorized channel messaging…".into());
-        let footer = channel_provider
-            .and_then(CollaborativeComposerProvider::footer)
-            .or_else(|| {
-                selected_channel_id
-                    .is_none()
-                    .then(|| self.collaborative_composer.footer())
-                    .flatten()
-            });
-        self.status_bar.update(cx, |status_bar, cx| {
-            status_bar.set_collaborative_composer_footer(footer, cx);
-        });
-        self.collaborative_workspace.update(cx, |workspace, cx| {
-            workspace.set_composer_view(
-                composer_view,
-                composer_focus_handle,
-                unavailable_message,
-                input_in_timeline,
-                cx,
-            )
-        });
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    pub fn collaborative_participants(&self) -> &CollaborativeParticipantHost {
-        &self.collaborative_participants
-    }
-
-    #[cfg(all(feature = "multiplayer-tools", any(test, feature = "test-support")))]
-    pub fn collaborative_timeline_for_tests(&self) -> &CollaborativeTimelineHost {
-        &self.collaborative_timeline
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    pub fn register_collaborative_timeline_provider(
-        &mut self,
-        provider: CollaborativeTimelineProvider,
-        cx: &mut Context<Self>,
-    ) -> std::result::Result<
-        CollaborativeTimelineRegistration,
-        CollaborativeTimelineRegistrationError,
-    > {
-        let registration = self.collaborative_timeline.register(provider)?;
-        self.synchronize_collaborative_timeline_view(cx);
-        cx.notify();
-        Ok(registration)
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    pub fn unregister_collaborative_timeline_provider(
-        &mut self,
-        registration: CollaborativeTimelineRegistration,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let removed = self.collaborative_timeline.unregister(registration);
-        if removed {
-            self.synchronize_collaborative_timeline_view(cx);
-            cx.notify();
-        }
-        removed
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    fn synchronize_collaborative_timeline_view(&mut self, cx: &mut Context<Self>) {
-        let selected_channel_id = match self.collaborative_navigation.current() {
-            Some(collaborative_navigation::CollaborativeNavigationTarget::Channel {
-                channel_id,
-            }) => channel_id.parse::<u64>().ok(),
-            _ => None,
-        };
-        let timeline_view = self
-            .collaborative_channel_timeline
-            .as_ref()
-            .filter(|(channel_id, _)| Some(*channel_id) == selected_channel_id)
-            .map(|(_, view)| view.clone())
-            .or_else(|| {
-                selected_channel_id
-                    .is_none()
-                    .then(|| self.collaborative_timeline.view())
-                    .flatten()
-            });
-        self.collaborative_workspace.update(cx, |workspace, cx| {
-            workspace.set_timeline_view(timeline_view, cx)
-        });
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    pub fn set_collaborative_channel_timeline(
-        &mut self,
-        channel_id: u64,
-        view: AnyView,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let is_current = matches!(
-            self.collaborative_navigation.current(),
-            Some(collaborative_navigation::CollaborativeNavigationTarget::Channel {
-                channel_id: selected_channel_id,
-            }) if selected_channel_id == &channel_id.to_string()
-        );
-        if !is_current {
-            return false;
-        }
-        self.collaborative_channel_timeline = Some((channel_id, view));
-        self.synchronize_collaborative_timeline_view(cx);
-        cx.notify();
-        true
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    pub fn set_collaborative_channel_composer(
-        &mut self,
-        channel_id: u64,
-        provider: CollaborativeComposerProvider,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let is_current = matches!(
-            self.collaborative_navigation.current(),
-            Some(collaborative_navigation::CollaborativeNavigationTarget::Channel {
-                channel_id: selected_channel_id,
-            }) if selected_channel_id == &channel_id.to_string()
-        );
-        if !is_current || provider.project().entity_id() != self.project.entity_id() {
-            return false;
-        }
-        self.collaborative_channel_composer = Some((channel_id, provider));
-        self.synchronize_collaborative_composer_view(cx);
-        cx.notify();
-        true
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    pub fn set_collaborative_channel_participants(
-        &mut self,
-        channel_id: u64,
-        provider: CollaborativeParticipantProvider,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if !matches!(self.collaborative_navigation.current(),
-            Some(collaborative_navigation::CollaborativeNavigationTarget::Channel { channel_id: selected })
-                if selected == &channel_id.to_string())
-            || provider.project().entity_id() != self.project.entity_id()
-        {
-            return false;
-        }
-        self.collaborative_channel_participants = Some((channel_id, provider));
-        self.synchronize_collaborative_participant_surfaces(cx);
-        cx.notify();
-        true
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    pub fn register_collaborative_participant_provider(
-        &mut self,
-        provider: CollaborativeParticipantProvider,
-        cx: &mut Context<Self>,
-    ) -> std::result::Result<
-        CollaborativeParticipantRegistration,
-        CollaborativeParticipantProviderError,
-    > {
-        let registration = self.collaborative_participants.register(provider)?;
-        self.synchronize_collaborative_participant_surfaces(cx);
-        cx.notify();
-        Ok(registration)
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    pub fn unregister_collaborative_participant_provider(
-        &mut self,
-        registration: CollaborativeParticipantRegistration,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let removed = self.collaborative_participants.unregister(registration);
-        if removed {
-            self.synchronize_collaborative_participant_surfaces(cx);
-            cx.notify();
-        }
-        removed
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    pub(crate) fn synchronize_collaborative_participant_surfaces(
-        &mut self,
-        cx: &mut Context<Self>,
-    ) {
-        let provider = match self.collaborative_navigation.current() {
-            Some(collaborative_navigation::CollaborativeNavigationTarget::Channel {
-                channel_id,
-            }) => self
-                .collaborative_channel_participants
-                .as_ref()
-                .filter(|(id, _)| channel_id == &id.to_string())
-                .map(|(_, provider)| provider.clone()),
-            _ => self.collaborative_participants.provider(),
-        };
-        self.collaborative_workspace.update(cx, |workspace, cx| {
-            workspace.set_participant_provider(provider.clone(), cx);
-        });
-        let collaborative_workspace_active =
-            self.workspace_presentation == WorkspacePresentation::Collaborative;
-        let status_provider = collaborative_workspace_active.then_some(provider).flatten();
-        self.status_bar.update(cx, |status_bar, cx| {
-            status_bar.set_collaborative_participants(
-                collaborative_workspace_active,
-                status_provider,
-                cx,
-            );
-        });
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    pub fn collaborative_review(&self) -> &CollaborativeReviewHost {
-        &self.collaborative_review
-    }
-
-    /// Whether the Collaborative review region currently presents the native pane group rather
-    /// than the registered review provider.
-    #[cfg(feature = "multiplayer-tools")]
-    pub fn collaborative_native_editor_active(&self, cx: &App) -> bool {
-        self.collaborative_workspace
-            .read(cx)
-            .native_editor_active(cx)
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    pub fn register_collaborative_review_provider(
-        &mut self,
-        slot: CollaborativeReviewSlot,
-        project: &Entity<Project>,
-        provider: AnyView,
-        cx: &mut Context<Self>,
-    ) -> std::result::Result<CollaborativeReviewRegistration, CollaborativeReviewRegistrationError>
-    {
-        let registration = self
-            .collaborative_review
-            .register(slot, project, provider)?;
-        self.synchronize_collaborative_review_view(cx);
-        cx.notify();
-        Ok(registration)
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    pub fn unregister_collaborative_review_provider(
-        &mut self,
-        registration: CollaborativeReviewRegistration,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let removed = self.collaborative_review.unregister(registration);
-        if removed {
-            self.synchronize_collaborative_review_view(cx);
-            cx.notify();
-        }
-        removed
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    pub fn select_collaborative_review_provider(
-        &mut self,
-        slot: CollaborativeReviewSlot,
-        cx: &mut Context<Self>,
-    ) -> std::result::Result<bool, CollaborativeReviewSelectionError> {
-        let changed = self.collaborative_review.select(slot)?;
-        if changed {
-            self.synchronize_collaborative_review_view(cx);
-            cx.notify();
-        }
-        Ok(changed)
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    fn synchronize_collaborative_review_view(&mut self, cx: &mut Context<Self>) {
-        let review_view = self.collaborative_review.selected_view();
-        let selected_slot = self.collaborative_review.selected_slot();
-        let preferred_slot = self.collaborative_review.preferred_slot();
-        let agent_available = self
-            .collaborative_review
-            .provider_available(CollaborativeReviewSlot::AgentChanges);
-        let project_available = self
-            .collaborative_review
-            .provider_available(CollaborativeReviewSlot::ProjectChanges);
-        self.collaborative_workspace.update(cx, |workspace, cx| {
-            workspace.set_review_view(
-                review_view,
-                selected_slot,
-                preferred_slot,
-                agent_available,
-                project_available,
-                cx,
-            )
-        });
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    pub fn collaborative_project_review_base(
-        &self,
-        cx: &App,
-    ) -> Option<project::git_store::diff_buffer_list::DiffBase> {
-        self.collaborative_workspace
-            .read(cx)
-            .layout_state(cx)
-            .project_review_base()
-            .cloned()
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    pub fn set_collaborative_project_review_base(
-        &mut self,
-        base: project::git_store::diff_buffer_list::DiffBase,
-        cx: &mut Context<Self>,
-    ) {
-        self.collaborative_workspace.update(cx, |workspace, cx| {
-            workspace.set_project_review_base(base, cx);
-        });
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    fn select_agent_review(
-        &mut self,
-        _: &SelectAgentReview,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.reveal_collaborative_review(CollaborativeReviewSlot::AgentChanges, cx);
-        self.show_collaborative_review(&ShowCollaborativeReview, window, cx);
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    fn select_project_review(
-        &mut self,
-        _: &SelectProjectReview,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.reveal_collaborative_review(CollaborativeReviewSlot::ProjectChanges, cx);
-        self.show_collaborative_review(&ShowCollaborativeReview, window, cx);
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    fn show_collaborative_review(
-        &mut self,
-        _: &ShowCollaborativeReview,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.reveal_collaborative_review_region(window, cx);
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    fn reveal_collaborative_review_region(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.collaborative_workspace.update(cx, |workspace, cx| {
-            workspace.set_native_editor_active(false, cx);
-        });
-        let regions = self
-            .collaborative_workspace
-            .read(cx)
-            .focus_region_handles(cx);
-        let focus = regions
-            .iter()
-            .find(|(region, _)| *region == CollaborativeFocusRegion::Review)
-            .or_else(|| regions.first());
-        if let Some((_, focus)) = focus {
-            focus.focus(window, cx);
-        }
-        cx.notify();
-    }
-
-    /// A Collaborative review region that mounts the native pane group must release it once the
-    /// user closes every item, otherwise an empty pane hides the retained review provider.
-    #[cfg(feature = "multiplayer-tools")]
-    pub(crate) fn release_empty_collaborative_native_editor(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.workspace_presentation != WorkspacePresentation::Collaborative {
-            return;
-        }
-        let has_native_item = self
-            .center
-            .panes()
-            .iter()
-            .any(|pane| pane.read(cx).items().next().is_some());
-        if has_native_item {
-            return;
-        }
-        self.reveal_collaborative_review_region(window, cx);
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    fn reveal_collaborative_review(
-        &mut self,
-        slot: CollaborativeReviewSlot,
-        cx: &mut Context<Self>,
-    ) {
-        if self
-            .select_collaborative_review_provider(slot, cx)
-            .log_err()
-            .is_none()
-        {
-            return;
-        }
-        self.collaborative_workspace.update(cx, |workspace, cx| {
-            if !workspace.layout_state(cx).review_requested() {
-                workspace.toggle_review(cx);
-            }
-        });
-        cx.notify();
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    fn toggle_collaborative_review(
-        &mut self,
-        _: &ToggleCollaborativeReview,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.collaborative_workspace.update(cx, |workspace, cx| {
-            workspace.toggle_review(cx);
-        });
-        cx.notify();
-    }
-
-    #[cfg(all(feature = "multiplayer-tools", any(test, feature = "test-support")))]
-    pub fn toggle_collaborative_review_for_tests(&mut self, cx: &mut Context<Self>) {
-        self.collaborative_workspace.update(cx, |workspace, cx| {
-            workspace.toggle_review(cx);
-        });
-        cx.notify();
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    pub fn collaborative_review_view(&self, cx: &App) -> Option<AnyView> {
-        let review_requested = self
-            .collaborative_workspace
-            .read(cx)
-            .layout_state(cx)
-            .review_requested();
-        self.collaborative_review.visible_view(review_requested)
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    pub fn navigate_collaborative_to(
-        &mut self,
-        target: collaborative_navigation::CollaborativeNavigationTarget,
-        is_available: impl FnOnce(&collaborative_navigation::CollaborativeNavigationTarget) -> bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> std::result::Result<bool, collaborative_navigation::CollaborativeNavigationError> {
-        let target_for_surface = target.clone();
-        let changed = self
-            .collaborative_navigation
-            .navigate_to(target, is_available)?;
-        if changed {
-            if !matches!(
-                target_for_surface,
-                collaborative_navigation::CollaborativeNavigationTarget::Channel { .. }
-            ) {
-                self.collaborative_channel_timeline = None;
-                self.collaborative_channel_composer = None;
-                self.collaborative_channel_participants = None;
-            }
-            self.synchronize_collaborative_timeline_view(cx);
-            self.synchronize_collaborative_composer_view(cx);
-            self.synchronize_collaborative_participant_surfaces(cx);
-            self.serialize_workspace(window, cx);
-            cx.notify();
-        }
-        Ok(changed)
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    pub fn navigate_collaborative_backward(
-        &mut self,
-        is_available: impl FnOnce(&collaborative_navigation::CollaborativeNavigationTarget) -> bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> std::result::Result<
-        collaborative_navigation::CollaborativeNavigationTarget,
-        collaborative_navigation::CollaborativeNavigationError,
-    > {
-        let target = self
-            .collaborative_navigation
-            .go_backward(is_available)?
-            .clone();
-        self.synchronize_collaborative_timeline_view(cx);
-        self.synchronize_collaborative_composer_view(cx);
-        self.synchronize_collaborative_participant_surfaces(cx);
-        self.serialize_workspace(window, cx);
-        cx.notify();
-        Ok(target)
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    pub fn navigate_collaborative_forward(
-        &mut self,
-        is_available: impl FnOnce(&collaborative_navigation::CollaborativeNavigationTarget) -> bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> std::result::Result<
-        collaborative_navigation::CollaborativeNavigationTarget,
-        collaborative_navigation::CollaborativeNavigationError,
-    > {
-        let target = self
-            .collaborative_navigation
-            .go_forward(is_available)?
-            .clone();
-        self.synchronize_collaborative_timeline_view(cx);
-        self.synchronize_collaborative_composer_view(cx);
-        self.synchronize_collaborative_participant_surfaces(cx);
-        self.serialize_workspace(window, cx);
-        cx.notify();
-        Ok(target)
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    pub(crate) fn set_collaborative_rail_width(
-        &mut self,
-        width: Pixels,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.collaborative_workspace
-            .update(cx, |workspace, cx| workspace.set_rail_width(width, cx));
-        self.serialize_workspace(window, cx);
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    pub(crate) fn reset_collaborative_rail_width(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.collaborative_workspace
-            .update(cx, CollaborativeWorkspace::reset_rail_width);
-        self.serialize_workspace(window, cx);
-    }
-
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn set_database_id(&mut self, id: WorkspaceId) {
         self.database_id = Some(id);
@@ -8254,10 +7402,6 @@ impl Workspace {
         let Some(database_id) = self.database_id() else {
             return Task::ready(());
         };
-        #[cfg(feature = "multiplayer-tools")]
-        let collaborative_layout_state = self.collaborative_workspace.read(cx).layout_state(cx);
-        #[cfg(feature = "multiplayer-tools")]
-        let collaborative_navigation = self.collaborative_navigation.clone();
 
         fn serialize_pane_handle(
             pane_handle: &Entity<Pane>,
@@ -8366,26 +7510,8 @@ impl Workspace {
                 };
 
                 let db = WorkspaceDb::global(cx);
-                #[cfg(feature = "multiplayer-tools")]
-                let key_value_store = db::kvp::KeyValueStore::global(cx);
                 cx.background_spawn(async move {
                     db.save_workspace(serialized_workspace).await;
-                    #[cfg(feature = "multiplayer-tools")]
-                    collaborative_layout_persistence::write_collaborative_layout_state(
-                        &key_value_store,
-                        database_id,
-                        collaborative_layout_state,
-                    )
-                    .await
-                    .log_err();
-                    #[cfg(feature = "multiplayer-tools")]
-                    collaborative_navigation::write_collaborative_navigation(
-                        &key_value_store,
-                        database_id,
-                        &collaborative_navigation,
-                    )
-                    .await
-                    .log_err();
                 })
             }
             WorkspaceLocation::DetachFromSession => {
@@ -8407,22 +7533,6 @@ impl Workspace {
                     persistence::write_default_dock_state(&kvp, docks)
                         .await
                         .log_err();
-                    #[cfg(feature = "multiplayer-tools")]
-                    collaborative_layout_persistence::write_collaborative_layout_state(
-                        &kvp,
-                        database_id,
-                        collaborative_layout_state,
-                    )
-                    .await
-                    .log_err();
-                    #[cfg(feature = "multiplayer-tools")]
-                    collaborative_navigation::write_collaborative_navigation(
-                        &kvp,
-                        database_id,
-                        &collaborative_navigation,
-                    )
-                    .await
-                    .log_err();
                 })
             }
             WorkspaceLocation::None => {
@@ -8433,22 +7543,6 @@ impl Workspace {
                     persistence::write_default_dock_state(&kvp, docks)
                         .await
                         .log_err();
-                    #[cfg(feature = "multiplayer-tools")]
-                    collaborative_layout_persistence::write_collaborative_layout_state(
-                        &kvp,
-                        database_id,
-                        collaborative_layout_state,
-                    )
-                    .await
-                    .log_err();
-                    #[cfg(feature = "multiplayer-tools")]
-                    collaborative_navigation::write_collaborative_navigation(
-                        &kvp,
-                        database_id,
-                        &collaborative_navigation,
-                    )
-                    .await
-                    .log_err();
                 })
             }
         }
@@ -8543,15 +7637,6 @@ impl Workspace {
         cx.spawn_in(window, async move |workspace, cx| {
             let project = workspace.read_with(cx, |workspace, _| workspace.project().clone())?;
 
-            #[cfg(feature = "multiplayer-tools")]
-            let review_requested = workspace.read_with(cx, |workspace, cx| {
-                workspace
-                    .collaborative_workspace
-                    .read(cx)
-                    .layout_state(cx)
-                    .review_requested()
-            })?;
-
             let mut center_group = None;
             let mut center_items = None;
 
@@ -8612,24 +7697,14 @@ impl Workspace {
 
                 let docks = serialized_workspace.docks;
 
-                #[cfg(feature = "multiplayer-tools")]
-                if workspace.collaborative_native_editor_active(cx) {
-                    workspace.release_empty_collaborative_native_editor(window, cx);
-                }
-
                 // Restoring the active file emits pane activation events that normally
                 // reveal review. Reapply the saved visibility before user-requested opens.
-                #[cfg(feature = "multiplayer-tools")]
-                workspace
-                    .collaborative_workspace
-                    .update(cx, |workspace, cx| {
-                        workspace.restore_review_requested(review_requested, cx);
-                    });
 
                 for (dock, serialized_dock) in [
                     (&mut workspace.right_dock, docks.right),
                     (&mut workspace.left_dock, docks.left),
                     (&mut workspace.bottom_dock, docks.bottom),
+                    (&mut workspace.top_dock, docks.top),
                 ]
                 .iter_mut()
                 {
@@ -8702,10 +7777,6 @@ impl Workspace {
     pub fn key_context(&self, cx: &App) -> KeyContext {
         let mut context = KeyContext::new_with_defaults();
         context.add("Workspace");
-        #[cfg(feature = "multiplayer-tools")]
-        if self.workspace_presentation() == WorkspacePresentation::Collaborative {
-            context.add("CollaborativeWorkspace");
-        }
         context.set("keyboard_layout", cx.keyboard_layout().name().to_string());
         if let Some(status) = self
             .debugger_provider
@@ -8749,151 +7820,13 @@ impl Workspace {
             }
         }
 
+        if self.top_dock.read(cx).is_open() {
+            if let Some(active_panel) = self.top_dock.read(cx).active_panel() {
+                context.set("top_dock", active_panel.panel_key());
+            }
+        }
+
         context
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    fn collaborative_focus_regions(
-        &mut self,
-        cx: &App,
-    ) -> Vec<(CollaborativeFocusRegion, FocusHandle)> {
-        let mut regions = Vec::with_capacity(5);
-        if let Some(navigation) = self.sidebar_focus_handle.clone() {
-            regions.push((CollaborativeFocusRegion::Navigation, navigation));
-        }
-        regions.extend(
-            self.collaborative_workspace
-                .read(cx)
-                .focus_region_handles(cx),
-        );
-        let review_visible = regions
-            .iter()
-            .any(|(region, _)| *region == CollaborativeFocusRegion::Review);
-        self.collaborative_focus_order
-            .set_review_visible(review_visible);
-        if self.status_bar_visible(cx) && self.collaborative_workspace.read(cx).timeline_visible(cx)
-        {
-            regions.push((
-                CollaborativeFocusRegion::Status,
-                self.status_bar.read(cx).collaborative_focus_handle(),
-            ));
-        }
-        regions
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    fn focus_next_collaborative_region(
-        &mut self,
-        _: &FocusNextCollaborativeRegion,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.workspace_presentation != WorkspacePresentation::Collaborative {
-            return;
-        }
-        let regions = self.collaborative_focus_regions(cx);
-        // The composer is nested inside the timeline, so prefer its specific
-        // focus target over the containing timeline region.
-        let current = regions
-            .iter()
-            .find(|(_, handle)| handle.is_focused(window))
-            .or_else(|| {
-                regions
-                    .iter()
-                    .rev()
-                    .find(|(_, handle)| handle.contains_focused(window, cx))
-            })
-            .map(|(region, _)| *region);
-        let target = current
-            .and_then(|current| {
-                self.collaborative_focus_order.record_focus(current);
-                self.collaborative_focus_order.next(current)
-            })
-            .or_else(|| {
-                current
-                    .is_none()
-                    .then(|| self.collaborative_focus_order.restore())
-            });
-        if let Some((region, handle)) = target.and_then(|target| {
-            regions
-                .iter()
-                .find(|(region, _)| *region == target)
-                .cloned()
-        }) {
-            handle.focus(window, cx);
-            self.collaborative_focus_order.record_focus(region);
-        } else {
-            window.focus_next(cx);
-        }
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    fn focus_previous_collaborative_region(
-        &mut self,
-        _: &FocusPreviousCollaborativeRegion,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.workspace_presentation != WorkspacePresentation::Collaborative {
-            return;
-        }
-        let regions = self.collaborative_focus_regions(cx);
-        // The composer is nested inside the timeline, so prefer its specific
-        // focus target over the containing timeline region.
-        let current = regions
-            .iter()
-            .find(|(_, handle)| handle.is_focused(window))
-            .or_else(|| {
-                regions
-                    .iter()
-                    .rev()
-                    .find(|(_, handle)| handle.contains_focused(window, cx))
-            })
-            .map(|(region, _)| *region);
-        let target = current
-            .and_then(|current| {
-                self.collaborative_focus_order.record_focus(current);
-                self.collaborative_focus_order.previous(current)
-            })
-            .or_else(|| {
-                current
-                    .is_none()
-                    .then(|| self.collaborative_focus_order.restore())
-            });
-        if let Some((region, handle)) = target.and_then(|target| {
-            regions
-                .iter()
-                .find(|(region, _)| *region == target)
-                .cloned()
-        }) {
-            handle.focus(window, cx);
-            self.collaborative_focus_order.record_focus(region);
-        } else {
-            window.focus_prev(cx);
-        }
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    fn restore_collaborative_focus(
-        &mut self,
-        _: &RestoreCollaborativeFocus,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.workspace_presentation != WorkspacePresentation::Collaborative {
-            return;
-        }
-        let regions = self.collaborative_focus_regions(cx);
-        let target = self.collaborative_focus_order.restore();
-        if let Some((region, handle)) = regions
-            .iter()
-            .find(|(region, _)| *region == target)
-            .cloned()
-            .or_else(|| regions.first().cloned())
-        {
-            handle.focus(window, cx);
-            self.collaborative_focus_order.record_focus(region);
-        }
     }
 
     /// Multiworkspace uses this to add workspace action handling to itself
@@ -8909,39 +7842,7 @@ impl Workspace {
                         window.dispatch_action(action.boxed_clone(), cx);
                     }
                 },
-            ))
-            .on_action(cx.listener(Workspace::switch_to_editor_workspace));
-        #[cfg(feature = "multiplayer-tools")]
-        let div = div
-            .on_action(cx.listener(Workspace::switch_to_collaborative_workspace))
-            .on_action(cx.listener(Workspace::select_agent_review))
-            .on_action(cx.listener(Workspace::show_collaborative_review))
-            .on_action(cx.listener(Workspace::select_project_review))
-            .on_action(cx.listener(Workspace::toggle_collaborative_review))
-            .on_action(cx.listener(Workspace::focus_next_collaborative_region))
-            .on_action(cx.listener(Workspace::focus_previous_collaborative_region))
-            .on_action(cx.listener(Workspace::restore_collaborative_focus))
-            .on_key_down(cx.listener(|workspace, event: &KeyDownEvent, window, cx| {
-                if workspace.workspace_presentation != WorkspacePresentation::Collaborative
-                    || event.keystroke.key != "tab"
-                {
-                    return;
-                }
-                cx.stop_propagation();
-                if event.keystroke.modifiers.shift {
-                    workspace.focus_previous_collaborative_region(
-                        &FocusPreviousCollaborativeRegion,
-                        window,
-                        cx,
-                    );
-                } else {
-                    workspace.focus_next_collaborative_region(
-                        &FocusNextCollaborativeRegion,
-                        window,
-                        cx,
-                    );
-                }
-            }));
+            ));
         div.on_action(cx.listener(Self::close_inactive_items_and_panes))
             .on_action(cx.listener(Self::close_all_items_and_panes))
             .on_action(cx.listener(Self::close_item_in_all_panes))
@@ -9083,6 +7984,9 @@ impl Workspace {
                     workspace.toggle_dock(DockPosition::Bottom, window, cx);
                 },
             ))
+            .on_action(cx.listener(|workspace, _: &ToggleTopDock, window, cx| {
+                workspace.toggle_dock(DockPosition::Top, window, cx);
+            }))
             .on_action(cx.listener(
                 |workspace: &mut Workspace, _: &CloseActiveDock, window, cx| {
                     if !workspace.close_active_dock(window, cx) {
@@ -9544,65 +8448,6 @@ impl Workspace {
             .flatten()
     }
 
-    #[cfg(feature = "multiplayer-tools")]
-    pub(crate) fn collaborative_rail_fits(&self, window: &Window, cx: &App) -> bool {
-        window.viewport_size().width >= self.collaborative_rail_required_width(window, cx)
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    fn collaborative_rail_required_width(&self, window: &Window, cx: &App) -> Pixels {
-        let state = self.collaborative_workspace.read(cx).layout_state(cx);
-        let center_width = crate::collaborative_layout::PREFERRED_CENTER_WIDTH;
-        let mut required_width = center_width + px(state.rail_width());
-        for position in [DockPosition::Left, DockPosition::Right] {
-            if !state.dock_requested(position) || self.zoomed_position == Some(position) {
-                continue;
-            }
-            let dock = self.dock_at_position(position).read(cx);
-            let Some(panel) = dock.visible_panel() else {
-                continue;
-            };
-            let size_state = dock.stored_panel_size_state(panel.as_ref());
-            let width = self
-                .horizontal_dock_flex(position, panel.as_ref(), size_state, window, cx)
-                .map(|grow| center_width * grow)
-                .unwrap_or_else(|| {
-                    size_state
-                        .and_then(|state| state.size)
-                        .unwrap_or_else(|| panel.default_size(window, cx))
-                });
-            required_width += width.max(panel.min_size(window, cx).unwrap_or_default());
-        }
-        // Use requested widths against the current viewport, not bounds from the
-        // previous frame: hiding the rail changes those bounds and can oscillate.
-        required_width
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    pub(crate) fn grow_window_for_collaborative_rail(&self, window: &mut Window, cx: &App) {
-        if self.workspace_presentation() != WorkspacePresentation::Collaborative
-            || window.is_fullscreen()
-        {
-            return;
-        }
-        let current_size = window.viewport_size();
-        let required_width = self.collaborative_rail_required_width(window, cx);
-        if required_width <= current_size.width {
-            return;
-        }
-        let Some(display) = window.display(cx) else {
-            return;
-        };
-        let bounds = window.bounds();
-        let frame_width = (bounds.size.width - current_size.width).max(px(0.));
-        let available_width = (display.visible_bounds().right() - bounds.origin.x - frame_width)
-            .max(current_size.width);
-        let width = required_width.min(available_width);
-        if width > current_size.width {
-            window.resize(gpui::size(width, current_size.height));
-        }
-    }
-
     fn render_dock(
         &self,
         position: DockPosition,
@@ -9610,7 +8455,23 @@ impl Workspace {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<Stateful<Div>> {
-        if self.zoomed_position == Some(position) {
+        self.render_dock_at(position, dock, false, window, cx)
+    }
+
+    fn render_top_dock(&self, window: &mut Window, cx: &mut App) -> Option<Stateful<Div>> {
+        self.render_dock(DockPosition::Top, &self.top_dock, window, cx)
+    }
+
+    fn render_dock_at(
+        &self,
+        position: DockPosition,
+        dock: &Entity<Dock>,
+        overlay: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Stateful<Div>> {
+        if self.zoomed_position == Some(position) || overlay != dock.read(cx).is_overlay_visible(cx)
+        {
             return None;
         }
 
@@ -9631,12 +8492,14 @@ impl Workspace {
             DockPosition::Left => ("left-dock", "Left dock"),
             DockPosition::Right => ("right-dock", "Right dock"),
             DockPosition::Bottom => ("bottom-dock", "Bottom dock"),
+            DockPosition::Top => ("top-dock", "Top dock"),
         };
         let dock_is_open = dock.read(cx).is_open();
         let a11y_active = window.is_a11y_active();
 
         let mut container = div()
             .id(dock_element_id)
+            .debug_selector(|| dock_element_id.to_owned())
             .when(dock_is_open, |this| {
                 this.role(gpui::Role::Complementary)
                     .aria_label(dock_label)
@@ -9656,6 +8519,22 @@ impl Workspace {
         let dock = dock.read(cx);
         if let Some(panel) = dock.visible_panel() {
             let size_state = dock.stored_panel_size_state(panel.as_ref());
+            if overlay {
+                let size = size_state
+                    .and_then(|state| state.size)
+                    .unwrap_or_else(|| panel.default_size(window, cx));
+                let overlay = container.absolute().occlude().shadow_lg();
+                return Some(match position {
+                    DockPosition::Left => overlay.left_0().top_0().bottom_0().w(size).max_w_full(),
+                    DockPosition::Right => {
+                        overlay.right_0().top_0().bottom_0().w(size).max_w_full()
+                    }
+                    DockPosition::Bottom => {
+                        overlay.bottom_0().left_0().right_0().h(size).max_h_full()
+                    }
+                    DockPosition::Top => overlay.top_0().left_0().right_0().h(size).max_h_full(),
+                });
+            }
             let min_size = panel.min_size(window, cx);
             if position.axis() == Axis::Horizontal {
                 let flex_grow =
@@ -9692,26 +8571,11 @@ impl Workspace {
     }
 
     /// Returns the currently-visible major window regions ("parts"), in a stable
-    /// cyclic order: title bar, left dock, editor, right dock, bottom dock,
+    /// cyclic order: title bar, top dock, left dock, editor, right dock, bottom dock,
     /// status bar. Closed docks are skipped. Used by
     /// [`FocusNextPart`]/[`FocusPreviousPart`] so keyboard and screen-reader
     /// users can move between regions without a mouse.
     fn focusable_parts(&mut self, cx: &App) -> Vec<FocusablePart> {
-        #[cfg(feature = "multiplayer-tools")]
-        if self.workspace_presentation == WorkspacePresentation::Collaborative {
-            let mut parts = Vec::new();
-            if self.titlebar_item.is_some() {
-                parts.push(FocusablePart::toolbar(self.titlebar_focus_handle.clone()));
-            }
-            parts.extend(self.collaborative_focus_regions(cx).into_iter().map(
-                |(region, handle)| match region {
-                    CollaborativeFocusRegion::Status => FocusablePart::toolbar(handle),
-                    _ => FocusablePart::landmark(handle.clone(), handle),
-                },
-            ));
-            return parts;
-        }
-
         // The interactive focus target inside an open dock: the active panel, or
         // the dock itself as a fallback. This is what region navigation focuses
         // when no screen reader is active (preserving the previous behavior).
@@ -9734,6 +8598,10 @@ impl Workspace {
             // its first control rather than the toolbar container.
             parts.push(FocusablePart::toolbar(self.titlebar_focus_handle.clone()));
         }
+        parts.extend(dock_part(
+            &self.top_dock,
+            &self.region_focus_handles.top_dock,
+        ));
         parts.extend(dock_part(
             &self.left_dock,
             &self.region_focus_handles.left_dock,
@@ -9862,6 +8730,7 @@ impl Workspace {
     ) -> impl IntoElement {
         div()
             .id("editor-region")
+            .debug_selector(|| "editor-region".to_owned())
             .role(gpui::Role::Main)
             .aria_label("Editor")
             .when(window.is_a11y_active(), |this| {
@@ -9882,6 +8751,15 @@ impl Workspace {
             .root::<MultiWorkspace>()
             .flatten()
             .map(|multi_workspace| multi_workspace.read(cx).workspace().clone())
+    }
+
+    pub fn is_tool_window(window: &Window) -> bool {
+        window.root::<dock::PanelWindow>().flatten().is_some()
+    }
+
+    pub fn tool_window_modal_layer(window: &Window, cx: &App) -> Option<Entity<ModalLayer>> {
+        let panel_window = window.root::<dock::PanelWindow>().flatten()?;
+        Some(panel_window.read(cx).modal_layer.clone())
     }
 
     pub fn zoomed_item(&self) -> Option<&AnyWeakView> {
@@ -9954,7 +8832,9 @@ impl Workspace {
         match dock_pos {
             DockPosition::Left => self.resize_left_dock(new_size, window, cx),
             DockPosition::Right => self.resize_right_dock(new_size, window, cx),
-            DockPosition::Bottom => self.resize_bottom_dock(new_size, window, cx),
+            DockPosition::Top | DockPosition::Bottom => {
+                self.resize_vertical_dock(dock_pos, new_size, window, cx);
+            }
         }
     }
 
@@ -9962,14 +8842,17 @@ impl Workspace {
         let workspace_width = self.bounds.size.width;
         let mut size = new_size.min(workspace_width - RESIZE_HANDLE_SIZE);
 
-        self.right_dock.read_with(cx, |right_dock, cx| {
+        if !self.left_dock.read(cx).is_overlay_visible(cx)
+            && !self.right_dock.read(cx).is_overlay_visible(cx)
+        {
+            let right_dock = self.right_dock.read(cx);
             let right_dock_size = right_dock
                 .stored_active_panel_size(window, cx)
                 .unwrap_or(Pixels::ZERO);
             if right_dock_size + size > workspace_width {
                 size = workspace_width - right_dock_size
             }
-        });
+        }
 
         let flex_grow = self.dock_flex_for_size(DockPosition::Left, size, window, cx);
         self.left_dock.update(cx, |left_dock, cx| {
@@ -9987,14 +8870,17 @@ impl Workspace {
     fn resize_right_dock(&mut self, new_size: Pixels, window: &mut Window, cx: &mut App) {
         let workspace_width = self.bounds.size.width;
         let mut size = new_size.min(workspace_width - RESIZE_HANDLE_SIZE);
-        self.left_dock.read_with(cx, |left_dock, cx| {
+        if !self.right_dock.read(cx).is_overlay_visible(cx)
+            && !self.left_dock.read(cx).is_overlay_visible(cx)
+        {
+            let left_dock = self.left_dock.read(cx);
             let left_dock_size = left_dock
                 .stored_active_panel_size(window, cx)
                 .unwrap_or(Pixels::ZERO);
             if left_dock_size + size > workspace_width {
                 size = workspace_width - left_dock_size
             }
-        });
+        }
         let flex_grow = self.dock_flex_for_size(DockPosition::Right, size, window, cx);
         self.right_dock.update(cx, |right_dock, cx| {
             if WorkspaceSettings::get_global(cx)
@@ -10008,16 +8894,41 @@ impl Workspace {
         });
     }
 
-    fn resize_bottom_dock(&mut self, new_size: Pixels, window: &mut Window, cx: &mut App) {
-        let size = new_size.min(self.bounds.bottom() - RESIZE_HANDLE_SIZE - self.bounds.top());
-        self.bottom_dock.update(cx, |bottom_dock, cx| {
+    fn resize_vertical_dock(
+        &mut self,
+        position: DockPosition,
+        new_size: Pixels,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let (dock, opposite) = if position == DockPosition::Top {
+            (&self.top_dock, &self.bottom_dock)
+        } else {
+            (&self.bottom_dock, &self.top_dock)
+        };
+        let opposite = opposite.read(cx);
+        let opposite_size = if !dock.read(cx).is_overlay_visible(cx)
+            && opposite.is_open()
+            && !opposite.is_overlay_visible(cx)
+            && self.zoomed_position != Some(opposite.position())
+        {
+            opposite
+                .stored_active_panel_size(window, cx)
+                .unwrap_or_default()
+        } else {
+            Pixels::ZERO
+        };
+        let available =
+            (self.bounds.size.height - RESIZE_HANDLE_SIZE - opposite_size).max(Pixels::ZERO);
+        let size = new_size.min(available);
+        dock.update(cx, |dock, cx| {
             if WorkspaceSettings::get_global(cx)
                 .resize_all_panels_in_dock
-                .contains(&DockPosition::Bottom)
+                .contains(&position)
             {
-                bottom_dock.resize_all_panels(Some(size), None, window, cx);
+                dock.resize_all_panels(Some(size), None, window, cx);
             } else {
-                bottom_dock.resize_active_panel(Some(size), None, window, cx);
+                dock.resize_active_panel(Some(size), None, window, cx);
             }
         });
     }
@@ -10415,6 +9326,7 @@ struct RegionFocusHandles {
     left_dock: FocusHandle,
     right_dock: FocusHandle,
     bottom_dock: FocusHandle,
+    top_dock: FocusHandle,
     editor: FocusHandle,
 }
 
@@ -10424,6 +9336,7 @@ impl RegionFocusHandles {
             left_dock: cx.focus_handle(),
             right_dock: cx.focus_handle(),
             bottom_dock: cx.focus_handle(),
+            top_dock: cx.focus_handle(),
             editor: cx.focus_handle(),
         }
     }
@@ -10433,6 +9346,7 @@ impl RegionFocusHandles {
             DockPosition::Left => &self.left_dock,
             DockPosition::Right => &self.right_dock,
             DockPosition::Bottom => &self.bottom_dock,
+            DockPosition::Top => &self.top_dock,
         }
     }
 }
@@ -10521,10 +9435,6 @@ fn adjust_open_docks_size_by_px(
 
 impl Focusable for Workspace {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        #[cfg(feature = "multiplayer-tools")]
-        if self.workspace_presentation == WorkspacePresentation::Collaborative {
-            return self.collaborative_workspace.focus_handle(cx);
-        }
         self.active_pane.focus_handle(cx)
     }
 }
@@ -10691,13 +9601,15 @@ impl Render for Workspace {
                                                     )
                                                 });
 
-                                                this.bottom_dock.update(cx, |dock, cx| {
-                                                    dock.clamp_panel_size(
-                                                        bounds.size.height,
-                                                        window,
-                                                        cx,
-                                                    )
-                                                });
+                                                for dock in [&this.bottom_dock, &this.top_dock] {
+                                                    dock.update(cx, |dock, cx| {
+                                                        dock.clamp_panel_size(
+                                                            bounds.size.height,
+                                                            window,
+                                                            cx,
+                                                        )
+                                                    });
+                                                }
                                             }
                                         })
                                     },
@@ -10733,9 +9645,18 @@ impl Render for Workspace {
                                                     );
                                                 }
                                                 DockPosition::Bottom => {
-                                                    workspace.resize_bottom_dock(
+                                                    workspace.resize_vertical_dock(
+                                                        DockPosition::Bottom,
                                                         workspace.bounds.bottom()
                                                             - e.event.position.y,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                                DockPosition::Top => {
+                                                    workspace.resize_vertical_dock(
+                                                        DockPosition::Top,
+                                                        e.event.position.y - workspace.bounds.top(),
                                                         window,
                                                         cx,
                                                     );
@@ -10746,8 +9667,13 @@ impl Render for Workspace {
                                     },
                                 ))
                             })
-                            .child(match self.workspace_presentation() {
-                                WorkspacePresentation::Editor => (match bottom_dock_layout {
+                            .children(self.render_top_dock(window, cx))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .w_full()
+                                    .child(match bottom_dock_layout {
                                     BottomDockLayout::Full => div()
                                         .flex()
                                         .flex_col()
@@ -10981,31 +9907,20 @@ impl Render for Workspace {
                                             window,
                                             cx,
                                         )),
-                                })
-                                .into_any_element(),
-                                #[cfg(feature = "multiplayer-tools")]
-                                WorkspacePresentation::Collaborative => {
-                                    let layout_state = self.collaborative_workspace.read(cx).layout_state(cx);
-                                    v_flex()
-                                        .size_full()
-                                        .overflow_hidden()
-                                        .child(
-                                            h_flex()
-                                                .flex_1()
-                                                .min_h_0()
-                                                .overflow_hidden()
-                                                .when(layout_state.dock_requested(DockPosition::Left), |this| this.children(self.render_dock(DockPosition::Left, &self.left_dock, window, cx)))
-                                                .child(div().flex_1().min_w_0().h_full().overflow_hidden().child(self.collaborative_workspace.clone()))
-                                                .when(layout_state.dock_requested(DockPosition::Right), |this| this.children(self.render_dock(DockPosition::Right, &self.right_dock, window, cx))),
-                                        )
-                                        .when(layout_state.dock_requested(DockPosition::Bottom), |this| this.child(div().w_full().children(self.render_dock(DockPosition::Bottom, &self.bottom_dock, window, cx))))
-                                        .into_any_element()
-                                }
-                                #[cfg(not(feature = "multiplayer-tools"))]
-                                WorkspacePresentation::Collaborative => unreachable!(
-                                    "effective workspace presentation is always Editor without multiplayer-tools"
-                                ),
-                            })
+                                }),
+                            )
+                            .children(
+                                [
+                                    (DockPosition::Left, &self.left_dock),
+                                    (DockPosition::Right, &self.right_dock),
+                                    (DockPosition::Bottom, &self.bottom_dock),
+                                    (DockPosition::Top, &self.top_dock),
+                                ]
+                                .into_iter()
+                                .filter_map(|(position, dock)| {
+                                    self.render_dock_at(position, dock, true, window, cx)
+                                }),
+                            )
                             .children(self.zoomed.as_ref().and_then(|view| {
                                 let zoomed_view = view.upgrade()?;
                                 let div = div()
@@ -11026,12 +9941,13 @@ impl Render for Workspace {
                                     Some(DockPosition::Left) => div.right_2().border_r_1(),
                                     Some(DockPosition::Right) => div.left_2().border_l_1(),
                                     Some(DockPosition::Bottom) => div.top_2().border_t_1(),
+                                    Some(DockPosition::Top) => div.bottom_2().border_b_1(),
                                     None => div.top_2().bottom_2().left_2().right_2().border_1(),
                                 })
                             }))
                             .children(self.render_notifications(window, cx)),
                     )
-                    .when(self.status_bar_visible(cx) && self.workspace_presentation() == WorkspacePresentation::Editor, |parent| {
+                    .when(self.status_bar_visible(cx), |parent| {
                         parent.child(div().w_full().flex_none().child(self.status_bar.clone()))
                     })
                     .child(self.toast_layer.clone()),
@@ -11393,9 +10309,6 @@ actions!(
     [
         /// Opens the channel notes for the current call.
         ///
-        /// Use `collab_panel::OpenSelectedChannelNotes` to open the channel notes for the selected
-        /// channel in the collab panel.
-        ///
         /// If you want to open a specific channel, use `zed::OpenZedUrl` with a channel notes URL -
         /// can be copied via "Copy link to section" in the context menu of the channel notes
         /// buffer. These URLs look like `https://zed.dev/channel/channel-name-CHANNEL_ID/notes`.
@@ -11412,8 +10325,6 @@ actions!(
         ScreenShare,
         /// Copies the current room name and session id for debugging purposes.
         CopyRoomId,
-        /// Opens the native collaboration panel for collaborators and invitations.
-        OpenCollaborators,
     ]
 );
 
@@ -11422,15 +10333,6 @@ actions!(
 #[action(namespace = collab)]
 #[serde(deny_unknown_fields)]
 pub struct OpenChannelNotesById {
-    pub channel_id: u64,
-}
-
-/// Opens canonical channel messages and their composer, independently of channel notes.
-#[cfg(feature = "multiplayer-tools")]
-#[derive(Clone, PartialEq, Deserialize, JsonSchema, Action)]
-#[action(namespace = collab)]
-#[serde(deny_unknown_fields)]
-pub struct OpenChannelMessagesById {
     pub channel_id: u64,
 }
 
@@ -12429,185 +11331,6 @@ pub fn open_remote_project_with_existing_connection(
             cx,
         )
         .await
-    })
-}
-
-fn doctor_reopen_settings_inputs(project: &Entity<Project>, cx: &App) -> Result<serde_json::Value> {
-    let settings = cx.global::<SettingsStore>();
-    let mut roots = project
-        .read(cx)
-        .visible_worktrees(cx)
-        .map(|root| root.read(cx).id())
-        .collect::<Vec<_>>();
-    roots.sort();
-    let local = roots
-        .into_iter()
-        .flat_map(|root| {
-            settings
-                .local_settings(root)
-                .map(move |(path, content)| (root.to_usize(), path, content))
-        })
-        .collect::<Vec<_>>();
-    serde_json::to_value((settings.merged_settings(), local)).map_err(Into::into)
-}
-
-pub fn doctor_reopen_remote_workspaces(
-    previous_project: Entity<Project>,
-    replacement: Entity<remote::RemoteClient>,
-    expected_workspaces: Vec<(EntityId, EntityId)>,
-    requesting_item: Option<EntityId>,
-    doctor_action: Box<dyn gpui::Action>,
-    cancelled: Shared<futures::future::BoxFuture<'static, ()>>,
-    cx: &mut App,
-) -> Task<Result<usize>> {
-    let prepared = (|| {
-        let previous_client = previous_project
-            .read(cx)
-            .remote_client()
-            .context("Original owned remote connection is unavailable")?;
-        anyhow::ensure!(
-            previous_client != replacement,
-            "Reopening requires the observed fresh connection"
-        );
-        let connection_options = previous_client.read(cx).connection_options();
-        anyhow::ensure!(
-            replacement.read(cx).connection_options() == connection_options
-                && replacement.read(cx).connection().is_some(),
-            "Replacement connection identity/readiness changed"
-        );
-        let mut targets = Vec::new();
-        for window in cx
-            .windows()
-            .into_iter()
-            .filter_map(|window| window.downcast::<MultiWorkspace>())
-        {
-            for workspace in window.read(cx)?.workspaces() {
-                let owner = workspace.read(cx);
-                let project = owner.project();
-                if project
-                    .read(cx)
-                    .remote_client()
-                    .is_none_or(|client| client != previous_client)
-                {
-                    continue;
-                }
-                let identity = (workspace.entity_id(), project.entity_id());
-                anyhow::ensure!(
-                    expected_workspaces.contains(&identity),
-                    "Unreviewed remote workspace appeared; reopening is incomplete"
-                );
-                project.read(cx).doctor_remote_restart_idle(true, cx)?;
-                anyhow::ensure!(
-                    owner.restart_setup_blocker().is_none()
-                        && owner.items(cx).all(|item| !item.is_dirty(cx)
-                            && (Some(item.item_id()) == requesting_item
-                                || item.restart_blocker(cx).is_none())),
-                    "Resolve new dirty or active workspace work before reopening"
-                );
-                let paths = project
-                    .read(cx)
-                    .visible_worktrees(cx)
-                    .map(|root| root.read(cx).abs_path().to_path_buf())
-                    .collect::<Vec<_>>();
-                anyhow::ensure!(!paths.is_empty(), "Remote project roots disappeared");
-                anyhow::ensure!(
-                    project.read(cx).visible_worktrees(cx).all(|root| project
-                        .read(cx)
-                        .doctor_observation(root.read(cx).id(), cx)
-                        .trusted
-                        == Some(true)),
-                    "Remote worktree authority changed"
-                );
-                targets.push((
-                    window,
-                    workspace.clone(),
-                    project.clone(),
-                    paths,
-                    owner.app_state().clone(),
-                ));
-            }
-        }
-        anyhow::ensure!(
-            !targets.is_empty() && targets.len() == expected_workspaces.len(),
-            "Reviewed remote workspace set changed; no implicit reopening"
-        );
-        Ok::<_, anyhow::Error>((connection_options, targets))
-    })();
-    let (connection_options, targets) = match prepared {
-        Ok(prepared) => prepared,
-        Err(error) => return Task::ready(Err(error)),
-    };
-    cx.spawn(async move |cx| {
-        let mut projects = HashMap::<EntityId, Entity<Project>>::default();
-        let mut reopened = 0;
-        for (window, source, previous, paths, app_state) in &targets {
-            anyhow::ensure!(cancelled.clone().now_or_never().is_none(), "Reopened {reopened} of {} workspaces; cancelled without replay; an idle replacement may remain", targets.len());
-            let project = cx.update(|cx| {
-                anyhow::ensure!(replacement.read(cx).connection().is_some(), "Replacement disconnected before reopening");
-                let owner = source.read(cx);
-                anyhow::ensure!(owner.project() == previous && owner.restart_setup_blocker().is_none() && owner.items(cx).all(|item| !item.is_dirty(cx) && (Some(item.item_id()) == requesting_item || item.restart_blocker(cx).is_none())), "Workspace changed after restart; reopening is incomplete");
-                previous.read(cx).doctor_remote_restart_idle(true, cx)?;
-                anyhow::ensure!(owner.all_docks().into_iter().all(|dock| dock.read(cx).restart_blockers(cx).next().is_none()), "Remote dock work appeared after review");
-                let current_paths = previous.read(cx).visible_worktrees(cx).map(|root| root.read(cx).abs_path().to_path_buf()).collect::<Vec<_>>();
-                anyhow::ensure!(current_paths == *paths && previous.read(cx).visible_worktrees(cx).all(|root| previous.read(cx).doctor_observation(root.read(cx).id(), cx).trusted == Some(true)), "Reviewed remote roots or trust changed before reopening");
-                if let Some(project) = projects.get(&previous.entity_id()) { return Ok(project.clone()); }
-                let project = Project::remote(replacement.clone(), app_state.client.clone(), app_state.node_runtime.clone(), app_state.user_store.clone(), app_state.languages.clone(), app_state.fs.clone(), true, cx);
-                projects.insert(previous.entity_id(), project.clone());
-                Ok::<_, anyhow::Error>(project)
-            })?;
-            let (revoked, _trust_subscription, _settings_subscription) = cx.update(|cx| {
-                let trust = TrustedWorktrees::try_get_global(cx).context("Worktree authority owner disappeared")?;
-                let previous_store = previous.read(cx).worktree_store().downgrade();
-                let inputs = doctor_reopen_settings_inputs(previous, cx)?;
-                let input_project = previous.clone();
-                let (sender, receiver) = futures::channel::oneshot::channel();
-                let sender = Rc::new(RefCell::new(Some(sender)));
-                let trust_subscription = cx.subscribe(&trust, {
-                    let sender = sender.clone();
-                    move |_, event, _| {
-                        if matches!(event, TrustedWorktreesEvent::Restricted(store, _) if *store == previous_store) {
-                            if let Some(sender) = sender.borrow_mut().take() {
-                                if sender.send("Selected worktree authority was revoked".to_string()).is_err() { log::debug!("Doctor project reopening already ended before restriction delivery"); }
-                            }
-                        }
-                    }
-                });
-                let settings_subscription = cx.observe_global::<SettingsStore>(move |cx| {
-                    let reason = match doctor_reopen_settings_inputs(&input_project, cx) {
-                        Ok(current) if current == inputs => return,
-                        Ok(_) => "Reviewed global or project settings changed".to_string(),
-                        Err(error) => format!("Settings authority cannot be observed: {error}"),
-                    };
-                    if let Some(sender) = sender.borrow_mut().take() {
-                        if sender.send(reason).is_err() { log::debug!("Doctor project reopening already ended before settings change delivery"); }
-                    }
-                });
-                Ok::<_, anyhow::Error>((receiver, trust_subscription, settings_subscription))
-            })?;
-            let opening = open_remote_project_with_existing_connection(connection_options.clone(), project, paths.clone(), app_state.clone(), *window, None, Some(source.downgrade()), cx).fuse();
-            let cancellation = cancelled.clone().fuse();
-            let revoked = revoked.fuse();
-            futures::pin_mut!(opening, cancellation, revoked);
-            let result = futures::select_biased! {
-                _ = cancellation => anyhow::bail!("Reopened {reopened} of {} workspaces; project opening cancelled without replay; partial stores or an idle replacement may remain", targets.len()),
-                reason = revoked => anyhow::bail!("Reopened {reopened} of {} workspaces; {} during project opening; partial stores or an idle replacement may remain; no replay or verified recovery", targets.len(), reason.unwrap_or_else(|_| "Authority observation ended without a result".to_string())),
-                result = opening => result,
-            };
-            let (workspace, _) = result.with_context(|| format!("Reopened {reopened} of {} workspaces; fresh Project reopening failed without replay", targets.len()))?;
-            anyhow::ensure!(cancelled.clone().now_or_never().is_none(), "Fresh Project opened but Doctor navigation cancelled; no replay");
-            cx.update(|cx| {
-                let current_paths = previous.read(cx).visible_worktrees(cx).map(|root| root.read(cx).abs_path().to_path_buf()).collect::<Vec<_>>();
-                anyhow::ensure!(current_paths == *paths && previous.read(cx).visible_worktrees(cx).all(|root| previous.read(cx).doctor_observation(root.read(cx).id(), cx).trusted == Some(true)), "Roots or authority changed after project opening; recovery is incomplete");
-                anyhow::ensure!(workspace.read(cx).project().read(cx).remote_client().is_some_and(|client| client == replacement) && replacement.read(cx).connection().is_some(), "Opened project no longer belongs to the observed replacement");
-                Ok::<_, anyhow::Error>(())
-            })?;
-            window.update(cx, |_, window, cx| {
-                workspace.read(cx).focus_handle(cx).focus(window, cx);
-                window.dispatch_action(doctor_action.boxed_clone(), cx);
-            })?;
-            reopened += 1;
-        }
-        Ok(reopened)
     })
 }
 
@@ -13658,7 +12381,7 @@ fn load_legacy_panel_size(
     let json = kvp.read_kvp(&legacy_key).log_err().flatten()?;
     let state = serde_json::from_str::<LegacyPanelState>(&json).log_err()?;
     let size = match dock_position {
-        DockPosition::Bottom => state.height,
+        DockPosition::Bottom | DockPosition::Top => state.height,
         DockPosition::Left | DockPosition::Right => state.width,
     }?;
 
@@ -13671,9 +12394,6 @@ fn load_legacy_panel_size(
 #[cfg(test)]
 mod tests {
     use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
-
-    #[cfg(feature = "multiplayer-tools")]
-    use std::cell::Cell;
 
     use super::*;
     use crate::{
@@ -13924,118 +12644,6 @@ mod tests {
                 assert_eq!(workspace.project().read(cx).worktrees(cx).count(), 1);
             })
             .expect("inspect restored window");
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    #[gpui::test]
-    async fn collaborative_restore_reconciles_unrestorable_native_items(cx: &mut TestAppContext) {
-        init_test(cx);
-        let app_state = cx.update(AppState::test);
-        cx.update(|cx| {
-            register_serializable_item::<TestItem>(cx);
-            cx.update_global::<SettingsStore, _>(|store, cx| {
-                store.update_user_settings(cx, |settings| {
-                    settings.workspace.workspace_presentation =
-                        Some(WorkspacePresentation::Collaborative);
-                });
-            });
-        });
-        let project = Project::test(app_state.fs.clone(), [], cx).await;
-        let key_value_store = cx.update(|cx| db::kvp::KeyValueStore::global(cx));
-
-        for (index, (item_kind, review_requested)) in [
-            ("unavailable-item-kind", true),
-            ("unavailable-item-kind", false),
-            ("TestItem", true),
-            ("TestItem", false),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let workspace_id = WorkspaceId::from_i64(10_800 + index as i64);
-            collaborative_layout_persistence::write_collaborative_layout_state(
-                &key_value_store,
-                workspace_id,
-                collaborative_layout_persistence::CollaborativeLayoutState::default()
-                    .with_native_editor_active(true)
-                    .with_review_requested(review_requested),
-            )
-            .await
-            .expect("persist native review presentation");
-            let (workspace, window_context) = cx.add_window_view({
-                let project = project.clone();
-                let app_state = app_state.clone();
-                move |window, cx| Workspace::new(Some(workspace_id), project, app_state, window, cx)
-            });
-            let provider = window_context.new(|_| Empty);
-            workspace.update(window_context, |workspace, cx| {
-                assert!(workspace.collaborative_native_editor_active(cx));
-                workspace
-                    .register_collaborative_review_provider(
-                        CollaborativeReviewSlot::ProjectChanges,
-                        &project,
-                        provider.clone().into(),
-                        cx,
-                    )
-                    .expect("register retained provider");
-            });
-            let serialized = SerializedWorkspace {
-                id: workspace_id,
-                location: SerializedWorkspaceLocation::Local,
-                paths: Default::default(),
-                identity_paths: None,
-                center_group: SerializedPaneGroup::Pane(SerializedPane::new(
-                    vec![SerializedItem::new(item_kind, 1, true, false)],
-                    true,
-                    0,
-                )),
-                window_bounds: None,
-                centered_layout: false,
-                workspace_presentation: WorkspacePresentation::Collaborative,
-                display: None,
-                docks: Default::default(),
-                session_id: None,
-                bookmarks: Default::default(),
-                breakpoints: Default::default(),
-                user_toolchains: Default::default(),
-                window_id: None,
-            };
-            workspace
-                .update_in(window_context, |_, window, cx| {
-                    Workspace::load_workspace(serialized, vec![], window, cx)
-                })
-                .await
-                .expect("restore workspace even when an item cannot deserialize");
-            window_context.run_until_parked();
-            workspace.read_with(window_context, |workspace, cx| {
-                let restored = item_kind == "TestItem";
-                assert_eq!(
-                    workspace.active_pane().read(cx).items_len(),
-                    usize::from(restored)
-                );
-                assert_eq!(workspace.collaborative_native_editor_active(cx), restored);
-                assert_eq!(
-                    workspace
-                        .collaborative_workspace
-                        .read(cx)
-                        .layout_state(cx)
-                        .review_requested(),
-                    review_requested
-                );
-                assert_eq!(
-                    workspace
-                        .collaborative_review()
-                        .selected_view()
-                        .expect("retained review provider")
-                        .entity_id(),
-                    provider.entity_id(),
-                );
-                assert_eq!(
-                    workspace.collaborative_review_view(cx).is_some(),
-                    review_requested
-                );
-            });
-        }
     }
 
     #[gpui::test]
@@ -15199,61 +13807,6 @@ mod tests {
         });
     }
 
-    #[cfg(feature = "multiplayer-tools")]
-    #[gpui::test]
-    async fn test_refollowing_agent_preserves_current_focus_in_collaborative_workspace(
-        cx: &mut TestAppContext,
-    ) {
-        init_test(cx);
-        cx.update(|cx| {
-            cx.update_global::<SettingsStore, _>(|store, cx| {
-                store.update_user_settings(cx, |settings| {
-                    settings.workspace.workspace_presentation =
-                        Some(WorkspacePresentation::Collaborative);
-                });
-            });
-        });
-        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
-        let (workspace, cx) =
-            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
-        let unrelated_focus = cx.update(|_, cx| cx.focus_handle());
-        workspace.update_in(cx, |workspace, window, cx| {
-            assert_eq!(
-                workspace.workspace_presentation(),
-                WorkspacePresentation::Collaborative,
-            );
-            workspace.follow(CollaboratorId::Agent, window, cx);
-            assert!(workspace.is_being_followed(CollaboratorId::Agent));
-            let pane = workspace.active_pane().clone();
-            let pane_focus = pane.focus_handle(cx);
-            let retained_view = ViewId {
-                creator: CollaboratorId::Agent,
-                id: 98_001,
-            };
-            workspace
-                .follower_states
-                .get_mut(&CollaboratorId::Agent)
-                .expect("canonical Agent follower state")
-                .active_view_id = Some(retained_view);
-            for focus in [workspace.focus_handle(cx), unrelated_focus.clone()] {
-                window.focus(&focus, cx);
-                assert!(focus.is_focused(window));
-                workspace.follow(CollaboratorId::Agent, window, cx);
-                assert!(
-                    focus.is_focused(window),
-                    "re-follow must not steal current input"
-                );
-                assert!(!pane_focus.is_focused(window));
-                let follower = workspace
-                    .follower_states
-                    .get(&CollaboratorId::Agent)
-                    .expect("following remains active");
-                assert_eq!(follower.center_pane.entity_id(), pane.entity_id());
-                assert_eq!(follower.active_view_id, Some(retained_view));
-            }
-        });
-    }
-
     #[gpui::test]
     async fn test_autosave_on_focus_change_in_multibuffer(cx: &mut gpui::TestAppContext) {
         init_test(cx);
@@ -15527,1620 +14080,6 @@ mod tests {
             assert!(!pane.can_navigate_backward());
             assert!(pane.can_navigate_forward());
         });
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    #[gpui::test]
-    async fn collaborative_workspace_mounts(cx: &mut gpui::TestAppContext) {
-        init_test(cx);
-
-        let fs = FakeFs::new(cx.executor());
-        let project = Project::test(fs, [], cx).await;
-        let project_entity_id = project.entity_id();
-        let (multi_workspace, cx) =
-            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
-        let workspace =
-            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
-
-        cx.run_until_parked();
-        assert!(cx.debug_bounds("COLLABORATIVE-WORKSPACE").is_none());
-
-        let collaborative_workspace_switch = cx
-            .debug_bounds("OPEN-COLLABORATIVE-WORKSPACE")
-            .expect("Editor Workspace should expose a visible collaborative switch");
-        cx.simulate_click(
-            collaborative_workspace_switch.center(),
-            gpui::Modifiers::default(),
-        );
-        cx.run_until_parked();
-
-        assert!(cx.debug_bounds("COLLABORATIVE-WORKSPACE").is_some());
-        workspace.read_with(cx, |workspace, cx| {
-            assert_eq!(
-                workspace.workspace_presentation(),
-                WorkspacePresentation::Collaborative
-            );
-            assert_eq!(workspace.project().entity_id(), project_entity_id);
-            assert_eq!(
-                workspace
-                    .collaborative_workspace
-                    .read(cx)
-                    .project_entity_id(),
-                project_entity_id
-            );
-        });
-
-        cx.dispatch_action(SwitchToEditorWorkspace);
-        cx.run_until_parked();
-
-        assert_eq!(
-            workspace.read_with(cx, |workspace, _| workspace.workspace_presentation()),
-            WorkspacePresentation::Editor
-        );
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    #[gpui::test]
-    async fn collaborative_timeline_host_mounts_and_replaces_providers(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        init_test(cx);
-
-        let fs = FakeFs::new(cx.executor());
-        let project = Project::test(fs.clone(), [], cx).await;
-        let other_project = Project::test(fs, [], cx).await;
-        let (multi_workspace, cx) =
-            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
-        let workspace =
-            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
-        let first_timeline = cx.new(|_| Empty);
-        let replacement_timeline = cx.new(|_| Empty);
-
-        cx.dispatch_action(SwitchToCollaborativeWorkspace);
-        cx.run_until_parked();
-        assert!(cx.debug_bounds("COLLABORATIVE-TIMELINE-CONTENT").is_none());
-
-        workspace.update(cx, |workspace, cx| {
-            assert_eq!(
-                workspace
-                    .register_collaborative_timeline_provider(
-                        CollaborativeTimelineProvider::new(
-                            other_project,
-                            first_timeline.clone().into(),
-                        ),
-                        cx,
-                    )
-                    .expect_err("a timeline for another project must fail closed"),
-                CollaborativeTimelineRegistrationError::ProjectMismatch
-            );
-        });
-        let registration = workspace
-            .update(cx, |workspace, cx| {
-                workspace.register_collaborative_timeline_provider(
-                    CollaborativeTimelineProvider::new(
-                        project.clone(),
-                        first_timeline.clone().into(),
-                    ),
-                    cx,
-                )
-            })
-            .expect("the project timeline should register");
-        cx.run_until_parked();
-        assert!(cx.debug_bounds("COLLABORATIVE-TIMELINE-CONTENT").is_some());
-
-        workspace.update(cx, |workspace, cx| {
-            assert_eq!(
-                workspace
-                    .register_collaborative_timeline_provider(
-                        CollaborativeTimelineProvider::new(
-                            project.clone(),
-                            replacement_timeline.clone().into(),
-                        ),
-                        cx,
-                    )
-                    .expect_err("a second timeline must not replace the owner implicitly"),
-                CollaborativeTimelineRegistrationError::ProviderOccupied
-            );
-            assert!(workspace.unregister_collaborative_timeline_provider(registration, cx));
-            assert!(!workspace.unregister_collaborative_timeline_provider(registration, cx));
-        });
-        cx.run_until_parked();
-        assert!(cx.debug_bounds("COLLABORATIVE-TIMELINE-CONTENT").is_none());
-
-        let replacement = workspace
-            .update(cx, |workspace, cx| {
-                workspace.register_collaborative_timeline_provider(
-                    CollaborativeTimelineProvider::new(project, replacement_timeline.into()),
-                    cx,
-                )
-            })
-            .expect("an explicit replacement should register after removal");
-        cx.run_until_parked();
-        assert!(cx.debug_bounds("COLLABORATIVE-TIMELINE-CONTENT").is_some());
-        assert!(workspace.update(cx, |workspace, cx| {
-            workspace.unregister_collaborative_timeline_provider(replacement, cx)
-        }));
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    #[gpui::test]
-    async fn collaborative_channel_navigation_replaces_only_the_visible_surface(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        init_test(cx);
-
-        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
-        let (multi_workspace, cx) =
-            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
-        let workspace =
-            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
-        let agent_timeline = cx.new(|_| Empty);
-        let channel_timeline = cx.new(|_| Empty);
-
-        workspace
-            .update(cx, |workspace, cx| {
-                workspace.register_collaborative_timeline_provider(
-                    CollaborativeTimelineProvider::new(project, agent_timeline.clone().into()),
-                    cx,
-                )
-            })
-            .expect("agent timeline should register");
-        workspace
-            .update_in(cx, |workspace, window, cx| {
-                workspace.navigate_collaborative_to(
-                    collaborative_navigation::CollaborativeNavigationTarget::channel("42"),
-                    |_| true,
-                    window,
-                    cx,
-                )
-            })
-            .expect("channel navigation should succeed");
-
-        assert!(workspace.update(cx, |workspace, cx| {
-            workspace.set_collaborative_channel_timeline(42, channel_timeline.clone().into(), cx)
-        }));
-        workspace.read_with(cx, |workspace, _| {
-            assert_eq!(
-                workspace
-                    .collaborative_channel_timeline
-                    .as_ref()
-                    .map(|(_, view)| view.entity_id()),
-                Some(channel_timeline.entity_id())
-            );
-            assert_eq!(
-                workspace
-                    .collaborative_timeline
-                    .view()
-                    .map(|view| view.entity_id()),
-                Some(agent_timeline.entity_id()),
-                "channel selection must not destroy the authoritative ACP provider"
-            );
-        });
-
-        workspace
-            .update_in(cx, |workspace, window, cx| {
-                workspace.navigate_collaborative_to(
-                    collaborative_navigation::CollaborativeNavigationTarget::thread("thread-1"),
-                    |_| true,
-                    window,
-                    cx,
-                )
-            })
-            .expect("thread navigation should succeed");
-        workspace.read_with(cx, |workspace, _| {
-            assert!(workspace.collaborative_channel_timeline.is_none());
-        });
-        assert!(!workspace.update(cx, |workspace, cx| {
-            workspace.set_collaborative_channel_timeline(42, channel_timeline.into(), cx)
-        }));
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    #[gpui::test]
-    async fn collaborative_review_host(cx: &mut gpui::TestAppContext) {
-        init_test(cx);
-
-        let fs = FakeFs::new(cx.executor());
-        let project = Project::test(fs.clone(), [], cx).await;
-        let other_project = Project::test(fs, [], cx).await;
-        let (multi_workspace, cx) =
-            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
-        let workspace =
-            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
-        let agent_view = cx.new(|_| Empty);
-        let project_view = cx.new(|_| Empty);
-        let replacement_project_view = cx.new(|_| Empty);
-
-        workspace.read_with(cx, |workspace, _| {
-            assert_eq!(
-                workspace.collaborative_review().project().entity_id(),
-                project.entity_id()
-            );
-        });
-
-        workspace.update(cx, |workspace, cx| {
-            let error = workspace
-                .register_collaborative_review_provider(
-                    CollaborativeReviewSlot::AgentChanges,
-                    &other_project,
-                    agent_view.clone().into(),
-                    cx,
-                )
-                .expect_err("a provider from another Project entity must fail closed");
-            assert_eq!(error, CollaborativeReviewRegistrationError::ProjectMismatch);
-        });
-
-        let agent_registration = workspace.update(cx, |workspace, cx| {
-            workspace
-                .register_collaborative_review_provider(
-                    CollaborativeReviewSlot::AgentChanges,
-                    &project,
-                    agent_view.clone().into(),
-                    cx,
-                )
-                .expect("the canonical project provider should register")
-        });
-        workspace.update(cx, |workspace, cx| {
-            let error = workspace
-                .register_collaborative_review_provider(
-                    CollaborativeReviewSlot::AgentChanges,
-                    &project,
-                    project_view.clone().into(),
-                    cx,
-                )
-                .expect_err("a slot must have only one provider");
-            assert_eq!(
-                error,
-                CollaborativeReviewRegistrationError::SlotOccupied(
-                    CollaborativeReviewSlot::AgentChanges
-                )
-            );
-        });
-        let project_registration = workspace.update(cx, |workspace, cx| {
-            workspace
-                .register_collaborative_review_provider(
-                    CollaborativeReviewSlot::ProjectChanges,
-                    &project,
-                    project_view.clone().into(),
-                    cx,
-                )
-                .expect("the other review slot should register independently")
-        });
-
-        workspace.read_with(cx, |workspace, cx| {
-            assert_eq!(
-                workspace.collaborative_review().selected_slot(),
-                Some(CollaborativeReviewSlot::AgentChanges)
-            );
-            assert_eq!(
-                workspace
-                    .collaborative_review_view(cx)
-                    .expect("expanded review should expose the selected provider")
-                    .entity_id(),
-                agent_view.entity_id()
-            );
-        });
-
-        workspace.update(cx, |workspace, cx| {
-            assert!(
-                workspace
-                    .select_collaborative_review_provider(
-                        CollaborativeReviewSlot::ProjectChanges,
-                        cx
-                    )
-                    .expect("the registered project slot should be selectable")
-            );
-        });
-        let layout = workspace.read_with(cx, |workspace, cx| {
-            workspace.collaborative_workspace.read(cx).layout_entity()
-        });
-        layout.update(cx, |layout, cx| layout.toggle_review(cx));
-        workspace.read_with(cx, |workspace, cx| {
-            assert!(workspace.collaborative_review_view(cx).is_none());
-            assert_eq!(
-                workspace.collaborative_review().selected_slot(),
-                Some(CollaborativeReviewSlot::ProjectChanges)
-            );
-        });
-
-        layout.update(cx, |layout, cx| layout.toggle_review(cx));
-        workspace.read_with(cx, |workspace, cx| {
-            assert_eq!(
-                workspace
-                    .collaborative_review_view(cx)
-                    .expect("restoring the pane should preserve its provider")
-                    .entity_id(),
-                project_view.entity_id()
-            );
-        });
-
-        let replacement_registration = workspace.update(cx, |workspace, cx| {
-            assert!(workspace.unregister_collaborative_review_provider(project_registration, cx));
-            assert_eq!(
-                workspace.collaborative_review().selected_slot(),
-                Some(CollaborativeReviewSlot::AgentChanges)
-            );
-            let persisted = workspace.collaborative_workspace.read(cx).layout_state(cx);
-            assert_eq!(
-                persisted.selected_review_slot(),
-                Some(CollaborativeReviewSlot::ProjectChanges)
-            );
-            let mut restored = CollaborativeReviewHost::new(project.clone());
-            restored.restore_selected_slot(persisted.selected_review_slot());
-            restored
-                .register(
-                    CollaborativeReviewSlot::AgentChanges,
-                    &project,
-                    agent_view.clone().into(),
-                )
-                .expect("fallback provider should register after restart");
-            restored
-                .register(
-                    CollaborativeReviewSlot::ProjectChanges,
-                    &project,
-                    project_view.clone().into(),
-                )
-                .expect("preferred provider should register after restart");
-            assert_eq!(
-                restored.selected_slot(),
-                Some(CollaborativeReviewSlot::ProjectChanges)
-            );
-            workspace
-                .register_collaborative_review_provider(
-                    CollaborativeReviewSlot::ProjectChanges,
-                    &project,
-                    replacement_project_view.into(),
-                    cx,
-                )
-                .expect("a removed slot should accept a replacement")
-        });
-        workspace.update(cx, |workspace, cx| {
-            assert_eq!(
-                workspace.collaborative_review().selected_slot(),
-                Some(CollaborativeReviewSlot::ProjectChanges)
-            );
-            assert!(!workspace.unregister_collaborative_review_provider(project_registration, cx));
-            assert!(
-                workspace.unregister_collaborative_review_provider(replacement_registration, cx)
-            );
-            assert!(workspace.unregister_collaborative_review_provider(agent_registration, cx));
-            assert_eq!(
-                workspace
-                    .select_collaborative_review_provider(CollaborativeReviewSlot::AgentChanges, cx)
-                    .expect_err("a removed slot must not be selectable"),
-                CollaborativeReviewSelectionError::SlotUnavailable(
-                    CollaborativeReviewSlot::AgentChanges
-                )
-            );
-        });
-        workspace.read_with(cx, |workspace, cx| {
-            assert!(workspace.collaborative_review_view(cx).is_none());
-            assert_eq!(workspace.collaborative_review().selected_slot(), None);
-        });
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    #[gpui::test]
-    async fn collaborative_top_bar(cx: &mut gpui::TestAppContext) {
-        init_test(cx);
-
-        let fs = FakeFs::new(cx.executor());
-        fs.insert_tree("/root", json!({})).await;
-        let project = Project::test(fs, ["/root".as_ref()], cx).await;
-        let (multi_workspace, cx) =
-            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
-        let workspace =
-            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
-        let layout = workspace.read_with(cx, |workspace, cx| {
-            workspace.collaborative_workspace.read(cx).layout_entity()
-        });
-
-        cx.dispatch_action(SwitchToCollaborativeWorkspace);
-        cx.run_until_parked();
-
-        assert!(workspace.read_with(cx, |workspace, cx| {
-            workspace.collaborative_title_bar(cx).is_some()
-        }));
-
-        let snapshot = cx.update(|_, cx| {
-            crate::collaborative_top_bar::CollaborativeTopBar::new(
-                project,
-                layout,
-                CollaborativeParticipantProviderState::Unavailable,
-            )
-            .test_snapshot(cx)
-        });
-        assert_eq!(&*snapshot.project_title, "root");
-        assert_eq!(snapshot.task_title.as_ref(), "Select a task or thread");
-        assert_eq!(snapshot.participants.as_ref(), "Participants unavailable");
-        assert_eq!(snapshot.connection.as_ref(), "Connection unavailable");
-        assert!(!snapshot.share_enabled);
-        assert!(snapshot.invite_enabled);
-        assert!(!snapshot.connection_details_enabled);
-        assert!(snapshot.review_layout_enabled);
-        assert!(snapshot.editor_layout_enabled);
-
-        cx.dispatch_action(SwitchToEditorWorkspace);
-        cx.run_until_parked();
-        assert_eq!(
-            workspace.read_with(cx, |workspace, _| workspace.workspace_presentation()),
-            WorkspacePresentation::Editor
-        );
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    #[gpui::test]
-    async fn collaborative_participant_status_mount(cx: &mut gpui::TestAppContext) {
-        init_test(cx);
-
-        let fs = FakeFs::new(cx.executor());
-        let project = Project::test(fs, [], cx).await;
-        let (multi_workspace, cx) =
-            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
-        let workspace =
-            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
-        let first_source = cx.new(|_| Empty);
-        let replacement_source = cx.new(|_| Empty);
-
-        cx.dispatch_action(SwitchToCollaborativeWorkspace);
-        cx.run_until_parked();
-        assert!(workspace.read_with(cx, |workspace, cx| {
-            workspace.collaborative_title_bar(cx).is_some()
-        }));
-        let status_overflow = cx
-            .debug_bounds("COLLABORATIVE-STATUS-OVERFLOW")
-            .expect("secondary status controls remain accessible");
-        cx.simulate_click(status_overflow.center(), gpui::Modifiers::default());
-        cx.run_until_parked();
-        assert!(cx.debug_bounds("COLLABORATIVE-STATUS-MENU").is_some());
-        let tools = cx
-            .debug_bounds("COLLABORATIVE-STATUS-TOOLS")
-            .expect("grouped workspace tools");
-        let panels = cx
-            .debug_bounds("COLLABORATIVE-STATUS-PANELS")
-            .expect("grouped panel controls");
-        let execution = cx
-            .debug_bounds("COLLABORATIVE-STATUS-EXECUTION")
-            .expect("grouped agent execution state");
-        assert!(tools.bottom() <= panels.top());
-        assert!(panels.bottom() <= execution.top());
-        assert!(
-            cx.debug_bounds("COLLABORATIVE-PARTICIPANT-STATUS-UNAVAILABLE")
-                .is_some()
-        );
-        let ready = CollaborativeParticipantProviderState::Ready(
-            crate::collaborative_participants::CollaborativeParticipantViewData {
-                participants: vec![
-                    crate::collaborative_participants::CollaborativeParticipant::agent(
-                        "agent:first",
-                        "First Agent",
-                        None,
-                        crate::collaborative_participants::CollaborativeParticipantPresence::Online,
-                    ),
-                ],
-                execution: Some(
-                    crate::collaborative_participants::CollaborativeExecutionStatus {
-                        phase:
-                            crate::collaborative_participants::CollaborativeExecutionPhase::Running,
-                        model: Some("model-one".into()),
-                        runtime: Some("ACP".into()),
-                        location:
-                            crate::collaborative_participants::CollaborativeExecutionLocation::Local,
-                    },
-                ),
-                task_title: Some("First task".into()),
-                connection:
-                    crate::collaborative_participants::CollaborativeConnectionState::Disconnected,
-            },
-        );
-        let provider_ready = Rc::new(Cell::new(true));
-        let registration = workspace
-            .update(cx, |workspace, cx| {
-                workspace.register_collaborative_participant_provider(
-                    CollaborativeParticipantProvider::from_reader(
-                        project.clone(),
-                        first_source.entity_id(),
-                        {
-                            let provider_ready = provider_ready.clone();
-                            move |_| {
-                                if provider_ready.get() {
-                                    ready.clone()
-                                } else {
-                                    CollaborativeParticipantProviderState::failed(
-                                        "Agent metadata failed",
-                                    )
-                                }
-                            }
-                        },
-                    ),
-                    cx,
-                )
-            })
-            .expect("fake participant provider should register");
-        cx.run_until_parked();
-        assert!(
-            cx.debug_bounds("COLLABORATIVE-PARTICIPANT-STATUS-READY")
-                .is_some()
-        );
-
-        provider_ready.set(false);
-        workspace.update(cx, |_, cx| cx.notify());
-        cx.run_until_parked();
-        assert!(
-            cx.debug_bounds("COLLABORATIVE-PARTICIPANT-STATUS-FAILED")
-                .is_some()
-        );
-
-        assert!(workspace.update(cx, |workspace, cx| {
-            workspace.unregister_collaborative_participant_provider(registration, cx)
-        }));
-        let replacement = workspace
-            .update(cx, |workspace, cx| {
-                workspace.register_collaborative_participant_provider(
-                    CollaborativeParticipantProvider::new(
-                        project,
-                        replacement_source.entity_id(),
-                        CollaborativeParticipantProviderState::Ready(
-                            crate::collaborative_participants::CollaborativeParticipantViewData {
-                                participants: vec![crate::collaborative_participants::CollaborativeParticipant::agent(
-                                    "agent:replacement",
-                                    "Replacement Agent",
-                                    None,
-                                    crate::collaborative_participants::CollaborativeParticipantPresence::Online,
-                                )],
-                                execution: None,
-                                task_title: Some("Replacement task".into()),
-                                connection: crate::collaborative_participants::CollaborativeConnectionState::Disconnected,
-                            },
-                        ),
-                    ),
-                    cx,
-                )
-            })
-            .expect("replacement participant provider should register");
-        cx.run_until_parked();
-        workspace.read_with(cx, |workspace, cx| {
-            let CollaborativeParticipantProviderState::Ready(view_data) =
-                workspace.collaborative_participants().state(cx)
-            else {
-                panic!("replacement participant state should be ready");
-            };
-            assert_eq!(
-                view_data
-                    .participants
-                    .first()
-                    .expect("replacement participant should exist")
-                    .display_name
-                    .as_ref(),
-                "Replacement Agent"
-            );
-        });
-        assert!(
-            cx.debug_bounds("COLLABORATIVE-PARTICIPANT-STATUS-READY")
-                .is_some()
-        );
-
-        cx.update(|window, cx| {
-            window.simulate_next_frame(cx);
-            window.simulate_next_frame(cx);
-        });
-        cx.dispatch_action(menu::Cancel);
-        cx.run_until_parked();
-        assert!(cx.debug_bounds("COLLABORATIVE-STATUS-MENU").is_none());
-        let status_overflow = cx
-            .debug_bounds("COLLABORATIVE-STATUS-OVERFLOW")
-            .expect("overflow remains available after dismissal");
-        cx.simulate_click(status_overflow.center(), gpui::Modifiers::default());
-        cx.run_until_parked();
-        assert!(cx.debug_bounds("COLLABORATIVE-STATUS-MENU").is_some());
-
-        cx.update(|window, cx| {
-            window.simulate_next_frame(cx);
-            window.simulate_next_frame(cx);
-        });
-        let menu_focus = cx.update(|window, cx| window.focused(cx));
-        workspace.update_in(cx, |workspace, window, cx| {
-            workspace
-                .collaborative_workspace
-                .focus_handle(cx)
-                .focus(window, cx);
-        });
-        cx.run_until_parked();
-        assert!(cx.debug_bounds("COLLABORATIVE-STATUS-MENU").is_none());
-        assert_ne!(cx.update(|window, cx| window.focused(cx)), menu_focus);
-
-        cx.dispatch_action(SwitchToEditorWorkspace);
-        cx.run_until_parked();
-        assert!(
-            cx.debug_bounds("COLLABORATIVE-PARTICIPANT-STATUS")
-                .is_none()
-        );
-        assert!(cx.debug_bounds("COLLABORATIVE-PROJECT-STATUS").is_none());
-        assert!(workspace.update(cx, |workspace, cx| {
-            workspace.unregister_collaborative_participant_provider(replacement, cx)
-        }));
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    #[gpui::test]
-    async fn collaborative_focus_actions(cx: &mut gpui::TestAppContext) {
-        init_test(cx);
-
-        let fs = FakeFs::new(cx.executor());
-        let project = Project::test(fs, [], cx).await;
-        let (multi_workspace, cx) =
-            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
-        let workspace =
-            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
-        let collaborative_focus = workspace.read_with(cx, |workspace, cx| {
-            workspace.collaborative_workspace.read(cx).focus_handle(cx)
-        });
-
-        cx.dispatch_action(SwitchToCollaborativeWorkspace);
-        cx.run_until_parked();
-        assert_eq!(
-            cx.update(|_, cx| workspace.focus_handle(cx)),
-            collaborative_focus,
-            "workspace actions must target the visible collaborative surface"
-        );
-        assert!(cx.update(|window, _| collaborative_focus.is_focused(window)));
-
-        cx.dispatch_action(crate::collaborative_focus::RestoreCollaborativeFocus);
-        cx.run_until_parked();
-        assert!(cx.update(|window, cx| collaborative_focus.contains_focused(window, cx)));
-
-        let status_focus = workspace.read_with(cx, |workspace, cx| {
-            workspace.status_bar.read(cx).collaborative_focus_handle()
-        });
-        let mut visited = Vec::new();
-        let mut reached_status = false;
-        for _ in 0..16 {
-            cx.dispatch_action(crate::collaborative_focus::FocusNextCollaborativeRegion);
-            cx.run_until_parked();
-            if let Some(focused) = cx.update(|window, cx| window.focused(cx))
-                && !visited.contains(&focused)
-            {
-                visited.push(focused);
-            }
-            if cx.update(|window, _| status_focus.is_focused(window)) {
-                reached_status = true;
-                break;
-            }
-        }
-        assert!(
-            visited.len() > 1,
-            "forward traversal should advance rather than trap one control"
-        );
-        assert!(
-            reached_status,
-            "forward traversal should reach the native status toolbar"
-        );
-
-        cx.dispatch_action(crate::collaborative_focus::FocusNextCollaborativeRegion);
-        cx.run_until_parked();
-        assert_ne!(
-            cx.update(|window, cx| window.focused(cx)),
-            Some(status_focus.clone()),
-            "the final collaborative region must release focus to native tab traversal"
-        );
-
-        cx.update(|window, cx| collaborative_focus.focus(window, cx));
-        cx.dispatch_action(crate::collaborative_focus::RestoreCollaborativeFocus);
-        cx.run_until_parked();
-        assert_eq!(
-            cx.update(|window, cx| window.focused(cx)),
-            Some(status_focus.clone()),
-            "restoration should return to the last collaborative region"
-        );
-        cx.update(|_, cx| {
-            cx.update_global::<SettingsStore, _>(|store, cx| {
-                store.update_user_settings(cx, |settings| {
-                    settings.status_bar.get_or_insert_default().show = Some(false);
-                });
-            });
-        });
-        cx.run_until_parked();
-        assert!(workspace.update(cx, |workspace, cx| {
-            workspace
-                .collaborative_focus_regions(cx)
-                .iter()
-                .all(|(region, _)| *region != CollaborativeFocusRegion::Status)
-        }));
-        cx.dispatch_action(crate::collaborative_focus::RestoreCollaborativeFocus);
-        cx.run_until_parked();
-        assert!(!cx.update(|window, _| status_focus.is_focused(window)));
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    #[gpui::test]
-    async fn collaborative_toggle_reveals_a_retained_editor_dock(cx: &mut gpui::TestAppContext) {
-        init_test(cx);
-        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
-        let (multi_workspace, cx) =
-            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
-        let workspace =
-            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
-        let panel = cx.new(|cx| TestPanel::new(DockPosition::Bottom, 0, cx));
-        workspace.update_in(cx, |workspace, window, cx| {
-            workspace.add_panel(panel.clone(), window, cx);
-            workspace.toggle_dock(DockPosition::Bottom, window, cx);
-            assert!(workspace.is_dock_at_position_open(DockPosition::Bottom, cx));
-        });
-        cx.dispatch_action(SwitchToCollaborativeWorkspace);
-        cx.run_until_parked();
-        workspace.update(cx, |workspace, cx| {
-            assert!(workspace.bottom_dock.read(cx).is_open());
-            assert!(!workspace.is_dock_at_position_open(DockPosition::Bottom, cx));
-        });
-        cx.dispatch_action(ToggleBottomDock);
-        cx.run_until_parked();
-        cx.update(|window, cx| {
-            window.simulate_next_frame(cx);
-            window.simulate_next_frame(cx);
-        });
-        workspace.update(cx, |workspace, cx| {
-            assert!(workspace.is_dock_at_position_open(DockPosition::Bottom, cx));
-            assert_eq!(
-                workspace.workspace_presentation(),
-                WorkspacePresentation::Collaborative
-            );
-        });
-        assert!(cx.update(|window, cx| panel.focus_handle(cx).contains_focused(window, cx)));
-        cx.dispatch_action(ToggleBottomDock);
-        cx.run_until_parked();
-        workspace.update(cx, |workspace, cx| {
-            assert!(!workspace.is_dock_at_position_open(DockPosition::Bottom, cx));
-        });
-        assert!(cx.update(|window, cx| workspace.focus_handle(cx).contains_focused(window, cx)));
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    #[gpui::test]
-    async fn collaborative_panel_actions_mount_focus_and_persist_the_selected_dock(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        init_test(cx);
-        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
-        let (multi_workspace, cx) =
-            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
-        let workspace =
-            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
-        let panel = cx.new(|cx| TestPanel::new_with_activation_child(DockPosition::Bottom, 0, cx));
-        let activation_was_mounted = std::rc::Rc::new(std::cell::Cell::new(None));
-        workspace.update_in(cx, |workspace, window, cx| {
-            let panel_focus = panel.focus_handle(cx);
-            let activation_focus = panel.activation_focus_handle(cx);
-            let activation_was_mounted = activation_was_mounted.clone();
-            cx.on_focus(&activation_focus, window, move |_, window, cx| {
-                activation_was_mounted.set(Some(panel_focus.contains_focused(window, cx)));
-            })
-            .detach();
-            workspace.set_random_database_id();
-            workspace.add_panel(panel.clone(), window, cx);
-            workspace.register_action(
-                |workspace, _: &crate::dock::test::ToggleTestPanel, window, cx| {
-                    workspace.toggle_panel_focus::<TestPanel>(window, cx);
-                },
-            );
-        });
-        cx.dispatch_action(SwitchToCollaborativeWorkspace);
-        cx.run_until_parked();
-        workspace.read_with(cx, |workspace, cx| {
-            assert!(!workspace.collaborative_dock_requested(DockPosition::Bottom, cx));
-        });
-        workspace.update_in(cx, |workspace, window, cx| {
-            workspace.dispatch_collaborative_panel_action(
-                DockPosition::Bottom,
-                crate::dock::test::ToggleTestPanel.boxed_clone(),
-                window,
-                cx,
-            );
-        });
-        cx.run_until_parked();
-        cx.update(|window, cx| {
-            window.simulate_next_frame(cx);
-            window.simulate_next_frame(cx);
-        });
-        workspace.read_with(cx, |workspace, cx| {
-            assert_eq!(
-                workspace.workspace_presentation(),
-                WorkspacePresentation::Collaborative
-            );
-            assert!(workspace.collaborative_dock_requested(DockPosition::Bottom, cx));
-            assert!(!workspace.collaborative_dock_requested(DockPosition::Left, cx));
-            assert!(!workspace.collaborative_dock_requested(DockPosition::Right, cx));
-            assert_eq!(
-                workspace
-                    .bottom_dock
-                    .read(cx)
-                    .visible_panel()
-                    .map(|panel| panel.panel_id()),
-                Some(panel.entity_id())
-            );
-        });
-        assert_eq!(activation_was_mounted.get(), Some(true));
-        assert!(cx.update(|window, cx| panel.focus_handle(cx).contains_focused(window, cx)));
-        cx.dispatch_action(ToggleBottomDock);
-        cx.run_until_parked();
-        assert!(!workspace.read_with(cx, |workspace, cx| workspace.bottom_dock.read(cx).is_open()));
-        assert!(cx.update(|window, cx| workspace.focus_handle(cx).contains_focused(window, cx)));
-        workspace.update_in(cx, |workspace, window, cx| {
-            workspace.dispatch_collaborative_panel_action(
-                DockPosition::Bottom,
-                crate::dock::test::ToggleTestPanel.boxed_clone(),
-                window,
-                cx,
-            );
-        });
-        cx.run_until_parked();
-        workspace
-            .update_in(cx, |workspace, window, cx| {
-                workspace.flush_serialization(window, cx)
-            })
-            .await;
-        cx.run_until_parked();
-        workspace.read_with(cx, |workspace, cx| {
-            let id = workspace.database_id().expect("persisted workspace ID");
-            let restored = collaborative_layout_persistence::read_collaborative_layout_state(
-                &db::kvp::KeyValueStore::global(cx),
-                id,
-            );
-            assert!(restored.dock_requested(DockPosition::Bottom));
-            assert!(!restored.dock_requested(DockPosition::Left));
-            assert_eq!(
-                workspace.workspace_presentation(),
-                WorkspacePresentation::Collaborative
-            );
-            assert!(workspace.bottom_dock.read(cx).is_open());
-        });
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    #[gpui::test]
-    async fn collaborative_dock_close_restores_conversation_without_window_resize(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        init_test(cx);
-        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
-        let (multi_workspace, cx) =
-            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
-        let workspace =
-            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
-        let panel = cx.new(|cx| TestPanel::new(DockPosition::Right, 0, cx));
-        workspace.update_in(cx, |workspace, window, cx| {
-            workspace.add_panel(panel, window, cx);
-        });
-        cx.dispatch_action(SwitchToCollaborativeWorkspace);
-        cx.run_until_parked();
-        workspace.update(cx, |workspace, cx| {
-            workspace
-                .collaborative_workspace
-                .update(cx, |workspace, cx| {
-                    workspace.set_native_editor_active(true, cx);
-                });
-        });
-        cx.run_until_parked();
-        cx.update(|window, cx| {
-            window.simulate_next_frame(cx);
-        });
-        cx.run_until_parked();
-        let original_width = cx
-            .debug_bounds("COLLABORATIVE-TIMELINE-REGION")
-            .expect("conversation initially visible")
-            .size
-            .width;
-        cx.dispatch_action(ToggleRightDock);
-        cx.run_until_parked();
-        cx.update(|window, cx| {
-            window.simulate_next_frame(cx);
-            window.simulate_next_frame(cx);
-        });
-        cx.run_until_parked();
-        cx.dispatch_action(ToggleRightDock);
-        cx.run_until_parked();
-        cx.update(|window, cx| {
-            window.simulate_next_frame(cx);
-        });
-        cx.run_until_parked();
-        assert_eq!(
-            cx.debug_bounds("COLLABORATIVE-TIMELINE-REGION")
-                .expect("closing the dock must restore the conversation without resizing")
-                .size
-                .width,
-            original_width
-        );
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    #[gpui::test]
-    async fn collaborative_narrow_dock_preserves_conversation_and_native_review_item(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        init_test(cx);
-        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
-        let (multi_workspace, cx) =
-            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
-        let workspace =
-            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
-        let item = cx.new(TestItem::new);
-        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
-        pane.update_in(cx, |pane, window, cx| {
-            pane.add_item(Box::new(item.clone()), true, true, None, window, cx);
-        });
-        let panel = cx.new(|cx| TestPanel::new(DockPosition::Right, 0, cx));
-        workspace.update_in(cx, |workspace, window, cx| {
-            workspace.add_panel(panel, window, cx);
-        });
-        cx.dispatch_action(SwitchToCollaborativeWorkspace);
-        workspace.update(cx, |workspace, cx| {
-            workspace
-                .collaborative_workspace
-                .update(cx, |workspace, cx| {
-                    workspace.set_native_editor_active(true, cx);
-                });
-        });
-        cx.dispatch_action(ToggleRightDock);
-        cx.simulate_resize(gpui::size(px(1600.), px(900.)));
-        cx.run_until_parked();
-        cx.update(|window, cx| {
-            window.simulate_next_frame(cx);
-            window.simulate_next_frame(cx);
-        });
-        cx.run_until_parked();
-        let layout = workspace.read_with(cx, |workspace, cx| {
-            workspace.collaborative_workspace.read(cx).layout_entity()
-        });
-        let state = layout.read_with(cx, |layout, _| layout.state());
-        assert!(state.native_editor_active());
-        let wide_review = cx
-            .debug_bounds("COLLABORATIVE-REVIEW-REGION")
-            .expect("native review visible beside the dock at a wide viewport");
-
-        cx.simulate_resize(gpui::size(px(850.), px(900.)));
-        cx.run_until_parked();
-        cx.update(|window, cx| {
-            window.simulate_next_frame(cx);
-            window.simulate_next_frame(cx);
-        });
-        cx.run_until_parked();
-        let narrow_layout = cx
-            .debug_bounds("COLLABORATIVE-LAYOUT")
-            .expect("Multiplayer remains mounted beside the selected dock");
-        let conversation = cx
-            .debug_bounds("COLLABORATIVE-TIMELINE-REGION")
-            .expect("narrow native review must not displace the conversation");
-        assert_eq!(conversation, narrow_layout);
-        assert!(conversation.size.width > px(0.));
-        for selector in ["COLLABORATIVE-COMPOSER", "COLLABORATIVE-STATUS-BAR"] {
-            let bounds = cx
-                .debug_bounds(selector)
-                .expect("conversation control visible");
-            assert!(bounds.size.width > px(0.) && bounds.size.height > px(0.));
-        }
-        assert!(cx.debug_bounds("COLLABORATIVE-REVIEW-REGION").is_none());
-        assert_eq!(layout.read_with(cx, |layout, _| layout.state()), state);
-        workspace.update(cx, |workspace, cx| {
-            assert_eq!(
-                workspace.workspace_presentation(),
-                WorkspacePresentation::Collaborative
-            );
-            assert!(workspace.right_dock.read(cx).is_open());
-            assert!(workspace.collaborative_dock_requested(DockPosition::Right, cx));
-            assert!(
-                workspace
-                    .collaborative_focus_regions(cx)
-                    .iter()
-                    .all(|(region, _)| { *region != CollaborativeFocusRegion::Review })
-            );
-        });
-        assert_eq!(
-            pane.read_with(cx, |pane, _| pane.active_item().map(|item| item.item_id())),
-            Some(item.entity_id())
-        );
-
-        cx.simulate_resize(gpui::size(px(1600.), px(900.)));
-        cx.run_until_parked();
-        cx.update(|window, cx| {
-            window.simulate_next_frame(cx);
-            window.simulate_next_frame(cx);
-        });
-        cx.run_until_parked();
-        assert_eq!(
-            cx.debug_bounds("COLLABORATIVE-REVIEW-REGION")
-                .expect("same native review restored on widening")
-                .size
-                .width,
-            wide_review.size.width
-        );
-        assert_eq!(layout.read_with(cx, |layout, _| layout.state()), state);
-        assert_eq!(
-            pane.read_with(cx, |pane, _| pane.active_item().map(|item| item.item_id())),
-            Some(item.entity_id())
-        );
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    #[gpui::test]
-    async fn collaborative_layout_bounds(cx: &mut gpui::TestAppContext) {
-        init_test(cx);
-
-        let fs = FakeFs::new(cx.executor());
-        let project = Project::test(fs, [], cx).await;
-        let (multi_workspace, cx) =
-            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
-        let workspace =
-            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
-        let layout = workspace.read_with(cx, |workspace, cx| {
-            workspace.collaborative_workspace.read(cx).layout_entity()
-        });
-
-        cx.dispatch_action(SwitchToCollaborativeWorkspace);
-        cx.run_until_parked();
-
-        workspace.update(cx, |workspace, cx| {
-            let parts = workspace.focusable_parts(cx);
-            assert!(
-                parts
-                    .iter()
-                    .all(|part| part.container != workspace.region_focus_handles.editor),
-                "Multiplayer region navigation must exclude the hidden Editor landmark"
-            );
-            let review_focus = layout
-                .read(cx)
-                .review_focus_handle()
-                .expect("visible review");
-            assert!(parts.iter().any(|part| part.container == review_focus));
-        });
-
-        let layout_bounds = cx
-            .debug_bounds("COLLABORATIVE-LAYOUT")
-            .expect("collaborative layout should render");
-        let timeline_bounds = cx
-            .debug_bounds("COLLABORATIVE-TIMELINE-REGION")
-            .expect("timeline region should render");
-        let review_bounds = cx
-            .debug_bounds("COLLABORATIVE-REVIEW-REGION")
-            .expect("review region should render at a wide viewport");
-        let resize_bounds = cx
-            .debug_bounds("COLLABORATIVE-REVIEW-RESIZE-HANDLE")
-            .expect("review resize handle should render");
-        assert!(timeline_bounds.size.width >= px(480.));
-        assert!(review_bounds.size.width >= px(320.));
-        assert_eq!(timeline_bounds.left(), layout_bounds.left());
-        assert_eq!(review_bounds.right(), layout_bounds.right());
-        assert_eq!(timeline_bounds.right(), resize_bounds.left());
-        assert_eq!(resize_bounds.right(), review_bounds.left());
-
-        let review_width_before_drag = review_bounds.size.width;
-        let drag_start = resize_bounds.center();
-        let drag_end = gpui::point(drag_start.x - px(48.), drag_start.y);
-        cx.simulate_mouse_down(
-            drag_start,
-            gpui::MouseButton::Left,
-            gpui::Modifiers::default(),
-        );
-        cx.simulate_mouse_move(
-            gpui::point(drag_start.x - px(8.), drag_start.y),
-            gpui::MouseButton::Left,
-            gpui::Modifiers::default(),
-        );
-        cx.simulate_mouse_move(
-            drag_end,
-            gpui::MouseButton::Left,
-            gpui::Modifiers::default(),
-        );
-        cx.simulate_mouse_up(
-            drag_end,
-            gpui::MouseButton::Left,
-            gpui::Modifiers::default(),
-        );
-        cx.run_until_parked();
-
-        let resized_review_bounds = cx
-            .debug_bounds("COLLABORATIVE-REVIEW-REGION")
-            .expect("review region should remain rendered after resize");
-        assert!(resized_review_bounds.size.width > review_width_before_drag);
-        assert!(layout.read_with(cx, |layout, _| {
-            layout
-                .state()
-                .review_fraction()
-                .is_some_and(|fraction| fraction > 0.5)
-        }));
-        assert_eq!(
-            resized_review_bounds.size.width,
-            layout.read_with(cx, |layout, _| layout.test_review_width())
-        );
-
-        cx.dispatch_action(ToggleCollaborativeReview);
-        cx.run_until_parked();
-
-        assert!(cx.debug_bounds("COLLABORATIVE-REVIEW-REGION").is_none());
-        assert!(
-            cx.debug_bounds("COLLABORATIVE-REVIEW-RESIZE-HANDLE")
-                .is_none()
-        );
-        let collapsed_timeline_bounds = cx
-            .debug_bounds("COLLABORATIVE-TIMELINE-REGION")
-            .expect("collapsed timeline should remain rendered");
-        assert_eq!(collapsed_timeline_bounds, layout_bounds);
-        assert!(!layout.read_with(cx, |layout, _| layout.review_requested()));
-
-        workspace.update(cx, |workspace, cx| {
-            let parts = workspace.focusable_parts(cx);
-            let visible_regions = workspace.collaborative_focus_regions(cx);
-            assert!(
-                visible_regions
-                    .iter()
-                    .all(|(region, _)| { *region != CollaborativeFocusRegion::Review })
-            );
-            assert!(parts.iter().all(|part| {
-                part.container != workspace.region_focus_handles.editor
-                    && part.container != workspace.region_focus_handles.left_dock
-                    && part.container != workspace.region_focus_handles.right_dock
-                    && part.container != workspace.region_focus_handles.bottom_dock
-            }));
-        });
-
-        cx.dispatch_action(ToggleCollaborativeReview);
-        cx.run_until_parked();
-        let restored_review_bounds = cx
-            .debug_bounds("COLLABORATIVE-REVIEW-REGION")
-            .expect("review region should restore");
-        assert_eq!(
-            restored_review_bounds.size.width,
-            resized_review_bounds.size.width
-        );
-
-        let narrow = crate::collaborative_layout::CollaborativeLayout::geometry_for(
-            px(602.),
-            true,
-            restored_review_bounds.size.width,
-        );
-        assert!(!narrow.review_visible);
-        assert_eq!(narrow.timeline_width, px(602.));
-        assert_eq!(narrow.review_width, px(0.));
-
-        let minimum_expanded = crate::collaborative_layout::CollaborativeLayout::geometry_for(
-            px(603.),
-            true,
-            restored_review_bounds.size.width,
-        );
-        assert!(minimum_expanded.review_visible);
-        assert_eq!(minimum_expanded.timeline_width, px(320.));
-        assert_eq!(minimum_expanded.review_width, px(280.));
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    #[gpui::test]
-    async fn collaborative_shell_state(cx: &mut gpui::TestAppContext) {
-        init_test(cx);
-
-        let fs = FakeFs::new(cx.executor());
-        let project = Project::test(fs, [], cx).await;
-        let project_entity_id = project.entity_id();
-        let (multi_workspace, cx) =
-            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
-        let workspace =
-            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
-        let shell_state = workspace.read_with(cx, |workspace, cx| {
-            workspace
-                .collaborative_workspace
-                .read(cx)
-                .shell_state_entity()
-        });
-        let retry_requests = Rc::new(RefCell::new(Vec::new()));
-        let retry_subscription = workspace.update(cx, |_, cx| {
-            let retry_requests = retry_requests.clone();
-            cx.subscribe(
-                &shell_state,
-                move |_, _, event: &crate::collaborative_shell_state::CollaborativeShellRetryRequested, _| {
-                    retry_requests.borrow_mut().push(*event);
-                },
-            )
-        });
-
-        cx.dispatch_action(SwitchToCollaborativeWorkspace);
-        shell_state.update(cx, |state, cx| {
-            state.transition(
-                crate::collaborative_shell_state::CollaborativeShellPhase::Loading {
-                    scope: crate::collaborative_shell_state::CollaborativeShellScope::Workspace,
-                    last_trustworthy_state: None,
-                },
-                cx,
-            );
-        });
-        cx.run_until_parked();
-
-        assert!(cx.debug_bounds("COLLABORATIVE-SHELL-STATUS").is_some());
-        assert!(cx.debug_bounds("COLLABORATIVE-LAYOUT").is_some());
-        assert_eq!(
-            workspace.read_with(cx, |workspace, cx| {
-                workspace
-                    .collaborative_workspace
-                    .read(cx)
-                    .project_entity_id()
-            }),
-            project_entity_id
-        );
-
-        shell_state.update(cx, |state, cx| {
-            state.transition(
-                crate::collaborative_shell_state::CollaborativeShellPhase::PartialFailure {
-                    scope: crate::collaborative_shell_state::CollaborativeShellScope::Realtime,
-                    summary: "Realtime updates are temporarily unavailable".into(),
-                    last_trustworthy_state: "Timeline through event 42".into(),
-                },
-                cx,
-            );
-        });
-        cx.run_until_parked();
-
-        let retry_bounds = cx
-            .debug_bounds("COLLABORATIVE-SHELL-RETRY")
-            .expect("partial failure should offer retry");
-        cx.simulate_click(retry_bounds.center(), gpui::Modifiers::default());
-        cx.run_until_parked();
-        assert_eq!(
-            shell_state.read_with(cx, |state, _| state.phase().clone()),
-            crate::collaborative_shell_state::CollaborativeShellPhase::Retrying {
-                scope: crate::collaborative_shell_state::CollaborativeShellScope::Realtime,
-                attempt: 1,
-                last_trustworthy_state: Some("Timeline through event 42".into()),
-            }
-        );
-        assert_eq!(
-            retry_requests.borrow().as_slice(),
-            &[
-                crate::collaborative_shell_state::CollaborativeShellRetryRequested {
-                    scope: crate::collaborative_shell_state::CollaborativeShellScope::Realtime,
-                    attempt: 1,
-                }
-            ]
-        );
-
-        shell_state.update(cx, |state, cx| {
-            state.transition(
-                crate::collaborative_shell_state::CollaborativeShellPhase::Ready,
-                cx,
-            );
-        });
-        cx.run_until_parked();
-        assert!(cx.debug_bounds("COLLABORATIVE-SHELL-STATUS").is_none());
-        assert!(cx.debug_bounds("COLLABORATIVE-LAYOUT").is_some());
-
-        shell_state.update(cx, |state, cx| {
-            state.transition(
-                crate::collaborative_shell_state::CollaborativeShellPhase::InitializationFailed {
-                    scope: crate::collaborative_shell_state::CollaborativeShellScope::Timeline,
-                    summary: "Timeline initialization failed".into(),
-                    last_trustworthy_state: Some(
-                        "Local project and Editor state are intact".into(),
-                    ),
-                },
-                cx,
-            );
-        });
-        cx.run_until_parked();
-        assert!(cx.debug_bounds("COLLABORATIVE-SHELL-RETRY").is_some());
-        assert!(
-            cx.debug_bounds("COLLABORATIVE-SHELL-EDITOR-FALLBACK")
-                .is_some()
-        );
-        assert_eq!(
-            workspace.read_with(cx, |workspace, _| workspace.workspace_presentation()),
-            WorkspacePresentation::Collaborative
-        );
-        assert!(cx.debug_bounds("COLLABORATIVE-LAYOUT").is_some());
-
-        drop(retry_subscription);
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    #[gpui::test]
-    async fn workspace_presentation_initialization_failure_fallback(cx: &mut gpui::TestAppContext) {
-        init_test(cx);
-
-        let fs = FakeFs::new(cx.executor());
-        let project = Project::test(fs, [], cx).await;
-        let project_entity_id = project.entity_id();
-        let (multi_workspace, cx) =
-            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
-        let workspace =
-            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
-        let workspace_entity_id = workspace.entity_id();
-        let pane_entity_id =
-            workspace.read_with(cx, |workspace, _| workspace.active_pane().entity_id());
-        let item = cx.new(|cx| {
-            TestItem::new(cx).with_project_items(&[TestProjectItem::new(1, "one.txt", cx)])
-        });
-        let item_entity_id = item.entity_id();
-        let database_id = workspace.update_in(cx, |workspace, window, cx| {
-            workspace.set_random_database_id();
-            workspace.add_item_to_active_pane(Box::new(item), None, true, window, cx);
-            workspace
-                .database_id()
-                .expect("test workspace should have an ID")
-        });
-        let shell_state = workspace.read_with(cx, |workspace, cx| {
-            workspace
-                .collaborative_workspace
-                .read(cx)
-                .shell_state_entity()
-        });
-
-        assert_eq!(
-            workspace.read_with(cx, |workspace, _| workspace.workspace_presentation()),
-            WorkspacePresentation::Editor
-        );
-
-        cx.dispatch_action(SwitchToCollaborativeWorkspace);
-        shell_state.update(cx, |state, cx| {
-            state.transition(
-                crate::collaborative_shell_state::CollaborativeShellPhase::InitializationFailed {
-                    scope: crate::collaborative_shell_state::CollaborativeShellScope::Workspace,
-                    summary: "Multiplayer Workspace initialization failed".into(),
-                    last_trustworthy_state: Some("Editor project state is intact".into()),
-                },
-                cx,
-            );
-        });
-        cx.run_until_parked();
-
-        let retry_bounds = cx
-            .debug_bounds("COLLABORATIVE-SHELL-RETRY")
-            .expect("initialization failure should offer retry");
-        cx.simulate_click(retry_bounds.center(), gpui::Modifiers::default());
-        cx.run_until_parked();
-        assert!(matches!(
-            shell_state.read_with(cx, |state, _| state.phase().clone()),
-            crate::collaborative_shell_state::CollaborativeShellPhase::Retrying {
-                scope: crate::collaborative_shell_state::CollaborativeShellScope::Workspace,
-                attempt: 1,
-                ..
-            }
-        ));
-        assert_eq!(
-            workspace.read_with(cx, |workspace, _| workspace.workspace_presentation()),
-            WorkspacePresentation::Collaborative
-        );
-
-        shell_state.update(cx, |state, cx| {
-            state.transition(
-                crate::collaborative_shell_state::CollaborativeShellPhase::InitializationFailed {
-                    scope: crate::collaborative_shell_state::CollaborativeShellScope::Workspace,
-                    summary: "Multiplayer Workspace initialization failed again".into(),
-                    last_trustworthy_state: Some("Editor project state is intact".into()),
-                },
-                cx,
-            );
-        });
-        cx.run_until_parked();
-        let fallback_bounds = cx
-            .debug_bounds("COLLABORATIVE-SHELL-EDITOR-FALLBACK")
-            .expect("initialization failure should offer Editor fallback");
-        cx.simulate_click(fallback_bounds.center(), gpui::Modifiers::default());
-        workspace
-            .update_in(cx, |workspace, window, cx| {
-                workspace.flush_serialization(window, cx)
-            })
-            .await;
-        cx.run_until_parked();
-
-        workspace.read_with(cx, |workspace, cx| {
-            assert_eq!(
-                workspace.workspace_presentation(),
-                WorkspacePresentation::Editor
-            );
-            assert_eq!(workspace.project().entity_id(), project_entity_id);
-            assert_eq!(workspace.active_pane().entity_id(), pane_entity_id);
-            assert_eq!(
-                workspace
-                    .active_pane()
-                    .read(cx)
-                    .active_item()
-                    .expect("active item should survive fallback")
-                    .item_id(),
-                item_entity_id
-            );
-        });
-        assert_eq!(workspace.entity_id(), workspace_entity_id);
-        assert_eq!(
-            cx.update(|_, cx| WorkspaceSettings::get_global(cx).workspace_presentation),
-            WorkspacePresentation::Editor
-        );
-        assert_eq!(
-            cx.update(|_, cx| WorkspaceDb::global(cx))
-                .workspace_for_id(database_id)
-                .expect("fallback presentation should be persisted")
-                .workspace_presentation,
-            WorkspacePresentation::Editor
-        );
-
-        shell_state.update(cx, |state, cx| {
-            state.transition(
-                crate::collaborative_shell_state::CollaborativeShellPhase::Ready,
-                cx,
-            );
-        });
-        cx.dispatch_action(SwitchToCollaborativeWorkspace);
-        workspace
-            .update_in(cx, |workspace, window, cx| {
-                workspace.flush_serialization(window, cx)
-            })
-            .await;
-        cx.run_until_parked();
-
-        workspace.read_with(cx, |workspace, cx| {
-            assert_eq!(
-                workspace.workspace_presentation(),
-                WorkspacePresentation::Collaborative
-            );
-            assert_eq!(workspace.project().entity_id(), project_entity_id);
-            assert_eq!(workspace.active_pane().entity_id(), pane_entity_id);
-            assert_eq!(
-                workspace
-                    .active_pane()
-                    .read(cx)
-                    .active_item()
-                    .expect("active item should survive later presentation switch")
-                    .item_id(),
-                item_entity_id
-            );
-        });
-        assert_eq!(workspace.entity_id(), workspace_entity_id);
-        assert!(cx.debug_bounds("COLLABORATIVE-SHELL-STATUS").is_none());
-        assert_eq!(
-            cx.update(|_, cx| WorkspaceSettings::get_global(cx).workspace_presentation),
-            WorkspacePresentation::Collaborative
-        );
-        assert_eq!(
-            cx.update(|_, cx| WorkspaceDb::global(cx))
-                .workspace_for_id(database_id)
-                .expect("explicit later presentation should be persisted")
-                .workspace_presentation,
-            WorkspacePresentation::Collaborative
-        );
-    }
-
-    #[cfg(feature = "multiplayer-tools")]
-    #[gpui::test]
-    async fn switch_workspace_presentation_preserves_entities_and_navigation(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        init_test(cx);
-
-        let fs = FakeFs::new(cx.executor());
-        let project = Project::test(fs, [], cx).await;
-        let project_entity_id = project.entity_id();
-        let (multi_workspace, cx) =
-            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
-        let workspace =
-            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
-        let db = cx.update(|_, cx| WorkspaceDb::global(cx));
-        let workspace_entity_id = workspace.entity_id();
-        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
-        let pane_entity_id = pane.entity_id();
-        let item = cx.new(|cx| {
-            TestItem::new(cx).with_project_items(&[TestProjectItem::new(1, "one.txt", cx)])
-        });
-        let item_entity_id = item.entity_id();
-
-        let database_id = workspace.update_in(cx, |workspace, window, cx| {
-            workspace.set_random_database_id();
-            workspace.add_item_to_active_pane(Box::new(item.clone()), None, true, window, cx);
-            workspace
-                .database_id()
-                .expect("test workspace should have an ID")
-        });
-        item.update_in(cx, |item, _, cx| {
-            item.set_state("navigated".to_owned(), cx);
-        });
-
-        let navigation_before = pane.read_with(cx, |pane, _| {
-            (pane.can_navigate_backward(), pane.can_navigate_forward())
-        });
-        let recent_navigation_before = workspace.read_with(cx, |workspace, cx| {
-            workspace.recent_navigation_history(None, cx)
-        });
-        assert_eq!(navigation_before, (true, false));
-        assert_eq!(
-            workspace.read_with(cx, |workspace, _| workspace.workspace_presentation()),
-            WorkspacePresentation::Editor
-        );
-
-        cx.dispatch_action(SwitchToCollaborativeWorkspace);
-        workspace
-            .update_in(cx, |workspace, window, cx| {
-                workspace.flush_serialization(window, cx)
-            })
-            .await;
-        cx.run_until_parked();
-
-        workspace.read_with(cx, |workspace, cx| {
-            assert_eq!(
-                workspace.workspace_presentation(),
-                WorkspacePresentation::Collaborative
-            );
-            assert_eq!(workspace.project().entity_id(), project_entity_id);
-            assert_eq!(workspace.active_pane().entity_id(), pane_entity_id);
-            assert_eq!(
-                workspace
-                    .active_pane()
-                    .read(cx)
-                    .active_item()
-                    .expect("active item should survive presentation switch")
-                    .item_id(),
-                item_entity_id
-            );
-            assert_eq!(
-                workspace.recent_navigation_history(None, cx),
-                recent_navigation_before
-            );
-        });
-        assert_eq!(
-            cx.update(|_, cx| WorkspaceSettings::get_global(cx).workspace_presentation),
-            WorkspacePresentation::Collaborative
-        );
-        assert_eq!(workspace.entity_id(), workspace_entity_id);
-        assert_eq!(
-            pane.read_with(cx, |pane, _| {
-                (pane.can_navigate_backward(), pane.can_navigate_forward())
-            }),
-            navigation_before
-        );
-        assert_eq!(
-            db.workspace_for_id(database_id)
-                .expect("collaborative presentation should be persisted")
-                .workspace_presentation,
-            WorkspacePresentation::Collaborative
-        );
-
-        cx.dispatch_action(SwitchToEditorWorkspace);
-        workspace
-            .update_in(cx, |workspace, window, cx| {
-                workspace.flush_serialization(window, cx)
-            })
-            .await;
-        cx.run_until_parked();
-
-        workspace.read_with(cx, |workspace, cx| {
-            assert_eq!(
-                workspace.workspace_presentation(),
-                WorkspacePresentation::Editor
-            );
-            assert_eq!(workspace.project().entity_id(), project_entity_id);
-            assert_eq!(workspace.active_pane().entity_id(), pane_entity_id);
-            assert_eq!(
-                workspace
-                    .active_pane()
-                    .read(cx)
-                    .active_item()
-                    .expect("active item should survive reverse presentation switch")
-                    .item_id(),
-                item_entity_id
-            );
-            assert_eq!(
-                workspace.recent_navigation_history(None, cx),
-                recent_navigation_before
-            );
-        });
-        assert_eq!(
-            cx.update(|_, cx| WorkspaceSettings::get_global(cx).workspace_presentation),
-            WorkspacePresentation::Editor
-        );
-        assert_eq!(workspace.entity_id(), workspace_entity_id);
-        assert_eq!(
-            pane.read_with(cx, |pane, _| {
-                (pane.can_navigate_backward(), pane.can_navigate_forward())
-            }),
-            navigation_before
-        );
-        assert_eq!(
-            db.workspace_for_id(database_id)
-                .expect("editor presentation should be persisted")
-                .workspace_presentation,
-            WorkspacePresentation::Editor
-        );
     }
 
     /// Tests that the navigation history deduplicates entries for the same item.
@@ -20137,9 +17076,14 @@ mod tests {
             panel
         });
 
-        // Dispatch the `MoveFocusedPanelToNextPosition` action, moving the
-        // panel to the next valid position which, in this case, is the left
-        // dock.
+        cx.dispatch_action(MoveFocusedPanelToNextPosition);
+        workspace.update(cx, |workspace, cx| {
+            assert!(workspace.top_dock().read(cx).is_open());
+            assert!(!workspace.right_dock().read(cx).is_open());
+            assert_eq!(panel.read(cx).position, DockPosition::Top);
+        });
+
+        // The last valid position wraps back to the left dock.
         cx.dispatch_action(MoveFocusedPanelToNextPosition);
         workspace.update(cx, |workspace, cx| {
             assert!(workspace.left_dock().read(cx).is_open());

@@ -123,6 +123,11 @@ pub struct CommandTemplate {
     pub env: HashMap<String, String>,
 }
 
+pub struct RemoteTaskCommand {
+    pub launch: CommandTemplate,
+    pub cancel: CommandTemplate,
+}
+
 /// Whether a command should be run with TTY allocation for interactive use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Interactive {
@@ -1402,6 +1407,27 @@ impl RemoteClient {
         connection.build_forward_ports_command(forwards)
     }
 
+    pub fn build_java_debug_relay_command(
+        &self,
+        endpoint: std::net::SocketAddr,
+    ) -> Result<Option<CommandTemplate>> {
+        self.remote_connection()
+            .context("no remote connection")?
+            .build_java_debug_relay_command(endpoint)
+    }
+
+    pub fn build_managed_task_command(
+        &self,
+        program: &str,
+        args: &[String],
+        env: &HashMap<String, String>,
+        working_dir: Option<String>,
+    ) -> Result<Option<RemoteTaskCommand>> {
+        self.remote_connection()
+            .context("no remote connection")?
+            .build_managed_task_command(program, args, env, working_dir)
+    }
+
     pub fn upload_directory(
         &self,
         src_path: PathBuf,
@@ -2228,6 +2254,7 @@ mod tests {
                     observed.push((envelope.sender_id, envelope.original_sender_id, request.generation));
                 });
                 Ok(proto::JvmProjectConsumersResponse {
+                    supports_reimport_cancellation: false,
                     protocol_version: request.protocol_version,
                     generation: request.generation,
                     accepted_roots: request.roots,
@@ -2349,6 +2376,7 @@ mod tests {
                         ))
                     });
                     Ok(proto::JvmProjectConsumersResponse {
+                        supports_reimport_cancellation: false,
                         protocol_version: 1,
                         generation: request.generation,
                         accepted_roots: request.roots,
@@ -2603,6 +2631,7 @@ mod tests {
                         observed.push((envelope.sender_id, request.generation));
                     });
                     Ok(proto::JvmProjectConsumersResponse {
+                        supports_reimport_cancellation: false,
                         protocol_version: request.protocol_version,
                         generation: request.generation,
                         accepted_roots: request.roots,
@@ -3044,6 +3073,7 @@ mod tests {
             replacement_input
                 .unbounded_send(
                     proto::JvmProjectConsumersResponse {
+                        supports_reimport_cancellation: false,
                         protocol_version: 1,
                         generation: 1,
                         accepted_roots: Vec::new(),
@@ -3064,6 +3094,7 @@ mod tests {
         replacement_input
             .unbounded_send(
                 proto::JvmProjectConsumersResponse {
+                    supports_reimport_cancellation: false,
                     protocol_version: 1,
                     generation: 3,
                     accepted_roots: jvm_intent_for_channel_test(3, true).roots,
@@ -3601,6 +3632,21 @@ pub trait RemoteConnection: Send + Sync {
         &self,
         forwards: Vec<(u16, String, u16)>,
     ) -> Result<CommandTemplate>;
+    fn build_managed_task_command(
+        &self,
+        _program: &str,
+        _args: &[String],
+        _env: &HashMap<String, String>,
+        _working_dir: Option<String>,
+    ) -> Result<Option<RemoteTaskCommand>> {
+        Ok(None)
+    }
+    fn build_java_debug_relay_command(
+        &self,
+        _endpoint: std::net::SocketAddr,
+    ) -> Result<Option<CommandTemplate>> {
+        Ok(None)
+    }
     fn connection_options(&self) -> RemoteConnectionOptions;
     fn path_style(&self) -> PathStyle;
     /// The remote platform (OS and architecture), detected during connection setup.
@@ -4125,6 +4171,20 @@ impl ChannelClient {
         !matches!(
             envelope.payload.as_ref(),
             Some(proto::envelope::Payload::SetJvmProjectConsumers(_))
+                | Some(proto::envelope::Payload::ReimportRemoteGradleProjects(_))
+                | Some(proto::envelope::Payload::ReimportRemoteMavenProjects(_))
+                | Some(proto::envelope::Payload::CancelRemoteJvmBuildReimport(_))
+                | Some(proto::envelope::Payload::GetRustCoverageTaskSession(_))
+                | Some(proto::envelope::Payload::RunRustCoverageTask(_))
+                | Some(proto::envelope::Payload::CancelRustCoverageTask(_))
+                | Some(proto::envelope::Payload::GetLinuxCargoProfileSupport(_))
+                | Some(proto::envelope::Payload::PrepareLinuxCargoProfile(_))
+                | Some(proto::envelope::Payload::FinishLinuxCargoProfileReview(_))
+                | Some(proto::envelope::Payload::CancelLinuxCargoProfile(_))
+                | Some(proto::envelope::Payload::LinuxCargoProfileResponse(_))
+        ) && !matches!(
+            envelope.payload.as_ref(),
+            Some(proto::envelope::Payload::ProfileResultPage(page)) if page.native_receiver != 0
         ) && !matches!(
             envelope.payload.as_ref(),
             Some(proto::envelope::Payload::GitRestoreIndexFiles(_))

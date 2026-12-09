@@ -113,13 +113,17 @@ pub fn cumulative_with_context_exact_native(
         });
     }
     let shape = input.descriptor().shape();
+    let stream = input.descriptor().stream();
+    let count = element_count(shape)?;
+    if count == 0 {
+        return upload_bytes_with_context(backend, shape, output_dtype, stream, &[], context);
+    }
     let state_count = element_count_excluding(shape, axis)?;
     let initial = match cumulative_operation {
         NativeCumulativeOperation::Product => one_decoded(output_dtype, operation)?,
         NativeCumulativeOperation::Sum => zero_decoded(output_dtype, operation)?,
     };
     let mut accumulators = workspace_filled(backend, context, state_count, initial)?;
-    let count = element_count(shape)?;
     let width = usize::try_from(output_dtype.byte_width())
         .map_err(|_| ElementwiseRuntimePartTenError::ShapeOverflow("cumsum dtype width"))?;
     let byte_count =
@@ -149,14 +153,7 @@ pub fn cumulative_with_context_exact_native(
             &output_dtype.encode_decoded_scalar(accumulators[state], operation, DeviceId::CPU)?,
         )?;
     }
-    upload_bytes_with_context(
-        backend,
-        shape,
-        output_dtype,
-        input.descriptor().stream(),
-        &bytes,
-        context,
-    )
+    upload_bytes_with_context(backend, shape, output_dtype, stream, &bytes, context)
 }
 
 pub fn cumsum_vjp_with_context_exact_native(
@@ -684,9 +681,13 @@ fn cumulative_f32_with_context(
     require_f32_cpu(input, CUMSUM_OPERATION_ID)?;
     let axis = normalize_axis(dimension, input.descriptor().rank())?;
     let shape = input.descriptor().shape();
+    let stream = input.descriptor().stream();
+    let count = element_count(shape)?;
+    if count == 0 {
+        return upload_f32_with_context(backend, shape, stream, &[], context);
+    }
     let state_count = element_count_excluding(shape, axis)?;
     let mut accumulators = workspace_filled(backend, context, state_count, 0.0_f32)?;
-    let count = element_count(shape)?;
     let mut output = workspace_filled(backend, context, count, 0.0_f32)?;
     for iteration in 0..count {
         check_periodically(iteration, context.cancellation)?;
@@ -700,13 +701,7 @@ fn cumulative_f32_with_context(
         accumulators[state] += read_f32(input, &indices)?;
         output[linear] = accumulators[state];
     }
-    upload_f32_with_context(
-        backend,
-        shape,
-        input.descriptor().stream(),
-        &output,
-        context,
-    )
+    upload_f32_with_context(backend, shape, stream, &output, context)
 }
 
 fn map_binary_f32_with_context(

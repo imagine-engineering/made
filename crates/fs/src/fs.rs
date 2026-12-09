@@ -114,6 +114,12 @@ pub trait Fs: Send + Sync {
         path: &Path,
         content: Pin<&mut (dyn AsyncRead + Send)>,
     ) -> Result<()>;
+    async fn create_new_file_atomically(&self, path: PathBuf, content: Arc<[u8]>) -> Result<()>;
+    async fn create_new_directory_atomically(
+        &self,
+        path: PathBuf,
+        files: Vec<(PathBuf, Vec<u8>)>,
+    ) -> Result<()>;
     async fn extract_tar_file(
         &self,
         path: &Path,
@@ -172,6 +178,20 @@ pub trait Fs: Send + Sync {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "Retained-root reads are unsupported by this filesystem",
+        )
+        .into())
+    }
+
+    async fn list_confined_directory(
+        &self,
+        _root: &ConfinedRoot,
+        _named_root: &Path,
+        _path: &Path,
+        _max_entries: usize,
+    ) -> Result<Vec<ConfinedDirectoryEntry>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Retained-root directory listing is unsupported by this filesystem",
         )
         .into())
     }
@@ -493,6 +513,29 @@ impl TrashId {
 #[derive(Clone)]
 pub struct ConfinedRoot {
     inner: Arc<ConfinedRootInner>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfinedDirectoryEntry {
+    pub name: OsString,
+    pub is_dir: bool,
+    pub len: u64,
+    version: ConfinedDirectoryEntryVersion,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConfinedDirectoryEntryVersion {
+    #[cfg(unix)]
+    Native {
+        device: u64,
+        inode: u64,
+        changed_seconds: i128,
+        changed_nanoseconds: i128,
+        modified_seconds: i128,
+        modified_nanoseconds: i128,
+    },
+    #[cfg(feature = "test-support")]
+    Fake { inode: u64, modified: MTime },
 }
 
 struct ConfinedRootInner {
@@ -1279,18 +1322,103 @@ impl ConfinedNativeParent {
     }
 
     fn validate_file(&self, file: &std::fs::File) -> Result<()> {
+        self.validate_target(file, rustix::fs::FileType::RegularFile)
+            .context("Confined file binding changed")
+    }
+
+    fn validate_target(&self, file: &std::fs::File, kind: rustix::fs::FileType) -> Result<()> {
         use rustix::fs::{AtFlags, statat};
         let bound = statat(self.parent()?, &self.target, AtFlags::SYMLINK_NOFOLLOW)?;
         let actual = file.metadata()?;
         anyhow::ensure!(
             bound.st_dev as u64 == actual.dev()
                 && bound.st_ino as u64 == actual.ino()
-                && rustix::fs::FileType::from_raw_mode(bound.st_mode)
-                    == rustix::fs::FileType::RegularFile,
-            "Confined file binding changed"
+                && rustix::fs::FileType::from_raw_mode(bound.st_mode) == kind,
+            "Confined target binding changed"
         );
         Ok(())
     }
+}
+
+#[cfg(unix)]
+async fn native_confined_directory_entries(
+    root: &ConfinedRoot,
+    named_root: &Path,
+    path: &Path,
+    max_entries: usize,
+) -> Result<Vec<ConfinedDirectoryEntry>> {
+    use rustix::fs::{AtFlags, Dir, FileType, Mode, openat, statat};
+    let _operation = root.inner.operation.lock().await;
+    anyhow::ensure!(
+        root.inner.metadata.is_dir,
+        "Confined root is not a directory"
+    );
+    let (directory, parent) = if path.as_os_str().is_empty() {
+        (confined_native_named_root(root, named_root)?, None)
+    } else {
+        let parent = ConfinedNativeParent::walk(root, named_root, path)?;
+        anyhow::ensure!(
+            !parent.missing_parent,
+            "Confined directory parent does not exist"
+        );
+        let directory = std::fs::File::from(openat(
+            parent.parent()?,
+            &parent.target,
+            confined_native_flags(true),
+            Mode::empty(),
+        )?);
+        parent.validate_target(&directory, FileType::Directory)?;
+        parent.validate(root, named_root)?;
+        (directory, Some(parent))
+    };
+    let before = directory.metadata()?;
+    let mut entries = Vec::new();
+    for entry in Dir::read_from(&directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if matches!(name.to_bytes(), b"." | b"..") {
+            continue;
+        }
+        anyhow::ensure!(
+            entries.len() < max_entries,
+            "Confined directory exceeds its entry budget"
+        );
+        let metadata = statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        let kind = FileType::from_raw_mode(metadata.st_mode);
+        anyhow::ensure!(
+            matches!(kind, FileType::Directory | FileType::RegularFile),
+            "Confined directory entry is neither a regular file nor a directory"
+        );
+        entries.push(ConfinedDirectoryEntry {
+            name: std::ffi::OsStr::from_bytes(name.to_bytes()).to_owned(),
+            is_dir: kind == FileType::Directory,
+            len: u64::try_from(metadata.st_size).context("Confined entry has an invalid length")?,
+            version: ConfinedDirectoryEntryVersion::Native {
+                device: metadata.st_dev as u64,
+                inode: metadata.st_ino as u64,
+                changed_seconds: i128::from(metadata.st_ctime),
+                changed_nanoseconds: i128::from(metadata.st_ctime_nsec),
+                modified_seconds: i128::from(metadata.st_mtime),
+                modified_nanoseconds: i128::from(metadata.st_mtime_nsec),
+            },
+        });
+    }
+    let after = directory.metadata()?;
+    anyhow::ensure!(
+        before.ctime() == after.ctime()
+            && before.ctime_nsec() == after.ctime_nsec()
+            && before.mtime() == after.mtime()
+            && before.mtime_nsec() == after.mtime_nsec(),
+        "Confined directory changed during listing"
+    );
+    if let Some(parent) = parent {
+        parent.validate_target(&directory, FileType::Directory)?;
+        parent.validate(root, named_root)?;
+    } else {
+        confined_native_named_root(root, named_root)?;
+    }
+    entries.sort_unstable_by(|first, second| first.name.cmp(&second.name));
+    Ok(entries)
 }
 
 #[cfg(unix)]
@@ -1652,6 +1780,36 @@ fn rename_without_replace(source: &Path, target: &Path) -> io::Result<()> {
     .map_err(|_| io::Error::last_os_error())
 }
 
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn rename_without_replace(_source: &Path, _target: &Path) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Atomic directory publication is unavailable on this platform",
+    ))
+}
+
+fn validate_new_directory_entry(path: &Path) -> Result<()> {
+    anyhow::ensure!(
+        !path.as_os_str().is_empty()
+            && path
+                .components()
+                .all(|component| matches!(component, std::path::Component::Normal(_))),
+        "Directory entry must be a relative file path: {}",
+        path.display()
+    );
+    #[cfg(windows)]
+    for name in path.iter() {
+        let name = name.to_string_lossy();
+        anyhow::ensure!(
+            !name.contains([':', '\\', '<', '>', '"', '|', '?', '*'])
+                && !name.ends_with([' ', '.']),
+            "Directory entry name is not representable: {}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn path_to_c_string(path: &Path) -> io::Result<CString> {
     CString::new(path.as_os_str().as_bytes()).map_err(|_| {
@@ -1772,6 +1930,75 @@ impl Fs for RealFs {
             .with_context(|| format!("Failed to create file at {:?}", path))?;
         futures::io::copy(content, &mut file).await?;
         Ok(())
+    }
+
+    async fn create_new_file_atomically(&self, path: PathBuf, content: Arc<[u8]>) -> Result<()> {
+        smol::unblock(move || {
+            let directory = path
+                .parent()
+                .context("destination file has no parent directory")?;
+            let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+            temporary.write_all(&content)?;
+            temporary.as_file().sync_all()?;
+            temporary
+                .persist_noclobber(&path)
+                .map_err(|error| error.error)?;
+            #[cfg(unix)]
+            std::fs::File::open(directory)?.sync_all()?;
+            anyhow::Ok(())
+        })
+        .await
+    }
+
+    async fn create_new_directory_atomically(
+        &self,
+        path: PathBuf,
+        files: Vec<(PathBuf, Vec<u8>)>,
+    ) -> Result<()> {
+        smol::unblock(move || {
+            anyhow::ensure!(
+                path.is_absolute(),
+                "Choose an absolute directory destination"
+            );
+            let parent = path
+                .parent()
+                .context("Destination directory has no parent")?;
+            let staging = tempfile::tempdir_in(parent)?;
+            let directory = staging.path().join("directory");
+            std::fs::create_dir(&directory)?;
+            #[cfg(unix)]
+            let mut directories = std::collections::BTreeSet::from([directory.clone()]);
+            for (relative, bytes) in files {
+                validate_new_directory_entry(&relative)?;
+                let file_path = directory.join(relative);
+                let file_parent = file_path.parent().context("Staged file has no parent")?;
+                std::fs::create_dir_all(file_parent)?;
+                #[cfg(unix)]
+                directories.extend(
+                    file_parent
+                        .ancestors()
+                        .take_while(|candidate| *candidate != directory)
+                        .map(Path::to_path_buf),
+                );
+                let mut file = std::fs::File::create_new(file_path)?;
+                file.write_all(&bytes)?;
+                file.sync_all()?;
+            }
+            #[cfg(unix)]
+            for directory in directories.iter().rev() {
+                std::fs::File::open(directory)?.sync_all()?;
+            }
+            rename_without_replace(&directory, &path)?;
+            staging
+                .close()
+                .context("The directory was published but staging cleanup failed")?;
+            #[cfg(unix)]
+            std::fs::File::open(parent)
+                .and_then(|parent| parent.sync_all())
+                .context("The directory was published but its parent could not be synced")?;
+            anyhow::Ok(())
+        })
+        .await
     }
 
     async fn extract_tar_file(
@@ -2021,6 +2248,24 @@ impl Fs for RealFs {
         let named_root = named_root.to_path_buf();
         let path = path.to_path_buf();
         self.executor.spawn(async move { read_native_confined_file(&root, &named_root, &path, max_bytes).await }).await
+    }
+
+    #[cfg(unix)]
+    async fn list_confined_directory(
+        &self,
+        root: &ConfinedRoot,
+        named_root: &Path,
+        path: &Path,
+        max_entries: usize,
+    ) -> Result<Vec<ConfinedDirectoryEntry>> {
+        let root = root.clone();
+        let named_root = named_root.to_path_buf();
+        let path = path.to_path_buf();
+        self.executor
+            .spawn(async move {
+                native_confined_directory_entries(&root, &named_root, &path, max_entries).await
+            })
+            .await
     }
 
     #[cfg(unix)]
@@ -4449,6 +4694,85 @@ impl Fs for FakeFs {
         Ok(())
     }
 
+    async fn create_new_file_atomically(&self, path: PathBuf, content: Arc<[u8]>) -> Result<()> {
+        self.simulate_random_delay().await;
+        let mut state = self.state.lock();
+        let inode = state.get_and_increment_inode();
+        let mtime = state.get_and_increment_mtime();
+        state.write_path(&path, |entry| {
+            let btree_map::Entry::Vacant(entry) = entry else {
+                return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());
+            };
+            entry.insert(FakeFsEntry::File {
+                inode,
+                mtime,
+                len: content.len() as u64,
+                content: content.to_vec(),
+                git_dir_path: None,
+            });
+            Ok(())
+        })?;
+        *state.path_write_counts.entry(path.clone()).or_insert(0) += 1;
+        state.emit_event([(path, Some(PathEventKind::Created))]);
+        Ok(())
+    }
+
+    async fn create_new_directory_atomically(
+        &self,
+        path: PathBuf,
+        files: Vec<(PathBuf, Vec<u8>)>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            path.is_absolute(),
+            "Choose an absolute directory destination"
+        );
+        self.simulate_random_delay().await;
+        let mut state = self.state.lock();
+        let new_directory = |state: &mut FakeFsState| FakeFsEntry::Dir {
+            inode: state.get_and_increment_inode(),
+            mtime: state.get_and_increment_mtime(),
+            len: 0,
+            entries: Default::default(),
+            git_repo_state: None,
+        };
+        let mut tree = new_directory(&mut state);
+        for (relative, content) in files {
+            validate_new_directory_entry(&relative)?;
+            let mut components = relative.iter().peekable();
+            let mut current = &mut tree;
+            while let Some(name) = components.next() {
+                let name = name
+                    .to_str()
+                    .context("Directory entry name must be UTF-8")?;
+                let entry = current.dir_entries(&relative)?.entry(name.to_owned());
+                if components.peek().is_some() {
+                    current = entry.or_insert_with(|| new_directory(&mut state));
+                } else {
+                    let btree_map::Entry::Vacant(entry) = entry else {
+                        return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());
+                    };
+                    entry.insert(FakeFsEntry::File {
+                        inode: state.get_and_increment_inode(),
+                        mtime: state.get_and_increment_mtime(),
+                        len: content.len() as u64,
+                        content,
+                        git_dir_path: None,
+                    });
+                    break;
+                }
+            }
+        }
+        state.write_path(&path, |entry| {
+            let btree_map::Entry::Vacant(entry) = entry else {
+                return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());
+            };
+            entry.insert(tree);
+            Ok(())
+        })?;
+        state.emit_event([(path, Some(PathEventKind::Created))]);
+        Ok(())
+    }
+
     async fn extract_tar_file(
         &self,
         path: &Path,
@@ -4702,6 +5026,44 @@ impl Fs for FakeFs {
         let mut state = self.state.lock();
         let entry = self.confined_root_entry(&mut state, root, named_root)?;
         Ok(Self::confined_entry(entry, &components)?.is_none())
+    }
+
+    async fn list_confined_directory(
+        &self,
+        root: &ConfinedRoot,
+        named_root: &Path,
+        path: &Path,
+        max_entries: usize,
+    ) -> Result<Vec<ConfinedDirectoryEntry>> {
+        let components = confined_components(path, true)?;
+        let _operation = root.inner.operation.lock().await;
+        self.simulate_random_delay().await;
+        let mut state = self.state.lock();
+        let entry = self.confined_root_entry(&mut state, root, named_root)?;
+        let directory =
+            Self::confined_entry(entry, &components)?.context("Confined directory is missing")?;
+        let FakeFsEntry::Dir { entries, .. } = directory else {
+            anyhow::bail!("Confined path is not a directory");
+        };
+        anyhow::ensure!(
+            entries.len() <= max_entries,
+            "Confined directory exceeds its entry budget"
+        );
+        entries
+            .iter()
+            .map(|(name, entry)| {
+                let metadata = entry.confined_metadata()?;
+                Ok(ConfinedDirectoryEntry {
+                    name: name.into(),
+                    is_dir: metadata.is_dir,
+                    len: metadata.len,
+                    version: ConfinedDirectoryEntryVersion::Fake {
+                        inode: metadata.inode,
+                        modified: metadata.mtime,
+                    },
+                })
+            })
+            .collect()
     }
 
     async fn read_confined_file(

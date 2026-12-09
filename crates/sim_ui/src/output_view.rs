@@ -1,3 +1,4 @@
+use crate::execution_surfaces::short_attempt_label;
 use crate::{NativeImageImportBinding, NativeImageOutputReader, native_asset_services};
 use gpui::{
     AnyElement, App, AppContext as _, Context, FocusHandle, Image, ImageFormat, ImageSource,
@@ -173,7 +174,7 @@ impl RenderOnce for OutputView {
                                 .text_color(cx.theme().colors().text_muted)
                                 .child(format!(
                                     "Attempt {} · {} · {} outputs",
-                                    attempt_label(attempt.attempt_id),
+                                    short_attempt_label(attempt.attempt_id),
                                     projected_state_name(attempt),
                                     attempt.outputs.len()
                                 )),
@@ -422,6 +423,7 @@ struct NativeImageOutputKey {
     output_id: Uuid,
     reference: String,
     byte_length: u64,
+    sha256: Option<String>,
     snapshot_revision: u64,
     binding: NativeImageImportBinding,
 }
@@ -477,7 +479,7 @@ impl NativeImageSource {
                     return Err("Image output service binding or byte limit changed".into());
                 }
                 let bytes = reader
-                    .read(&key.reference, cancellation)
+                    .read(&key.reference, key.sha256.as_deref(), cancellation)
                     .map_err(|failure| {
                         SharedString::from(format!("{}: {}", failure.code, failure.message))
                     })?;
@@ -527,6 +529,13 @@ fn render_selected_native_image(
     if *byte_length > sim_types::MAX_ENCODED_PREVIEW_BYTES as u64 {
         return native_preview_status("Image output exceeds the viewer's encoded byte limit");
     }
+    let sha256 = match output.metadata.get("sha256") {
+        Some(value) => match value.as_str() {
+            Some(digest) => Some(digest.to_owned()),
+            None => return native_preview_status("Image output has an invalid saved digest"),
+        },
+        None => None,
+    };
     let Some(reader) =
         native_asset_services(cx).and_then(|services| services.image_output_reader())
     else {
@@ -541,6 +550,7 @@ fn render_selected_native_image(
             output_id: output.output_id,
             reference: reference.clone(),
             byte_length: *byte_length,
+            sha256,
             snapshot_revision,
             binding,
         },
@@ -887,7 +897,7 @@ fn render_active_attempts(
                         format!("sim-output-history-select-{}", attempt_id.0),
                         format!(
                             "Attempt {} · {}",
-                            attempt_label(attempt_id),
+                            short_attempt_label(attempt_id),
                             projected_state_name(attempt)
                         ),
                     )
@@ -1033,7 +1043,7 @@ fn render_attempt_progress(attempt: &AttemptPresentation, cx: &mut App) -> AnyEl
     };
     let total = progress.total.max(1);
     let completed = progress.completed.min(total);
-    let attempt_label = attempt_label(attempt.attempt_id);
+    let attempt_label = short_attempt_label(attempt.attempt_id);
 
     v_flex()
         .id(format!("sim-output-progress-{}", attempt.attempt_id.0))
@@ -1828,16 +1838,6 @@ fn provider_state_name(state: &sim_runtime::ProviderAttemptState) -> &str {
         sim_runtime::ProviderAttemptState::Interrupted => "interrupted",
         sim_runtime::ProviderAttemptState::Unknown { raw_state } => raw_state,
     }
-}
-
-fn attempt_label(attempt_id: AttemptId) -> SharedString {
-    attempt_id
-        .0
-        .to_string()
-        .chars()
-        .take(8)
-        .collect::<String>()
-        .into()
 }
 
 fn output_label(output_id: Uuid) -> SharedString {

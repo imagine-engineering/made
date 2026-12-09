@@ -1,29 +1,639 @@
-use std::{fmt, panic::AssertUnwindSafe, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fmt,
+    future::Future,
+    ops::Sub,
+    panic::AssertUnwindSafe,
+    sync::Arc,
+};
 
 use futures::FutureExt as _;
-use graphite_core_types::{Color, Context, list::List};
-use graphite_glam::{DAffine2, DVec2};
+use graphite_core_types::{
+    Color, Context, Node, Type,
+    list::{Item, List, NodeIdPath},
+    ops::Convert as _,
+    render_complexity::RenderComplexity as _,
+};
+use graphite_glam::{DAffine2, DVec2, UVec2};
 use graphite_graph_craft::{
     application_io::{
         PlatformApplicationIo, PlatformEditorApi,
-        resource::{HashMapResourceStorage, ResourceHash, ResourceStorage},
+        resource::{
+            HashMapResourceStorage, LoadResource, Resource, ResourceFuture, ResourceHash,
+            ResourceId, ResourceStorage,
+        },
     },
     document::{
         DocumentNode, DocumentNodeImplementation, NodeId, NodeInput, NodeNetwork,
         value::{RenderOutput, RenderOutputType, TaggedValue},
     },
     graphene_compiler::{Compiler, Executor},
+    proto::{GraphErrors, ProtoNetwork, TypingContext},
 };
-use graphite_interpreted_executor::dynamic_executor::DynamicExecutor;
+use graphite_interpreted_executor::{
+    dynamic_executor::{DynamicExecutor, NodeTypes},
+    node_registry::NODE_REGISTRY,
+};
+use graphite_math_nodes::{NthRoot, SafeDivide};
+use graphite_raster_types::Raster;
 use graphite_std::{
-    ATTR_TRANSFORM, Artboard, Graphic,
-    application_io::{ExportFormat, GetEditorPreferences, RenderConfig},
+    ATTR_EDITOR_LAYER_PATH, ATTR_TRANSFORM, Artboard, Graphic, Vector,
+    application_io::{ApplicationIo as _, ExportFormat, GetEditorPreferences, RenderConfig},
+    bounds::RenderBoundingBox,
+    brush::{BrushCache, Stroke, basic_brush::basic_brush, brush_strokes},
     memo::IORecord,
     platform_application_io::{decode_image, editor_api, resource},
+    render_cache::TILE_SIZE,
+    renderer::{
+        Render as _, RenderParams, RenderSvgSegmentList as _, SvgRender, graphic_list_bounding_box,
+    },
+    transform::{Footprint, RenderQuality},
     transform_nodes::replace_transform,
+    vector_types::vector::style::RenderMode,
 };
 
-use crate::resources::PreparedEncodedPngSource;
+use crate::{
+    AddEvaluationError, Input, resources::PreparedEncodedPngSource, vector_elements, vector_items,
+};
+
+pub fn evaluate_subtract(minuend: f64, subtrahend: f64) -> Result<f64, AddEvaluationError> {
+    subtract_value(minuend, subtrahend)
+}
+
+pub fn evaluate_subtract_lists(
+    minuends: &[f64],
+    subtrahends: &[f64],
+) -> Result<Vec<f64>, AddEvaluationError> {
+    subtract_list_items(numeric_items(minuends), numeric_items(subtrahends))
+        .map(|items| items.into_iter().map(Item::into_element).collect())
+}
+
+pub fn evaluate_subtract_i64(minuend: i64, subtrahend: i64) -> Result<i64, AddEvaluationError> {
+    subtract_value(minuend, subtrahend)
+}
+
+pub fn evaluate_subtract_i64_lists(
+    minuends: &[i64],
+    subtrahends: &[i64],
+) -> Result<Vec<i64>, AddEvaluationError> {
+    subtract_list_items(numeric_items(minuends), numeric_items(subtrahends))
+        .map(|items| items.into_iter().map(Item::into_element).collect())
+}
+
+pub fn evaluate_subtract_vector(
+    minuend: [f64; 2],
+    subtrahend: [f64; 2],
+) -> Result<[f64; 2], AddEvaluationError> {
+    subtract_value(DVec2::from_array(minuend), DVec2::from_array(subtrahend))
+        .map(|result| result.to_array())
+}
+
+pub fn evaluate_subtract_scalar_vector(
+    minuend: f64,
+    subtrahend: [f64; 2],
+) -> Result<[f64; 2], AddEvaluationError> {
+    subtract_value(minuend, DVec2::from_array(subtrahend)).map(|result| result.to_array())
+}
+
+pub fn evaluate_subtract_vector_scalar(
+    minuend: [f64; 2],
+    subtrahend: f64,
+) -> Result<[f64; 2], AddEvaluationError> {
+    subtract_value(DVec2::from_array(minuend), subtrahend).map(|result| result.to_array())
+}
+
+pub fn evaluate_subtract_vector_lists(
+    minuends: &[[f64; 2]],
+    subtrahends: &[[f64; 2]],
+) -> Result<Vec<[f64; 2]>, AddEvaluationError> {
+    subtract_list_items(vector_items(minuends), vector_items(subtrahends)).map(vector_elements)
+}
+
+pub fn evaluate_subtract_scalar_vector_lists(
+    minuends: &[f64],
+    subtrahends: &[[f64; 2]],
+) -> Result<Vec<[f64; 2]>, AddEvaluationError> {
+    subtract_list_items(numeric_items(minuends), vector_items(subtrahends)).map(vector_elements)
+}
+
+pub fn evaluate_subtract_vector_scalar_lists(
+    minuends: &[[f64; 2]],
+    subtrahends: &[f64],
+) -> Result<Vec<[f64; 2]>, AddEvaluationError> {
+    subtract_list_items(vector_items(minuends), numeric_items(subtrahends)).map(vector_elements)
+}
+
+fn numeric_items<Value: Copy>(values: &[Value]) -> List<Value> {
+    values.iter().copied().map(Item::new_from_element).collect()
+}
+
+fn subtract_value<Left, Right>(
+    minuend: Left,
+    subtrahend: Right,
+) -> Result<Left::Output, AddEvaluationError>
+where
+    Left: Sub<Right> + Clone + Send + Sync + 'static,
+    Right: Clone + Send + Sync + 'static,
+    Left::Output: Send + Sync + 'static,
+{
+    subtract_item(
+        Item::new_from_element(minuend),
+        Item::new_from_element(subtrahend),
+    )
+    .map(Item::into_element)
+}
+
+fn subtract_item<Left, Right>(
+    minuend: Item<Left>,
+    subtrahend: Item<Right>,
+) -> Result<Item<Left::Output>, AddEvaluationError>
+where
+    Left: Sub<Right> + Clone + Send + Sync + 'static,
+    Right: Clone + Send + Sync + 'static,
+    Left::Output: Send + Sync + 'static,
+{
+    let node = graphite_math_nodes::SubtractNode::new(Input(minuend), Input(subtrahend));
+    futures::executor::block_on(AssertUnwindSafe(node.eval(Context::default())).catch_unwind())
+        .map_err(|_| AddEvaluationError)
+}
+
+fn subtract_list_items<Left, Right>(
+    minuends: List<Left>,
+    subtrahends: List<Right>,
+) -> Result<List<Left::Output>, AddEvaluationError>
+where
+    Left: Sub<Right> + Clone + Send + Sync + 'static,
+    Right: Clone + Send + Sync + 'static,
+    Left::Output: Clone + Send + Sync + 'static,
+{
+    let node = graphite_math_nodes::SubtractNodeMapped::new(Input(minuends), Input(subtrahends));
+    futures::executor::block_on(AssertUnwindSafe(node.eval(Context::default())).catch_unwind())
+        .map_err(|_| AddEvaluationError)
+}
+
+pub fn evaluate_divide(numerator: f64, denominator: f64) -> Result<f64, AddEvaluationError> {
+    divide_value(numerator, denominator)
+}
+
+pub fn evaluate_divide_lists(
+    numerators: &[f64],
+    denominators: &[f64],
+) -> Result<Vec<f64>, AddEvaluationError> {
+    divide_list_items(numeric_items(numerators), numeric_items(denominators))
+        .map(|items| items.into_iter().map(Item::into_element).collect())
+}
+
+pub fn evaluate_divide_i64(numerator: i64, denominator: i64) -> Result<i64, AddEvaluationError> {
+    divide_value(numerator, denominator)
+}
+
+pub fn evaluate_divide_i64_lists(
+    numerators: &[i64],
+    denominators: &[i64],
+) -> Result<Vec<i64>, AddEvaluationError> {
+    divide_list_items(numeric_items(numerators), numeric_items(denominators))
+        .map(|items| items.into_iter().map(Item::into_element).collect())
+}
+
+pub fn evaluate_divide_vector(
+    numerator: [f64; 2],
+    denominator: [f64; 2],
+) -> Result<[f64; 2], AddEvaluationError> {
+    divide_value(DVec2::from_array(numerator), DVec2::from_array(denominator))
+        .map(|value| value.to_array())
+}
+
+pub fn evaluate_divide_scalar_vector(
+    numerator: f64,
+    denominator: [f64; 2],
+) -> Result<[f64; 2], AddEvaluationError> {
+    divide_value(numerator, DVec2::from_array(denominator)).map(|value| value.to_array())
+}
+
+pub fn evaluate_divide_vector_scalar(
+    numerator: [f64; 2],
+    denominator: f64,
+) -> Result<[f64; 2], AddEvaluationError> {
+    divide_value(DVec2::from_array(numerator), denominator).map(|value| value.to_array())
+}
+
+pub fn evaluate_divide_vector_lists(
+    numerators: &[[f64; 2]],
+    denominators: &[[f64; 2]],
+) -> Result<Vec<[f64; 2]>, AddEvaluationError> {
+    divide_list_items(vector_items(numerators), vector_items(denominators)).map(vector_elements)
+}
+
+pub fn evaluate_divide_scalar_vector_lists(
+    numerators: &[f64],
+    denominators: &[[f64; 2]],
+) -> Result<Vec<[f64; 2]>, AddEvaluationError> {
+    divide_list_items(numeric_items(numerators), vector_items(denominators)).map(vector_elements)
+}
+
+pub fn evaluate_divide_vector_scalar_lists(
+    numerators: &[[f64; 2]],
+    denominators: &[f64],
+) -> Result<Vec<[f64; 2]>, AddEvaluationError> {
+    divide_list_items(vector_items(numerators), numeric_items(denominators)).map(vector_elements)
+}
+
+fn divide_value<Numerator, Denominator>(
+    numerator: Numerator,
+    denominator: Denominator,
+) -> Result<Numerator::Output, AddEvaluationError>
+where
+    Numerator: SafeDivide<Denominator> + Clone + Send + Sync + 'static,
+    Denominator: Clone + Send + Sync + 'static,
+    Numerator::Output: Send + Sync + 'static,
+{
+    let node = graphite_math_nodes::DivideNode::new(
+        Input(Item::new_from_element(numerator)),
+        Input(Item::new_from_element(denominator)),
+    );
+    evaluate_source_node(&node).map(Item::into_element)
+}
+
+fn divide_list_items<Numerator, Denominator>(
+    numerators: List<Numerator>,
+    denominators: List<Denominator>,
+) -> Result<List<Numerator::Output>, AddEvaluationError>
+where
+    Numerator: SafeDivide<Denominator> + Clone + Send + Sync + 'static,
+    Denominator: Clone + Send + Sync + 'static,
+    Numerator::Output: Clone + Send + Sync + 'static,
+{
+    let node = graphite_math_nodes::DivideNodeMapped::new(Input(numerators), Input(denominators));
+    evaluate_source_node(&node)
+}
+
+pub fn evaluate_reciprocal(value: f64) -> Result<f64, AddEvaluationError> {
+    let node = graphite_math_nodes::ReciprocalNode::new(Input(Item::new_from_element(value)));
+    evaluate_source_node(&node).map(Item::into_element)
+}
+
+pub fn evaluate_reciprocal_vector(value: [f64; 2]) -> Result<[f64; 2], AddEvaluationError> {
+    let node = graphite_math_nodes::ReciprocalNode::new(Input(Item::new_from_element(
+        DVec2::from_array(value),
+    )));
+    evaluate_source_node(&node).map(|item| item.into_element().to_array())
+}
+
+pub fn evaluate_reciprocal_list(values: &[f64]) -> Result<Vec<f64>, AddEvaluationError> {
+    let node = graphite_math_nodes::ReciprocalNodeMapped::new(Input(numeric_items(values)));
+    evaluate_source_node(&node).map(|items| items.into_iter().map(Item::into_element).collect())
+}
+
+pub fn evaluate_reciprocal_vector_list(
+    values: &[[f64; 2]],
+) -> Result<Vec<[f64; 2]>, AddEvaluationError> {
+    let node = graphite_math_nodes::ReciprocalNodeMapped::new(Input(vector_items(values)));
+    evaluate_source_node(&node).map(vector_elements)
+}
+
+fn evaluate_source_node<'node, Output, Evaluation: Future<Output = Output>>(
+    node: &'node impl Node<'node, Context<'node>, Output = Evaluation>,
+) -> Result<Output, AddEvaluationError> {
+    futures::executor::block_on(AssertUnwindSafe(node.eval(Context::default())).catch_unwind())
+        .map_err(|_| AddEvaluationError)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnaryNumericOperation {
+    Ceiling,
+    Floor,
+    Round,
+    AbsoluteValue,
+    Sign,
+}
+
+macro_rules! evaluate_unary_numeric {
+    ($operation:expr, $input:expr, $ceiling:ident, $floor:ident, $round:ident, $absolute_value:ident, $sign:ident) => {{
+        let input = Input($input);
+        match $operation {
+            UnaryNumericOperation::Ceiling => {
+                evaluate_source_node(&graphite_math_nodes::$ceiling::new(input))
+            }
+            UnaryNumericOperation::Floor => {
+                evaluate_source_node(&graphite_math_nodes::$floor::new(input))
+            }
+            UnaryNumericOperation::Round => {
+                evaluate_source_node(&graphite_math_nodes::$round::new(input))
+            }
+            UnaryNumericOperation::AbsoluteValue => {
+                evaluate_source_node(&graphite_math_nodes::$absolute_value::new(input))
+            }
+            UnaryNumericOperation::Sign => {
+                evaluate_source_node(&graphite_math_nodes::$sign::new(input))
+            }
+        }
+    }};
+}
+
+impl UnaryNumericOperation {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ceiling => "Ceiling",
+            Self::Floor => "Floor",
+            Self::Round => "Round",
+            Self::AbsoluteValue => "Absolute Value",
+            Self::Sign => "Sign",
+        }
+    }
+
+    pub fn evaluate_scalar(self, value: f64) -> Result<f64, AddEvaluationError> {
+        evaluate_unary_numeric!(
+            self,
+            Item::new_from_element(value),
+            CeilingNode,
+            FloorNode,
+            RoundNode,
+            AbsoluteValueNode,
+            SignNode
+        )
+        .map(Item::into_element)
+    }
+
+    pub fn evaluate_vector(self, value: [f64; 2]) -> Result<[f64; 2], AddEvaluationError> {
+        evaluate_unary_numeric!(
+            self,
+            Item::new_from_element(DVec2::from_array(value)),
+            CeilingNode,
+            FloorNode,
+            RoundNode,
+            AbsoluteValueNode,
+            SignNode
+        )
+        .map(|item| item.into_element().to_array())
+    }
+
+    pub fn evaluate_list(self, values: &[f64]) -> Result<Vec<f64>, AddEvaluationError> {
+        evaluate_unary_numeric!(
+            self,
+            numeric_items(values),
+            CeilingNodeMapped,
+            FloorNodeMapped,
+            RoundNodeMapped,
+            AbsoluteValueNodeMapped,
+            SignNodeMapped
+        )
+        .map(|items| items.into_iter().map(Item::into_element).collect())
+    }
+
+    pub fn evaluate_vector_list(
+        self,
+        values: &[[f64; 2]],
+    ) -> Result<Vec<[f64; 2]>, AddEvaluationError> {
+        evaluate_unary_numeric!(
+            self,
+            vector_items(values),
+            CeilingNodeMapped,
+            FloorNodeMapped,
+            RoundNodeMapped,
+            AbsoluteValueNodeMapped,
+            SignNodeMapped
+        )
+        .map(vector_elements)
+    }
+}
+
+pub(crate) struct NumericGraphEvaluator(DynamicExecutor);
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum NumericGraphPreparationError {
+    #[error("{0}")]
+    Compiler(String),
+    #[error("{0:?}")]
+    Nodes(GraphErrors),
+}
+
+pub(crate) const NUMERIC_NETWORK_WRAPPER: NodeId = NodeId(0);
+
+impl NumericGraphEvaluator {
+    pub(crate) async fn prepare(
+        network: NodeNetwork,
+    ) -> Result<Self, NumericGraphPreparationError> {
+        AssertUnwindSafe(async {
+            let proto = compile_detached_numeric_network(network)
+                .map_err(NumericGraphPreparationError::Compiler)?;
+            let executor = DynamicExecutor::new(proto)
+                .await
+                .map_err(NumericGraphPreparationError::Nodes)?;
+            if executor.input_type() != Some(graphite_graph_craft::concrete!(Context<'static>)) {
+                return Err(NumericGraphPreparationError::Compiler(
+                    "Unexpected Graphite evaluation context.".into(),
+                ));
+            }
+            Ok(Self(executor))
+        })
+        .catch_unwind()
+        .await
+        .unwrap_or_else(|_| {
+            Err(NumericGraphPreparationError::Compiler(
+                "The pinned Graphite evaluator stopped while preparing the numeric graph.".into(),
+            ))
+        })
+    }
+
+    pub(crate) fn node_types(&self, node: NodeId) -> Option<NodeTypes> {
+        self.0
+            .document_node_types(std::iter::once([NUMERIC_NETWORK_WRAPPER, node].into()))
+            .next()
+            .map(|(_, types)| types)
+    }
+
+    pub(crate) async fn evaluate(&self) -> Result<TaggedValue, String> {
+        AssertUnwindSafe(async { Executor::execute(&&self.0, Context::default()).await })
+            .catch_unwind()
+            .await
+            .map_err(|_| "The pinned Graphite evaluator stopped while running the numeric graph.")?
+            .map_err(|error| error.to_string())
+    }
+}
+
+pub(crate) fn typecheck_detached_numeric_network(network: NodeNetwork) -> Result<(), String> {
+    typecheck_detached_ranked_network(
+        network,
+        &[
+            graphite_core_types::concrete!(f64),
+            graphite_core_types::concrete!(i64),
+            graphite_core_types::concrete!(DVec2),
+        ],
+        "The selected output has an unsupported Graphite numeric type.",
+    )
+    .map(|_| ())
+}
+
+pub(crate) fn typecheck_detached_ranked_network(
+    network: NodeNetwork,
+    elements: &[Type],
+    incompatible_output: &'static str,
+) -> Result<NodeTypes, String> {
+    std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let proto = compile_detached_numeric_network(network)?;
+        let mut typing = TypingContext::new(&NODE_REGISTRY);
+        typing
+            .update(&proto)
+            .map_err(|error| format!("{error:?}"))?;
+        let types = typing
+            .type_of(proto.output)
+            .ok_or_else(|| "Graphite did not resolve the selected output type.".to_owned())?;
+        let supported = match types.return_value.nested_type() {
+            Type::Item(element) | Type::List(element) => elements.contains(element.as_ref()),
+            _ => false,
+        };
+        if types.call_argument != graphite_core_types::concrete!(Context<'static>) || !supported {
+            return Err(incompatible_output.into());
+        }
+        Ok(NodeTypes {
+            inputs: types.inputs.clone(),
+            output: types.return_value.clone(),
+        })
+    }))
+    .unwrap_or_else(|_| {
+        Err("The pinned Graphite compiler stopped while typing the selected output.".into())
+    })
+}
+
+fn compile_detached_numeric_network(network: NodeNetwork) -> Result<ProtoNetwork, String> {
+    let branch_id = NUMERIC_NETWORK_WRAPPER;
+    let mut network = NodeNetwork {
+        nodes: [(
+            branch_id,
+            DocumentNode {
+                implementation: DocumentNodeImplementation::Network(network),
+                ..Default::default()
+            },
+        )]
+        .into_iter()
+        .collect(),
+        exports: vec![NodeInput::node(branch_id, 0)],
+        ..Default::default()
+    };
+    graphite_preprocessor::Preprocessor::new()
+        .preprocess(&mut network, &|_| None)
+        .map_err(|error| error.to_string())?;
+    if !network.nodes.get(&branch_id).is_some_and(|branch| {
+        matches!(
+            branch.implementation,
+            DocumentNodeImplementation::Network(_)
+        )
+    }) {
+        return Err("Graphite changed the selected numeric branch during preprocessing.".into());
+    }
+    // The preprocessor injects registered scopes that the pure branch never uses.
+    network.remove_dead_nodes(0);
+    Compiler {}.compile_single(network)
+}
+
+pub fn evaluate_absolute_value_i64(value: i64) -> Result<i64, AddEvaluationError> {
+    let node = graphite_math_nodes::AbsoluteValueNode::new(Input(Item::new_from_element(value)));
+    evaluate_source_node(&node).map(Item::into_element)
+}
+
+pub fn evaluate_absolute_value_i64_list(values: &[i64]) -> Result<Vec<i64>, AddEvaluationError> {
+    let node = graphite_math_nodes::AbsoluteValueNodeMapped::new(Input(numeric_items(values)));
+    evaluate_source_node(&node).map(|items| items.into_iter().map(Item::into_element).collect())
+}
+
+pub fn evaluate_root(radicand: f64, degree: f64) -> Result<f64, AddEvaluationError> {
+    root_value(radicand, degree)
+}
+
+pub fn evaluate_root_vector(
+    radicand: [f64; 2],
+    degree: [f64; 2],
+) -> Result<[f64; 2], AddEvaluationError> {
+    root_value(DVec2::from_array(radicand), DVec2::from_array(degree))
+        .map(|result| result.to_array())
+}
+
+pub fn evaluate_root_scalar_vector(
+    radicand: f64,
+    degree: [f64; 2],
+) -> Result<[f64; 2], AddEvaluationError> {
+    root_value(radicand, DVec2::from_array(degree)).map(|result| result.to_array())
+}
+
+pub fn evaluate_root_vector_scalar(
+    radicand: [f64; 2],
+    degree: f64,
+) -> Result<[f64; 2], AddEvaluationError> {
+    root_value(DVec2::from_array(radicand), degree).map(|result| result.to_array())
+}
+
+pub fn evaluate_root_lists(
+    radicands: &[f64],
+    degrees: &[f64],
+) -> Result<Vec<f64>, AddEvaluationError> {
+    root_list_items(numeric_items(radicands), numeric_items(degrees))
+        .map(|items| items.into_iter().map(Item::into_element).collect())
+}
+
+pub fn evaluate_root_vector_lists(
+    radicands: &[[f64; 2]],
+    degrees: &[[f64; 2]],
+) -> Result<Vec<[f64; 2]>, AddEvaluationError> {
+    root_list_items(vector_items(radicands), vector_items(degrees)).map(vector_elements)
+}
+
+pub fn evaluate_root_scalar_vector_lists(
+    radicands: &[f64],
+    degrees: &[[f64; 2]],
+) -> Result<Vec<[f64; 2]>, AddEvaluationError> {
+    root_list_items(numeric_items(radicands), vector_items(degrees)).map(vector_elements)
+}
+
+pub fn evaluate_root_vector_scalar_lists(
+    radicands: &[[f64; 2]],
+    degrees: &[f64],
+) -> Result<Vec<[f64; 2]>, AddEvaluationError> {
+    root_list_items(vector_items(radicands), numeric_items(degrees)).map(vector_elements)
+}
+
+fn root_value<Radicand, Degree>(
+    radicand: Radicand,
+    degree: Degree,
+) -> Result<Radicand::Output, AddEvaluationError>
+where
+    Radicand: NthRoot<Degree> + Clone + Send + Sync + 'static,
+    Degree: Clone + Send + Sync + 'static,
+    Radicand::Output: Send + Sync + 'static,
+{
+    root_item(
+        Item::new_from_element(radicand),
+        Item::new_from_element(degree),
+    )
+    .map(Item::into_element)
+}
+
+fn root_item<Radicand, Degree>(
+    radicand: Item<Radicand>,
+    degree: Item<Degree>,
+) -> Result<Item<Radicand::Output>, AddEvaluationError>
+where
+    Radicand: NthRoot<Degree> + Clone + Send + Sync + 'static,
+    Degree: Clone + Send + Sync + 'static,
+    Radicand::Output: Send + Sync + 'static,
+{
+    let node = graphite_math_nodes::RootNode::new(Input(radicand), Input(degree));
+    futures::executor::block_on(AssertUnwindSafe(node.eval(Context::default())).catch_unwind())
+        .map_err(|_| AddEvaluationError)
+}
+
+fn root_list_items<Radicand, Degree>(
+    radicands: List<Radicand>,
+    degrees: List<Degree>,
+) -> Result<List<Radicand::Output>, AddEvaluationError>
+where
+    Radicand: NthRoot<Degree> + Clone + Send + Sync + 'static,
+    Degree: Clone + Send + Sync + 'static,
+    Radicand::Output: Clone + Send + Sync + 'static,
+{
+    let node = graphite_math_nodes::RootNodeMapped::new(Input(radicands), Input(degrees));
+    futures::executor::block_on(AssertUnwindSafe(node.eval(Context::default())).catch_unwind())
+        .map_err(|_| AddEvaluationError)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CpuSvgArtboardParameters {
@@ -105,6 +715,8 @@ pub enum CpuSvgEvaluationError {
     UnexpectedOutput,
     SourceDecodeFailed,
     UnexpectedDecodedImage,
+    UnexpectedLayerMonitor,
+    LayerThumbnailComplexity,
     OutputBudgetExceeded,
     SourcePanic(String),
 }
@@ -130,6 +742,11 @@ impl fmt::Display for CpuSvgEvaluationError {
             }
             Self::UnexpectedDecodedImage => formatter
                 .write_str("The evaluated image disagrees with its admitted source contract."),
+            Self::UnexpectedLayerMonitor => formatter
+                .write_str("Graphite could not verify the saved layer's thumbnail monitor."),
+            Self::LayerThumbnailComplexity => {
+                formatter.write_str("The layer is too complex for a Graphite thumbnail.")
+            }
             Self::OutputBudgetExceeded => {
                 formatter.write_str("The generated SVG exceeds the supplied output budget.")
             }
@@ -213,6 +830,22 @@ pub struct CpuSvgArtboardDocument {
     checkpoint: Arc<SvgCheckpoint>,
     pending: Option<Arc<()>>,
     accepted: Option<AcceptedCpuSvgOutput>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CpuSvgArtboardEditState {
+    pub parameters: CpuSvgArtboardParameters,
+    pub image_placement: Option<DAffine2>,
+}
+
+impl PartialEq for CpuSvgArtboardEditState {
+    fn eq(&self, other: &Self) -> bool {
+        let placement_bits = |placement: Option<DAffine2>| {
+            placement.map(|placement| placement.to_cols_array().map(f64::to_bits))
+        };
+        same_parameters(self.parameters, other.parameters)
+            && placement_bits(self.image_placement) == placement_bits(other.image_placement)
+    }
 }
 
 impl CpuSvgArtboardDocument {
@@ -329,6 +962,15 @@ impl CpuSvgArtboardDocument {
 
     pub fn encoded_png_input(&self) -> Option<&CpuSvgEncodedPngInput> {
         self.checkpoint.encoded_png.as_ref()
+    }
+
+    pub fn edit_state(&self) -> CpuSvgArtboardEditState {
+        CpuSvgArtboardEditState {
+            parameters: self.parameters(),
+            image_placement: self
+                .encoded_png_input()
+                .map(CpuSvgEncodedPngInput::placement),
+        }
     }
 
     pub fn apply_encoded_png(
@@ -520,82 +1162,645 @@ impl CpuSvgEvaluation {
     }
 
     pub async fn evaluate(self) -> CpuSvgCompletion {
-        let result = AssertUnwindSafe(async {
-            // The private network has either no resource or exactly one sealed PNG.
-            // Its original memory proxy grants no filesystem or host-service authority.
-            let mut application_io = PlatformApplicationIo::default();
-            if let Some(input) = &self.checkpoint.encoded_png {
-                let storage = HashMapResourceStorage::new();
-                storage.store(input.source.encoded_bytes().as_ref());
-                application_io.inject_resource_proxy(Box::new(storage));
-            }
-            let api = Arc::new(PlatformEditorApi {
-                application_io: Some(Arc::new(application_io)),
-                editor_preferences: Box::new(SvgPreferences(
-                    self.checkpoint.budget.max_viewport_pixels,
-                )),
-                ..PlatformEditorApi::default()
-            });
-            let mut network = graphite_interpreted_executor::util::wrap_network_in_scope(
-                (*self.checkpoint.network).clone(),
-                api,
-            );
-            graphite_preprocessor::Preprocessor::new()
-                .preprocess(&mut network, &|_| None)
-                .map_err(|error| CpuSvgEvaluationError::Preprocessing(error.to_string()))?;
-            let proto = Compiler {}
-                .compile_single(network)
-                .map_err(CpuSvgEvaluationError::Compilation)?;
-            let executor = DynamicExecutor::new(proto)
-                .await
-                .map_err(|errors| CpuSvgEvaluationError::Construction(Box::new(errors)))?;
-            if executor.input_type() != Some(graphite_graph_craft::concrete!(Context<'static>))
-                || executor.output_type() != Some(graphite_std::future!(Item<RenderOutput>))
-            {
-                return Err(CpuSvgEvaluationError::UnexpectedContract);
-            }
-            let value = Executor::execute(&&executor, self.checkpoint.configuration.into_context())
-                .await
-                .map_err(|error| {
-                    CpuSvgEvaluationError::Execution(CpuSvgExecutionError(error.to_string()))
-                })?;
-            if let Some(input) = &self.checkpoint.encoded_png {
-                validate_decoded_image(&executor, self.checkpoint.node_id, input)?;
-            }
-            let TaggedValue::RenderOutput(output) = value else {
-                return Err(CpuSvgEvaluationError::UnexpectedOutput);
-            };
-            let RenderOutputType::Svg { svg, image_data } = &output.data else {
-                return Err(CpuSvgEvaluationError::UnexpectedOutput);
-            };
-            if !image_data.is_empty() {
-                return Err(CpuSvgEvaluationError::UnexpectedOutput);
-            }
-            if svg.len() > self.checkpoint.budget.max_output_bytes {
-                return Err(CpuSvgEvaluationError::OutputBudgetExceeded);
-            }
-            Ok(output)
-        })
-        .catch_unwind()
-        .await
-        .unwrap_or_else(|payload| {
-            let detail = payload
-                .downcast_ref::<String>()
-                .cloned()
-                .or_else(|| {
-                    payload
-                        .downcast_ref::<&str>()
-                        .map(|detail| (*detail).to_owned())
-                })
-                .unwrap_or_else(|| "Non-string panic payload".to_owned());
-            Err(CpuSvgEvaluationError::SourcePanic(detail))
-        });
+        let result = evaluate_cpu_svg(
+            &self.checkpoint.network,
+            self.checkpoint.configuration,
+            self.checkpoint.budget,
+            self.checkpoint
+                .encoded_png
+                .as_ref()
+                .map(|input| (self.checkpoint.node_id, input)),
+        )
+        .await;
         CpuSvgCompletion {
             checkpoint: self.checkpoint,
             submission: self.submission,
             result,
         }
     }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct SavedGraphResources {
+    hashes: BTreeMap<ResourceId, ResourceHash>,
+    bytes: BTreeMap<ResourceHash, Resource>,
+    image_sizes: BTreeMap<ResourceId, UVec2>,
+}
+
+impl SavedGraphResources {
+    pub(crate) fn insert(&mut self, id: ResourceId, resource: Resource) {
+        let hash = resource.hash();
+        self.hashes.insert(id, hash);
+        self.bytes.entry(hash).or_insert(resource);
+    }
+
+    pub(crate) fn insert_image(&mut self, id: ResourceId, resource: Resource, size: UVec2) {
+        self.insert(id, resource);
+        self.image_sizes.insert(id, size);
+    }
+
+    pub(crate) fn image_size(&self, id: ResourceId) -> Option<UVec2> {
+        self.image_sizes.get(&id).copied()
+    }
+
+    pub(crate) fn resource(&self, id: ResourceId) -> Option<&Resource> {
+        self.hashes.get(&id).and_then(|hash| self.bytes.get(hash))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.hashes.is_empty()
+    }
+}
+
+impl LoadResource for SavedGraphResources {
+    fn load(&self, hash: ResourceHash) -> ResourceFuture<'_> {
+        Box::pin(std::future::ready(self.bytes.get(&hash).cloned()))
+    }
+}
+
+pub(crate) async fn evaluate_cpu_svg(
+    network: &NodeNetwork,
+    configuration: RenderConfig,
+    budget: CpuSvgEvaluationBudget,
+    encoded_png: Option<(NodeId, &CpuSvgEncodedPngInput)>,
+) -> Result<RenderOutput, CpuSvgEvaluationError> {
+    evaluate_cpu_svg_with_resources(
+        network,
+        configuration,
+        budget,
+        encoded_png,
+        &SavedGraphResources::default(),
+    )
+    .await
+}
+
+pub(crate) async fn evaluate_cpu_svg_with_resources(
+    network: &NodeNetwork,
+    configuration: RenderConfig,
+    budget: CpuSvgEvaluationBudget,
+    encoded_png: Option<(NodeId, &CpuSvgEncodedPngInput)>,
+    resources: &SavedGraphResources,
+) -> Result<RenderOutput, CpuSvgEvaluationError> {
+    execute_checked_cpu_svg(network, configuration, budget, encoded_png, resources)
+        .await
+        .map(|(output, _)| output)
+}
+
+pub(crate) struct CanvasGraphRender {
+    pub render: RenderOutput,
+    pub path_sources: HashMap<NodeId, Vector>,
+}
+
+pub(crate) async fn evaluate_cpu_canvas_with_path_sources(
+    network: &NodeNetwork,
+    configuration: RenderConfig,
+    budget: CpuSvgEvaluationBudget,
+    resources: &SavedGraphResources,
+    path_owners: &[NodeId],
+) -> Result<CanvasGraphRender, CpuSvgEvaluationError> {
+    let (render, executor) =
+        execute_checked_cpu_svg(network, configuration, budget, None, resources).await?;
+    Ok(CanvasGraphRender {
+        render,
+        path_sources: read_path_source_monitors(&executor, path_owners),
+    })
+}
+
+fn read_path_source_monitors(
+    executor: &DynamicExecutor,
+    path_owners: &[NodeId],
+) -> HashMap<NodeId, Vector> {
+    path_owners
+        .iter()
+        .filter_map(|&owner| {
+            let record = executor
+                .introspect(&[owner, crate::registry::PATH_CONTENT_MONITOR])
+                .ok()?;
+            let source = if let Some(record) =
+                record.downcast_ref::<IORecord<Context<'static>, List<Vector>>>()
+            {
+                record.output.element(0).cloned().unwrap_or_default()
+            } else {
+                record
+                    .downcast_ref::<IORecord<Context<'static>, Item<Vector>>>()?
+                    .output
+                    .element()
+                    .clone()
+            };
+            Some((owner, source))
+        })
+        .collect()
+}
+
+async fn execute_checked_cpu_svg(
+    network: &NodeNetwork,
+    configuration: RenderConfig,
+    budget: CpuSvgEvaluationBudget,
+    encoded_png: Option<(NodeId, &CpuSvgEncodedPngInput)>,
+    resources: &SavedGraphResources,
+) -> Result<(RenderOutput, DynamicExecutor), CpuSvgEvaluationError> {
+    AssertUnwindSafe(async {
+        // Both resource paths use memory-only proxies to keep rendering independent
+        // of filesystem or host-service access.
+        let mut application_io = PlatformApplicationIo::default();
+        if let Some((_, input)) = encoded_png {
+            if !resources.is_empty() {
+                return Err(CpuSvgEvaluationError::UnexpectedContract);
+            }
+            let storage = HashMapResourceStorage::new();
+            storage.store(input.source.encoded_bytes().as_ref());
+            application_io.inject_resource_proxy(Box::new(storage));
+        } else if !resources.is_empty() {
+            application_io.inject_resource_proxy(Box::new(resources.clone()));
+        }
+        let (output, executor) = execute_source_render(
+            network,
+            configuration,
+            budget,
+            Arc::new(application_io),
+            encoded_png,
+            resources,
+        )
+        .await?;
+        let RenderOutputType::Svg { svg, image_data } = &output.data else {
+            return Err(CpuSvgEvaluationError::UnexpectedOutput);
+        };
+        if !image_data.is_empty() {
+            return Err(CpuSvgEvaluationError::UnexpectedOutput);
+        }
+        if svg.len() > budget.max_output_bytes {
+            return Err(CpuSvgEvaluationError::OutputBudgetExceeded);
+        }
+        Ok((output, executor))
+    })
+    .catch_unwind()
+    .await
+    .unwrap_or_else(|payload| Err(source_render_panic(payload)))
+}
+
+pub(crate) async fn evaluate_merge_thumbnail(
+    network: &NodeNetwork,
+    configuration: RenderConfig,
+    budget: CpuSvgEvaluationBudget,
+    owner: NodeId,
+    monitor: NodeId,
+    resources: &SavedGraphResources,
+) -> Result<String, CpuSvgEvaluationError> {
+    AssertUnwindSafe(async {
+        let mut application_io = PlatformApplicationIo::default();
+        if !resources.is_empty() {
+            application_io.inject_resource_proxy(Box::new(resources.clone()));
+        }
+        let (_, executor) = execute_source_render(
+            network,
+            configuration,
+            budget,
+            Arc::new(application_io),
+            None,
+            resources,
+        )
+        .await?;
+        let observed = executor
+            .introspect(&[owner, monitor])
+            .map_err(|_| CpuSvgEvaluationError::UnexpectedLayerMonitor)?;
+        let content = &observed
+            .downcast_ref::<IORecord<Context<'static>, List<Graphic>>>()
+            .ok_or(CpuSvgEvaluationError::UnexpectedLayerMonitor)?
+            .output;
+        let owner_path = NodeIdPath::from(vec![owner]);
+        if (0..content.len()).any(|index| {
+            content.attribute::<NodeIdPath>(ATTR_EDITOR_LAYER_PATH, index) != Some(&owner_path)
+        }) {
+            return Err(CpuSvgEvaluationError::UnexpectedLayerMonitor);
+        }
+        if content.render_complexity() > 1000 {
+            return Err(CpuSvgEvaluationError::LayerThumbnailComplexity);
+        }
+        let bounds = match graphic_list_bounding_box(content, DAffine2::IDENTITY) {
+            RenderBoundingBox::Rectangle(bounds) if bounds[0] != bounds[1] => bounds,
+            _ => [DVec2::ZERO, DVec2::ONE],
+        };
+        let size = bounds[1] - bounds[0];
+        let center = bounds[0] + size / 2.;
+        let half_extent = DVec2::new(size.x.max(size.y * 1.5), size.y.max(size.x / 1.5)) / 2.;
+        let [min, max] = [center - half_extent, center + half_extent];
+        if !min.is_finite() || !max.is_finite() || (max - min).min_element() <= 0. {
+            return Err(CpuSvgEvaluationError::UnexpectedLayerMonitor);
+        }
+        let mut render = SvgRender::new();
+        content.render_svg(
+            &mut render,
+            &RenderParams {
+                footprint: Footprint {
+                    transform: DAffine2::from_translation(min),
+                    resolution: UVec2::new((max.x - min.x) as u32, (max.y - min.y) as u32),
+                    quality: RenderQuality::Full,
+                },
+                thumbnail: true,
+                ..Default::default()
+            },
+        );
+        render.format_svg(min, max);
+        let resolution = configuration.viewport.resolution;
+        // Native rasterization needs explicit dimensions to fit the source viewBox.
+        let svg = render.svg.to_svg_string().replacen(
+            "<svg ",
+            &format!(
+                r#"<svg width="{}" height="{}" "#,
+                resolution.x, resolution.y
+            ),
+            1,
+        );
+        if svg.len() > budget.max_output_bytes {
+            return Err(CpuSvgEvaluationError::OutputBudgetExceeded);
+        }
+        Ok(svg)
+    })
+    .catch_unwind()
+    .await
+    .unwrap_or_else(|payload| Err(source_render_panic(payload)))
+}
+
+fn source_render_panic(payload: Box<dyn std::any::Any + Send>) -> CpuSvgEvaluationError {
+    let detail = payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| {
+            payload
+                .downcast_ref::<&str>()
+                .map(|detail| (*detail).to_owned())
+        })
+        .unwrap_or_else(|| "Non-string panic payload".to_owned());
+    CpuSvgEvaluationError::SourcePanic(detail)
+}
+
+async fn execute_source_render(
+    network: &NodeNetwork,
+    configuration: RenderConfig,
+    budget: CpuSvgEvaluationBudget,
+    application_io: Arc<PlatformApplicationIo>,
+    encoded_png: Option<(NodeId, &CpuSvgEncodedPngInput)>,
+    resources: &SavedGraphResources,
+) -> Result<(RenderOutput, DynamicExecutor), CpuSvgEvaluationError> {
+    let api = Arc::new(PlatformEditorApi {
+        application_io: Some(application_io),
+        editor_preferences: Box::new(SvgPreferences(budget.max_viewport_pixels)),
+        ..PlatformEditorApi::default()
+    });
+    let mut network =
+        graphite_interpreted_executor::util::wrap_network_in_scope(network.clone(), api);
+    graphite_preprocessor::Preprocessor::new()
+        .preprocess(&mut network, &|id| resources.hashes.get(&id).copied())
+        .map_err(|error| CpuSvgEvaluationError::Preprocessing(error.to_string()))?;
+    let proto = Compiler {}
+        .compile_single(network)
+        .map_err(CpuSvgEvaluationError::Compilation)?;
+    let executor = DynamicExecutor::new(proto)
+        .await
+        .map_err(|errors| CpuSvgEvaluationError::Construction(Box::new(errors)))?;
+    if executor.input_type() != Some(graphite_graph_craft::concrete!(Context<'static>))
+        || executor.output_type() != Some(graphite_std::future!(Item<RenderOutput>))
+    {
+        return Err(CpuSvgEvaluationError::UnexpectedContract);
+    }
+    let value = Executor::execute(&&executor, configuration.into_context())
+        .await
+        .map_err(|error| {
+            CpuSvgEvaluationError::Execution(CpuSvgExecutionError(error.to_string()))
+        })?;
+    if let Some((node, input)) = encoded_png {
+        validate_decoded_image(&executor, node, input)?;
+    }
+    match value {
+        TaggedValue::RenderOutput(output) => Ok((output, executor)),
+        _ => Err(CpuSvgEvaluationError::UnexpectedOutput),
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CanvasGpuError {
+    #[error("Graphite could not initialize the GPU Canvas renderer.")]
+    Unavailable,
+    #[error("Graphite requires a finite raster Canvas view.")]
+    InvalidConfiguration,
+    #[error("The Graphite viewport exceeds the raster rendering budget.")]
+    ViewportBudgetExceeded,
+    #[error("Graphite did not return pixels for the requested raster viewport.")]
+    UnexpectedOutput,
+    #[error("{0}")]
+    Evaluation(#[from] CpuSvgEvaluationError),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct BasicBrushStyle {
+    pub color: Color,
+    pub diameter: f64,
+    pub hardness: f64,
+    pub flow: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct BasicBrushRenderBudget {
+    pub viewport: CpuSvgEvaluationBudget,
+    pub strokes: crate::raster::BrushStrokeBudget,
+    pub max_work: u64,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum BasicBrushRenderError {
+    #[error("The brush renderer requires an axis-aligned, uniformly scaled raster viewport.")]
+    InvalidFootprint,
+    #[error("The brush style exceeds the finite range of the pinned rasterizer.")]
+    InvalidStyle,
+    #[error("The brush preview exceeds the padded tile or sample work budget.")]
+    BudgetExceeded,
+    #[error("The pinned Brush Strokes or Basic Brush template is unavailable.")]
+    MissingTemplate,
+    #[error(transparent)]
+    Strokes(#[from] crate::raster::BrushStrokesError),
+    #[error(transparent)]
+    Canvas(#[from] CanvasGpuError),
+}
+
+pub struct CanvasGpuRenderer {
+    application_io: Arc<PlatformApplicationIo>,
+}
+
+impl CanvasGpuRenderer {
+    pub async fn new() -> Result<Self, CanvasGpuError> {
+        let application_io = AssertUnwindSafe(PlatformApplicationIo::new())
+            .catch_unwind()
+            .await
+            .map_err(|_| CanvasGpuError::Unavailable)?;
+        if application_io.gpu_executor().is_none() {
+            return Err(CanvasGpuError::Unavailable);
+        }
+        Ok(Self {
+            application_io: Arc::new(application_io),
+        })
+    }
+
+    pub async fn render_basic_brush(
+        &self,
+        strokes: Vec<Stroke>,
+        style: BasicBrushStyle,
+        configuration: RenderConfig,
+        budget: BasicBrushRenderBudget,
+    ) -> Result<RenderOutput, BasicBrushRenderError> {
+        validate_basic_brush_work(&strokes, style, configuration, budget)?;
+        let network = basic_brush_network(strokes, style)?;
+        Ok(self
+            .render(
+                &network,
+                configuration,
+                budget.viewport,
+                &SavedGraphResources::default(),
+            )
+            .await?)
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn metal_adapter_name(&self) -> Option<String> {
+        let info = self
+            .application_io
+            .gpu_executor()?
+            .context()
+            .adapter
+            .get_info();
+        (info.backend.to_str() == "metal").then_some(info.name)
+    }
+
+    pub(crate) async fn render(
+        &self,
+        network: &NodeNetwork,
+        configuration: RenderConfig,
+        budget: CpuSvgEvaluationBudget,
+        resources: &SavedGraphResources,
+    ) -> Result<RenderOutput, CanvasGpuError> {
+        self.render_with_path_sources(network, configuration, budget, resources, &[])
+            .await
+            .map(|output| output.render)
+    }
+
+    pub(crate) async fn render_with_path_sources(
+        &self,
+        network: &NodeNetwork,
+        configuration: RenderConfig,
+        budget: CpuSvgEvaluationBudget,
+        resources: &SavedGraphResources,
+        path_owners: &[NodeId],
+    ) -> Result<CanvasGraphRender, CanvasGpuError> {
+        if configuration.export_format != ExportFormat::Raster
+            || configuration.for_export
+            || configuration.for_eyedropper
+            || configuration.render_mode == RenderMode::SvgPreview
+        {
+            return Err(CanvasGpuError::InvalidConfiguration);
+        }
+        validate_viewport_configuration(configuration, budget).map_err(|error| match error {
+            CpuSvgDocumentError::ViewportBudgetExceeded => CanvasGpuError::ViewportBudgetExceeded,
+            _ => CanvasGpuError::InvalidConfiguration,
+        })?;
+        let executor = self
+            .application_io
+            .gpu_executor()
+            .ok_or(CanvasGpuError::Unavailable)?;
+        let resolution = configuration.viewport.resolution;
+        if resolution.max_element() > executor.context().device.limits().max_texture_dimension_2d {
+            return Err(CanvasGpuError::ViewportBudgetExceeded);
+        }
+        AssertUnwindSafe(async {
+            let application_io = if resources.is_empty() {
+                self.application_io.clone()
+            } else {
+                let mut application_io =
+                    PlatformApplicationIo::new_with_context(executor.context().clone());
+                application_io.inject_resource_proxy(Box::new(resources.clone()));
+                Arc::new(application_io)
+            };
+            let (RenderOutput { data, metadata }, graph) = execute_source_render(
+                network,
+                configuration,
+                budget,
+                application_io,
+                None,
+                resources,
+            )
+            .await?;
+            let RenderOutputType::Texture(texture) = data else {
+                return Err(CanvasGpuError::UnexpectedOutput);
+            };
+            if texture.width() != resolution.x || texture.height() != resolution.y {
+                return Err(CanvasGpuError::UnexpectedOutput);
+            }
+            let path_sources = read_path_source_monitors(&graph, path_owners);
+            drop(graph);
+            let raster = Raster::new_gpu(texture)
+                .convert(Footprint::BOUNDLESS, executor)
+                .await;
+            let (data, width, height) = raster.to_flat_u8();
+            if width != resolution.x
+                || height != resolution.y
+                || u64::try_from(data.len()).ok() != Some(u64::from(width) * u64::from(height) * 4)
+            {
+                return Err(CanvasGpuError::UnexpectedOutput);
+            }
+            Ok(CanvasGraphRender {
+                render: RenderOutput {
+                    data: RenderOutputType::Buffer {
+                        data,
+                        width,
+                        height,
+                    },
+                    metadata,
+                },
+                path_sources,
+            })
+        })
+        .catch_unwind()
+        .await
+        .unwrap_or_else(|payload| Err(source_render_panic(payload).into()))
+    }
+}
+
+pub(crate) fn validate_basic_brush_work(
+    strokes: &[Stroke],
+    style: BasicBrushStyle,
+    configuration: RenderConfig,
+    budget: BasicBrushRenderBudget,
+) -> Result<u64, BasicBrushRenderError> {
+    let footprint = configuration.viewport;
+    let transform = DAffine2::from_scale(DVec2::splat(configuration.scale)) * footprint.transform;
+    let x_axis = transform.matrix2.x_axis;
+    let y_axis = transform.matrix2.y_axis;
+    let raster_scale = x_axis.x as f32;
+    if configuration.export_format != ExportFormat::Raster
+        || configuration.for_export
+        || configuration.for_eyedropper
+        || configuration.render_mode != RenderMode::Normal
+        || !configuration.scale.is_finite()
+        || configuration.scale <= 0.
+        || !transform.is_finite()
+        || raster_scale <= 0.
+        || !raster_scale.is_finite()
+        || x_axis.x != y_axis.y
+        || x_axis.y != 0.
+        || y_axis.x != 0.
+        || footprint.resolution.min_element() == 0
+    {
+        return Err(BasicBrushRenderError::InvalidFootprint);
+    }
+    if ![style.diameter, style.hardness, style.flow]
+        .into_iter()
+        .all(f64::is_finite)
+        || !style
+            .color
+            .to_gamma_srgb_channels()
+            .into_iter()
+            .all(f32::is_finite)
+        || !(style.diameter.max(0.) as f32).is_finite()
+        || !((style.diameter.max(0.) * x_axis.x) as f32).is_finite()
+    {
+        return Err(BasicBrushRenderError::InvalidStyle);
+    }
+    crate::raster::validate_brush_stroke_samples(strokes.iter(), budget.strokes)?;
+    if u64::from(footprint.resolution.x) * u64::from(footprint.resolution.y)
+        > u64::from(budget.viewport.max_viewport_pixels)
+    {
+        return Err(BasicBrushRenderError::BudgetExceeded);
+    }
+
+    let tile_size = f64::from(TILE_SIZE);
+    let device_start = -transform.translation;
+    let device_end = device_start + footprint.resolution.as_dvec2();
+    let tile_start = (device_start / tile_size).floor();
+    let tile_end = (device_end / tile_size).ceil();
+    // The pinned tile walker visits neighboring signed tile coordinates.
+    if !tile_start.is_finite()
+        || !tile_end.is_finite()
+        || [tile_start, tile_end]
+            .iter()
+            .any(|point| point.abs().max_element() > f64::from(i32::MAX - 1))
+    {
+        return Err(BasicBrushRenderError::InvalidFootprint);
+    }
+    let tiles = tile_end - tile_start;
+    if tiles.min_element() < 1. || tiles.max_element() > f64::from(u32::MAX / TILE_SIZE) {
+        return Err(BasicBrushRenderError::InvalidFootprint);
+    }
+    // A brush region adds two texels per side plus floor/ceil padding. Charging per tile
+    // covers both merged and split render regions.
+    let padded_tile = u64::from(TILE_SIZE + 6).pow(2);
+    let texels = (tiles.x as u64 * tiles.y as u64).checked_mul(padded_tile);
+    let pixels = texels.and_then(|area| area.checked_mul(strokes.len() as u64 + 2));
+    let samples = strokes
+        .iter()
+        .map(|stroke| stroke.len() as u64)
+        .sum::<u64>();
+    // Each stylus segment can expand to at most 64 edges in the pinned pipeline.
+    let work = pixels
+        .and_then(|pixels| {
+            samples
+                .checked_mul(64)
+                .and_then(|edges| pixels.checked_add(edges))
+        })
+        .filter(|&work| work <= budget.max_work)
+        .ok_or(BasicBrushRenderError::BudgetExceeded)?;
+    for (index, stroke) in strokes.iter().enumerate() {
+        if stroke.position.iter().any(|&point| {
+            let device = transform.transform_point2(point);
+            !device.as_vec2().is_finite()
+                || !((device - transform.translation).as_vec2()).is_finite()
+        }) {
+            return Err(crate::raster::BrushStrokesError::InvalidStroke { index }.into());
+        }
+    }
+    Ok(work)
+}
+
+fn basic_brush_network(
+    strokes: Vec<Stroke>,
+    style: BasicBrushStyle,
+) -> Result<NodeNetwork, BasicBrushRenderError> {
+    use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::resolve_proto_node_type;
+
+    let [strokes_id, brush_id, layer_id] = [1, 2, 3].map(NodeId);
+    let mut strokes = resolve_proto_node_type(brush_strokes::IDENTIFIER)
+        .ok_or(BasicBrushRenderError::MissingTemplate)?
+        .node_template_input_override([
+            Some(NodeInput::value(TaggedValue::Strokes(strokes), false)),
+            Some(NodeInput::value(TaggedValue::Color(style.color), false)),
+            Some(NodeInput::value(TaggedValue::Number(style.diameter), false)),
+            Some(NodeInput::value(TaggedValue::Number(style.hardness), false)),
+            Some(NodeInput::value(TaggedValue::Number(style.flow), false)),
+        ]);
+    let mut brush = resolve_proto_node_type(basic_brush::IDENTIFIER)
+        .ok_or(BasicBrushRenderError::MissingTemplate)?
+        .node_template_input_override([
+            Some(NodeInput::node(strokes_id, 0)),
+            Some(NodeInput::value(
+                TaggedValue::BrushCache(BrushCache::default()),
+                false,
+            )),
+        ]);
+    // The pinned Canvas boundary memoizes the layer's Graphic list.
+    let mut layer = crate::registry::merge_node_definition()
+        .ok_or(BasicBrushRenderError::MissingTemplate)?
+        .node_template_input_override([None, Some(NodeInput::node(brush_id, 0))]);
+    strokes.normalize_stored_types();
+    brush.normalize_stored_types();
+    layer.normalize_stored_types();
+    Ok(NodeNetwork {
+        nodes: [
+            (strokes_id, strokes.into_parts().0),
+            (brush_id, brush.into_parts().0),
+            (layer_id, layer.into_parts().0),
+        ]
+        .into_iter()
+        .collect(),
+        exports: vec![NodeInput::node(layer_id, 0)],
+        ..Default::default()
+    })
 }
 
 fn source_network(
@@ -832,8 +2037,21 @@ fn same_configuration(first: RenderConfig, second: RenderConfig) -> bool {
         && first.for_eyedropper == second.for_eyedropper
 }
 
-fn validate(
-    parameters: CpuSvgArtboardParameters,
+pub(crate) fn validate_svg_configuration(
+    configuration: RenderConfig,
+    budget: CpuSvgEvaluationBudget,
+) -> Result<(), CpuSvgDocumentError> {
+    if configuration.export_format != ExportFormat::Svg
+        || configuration.render_mode != RenderMode::Normal
+        || !configuration.for_export
+        || configuration.for_eyedropper
+    {
+        return Err(CpuSvgDocumentError::InvalidConfiguration);
+    }
+    validate_viewport_configuration(configuration, budget)
+}
+
+fn validate_viewport_configuration(
     configuration: RenderConfig,
     budget: CpuSvgEvaluationBudget,
 ) -> Result<(), CpuSvgDocumentError> {
@@ -843,12 +2061,7 @@ fn validate(
     let physical = DAffine2::from_scale(DVec2::splat(scale)) * viewport.transform;
     let logical = DAffine2::from_scale(DVec2::splat(reciprocal)) * physical;
     let resolution = viewport.resolution.as_dvec2() / scale;
-    if configuration.export_format != ExportFormat::Svg
-        || configuration.render_mode
-            != graphite_std::vector_types::vector::style::RenderMode::Normal
-        || !configuration.for_export
-        || configuration.for_eyedropper
-        || !scale.is_finite()
+    if !scale.is_finite()
         || scale <= 0.
         || !reciprocal.is_finite()
         || !viewport.transform.is_finite()
@@ -866,6 +2079,18 @@ fn validate(
     if pixels > u64::from(budget.max_viewport_pixels) {
         return Err(CpuSvgDocumentError::ViewportBudgetExceeded);
     }
+    Ok(())
+}
+
+fn validate(
+    parameters: CpuSvgArtboardParameters,
+    configuration: RenderConfig,
+    budget: CpuSvgEvaluationBudget,
+) -> Result<(), CpuSvgDocumentError> {
+    validate_svg_configuration(configuration, budget)?;
+    let scale = configuration.scale;
+    let physical = DAffine2::from_scale(DVec2::splat(scale)) * configuration.viewport.transform;
+    let logical = DAffine2::from_scale(DVec2::splat(1. / scale)) * physical;
     if !parameters.location.is_finite()
         || !parameters.dimensions.is_finite()
         || !(parameters.location + parameters.dimensions).is_finite()

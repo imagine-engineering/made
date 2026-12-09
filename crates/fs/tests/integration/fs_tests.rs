@@ -832,6 +832,158 @@ async fn test_realfs_atomic_write_non_existing_file(executor: BackgroundExecutor
 }
 
 #[gpui::test]
+async fn test_realfs_create_new_file_atomically_preserves_existing_binary(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let fs = RealFs::new(None, cx.executor());
+    let directory = TempDir::new().expect("test directory");
+    let destination = directory.path().join("archive.gdd");
+    let contents = std::sync::Arc::<[u8]>::from([0, 127, 255]);
+    fs.create_new_file_atomically(destination.clone(), contents.clone())
+        .await
+        .expect("publish complete binary bytes");
+    let error = fs
+        .create_new_file_atomically(destination.clone(), std::sync::Arc::from([4, 2]))
+        .await
+        .expect_err("an existing destination is never replaced");
+    assert_eq!(
+        error
+            .downcast_ref::<std::io::Error>()
+            .map(std::io::Error::kind),
+        Some(std::io::ErrorKind::AlreadyExists)
+    );
+    assert_eq!(
+        std::fs::read(destination).expect("retained original copy"),
+        contents.as_ref()
+    );
+    assert_eq!(
+        std::fs::read_dir(directory.path())
+            .expect("staging directory")
+            .count(),
+        1
+    );
+}
+
+#[gpui::test]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+async fn test_realfs_create_new_directory_atomically_preserves_existing_entries(
+    cx: &mut TestAppContext,
+) {
+    cx.executor().allow_parking();
+    let fs = RealFs::new(None, cx.executor());
+    let parent = TempDir::new().expect("test directory");
+    let target = parent.path().join("export.gdd");
+    fs.create_new_directory_atomically(
+        target.clone(),
+        vec![
+            ("registry.bin".into(), vec![0, 127, 255]),
+            ("opaque/nested/data.bin".into(), vec![251, 0]),
+        ],
+    )
+    .await
+    .expect("publish a complete directory");
+    let collision = fs
+        .create_new_directory_atomically(target.clone(), vec![("registry.bin".into(), vec![1, 2])])
+        .await
+        .expect_err("an existing directory survives");
+    assert_eq!(
+        collision
+            .downcast_ref::<std::io::Error>()
+            .map(std::io::Error::kind),
+        Some(std::io::ErrorKind::AlreadyExists)
+    );
+    assert_eq!(
+        std::fs::read(target.join("registry.bin")).expect("original binary"),
+        [0, 127, 255]
+    );
+    assert_eq!(
+        std::fs::read(target.join("opaque/nested/data.bin")).expect("nested binary"),
+        [251, 0]
+    );
+
+    let invalid_target = parent.path().join("invalid.gdd");
+    fs.create_new_directory_atomically(
+        invalid_target.clone(),
+        vec![
+            ("registry.bin".into(), vec![3]),
+            ("../unauthorized.bin".into(), vec![4]),
+        ],
+    )
+    .await
+    .expect_err("reject a non-relative archive entry before publishing the directory");
+    assert!(!invalid_target.exists());
+    assert!(!parent.path().join("unauthorized.bin").exists());
+    assert_eq!(
+        std::fs::read_dir(parent.path())
+            .expect("staging parent")
+            .count(),
+        1
+    );
+}
+
+#[gpui::test]
+#[cfg(unix)]
+async fn test_realfs_lists_confined_directory_entries_and_detects_changes(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let fs = RealFs::new(None, cx.executor());
+    let base = TempDir::new().expect("native test tree");
+    let named = base.path().join("copy.gdd");
+    let directory = named.join("data");
+    let file = directory.join("entry.bin");
+    std::fs::create_dir_all(&directory).expect("nested Graphite directory");
+    std::fs::write(&file, b"binary data").expect("native file");
+    let root = fs
+        .capture_confined_root(&named)
+        .await
+        .expect("admit directory");
+    let root_entries = fs
+        .list_confined_directory(&root, &named, Path::new(""), 1)
+        .await
+        .expect("list retained root");
+    let first = root_entries.first().expect("one regular directory");
+    assert_eq!(first.name, "data");
+    assert!(first.is_dir);
+    let initial = fs
+        .list_confined_directory(&root, &named, Path::new("data"), 1)
+        .await
+        .expect("list nested entries");
+    let entry = initial.first().expect("one regular file");
+    assert_eq!(entry.name, "entry.bin");
+    assert_eq!(entry.len, 11);
+    assert!(!entry.is_dir);
+    std::fs::write(&file, b"modified").expect("replace file contents");
+    let current = fs
+        .list_confined_directory(&root, &named, Path::new("data"), 1)
+        .await
+        .expect("list updated files");
+    assert_ne!(initial, current);
+    assert!(
+        fs.list_confined_directory(&root, &named, Path::new("data"), 0)
+            .await
+            .is_err()
+    );
+
+    let link = named.join("alias");
+    std::os::unix::fs::symlink(base.path(), &link).expect("alias fixture");
+    assert!(
+        fs.list_confined_directory(&root, &named, Path::new(""), 2)
+            .await
+            .is_err()
+    );
+    assert!(
+        fs.list_confined_directory(&root, &named, Path::new("alias"), 2)
+            .await
+            .is_err()
+    );
+    std::fs::rename(&named, base.path().join("former.gdd")).expect("move the admitted directory");
+    std::fs::create_dir(&named).expect("install a replacement name");
+    assert!(
+        fs.list_confined_directory(&root, &named, Path::new(""), 2)
+            .await
+            .is_err()
+    );
+}
+
+#[gpui::test]
 #[cfg(target_os = "windows")]
 async fn test_realfs_canonicalize(executor: BackgroundExecutor) {
     use util::paths::SanitizedPath;

@@ -12380,11 +12380,6 @@ pub use github_review::{
     prepare_github_evidence,
 };
 
-#[cfg(all(test, feature = "agentic"))]
-pub(crate) use github_review::tests::{
-    fixture as doctor_github_project_fixture, install_transport as doctor_github_transport_fixture,
-};
-
 #[cfg(feature = "agentic")]
 mod github_review {
     use super::*;

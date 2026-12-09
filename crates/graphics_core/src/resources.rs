@@ -869,6 +869,7 @@ impl Eq for CpuBrightnessContrastParameters {}
 pub enum CpuImageEdit {
     Invert,
     MakeOpaque,
+    ExtractChannel(CpuImageChannel),
     BlackAndWhite(CpuBlackAndWhiteParameters),
     BrightnessContrast(CpuBrightnessContrastParameters),
 }
@@ -878,6 +879,7 @@ impl CpuImageEdit {
         match self {
             Self::Invert => "raster_nodes::adjustments::InvertNode",
             Self::MakeOpaque => "raster_nodes::adjustments::MakeOpaqueNode",
+            Self::ExtractChannel(_) => "raster_nodes::adjustments::ExtractChannelNode",
             Self::BlackAndWhite(_) => "raster_nodes::adjustments::BlackAndWhiteNode",
             Self::BrightnessContrast(_) => "raster_nodes::adjustments::BrightnessContrastNode",
         }
@@ -885,6 +887,7 @@ impl CpuImageEdit {
 }
 
 pub use graphite_core_types::blending::BlendMode as CpuBlendMode;
+pub use graphite_raster_nodes::adjustments::RedGreenBlueAlpha as CpuImageChannel;
 
 #[derive(Clone, Debug)]
 pub struct CpuImagePixels {
@@ -1221,6 +1224,9 @@ pub fn evaluate_cpu_image_edit(
     let output = match operation {
         CpuImageEdit::Invert => crate::raster::evaluate_invert_cpu(item),
         CpuImageEdit::MakeOpaque => crate::raster::evaluate_make_opaque_cpu(item),
+        CpuImageEdit::ExtractChannel(channel) => {
+            crate::raster::evaluate_extract_channel_cpu(item, channel)
+        }
         CpuImageEdit::BrightnessContrast(parameters) => {
             crate::raster::evaluate_brightness_contrast_cpu(
                 item,
@@ -1594,6 +1600,49 @@ mod tests {
             data: pixels,
             base64_string: None,
         }))
+    }
+
+    #[test]
+    fn at_gra_node_163_cpu_extracts_each_linear_channel_without_mutating_the_parent() {
+        let mut descriptor = descriptor();
+        descriptor.transform = [1.5, 0., 0., 2., 7., -4.];
+        let source = admit_cpu_image(identity(&PIXELS), descriptor, PIXELS.into(), budget())
+            .expect("admitted source");
+        let before = source.image().clone();
+        for channel in [
+            CpuImageChannel::Red,
+            CpuImageChannel::Green,
+            CpuImageChannel::Blue,
+            CpuImageChannel::Alpha,
+        ] {
+            let operation = CpuImageEdit::ExtractChannel(channel);
+            let result =
+                evaluate_cpu_image_edit(&source, operation, 64).expect("pinned Extract Channel");
+            assert_eq!(result.input_identity(), source.identity());
+            assert_eq!(result.operation(), operation);
+            assert_eq!(
+                result.operation().source_identifier(),
+                "raster_nodes::adjustments::ExtractChannelNode"
+            );
+            assert_eq!(result.descriptor().transform, source.descriptor().transform);
+            assert_eq!((result.image().width, result.image().height), (2, 2));
+            for (output, input) in result.image().data.iter().zip(&before.data) {
+                let expected = match channel {
+                    CpuImageChannel::Red => input.r(),
+                    CpuImageChannel::Green => input.g(),
+                    CpuImageChannel::Blue => input.b(),
+                    CpuImageChannel::Alpha => input.a(),
+                };
+                assert_eq!(
+                    [output.r(), output.g(), output.b(), output.a()].map(f32::to_bits),
+                    [expected, expected, expected, 1.].map(f32::to_bits)
+                );
+            }
+            let repeat =
+                evaluate_cpu_image_edit(&source, operation, 64).expect("repeat the same channel");
+            assert_eq!(result.pixels_sha256(), repeat.pixels_sha256());
+            assert_eq!(source.image(), &before);
+        }
     }
 
     #[test]

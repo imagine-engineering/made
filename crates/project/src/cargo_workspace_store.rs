@@ -2,6 +2,8 @@ use crate::cargo_workspace::{
     CargoDiscoveryOmissions, MAX_CARGO_DISCOVERY_CANDIDATES, MAX_CARGO_SNAPSHOT_ENTRIES,
 };
 use feature_flags::{FeatureFlagAppExt as _, RustNativeProfilingExperimentalFeatureFlag};
+#[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+use std::sync::atomic::AtomicBool;
 #[cfg(any(test, feature = "test-support"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
@@ -17,7 +19,7 @@ use anyhow::{Context as _, Result, anyhow, ensure};
 use async_trait::async_trait;
 use collections::HashMap;
 use futures::{
-    FutureExt as _,
+    FutureExt as _, StreamExt as _,
     future::{AbortHandle, Abortable, Either, Shared},
     io::AsyncReadExt as _,
 };
@@ -43,7 +45,7 @@ use crate::{
         parse_rust_toolchain, parse_rust_toolchain_configuration, parse_rustc_verbose_version,
         validate_cargo_snapshot_bounds, workspace_from_metadata,
     },
-    trusted_worktrees::{TrustedWorktrees, TrustedWorktreesEvent},
+    trusted_worktrees::{TrustedWorktrees, TrustedWorktreesEvent, TrustedWorktreesStore},
     worktree_store::{WorktreeStore, WorktreeStoreEvent},
 };
 
@@ -65,6 +67,7 @@ pub enum CargoWorkspaceRemoteErrorKind {
     UnsupportedHost,
     Disconnected,
     Restricted,
+    Superseded,
 }
 
 #[derive(Debug)]
@@ -84,6 +87,9 @@ impl std::fmt::Display for CargoWorkspaceRemoteError {
             CargoWorkspaceRemoteErrorKind::Restricted => formatter.write_str(
                 "Cargo refresh was cancelled because worktree trust was revoked on the host. Trust the worktree and refresh Cargo.",
             ),
+            CargoWorkspaceRemoteErrorKind::Superseded => {
+                formatter.write_str("Cargo inputs changed during refresh.")
+            }
         }
     }
 }
@@ -97,9 +103,268 @@ pub struct CargoMetadataRequest {
     pub environment: Option<HashMap<String, String>>,
 }
 
+#[cfg(feature = "rust-coverage")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CargoCoverageSelection {
+    pub workspace: crate::cargo_workspace::CargoWorkspaceKey,
+    pub package_manifest: ProjectPath,
+    pub target_kind: crate::cargo_workspace::CargoTargetKind,
+    pub target_name: String,
+    pub preset_id: Option<String>,
+}
+
+pub struct HostCargoProfileSelection {
+    pub workspace: crate::cargo_workspace::CargoWorkspaceKey,
+    pub package_manifest: ProjectPath,
+    pub target_kind: crate::cargo_workspace::CargoTargetKind,
+    pub target_name: String,
+    pub preset_id: String,
+}
+
+#[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+pub struct PreparedHostCargoProfileCapture {
+    runtime: LinuxNativeCargoRuntime,
+    collector: PathBuf,
+    paths: [ProjectPath; 2],
+    destination: terminal::NativeProfileTaskDestination,
+}
+
+#[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+impl PreparedHostCargoProfileCapture {
+    pub fn paths(&self) -> &[ProjectPath; 2] {
+        &self.paths
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+pub struct CapturedHostCargoProfile {
+    pub(crate) run_id: uuid::Uuid,
+    pub(crate) paths: [ProjectPath; 2],
+    pub(crate) versions: [std::fs::Metadata; 2],
+    pub(crate) fingerprints: [[u8; 32]; 2],
+    pub(crate) worktree_store: gpui::EntityId,
+    pub(crate) settings_revision: u64,
+}
+
+#[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+impl CapturedHostCargoProfile {
+    pub fn run_id(&self) -> uuid::Uuid {
+        self.run_id
+    }
+
+    pub fn paths(&self) -> &[ProjectPath; 2] {
+        &self.paths
+    }
+
+    pub fn versions(&self) -> &[std::fs::Metadata; 2] {
+        &self.versions
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+struct HostProfileCaptureLease(Arc<AtomicBool>);
+
+#[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+impl Drop for HostProfileCaptureLease {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+pub struct PreparedHostCoverageTask {
+    run_id: String,
+    resolved: task::ResolvedTask,
+    snapshot_revision: u64,
+    worktree_store: gpui::EntityId,
+    preset_settings_source: Option<settings::ServerSettingsSource>,
+    prerequisite: Option<HostCoveragePrerequisite>,
+}
+
+#[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+pub struct HostCoveragePrerequisite {
+    pub(crate) reference: String,
+    pub(crate) package: ProjectPath,
+    pub(crate) context: task::TaskContext,
+    preset: HostCoveragePreset,
+    settings: settings::CargoSettingsContent,
+}
+
+#[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+impl HostCoveragePrerequisite {
+    pub async fn revalidate(&self) -> Result<()> {
+        let current = self
+            .preset
+            .load_settings()
+            .await
+            .context(HostCoveragePresetUnavailable)?;
+        ensure!(current == self.settings, HostCoveragePresetUnavailable);
+        Ok(())
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+#[derive(Debug)]
+pub struct HostCoveragePresetUnavailable;
+
+#[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+impl std::fmt::Display for HostCoveragePresetUnavailable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("The named Coverage preset is unavailable on the producing host")
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+impl std::error::Error for HostCoveragePresetUnavailable {}
+
+#[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+struct HostCoverageContext {
+    template: task::TaskTemplate,
+    directory: PathBuf,
+    environment: Entity<ProjectEnvironment>,
+    revision: u64,
+    preset: Option<HostCoveragePreset>,
+}
+
+#[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+#[derive(Clone)]
+struct HostCoveragePreset {
+    identifier: String,
+    settings: settings::CargoSettingsContent,
+    source: settings::ServerSettingsSource,
+    root: PathBuf,
+    workspace_root: PathBuf,
+    package_scope: Arc<RelPath>,
+    filesystem: Arc<dyn fs::Fs>,
+    context: crate::cargo_preset::CargoCompileContext,
+    target: crate::cargo_preset::CargoTargetSelector,
+}
+
+#[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+impl HostCoveragePreset {
+    async fn load_settings(&self) -> Result<settings::CargoSettingsContent> {
+        use settings::{MergeFromTrait as _, RootUserSettings as _};
+
+        let scopes = self.package_scope.ancestors().take(65).collect::<Vec<_>>();
+        ensure!(
+            scopes.len() <= 64,
+            "Coverage preset settings ancestry is too deep"
+        );
+        let root = self.filesystem.capture_confined_root(&self.root).await?;
+        let mut merged = self.settings.clone();
+        let mut remaining = 16_usize * 1024 * 1024;
+        for scope in scopes.into_iter().rev() {
+            let path = scope.join(paths::local_settings_file_relative_path());
+            if let Some(content) = crate::project_settings::read_confined_worktree_settings(
+                self.filesystem.as_ref(),
+                &root,
+                &self.root,
+                &path,
+            )
+            .await?
+            {
+                remaining = remaining
+                    .checked_sub(content.len())
+                    .context("Coverage preset settings exceed their total byte limit")?;
+                let content = settings::ProjectSettingsContent::parse_json_with_comments(&content)?;
+                merged.merge_from_option(content.cargo.as_ref());
+            }
+        }
+        Ok(merged)
+    }
+
+    fn compile(
+        &self,
+        settings: &settings::CargoSettingsContent,
+        workspace_directory: &Path,
+    ) -> Result<(
+        task::TaskTemplate,
+        PathBuf,
+        task::TaskContext,
+        Option<String>,
+    )> {
+        use crate::cargo_preset::{CargoPresetScope, CargoSubcommand, compile_preset};
+        use feature_flags::{FeatureFlag as _, RustNamedCargoPresetsExperimentalFeatureFlag};
+
+        let mut available = crate::cargo_preset::parse_settings_content(settings);
+        let mut preset = available
+            .presets
+            .remove(&self.identifier)
+            .context("The producing project has no valid preset with this identifier")?;
+        ensure!(
+            preset.args.iter().all(|argument| {
+                let option = argument.split('=').next().unwrap_or_default();
+                !matches!(
+                    option,
+                    "--" | "--manifest-path"
+                        | "--workspace"
+                        | "--all"
+                        | "--package"
+                        | "--exclude"
+                        | "--bin"
+                        | "--bins"
+                        | "--example"
+                        | "--examples"
+                        | "--lib"
+                        | "--test"
+                        | "--tests"
+                        | "--bench"
+                        | "--benches"
+                        | "--all-targets"
+                        | "--output-path"
+                        | "--no-report"
+                        | "--no-run"
+                ) && !option.starts_with("-p")
+            }),
+            "Coverage preset arguments override the admitted target or report"
+        );
+        preset.scope = CargoPresetScope::Package;
+        preset.package.clone_from(&self.context.package_name);
+        preset.target = Some(self.target.clone());
+        let mut template =
+            compile_preset(&preset, &self.context, Some(CargoSubcommand::Run))?.task_template;
+        template
+            .required_experimental_features
+            .push(RustNamedCargoPresetsExperimentalFeatureFlag::NAME.into());
+        let mut context = task::TaskContext::default();
+        context.task_variables.insert(
+            task::VariableName::WorktreeRoot,
+            self.root
+                .to_str()
+                .context("Coverage worktree root is not Unicode")?
+                .into(),
+        );
+        let directory = match template.cwd.take() {
+            Some(path) => workspace_directory.join(
+                task::substitute_variables_in_str(&path, &context)
+                    .context("Coverage preset directory requires unavailable Task variables")?,
+            ),
+            None => workspace_directory.to_path_buf(),
+        };
+        ensure!(
+            directory.starts_with(&self.root) || directory.starts_with(&self.workspace_root),
+            "Coverage preset directory is outside the producing worktree"
+        );
+        context.cwd = Some(directory.clone());
+        for argument in &mut template.args {
+            *argument = task::substitute_variables_in_str(argument, &context)
+                .context("Coverage preset arguments require unavailable Task variables")?;
+        }
+        Ok((template, directory, context, preset.pre_launch_task))
+    }
+}
+
 #[async_trait]
 pub trait CargoMetadataRunner: Send + Sync {
     async fn run(&self, request: CargoMetadataRequest) -> Result<Vec<u8>>;
+
+    async fn run_observing_configuration(
+        &self,
+        request: CargoMetadataRequest,
+        _observation: Option<&CargoConfigurationObservation>,
+    ) -> Result<Vec<u8>> {
+        self.run(request).await
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -134,10 +399,13 @@ const PASSIVE_CARGO_PROTECTED_ENVIRONMENT: [&str; 11] = [
     "HOME",
     "USERPROFILE",
 ];
+const CARGO_TOOLCHAIN_SELECTION_ENVIRONMENT: [&str; 3] =
+    ["CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"];
 
-#[derive(Clone)]
+#[derive(Clone, Eq, PartialEq)]
 struct PassiveRustEnvironment {
     overrides: HashMap<OsString, OsString>,
+    absent: HashSet<&'static str>,
     inherit_process: bool,
 }
 
@@ -145,6 +413,7 @@ impl Default for PassiveRustEnvironment {
     fn default() -> Self {
         Self {
             overrides: HashMap::default(),
+            absent: HashSet::default(),
             inherit_process: true,
         }
     }
@@ -153,24 +422,32 @@ impl Default for PassiveRustEnvironment {
 impl PassiveRustEnvironment {
     fn from_request(environment: Option<&HashMap<String, String>>) -> Self {
         Self {
-            inherit_process: true,
             overrides: environment
                 .into_iter()
                 .flatten()
                 .map(|(name, value)| (name.into(), value.into()))
                 .collect(),
+            ..Self::default()
         }
     }
 
     #[cfg(target_os = "macos")]
     fn from_native_recipe(recipe: &crate::terminals::NativeTaskEnvironmentRecipe) -> Self {
+        Self::from_complete_environment(recipe.environment())
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", feature = "rust-coverage")
+    ))]
+    fn from_complete_environment(environment: &HashMap<String, String>) -> Self {
         Self {
-            overrides: recipe
-                .environment()
+            overrides: environment
                 .iter()
                 .map(|(name, value)| (name.into(), value.into()))
                 .collect(),
             inherit_process: false,
+            ..Self::default()
         }
     }
 
@@ -186,18 +463,27 @@ impl PassiveRustEnvironment {
                 matches.then(|| value.clone())
             })
             .or_else(|| {
-                self.inherit_process
+                let admitted_absent = self.absent.contains(name)
+                    || (cfg!(windows)
+                        && self.absent.iter().any(|key| key.eq_ignore_ascii_case(name)));
+                (self.inherit_process && !admitted_absent)
                     .then(|| std::env::var_os(name))
                     .flatten()
             })
     }
 
-    fn pin_present_cargo_parent(&mut self) -> Self {
+    fn pin_cargo_parent(&mut self) -> Self {
         let mut pinned = Self::default();
-        for name in PASSIVE_CARGO_PROTECTED_ENVIRONMENT {
+        for name in PASSIVE_CARGO_PROTECTED_ENVIRONMENT
+            .into_iter()
+            .chain(CARGO_TOOLCHAIN_SELECTION_ENVIRONMENT)
+        {
             if let Some(value) = self.value(name) {
                 self.insert(name, value.clone());
                 pinned.insert(name, value);
+            } else {
+                self.absent.insert(name);
+                pinned.absent.insert(name);
             }
         }
         pinned
@@ -207,12 +493,15 @@ impl PassiveRustEnvironment {
         if !self.inherit_process {
             command.env_clear();
         }
+        for name in &self.absent {
+            command.env_remove(name);
+        }
         command.envs(&self.overrides);
     }
 
     fn path_for_executable_lookup(&self) -> Option<OsString> {
         self.value("PATH")
-            .or_else(|| (!self.inherit_process).then(OsString::new))
+            .or_else(|| (!self.inherit_process || self.absent.contains("PATH")).then(OsString::new))
     }
 
     fn insert(&mut self, name: &str, value: OsString) {
@@ -401,7 +690,143 @@ async fn revalidate_native_cargo_configuration(
     Ok(())
 }
 
-struct PassiveCargoConfigurationLoader {
+#[derive(Clone, Copy)]
+enum CargoConfigurationMetadata {
+    Present(fs::Metadata),
+    Missing,
+    Unreadable,
+}
+
+impl CargoConfigurationMetadata {
+    async fn read(filesystem: &dyn fs::Fs, path: &Path) -> Self {
+        match filesystem.metadata(path).await {
+            Ok(Some(metadata)) => Self::Present(metadata),
+            Ok(None) => Self::Missing,
+            Err(_) => Self::Unreadable,
+        }
+    }
+
+    fn matches(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Present(left), Self::Present(right)) => {
+                native_probe_metadata_matches(left, right)
+            }
+            (Self::Missing, Self::Missing) | (Self::Unreadable, Self::Unreadable) => true,
+            _ => false,
+        }
+    }
+}
+
+pub struct CargoConfigurationObservation {
+    paths: parking_lot::Mutex<HashSet<PathBuf>>,
+    registrations: parking_lot::Mutex<HashSet<PathBuf>>,
+    polled_paths: parking_lot::Mutex<HashMap<PathBuf, CargoConfigurationMetadata>>,
+    polling_started: async_channel::Sender<()>,
+    filesystem: Arc<dyn fs::Fs>,
+    watcher: Arc<dyn fs::Watcher>,
+    executor: BackgroundExecutor,
+}
+
+struct CargoConfigurationWatch {
+    observation: Arc<CargoConfigurationObservation>,
+    _task: Task<()>,
+}
+
+impl CargoConfigurationObservation {
+    async fn watch(&self, path: &Path) {
+        let watcher = self.watcher.clone();
+        let path = path.to_path_buf();
+        let (path, registration) = self
+            .executor
+            .spawn(async move {
+                if let Some(parent) = path.parent()
+                    && let Some(name) = path.file_name()
+                    && let Ok(parent) = std::fs::canonicalize(parent)
+                {
+                    // A native watch on the parent survives atomic file replacement.
+                    let native_registration =
+                        (!fs::requires_poll_watcher(&parent)).then_some(parent.clone());
+                    return (parent.join(name), native_registration);
+                }
+                (path.clone(), Some(path))
+            })
+            .await;
+        if !self.paths.lock().insert(path.clone()) {
+            return;
+        }
+        if let Some(registration) = registration {
+            if self.registrations.lock().insert(registration.clone()) {
+                self.executor
+                    .spawn(async move {
+                        if let Err(error) = watcher.add(&registration) {
+                            log::warn!("Cargo configuration could not be observed: {error:#}");
+                        }
+                    })
+                    .await;
+            }
+        } else {
+            let metadata = CargoConfigurationMetadata::read(self.filesystem.as_ref(), &path).await;
+            let mut polled_paths = self.polled_paths.lock();
+            let start_polling = polled_paths.is_empty();
+            polled_paths.insert(path, metadata);
+            if start_polling && let Err(error) = self.polling_started.try_send(()) {
+                log::debug!("Cargo configuration polling could not start: {error}");
+            }
+        }
+    }
+
+    async fn watch_include_links(&self, path: &Path) {
+        // An optional link can resolve without any change in its own directory.
+        let mut path = path.to_path_buf();
+        for _ in 0..64 {
+            let Ok(target) = smol::fs::read_link(&path).await else {
+                break;
+            };
+            let Some(parent) = path.parent() else {
+                break;
+            };
+            path = parent.join(target);
+            self.watch(&path).await;
+        }
+    }
+
+    async fn poll(&self) -> bool {
+        let paths = self.polled_paths.lock().keys().cloned().collect::<Vec<_>>();
+        let mut changed = false;
+        for path in paths {
+            let current = CargoConfigurationMetadata::read(self.filesystem.as_ref(), &path).await;
+            if let Some(previous) = self.polled_paths.lock().get_mut(&path) {
+                changed |= !previous.matches(current);
+                *previous = current;
+            }
+        }
+        changed
+    }
+
+    fn polled_inputs_changed_since(&self, previous: &Self) -> bool {
+        let current = self.polled_paths.lock();
+        let previous = previous.polled_paths.lock();
+        current.iter().any(|(path, metadata)| {
+            previous
+                .get(path)
+                .is_some_and(|previous| !metadata.matches(*previous))
+        })
+    }
+
+    fn changed(&self, events: &[fs::PathEvent]) -> bool {
+        let paths = self.paths.lock();
+        events.iter().any(|event| {
+            paths.contains(&event.path)
+                || matches!(
+                    event.kind,
+                    Some(fs::PathEventKind::Removed | fs::PathEventKind::Rescan)
+                ) && paths.iter().any(|path| path.starts_with(&event.path))
+        })
+    }
+}
+
+struct PassiveCargoConfigurationLoader<'observation> {
+    observation: Option<&'observation CargoConfigurationObservation>,
     native_filesystem: Option<Arc<dyn fs::Fs>>,
     native_seals: Vec<NativeCargoConfigurationSeal>,
     active: HashSet<PathBuf>,
@@ -409,7 +834,7 @@ struct PassiveCargoConfigurationLoader {
     bytes: usize,
 }
 
-impl PassiveCargoConfigurationLoader {
+impl PassiveCargoConfigurationLoader<'_> {
     fn load<'a>(
         &'a mut self,
         path: PathBuf,
@@ -421,6 +846,9 @@ impl PassiveCargoConfigurationLoader {
                 return Err(anyhow!(
                     "Cargo configuration search exceeds the supported limit"
                 ));
+            }
+            if let Some(observation) = self.observation {
+                observation.watch(&path).await;
             }
             let native_contents = if let Some(filesystem) = &self.native_filesystem {
                 ensure!(
@@ -441,6 +869,9 @@ impl PassiveCargoConfigurationLoader {
             let identity = if let Some(filesystem) = &self.native_filesystem {
                 filesystem.canonicalize(&path).await?
             } else {
+                if optional && let Some(observation) = self.observation {
+                    observation.watch_include_links(&path).await;
+                }
                 match smol::fs::canonicalize(&path).await {
                     Ok(path) => path,
                     Err(error) if optional && error.kind() == std::io::ErrorKind::NotFound => {
@@ -449,6 +880,9 @@ impl PassiveCargoConfigurationLoader {
                     Err(_) => return Err(anyhow!("Cargo configuration cannot be read")),
                 }
             };
+            if let Some(observation) = self.observation {
+                observation.watch(&identity).await;
+            }
             if !self.active.insert(identity.clone()) {
                 return Err(anyhow!("Cargo configuration includes form a cycle"));
             }
@@ -490,18 +924,20 @@ impl PassiveCargoConfigurationLoader {
 async fn passive_cargo_configuration(
     working_directory: &Path,
     environment: &PassiveRustEnvironment,
+    observation: Option<&CargoConfigurationObservation>,
 ) -> Result<CargoHostExecutionConfiguration> {
     Ok(
-        passive_cargo_configuration_with_native_review(working_directory, environment, None)
+        load_passive_cargo_configuration(working_directory, environment, None, observation)
             .await?
             .0,
     )
 }
 
-async fn passive_cargo_configuration_with_native_review(
+async fn load_passive_cargo_configuration(
     working_directory: &Path,
     environment: &PassiveRustEnvironment,
     native_filesystem: Option<Arc<dyn fs::Fs>>,
+    observation: Option<&CargoConfigurationObservation>,
 ) -> Result<(
     CargoHostExecutionConfiguration,
     Vec<NativeCargoConfigurationSeal>,
@@ -543,6 +979,7 @@ async fn passive_cargo_configuration_with_native_review(
             .map(|directory| directory.join(".cargo")),
     );
     let mut loader = PassiveCargoConfigurationLoader {
+        observation,
         native_filesystem,
         native_seals: Vec::new(),
         active: HashSet::new(),
@@ -555,6 +992,9 @@ async fn passive_cargo_configuration_with_native_review(
         let mut selected = None;
         for name in ["config", "config.toml"] {
             let path = directory.join(name);
+            if let Some(observation) = observation {
+                observation.watch(&path).await;
+            }
             if let Some(filesystem) = &loader.native_filesystem {
                 if filesystem.metadata(&path).await?.is_some() {
                     selected = Some(path);
@@ -629,6 +1069,7 @@ async fn prepare_passive_rust_execution_in_environment(
         parent_environment,
         CargoDependencyNetwork::Offline,
         executor,
+        None,
     )
     .await
 }
@@ -640,12 +1081,14 @@ async fn prepare_rust_execution_in_environment(
     parent_environment: PassiveRustEnvironment,
     network: CargoDependencyNetwork,
     executor: &BackgroundExecutor,
+    configuration_observation: Option<&CargoConfigurationObservation>,
 ) -> Result<PassiveRustExecution> {
     let preparation = async {
         let mut parent_environment = parent_environment;
-        let cargo_parent_environment = if program.is_some_and(|program|
-            Path::new(program).file_stem() == Some(OsStr::new("cargo"))) {
-            parent_environment.pin_present_cargo_parent()
+        let cargo_environment = program.is_none_or(|program|
+            Path::new(program).file_stem() == Some(OsStr::new("cargo")));
+        let cargo_parent_environment = if cargo_environment {
+            parent_environment.pin_cargo_parent()
         } else { PassiveRustEnvironment::default() };
         let installed = if let Some(program) = program {
             check_passive_rustup_executable(program, working_directory, &parent_environment, executor).await?
@@ -656,11 +1099,15 @@ async fn prepare_rust_execution_in_environment(
         let mut child_environment = parent_environment.clone();
         let mut compiler_chain = Vec::new();
         let mut cargo_options = Vec::new();
-        if program.is_none_or(|program| Path::new(program).file_stem() == Some(OsStr::new("cargo"))) {
-            let configuration = passive_cargo_configuration(working_directory, &parent_environment).await?;
+        if cargo_environment {
+            let configuration = passive_cargo_configuration(
+                working_directory,
+                &parent_environment,
+                configuration_observation,
+            ).await?;
             for (name, value) in &configuration.environment {
                 let is_variable = |expected: &str| name == expected || (cfg!(windows) && name.eq_ignore_ascii_case(expected));
-                if ["CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"].into_iter().any(is_variable) {
+                if CARGO_TOOLCHAIN_SELECTION_ENVIRONMENT.into_iter().any(is_variable) {
                     return Err(anyhow!("Cargo environment configuration cannot select toolchain homes; configure the host environment instead"));
                 }
                 let (value, force) = value.resolve()?;
@@ -1418,13 +1865,13 @@ pub async fn compile_native_profile_test_workload(
         .next()
         .context("Installed workload compiler is unavailable")?;
     let mut command = util::command::new_command(program);
+    execution.child_environment.apply_to_command(&mut command);
     command
         .args(executables)
         .args(["--crate-name", "native_selected_fixture", "--edition=2024"])
         .arg(source)
         .arg("-o")
         .arg(executable)
-        .envs(&execution.child_environment.overrides)
         .current_dir(root);
     let output = bounded_cargo_command_output(
         command,
@@ -1507,6 +1954,14 @@ struct UnavailableCargoConfigurationProbe;
 #[async_trait]
 impl CargoMetadataRunner for ProcessCargoMetadataRunner {
     async fn run(&self, request: CargoMetadataRequest) -> Result<Vec<u8>> {
+        self.run_observing_configuration(request, None).await
+    }
+
+    async fn run_observing_configuration(
+        &self,
+        request: CargoMetadataRequest,
+        observation: Option<&CargoConfigurationObservation>,
+    ) -> Result<Vec<u8>> {
         #[cfg(any(test, feature = "test-support"))]
         LOCAL_CARGO_PROCESS_CALLS.fetch_add(1, Ordering::Relaxed);
         let environment = PassiveRustEnvironment::from_request(request.environment.as_ref());
@@ -1523,6 +1978,7 @@ impl CargoMetadataRunner for ProcessCargoMetadataRunner {
             environment,
             CargoDependencyNetwork::Configured,
             &self.executor,
+            observation,
         )
         .await?;
         let command = || {
@@ -1663,10 +2119,10 @@ impl CargoConfigurationProbe for ProcessCargoConfigurationProbe {
                 .next()
                 .context("Cargo compiler selection is unavailable")?;
             let mut command = util::command::new_command(program);
+            execution.child_environment.apply_to_command(&mut command);
             command
                 .args(executables)
                 .arg("-vV")
-                .envs(&execution.child_environment.overrides)
                 .current_dir(&request.working_directory)
                 .kill_on_drop(true);
             bounded_cargo_command_output(
@@ -1719,17 +2175,22 @@ impl EventEmitter<CargoWorkspaceStoreEvent> for CargoWorkspaceStore {}
 pub struct CargoWorkspaceStore {
     mode: CargoWorkspaceStoreMode,
     worktree_store: Entity<WorktreeStore>,
+    #[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+    native_profile_host: Option<gpui::WeakEntity<crate::buffer_store::BufferStore>>,
     revision: u64,
     cached_snapshot: Option<CargoWorkspaceSnapshot>,
     cached_metadata_facts: Vec<CargoWorkspaceMetadataFacts>,
     cached_metadata_settings_revision: Option<u64>,
     cached_generation: u64,
     cached_scope: Option<HashSet<settings::WorktreeId>>,
+    remote_revision: Option<u64>,
     active_remote_request_id: Option<u64>,
     active_remote_request_abort: Option<AbortHandle>,
     disconnected: bool,
     cancelled_remote_requests: HashSet<(proto::PeerId, u64)>,
     active_remote_requests: HashMap<(proto::PeerId, u64), AbortHandle>,
+    configuration_watch: Option<CargoConfigurationWatch>,
+    configuration_watch_revision: Option<u64>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -2155,6 +2616,7 @@ fn validate_metadata_facts_bounds(workspaces: &[CargoWorkspaceMetadataFacts]) ->
 
 #[derive(Clone)]
 pub struct CargoReviewedMetadataImport {
+    route: CargoReviewRoute,
     revision: u64,
     input_fingerprint: u64,
     settings_revision: u64,
@@ -2163,6 +2625,13 @@ pub struct CargoReviewedMetadataImport {
     root_inode: u64,
     source_snapshot: worktree::Snapshot,
     files: Vec<(ProjectPath, u64, Option<fs::MTime>, u64)>,
+}
+
+#[derive(Clone, Copy)]
+enum CargoReviewRoute {
+    Desktop,
+    #[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+    HeadlessProfile,
 }
 
 impl CargoReviewedMetadataImport {
@@ -2245,9 +2714,321 @@ pub struct NativeCargoBuildRecipe {
     pub task_environment: HashMap<String, String>,
 }
 
+fn native_cargo_build_supported() -> bool {
+    cfg!(any(
+        target_os = "macos",
+        all(target_os = "linux", feature = "rust-coverage")
+    ))
+}
+
+#[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+fn headless_profile_preset(identifier: &str, cx: &App) -> Result<crate::cargo_preset::CargoPreset> {
+    use crate::cargo_preset::{CargoWorkingDirectoryPolicy, parse_settings_content};
+    use feature_flags::{FeatureFlag as _, RustNamedCargoPresetsExperimentalFeatureFlag};
+    use settings::{ServerSettingsOrigin, ServerSettingsParseOutcome, SettingsFile, SettingsStore};
+
+    let settings = cx.global::<SettingsStore>();
+    let source = settings.server_settings_source();
+    let content = settings
+        .get_content_for_file(SettingsFile::Server)
+        .context("The producing host has no Cargo profile settings")?;
+    ensure!(
+        source.attempted_origin() == Some(ServerSettingsOrigin::HostLocal)
+            && source.parse_outcome() == ServerSettingsParseOutcome::Succeeded
+            && cx.has_flag::<RustNativeProfilingExperimentalFeatureFlag>()
+            && cx.has_flag::<RustNamedCargoPresetsExperimentalFeatureFlag>()
+            && [
+                RustNativeProfilingExperimentalFeatureFlag::NAME,
+                RustNamedCargoPresetsExperimentalFeatureFlag::NAME,
+            ]
+            .into_iter()
+            .all(|flag| content
+                .feature_flags
+                .as_ref()
+                .and_then(|flags| flags.get(flag))
+                .is_some_and(|value| value == "on")),
+        "The producing host must explicitly enable native profiling and named Cargo presets"
+    );
+    ensure!(
+        (1..=128).contains(&identifier.len()) && !identifier.chars().any(char::is_control),
+        "Native profiling requires a bounded host preset identifier"
+    );
+    let preset = parse_settings_content(
+        content
+            .project
+            .cargo
+            .as_ref()
+            .context("The producing host has no Cargo presets")?,
+    )
+    .presets
+    .remove(identifier)
+    .context("Native profiling preset is unavailable on the producing host")?;
+    let profiler = preset
+        .native_profiler
+        .as_ref()
+        .context("The producing host's profile preset has no native collector")?;
+    ensure!(
+        preset.profiler.is_none()
+            && preset.pre_launch_task.is_none()
+            && preset.toolchain.is_none()
+            && preset.target_triple.is_none()
+            && preset.features.is_empty()
+            && preset.default_features.is_none()
+            && preset.args.is_empty()
+            && matches!(
+                preset.working_directory,
+                CargoWorkingDirectoryPolicy::Context | CargoWorkingDirectoryPolicy::Workspace,
+            ),
+        "The producing host's profile preset needs a native collector, host toolchain and workspace working directory"
+    );
+    task::TaskNativeProfileContinuation {
+        collector_path: profiler.collector_path.clone(),
+        profile_path: profiler.profile_path.clone(),
+        workload_arguments: preset.trailing_args.clone(),
+    }
+    .validate()?;
+    Ok(preset)
+}
+
+#[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+pub(crate) struct LinuxNativeCargoBuild {
+    intent: CargoNativeBuildIntent,
+    environment: LinuxCargoBuildEnvironment,
+    configuration: Vec<NativeCargoConfigurationSeal>,
+    cargo: NativeProbeFileSeal,
+    invocation: terminal::TaskBuildInvocation,
+}
+
+#[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+enum LinuxCargoBuildEnvironment {
+    Desktop(crate::terminals::NativeTaskEnvironmentRecipe),
+    Headless(HashMap<String, String>),
+}
+
+#[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+impl LinuxCargoBuildEnvironment {
+    fn complete(&self) -> &HashMap<String, String> {
+        match self {
+            Self::Desktop(recipe) => recipe.environment(),
+            Self::Headless(environment) => environment,
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+impl LinuxNativeCargoBuild {
+    pub(crate) fn invocation(&self) -> &terminal::TaskBuildInvocation {
+        &self.invocation
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+pub struct LinuxNativeCargoWorkload {
+    build: LinuxNativeCargoBuild,
+    executable: NativeProbeFileSeal,
+}
+
+#[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+impl LinuxNativeCargoWorkload {
+    pub fn executable(&self) -> PathBuf {
+        self.executable.root.join(&self.executable.relative)
+    }
+
+    pub fn working_directory(&self) -> &Path {
+        self.build.intent.working_directory()
+    }
+
+    pub(crate) fn stage_launch(&self, label: &str) -> task::SpawnInTerminal {
+        task::SpawnInTerminal {
+            id: self.build.intent.task_id().clone(),
+            label: label.into(),
+            cwd: Some(self.working_directory().to_path_buf()),
+            required_experimental_features: self
+                .build
+                .intent
+                .required_experimental_features
+                .clone(),
+            ..Default::default()
+        }
+    }
+
+    pub(crate) async fn runtime_invocation(
+        &self,
+        filesystem: &dyn fs::Fs,
+        packaged_runner: PathBuf,
+        workload_arguments: Vec<String>,
+    ) -> Result<(terminal::LinuxCargoRuntimeInvocation, LinuxCargoImage)> {
+        let runner = LinuxCargoImage(
+            seal_linux_native_cargo_executable(filesystem, &packaged_runner).await?,
+        );
+        let [subcommand, format, rest @ ..] = self.build.invocation.arguments() else {
+            anyhow::bail!("The admitted Cargo build recipe cannot form a runtime Task");
+        };
+        ensure!(
+            subcommand == "build" && format == "--message-format=json",
+            "The admitted Cargo build recipe cannot form a runtime Task"
+        );
+        let arguments = ["run", "--quiet"]
+            .into_iter()
+            .chain(rest.iter().map(String::as_str))
+            .chain(std::iter::once("--"))
+            .chain(workload_arguments.iter().map(String::as_str))
+            .map(str::to_owned)
+            .collect();
+        let invocation = terminal::TaskBuildInvocation::new(
+            self.build.invocation.program().to_path_buf(),
+            arguments,
+            self.working_directory().to_path_buf(),
+            self.build.invocation.environment().clone(),
+        )?;
+        Ok((
+            terminal::LinuxCargoRuntimeInvocation::new(
+                invocation,
+                self.executable(),
+                workload_arguments,
+                packaged_runner,
+            )?,
+            runner,
+        ))
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+pub(crate) struct LinuxCargoImage(NativeProbeFileSeal);
+
+#[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+impl LinuxCargoImage {
+    pub(crate) async fn revalidate(&self, filesystem: &dyn fs::Fs) -> Result<PathBuf> {
+        let path = self.0.root.join(&self.0.relative);
+        let current = seal_linux_native_cargo_executable(filesystem, &path).await?;
+        ensure!(
+            native_build_file_seals_equal(&self.0, &current),
+            "An admitted Linux native profiling executable changed"
+        );
+        Ok(path)
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+pub struct LinuxNativeCargoRuntime {
+    pub(crate) workload: LinuxNativeCargoWorkload,
+    pub(crate) runner: LinuxCargoImage,
+    pub(crate) observed: terminal::ObservedTaskBuildInvocation,
+}
+
+#[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+impl LinuxNativeCargoRuntime {
+    pub(crate) async fn profile_invocation(
+        &self,
+        filesystem: &dyn fs::Fs,
+        collector: PathBuf,
+        report: &terminal::NativeProfileTaskReservation,
+        executor: &BackgroundExecutor,
+    ) -> Result<(terminal::LinuxCargoProfileInvocation, LinuxCargoImage)> {
+        crate::cargo_workspace::validate_native_cargo_path(&collector)?;
+        let selected = filesystem.canonicalize(&collector).await?;
+        let collector_image =
+            LinuxCargoImage(seal_linux_native_cargo_executable(filesystem, &selected).await?);
+        let environment = [
+            "PATH",
+            "HOME",
+            "USER",
+            "LANG",
+            "LC_ALL",
+            "TMPDIR",
+            "XDG_CACHE_HOME",
+        ]
+        .into_iter()
+        .filter_map(|name| std::env::var_os(name).map(|value| (name, value)))
+        .map(|(name, value)| {
+            let value = value
+                .into_string()
+                .map_err(|_| anyhow!("The Linux collector environment must be UTF-8"))?;
+            Ok((name.to_owned(), value))
+        })
+        .collect::<Result<HashMap<_, _>>>()?;
+        let directory = self.workload.working_directory();
+        run_native_collector_version(&selected, directory, &environment, executor).await?;
+        collector_image.revalidate(filesystem).await?;
+        ensure!(
+            filesystem.canonicalize(&collector).await? == selected,
+            "The configured Linux Samply collector changed"
+        );
+        let reservation = report.profile_path();
+        let arguments = crate::cargo_workspace::native_samply_capture_arguments(
+            reservation
+                .to_str()
+                .context("Native recording path is not UTF-8")?,
+        );
+        let invocation = terminal::TaskBuildInvocation::new(
+            selected,
+            arguments,
+            directory.to_path_buf(),
+            environment.into_iter().collect(),
+        )?;
+        let runner = self.runner.revalidate(filesystem).await?;
+        Ok((
+            terminal::LinuxCargoProfileInvocation::new(invocation, self.observed.clone(), runner)?
+                .with_image_digests(
+                    collector_image.0.fingerprint,
+                    self.workload.executable.fingerprint,
+                ),
+            collector_image,
+        ))
+    }
+}
+
+#[derive(Clone)]
+enum NativeCargoBuildOwner {
+    Desktop(gpui::WeakEntity<crate::Project>),
+    #[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+    Headless {
+        buffers: gpui::WeakEntity<crate::buffer_store::BufferStore>,
+        settings_revision: u64,
+        preset_id: String,
+    },
+}
+
+impl NativeCargoBuildOwner {
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", feature = "rust-coverage")
+    ))]
+    fn desktop_project(&self) -> Option<Entity<crate::Project>> {
+        match self {
+            Self::Desktop(project) => project.upgrade(),
+            #[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+            Self::Headless { .. } => None,
+        }
+    }
+
+    fn buffers(&self, cx: &App) -> Result<Entity<crate::buffer_store::BufferStore>> {
+        match self {
+            Self::Desktop(project) => Ok(project
+                .upgrade()
+                .context("Native Build Project disappeared")?
+                .read(cx)
+                .buffer_store()
+                .clone()),
+            #[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+            Self::Headless { buffers, .. } => buffers
+                .upgrade()
+                .context("Native Build host buffer store disappeared"),
+        }
+    }
+
+    fn review_route(&self) -> CargoReviewRoute {
+        match self {
+            Self::Desktop(_) => CargoReviewRoute::Desktop,
+            #[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+            Self::Headless { .. } => CargoReviewRoute::HeadlessProfile,
+        }
+    }
+}
+
 pub struct CargoNativeBuildIntent {
     required_experimental_features: Vec<String>,
-    project: gpui::WeakEntity<crate::Project>,
+    project: NativeCargoBuildOwner,
     run_id: uuid::Uuid,
     task_id: task::TaskId,
     invocation_output_root: PathBuf,
@@ -2332,7 +3113,7 @@ impl CargoNativeBuildIntent {
             .context("Native Build complete host environment is unavailable")?;
         let project = self
             .project
-            .upgrade()
+            .desktop_project()
             .context("Native Build environment Project disappeared")?;
         project.update(cx, |project, cx| {
             project.revalidate_native_task_environment(recipe, cx)
@@ -2354,12 +3135,12 @@ impl CargoNativeBuildIntent {
 }
 
 fn native_build_open_buffer_versions(
-    project: &crate::Project,
+    buffers: &Entity<crate::buffer_store::BufferStore>,
     worktree_id: worktree::WorktreeId,
     cx: &App,
 ) -> Result<Vec<(gpui::WeakEntity<language::Buffer>, clock::Global)>> {
     let mut versions = Vec::new();
-    for buffer in project.buffer_store().read(cx).buffers() {
+    for buffer in buffers.read(cx).buffers() {
         let current = buffer.read(cx);
         if !current
             .file()
@@ -2380,26 +3161,13 @@ fn native_build_open_buffer_versions(
     Ok(versions)
 }
 
-fn revalidate_native_build_open_buffers(
-    project: &crate::Project,
-    intent: &CargoNativeBuildIntent,
-    cx: &App,
-) -> Result<()> {
-    revalidate_native_build_buffer_versions(
-        project,
-        intent.workspace.root.worktree_id,
-        &intent.buffer_versions,
-        cx,
-    )
-}
-
 fn revalidate_native_build_buffer_versions(
-    project: &crate::Project,
+    buffers: &Entity<crate::buffer_store::BufferStore>,
     worktree_id: worktree::WorktreeId,
     versions: &[(gpui::WeakEntity<language::Buffer>, clock::Global)],
     cx: &App,
 ) -> Result<()> {
-    native_build_open_buffer_versions(project, worktree_id, cx)?;
+    native_build_open_buffer_versions(buffers, worktree_id, cx)?;
     for (buffer, version) in versions {
         let buffer = buffer
             .upgrade()
@@ -2531,7 +3299,11 @@ fn native_build_run_arguments(
     Ok((root, arguments))
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", feature = "rust-coverage"),
+    test
+))]
 fn validate_native_build_run_executable(path: &Path, root: &Path) -> Result<()> {
     crate::cargo_workspace::validate_native_cargo_path(path)?;
     ensure!(
@@ -3222,12 +3994,9 @@ async fn revalidate_native_compiler_facts(
         .as_ref()
         .context("Native runtime complete environment disappeared")?;
     let environment = PassiveRustEnvironment::from_native_recipe(recipe);
-    let (configuration, _) = passive_cargo_configuration_with_native_review(
-        &intent.cwd,
-        &environment,
-        Some(filesystem.clone()),
-    )
-    .await?;
+    let (configuration, _) =
+        load_passive_cargo_configuration(&intent.cwd, &environment, Some(filesystem.clone()), None)
+            .await?;
     ensure!(
         configuration == facts.configuration,
         "Native runtime configured compiler selection changed"
@@ -3244,10 +4013,9 @@ async fn revalidate_native_compiler_facts(
     ensure!(
         current_execution.compiler_chain == facts.execution.compiler_chain
             && current_execution.delegated_executables == facts.execution.delegated_executables
-            && current_execution.child_environment.overrides
-                == facts.execution.child_environment.overrides
-            && current_execution.cargo_parent_environment.overrides
-                == facts.execution.cargo_parent_environment.overrides
+            && current_execution.child_environment == facts.execution.child_environment
+            && current_execution.cargo_parent_environment
+                == facts.execution.cargo_parent_environment
             && current_execution.cargo_options == facts.execution.cargo_options
             && current_execution.toolchain == facts.execution.toolchain,
         "Native runtime compiler execution environment changed"
@@ -3965,7 +4733,7 @@ impl NativeCargoCapturePlan {
         self.workload
             .intent
             .project
-            .upgrade()
+            .desktop_project()
             .context("Native capture Project disappeared")
     }
 }
@@ -4099,7 +4867,8 @@ async fn fingerprint_native_probe_file(
     #[cfg(not(target_os = "macos"))]
     let mut fingerprint = Sha256::new();
     let mut bytes = 0_u64;
-    let mut buffer = [0_u8; 64 * 1024];
+    // Several nested validation futures embed this buffer in their state.
+    let mut buffer = vec![0_u8; 64 * 1024].into_boxed_slice();
     loop {
         let remaining = limit
             .saturating_sub(bytes)
@@ -4175,6 +4944,97 @@ async fn revalidate_native_build_filesystem(
             == intent.program.fingerprint,
         "Native Build program bytes changed"
     );
+    Ok(())
+}
+
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", feature = "rust-coverage")
+))]
+async fn seal_native_build_executable(
+    filesystem: &dyn fs::Fs,
+    root: &Path,
+    path: &Path,
+) -> Result<NativeProbeFileSeal> {
+    validate_native_build_run_executable(path, root)?;
+    ensure!(
+        filesystem.canonicalize(root).await? == root
+            && filesystem.canonicalize(path).await? == path,
+        "Native Build run output or executable has aliases"
+    );
+    let root_metadata = filesystem
+        .metadata(root)
+        .await?
+        .context("Native Build run output disappeared")?;
+    ensure!(
+        root_metadata.is_dir && !root_metadata.is_symlink && !root_metadata.is_fifo,
+        "Native Build run output is not ordinary"
+    );
+    let relative = path.strip_prefix(root)?.to_path_buf();
+    let metadata = filesystem
+        .metadata(path)
+        .await?
+        .context("Native Build executable disappeared")?;
+    ensure!(
+        metadata.is_executable && metadata.len > 0,
+        "Native Build selected output is not executable"
+    );
+    let fingerprint = fingerprint_native_probe_file(
+        filesystem,
+        root,
+        root_metadata.inode,
+        &relative,
+        metadata,
+        256 * 1024 * 1024,
+    )
+    .await?;
+    Ok(NativeProbeFileSeal {
+        root: root.to_path_buf(),
+        root_inode: root_metadata.inode,
+        relative,
+        metadata,
+        fingerprint,
+    })
+}
+
+#[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+async fn seal_linux_native_cargo_executable(
+    filesystem: &dyn fs::Fs,
+    path: &Path,
+) -> Result<NativeProbeFileSeal> {
+    let root = path
+        .parent()
+        .context("Native Linux Cargo executable has no parent")?;
+    let seal = seal_native_build_executable(filesystem, root, path).await?;
+    ensure!(
+        seal.metadata.len <= MAX_NATIVE_COLLECTOR_EXECUTABLE_BYTES,
+        "Native Linux Cargo executable exceeds its admission limit"
+    );
+    Ok(seal)
+}
+
+#[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+async fn revalidate_linux_native_cargo_build(
+    filesystem: &dyn fs::Fs,
+    build: &LinuxNativeCargoBuild,
+    after_launch: bool,
+) -> Result<()> {
+    revalidate_native_build_filesystem(filesystem, &build.intent).await?;
+    revalidate_native_cargo_configuration(filesystem, &build.configuration).await?;
+    let cargo = seal_linux_native_cargo_executable(filesystem, build.invocation.program()).await?;
+    ensure!(
+        native_build_file_seals_equal(&cargo, &build.cargo),
+        "Native Linux Cargo executable changed after admission"
+    );
+    if !after_launch {
+        ensure!(
+            filesystem
+                .metadata(&build.intent.invocation_output_root)
+                .await?
+                .is_none(),
+            "Native Build run output already exists before launch"
+        );
+    }
     Ok(())
 }
 
@@ -4422,6 +5282,7 @@ enum CargoWorkspaceStoreMode {
     Remote {
         project_id: u64,
         client: AnyProtoClient,
+        shared: Option<(u64, AnyProtoClient)>,
     },
 }
 
@@ -4441,6 +5302,7 @@ impl CargoWorkspaceStore {
     pub fn init(client: &AnyProtoClient) {
         client.add_entity_request_handler(Self::handle_get_workspace);
         client.add_entity_request_handler(Self::handle_cancel_workspace);
+        client.add_entity_message_handler(Self::handle_remote_configuration_invalidated);
     }
 
     pub fn local(
@@ -4453,11 +5315,7 @@ impl CargoWorkspaceStore {
             store.clear_metadata_facts();
         }));
         if let Some(trusted_worktrees) = TrustedWorktrees::try_get_global(cx) {
-            subscriptions.push(cx.subscribe(&trusted_worktrees, |store, _, _, cx| {
-                store.revision = store.revision.wrapping_add(1);
-                store.clear_metadata_facts();
-                cx.emit(CargoWorkspaceStoreEvent::Invalidated);
-            }));
+            subscriptions.push(cx.subscribe(&trusted_worktrees, Self::handle_trust_event));
         }
         Self {
             mode: CargoWorkspaceStoreMode::Local {
@@ -4471,17 +5329,22 @@ impl CargoWorkspaceStore {
                 shared: None,
             },
             worktree_store,
+            #[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+            native_profile_host: None,
             revision: 0,
             cached_snapshot: None,
             cached_metadata_facts: Vec::new(),
             cached_metadata_settings_revision: None,
             cached_generation: 0,
             cached_scope: None,
+            remote_revision: None,
             active_remote_request_id: None,
             active_remote_request_abort: None,
             disconnected: false,
             cancelled_remote_requests: HashSet::new(),
             active_remote_requests: HashMap::default(),
+            configuration_watch: None,
+            configuration_watch_revision: None,
             _subscriptions: subscriptions,
         }
     }
@@ -4521,17 +5384,22 @@ impl CargoWorkspaceStore {
                 shared: None,
             },
             worktree_store,
+            #[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+            native_profile_host: None,
             revision: 0,
             cached_snapshot: None,
             cached_metadata_facts: Vec::new(),
             cached_metadata_settings_revision: None,
             cached_generation: 0,
             cached_scope: None,
+            remote_revision: None,
             active_remote_request_id: None,
             active_remote_request_abort: None,
             disconnected: false,
             cancelled_remote_requests: HashSet::new(),
             active_remote_requests: HashMap::default(),
+            configuration_watch: None,
+            configuration_watch_revision: None,
             _subscriptions: Vec::new(),
         }
     }
@@ -4551,17 +5419,22 @@ impl CargoWorkspaceStore {
                 shared: None,
             },
             worktree_store,
+            #[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+            native_profile_host: None,
             revision: 0,
             cached_snapshot: None,
             cached_metadata_facts: Vec::new(),
             cached_metadata_settings_revision: None,
             cached_generation: 0,
             cached_scope: None,
+            remote_revision: None,
             active_remote_request_id: None,
             active_remote_request_abort: None,
             disconnected: false,
             cancelled_remote_requests: HashSet::new(),
             active_remote_requests: HashMap::default(),
+            configuration_watch: None,
+            configuration_watch_revision: None,
             _subscriptions: Vec::new(),
         }
     }
@@ -4577,28 +5450,49 @@ impl CargoWorkspaceStore {
             store.clear_metadata_facts();
         }));
         if let Some(trusted_worktrees) = TrustedWorktrees::try_get_global(cx) {
-            subscriptions.push(cx.subscribe(&trusted_worktrees, |store, _, _, cx| {
-                store.revision = store.revision.wrapping_add(1);
-                store.clear_metadata_facts();
-                cx.emit(CargoWorkspaceStoreEvent::Invalidated);
-            }));
+            subscriptions.push(cx.subscribe(&trusted_worktrees, Self::handle_trust_event));
         }
         Self {
-            mode: CargoWorkspaceStoreMode::Remote { project_id, client },
+            mode: CargoWorkspaceStoreMode::Remote {
+                project_id,
+                client,
+                shared: None,
+            },
             worktree_store,
+            #[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+            native_profile_host: None,
             revision: 0,
             cached_snapshot: None,
             cached_metadata_facts: Vec::new(),
             cached_metadata_settings_revision: None,
             cached_generation: 0,
             cached_scope: None,
+            remote_revision: None,
             active_remote_request_id: None,
             active_remote_request_abort: None,
             disconnected: false,
             cancelled_remote_requests: HashSet::new(),
             active_remote_requests: HashMap::default(),
+            configuration_watch: None,
+            configuration_watch_revision: None,
             _subscriptions: subscriptions,
         }
+    }
+
+    fn handle_trust_event(
+        &mut self,
+        _: Entity<TrustedWorktreesStore>,
+        event: &TrustedWorktreesEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let (TrustedWorktreesEvent::Trusted(worktree_store, _)
+        | TrustedWorktreesEvent::Restricted(worktree_store, _)) = event;
+        if *worktree_store != self.worktree_store.downgrade() {
+            return;
+        }
+        drop(self.configuration_watch.take());
+        self.configuration_watch_revision = None;
+        self.invalidate(cx);
     }
 
     fn handle_worktree_event(
@@ -4612,6 +5506,7 @@ impl CargoWorkspaceStore {
                 .iter()
                 .any(|(path, _, _)| is_cargo_workspace_input(path)),
             WorktreeStoreEvent::WorktreeUpdatedGitRepositories(_, _)
+            | WorktreeStoreEvent::WorktreePathPrivacyChanged(_)
             | WorktreeStoreEvent::WorktreeUpdatedRootRepoCommonDir(_)
             | WorktreeStoreEvent::WorktreeUpdateSent(_) => false,
             WorktreeStoreEvent::WorktreeAdded(_)
@@ -4621,16 +5516,98 @@ impl CargoWorkspaceStore {
             | WorktreeStoreEvent::WorktreeDeletedEntry(_, _) => true,
         };
         if relevant {
-            self.revision = self.revision.wrapping_add(1);
-            self.clear_metadata_facts();
-            cx.emit(CargoWorkspaceStoreEvent::Invalidated);
+            self.invalidate(cx);
         }
     }
 
+    fn invalidate(&mut self, cx: &mut Context<Self>) {
+        self.revision = self.revision.wrapping_add(1);
+        self.clear_metadata_facts();
+        cx.emit(CargoWorkspaceStoreEvent::Invalidated);
+    }
+
     pub fn shared(&mut self, project_id: u64, client: AnyProtoClient, _cx: &mut Context<Self>) {
-        if let CargoWorkspaceStoreMode::Local { shared, .. } = &mut self.mode {
-            *shared = Some((project_id, client));
-            self.clear_metadata_facts();
+        match &mut self.mode {
+            CargoWorkspaceStoreMode::Local { shared, .. }
+            | CargoWorkspaceStoreMode::Remote { shared, .. } => {
+                *shared = Some((project_id, client))
+            }
+        }
+        self.clear_metadata_facts();
+    }
+
+    pub(crate) fn unshared(&mut self) {
+        match &mut self.mode {
+            CargoWorkspaceStoreMode::Local { shared, .. }
+            | CargoWorkspaceStoreMode::Remote { shared, .. } => *shared = None,
+        }
+        self.clear_metadata_facts();
+    }
+
+    fn send_configuration_invalidation(&self) {
+        let shared = match &self.mode {
+            CargoWorkspaceStoreMode::Local { shared, .. }
+            | CargoWorkspaceStoreMode::Remote { shared, .. } => shared,
+        };
+        if let Some((project_id, client)) = shared
+            && let Err(error) = client.send(proto::CargoWorkspaceInvalidated {
+                project_id: *project_id,
+                revision: self.revision,
+            })
+        {
+            log::warn!("Could not send Cargo workspace invalidation: {error:#}");
+        }
+    }
+
+    fn invalidate_observed_configuration(&mut self, cx: &mut Context<Self>) {
+        self.invalidate(cx);
+        self.send_configuration_invalidation();
+    }
+
+    async fn handle_remote_configuration_invalidated(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::CargoWorkspaceInvalidated>,
+        mut cx: AsyncApp,
+    ) -> Result<()> {
+        this.update(&mut cx, |store, cx| {
+            store.remote_configuration_invalidated(envelope.payload, cx);
+        });
+        Ok(())
+    }
+
+    fn remote_configuration_invalidated(
+        &mut self,
+        message: proto::CargoWorkspaceInvalidated,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(&self.mode, CargoWorkspaceStoreMode::Remote { project_id, .. } if *project_id == message.project_id)
+            || self.disconnected
+            || self
+                .remote_revision
+                .is_some_and(|revision| revision >= message.revision)
+        {
+            return;
+        }
+        self.remote_revision = Some(message.revision);
+        if self.cached_snapshot.is_some()
+            || self.active_remote_request_id.is_some()
+            || matches!(
+                self.mode,
+                CargoWorkspaceStoreMode::Remote {
+                    shared: Some(_),
+                    ..
+                }
+            )
+        {
+            self.invalidate(cx);
+            self.send_configuration_invalidation();
+        }
+    }
+
+    pub(crate) fn reset_remote_host(&mut self, cx: &mut Context<Self>) {
+        self.remote_revision = None;
+        if self.cached_snapshot.is_some() || self.active_remote_request_id.is_some() {
+            self.invalidate(cx);
         }
     }
 
@@ -4639,7 +5616,8 @@ impl CargoWorkspaceStore {
             return;
         }
         self.disconnected = false;
-        cx.emit(CargoWorkspaceStoreEvent::Invalidated);
+        self.invalidate(cx);
+        self.send_configuration_invalidation();
     }
 
     pub fn disconnected_from_host(&mut self, cx: &mut Context<Self>) {
@@ -4650,6 +5628,7 @@ impl CargoWorkspaceStore {
             return;
         }
         self.disconnected = true;
+        self.remote_revision = None;
         self.clear_metadata_facts();
         self.revision = self.revision.wrapping_add(1);
         self.active_remote_request_id = None;
@@ -4657,6 +5636,7 @@ impl CargoWorkspaceStore {
             abort.abort();
         }
         cx.emit(CargoWorkspaceStoreEvent::Invalidated);
+        self.send_configuration_invalidation();
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) -> Task<Result<CargoWorkspaceSnapshot>> {
@@ -4717,6 +5697,507 @@ impl CargoWorkspaceStore {
             && snapshot.input_fingerprint
                 == cargo_input_fingerprint(&self.worktree_store, self.cached_scope.as_ref(), cx);
         Some((snapshot, current))
+    }
+
+    #[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+    pub fn prepare_host_coverage_task(
+        &mut self,
+        selection: CargoCoverageSelection,
+        cx: &mut Context<Self>,
+    ) -> Result<Task<Result<PreparedHostCoverageTask>>> {
+        use feature_flags::RustCoverageExperimentalFeatureFlag;
+
+        ensure!(
+            cx.has_flag::<RustCoverageExperimentalFeatureFlag>()
+                && matches!(self.mode, CargoWorkspaceStoreMode::Local { .. })
+                && !self.disconnected
+                && !TrustedWorktrees::has_restricted_worktrees(&self.worktree_store, cx),
+            "Coverage requires a trusted producing Cargo workspace"
+        );
+        let worktree = self.coverage_manifest_worktree(&selection.package_manifest, cx)?;
+        ensure!(
+            matches!(
+                selection.target_kind,
+                crate::cargo_workspace::CargoTargetKind::Binary
+                    | crate::cargo_workspace::CargoTargetKind::Example
+            ) && (1..=256).contains(&selection.target_name.len())
+                && !selection.target_name.chars().any(char::is_control),
+            "Coverage requires a runnable Cargo target"
+        );
+        let worktree_id = worktree.read(cx).id();
+        let allowed_worktrees = [selection.workspace.root.worktree_id, worktree_id]
+            .into_iter()
+            .collect::<HashSet<_>>();
+        let input_fingerprint =
+            cargo_input_fingerprint(&self.worktree_store, Some(&allowed_worktrees), cx);
+        let discovery = match self.cached_snapshot(cx) {
+            Some((snapshot, true))
+                if snapshot
+                    .workspaces
+                    .iter()
+                    .any(|workspace| workspace.key == selection.workspace) =>
+            {
+                None
+            }
+            _ => Some(self.refresh_scoped(Some(allowed_worktrees.clone()), cx)),
+        };
+        let trust_revoked = std::rc::Rc::new(std::cell::Cell::new(false));
+        let trust_subscription = TrustedWorktrees::try_get_global(cx).map(|trust| {
+            let trust_revoked = trust_revoked.clone();
+            let worktrees = self.worktree_store.downgrade();
+            cx.subscribe(&trust, move |_, _, event, _| {
+                if matches!(event, TrustedWorktreesEvent::Restricted(changed, _) if *changed == worktrees) {
+                    trust_revoked.set(true);
+                }
+            })
+        });
+        let executor = cx.background_executor().clone();
+        let worktree_store = self.worktree_store.entity_id();
+        Ok(cx.spawn(async move |this, cx| {
+            let _trust_subscription = trust_subscription;
+            if let Some(discovery) = discovery {
+                discovery.await?;
+            }
+            let retry = this.update(cx, |store, cx| {
+                ensure!(
+                    !trust_revoked.get(),
+                    "Coverage worktree trust changed before planning"
+                );
+                ensure!(
+                    input_fingerprint
+                        == cargo_input_fingerprint(
+                            &store.worktree_store,
+                            Some(&allowed_worktrees),
+                            cx
+                        ),
+                    "Coverage Cargo inputs changed before planning"
+                );
+                // An independent catalog refresh may have superseded the first refresh of the same inputs.
+                let current = store
+                    .cached_snapshot(cx)
+                    .is_some_and(|(_, current)| current);
+                Ok::<_, anyhow::Error>(
+                    (!current).then(|| store.refresh_scoped(Some(allowed_worktrees.clone()), cx)),
+                )
+            })??;
+            if let Some(retry) = retry {
+                retry.await?;
+            }
+            let HostCoverageContext {
+                template,
+                directory,
+                environment,
+                revision,
+                preset,
+            } = this.update(cx, |store, cx| {
+                ensure!(
+                    !trust_revoked.get(),
+                    "Coverage worktree trust changed before planning"
+                );
+                ensure!(
+                    input_fingerprint
+                        == cargo_input_fingerprint(
+                            &store.worktree_store,
+                            Some(&allowed_worktrees),
+                            cx
+                        ),
+                    crate::source_coverage::SourceCoverageSourceChanged
+                );
+                store.host_coverage_context(&selection, cx)
+            })??;
+            let (mut template, directory, mut context, preset_settings) =
+                if let Some(preset) = preset {
+                    cx.background_spawn(async move {
+                        let settings = preset
+                            .load_settings()
+                            .await
+                            .context(HostCoveragePresetUnavailable)?;
+                        let (template, directory, context, prerequisite) = preset
+                            .compile(&settings, &directory)
+                            .context(HostCoveragePresetUnavailable)?;
+                        Ok::<_, anyhow::Error>((
+                            template,
+                            directory,
+                            context,
+                            Some((preset, settings, prerequisite)),
+                        ))
+                    })
+                    .await?
+                } else {
+                    let context = task::TaskContext {
+                        cwd: Some(directory.clone()),
+                        ..Default::default()
+                    };
+                    (template, directory, context, None)
+                };
+            let project_environment = environment
+                .update(cx, |environment, cx| {
+                    environment.directory_environment(Arc::from(directory.as_path()), cx)
+                })
+                .await
+                .context("Coverage host environment is unavailable")?;
+            let package = selection.package_manifest.clone();
+            let resolved = cx
+                .background_spawn(async move {
+                    let mut environment = std::env::vars_os()
+                        .map(|(key, value)| {
+                            Ok((
+                                key.into_string().map_err(|_| {
+                                    anyhow!("Coverage host environment contains a non-Unicode name")
+                                })?,
+                                value.into_string().map_err(|_| {
+                                    anyhow!(
+                                        "Coverage host environment contains a non-Unicode value"
+                                    )
+                                })?,
+                            ))
+                        })
+                        .collect::<Result<HashMap<_, _>>>()?;
+                    environment.extend(project_environment);
+                    ensure!(
+                        smol::fs::canonicalize(&directory).await? == directory,
+                        "Coverage working directory changed before planning"
+                    );
+                    let mut probe_environment = environment.clone();
+                    probe_environment.extend(
+                        task::substitute_variables_in_map(&template.env, &context).context(
+                            "Coverage preset environment requires unavailable Task variables",
+                        )?,
+                    );
+                    let explicit_toolchain = template
+                        .args
+                        .first()
+                        .and_then(|argument| argument.strip_prefix('+'));
+                    if let Some(toolchain) = explicit_toolchain {
+                        probe_environment.insert("RUSTUP_TOOLCHAIN".into(), toolchain.into());
+                    }
+                    let cargo = which::which_in(
+                        "cargo",
+                        probe_environment.get("PATH").map(OsString::from),
+                        &directory,
+                    )
+                    .map_err(|_| anyhow!("Coverage requires Cargo on the producing host's PATH"))?;
+                    let passive = PassiveRustEnvironment::from_request(Some(&probe_environment));
+                    if let Some(installed) = check_passive_rustup_executable(
+                        cargo.as_os_str(),
+                        &directory,
+                        &passive,
+                        &executor,
+                    )
+                    .await?
+                    {
+                        template.env.remove("RUSTUP_TOOLCHAIN");
+                        environment.insert(
+                            "RUSTUP_TOOLCHAIN".into(),
+                            installed
+                                .root
+                                .to_str()
+                                .context("Coverage toolchain path is not Unicode")?
+                                .into(),
+                        );
+                        if explicit_toolchain.is_some() {
+                            template.args.remove(0);
+                        }
+                    } else if explicit_toolchain.is_some() {
+                        return Err(anyhow!(
+                            "Coverage requires the selected installed Rustup toolchain"
+                        ));
+                    }
+                    crate::rust_coverage_provider::validate_capture_task_environment(&environment)?;
+                    crate::rust_coverage_provider::compile_coverage_task_template(&mut template)?;
+                    template.command = cargo
+                        .to_str()
+                        .context("Coverage Cargo path is not Unicode")?
+                        .into();
+                    context.project_env = environment;
+                    let run_id = uuid::Uuid::new_v4();
+                    let resolved = template
+                        .resolve_task_with_literal_arguments("host Cargo coverage", &context)
+                        .context("Unable to resolve the selected Coverage Task")?
+                        .bind_artifact_invocation(&run_id.simple().to_string())?;
+                    let (preset_settings_source, prerequisite) = match preset_settings {
+                        Some((preset, settings, prerequisite)) => {
+                            let current = preset
+                                .load_settings()
+                                .await
+                                .context(HostCoveragePresetUnavailable)?;
+                            ensure!(current == settings, HostCoveragePresetUnavailable);
+                            let source = preset.source.clone();
+                            let prerequisite =
+                                prerequisite.map(|reference| HostCoveragePrerequisite {
+                                    reference,
+                                    package,
+                                    context,
+                                    preset,
+                                    settings,
+                                });
+                            (Some(source), prerequisite)
+                        }
+                        None => (None, None),
+                    };
+                    Ok::<_, anyhow::Error>(PreparedHostCoverageTask {
+                        run_id: run_id.to_string(),
+                        resolved,
+                        snapshot_revision: revision,
+                        worktree_store,
+                        preset_settings_source,
+                        prerequisite,
+                    })
+                })
+                .await?;
+            this.read_with(cx, |store, cx| {
+                ensure!(
+                    !trust_revoked.get(),
+                    "Coverage worktree trust changed before launch"
+                );
+                store.coverage_manifest_worktree(&selection.package_manifest, cx)?;
+                store.validate_host_coverage_task(&resolved, cx)
+            })??;
+            Ok(resolved)
+        }))
+    }
+
+    #[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+    fn coverage_manifest_worktree(
+        &self,
+        manifest: &ProjectPath,
+        cx: &App,
+    ) -> Result<Entity<worktree::Worktree>> {
+        let tree = self
+            .worktree_store
+            .read(cx)
+            .worktree_for_id(manifest.worktree_id, cx)
+            .context("Coverage worktree is unavailable")?;
+        let worktree = tree.read(cx);
+        ensure!(
+            TrustedWorktrees::try_get_global(cx).and_then(|trust| {
+                trust.read(cx).observed_worktree_trust(
+                    &self.worktree_store,
+                    manifest.worktree_id,
+                    cx,
+                )
+            }) == Some(true)
+                && worktree.is_visible()
+                && worktree.is_local()
+                && manifest.path.file_name() == Some("Cargo.toml")
+                && worktree
+                    .entry_for_path(&manifest.path)
+                    .is_some_and(|entry| {
+                        entry.is_file()
+                            && !entry.is_private
+                            && !entry.is_external
+                            && !entry.is_ignored
+                            && !entry.is_fifo
+                    }),
+            "Coverage requires a trusted, visible Cargo manifest on the producing host"
+        );
+        Ok(tree)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+    fn host_coverage_context(
+        &self,
+        selection: &CargoCoverageSelection,
+        cx: &mut App,
+    ) -> Result<HostCoverageContext> {
+        use crate::cargo_preset::{CargoCompileContext, CargoTargetSelector};
+        use crate::cargo_workspace::CargoTargetKind;
+        use feature_flags::{FeatureFlag as _, RustNamedCargoPresetsExperimentalFeatureFlag};
+        use settings::{
+            ServerSettingsOrigin, ServerSettingsParseOutcome, SettingsFile, SettingsStore,
+        };
+
+        let (snapshot, true) = self
+            .cached_snapshot(cx)
+            .context("Coverage Cargo snapshot is unavailable")?
+        else {
+            anyhow::bail!("Coverage Cargo snapshot changed before planning");
+        };
+        let workspace = snapshot
+            .workspaces
+            .iter()
+            .find(|workspace| workspace.key == selection.workspace)
+            .context("Coverage workspace is unavailable")?;
+        let member = workspace
+            .members
+            .iter()
+            .find(|member| member.manifest_path == selection.package_manifest)
+            .context("Coverage package is not in the selected workspace")?;
+        let package_worktree = self.coverage_manifest_worktree(&member.manifest_path, cx)?;
+        let target = member
+            .targets
+            .iter()
+            .find(|target| {
+                target.kind == selection.target_kind && target.name == selection.target_name
+            })
+            .context("Coverage target is no longer available")?;
+        let selector = match target.kind {
+            CargoTargetKind::Binary => "--bin",
+            CargoTargetKind::Example => "--example",
+            _ => anyhow::bail!("Coverage requires a runnable Cargo target"),
+        };
+        let manifest = workspace
+            .root_manifest
+            .as_ref()
+            .context("Coverage workspace manifest is unavailable")?;
+        let worktree = self.coverage_manifest_worktree(manifest, cx)?;
+        let directory = worktree
+            .read(cx)
+            .absolutize(&manifest.path)
+            .parent()
+            .context("Coverage Cargo manifest has no parent")?
+            .to_path_buf();
+        let CargoWorkspaceStoreMode::Local { environment, .. } = &self.mode else {
+            anyhow::bail!("Coverage planning requires the producing host");
+        };
+        let preset = selection
+            .preset_id
+            .as_ref()
+            .map(|identifier| -> Result<_> {
+                ensure!(
+                    !identifier.trim().is_empty()
+                        && identifier.len() <= 128
+                        && !identifier.chars().any(char::is_control),
+                    HostCoveragePresetUnavailable
+                );
+                let store = cx.global::<SettingsStore>();
+                let source = store.server_settings_source();
+                let server_settings = store
+                    .get_content_for_file(SettingsFile::Server)
+                    .context(HostCoveragePresetUnavailable)?;
+                ensure!(
+                    source.attempted_origin() == Some(ServerSettingsOrigin::HostLocal)
+                        && source.parse_outcome() == ServerSettingsParseOutcome::Succeeded
+                        && cx.has_flag::<RustNamedCargoPresetsExperimentalFeatureFlag>()
+                        && server_settings
+                            .feature_flags
+                            .as_ref()
+                            .and_then(|flags| {
+                                flags.get(RustNamedCargoPresetsExperimentalFeatureFlag::NAME)
+                            })
+                            .is_some_and(|value| value == "on"),
+                    HostCoveragePresetUnavailable
+                );
+                let filesystem = self
+                    .worktree_store
+                    .read(cx)
+                    .fs()
+                    .context("The producing worktree filesystem is unavailable")?;
+                let package_scope = member
+                    .manifest_path
+                    .path
+                    .parent()
+                    .context("Coverage package has no containing directory")?;
+                let root = package_worktree.read(cx).abs_path().to_path_buf();
+                let package_directory = root.join(package_scope.as_std_path());
+                let workspace_cwd = directory
+                    .to_str()
+                    .context("Coverage workspace directory is not Unicode")?
+                    .to_owned();
+                let package_cwd = package_directory
+                    .to_str()
+                    .context("Coverage package directory is not Unicode")?
+                    .to_owned();
+                Ok(HostCoveragePreset {
+                    identifier: identifier.clone(),
+                    settings: server_settings.project.cargo.clone().unwrap_or_default(),
+                    source,
+                    root,
+                    workspace_root: worktree.read(cx).abs_path().to_path_buf(),
+                    package_scope: package_scope.into_arc(),
+                    filesystem,
+                    context: CargoCompileContext {
+                        workspace_name: None,
+                        workspace_cwd: Some(workspace_cwd),
+                        package_name: Some(member.name.clone()),
+                        package_cwd: Some(package_cwd),
+                    },
+                    target: match target.kind {
+                        CargoTargetKind::Binary => CargoTargetSelector::Binary(target.name.clone()),
+                        CargoTargetKind::Example => {
+                            CargoTargetSelector::Example(target.name.clone())
+                        }
+                        _ => anyhow::bail!("Coverage requires a runnable Cargo target"),
+                    },
+                })
+            })
+            .transpose()?;
+        Ok(HostCoverageContext {
+            template: task::TaskTemplate {
+                label: format!("{} ({})", target.name, member.name),
+                command: "cargo".into(),
+                args: vec![
+                    "run".into(),
+                    "--package".into(),
+                    member.name.clone(),
+                    selector.into(),
+                    target.name.clone(),
+                ],
+                experimental_policy_version: task::EXPERIMENTAL_TASK_POLICY_VERSION,
+                ..Default::default()
+            },
+            directory,
+            environment: environment.clone(),
+            revision: snapshot.revision,
+            preset,
+        })
+    }
+
+    #[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+    fn validate_host_coverage_task(
+        &self,
+        prepared: &PreparedHostCoverageTask,
+        cx: &App,
+    ) -> Result<()> {
+        use feature_flags::RustCoverageExperimentalFeatureFlag;
+        ensure!(
+            self.worktree_store.entity_id() == prepared.worktree_store
+                && cx.has_flag::<RustCoverageExperimentalFeatureFlag>()
+                && !TrustedWorktrees::has_restricted_worktrees(&self.worktree_store, cx)
+                && self.cached_snapshot(cx).is_some_and(|(snapshot, current)| {
+                    current && snapshot.revision == prepared.snapshot_revision
+                }),
+            "Coverage Cargo selection changed before launch"
+        );
+        if let Some(source) = &prepared.preset_settings_source {
+            ensure!(
+                cx.has_flag::<feature_flags::RustNamedCargoPresetsExperimentalFeatureFlag>()
+                    && cx
+                        .global::<settings::SettingsStore>()
+                        .server_settings_source_is_current(source),
+                HostCoveragePresetUnavailable
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+    pub fn take_host_coverage_prerequisite(
+        &self,
+        prepared: &mut PreparedHostCoverageTask,
+        cx: &App,
+    ) -> Result<Option<HostCoveragePrerequisite>> {
+        self.validate_host_coverage_task(prepared, cx)?;
+        Ok(prepared.prerequisite.take())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+    pub fn take_host_coverage_launch(
+        &self,
+        prepared: PreparedHostCoverageTask,
+        cx: &App,
+    ) -> Result<(String, task::SpawnInTerminal, task::TaskArtifactGroup)> {
+        self.validate_host_coverage_task(&prepared, cx)?;
+        ensure!(
+            prepared.prerequisite.is_none(),
+            "Coverage prerequisite has not been run"
+        );
+        let group = prepared
+            .resolved
+            .resolved_artifact_group()
+            .context("Coverage Task has no bound report")?
+            .clone();
+        Ok((prepared.run_id, prepared.resolved.resolved, group))
     }
 
     pub(crate) fn refresh_scoped(
@@ -4781,7 +6262,9 @@ impl CargoWorkspaceStore {
         self.clear_metadata_facts();
         let revision = self.revision;
         match &self.mode {
-            CargoWorkspaceStoreMode::Remote { project_id, client } => {
+            CargoWorkspaceStoreMode::Remote {
+                project_id, client, ..
+            } => {
                 let project_id = *project_id;
                 let client = client.clone();
                 if let Some(request_id) = self.active_remote_request_id.replace(revision) {
@@ -4855,6 +6338,7 @@ impl CargoWorkspaceStore {
                                 },
                             })
                         });
+                    let snapshot = response.and_then(snapshot_from_proto);
                     this.update(cx, |store, _| {
                         if store.active_remote_request_id == Some(revision) {
                             store.active_remote_request_id = None;
@@ -4862,13 +6346,28 @@ impl CargoWorkspaceStore {
                         }
                         if store.revision != revision {
                             return Err(anyhow!(CargoWorkspaceRemoteError {
-                                kind: CargoWorkspaceRemoteErrorKind::Disconnected,
+                                kind: if store.disconnected {
+                                    CargoWorkspaceRemoteErrorKind::Disconnected
+                                } else {
+                                    CargoWorkspaceRemoteErrorKind::Superseded
+                                },
                             }));
+                        }
+                        if let Ok(snapshot) = &snapshot {
+                            if store
+                                .remote_revision
+                                .is_some_and(|host_revision| host_revision > snapshot.revision)
+                            {
+                                return Err(anyhow!(CargoWorkspaceRemoteError {
+                                    kind: CargoWorkspaceRemoteErrorKind::Superseded,
+                                }));
+                            }
+                            store.remote_revision = Some(snapshot.revision);
                         }
                         Ok(())
                     })??;
                     Ok(CargoMetadataCollection {
-                        snapshot: snapshot_from_proto(response?)?,
+                        snapshot: snapshot?,
                         metadata_facts: Vec::new(),
                     })
                 })
@@ -4879,12 +6378,14 @@ impl CargoWorkspaceStore {
                 configuration_probe,
                 ..
             } => {
+                self.configuration_watch_revision = Some(revision);
                 let wait_for_scan = self.worktree_store.read(cx).wait_for_initial_scan();
                 let environment = environment.clone();
                 let runner = runner.clone();
                 let configuration_probe = configuration_probe.clone();
                 let worktree_store = self.worktree_store.clone();
-                cx.spawn(async move |_this, cx| {
+                let filesystem = worktree_store.read(cx).fs();
+                cx.spawn(async move |this, cx| {
                     wait_for_scan.await;
                     let (abort_handle, abort_registration) = AbortHandle::new_pair();
                     let (candidates, input_fingerprint, omitted_candidates, trust_subscription) = cx.update(|cx| {
@@ -4904,12 +6405,70 @@ impl CargoWorkspaceStore {
                         });
                         (candidates, input_fingerprint, omitted_candidates, subscription)
                     });
+                    let (observation, configuration_watch) = if let Some((filesystem, candidate)) =
+                        filesystem.zip(candidates.iter().find(|candidate| candidate.trusted))
+                    {
+                        let initial_path = candidate.absolute_path.with_file_name(".cargo").join("config");
+                        let executor = cx.background_executor().clone();
+                        let (mut events, watcher) = executor.spawn({
+                            let filesystem = filesystem.clone();
+                            async move { filesystem.watch(&initial_path, Duration::from_millis(100)).await }
+                        }).await;
+                        let (polling_started, polling_requested) = async_channel::bounded(1);
+                        let observation = Arc::new(CargoConfigurationObservation {
+                            paths: Default::default(),
+                            registrations: Default::default(),
+                            polled_paths: Default::default(),
+                            polling_started,
+                            filesystem,
+                            watcher,
+                            executor,
+                        });
+                        let configuration_watch = this.update(cx, |_, cx| {
+                            let observation = observation.clone();
+                            cx.spawn(async move |store, cx| {
+                                let _polling = cx.spawn({
+                                    let store = store.clone();
+                                    let observation = observation.clone();
+                                    async move |cx| {
+                                        if polling_requested.recv().await.is_ok() {
+                                            loop {
+                                                observation.executor.timer(fs::fs_watcher::poll_interval()).await;
+                                                // Exact metadata catches replacements within one second
+                                                // without recursively scanning a network Cargo home.
+                                                if observation.poll().await
+                                                    && store.update(cx, |store, cx| store.invalidate_observed_configuration(cx)).is_err()
+                                                {
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                });
+                                while let Some(events) = events.next().await {
+                                    if observation.changed(&events)
+                                        && store.update(cx, |store, cx| store.invalidate_observed_configuration(cx)).is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                            })
+                        })?;
+                        let configuration_watch = CargoConfigurationWatch {
+                            observation: observation.clone(),
+                            _task: configuration_watch,
+                        };
+                        (Some(observation), Some(configuration_watch))
+                    } else {
+                        (None, None)
+                    };
                     let collection = collect_snapshot(
                         revision,
                         input_fingerprint,
                         candidates,
                         runner,
                         configuration_probe,
+                        observation.as_deref(),
                     );
                     let mut result = Abortable::new(collection, abort_registration)
                         .await
@@ -4918,6 +6477,23 @@ impl CargoWorkspaceStore {
                                 .with_tag("reason", "cargo_trust_revoked")
                                 .message("Cargo workspace trust was revoked during metadata collection".into())
                         })?;
+                    this.update(cx, |store, cx| {
+                        if store.configuration_watch_revision == Some(revision) {
+                            // A refresh can finish before the previous observer takes its next poll.
+                            let changed_before_poll = configuration_watch
+                                .as_ref()
+                                .zip(store.configuration_watch.as_ref())
+                                .is_some_and(|(current, previous)| {
+                                    current
+                                        .observation
+                                        .polled_inputs_changed_since(&previous.observation)
+                                });
+                            store.configuration_watch = configuration_watch;
+                            if changed_before_poll {
+                                store.invalidate_observed_configuration(cx);
+                            }
+                        }
+                    })?;
                     drop(trust_subscription);
                     if omitted_candidates > 0 && let Ok(collection) = &mut result {
                         collection.snapshot.omitted.candidates = omitted_candidates;
@@ -5017,16 +6593,10 @@ impl CargoWorkspaceStore {
         );
 
         ensure!(
-            cfg!(target_os = "macos") && cx.entity_id() == intent.owner,
+            native_cargo_build_supported() && cx.entity_id() == intent.owner,
             "Native Build intent belongs to another host owner"
         );
-        ensure!(
-            matches!(
-                self.mode,
-                CargoWorkspaceStoreMode::Local { shared: None, .. }
-            ),
-            "Native Build host route changed"
-        );
+        self.validate_native_build_owner(&intent.project, cx)?;
         ensure!(
             self.native_probe_source_entries(&intent.reviewed, cx)? == intent.source_entries,
             "Native Build source admission changed"
@@ -5082,17 +6652,12 @@ impl CargoWorkspaceStore {
             )?;
         let (invocation_output_root, arguments) =
             native_build_run_arguments(&logical_arguments, &output_root, intent.run_id)?;
-        let project = intent
-            .project
-            .upgrade()
-            .context("Native Build Project disappeared")?;
-        ensure!(
-            project.read(cx).is_local()
-                && !project.read(cx).is_shared()
-                && project.read(cx).cargo_workspace_store().entity_id() == cx.entity_id(),
-            "Native Build Project owner or route changed"
-        );
-        revalidate_native_build_open_buffers(project.read(cx), intent, cx)?;
+        revalidate_native_build_buffer_versions(
+            &intent.project.buffers(cx)?,
+            intent.workspace.root.worktree_id,
+            &intent.buffer_versions,
+            cx,
+        )?;
         ensure!(
             selection == intent.selection
                 && package_source_directory == intent.package_source_directory
@@ -5110,6 +6675,74 @@ impl CargoWorkspaceStore {
         Ok(())
     }
 
+    fn permits_native_review_route(&self, route: CargoReviewRoute) -> bool {
+        if self.disconnected {
+            return false;
+        }
+        match route {
+            CargoReviewRoute::Desktop => matches!(
+                self.mode,
+                CargoWorkspaceStoreMode::Local { shared: None, .. }
+            ),
+            #[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+            CargoReviewRoute::HeadlessProfile => {
+                matches!(
+                    &self.mode,
+                    CargoWorkspaceStoreMode::Local {
+                        shared: Some((proto::REMOTE_SERVER_PROJECT_ID, _)),
+                        ..
+                    }
+                ) && self
+                    .native_profile_host
+                    .as_ref()
+                    .and_then(gpui::WeakEntity::upgrade)
+                    .is_some()
+            }
+        }
+    }
+
+    fn validate_native_build_owner(
+        &self,
+        owner: &NativeCargoBuildOwner,
+        cx: &Context<Self>,
+    ) -> Result<()> {
+        ensure!(
+            self.permits_native_review_route(owner.review_route()),
+            "Native Build host route changed"
+        );
+        match owner {
+            NativeCargoBuildOwner::Desktop(project) => {
+                let project = project
+                    .upgrade()
+                    .context("Native Build Project disappeared")?;
+                let project = project.read(cx);
+                ensure!(
+                    project.is_local()
+                        && !project.is_shared()
+                        && project.cargo_workspace_store().entity_id() == cx.entity_id(),
+                    "Native Build Project owner changed"
+                );
+            }
+            #[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+            NativeCargoBuildOwner::Headless {
+                buffers,
+                settings_revision,
+                ..
+            } => {
+                ensure!(
+                    self.native_profile_host.as_ref() == Some(buffers),
+                    "Native Build headless owner changed"
+                );
+                ensure!(
+                    cx.global::<settings::SettingsStore>().observed_revision()
+                        == Some(*settings_revision),
+                    "Native profiling host settings changed"
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub fn prepare_native_cargo_build_recipe(
         &mut self,
         workspace_key: crate::cargo_workspace::CargoWorkspaceKey,
@@ -5119,14 +6752,35 @@ impl CargoWorkspaceStore {
         task_environment: HashMap<String, String>,
         cx: &mut Context<Self>,
     ) -> Result<Task<Result<NativeCargoBuildRecipe>>> {
+        self.prepare_native_cargo_build_recipe_for_route(
+            workspace_key,
+            member_id,
+            target,
+            profile,
+            task_environment,
+            CargoReviewRoute::Desktop,
+            cx,
+        )
+    }
+
+    fn prepare_native_cargo_build_recipe_for_route(
+        &mut self,
+        workspace_key: crate::cargo_workspace::CargoWorkspaceKey,
+        member_id: String,
+        target: crate::cargo_workspace::CargoTargetModel,
+        profile: Option<String>,
+        task_environment: HashMap<String, String>,
+        route: CargoReviewRoute,
+        cx: &mut Context<Self>,
+    ) -> Result<Task<Result<NativeCargoBuildRecipe>>> {
         ensure!(
             cx.has_flag::<RustNativeProfilingExperimentalFeatureFlag>(),
             "Native Rust profiling requires local experimental opt-in"
         );
 
         ensure!(
-            cfg!(target_os = "macos"),
-            "Native Build recipe requires the selected macOS host"
+            native_cargo_build_supported(),
+            "Native Build recipe requires a supported local host"
         );
         validate_native_build_environment(&task_environment)?;
         let facts = self
@@ -5160,13 +6814,12 @@ impl CargoWorkspaceStore {
             .abs_path()
             .join(workspace_key.root.path.as_std_path());
         crate::cargo_workspace::validate_native_cargo_path(&working_directory)?;
-        let CargoWorkspaceStoreMode::Local {
-            environment,
-            shared: None,
-            ..
-        } = &self.mode
-        else {
-            anyhow::bail!("Native Build recipe requires an unshared local host")
+        ensure!(
+            self.permits_native_review_route(route),
+            "Native Build recipe requires the producing host"
+        );
+        let CargoWorkspaceStoreMode::Local { environment, .. } = &self.mode else {
+            anyhow::bail!("Native Build recipe requires the producing host")
         };
         let environment = environment.update(cx, |environment, cx| {
             environment.directory_environment(Arc::from(working_directory.as_path()), cx)
@@ -5212,10 +6865,7 @@ impl CargoWorkspaceStore {
             let recipe = work.await?;
             this.read_with(cx, |store, cx| {
                 ensure!(
-                    matches!(
-                        store.mode,
-                        CargoWorkspaceStoreMode::Local { shared: None, .. }
-                    ),
+                    store.permits_native_review_route(route),
                     "Native Build host route changed"
                 );
                 let facts = store
@@ -5285,7 +6935,7 @@ impl CargoWorkspaceStore {
         let executor = cx.background_executor().clone();
         Ok(cx.spawn(async move |this, cx| {
             let mut intent = checked.await?;
-            let project = intent.project.upgrade().context("Native runtime Project disappeared")?;
+            let project = intent.project.desktop_project().context("Native runtime Project disappeared")?;
             let prepared = project.update(cx, |project, cx| project.prepare_native_task_environment(&launch, cx))?;
             let recipe = prepared.await?;
             ensure!(recipe.working_directory() == intent.working_directory()
@@ -5299,8 +6949,8 @@ impl CargoWorkspaceStore {
                     revalidate_native_build_filesystem(filesystem.as_ref(), &intent).await?;
                     let recipe = intent.environment_recipe.as_ref().context("Native runtime complete environment disappeared")?;
                     let environment = PassiveRustEnvironment::from_native_recipe(recipe);
-                    let (configuration, configuration_seals) = passive_cargo_configuration_with_native_review(
-                        &intent.cwd, &environment, Some(filesystem.clone())).await?;
+                    let (configuration, configuration_seals) = load_passive_cargo_configuration(
+                        &intent.cwd, &environment, Some(filesystem.clone()), None).await?;
                     validate_native_precompiler_loader_environment(&environment, &configuration)?;
                     ensure!(!configuration.native_runtime_target_or_runner_configured,
                         "Native runtime preparation does not yet support authored target, runner or unstable host configuration");
@@ -5364,6 +7014,10 @@ impl CargoWorkspaceStore {
         ensure!(
             cx.has_flag::<RustNativeProfilingExperimentalFeatureFlag>(),
             "Native Rust profiling requires local experimental opt-in"
+        );
+        ensure!(
+            cfg!(target_os = "macos"),
+            "Native Cargo runtime recipe requires the selected macOS host"
         );
 
         let selected = self.prepare_native_cargo_build_recipe(
@@ -5546,7 +7200,7 @@ impl CargoWorkspaceStore {
                 .compiler
                 .intent
                 .project
-                .upgrade()
+                .desktop_project()
                 .context("Native runtime Project disappeared")?;
             project
                 .update(cx, |project, cx| {
@@ -5734,26 +7388,43 @@ impl CargoWorkspaceStore {
         task_environment: HashMap<String, String>,
         cx: &mut Context<Self>,
     ) -> Result<Task<Result<CargoNativeBuildIntent>>> {
+        self.prepare_native_cargo_build_intent_owned(
+            NativeCargoBuildOwner::Desktop(project.downgrade()),
+            run_id,
+            task_id,
+            workspace_key,
+            member_id,
+            target,
+            profile,
+            requested_program,
+            task_environment,
+            cx,
+        )
+    }
+
+    fn prepare_native_cargo_build_intent_owned(
+        &mut self,
+        project: NativeCargoBuildOwner,
+        run_id: uuid::Uuid,
+        task_id: task::TaskId,
+        workspace_key: crate::cargo_workspace::CargoWorkspaceKey,
+        member_id: String,
+        target: crate::cargo_workspace::CargoTargetModel,
+        profile: Option<String>,
+        requested_program: PathBuf,
+        task_environment: HashMap<String, String>,
+        cx: &mut Context<Self>,
+    ) -> Result<Task<Result<CargoNativeBuildIntent>>> {
         ensure!(
             cx.has_flag::<RustNativeProfilingExperimentalFeatureFlag>(),
             "Native Rust profiling requires local experimental opt-in"
         );
 
         ensure!(
-            cfg!(target_os = "macos")
-                && matches!(
-                    self.mode,
-                    CargoWorkspaceStoreMode::Local { shared: None, .. }
-                ),
-            "Native Build requires an unshared local macOS host"
+            native_cargo_build_supported() && !run_id.is_nil(),
+            "Native Build host or run identity is unavailable"
         );
-        ensure!(
-            !run_id.is_nil()
-                && project.read(cx).cargo_workspace_store().entity_id() == cx.entity_id()
-                && project.read(cx).is_local()
-                && !project.read(cx).is_shared(),
-            "Native Build Project or run identity is invalid"
-        );
+        self.validate_native_build_owner(&project, cx)?;
         crate::cargo_workspace::validate_native_cargo_path(&requested_program)?;
         validate_native_build_environment(&task_environment)?;
         let facts = self
@@ -5786,7 +7457,8 @@ impl CargoWorkspaceStore {
             .root_manifest
             .clone()
             .context("Native Build workspace manifest is unavailable")?;
-        let reviewed = self.prepare_reviewed_metadata_import(manifest, cx)?;
+        let reviewed =
+            self.prepare_reviewed_metadata_import_for_route(manifest, project.review_route(), cx)?;
         let source_entries = self.native_probe_source_entries(&reviewed, cx)?;
         let (package_source_directory, package_source_directory_inode) =
             native_selected_package_directory(
@@ -5797,7 +7469,7 @@ impl CargoWorkspaceStore {
                 &source_entries,
             )?;
         let buffer_versions = native_build_open_buffer_versions(
-            project.read(cx),
+            &project.buffers(cx)?,
             workspace_key.root.worktree_id,
             cx,
         )?;
@@ -5890,7 +7562,7 @@ impl CargoWorkspaceStore {
                         "Native clean-first source admission changed before creation"
                     );
                     revalidate_native_build_buffer_versions(
-                        project.read(cx),
+                        &project.buffers(cx)?,
                         workspace_key.root.worktree_id,
                         &buffer_versions,
                         cx,
@@ -5905,7 +7577,7 @@ impl CargoWorkspaceStore {
                 let prepared = this.update(cx, |store, cx| {
                     store.revalidate_reviewed_metadata_import(&reviewed, cx)?;
                     revalidate_native_build_buffer_versions(
-                        project.read(cx),
+                        &project.buffers(cx)?,
                         workspace_key.root.worktree_id,
                         &buffer_versions,
                         cx,
@@ -5917,7 +7589,7 @@ impl CargoWorkspaceStore {
                         &output_root,
                         &reviewed.root,
                     )?;
-                    store.prepare_native_cargo_build_intent(
+                    store.prepare_native_cargo_build_intent_owned(
                         project.clone(),
                         run_id,
                         task_id,
@@ -5944,7 +7616,7 @@ impl CargoWorkspaceStore {
                 );
                 this.update(cx, |store, cx| {
                     revalidate_native_build_buffer_versions(
-                        project.read(cx),
+                        &project.buffers(cx)?,
                         intent.workspace.root.worktree_id,
                         &buffer_versions,
                         cx,
@@ -6065,7 +7737,7 @@ impl CargoWorkspaceStore {
                 );
                 let intent = CargoNativeBuildIntent {
                     required_experimental_features: Vec::new(),
-                    project: project.downgrade(),
+                    project,
                     run_id,
                     task_id,
                     invocation_output_root,
@@ -6176,6 +7848,870 @@ impl CargoWorkspaceStore {
         }))
     }
 
+    #[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+    pub fn register_headless_profile_host(
+        &mut self,
+        buffers: &Entity<crate::buffer_store::BufferStore>,
+        cx: &App,
+    ) -> Result<()> {
+        ensure!(
+            self.native_profile_host.is_none()
+                && matches!(
+                    &self.mode,
+                    CargoWorkspaceStoreMode::Local {
+                        shared: Some((proto::REMOTE_SERVER_PROJECT_ID, _)),
+                        ..
+                    }
+                )
+                && buffers
+                    .read(cx)
+                    .owns_native_task_worktrees(&self.worktree_store),
+            "Native profiling requires the producing host's Cargo and buffer stores"
+        );
+        self.native_profile_host = Some(buffers.downgrade());
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+    pub fn build_selected_headless_cargo_profile(
+        &mut self,
+        selection: HostCargoProfileSelection,
+        cx: &mut Context<Self>,
+    ) -> Result<Task<Result<LinuxNativeCargoWorkload>>> {
+        let owner = NativeCargoBuildOwner::Headless {
+            buffers: self
+                .native_profile_host
+                .clone()
+                .context("Native profiling host is unavailable")?,
+            settings_revision: cx
+                .global::<settings::SettingsStore>()
+                .observed_revision()
+                .context("Native profiling host settings revision is unavailable")?,
+            preset_id: selection.preset_id.clone(),
+        };
+        self.validate_native_build_owner(&owner, cx)?;
+        ensure!(
+            !TrustedWorktrees::has_restricted_worktrees(&self.worktree_store, cx),
+            "Native profiling requires a trusted producing Cargo workspace"
+        );
+        ensure!(
+            selection.workspace.root.worktree_id == selection.package_manifest.worktree_id
+                && selection.package_manifest.path.file_name() == Some("Cargo.toml")
+                && (1..=256).contains(&selection.target_name.len())
+                && !selection.target_name.chars().any(char::is_control),
+            "Native profiling requires an exact target in the selected host worktree"
+        );
+        let allowed_worktrees = HashSet::from_iter([selection.workspace.root.worktree_id]);
+        let preset = headless_profile_preset(&selection.preset_id, cx)?;
+        let discovery = (!self
+            .metadata_facts_for_current_snapshot(cx)
+            .is_some_and(|facts| facts.iter().any(|facts| facts.key == selection.workspace)))
+        .then(|| self.refresh_scoped(Some(allowed_worktrees), cx));
+        let run_id = uuid::Uuid::new_v4();
+        Ok(cx.spawn(async move |store, cx| {
+            if let Some(discovery) = discovery {
+                discovery.await?;
+            }
+            let (member, target, recipe) = store.update(cx, |store, cx| {
+                store.validate_native_build_owner(&owner, cx)?;
+                let (snapshot, true) = store
+                    .cached_snapshot(cx)
+                    .context("Host Cargo metadata is unavailable")?
+                else {
+                    anyhow::bail!("Host Cargo metadata changed during selection");
+                };
+                let workspace = snapshot
+                    .workspaces
+                    .iter()
+                    .find(|workspace| workspace.key == selection.workspace)
+                    .context("Native profiling workspace is unavailable on the host")?;
+                let member = workspace
+                    .members
+                    .iter()
+                    .find(|member| member.manifest_path == selection.package_manifest)
+                    .context("Native profiling package is unavailable on the host")?;
+                let target = member
+                    .targets
+                    .iter()
+                    .find(|target| {
+                        target.kind == selection.target_kind && target.name == selection.target_name
+                    })
+                    .context("Native profiling target is unavailable on the host")?;
+                let member_id = member.id.clone();
+                let selector = match target.kind {
+                    crate::cargo_workspace::CargoTargetKind::Binary => {
+                        crate::cargo_preset::CargoTargetSelector::Binary(target.name.clone())
+                    }
+                    crate::cargo_workspace::CargoTargetKind::Example => {
+                        crate::cargo_preset::CargoTargetSelector::Example(target.name.clone())
+                    }
+                    _ => anyhow::bail!("Native profiling requires a binary or example"),
+                };
+                ensure!(
+                    preset
+                        .package
+                        .as_ref()
+                        .is_none_or(|package| package == &member.name)
+                        && preset
+                            .target
+                            .as_ref()
+                            .is_none_or(|target| target == &selector),
+                    "Native profiling target does not match the producing host's preset"
+                );
+                let target = target.clone();
+                let recipe = store.prepare_native_cargo_build_recipe_for_route(
+                    selection.workspace.clone(),
+                    member_id.clone(),
+                    target.clone(),
+                    preset.profile.clone(),
+                    preset.environment.clone(),
+                    CargoReviewRoute::HeadlessProfile,
+                    cx,
+                )?;
+                Ok::<_, anyhow::Error>((member_id, target, recipe))
+            })??;
+            let recipe = recipe.await?;
+            let launch = task::SpawnInTerminal {
+                id: task::TaskId(run_id.to_string()),
+                label: "Build the selected Cargo profile target".into(),
+                command: Some(
+                    recipe
+                        .program
+                        .to_str()
+                        .context("Host Cargo path is not UTF-8")?
+                        .to_owned(),
+                ),
+                literal_prefix_args: recipe.arguments.len(),
+                args: recipe.arguments,
+                cwd: Some(recipe.working_directory),
+                env: recipe.task_environment,
+                required_experimental_features: vec![
+                    "rust-native-profiling-experimental".into(),
+                    "rust-named-cargo-presets-experimental".into(),
+                ],
+                ..Default::default()
+            };
+            let build = store
+                .update(cx, |store, cx| {
+                    store.validate_native_build_owner(&owner, cx)?;
+                    let admitted = store.prepare_native_cargo_build_intent_owned(
+                        owner,
+                        run_id,
+                        launch.id.clone(),
+                        selection.workspace,
+                        member,
+                        target,
+                        preset.profile,
+                        recipe.program,
+                        launch.env.clone(),
+                        cx,
+                    )?;
+                    store.prepare_linux_native_cargo_build_from_intent(admitted, launch.clone(), cx)
+                })??
+                .await
+                .context("Admitting the host's selected Cargo Build")?;
+            let (builder, observation) = store.update(cx, |store, cx| {
+                store.validate_native_build_intent(&build.intent, cx)?;
+                crate::task_store::validate_experimental_task_requirements(&launch, cx)?;
+                terminal::TerminalBuilder::new_with_native_cargo_build_task(
+                    launch,
+                    None,
+                    build.invocation().clone(),
+                    crate::cargo_workspace::MAX_CARGO_BUILD_MESSAGE_BYTES,
+                    cx.entity_id().as_u64(),
+                    cx,
+                )
+            })??;
+            let builder = builder.await?;
+            let terminal = cx.new(|cx| builder.subscribe(cx));
+            let ordinary =
+                terminal.read_with(cx, |terminal, cx| terminal.wait_for_completed_task(cx));
+            let verified = store.update(cx, |store, cx| {
+                store.finish_linux_native_cargo_build(build, observation, cx)
+            })??;
+            let (workload, status) = futures::future::join(verified, ordinary).await;
+            let workload = workload.context("Verifying the host's Cargo Build output")?;
+            ensure!(
+                status.is_some_and(|status| status.success()),
+                "Native profiling Build disagreed with the producing Terminal exit"
+            );
+            Ok(workload)
+        }))
+    }
+
+    #[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+    pub fn prepare_selected_headless_cargo_profile_runtime(
+        &mut self,
+        workload: LinuxNativeCargoWorkload,
+        installed_runner: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> Result<Task<Result<LinuxNativeCargoRuntime>>> {
+        let NativeCargoBuildOwner::Headless { preset_id, .. } = &workload.build.intent.project
+        else {
+            anyhow::bail!("Native Cargo runtime requires the producing host's Build");
+        };
+        self.validate_native_build_intent(&workload.build.intent, cx)?;
+        let workload_arguments = headless_profile_preset(preset_id, cx)?.trailing_args;
+        let launch = workload.stage_launch("Prepare the selected Cargo workload");
+        let filesystem = self
+            .worktree_store
+            .read(cx)
+            .fs()
+            .context("Native runtime filesystem is unavailable")?
+            .clone();
+        let renewed = self.renew_linux_native_cargo_workload(workload, cx)?;
+        Ok(cx.spawn(async move |store, cx| {
+            let workload = renewed.await?;
+            let (workload, invocation, runner) = cx
+                .background_spawn({
+                    let filesystem = filesystem.clone();
+                    async move {
+                        let (invocation, runner) = workload
+                            .runtime_invocation(
+                                filesystem.as_ref(),
+                                installed_runner,
+                                workload_arguments,
+                            )
+                            .await?;
+                        Ok::<_, anyhow::Error>((workload, invocation, runner))
+                    }
+                })
+                .await?;
+            let (builder, observation) = store.update(cx, |store, cx| {
+                store.validate_native_build_intent(&workload.build.intent, cx)?;
+                crate::task_store::validate_experimental_task_requirements(&launch, cx)?;
+                terminal::TerminalBuilder::new_with_native_cargo_runtime_task(
+                    launch,
+                    None,
+                    invocation,
+                    cx.entity_id().as_u64(),
+                    cx,
+                )
+            })??;
+            let builder = builder.await?;
+            let terminal = cx.new(|cx| builder.subscribe(cx));
+            let ordinary =
+                terminal.read_with(cx, |terminal, cx| terminal.wait_for_completed_task(cx));
+            let (observed, status) = futures::future::join(observation.finish(), ordinary).await;
+            let terminal::LinuxNativeTaskOutcome::Completed(observed_status, Some(observed)) =
+                observed?
+            else {
+                anyhow::bail!("The host did not receive the selected Cargo runtime environment");
+            };
+            ensure!(
+                observed_status.success() && status.is_some_and(|status| status.success()),
+                "Native profiling runtime disagreed with the producing Terminal exit"
+            );
+            let workload = store
+                .update(cx, |store, cx| {
+                    store.renew_linux_native_cargo_workload(workload, cx)
+                })??
+                .await?;
+            cx.background_spawn(async move {
+                runner.revalidate(filesystem.as_ref()).await?;
+                Ok::<_, anyhow::Error>(LinuxNativeCargoRuntime {
+                    workload,
+                    runner,
+                    observed,
+                })
+            })
+            .await
+        }))
+    }
+
+    #[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+    pub fn prepare_selected_headless_cargo_profile_capture(
+        &self,
+        runtime: LinuxNativeCargoRuntime,
+        cx: &mut Context<Self>,
+    ) -> Result<Task<Result<PreparedHostCargoProfileCapture>>> {
+        let intent = &runtime.workload.build.intent;
+        self.validate_native_build_intent(intent, cx)?;
+        let NativeCargoBuildOwner::Headless { preset_id, .. } = &intent.project else {
+            anyhow::bail!("Native capture requires the producing host's Cargo runtime");
+        };
+        let preset = headless_profile_preset(preset_id, cx)?;
+        let profiler = preset
+            .native_profiler
+            .context("The producing host has no native collector")?;
+        let continuation = task::TaskNativeProfileContinuation {
+            collector_path: profiler.collector_path,
+            profile_path: profiler.profile_path,
+            workload_arguments: preset.trailing_args,
+        };
+        let group = continuation.bound_artifact_group(&intent.run_id.to_string())?;
+        let workspace = &intent.workspace.root;
+        let artifact_path = |role| -> Result<ProjectPath> {
+            let artifact = group
+                .files
+                .get(role)
+                .context("Missing native capture role")?;
+            let path = workspace.path.as_std_path().join(&artifact.path);
+            Ok(ProjectPath {
+                worktree_id: workspace.worktree_id,
+                path: RelPath::new(&path, PathStyle::local())?.into_arc(),
+            })
+        };
+        let paths = [artifact_path("profile")?, artifact_path("symbols")?];
+        let absolute = self.headless_profile_capture_paths(&paths, cx)?;
+        Ok(cx.background_spawn(async move {
+            let destination = terminal::NativeProfileTaskDestination::open(absolute)
+                .context("Open the reviewed directory for the profile recording and symbols")?;
+            Ok(PreparedHostCargoProfileCapture {
+                runtime,
+                collector: continuation.collector_path.into(),
+                paths,
+                destination,
+            })
+        }))
+    }
+
+    #[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+    fn headless_profile_capture_paths(
+        &self,
+        paths: &[ProjectPath; 2],
+        cx: &App,
+    ) -> Result<[PathBuf; 2]> {
+        use settings::{Settings as _, SettingsLocation};
+        let tree = self
+            .worktree_store
+            .read(cx)
+            .worktree_for_id(paths[0].worktree_id, cx)
+            .context("The native capture worktree is unavailable")?;
+        let tree = tree.read(cx);
+        let absolute = |path: &ProjectPath| -> Result<PathBuf> {
+            let settings = crate::WorktreeSettings::get(
+                Some(SettingsLocation {
+                    worktree_id: path.worktree_id,
+                    path: &path.path,
+                }),
+                cx,
+            );
+            ensure!(
+                !settings.is_path_private(&path.path)
+                    && !settings.is_path_excluded(&path.path)
+                    && tree.entry_for_path(&path.path).is_none_or(|entry| {
+                        !entry.is_private && !entry.is_external && !entry.is_fifo
+                    }),
+                "The native capture output is private, excluded or external"
+            );
+            let absolute = tree.abs_path().join(path.path.as_std_path());
+            crate::cargo_workspace::validate_native_cargo_path(&absolute)?;
+            Ok(absolute)
+        };
+        Ok([absolute(&paths[0])?, absolute(&paths[1])?])
+    }
+
+    #[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+    pub fn capture_selected_headless_cargo_profile(
+        &mut self,
+        prepared: PreparedHostCargoProfileCapture,
+        cx: &mut Context<Self>,
+    ) -> Result<Task<Result<CapturedHostCargoProfile>>> {
+        use std::sync::atomic::Ordering;
+
+        let PreparedHostCargoProfileCapture {
+            runtime,
+            collector,
+            paths,
+            destination,
+        } = prepared;
+        let intent = &runtime.workload.build.intent;
+        self.validate_native_build_intent(intent, cx)?;
+        let NativeCargoBuildOwner::Headless {
+            settings_revision, ..
+        } = &intent.project
+        else {
+            anyhow::bail!("Native capture requires the producing host's Cargo runtime");
+        };
+        let settings_revision = *settings_revision;
+        let worktree_store = self.worktree_store.entity_id();
+        self.headless_profile_capture_paths(&paths, cx)?;
+        let run_id = intent.run_id;
+        let launch = runtime
+            .workload
+            .stage_launch("Capture the selected Cargo profile");
+        let filesystem = self
+            .worktree_store
+            .read(cx)
+            .fs()
+            .context("Native capture filesystem is unavailable")?
+            .clone();
+        let executor = cx.background_executor().clone();
+        let current = Arc::new(AtomicBool::new(true));
+        let lease = HostProfileCaptureLease(current.clone());
+        let (revocation, revoked) = async_channel::bounded::<()>(1);
+        let revoke = {
+            let current = current.clone();
+            move || {
+                current.store(false, Ordering::Release);
+                revocation.close();
+            }
+        };
+        let settings_subscription = cx.observe_global::<settings::SettingsStore>({
+            let revoke = revoke.clone();
+            move |_, cx| {
+                if cx.global::<settings::SettingsStore>().observed_revision()
+                    != Some(settings_revision)
+                {
+                    revoke();
+                }
+            }
+        });
+        let trust_subscription = TrustedWorktrees::try_get_global(cx).map(|trust| {
+            cx.subscribe(&trust, move |store, _, _, cx| {
+                if TrustedWorktrees::has_restricted_worktrees(&store.worktree_store, cx) {
+                    revoke();
+                }
+            })
+        });
+        let LinuxNativeCargoRuntime {
+            workload,
+            runner,
+            observed,
+        } = runtime;
+        let renewed = self.renew_linux_native_cargo_workload(workload, cx)?;
+        Ok(cx.spawn(async move |store, cx| {
+            let _lease = lease;
+            let _subscriptions = (settings_subscription, trust_subscription);
+            let capture = async {
+                let runtime = LinuxNativeCargoRuntime {
+                    workload: renewed.await?,
+                    runner,
+                    observed,
+                };
+                let (runtime, report, invocation, collector_image, destination) = cx
+                    .background_spawn({
+                        let filesystem = filesystem.clone();
+                        async move {
+                            destination.check_available()?;
+                            let report = terminal::NativeProfileTaskReservation::new()?;
+                            let (invocation, collector_image) = runtime
+                                .profile_invocation(
+                                    filesystem.as_ref(),
+                                    collector,
+                                    &report,
+                                    &executor,
+                                )
+                                .await?;
+                            Ok::<_, anyhow::Error>((
+                                runtime,
+                                report,
+                                invocation,
+                                collector_image,
+                                destination,
+                            ))
+                        }
+                    })
+                    .await?;
+                let (builder, observation) = store.update(cx, |store, cx| {
+                    store.validate_native_build_intent(&runtime.workload.build.intent, cx)?;
+                    store.headless_profile_capture_paths(&paths, cx)?;
+                    crate::task_store::validate_experimental_task_requirements(&launch, cx)?;
+                    terminal::TerminalBuilder::new_with_native_cargo_profile_task(
+                        launch,
+                        None,
+                        invocation,
+                        report,
+                        cx.entity_id().as_u64(),
+                        cx,
+                    )
+                })??;
+                let builder = builder.await?;
+                let terminal = cx.new(|cx| builder.subscribe(cx));
+                let ordinary =
+                    terminal.read_with(cx, |terminal, cx| terminal.wait_for_completed_task(cx));
+                let (result, status) = futures::future::join(observation.finish(), ordinary).await;
+                let terminal::LinuxNativeTaskOutcome::Completed(observed_status, Some(profile)) =
+                    result?
+                else {
+                    anyhow::bail!("Native capture did not return a sealed recording and symbols");
+                };
+                ensure!(
+                    observed_status.success() && status.is_some_and(|status| status.success()),
+                    "Native capture disagreed with the producing Terminal exit"
+                );
+                let workload = store
+                    .update(cx, |store, cx| {
+                        store.renew_linux_native_cargo_workload(runtime.workload, cx)
+                    })??
+                    .await?;
+                store.update(cx, |store, cx| {
+                    store.validate_native_build_intent(&workload.build.intent, cx)?;
+                    store.headless_profile_capture_paths(&paths, cx)
+                })??;
+                let fingerprints = profile.fingerprints();
+                let versions = cx
+                    .background_spawn(async move {
+                        collector_image.revalidate(filesystem.as_ref()).await?;
+                        runtime.runner.revalidate(filesystem.as_ref()).await?;
+                        profile
+                            .retain(destination, || current.load(Ordering::Acquire))
+                            .context("Retaining the sealed native recording and symbols")
+                    })
+                    .await?;
+                Ok(CapturedHostCargoProfile {
+                    run_id,
+                    paths,
+                    versions,
+                    fingerprints,
+                    worktree_store,
+                    settings_revision,
+                })
+            };
+            match futures::future::select(capture.boxed_local(), revoked.recv().boxed_local()).await
+            {
+                Either::Left((result, _)) => result,
+                Either::Right(_) => {
+                    anyhow::bail!("Native capture approval was revoked on the host")
+                }
+            }
+        }))
+    }
+
+    #[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+    pub(crate) fn prepare_linux_native_cargo_build(
+        &mut self,
+        project: Entity<crate::Project>,
+        run_id: uuid::Uuid,
+        launch: task::SpawnInTerminal,
+        cx: &mut Context<Self>,
+    ) -> Result<Task<Result<LinuxNativeCargoBuild>>> {
+        let prepared =
+            self.prepare_native_cargo_build_intent_for_launch(project, run_id, &launch, cx)?;
+        self.prepare_linux_native_cargo_build_from_intent(prepared, launch, cx)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+    fn prepare_linux_native_cargo_build_from_intent(
+        &mut self,
+        prepared: Task<Result<CargoNativeBuildIntent>>,
+        launch: task::SpawnInTerminal,
+        cx: &mut Context<Self>,
+    ) -> Result<Task<Result<LinuxNativeCargoBuild>>> {
+        let filesystem = self
+            .worktree_store
+            .read(cx)
+            .fs()
+            .context("Native Build filesystem is unavailable")?
+            .clone();
+        let executor = cx.background_executor().clone();
+        Ok(cx.spawn(async move |store, cx| {
+            let mut intent = prepared.await?;
+            intent.verify_eligible_launch(&launch)?;
+            intent.required_experimental_features = launch.required_experimental_features.clone();
+            let environment = match &intent.project {
+                NativeCargoBuildOwner::Desktop(_) => {
+                    let project = intent.project.desktop_project().context("Native Build Project disappeared")?;
+                    let recipe = project
+                        .update(cx, |project, cx| project.prepare_native_task_environment(&launch, cx))?
+                        .await?;
+                    ensure!(
+                        recipe.working_directory() == intent.working_directory()
+                            && recipe.logical_environment() == intent.task_environment(),
+                        "Native Build Task environment changed during admission"
+                    );
+                    LinuxCargoBuildEnvironment::Desktop(recipe)
+                }
+                NativeCargoBuildOwner::Headless { .. } => {
+                    let environment = store.update(cx, |store, cx| {
+                        store.prepare_headless_profile_environment(&intent, cx)
+                    })??.await?;
+                    LinuxCargoBuildEnvironment::Headless(environment)
+                }
+            };
+            let build = cx
+                .background_spawn(async move {
+                    let prepare = async {
+                        let passive = PassiveRustEnvironment::from_complete_environment(environment.complete());
+                        let (configuration, seals) = load_passive_cargo_configuration(
+                            &intent.cwd,
+                            &passive,
+                            Some(filesystem.clone()),
+                            None,
+                        ).await?;
+                        ensure!(
+                            !configuration.native_runtime_target_or_runner_configured,
+                            "Native Linux profiling requires the host target and no configured runner"
+                        );
+                        let installed = check_passive_rustup_executable(
+                            intent.program().as_os_str(), &intent.cwd, &passive, &executor,
+                        ).await?;
+                        let (actual_cargo, toolchain) = match installed {
+                            Some(installed) => (installed.root.join("bin/cargo"), Some(installed.root)),
+                            None => (filesystem.canonicalize(intent.program()).await?, None),
+                        };
+                        let cargo = seal_linux_native_cargo_executable(
+                            filesystem.as_ref(), &actual_cargo,
+                        ).await?;
+                        let host = match std::env::consts::ARCH {
+                            "x86_64" => "x86_64-unknown-linux-gnu",
+                            "aarch64" => "aarch64-unknown-linux-gnu",
+                            _ => anyhow::bail!("This Linux architecture cannot launch native Cargo profiling"),
+                        };
+                        let mut variables = environment
+                            .complete()
+                            .iter()
+                            .map(|(key, value)| (key.clone(), value.clone()))
+                            .collect::<std::collections::BTreeMap<_, _>>();
+                        ensure!(
+                            !variables.keys().any(|key| {
+                                key == "CARGO_BUILD_TARGET"
+                                    || key.starts_with("CARGO_UNSTABLE_")
+                                    || (key.starts_with("CARGO_TARGET_") && key.ends_with("_RUNNER"))
+                                    || key.starts_with("ZED_PROFILE_")
+                                    || key.starts_with("LD_") && key != "LD_LIBRARY_PATH"
+                            }),
+                            "The Linux Cargo Task environment contains an unsupported runner, target or loader override"
+                        );
+                        variables.insert("RUSTUP_AUTO_INSTALL".into(), "0".into());
+                        if let Some(toolchain) = toolchain {
+                            variables.insert(
+                                "RUSTUP_TOOLCHAIN".into(),
+                                toolchain.to_str().context("The selected installed Rust toolchain path is invalid")?.into(),
+                            );
+                        }
+                        let mut arguments = intent.arguments().to_vec();
+                        arguments.extend(["--target".into(), host.into()]);
+                        let invocation = terminal::TaskBuildInvocation::new(
+                            actual_cargo, arguments, intent.cwd.clone(), variables,
+                        )?;
+                        let build = LinuxNativeCargoBuild {
+                            intent,
+                            environment,
+                            configuration: seals,
+                            cargo,
+                            invocation,
+                        };
+                        revalidate_linux_native_cargo_build(filesystem.as_ref(), &build, false).await?;
+                        Ok::<_, anyhow::Error>(build)
+                    };
+                    match futures::future::select(prepare.boxed(), executor.timer(CARGO_METADATA_TIMEOUT).boxed()).await {
+                        Either::Left((result, _)) => result,
+                        Either::Right(_) => Err(anyhow!("Native Linux Cargo build admission timed out")),
+                    }
+                })
+                .await?;
+            store.update(cx, |store, cx| {
+                store.revalidate_linux_cargo_build_environment(&build, cx)
+            })??.await?;
+            Ok(build)
+        }))
+    }
+
+    #[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+    fn prepare_headless_profile_environment(
+        &self,
+        intent: &CargoNativeBuildIntent,
+        cx: &mut Context<Self>,
+    ) -> Result<Task<Result<HashMap<String, String>>>> {
+        use settings::{Settings as _, SettingsLocation};
+
+        self.validate_native_build_intent(intent, cx)?;
+        let CargoWorkspaceStoreMode::Local { environment, .. } = &self.mode else {
+            anyhow::bail!("Native profiling environment requires the producing host");
+        };
+        let (worktree, path) = self
+            .worktree_store
+            .read(cx)
+            .find_worktree(intent.working_directory(), cx)
+            .context("Native profiling environment has no worktree")?;
+        let worktree_id = worktree.read(cx).id();
+        ensure!(
+            worktree_id == intent.workspace.root.worktree_id,
+            "Native profiling environment worktree changed"
+        );
+        let terminal_environment = terminal::terminal_settings::TerminalSettings::get(
+            Some(SettingsLocation {
+                worktree_id,
+                path: &path,
+            }),
+            cx,
+        )
+        .env
+        .clone();
+        let overrides = intent.task_environment.clone();
+        let directory = Arc::from(intent.working_directory());
+        let environment = environment.update(cx, |environment, cx| {
+            environment.directory_environment(directory, cx)
+        });
+        Ok(cx.spawn(async move |store, cx| {
+            let environment = crate::terminals::merge_native_task_environment(
+                environment
+                    .await
+                    .context("Native profiling host directory environment is unavailable")?,
+                &terminal_environment,
+                &overrides,
+            )?;
+            store.read_with(cx, |_, cx| {
+                terminal::complete_native_terminal_environment(
+                    &environment,
+                    store.entity_id().as_u64(),
+                    cx,
+                )
+            })?
+        }))
+    }
+
+    #[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+    fn revalidate_linux_cargo_build_environment(
+        &self,
+        build: &LinuxNativeCargoBuild,
+        cx: &mut Context<Self>,
+    ) -> Result<Task<Result<()>>> {
+        self.validate_native_build_intent(&build.intent, cx)?;
+        match &build.environment {
+            LinuxCargoBuildEnvironment::Desktop(recipe) => build
+                .intent
+                .project
+                .desktop_project()
+                .context("Native Build Project disappeared")?
+                .update(cx, |project, cx| {
+                    project.revalidate_native_task_environment(recipe, cx)
+                }),
+            LinuxCargoBuildEnvironment::Headless(expected) => {
+                let current = self.prepare_headless_profile_environment(&build.intent, cx)?;
+                let expected = expected.clone();
+                Ok(cx.spawn(async move |_, _| {
+                    ensure!(
+                        current.await? == expected,
+                        "Native profiling host environment changed"
+                    );
+                    Ok(())
+                }))
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+    pub(crate) fn finish_linux_native_cargo_build(
+        &mut self,
+        build: LinuxNativeCargoBuild,
+        observation: terminal::LinuxNativeTaskObservation<Vec<u8>>,
+        cx: &mut Context<Self>,
+    ) -> Result<Task<Result<LinuxNativeCargoWorkload>>> {
+        self.validate_native_build_intent(&build.intent, cx)?;
+        let filesystem = self
+            .worktree_store
+            .read(cx)
+            .fs()
+            .context("Native Build filesystem is unavailable")?
+            .clone();
+        let executor = cx.background_executor().clone();
+        Ok(cx.spawn(async move |store, cx| {
+            let terminal::LinuxNativeTaskOutcome::Completed(status, Some(report)) =
+                observation.finish().await?
+            else {
+                anyhow::bail!("Native Linux Cargo build did not yield an authenticated report");
+            };
+            ensure!(
+                status.success(),
+                "Native Linux Cargo build did not complete successfully"
+            );
+            store
+                .update(cx, |store, cx| {
+                    store.revalidate_linux_cargo_build_environment(&build, cx)
+                })??
+                .await?;
+            let workload = cx
+                .background_spawn(async move {
+                    let seal = async {
+                        revalidate_linux_native_cargo_build(filesystem.as_ref(), &build, true)
+                            .await?;
+                        let path = crate::cargo_workspace::resolve_native_cargo_executable(
+                            &report,
+                            &build.intent.selection,
+                            true,
+                        )?;
+                        let executable = seal_native_build_executable(
+                            filesystem.as_ref(),
+                            &build.intent.invocation_output_root,
+                            &path,
+                        )
+                        .await?;
+                        Ok::<_, anyhow::Error>(LinuxNativeCargoWorkload { build, executable })
+                    };
+                    match futures::future::select(
+                        seal.boxed(),
+                        executor.timer(CARGO_METADATA_TIMEOUT).boxed(),
+                    )
+                    .await
+                    {
+                        Either::Left((result, _)) => result,
+                        Either::Right(_) => {
+                            Err(anyhow!("Native Linux Cargo executable admission timed out"))
+                        }
+                    }
+                })
+                .await?;
+            store.update(cx, |store, cx| {
+                store.validate_native_build_intent(&workload.build.intent, cx)
+            })??;
+            Ok(workload)
+        }))
+    }
+
+    #[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+    pub(crate) fn renew_linux_native_cargo_workload(
+        &mut self,
+        workload: LinuxNativeCargoWorkload,
+        cx: &mut Context<Self>,
+    ) -> Result<Task<Result<LinuxNativeCargoWorkload>>> {
+        self.validate_native_build_intent(&workload.build.intent, cx)?;
+        let filesystem = self
+            .worktree_store
+            .read(cx)
+            .fs()
+            .context("Native Build filesystem is unavailable")?
+            .clone();
+        let executor = cx.background_executor().clone();
+        Ok(cx.spawn(async move |store, cx| {
+            store
+                .update(cx, |store, cx| {
+                    store.revalidate_linux_cargo_build_environment(&workload.build, cx)
+                })??
+                .await?;
+            let workload = cx
+                .background_spawn(async move {
+                    let check = async {
+                        revalidate_linux_native_cargo_build(
+                            filesystem.as_ref(),
+                            &workload.build,
+                            true,
+                        )
+                        .await?;
+                        let current = seal_native_build_executable(
+                            filesystem.as_ref(),
+                            &workload.executable.root,
+                            &workload.executable(),
+                        )
+                        .await?;
+                        ensure!(
+                            native_build_file_seals_equal(&workload.executable, &current),
+                            "The selected Cargo executable changed after its admitted build"
+                        );
+                        Ok(workload)
+                    };
+                    match futures::future::select(
+                        check.boxed(),
+                        executor.timer(CARGO_METADATA_TIMEOUT).boxed(),
+                    )
+                    .await
+                    {
+                        Either::Left((result, _)) => result,
+                        Either::Right(_) => Err(anyhow!(
+                            "Native Linux Cargo workload revalidation timed out"
+                        )),
+                    }
+                })
+                .await?;
+            store.update(cx, |store, cx| {
+                store.validate_native_build_intent(&workload.build.intent, cx)
+            })??;
+            Ok(workload)
+        }))
+    }
+
     #[cfg(target_os = "macos")]
     pub fn prepare_native_cargo_runtime_binding(
         &mut self,
@@ -6216,7 +8752,7 @@ impl CargoWorkspaceStore {
                         .compiler
                         .intent
                         .project
-                        .upgrade()
+                        .desktop_project()
                         .context("Native runtime Project disappeared")?,
                     admission.helper.clone(),
                 )
@@ -6277,7 +8813,7 @@ impl CargoWorkspaceStore {
             let mut intent = checked.await?;
             let project = intent
                 .project
-                .upgrade()
+                .desktop_project()
                 .context("Native Build Project disappeared")?;
             let prepared = project.update(cx, |project, cx| {
                 project.prepare_native_task_environment(&launch, cx)
@@ -6490,7 +9026,7 @@ impl CargoWorkspaceStore {
         );
         let project = intent
             .project
-            .upgrade()
+            .desktop_project()
             .context("Native Build Project disappeared")?;
         let report_check = project.update(cx, |project, cx| {
             project.revalidate_local_cargo_build_report(&report, cx)
@@ -6512,54 +9048,12 @@ impl CargoWorkspaceStore {
                     true,
                     intent.runtime_packages.as_ref(),
                 )?;
-                let path = decoded.executable;
-                validate_native_build_run_executable(&path, &intent.invocation_output_root)?;
-                ensure!(
-                    filesystem
-                        .canonicalize(&intent.invocation_output_root)
-                        .await?
-                        == intent.invocation_output_root,
-                    "Native Build run output has aliases"
-                );
-                let root_metadata = filesystem
-                    .metadata(&intent.invocation_output_root)
-                    .await?
-                    .context("Native Build run output disappeared")?;
-                ensure!(
-                    root_metadata.is_dir && !root_metadata.is_symlink && !root_metadata.is_fifo,
-                    "Native Build run output is not ordinary"
-                );
-                ensure!(
-                    filesystem.canonicalize(&path).await? == path,
-                    "Native Build executable has aliases"
-                );
-                let relative = path
-                    .strip_prefix(&intent.invocation_output_root)?
-                    .to_path_buf();
-                let metadata = filesystem
-                    .metadata(&path)
-                    .await?
-                    .context("Native Build executable disappeared")?;
-                ensure!(
-                    metadata.is_executable && metadata.len > 0,
-                    "Native Build selected output is not executable"
-                );
-                let fingerprint = fingerprint_native_probe_file(
+                let executable = seal_native_build_executable(
                     filesystem.as_ref(),
                     &intent.invocation_output_root,
-                    root_metadata.inode,
-                    &relative,
-                    metadata,
-                    256 * 1024 * 1024,
+                    &decoded.executable,
                 )
                 .await?;
-                let executable = NativeProbeFileSeal {
-                    root: intent.invocation_output_root.clone(),
-                    root_inode: root_metadata.inode,
-                    relative,
-                    metadata,
-                    fingerprint,
-                };
                 revalidate_native_build_filesystem(filesystem.as_ref(), &intent).await?;
                 Ok(NativeCargoWorkload {
                     intent,
@@ -6587,7 +9081,7 @@ impl CargoWorkspaceStore {
             let project = workload
                 .intent
                 .project
-                .upgrade()
+                .desktop_project()
                 .context("Native Build Project disappeared")?;
             let check = project.update(cx, |project, cx| {
                 project.revalidate_local_cargo_build_report(&workload.report, cx)
@@ -6616,7 +9110,7 @@ impl CargoWorkspaceStore {
         let project = workload
             .intent
             .project
-            .upgrade()
+            .desktop_project()
             .context("Native Build Project disappeared")?;
         let checked = project.update(cx, |project, cx| {
             project.revalidate_local_cargo_build_report(&workload.report, cx)
@@ -6698,7 +9192,7 @@ impl CargoWorkspaceStore {
             let project = workload
                 .intent
                 .project
-                .upgrade()
+                .desktop_project()
                 .context("Native Build Project disappeared")?;
             let checked = project.update(cx, |project, cx| {
                 project.revalidate_local_cargo_build_report(&workload.report, cx)
@@ -6731,7 +9225,7 @@ impl CargoWorkspaceStore {
             let project = workload
                 .intent
                 .project
-                .upgrade()
+                .desktop_project()
                 .context("Native capture Project disappeared")?;
             let logical_launch = task::SpawnInTerminal {
                 cwd: Some(workload.execution_directory()?.to_path_buf()),
@@ -7274,11 +9768,21 @@ impl CargoWorkspaceStore {
         manifest_path: ProjectPath,
         cx: &App,
     ) -> Result<CargoReviewedMetadataImport> {
+        self.prepare_reviewed_metadata_import_for_route(
+            manifest_path,
+            CargoReviewRoute::Desktop,
+            cx,
+        )
+    }
+
+    fn prepare_reviewed_metadata_import_for_route(
+        &self,
+        manifest_path: ProjectPath,
+        route: CargoReviewRoute,
+        cx: &App,
+    ) -> Result<CargoReviewedMetadataImport> {
         ensure!(
-            matches!(
-                &self.mode,
-                CargoWorkspaceStoreMode::Local { shared: None, .. }
-            ) && !self.disconnected,
+            self.permits_native_review_route(route),
             "Reviewed Cargo import requires a local owned host"
         );
         let trusted = TrustedWorktrees::try_get_global(cx).and_then(|owner| {
@@ -7345,6 +9849,7 @@ impl CargoWorkspaceStore {
             .context("Cargo root disappeared")?
             .inode;
         Ok(CargoReviewedMetadataImport {
+            route,
             revision: self.revision,
             input_fingerprint: self.current_input_fingerprint(cx),
             settings_revision: cx
@@ -7377,7 +9882,11 @@ impl CargoWorkspaceStore {
                 == cx.global::<settings::SettingsStore>().observed_revision(),
             "Reviewed Cargo settings authority changed"
         );
-        let current = self.prepare_reviewed_metadata_import(reviewed.manifest_path.clone(), cx)?;
+        let current = self.prepare_reviewed_metadata_import_for_route(
+            reviewed.manifest_path.clone(),
+            reviewed.route,
+            cx,
+        )?;
         ensure!(
             current.root == reviewed.root
                 && current.root_inode == reviewed.root_inode
@@ -7526,8 +10035,15 @@ impl CargoWorkspaceStore {
         if !proceed {
             return Err(anyhow!("Cargo workspace request was cancelled"));
         }
-        let refresh = this.update(&mut cx, |store, cx| {
-            store.refresh_scoped(Some(allowed_worktree_ids), cx)
+        let (refresh, relay_revision) = this.update(&mut cx, |store, cx| {
+            let refresh = store.refresh_scoped(Some(allowed_worktree_ids), cx);
+            let relay_revision = match store.mode {
+                CargoWorkspaceStoreMode::Remote {
+                    shared: Some(_), ..
+                } => Some(store.revision),
+                _ => None,
+            };
+            (refresh, relay_revision)
         });
         let snapshot = Abortable::new(refresh, abort_registration)
             .await
@@ -7539,7 +10055,7 @@ impl CargoWorkspaceStore {
         if was_cancelled {
             return Err(anyhow!("Cargo workspace request was cancelled"));
         }
-        let snapshot = snapshot?.map_err(|error| {
+        let mut snapshot = snapshot?.map_err(|error| {
             if error
                 .downcast_ref::<CargoWorkspaceRemoteError>()
                 .is_some_and(|error| error.kind == CargoWorkspaceRemoteErrorKind::UnsupportedHost)
@@ -7552,6 +10068,10 @@ impl CargoWorkspaceStore {
                 error
             }
         })?;
+        if let Some(relay_revision) = relay_revision {
+            // A replacement upstream can restart its revision while the shared project stays live.
+            snapshot.revision = relay_revision;
+        }
         Ok(snapshot_to_proto(snapshot, request_id))
     }
 
@@ -7993,6 +10513,7 @@ async fn collect_snapshot(
     candidates: Vec<Candidate>,
     runner: Arc<dyn CargoMetadataRunner>,
     configuration_probe: Arc<dyn CargoConfigurationProbe>,
+    observation: Option<&CargoConfigurationObservation>,
 ) -> Result<CargoMetadataCollection> {
     let mut loaded_candidates = Vec::with_capacity(candidates.len());
     let mut manifest_contents = std::collections::BTreeMap::new();
@@ -8075,7 +10596,10 @@ async fn collect_snapshot(
             manifest_path: absolute_path.clone(),
             environment: environment.clone(),
         };
-        match runner.run(request).await {
+        match runner
+            .run_observing_configuration(request, observation)
+            .await
+        {
             Ok(output) => match parse_metadata(&output) {
                 Ok(metadata) => {
                     for package in &metadata.packages {
@@ -9257,6 +11781,7 @@ mod tests {
             let environment = PassiveRustEnvironment {
                 overrides: HashMap::from_iter([(marker.clone(), value.clone())]),
                 inherit_process,
+                ..PassiveRustEnvironment::default()
             };
             let output = cx
                 .background_spawn({
@@ -9359,6 +11884,7 @@ mod tests {
                 OsString::from("/usr/bin:/bin"),
             )]),
             inherit_process: false,
+            ..PassiveRustEnvironment::default()
         };
         let mut configuration = CargoHostExecutionConfiguration::default();
         validate_native_precompiler_loader_environment(&environment, &configuration)
@@ -9677,16 +12203,21 @@ mod tests {
                     native_probe_directory_children(filesystem.as_ref(), &root, &mut remaining)
                         .await
                         .expect("controlled directory membership");
-                let actual = Box::pin(fingerprint_native_probe_file(
+                let fingerprint = fingerprint_native_probe_file(
                     filesystem.as_ref(),
                     &root,
                     root_inode,
                     &relative,
                     before,
                     bytes.len() as u64,
-                ))
-                .await
-                .expect("actual no-follow bounded native reader");
+                );
+                assert!(
+                    std::mem::size_of_val(&fingerprint) < 16 * 1024,
+                    "nested native validation must not carry the file read buffer in its future"
+                );
+                let actual = fingerprint
+                    .await
+                    .expect("actual no-follow bounded native reader");
                 let legacy: [u8; 32] = Sha256::digest(&bytes).into();
                 assert_eq!(actual, legacy);
                 if let Some(known) = known {
@@ -10166,8 +12697,8 @@ mod tests {
     #[test]
     fn native_runtime_complete_environment_does_not_use_process_fallback() {
         let complete = PassiveRustEnvironment {
-            overrides: HashMap::default(),
             inherit_process: false,
+            ..PassiveRustEnvironment::default()
         };
         assert_eq!(complete.value("PATH"), None);
         assert_eq!(complete.path_for_executable_lookup(), Some(OsString::new()));
@@ -10200,15 +12731,13 @@ mod tests {
                 ),
             ]),
             inherit_process: false,
+            ..PassiveRustEnvironment::default()
         };
         let cwd = Path::new("/native/runtime/workspace/nested");
-        let (configuration, seals) = passive_cargo_configuration_with_native_review(
-            cwd,
-            &environment,
-            Some(filesystem.clone()),
-        )
-        .await
-        .expect("actual selected configuration");
+        let (configuration, seals) =
+            load_passive_cargo_configuration(cwd, &environment, Some(filesystem.clone()), None)
+                .await
+                .expect("actual selected configuration");
         assert_eq!(
             configuration
                 .environment
@@ -10235,13 +12764,10 @@ mod tests {
                 .is_err(),
             "used raw include changes must retire the receipt even with equal merged values"
         );
-        let (_, fresh) = passive_cargo_configuration_with_native_review(
-            cwd,
-            &environment,
-            Some(filesystem.clone()),
-        )
-        .await
-        .expect("fresh review after include change");
+        let (_, fresh) =
+            load_passive_cargo_configuration(cwd, &environment, Some(filesystem.clone()), None)
+                .await
+                .expect("fresh review after include change");
         filesystem
             .insert_file(
                 "/native/runtime/home/.cargo/config.toml",
@@ -10254,13 +12780,10 @@ mod tests {
                 .is_err(),
             "new initially absent configuration must retire the receipt"
         );
-        let (_, current) = passive_cargo_configuration_with_native_review(
-            cwd,
-            &environment,
-            Some(filesystem.clone()),
-        )
-        .await
-        .expect("fresh review after configuration appeared");
+        let (_, current) =
+            load_passive_cargo_configuration(cwd, &environment, Some(filesystem.clone()), None)
+                .await
+                .expect("fresh review after configuration appeared");
         revalidate_native_cargo_configuration(filesystem.as_ref(), &current)
             .await
             .expect("fresh configuration recovery");
@@ -12090,8 +14613,9 @@ printf 'metadata\n'
                 (OsString::from("UNRELATED"), OsString::from("untouched")),
             ]),
             inherit_process: false,
+            ..PassiveRustEnvironment::default()
         };
-        let pinned = environment.pin_present_cargo_parent();
+        let pinned = environment.pin_cargo_parent();
         assert!(
             pinned.inherit_process,
             "parent pinning must not clear unrelated inherited values"
@@ -12107,6 +14631,10 @@ printf 'metadata\n'
         );
         assert!(!pinned.overrides.contains_key(OsStr::new("RUSTC")));
         assert!(!pinned.overrides.contains_key(OsStr::new("UNRELATED")));
+        assert!(pinned.absent.contains("RUSTC"));
+        assert!(!pinned.absent.contains("UNRELATED"));
+        assert_eq!(pinned.value("PATH"), None);
+        assert_eq!(pinned.path_for_executable_lookup(), Some(OsString::new()));
         assert!(environment.value("RUSTC").is_none());
         assert!(environment.value("UNRELATED") == Some(OsString::from("untouched")));
         environment.insert("HOME", "later value".into());
@@ -12117,7 +14645,7 @@ printf 'metadata\n'
         let inherited_path =
             std::env::var_os("PATH").expect("qualification provides inherited PATH");
         let mut inherited = PassiveRustEnvironment::default();
-        let pinned = inherited.pin_present_cargo_parent();
+        let pinned = inherited.pin_cargo_parent();
         assert!(
             pinned.overrides.get(OsStr::new("PATH")) == Some(&inherited_path),
             "inherited Some must become an explicit parent override"
@@ -12130,8 +14658,9 @@ printf 'metadata\n'
             let mut environment = PassiveRustEnvironment {
                 overrides: HashMap::from_iter([(OsString::from("HOME"), value.clone())]),
                 inherit_process: false,
+                ..PassiveRustEnvironment::default()
             };
-            let pinned = environment.pin_present_cargo_parent();
+            let pinned = environment.pin_cargo_parent();
             assert!(pinned.overrides.get(OsStr::new("HOME")) == Some(&value));
             assert!(environment.value("HOME") == Some(value));
         }
@@ -12143,14 +14672,63 @@ printf 'metadata\n'
                     OsString::from("fixture mixed-case home"),
                 )]),
                 inherit_process: false,
+                ..PassiveRustEnvironment::default()
             };
-            let pinned = environment.pin_present_cargo_parent();
+            let pinned = environment.pin_cargo_parent();
             assert!(
                 pinned.overrides.get(OsStr::new("HOME"))
                     == Some(&OsString::from("fixture mixed-case home"))
             );
             assert!(!environment.overrides.contains_key(OsStr::new("Home")));
         }
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn cargo_workspace_passive_parent_omits_environment_added_after_admission(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let home = "admitted-home";
+        let mut environment = PassiveRustEnvironment {
+            overrides: HashMap::from_iter([("HOME".into(), home.into())]),
+            inherit_process: false,
+            ..PassiveRustEnvironment::default()
+        };
+        let pinned = environment.pin_cargo_parent();
+        let mut task = cx.background_executor.spawn(async move {
+            let observe = async |environment: PassiveRustEnvironment| {
+                let mut command = util::command::new_command("/usr/bin/env");
+                // Model the inherited command environment changing without mutating the test process.
+                command
+                    .env_clear()
+                    .env("RUSTC", "late-compiler")
+                    .env("RUSTUP_HOME", "late-rustup-home")
+                    .env("RUSTUP_TOOLCHAIN", "late-toolchain")
+                    .env("CARGO_HOME", "late-cargo-home")
+                    .env("UNRELATED", "retained");
+                environment.apply_to_command(&mut command);
+                let output = command.output().await?;
+                ensure!(output.status.success(), "environment probe failed");
+                Ok::<_, anyhow::Error>(String::from_utf8(output.stdout)?)
+            };
+            let parent = observe(pinned).await?;
+            environment.insert("RUSTC", "admitted-configured-compiler".into());
+            let child = observe(environment).await?;
+            Ok::<_, anyhow::Error>((parent, child))
+        });
+        let (parent, child) = poll_cargo_process(cx, || (&mut task).now_or_never())
+            .expect("bounded command environment probes");
+        assert!(parent.lines().any(|line| line == "HOME=admitted-home"));
+        assert!(parent.lines().any(|line| line == "UNRELATED=retained"));
+        for key in ["RUSTC=", "RUSTUP_HOME=", "RUSTUP_TOOLCHAIN=", "CARGO_HOME="] {
+            assert!(!parent.lines().any(|line| line.starts_with(key)), "{key}");
+        }
+        assert!(
+            child
+                .lines()
+                .any(|line| line == "RUSTC=admitted-configured-compiler")
+        );
     }
 
     #[cfg(unix)]
@@ -13255,6 +15833,210 @@ printf 'metadata\n'
         }
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[gpui::test]
+    async fn cargo_workspace_refresh_observes_included_host_configuration(cx: &mut TestAppContext) {
+        use crate::trusted_worktrees::{DbTrustedPaths, PathTrust};
+        use std::os::unix::fs::symlink;
+
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            crate::trusted_worktrees::init(DbTrustedPaths::default(), cx);
+        });
+        let fixture = tempfile::tempdir().expect("isolated configuration fixture");
+        let root = std::fs::canonicalize(fixture.path()).expect("canonical fixture");
+        let workspace = root.join("worktree");
+        let included = root.join("included.toml");
+        let target_directory = root.join("configuration-targets");
+        std::fs::create_dir(&target_directory).expect("configuration target directory");
+        let optional_target = target_directory.join("optional-target.toml");
+        symlink("optional-link.toml", root.join("optional.toml"))
+            .expect("relative optional configuration link");
+        symlink(&optional_target, root.join("optional-link.toml"))
+            .expect("absolute optional configuration link");
+        std::fs::create_dir_all(workspace.join(".cargo")).expect("configuration directory");
+        std::fs::create_dir_all(workspace.join("src")).expect("source directory");
+        std::fs::write(
+            workspace.join("Cargo.toml"),
+            "[package]\nname = 'config_watch_fixture'\nversion = '0.1.0'\nedition = '2024'\n",
+        )
+        .expect("dependency-free manifest");
+        let lockfile = concat!(
+            "# This file is automatically @generated by Cargo.\n",
+            "# It is not intended for manual editing.\n",
+            "version = 4\n\n[[package]]\n",
+            "name = \"config_watch_fixture\"\nversion = \"0.1.0\"\n",
+        );
+        let lockfile_path = workspace.join("Cargo.lock");
+        std::fs::write(&lockfile_path, lockfile).expect("current dependency-free lockfile");
+        std::fs::write(workspace.join("src/lib.rs"), "pub fn fixture() {}\n")
+            .expect("fixture source");
+        std::fs::write(
+            workspace.join(".cargo/config.toml"),
+            "include = ['../../included.toml', { path = '../../optional.toml', optional = true }]\n",
+        )
+        .expect("include host configuration outside the worktree");
+        std::fs::write(&included, "[net]\noffline = true\n")
+            .expect("initial included configuration");
+
+        let filesystem = Arc::new(fs::RealFs::new(None, cx.background_executor.clone()));
+        let project =
+            crate::Project::test_with_worktree_trust(filesystem, std::iter::empty::<&Path>(), cx)
+                .await;
+        let (worktree, _) = project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree(&workspace, true, cx)
+            })
+            .await
+            .expect("local worktree");
+        worktree
+            .read_with(cx, |tree, _| {
+                tree.as_local().expect("local worktree").scan_complete()
+            })
+            .await;
+        let worktree_id = worktree.read_with(cx, |tree, _| tree.id());
+        let (store, worktree_store) = project.read_with(cx, |project, _| {
+            (
+                project.cargo_workspace_store().clone(),
+                project.worktree_store(),
+            )
+        });
+        let trust = cx.update(|cx| TrustedWorktrees::try_get_global(cx).expect("trust owner"));
+        trust.update(cx, |trust, cx| {
+            trust.trust(
+                &worktree_store,
+                [PathTrust::Worktree(worktree_id)].into_iter().collect(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        let first = store
+            .update(cx, |store, cx| store.refresh(cx))
+            .await
+            .expect("first refresh");
+        assert_eq!(first.workspaces.len(), 1, "{first:?}");
+        assert!(store.read_with(cx, |store, cx| {
+            store
+                .cached_snapshot(cx)
+                .is_some_and(|(_, current)| current)
+        }));
+        let unrelated_worktree_store = cx.new(|cx| {
+            WorktreeStore::local(
+                false,
+                fs::FakeFs::new(cx.background_executor().clone()),
+                crate::worktree_store::WorktreeIdCounter::get(cx),
+            )
+        });
+        trust.update(cx, |trust, cx| {
+            trust.trust(
+                &unrelated_worktree_store,
+                [PathTrust::AbsPath(root.join("unrelated"))]
+                    .into_iter()
+                    .collect(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert!(
+            store.read_with(cx, |store, cx| {
+                store
+                    .cached_snapshot(cx)
+                    .is_some_and(|(_, current)| current)
+            }),
+            "trusting another project must keep the current Cargo snapshot"
+        );
+
+        let replacement = root.join("replacement.toml");
+        let previous_modified = std::fs::metadata(&included)
+            .and_then(|metadata| metadata.modified())
+            .expect("included configuration timestamp");
+        std::fs::write(&replacement, "[net]\noffline =true\n\n")
+            .expect("write equally sized replacement configuration");
+        std::fs::File::options()
+            .write(true)
+            .open(&replacement)
+            .and_then(|file| file.set_modified(previous_modified))
+            .expect("keep the previous modification time during replacement");
+        let optional_replacement = root.join("optional-replacement.toml");
+        std::fs::write(&optional_replacement, "[net]\nretry = 1\n")
+            .expect("write optional include contents");
+        let mut current_revision = first.revision;
+        for (pending_file, input) in [
+            (optional_replacement, &optional_target),
+            (replacement, &included),
+        ] {
+            let (sender, receiver) = futures::channel::oneshot::channel();
+            let mut sender = Some(sender);
+            let subscription = cx.update(|cx| {
+                cx.subscribe(&store, move |_, _, _| {
+                    if let Some(sender) = sender.take()
+                        && sender.send(()).is_err()
+                    {
+                        log::error!("Cargo configuration invalidation receiver closed");
+                    }
+                })
+            });
+            std::fs::rename(pending_file, input).expect("publish included configuration");
+            let deadline = cx.background_executor.timer(Duration::from_secs(5));
+            match futures::future::select(receiver, deadline).await {
+                Either::Left((result, _)) => result.expect("include change publishes invalidation"),
+                Either::Right(_) => panic!("changing {input:?} did not invalidate the cache"),
+            }
+            assert!(store.read_with(cx, |store, cx| {
+                store
+                    .cached_snapshot(cx)
+                    .is_some_and(|(snapshot, current)| {
+                        !current && snapshot.workspaces == first.workspaces
+                    })
+            }));
+            drop(subscription);
+            let recovered = loop {
+                let refreshed = store
+                    .update(cx, |store, cx| store.refresh(cx))
+                    .await
+                    .expect("refresh after include changed");
+                let (current, revision) = store.read_with(cx, |store, cx| {
+                    (
+                        store
+                            .cached_snapshot(cx)
+                            .is_some_and(|(_, current)| current),
+                        store.revision,
+                    )
+                });
+                if current {
+                    break refreshed;
+                }
+                assert!(
+                    revision > refreshed.revision && revision - current_revision <= 5,
+                    "refresh of {input:?} kept getting invalidated at revision {revision}"
+                );
+            };
+            assert!(recovered.revision > current_revision);
+            assert_eq!(recovered.workspaces.len(), 1, "{recovered:?}");
+            current_revision = recovered.revision;
+        }
+        assert_eq!(
+            std::fs::read_to_string(lockfile_path).expect("lockfile after all refreshes"),
+            lockfile
+        );
+        trust.update(cx, |trust, cx| {
+            trust.restrict(
+                worktree_store.downgrade(),
+                [PathTrust::Worktree(worktree_id)].into_iter().collect(),
+                cx,
+            );
+        });
+        assert!(store.read_with(cx, |store, cx| {
+            store.configuration_watch.is_none()
+                && store
+                    .cached_snapshot(cx)
+                    .is_some_and(|(_, current)| !current)
+        }));
+    }
+
     #[gpui::test]
     async fn cargo_workspace_fake_runner_uses_candidate_environment(_cx: &mut TestAppContext) {
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -13286,6 +16068,7 @@ printf 'metadata\n'
             vec![candidate],
             runner,
             successful_configuration_probe(),
+            None,
         )
         .await
         .expect("fake metadata should convert")
@@ -13323,6 +16106,7 @@ printf 'metadata\n'
                 requests: requests.clone(),
             }),
             successful_configuration_probe(),
+            None,
         )
         .await
         .expect("partial fixture collection should succeed")
@@ -13352,6 +16136,7 @@ printf 'metadata\n'
                 requests: requests.clone(),
             }),
             successful_configuration_probe_with_requests(probe_requests.clone()),
+            None,
         )
         .await
         .expect("restricted collection should return a scoped failure")
@@ -13413,6 +16198,7 @@ printf 'metadata\n'
                 requests: Arc::new(Mutex::new(Vec::new())),
             }),
             successful_configuration_probe_with_requests(probe_requests.clone()),
+            None,
         )
         .await
         .expect("configuration fixture should collect")
@@ -13466,6 +16252,7 @@ printf 'metadata\n'
                 output: Err("failed to start rustc: not found".to_string()),
                 requests: Arc::new(Mutex::new(Vec::new())),
             }),
+            None,
         )
         .await
         .expect("configuration failures should not discard metadata")
@@ -13572,6 +16359,54 @@ printf 'metadata\n'
     }
 
     #[gpui::test]
+    async fn cargo_workspace_remote_invalidation_ignores_foreign_and_obsolete_revisions(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+        });
+        let filesystem = fs::FakeFs::new(cx.executor());
+        let project = crate::Project::test(filesystem, std::iter::empty::<&Path>(), cx).await;
+        let worktrees = project.read_with(cx, |project, _| project.worktree_store());
+        let client = cx.update(|cx| {
+            client::Client::new(
+                Arc::new(clock::FakeSystemClock::new()),
+                http_client::FakeHttpClient::with_404_response(),
+                cx,
+            )
+        });
+        let store = cx.new(|cx| CargoWorkspaceStore::remote(1, worktrees, client.into(), cx));
+        store.update(cx, |store, cx| {
+            let message = |project_id, revision| proto::CargoWorkspaceInvalidated {
+                project_id,
+                revision,
+            };
+            store.remote_configuration_invalidated(message(1, 10), cx);
+            assert_eq!(store.revision, 0, "an unopened panel remains dormant");
+
+            store.active_remote_request_id = Some(1);
+            for obsolete in [message(2, 11), message(1, 9), message(1, 10)] {
+                store.remote_configuration_invalidated(obsolete, cx);
+                assert_eq!(store.revision, 0);
+            }
+            store.remote_configuration_invalidated(message(1, 11), cx);
+            assert_eq!(store.revision, 1, "a newer event invalidates the request");
+
+            store.disconnected_from_host(cx);
+            store.remote_configuration_invalidated(message(1, 19), cx);
+            assert_eq!(store.remote_revision, None);
+            store.reconnected_to_host(cx);
+            store.remote_configuration_invalidated(message(1, 2), cx);
+            assert_eq!(
+                store.remote_revision,
+                Some(2),
+                "the new host can start at a lower revision"
+            );
+        });
+    }
+
+    #[gpui::test]
     async fn cargo_workspace_remote_snapshot_round_trip_preserves_the_host_model(
         _cx: &mut TestAppContext,
     ) {
@@ -13583,6 +16418,7 @@ printf 'metadata\n'
                 requests: Arc::new(Mutex::new(Vec::new())),
             }),
             successful_configuration_probe(),
+            None,
         )
         .await
         .expect("host fixture collection should succeed")
@@ -15395,6 +18231,7 @@ printf 'metadata\n'
                 requests: Arc::new(Mutex::new(Vec::new())),
             }),
             successful_configuration_probe(),
+            None,
         )
         .await
         .expect("Existing Cargo owner")

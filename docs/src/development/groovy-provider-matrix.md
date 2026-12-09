@@ -5,11 +5,495 @@ name; Groovy language support is a separate release decision. An upstream
 manifest or download link establishes an available integration, not a passed
 Groovy workflow or permission to redistribute its binary.
 
+## Approved macOS ARM64 Kotlin LSP pin — 2026-11-25
+
+The approved qualification build is **`271.2085.0`**. The publisher's SHA-256
+for `kotlin-server-271.2085.0-aarch64.sit` is
+`2d22388f58be6f4dfa7a8f18c1e231871164dcacc16e407559029d7232816b4a`.
+The qualification probe's `--approved-archive` mode checks that digest before
+extraction and verifies the initialized server reports `ILS-271.2085.0`.
+[Official release](https://github.com/Kotlin/kotlin-lsp/releases/tag/kotlin-lsp/v271.2085.0) ·
+[Publisher checksum](https://download.jetbrains.com/language-server/kotlin-server/271.2085.0/kotlin-server-271.2085.0-aarch64.sit.sha256)
+
+The matched archive passed standalone Maven and Gradle restart, completion,
+Kotlin-to-Kotlin definition, diagnostic recovery, workspace export, cached
+imports with external networking denied and the framed Remote Server trust
+fixture. The measured provider and worker peak was 4.74 GiB. The full editor
+and owned-worker budget on the 32 GiB reference host, immutable
+extension-managed acquisition, terms, native workflows and platform
+qualification remain open. `jvm` stays planned.
+
+The standalone Kotlin server returned no Java-to-Kotlin definition locations
+for Maven or Gradle. In a separate Gradle run, JDTLS `1.61.0` resolved the Java
+reference to `Greeting.kt` and preserved the compiled Kotlin class.
+
+### Standalone Kotlin LSP distribution notices
+
+The cached macOS and Linux ARM64 `271.2085.0` archives independently matched
+their publisher SHA-256 sidecars. Both identify `ILS` build `271.2085.0` as
+`2027.1 EAP` and include JetBrains Runtime `25.0.4.1+1-661.7-nomod`. All eight
+files in `license/` match byte for byte, including the indexes of 168
+platform libraries and 99 file-watcher dependencies. The archives also
+include separate runtime legal files. After normalizing the runtime path,
+267 runtime notice files and symlinks match. macOS adds zlib and FreeType
+notices at that path, and Linux adds a GCC notice. A bounded scan checked 649
+JARs per archive and found eight embedded legal files and 59 manifests with
+license fields in each archive.
+[macOS ARM64 checksum](https://download.jetbrains.com/language-server/kotlin-server/271.2085.0/kotlin-server-271.2085.0-aarch64.sit.sha256) ·
+[Linux ARM64 checksum](https://download.jetbrains.com/language-server/kotlin-server/271.2085.0/kotlin-server-271.2085.0-aarch64.tar.gz.sha256)
+
+JetBrains' Homebrew formula labels this exact macOS standalone version
+Apache-2.0 and specifies the approved ARM64 digest. JetBrains also documents
+free direct use without a subscription. The release-tag source carries an
+Apache-2.0 license, and its README describes proprietary Air and Fleet
+components in the server. The archive inventories found component notices
+and no top-level agreement for the entire standalone distribution. Governing
+terms for the proprietary payload and redistribution clearance for the full
+archives remain open. The Groovy release plan calls for extension-managed
+downloads from the publisher.
+[Publisher formula](https://github.com/JetBrains/homebrew-utils/blob/621261c6748318c75eb57e8bab85f261615d4825/Formula/kotlin-lsp.rb) ·
+[Publisher licensing explanation](https://blog.jetbrains.com/idea/2026/08/intellij-idea-goes-lsp/#licensing) ·
+[Release-tag README](https://github.com/Kotlin/kotlin-lsp/blob/ce29f8446ba2d60ba914d23dd8ddf2f1b410dc6e/README.md) ·
+[Release-tag source license](https://github.com/Kotlin/kotlin-lsp/blob/ce29f8446ba2d60ba914d23dd8ddf2f1b410dc6e/LICENSE.txt)
+
+### Mounted Maven Java-to-Kotlin navigation
+
+The cached Maven build succeeds because it runs the default reactor. JDTLS
+`1.61.0` scans POMs on disk, including the inactive `parity-cycle` fixture
+projects. m2e logs a dependency cycle between `cycle-left` and `cycle-right`
+and aborts the import before `java.project.getAll` can return either default
+module. The standalone probe now copies only the default reactor.
+
+JDTLS then imports `application` and `library`, reports the compile-scoped
+project dependency and lists the library's Kotlin source root. Standalone
+Java definition still returns an empty result with `Greeting.class` present.
+When that happens in Groovy, the editor uses the current Maven project data from
+both providers to ask Kotlin LSP for the exact type and accepts a unique source
+location in the referenced module.
+
+On macOS ARM64, the mounted Tasks UI test
+`test_explorer::jvm_workflow::cached_maven_go_to_definition_opens_kotlin_source`
+passed with JDTLS `1.61.0`, Kotlin LSP `271.2085.0` and external networking
+denied. The normal editor action on the Java `Greeting` reference opened
+`library/src/main/kotlin/evidence/Greeting.kt`. To replay the opt-in test with
+`tasks_ui/jvm-workflow-test-support`, set `GROOVY_MAVEN_NAVIGATION_FIXTURE` to a
+fresh, offline-built copy of `crates/project/test_data/groovy_jvm_maven`
+omitting the `cycle-*` and `parity-*` directories. Supply the pinned Groovy
+JDTLS companion via `GROOVY_MAVEN_MODEL_JAR` so the test can verify which
+imported modules Maven owns. Set `GROOVY_JDTLS_LAUNCHER`,
+`GROOVY_LSP_JAVA_HOME`, `GROOVY_KOTLIN_LSP`, and `GROOVY_KOTLIN_JAVA_HOME`
+to the cached launchers and their Java homes. Both providers need access
+to the populated Maven repository and cached Maven wrapper distribution.
+
+The Maven diagnostic follow-up traced `Greeting.class` in both
+`library/target/classes` and the library JAR. The baseline JDTLS import and
+Maven classpath refresh removed the loose class while the JAR stayed intact.
+An offline Maven build restored the file, but JDTLS still reported the type
+unresolved through its Maven project reference. The fixture now preserves
+Maven's output during the Eclipse Java build and explicitly includes the
+library's binary folder on the application classpath.
+
+The standalone JDTLS diagnostic probe accepted `Greeting`, rejected
+`Greetinng` and cleared the error after undo. In the native editor JDTLS
+also returned a `jdt:` binary location for the valid reference. Groovy's
+existing Kotlin source lookup now handles that response when the binary
+location cannot open. The guarded macOS ARM64 candidate passed the same
+diagnostic checks and F12 opened `Greeting.kt` before and after restart.
+Both modules reimported after watched POM changes. The Maven view's
+Refresh Dependencies action restored the current navigation metadata, and the
+editor checks then passed again.
+
+The reimport follow-up reproduced a watched Maven POM update that ended
+with JDTLS `ProjectStatus: OK` and no classpath-change notification. Groovy
+now uses that status to requery stale Java project metadata. The pinned
+mounted regression waits for both providers' new snapshot generations and
+then opens `Greeting.kt` through F12's editor action without a panel refresh.
+An independent replay of the guarded Maven reload command failed with only
+Maven's offline settings file configured and succeeded with
+`java.import.maven.offline.enabled` set in JDTLS.
+
+A fresh native macOS ARM64 build repeated the check after editor restart and
+watched Maven reimport with an isolated offline Maven wrapper cache. F12
+opened `Greeting.kt` at the declaration without a panel refresh after either
+event. JDTLS reported zero problems on `Greeting`, reported the saved typo
+`Greetinng` as an unresolved type, and cleared the error after undo and save.
+
+The connected Remote Server regression uses the same cached Maven reactor
+and both pinned processes on the host side of a framed connection. A Java
+definition request from the client returns the library's `Greeting.kt` as a
+remote worktree buffer. The client sees both server statuses and owns
+neither process. This run denied external networking on macOS ARM64.
+Separate-host SSH, WSL and container journeys remain open.
+
+The Maven `3.9.16` and Gradle `8.13` fixture wrappers also ran in separate
+Linux ARM64 containers using checksum-verified Temurin `17.0.21+9`, isolated
+populated caches, and Docker's `none` network mode. Both compiled the Kotlin
+library and ran `evidence.GreetingTest.messageIsAvailable` with one passing
+JUnit XML result. Gradle also generated and compiled the fixture's Java
+source.
+
+The native macOS ARM64 client also connected to each Linux ARM64 Dev
+Container using a guarded development Remote Server. After trusting each
+container workspace, the built-in **Build Maven project** and **Build Gradle
+project** Tasks completed successfully in the shared terminal. Their fresh
+JUnit reports matched the container working directory or hostname. The
+Gradle and Kotlin compiler processes ran inside the container with no matching
+Java process on the macOS client. Both containers used cached inputs and
+Docker's `none` network mode.
+
+Separate Linux ARM64 provider probes verified JetBrains' standalone Kotlin
+LSP `271.2085.0` archive against the publisher checksum. The server imported
+the cached Maven and Gradle fixtures on two launches each and passed Kotlin
+completion, definition, diagnostic recovery and workspace export. The
+standalone JDTLS `1.61.0` Maven probe passed Java completion, quick fix and
+mixed-language diagnostics using Temurin `25.0.5.1+2`. Both probes used
+containers with external networking disabled.
+
+The Linux ARM64 Kotlin probe also passed two launches of each fixture with
+500 generated Kotlin sources. Each launch indexed the last generated source,
+passed completion, definition, diagnostic recovery and workspace export, and
+exited with code 0 after `shutdown`, `exit` and stdin EOF. Groovy closes the
+server's input after flushing `exit` and gives an acknowledging process a
+bounded interval to finish cleanup. After acknowledgment, stdout can close
+cleanly between messages. A truncated frame or an early close still reports
+an error. These standalone runs leave the native 32 GiB reference editor
+and worker memory measurement open.
+
+The checksum-matched alternate Kotlin language server `1.3.13` also passed
+two launches each of the 500-source Maven and Gradle fixtures in fresh
+Linux ARM64 containers with external networking disabled. Each launch
+indexed the last generated source, completed `message()`, resolved
+`Greeting.kt`, reported the deliberate Kotlin error, cleared it on
+restoration, and exited with code 0. Maven used the aligned cache and
+`mvn` from Maven 3.9.16 on PATH. The Gradle 8.13 restart recorded 12
+offline wrapper invocations. The largest sampled server process-tree RSS
+was 4.12 GiB across the four launches. The sample omitted the editor and
+detached Gradle workers. The full editor-and-worker memory gate remains open.
+
+The connected Maven and Gradle fallback opt-ins passed with Kotlin extension
+`0.3.5` and the verified `1.3.13` cache on Linux ARM64 Docker hosts with
+external networking disabled. The disposable worktree selected
+`kotlin-language-server` and set a 4 GiB heap with Serial GC through its
+binary environment. The host started the server from its extension cache
+without a binary path override. It waited for project trust, then resolved
+the remote `Greeting.kt`, offered `message()` completion, and reported and
+cleared a deliberate Kotlin error. Both fixtures repeated the checks after a
+named restart. Each restart produced a new client-visible server ID and
+host JVM. The preferred provider stayed disabled.
+
+For these opt-ins, set `GROOVY_MAVEN_FALLBACK_CONTAINER` or
+`GROOVY_GRADLE_FALLBACK_CONTAINER` to the full ID of a fresh offline host
+with the corresponding cached fixture at `/workspaces/maven` or
+`/workspaces/gradle`. Select the alternate provider on the host and provide
+the verified extension cache. To exercise an explicitly installed server,
+set its binary path on the project host. Disable the Java language server
+for this Kotlin-only check. Add
+`library/src/main/kotlin/evidence/UseGreeting.kt` with `package evidence`,
+a blank line and `fun useGreeting(): String = Greeting().message()`.
+Native desktop and separate physical-host qualification remain open.
+
+The opt-in `docker_maven_java_definition_opens_host_kotlin_source` test used
+Groovy's Docker transport from a GPUI test client to a Linux ARM64 development
+Remote Server. The host rejected provider startup before worktree trust, then
+started the cached Java `6.8.30` and Kotlin `0.3.5` extensions with the pinned
+providers. Stock JDTLS found `Greeting.class` and returned a `jdt:` location.
+It supplied no Maven ownership for the modules, so the Kotlin source lookup
+could not run. With the existing Groovy development model companion `0.50.0`,
+JDTLS identified both Maven modules and Kotlin LSP resolved `evidence.Greeting`.
+The client received `library/src/main/kotlin/evidence/Greeting.kt` as a remote
+worktree buffer and ran neither provider process.
+
+To replay, set `GROOVY_MAVEN_NAVIGATION_CONTAINER` to the full ID of a fresh,
+network-disabled Linux ARM64 container with the offline-built default fixture
+at `/workspaces/maven`. Seed both extensions and their pinned server binaries
+on the host. Use a development Remote Server with `jvm-tools` and set
+`ZED_BUILD_REMOTE_SERVER=never` to use the prepared executable. Configure
+`lsp.jdtls.initialization_options.bundles` with the host path to the existing
+development companion, SHA-256
+`6c0f070ca799ce6e89d859cb317044b354f3cae1b0e3509d9be64a335ccd990e`.
+
+Set Maven import and offline mode under the project host's `lsp.jdtls.settings`.
+Groovy sends these preferences and the configured Maven user and global
+settings paths in JDTLS initialization, before the first Maven import.
+Explicit values in `lsp.jdtls.initialization_options.settings` take precedence
+during initialization.
+
+On a trusted direct Maven connection, **Reload Maven projects** runs the
+host's effective reactor selection offline and waits for current Java project
+data. The mounted Docker Tasks fixture activates the control with Enter,
+observes one provider reimport and a newer project generation, and then runs
+the ordered Maven Help goals. Stale session and incompatible request versions
+are refused before reimport.
+
+The opt-in `docker_maven_ordered_operations_report_failure_and_recover`
+uses the offline Effective POM fixture prepared with
+`--ordered-cancellation`. It runs the Maven `test` phase before
+`maven-help-plugin:3.5.2:effective-pom` through the connected Task terminal.
+A failed Surefire test must show its cause and exit code and leave the
+Effective POM absent. Retrying the same queue after correcting the fixture
+must write a fresh passing Surefire report before generating the model.
+
+The opt-in `docker_gradle_java_definition_opens_host_kotlin_source` test
+uses the same Docker transport with the offline Gradle 8.13 reactor. Both
+providers identify the current application and library as Gradle modules.
+JDTLS reports the application's dependency on the library, and the client
+receives the library's `Greeting.kt` as a remote buffer when it requests
+Go to Definition on the Java `Greeting` reference. The host denies provider
+startup before project trust. The connected client owns neither provider
+process.
+
+To replay, set `GROOVY_GRADLE_NAVIGATION_CONTAINER` to the full ID of a
+fresh, network-disabled Linux ARM64 container with the offline-built
+fixture at `/workspaces/gradle`. Use the same pinned extensions, servers,
+companion and Remote Server setup as for Maven. In the disposable project's
+JDTLS settings, select the cached Gradle 8.13 distribution, enable offline
+Gradle import and Kotlin support, and select the build JDK separately from
+the JDTLS launcher JDK. Groovy sends these Gradle import preferences from
+`lsp.jdtls.settings` at initialization so they apply to the first import.
+An explicit value in `lsp.jdtls.initialization_options.settings` takes
+precedence during initialization.
+
+The connected Maven and Gradle tests also check that the Dependencies
+panel removes a module when the host marks its paths private. The host
+reports the privacy change with the worktree update. Groovy discards the
+older Java and Kotlin snapshots and requests fresh filtered facts. In both
+offline Docker fixtures, JDTLS and Kotlin LSP omitted the private library,
+JDTLS omitted the reference to it, and the panel removed its rows and
+navigation targets while the application remained visible. Restoring the
+settings recovered both providers' library rows and the navigation target
+without a manual refresh.
+
+The opt-in `selected_maven_junit_uses_docker_host_through_tests_panel` case
+loads the shared Tests panel and selects `GreetingTest.messageIsAvailable`.
+The Task terminal runs the cached Maven wrapper on a separate Linux ARM64
+container and the connected client receives one passing case. Fresh Surefire
+XML identifies Linux ARM64 and the host fixture directory. The snapshot
+contains the completed run, while the run history stays on the host.
+
+For this Tests replay, set `GROOVY_MAVEN_TEST_DOCKER_CONTAINER` to the full
+container ID. Bind the directory named by `GROOVY_MAVEN_TEST_DOCKER_ROOT` to
+`/workspaces/tests`, with an offline Maven cache at
+`/qualification/maven-cache` and the cached Java `6.8.30` extension on the
+host. The test creates its own reactor within that mount and uses the same
+prepared development Remote Server. The container's JDK and Maven wrapper
+environment must point to the host installations.
+
+The same connected Tests case checks Java test authorization on the Linux
+ARM64 host. The host returns a typed mismatch for an incompatible discovery
+version and rejects an incompatible action request. Saving a method rename
+through the connected editor invalidates the prior discovery. Refreshing
+Tests still leaves the old report display-only because the host cannot verify
+its method selector. Restoring the source recovers the original case
+identity. The rejected requests leave the Surefire report contents and
+modification time intact.
+
+The opt-in `cancelling_stops_a_selected_junit_over_docker` case uses the same
+offline Linux ARM64 setup. It waits for the selected Surefire test to start
+before cancelling in the shared Tests panel. Docker's local exec process can
+exit while Maven and Surefire are still running on the host. The project-host
+Task runner now stops its own process group and acknowledges the stop. The
+client confirms cancellation after that acknowledgement and terminal exit.
+The test verified that the Surefire process stopped, the test wrote no late
+completion marker, and the prior report retained its contents and modification
+time. The passing selected-test case continued to produce fresh host results.
+
+The opt-in `disconnecting_stops_a_selected_junit_over_docker` case interrupts
+the Docker connection after Surefire starts. The native Remote Server
+retires the interrupted run and its authorization when that connection ends.
+The reconnected client reads the host's cancelled result, and the Task
+terminal independently confirms the Surefire process stopped. The test
+rejected the old discovery, kept the existing XML unchanged, and ran the
+same test from fresh discovery to produce a new passing run and report.
+
+The opt-in `disconnecting_stops_a_selected_gradle_junit_over_docker` case
+interrupts a running Gradle test after Gradle has removed its previous XML.
+The reconnected host confirms cancellation of the original run. **Refresh
+Tests** verifies the interrupted case against saved source and gives it a
+new discovery generation. Running that case writes a fresh passing report.
+
+The opt-in `docker_maven_help_goals_run_in_queue_order_with_task_options`
+case opens the connected Maven view on an offline Linux ARM64 host. A direct
+connection with current Task authority can start or join a read-only refresh
+when the host has no cached Java project snapshot. The resulting host
+generation supplies Task options for the detected Maven goals. The mounted
+queue runs Maven Help `active-profiles` followed by `effective-pom` in one
+offline Task. The terminal uses the host wrapper and the host settings path
+with spaces intact. The resulting effective POM confirms that the queued
+profile override took precedence over the settings default.
+
+For this replay, bind a fresh effective POM fixture at `/workspaces/maven`
+and set `GROOVY_EFFECTIVE_POM_ROOT` to its mounted directory. Set
+`GROOVY_MAVEN_TEST_DOCKER_CONTAINER` to the full container ID. Configure
+JDTLS to use `/qualification/state/settings with spaces.xml` and an offline
+Maven 3.9.16 cache on the host, with the same pinned providers and matching
+Remote Server as the other connected tests.
+
+The connected Maven artifact checks use the same host settings and Task
+terminal. **Run selected offline operation** runs the exact provider goal
+for cached sources, Javadoc, or repository readiness. The missing-source
+fixture completed `resolve-sources` and reported the missing artifact in
+the terminal. No source archive appeared in that host's cache.
+
+For these opt-ins, bind the generated source-archive fixture at
+`/workspaces/maven` and set `GROOVY_MAVEN_SOURCE_ROOT` to its mounted
+directory. Use a fresh offline cache for each case and leave out the
+`commons-lang3` sources JAR for `docker_maven_reports_missing_sources`.
+The Javadoc check selects the fixture's `artifact-javadocs` profile through
+**Task options** before running the provider's `resolve` goal.
+
+The same connected Tests panel ran one selected Gradle `8.13` JUnit case on
+an offline Linux ARM64 host. The report named the container and contained a
+fresh result. Rerun Failed retained the case identity and returned a new
+failed run with fresh XML. In the cancellation case, the selected test worker
+ran under the Gradle daemon in a separate process group. The worker stopped
+and both the terminal and Tests showed cancellation. Gradle had removed the
+previous XML before cancellation, and the cancelled run produced no report or
+late result. A subsequent selected run still passed on the same host.
+
+To replay the Gradle cases, set `GROOVY_GRADLE_TEST_DOCKER_CONTAINER` to the
+full container ID and bind `GROOVY_GRADLE_TEST_DOCKER_ROOT` to
+`/workspaces/tests`. Use a populated `GRADLE_USER_HOME`, the pinned Java
+extension and the prepared JVM Remote Server on the host. Run the opt-in
+`selected_gradle_junit_uses_docker_host_through_tests_panel`,
+`cancelling_stops_a_selected_gradle_junit_over_docker`, and
+`rerunning_a_failed_gradle_junit_over_docker` cases.
+
+The opt-in `docker_gradle_ordered_operations_run_through_dependencies` case
+opens the mounted Dependencies panel on a fresh offline Linux ARM64 Gradle
+project. Before synchronization, the Gradle view explains which action loads
+tasks and configurations and that it runs trusted build configuration scripts
+on the project host. The case checks that no task rows appear until the user
+invokes that action and that the prompt clears when the tasks are available.
+It synchronizes metadata on the host, adds `parityArguments` with
+its declared `--message` option, then adds `check`. The terminal runs one
+offline Task using the host's Gradle installation, Java 17 and bash. The
+option arrives as a literal argument and `check` follows it, producing a
+passing report with the container hostname.
+
+This fixture supplies the pinned build JDK in JDTLS initialization and
+loads the checksum-verified `0.50.0` companion at Eclipse startup. Bind the
+fresh fixture named by `GROOVY_GRADLE_ORDERED_DOCKER_ROOT` at
+`/workspaces/gradle` and supply the container ID in
+`GROOVY_GRADLE_TEST_DOCKER_CONTAINER`. In other
+runs, JDTLS installed the same companion during LSP initialization but
+did not advertise its commands. Fresh standalone protocol probes replaying the
+recorded initialization options advertised all 22 Gradle companion commands
+and returned cached topology. A control with no companion rejected the
+topology command. After a provider restart, Buildship also
+returned imported projects with unknown cached topology. Groovy refused the
+scoped metadata query in that state. The mounted Docker case now restarts the
+host language servers, checks that synchronization fails before configuration,
+and uses **Reimport Gradle projects**. The supported host import command
+restores all three cached project identities. An explicit **Synchronize
+metadata** then loads the tasks, and the ordered Task writes fresh JUnit XML.
+The host also rejects incompatible requests and stale session generations.
+The pinned companion was available at Eclipse startup in the initial fixture.
+A separate passive replay used JDTLS's standard `initializationOptions.bundles`
+and completed the same connected restart, reimport, synchronization and Task.
+The first server advertised 33 commands and omitted all 22 Gradle companion
+commands. Its replacement advertised all 68 commands, including the companion.
+
+A later connected trace showed JDTLS answer the cached Gradle topology request
+even when its command registration omitted the companion. For JDTLS `1.61.0`
+with the checksum-verified companion `0.50.0` in its initialization bundles,
+Groovy now checks the live handler with that read-only request before making
+the companion's reviewed commands available. Build actions still require the
+existing project, provider and ownership checks. The connected regression
+withheld the companion commands on both launches and passed reimport,
+synchronization and ordered Tasks after restart. The Maven navigation and
+worktree-privacy regression also passed with registration withheld.
+
+The opt-in `docker_gradle_ordered_operations_run_on_a_cold_host` case now
+covers one Java server process through synchronization and the same ordered
+Task. The offline Linux ARM64 journey passed with normal registration and
+with the callable companion's advertisement withheld. Two subsequent trials
+with untouched registration also passed on fresh hosts. Each observed the
+cached topology reply before configuration, ran both ordered operations, and
+wrote fresh host JUnit XML without restarting or reimporting. A valid bundle
+with the same length and a different SHA-256 was refused before any recovery
+probe or configuring command ran. A further untouched cold launch advertised
+only 33 built-in commands. Its read-only probe returned all three cached
+project identities, and the same process ran both ordered operations.
+Cold starts where the companion handler itself is unavailable and separate
+physical-host qualification remain open.
+
+When a restarted server has no cached Gradle topology, the connected panel
+now directs the user to **Reimport Gradle projects**, then **Synchronize
+metadata**. The offline host trace showed no configuring metadata command
+until explicit reimport restored the cached topology.
+
+The opt-in `docker_gradle_ordered_operations_report_failure_and_recover`
+case runs the fixture's failing task before `check` on the same offline host.
+The Task terminal shows the Gradle error and exit code. Gradle skips `check`,
+so it writes no JUnit report. After clearing the queue, the case runs a
+corrected ordered selection with the original literal Task option and
+verifies a fresh passing report from that host.
+
+Groovy's connected Debug session also passed through Docker from the GPUI
+test client. The project host refused Debug before trust. The cached Java
+extension `6.8.30` launched JDTLS `1.61.0` through its Linux ARM64 proxy and
+loaded Java Debug `0.53.2`. After trust, the adapter verified
+`DebugMain.java:7` and the client mapped the stopped frame to the Maven
+worktree. Stop ended the paused JVM and the host relay. A fresh session
+stopped at the same source location, then Continue finished the program
+and closed the relay. DAP used stdio to the container's loopback adapter
+socket. The container published no ports and had external networking
+disabled.
+
+To replay `docker_maven_java_debug_stops_at_host_source`, set
+`GROOVY_JAVA_DEBUG_CONTAINER` to the full container ID. Use the default
+offline-built Maven fixture at `/workspaces/maven` with the root POM,
+wrapper, `application`, and `library`. Keep the separate cyclic graph
+fixtures outside the Debug worktree so JDTLS can configure the reactor.
+Stage the pinned Java extension, proxy, and Debug JAR on the project
+host. Configure the extension's `jdtls_launcher`, `lsp_proxy_path`, and `java_debug_jar`
+settings so it runs its normal debugger setup. If overriding the
+initialization `bundles` list to include the Groovy model companion,
+include the Debug JAR in that list as well. Native connected editor, Tests
+panel, and Debug checks still need a desktop replay.
+
+For the Gradle application, run
+`docker_gradle_java_debug_stops_at_host_source` with the same pinned host
+Debug setup and an offline Gradle 8.13 build of `:application:assemble`
+at `/workspaces/gradle`. Stage the cached Kotlin 2.0.21 standard library
+at `/qualification/state/kotlin-stdlib.jar`. The test checks trust denial,
+the frame at `Main.java:5`, host process cleanup on Stop, and the application
+output after Continue. The output exercises the Kotlin library and generated
+Java source in the Gradle application. This covers Java application Debug.
+Selected-test, build-script, and task-fork Debug have separate gates.
+
+## Previous Kotlin pin and fallback evidence — 2026-11-24
+
+The former macOS ARM64 Kotlin LSP pin `263.4702.0` failed to start. A clean
+extraction of the checksum-verified archive reproduced the EAP expiry and
+exited 7. The connected Remote Server trust fixture also received the expiry
+message when it tried to initialize the pinned provider on its host.
+
+The user-selected `kotlin-language-server` fallback `1.3.13` passed standalone
+semantic checks with 500 additional Kotlin sources in each two-module fixture.
+Both Maven launches denied non-local network access after cache alignment and
+an offline install of the reactor library. Gradle warmed its cache on the first
+launch, then made 12 offline wrapper calls during the denied-network restart.
+Both build systems verified completion, definition navigation, diagnostic
+recovery and indexing of `GroovyScale499.kt`.
+
+| Standalone fixture | First launch | Restart | Highest sampled provider-process RSS |
+| ------------------ | -----------: | ------: | -----------------------------------: |
+| Maven              |       24.3 s |  25.4 s |                             7.33 GiB |
+| Gradle             |       54.7 s |  17.7 s |                             6.50 GiB |
+
+These samples exclude the editor and do not account for detached Gradle
+daemons. The 32 GiB reference and 8 GiB combined resident-memory gate require
+the editor and all owned workers. The earlier fallback completion failure
+remains in the record. The fallback stays user-selected and `jvm` stays planned.
+
 ## Current development SDK boundary — 2026-10-18
 
-The latest locally qualified internal development bundle is **0.45.0**, SHA-256
-`b8b6b845afb3afb7ac73fda6014904f67ad6956ef375a23e5f9e6f247c4c83bd`.
-This identifies registered-module details qualification 7.119; prior root-scoped v3/0.44 retains its original boundary. Existing scoped import/policy/cached-association regressions retain their exact artifact and source bindings. Historical command and
+The latest locally qualified internal development bundle is **0.50.0**, SHA-256
+`6c0f070ca799ce6e89d859cb317044b354f3cae1b0e3509d9be64a335ccd990e`.
+This identifies cached composite topology qualification 7.124/7.125 (the bundle adds the
+`groovy.gradle.importedBuildRoots.v2` cached-only wire contract); prior registered-module
+details 0.45.0 and root-scoped v3/0.44 retain their original boundaries. Existing scoped import/policy/cached-association regressions retain their exact artifact and source bindings. Historical command and
 Rust evidence retains its original source/version scope. Existing audit app
 bindings are not upgraded. This is not installed-default, platform, redistribution
 or release qualification.
@@ -79,9 +563,9 @@ do not establish rights for downloaded server payloads. The [official server
 README](https://github.com/Kotlin/kotlin-lsp/blob/d266c18c3e7791ea1ac5bf49a3ab77a33c0be465/README.md)
 still identifies alpha and partly closed implementation.
 
-The accepted audit baseline remains **263.4702.0**. Official release
-**263.6379.0** requires separate qualification and inherits no prior binary,
-workflow or resource verdict. The macOS ARM64/32 GiB reference and 8 GiB combined
+The accepted audit baseline at this checkpoint was **263.4702.0**. Official
+release **263.6379.0** required its own binary, workflow and resource
+qualification. The macOS ARM64/32 GiB reference and 8 GiB combined
 editor/JVM/build-worker RSS ceiling remain unchanged. No new binary, adapter,
 extension or native candidate is installed, launched or qualified by this source
 review. Historical entries below retain their exact original inputs.

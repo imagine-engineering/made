@@ -567,7 +567,28 @@ message Envelope {
     GetCollaborationFilePolicy get_collaboration_file_policy = 532;
     GetCollaborationFilePolicyResponse get_collaboration_file_policy_response = 533;
     CollaborationFilePolicyInvalidated collaboration_file_policy_invalidated = 534;
-    GitRestoreIndexFiles git_restore_index_files = 535; // current max
+    GitRestoreIndexFiles git_restore_index_files = 535;
+    ResolveJvmBuildOperation resolve_jvm_build_operation = 536;
+    JvmBuildOperationResponse jvm_build_operation_response = 537;
+    SynchronizeRemoteGradleMetadata synchronize_remote_gradle_metadata = 538;
+    CheckKotlinLspRelease check_kotlin_lsp_release = 539;
+    KotlinLspReleaseResponse kotlin_lsp_release_response = 540;
+    ReimportRemoteGradleProjects reimport_remote_gradle_projects = 541;
+    ReimportRemoteMavenProjects reimport_remote_maven_projects = 542;
+    ResolveJvmTestDebug resolve_jvm_test_debug = 543;
+    JvmTestDebugPlanResponse jvm_test_debug_plan_response = 544;
+    CargoWorkspaceInvalidated cargo_workspace_invalidated = 545;
+    RunRustCoverageTask run_rust_coverage_task = 546;
+    CancelRustCoverageTask cancel_rust_coverage_task = 547;
+    RustCoverageTaskResponse rust_coverage_task_response = 548;
+    GetRustCoverageTaskSession get_rust_coverage_task_session = 549;
+    GetLinuxCargoProfileSupport get_linux_cargo_profile_support = 550;
+    PrepareLinuxCargoProfile prepare_linux_cargo_profile = 551;
+    FinishLinuxCargoProfileReview finish_linux_cargo_profile_review = 552;
+    CancelLinuxCargoProfile cancel_linux_cargo_profile = 553;
+    LinuxCargoProfileResponse linux_cargo_profile_response = 554;
+    CancelRemoteJvmBuildReimport cancel_remote_jvm_build_reimport = 555;
+    CancelRemoteJvmBuildReimportResponse cancel_remote_jvm_build_reimport_response = 556; // current max
   }
 
   reserved 87 to 88;

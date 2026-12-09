@@ -22,19 +22,114 @@ use crate::{
         MAX_SOURCE_COVERAGE_FILES, MAX_SOURCE_COVERAGE_RANGES, MAX_SOURCE_COVERAGE_RANGES_PER_FILE,
         SourceCoverageFile, SourceCoveragePoint, SourceCoverageProviderId, SourceCoverageRange,
         SourceCoverageRequestVersion, SourceCoverageSnapshot, SourceCoverageStatus,
-        SourceCoverageStore, SourceCoverageUnsupportedHost, snapshot_from_proto, snapshot_to_proto,
+        SourceCoverageStore, SourceCoverageStoreEvent, SourceCoverageUnsupportedHost,
+        snapshot_from_proto, snapshot_to_proto,
     },
-    trusted_worktrees::TrustedWorktrees,
+    trusted_worktrees::{TrustedWorktrees, TrustedWorktreesEvent},
     worktree_store::WorktreeStore,
 };
 
 pub const RUST_COVERAGE_PROVIDER_ID: &str = "cargo-llvm-cov";
+pub const CARGO_COVERAGE_ARTIFACT_FORMAT: &str = "llvm-cov-json-v1";
+pub const CARGO_COVERAGE_ARTIFACT_PATH: &str = "target/zed-coverage.json";
 pub const MAX_RUST_COVERAGE_ARTIFACT_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const COVERAGE_TASK_EXPIRED_DIAGNOSTIC: &str =
     "Coverage Task expired because the project session or trust changed";
 const MAX_RUST_COVERAGE_EXPORTS: usize = 16;
 #[cfg(any(test, feature = "test-support"))]
 static LOCAL_RUST_COVERAGE_INTERPRET_CALLS: AtomicU64 = AtomicU64::new(0);
+
+pub fn compile_coverage_task_template(template: &mut task::TaskTemplate) -> Result<()> {
+    use task::{
+        MAX_TASK_ARTIFACT_BYTES, TaskArtifact, TaskArtifactGroup, TaskArtifactGroupArgumentBinding,
+        TaskArtifactKind,
+    };
+
+    if template.command != "cargo" {
+        bail!("Run with Coverage requires the Cargo task runner");
+    }
+    let arguments = &mut template.args;
+    let subcommand_index = usize::from(
+        arguments
+            .first()
+            .is_some_and(|argument| argument.starts_with('+')),
+    );
+    if arguments.get(subcommand_index).map(String::as_str) != Some("run") {
+        bail!("Run with Coverage requires a Cargo run selection");
+    }
+
+    let original_arguments = std::mem::take(arguments);
+    let mut coverage_arguments = Vec::with_capacity(original_arguments.len() + 4);
+    let mut original_arguments = original_arguments.into_iter();
+    if subcommand_index == 1
+        && let Some(toolchain) = original_arguments.next()
+    {
+        coverage_arguments.push(toolchain);
+    }
+    let _run = original_arguments.next();
+    coverage_arguments.extend([
+        "llvm-cov".to_string(),
+        "--json".to_string(),
+        "--output-path".to_string(),
+        CARGO_COVERAGE_ARTIFACT_PATH.to_string(),
+        "run".to_string(),
+    ]);
+    coverage_arguments.extend(original_arguments);
+
+    template.label = format!("Run with Coverage ({})", template.label);
+    template.args = coverage_arguments;
+    template.tags.retain(|tag| !tag.starts_with("cargo-"));
+    template
+        .tags
+        .extend(["cargo-coverage".to_string(), "external-tool".to_string()]);
+    template
+        .env
+        .insert("CARGO_LLVM_COV_SETUP".into(), "no".into());
+    template
+        .env
+        .insert("RUSTUP_AUTO_INSTALL".into(), "0".into());
+    template.artifact = None;
+    template.artifact_argument_binding = None;
+    template.artifact_group_argument_binding = Some(TaskArtifactGroupArgumentBinding {
+        argument_index: subcommand_index + 3,
+        role: "report".into(),
+        related: Vec::new(),
+    });
+    template.artifact_group = Some(TaskArtifactGroup {
+        format: CARGO_COVERAGE_ARTIFACT_FORMAT.into(),
+        files: std::collections::BTreeMap::from_iter([(
+            "report".into(),
+            TaskArtifact {
+                path: CARGO_COVERAGE_ARTIFACT_PATH.into(),
+                kind: TaskArtifactKind::Data,
+                max_bytes: MAX_TASK_ARTIFACT_BYTES,
+            },
+        )]),
+    });
+    if !template
+        .required_experimental_features
+        .iter()
+        .any(|flag| flag == "rust-coverage-experimental")
+    {
+        template
+            .required_experimental_features
+            .push("rust-coverage-experimental".into());
+    }
+    Ok(())
+}
+
+fn resolve_reported_source(
+    worktree_id: worktree::WorktreeId,
+    root: &Path,
+    absolute_path: &Path,
+) -> Option<ProjectPath> {
+    let relative = absolute_path.strip_prefix(root).ok()?;
+    let path = util::rel_path::RelPath::new(relative, util::paths::PathStyle::local()).ok()?;
+    Some(ProjectPath {
+        worktree_id,
+        path: path.into_arc(),
+    })
+}
 
 #[cfg(any(test, feature = "test-support"))]
 pub fn local_rust_coverage_interpret_calls_for_test() -> u64 {
@@ -46,6 +141,12 @@ pub struct RustCoverageRunToken {
     project_generation: u64,
     generation: u64,
     request_version: Option<SourceCoverageRequestVersion>,
+}
+
+impl RustCoverageRunToken {
+    pub fn generation(self) -> u64 {
+        self.generation
+    }
 }
 
 pub struct RustCoverageArtifactProvider {
@@ -493,6 +594,9 @@ pub struct RustCoverageProviderStore {
     source_coverage_store: Entity<SourceCoverageStore>,
     provider: RustCoverageArtifactProvider,
     experimental_subscription: Option<gpui::Subscription>,
+    coverage_relay: Option<CoverageRelayShare>,
+    #[cfg(feature = "cargo-workspace")]
+    native_cargo_capture: std::rc::Weak<()>,
     #[cfg(any(test, feature = "test-support"))]
     remote_reply_gate: Option<(
         futures::channel::oneshot::Sender<()>,
@@ -510,6 +614,18 @@ pub struct RustCoverageProviderStore {
     )>,
 }
 
+struct CoverageRelayShare {
+    project_id: u64,
+    _lifetime: async_channel::Sender<()>,
+    closed: async_channel::Receiver<()>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CoverageRelayStop {
+    TrustRevoked,
+    ProducerDisconnected,
+}
+
 enum RustCoverageProviderStoreMode {
     Local,
     Remote {
@@ -523,6 +639,248 @@ impl RustCoverageProviderStore {
         client.add_entity_request_handler(Self::handle_interpret_artifact);
     }
 
+    pub(crate) fn init_coverage_relay(client: &AnyProtoClient) {
+        client.add_entity_request_handler(Self::relay_coverage_session);
+        client.add_entity_request_handler(Self::relay_run_coverage);
+        client.add_entity_request_handler(Self::relay_cancel_coverage);
+    }
+
+    pub(crate) fn set_coverage_relay_share(&mut self, project_id: Option<u64>) {
+        self.coverage_relay = project_id.map(|project_id| {
+            let (lifetime, closed) = async_channel::bounded(1);
+            CoverageRelayShare {
+                project_id,
+                _lifetime: lifetime,
+                closed,
+            }
+        });
+    }
+
+    fn coverage_relay_client(
+        &self,
+        project_id: u64,
+        original_sender: Option<proto::PeerId>,
+        authorization: Option<proto::RustCoverageTaskAuthorization>,
+    ) -> Result<(AnyProtoClient, proto::PeerId, async_channel::Receiver<()>)> {
+        let peer = original_sender.context("Coverage Task has no authenticated requesting peer")?;
+        anyhow::ensure!(
+            authorization.is_some_and(|authorization| authorization.project_id == project_id
+                && authorization.participant_id != 0
+                && authorization.generation != 0)
+                && project_id != proto::REMOTE_SERVER_PROJECT_ID,
+            "Coverage Task has no current collaboration authorization"
+        );
+        let share = self
+            .coverage_relay
+            .as_ref()
+            .filter(|share| share.project_id == project_id)
+            .context("Coverage Task project is no longer shared by this host")?;
+        match &self.mode {
+            RustCoverageProviderStoreMode::Remote { project_id, client }
+                if *project_id == proto::REMOTE_SERVER_PROJECT_ID && !client.is_via_collab() =>
+            {
+                Ok((client.clone(), peer, share.closed.clone()))
+            }
+            _ => Err(tag_remote_coverage_unsupported(
+                SourceCoverageUnsupportedHost.into(),
+            )),
+        }
+    }
+
+    async fn relay_coverage_session(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::GetRustCoverageTaskSession>,
+        cx: AsyncApp,
+    ) -> Result<proto::RustCoverageTaskResponse> {
+        use gpui::FutureExt as _;
+        use std::time::Duration;
+
+        let mut request = envelope.payload;
+        let (client, peer, _) = this.read_with(&cx, |store, cx| {
+            anyhow::ensure!(
+                cx.has_flag::<RustCoverageExperimentalFeatureFlag>(),
+                tag_remote_coverage_unsupported(SourceCoverageUnsupportedHost.into())
+            );
+            anyhow::ensure!(
+                !TrustedWorktrees::has_restricted_worktrees(&store.worktree_store, cx),
+                "Coverage Task worktree is restricted"
+            );
+            store.coverage_relay_client(
+                request.project_id,
+                envelope.original_sender_id,
+                request.authorization.clone(),
+            )
+        })?;
+        request.project_id = proto::REMOTE_SERVER_PROJECT_ID;
+        let executor = cx.background_executor();
+        let timeout = Duration::from_secs(3);
+        match client
+            .forward_request(peer, request)
+            .with_timeout(timeout, executor)
+            .await
+        {
+            Ok(reply) => reply,
+            Err(_) => {
+                client
+                    .request(proto::Ping {})
+                    .with_timeout(timeout, executor)
+                    .await??;
+                Err(tag_remote_coverage_unsupported(
+                    SourceCoverageUnsupportedHost.into(),
+                ))
+            }
+        }
+    }
+
+    async fn relay_run_coverage(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::RunRustCoverageTask>,
+        mut cx: AsyncApp,
+    ) -> Result<proto::RustCoverageTaskResponse> {
+        use gpui::FutureExt as _;
+        use proto::rust_coverage_task_response::Outcome;
+        use std::time::Duration;
+
+        let mut request = envelope.payload;
+        let (client, peer, closed, coverage, version) = this.read_with(&cx, |store, cx| {
+            anyhow::ensure!(
+                cx.has_flag::<RustCoverageExperimentalFeatureFlag>(),
+                tag_remote_coverage_unsupported(SourceCoverageUnsupportedHost.into())
+            );
+            anyhow::ensure!(
+                !TrustedWorktrees::has_restricted_worktrees(&store.worktree_store, cx),
+                "Coverage Task worktree is restricted"
+            );
+            let (client, peer, closed) = store.coverage_relay_client(
+                request.project_id,
+                envelope.original_sender_id,
+                request.authorization.clone(),
+            )?;
+            let coverage = store.source_coverage_store.clone();
+            let version = coverage.read(cx).remote_request_version()?;
+            anyhow::Ok((client, peer, closed, coverage, version))
+        })?;
+        let (stop, stopped) = async_channel::bounded::<()>(1);
+        let reason = Rc::new(Cell::new(None));
+        let _subscriptions = this.update(&mut cx, |store, cx| {
+            let worktrees = store.worktree_store.downgrade();
+            let trust = TrustedWorktrees::try_get_global(cx).map(|trust| {
+                let stop = stop.clone();
+                let reason = reason.clone();
+                cx.subscribe(&trust, move |_, _, event, _| {
+                    if matches!(event, TrustedWorktreesEvent::Restricted(changed, _) if *changed == worktrees) {
+                        reason.set(Some(CoverageRelayStop::TrustRevoked));
+                        stop.close();
+                    }
+                })
+            });
+            let disconnected = cx.subscribe(&coverage, {
+                let stop = stop.clone();
+                let reason = reason.clone();
+                move |_, _, event, _| {
+                    if matches!(event, SourceCoverageStoreEvent::Disconnected) {
+                        reason.set(Some(CoverageRelayStop::ProducerDisconnected));
+                        stop.close();
+                    }
+                }
+            });
+            (trust, disconnected)
+        });
+        request.project_id = proto::REMOTE_SERVER_PROJECT_ID;
+        let cancellation = proto::CancelRustCoverageTask {
+            project_id: request.project_id,
+            operation_id: request.operation_id,
+            session_token: request.session_token.clone(),
+            authorization: request.authorization.clone(),
+        };
+        let pending = client.forward_request(peer, request);
+        let run_ended = std::pin::pin!(stopped.recv());
+        let share_ended = std::pin::pin!(closed.recv());
+        let revoked_or_unshared = futures::future::select(run_ended, share_ended);
+        let mut reply = match futures::future::select(std::pin::pin!(pending), revoked_or_unshared)
+            .await
+        {
+            futures::future::Either::Left((reply, _))
+                if !closed.is_closed() && !stopped.is_closed() =>
+            {
+                reply?
+            }
+            _ => {
+                let operation_id = cancellation.operation_id;
+                let authorization = cancellation.authorization.clone();
+                let reason = reason.get();
+                if reason != Some(CoverageRelayStop::ProducerDisconnected) {
+                    match client
+                        .forward_request(peer, cancellation)
+                        .with_timeout(Duration::from_secs(3), cx.background_executor())
+                        .await
+                    {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(error)) => {
+                            log::debug!(
+                                "Could not retire the expired relayed Coverage Task: {error:#}"
+                            )
+                        }
+                        Err(error) => {
+                            log::debug!(
+                                "Retiring the expired relayed Coverage Task timed out: {error:#}"
+                            )
+                        }
+                    }
+                }
+                let failure = match reason {
+                    Some(CoverageRelayStop::TrustRevoked) => {
+                        proto::RustCoverageTaskFailure::Restricted
+                    }
+                    Some(CoverageRelayStop::ProducerDisconnected) => {
+                        proto::RustCoverageTaskFailure::Stale
+                    }
+                    None => bail!("Coverage Task project is no longer shared by this host"),
+                };
+                return Ok(proto::RustCoverageTaskResponse {
+                    operation_id,
+                    outcome: Some(Outcome::Failure(failure as i32)),
+                    native_receiver: 0,
+                    authorization,
+                    supports_named_presets: false,
+                });
+            }
+        };
+        if let Some(Outcome::Coverage(wire)) = &mut reply.outcome {
+            let mut snapshot = snapshot_from_proto(std::mem::take(wire))?;
+            this.read_with(&cx, |store, cx| {
+                anyhow::ensure!(
+                    cx.has_flag::<RustCoverageExperimentalFeatureFlag>()
+                        && !TrustedWorktrees::has_restricted_worktrees(&store.worktree_store, cx),
+                    "Coverage Task authorization expired before publication"
+                );
+                let coverage = coverage.read(cx);
+                coverage.validate_snapshot_version(&snapshot, version)?;
+                coverage.filter_remote_snapshot(&mut snapshot, cx);
+                anyhow::Ok(())
+            })?;
+            *wire = snapshot_to_proto(&snapshot, None);
+        }
+        Ok(reply)
+    }
+
+    async fn relay_cancel_coverage(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::CancelRustCoverageTask>,
+        cx: AsyncApp,
+    ) -> Result<proto::RustCoverageTaskResponse> {
+        let mut request = envelope.payload;
+        let (client, peer, _) = this.read_with(&cx, |store, _| {
+            store.coverage_relay_client(
+                request.project_id,
+                envelope.original_sender_id,
+                request.authorization.clone(),
+            )
+        })?;
+        request.project_id = proto::REMOTE_SERVER_PROJECT_ID;
+        client.forward_request(peer, request).await
+    }
+
     pub fn local(
         worktree_store: Entity<WorktreeStore>,
         source_coverage_store: Entity<SourceCoverageStore>,
@@ -534,6 +892,9 @@ impl RustCoverageProviderStore {
             source_coverage_store,
             provider: RustCoverageArtifactProvider::new(project_generation),
             experimental_subscription: None,
+            coverage_relay: None,
+            #[cfg(feature = "cargo-workspace")]
+            native_cargo_capture: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             remote_reply_gate: None,
             #[cfg(any(test, feature = "test-support"))]
@@ -556,6 +917,9 @@ impl RustCoverageProviderStore {
             source_coverage_store,
             provider: RustCoverageArtifactProvider::new(project_generation),
             experimental_subscription: None,
+            coverage_relay: None,
+            #[cfg(feature = "cargo-workspace")]
+            native_cargo_capture: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             remote_reply_gate: None,
             #[cfg(any(test, feature = "test-support"))]
@@ -1011,6 +1375,134 @@ impl RustCoverageProviderStore {
         })
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn owns_host_task_worktrees(&self, worktrees: &Entity<WorktreeStore>) -> bool {
+        matches!(self.mode, RustCoverageProviderStoreMode::Local)
+            && self.worktree_store == *worktrees
+    }
+
+    #[cfg(any(
+        target_os = "linux",
+        all(target_os = "macos", feature = "cargo-workspace")
+    ))]
+    pub(crate) fn finish_host_task_failure(
+        &mut self,
+        capture: &RustCoverageTaskCapture,
+        error: &anyhow::Error,
+        observer_released: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if observer_released {
+            self.finish_cancelled_run(capture.token.get(), cx);
+        } else if !self.finish_expired_task_capture(capture, cx) {
+            let (status, message) = if error
+                .is::<crate::source_coverage::SourceCoverageSourceChanged>()
+                || !self.is_task_capture_source_revision_current(capture, cx)
+            {
+                (
+                    SourceCoverageStatus::Stale,
+                    "Coverage Task source changed before publication",
+                )
+            } else {
+                (
+                    SourceCoverageStatus::Error,
+                    "Coverage Task failed before publishing an authenticated report",
+                )
+            };
+            self.finish_task_capture_status(capture.token.get(), status, message, cx);
+        }
+    }
+
+    #[cfg(any(
+        target_os = "linux",
+        all(target_os = "macos", feature = "cargo-workspace")
+    ))]
+    pub(crate) fn publish_host_task_report(
+        &self,
+        capture: &RustCoverageTaskCapture,
+        report: terminal::SealedCoverageTaskReport,
+        observer_released: async_channel::Sender<()>,
+        cx: &mut Context<Self>,
+    ) -> Result<Task<Result<SourceCoverageSnapshot>>> {
+        anyhow::ensure!(
+            capture.provider.entity_id() == cx.entity_id()
+                && self.task_capture_current(capture, cx),
+            COVERAGE_TASK_EXPIRED_DIAGNOSTIC
+        );
+        let token = capture.token.get();
+        let cancellation = capture.cancellation.clone();
+        let Some(CoverageMappedSourceBaselineState::Ready(baseline)) =
+            capture.source_baseline.as_ref()
+        else {
+            bail!("Coverage Task source baseline was not prepared");
+        };
+        let baseline = baseline.clone();
+        let filesystem = self
+            .worktree_store
+            .read(cx)
+            .fs()
+            .context("Coverage filesystem is unavailable")?;
+        let executor = cx.background_executor().clone();
+        Ok(cx.spawn(async move |this, cx| {
+            let verification = cx.background_spawn(async move {
+                let verification = async {
+                    let bytes = report.read()?;
+                    let snapshot = parse_coverage_artifact(
+                        token.project_generation,
+                        token.generation,
+                        &bytes,
+                        |absolute_path| {
+                            baseline.roots.iter().find_map(|root| {
+                                resolve_reported_source(root.id(), root.abs_path(), absolute_path)
+                            })
+                        },
+                    )?;
+                    let paths = snapshot
+                        .files
+                        .iter()
+                        .map(|file| file.path.clone())
+                        .collect::<Vec<_>>();
+                    baseline
+                        .validate_reported_disk_sources(&paths, filesystem.as_ref(), &cancellation)
+                        .await?;
+                    Ok((snapshot, baseline, cancellation))
+                };
+                match futures::future::select(
+                    Box::pin(verification),
+                    Box::pin(executor.timer(std::time::Duration::from_secs(30))),
+                )
+                .await
+                {
+                    futures::future::Either::Left((result, _)) => result,
+                    futures::future::Either::Right(_) => {
+                        bail!("Coverage source publication verification timed out")
+                    }
+                }
+            });
+            let (snapshot, baseline, cancellation) = verification.await?;
+            this.update(cx, |store, cx| {
+                anyhow::ensure!(
+                    !observer_released.is_closed()
+                        && !cancellation.load(Ordering::Relaxed)
+                        && store.is_run_current(token, cx)
+                        && !TrustedWorktrees::has_restricted_worktrees(&store.worktree_store, cx),
+                    COVERAGE_TASK_EXPIRED_DIAGNOSTIC
+                );
+                baseline.validate_buffers(&snapshot, cx)?;
+                store.source_coverage_store.update(cx, |store, cx| {
+                    store.validate_snapshot_version(
+                        &snapshot,
+                        token
+                            .request_version
+                            .context("Rust coverage admission is missing")?,
+                    )?;
+                    store.publish(snapshot.clone(), cx)
+                })?;
+                Ok(snapshot)
+            })?
+        }))
+    }
+
     fn complete_local_task_capture_with_sources(
         &mut self,
         mut capture: RustCoverageTaskCapture,
@@ -1161,6 +1653,185 @@ impl RustCoverageProviderStore {
 
     pub fn cancel_run(&mut self, token: RustCoverageRunToken) {
         self.provider.cancel(token);
+    }
+
+    #[cfg(feature = "cargo-workspace")]
+    pub fn start_native_cargo_coverage(
+        &mut self,
+        selection: crate::cargo_workspace_store::CargoCoverageSelection,
+        cx: &mut Context<Self>,
+    ) -> Result<(
+        RustCoverageRunToken,
+        Task<Result<Option<SourceCoverageSnapshot>>>,
+    )> {
+        use crate::cargo_workspace::CargoTargetKind;
+        use gpui::FutureExt as _;
+        use proto::rust_coverage_task_response::Outcome;
+        use std::time::Duration;
+
+        let RustCoverageProviderStoreMode::Remote { project_id, client } = &self.mode else {
+            return Err(SourceCoverageUnsupportedHost.into());
+        };
+        if (*project_id == proto::REMOTE_SERVER_PROJECT_ID) == client.is_via_collab() {
+            return Err(SourceCoverageUnsupportedHost.into());
+        }
+        anyhow::ensure!(
+            self.native_cargo_capture.upgrade().is_none(),
+            "A Coverage Task is already running in this project"
+        );
+        let target_kind = match selection.target_kind {
+            CargoTargetKind::Binary => proto::RustCoverageTargetKind::Binary,
+            CargoTargetKind::Example => proto::RustCoverageTargetKind::Example,
+            _ => bail!("Coverage requires a binary or example target"),
+        };
+        let project_id = *project_id;
+        let client = client.clone();
+        let token = self.begin_run(cx)?;
+        let request_version = token
+            .request_version
+            .context("Coverage admission is missing")?;
+        let provider_id = SourceCoverageProviderId(RUST_COVERAGE_PROVIDER_ID.into());
+        let coverage = self.source_coverage_store.clone();
+        if let Err(error) = coverage.update(cx, |store, cx| {
+            store.mark_provider_status(provider_id.clone(), SourceCoverageStatus::Loading, None, cx)
+        }) {
+            self.cancel_run(token);
+            return Err(error);
+        }
+        let active = Rc::new(());
+        self.native_cargo_capture = Rc::downgrade(&active);
+        let request = proto::RunRustCoverageTask {
+            project_id,
+            operation_id: token.generation,
+            workspace_root: Some(selection.workspace.root.to_proto()),
+            package_manifest: Some(selection.package_manifest.to_proto()),
+            target_kind: target_kind as i32,
+            target_name: selection.target_name,
+            session_token: Vec::new(),
+            authorization: None,
+            preset_id: selection.preset_id,
+        };
+        let capture = cx.spawn(async move |this, cx| {
+            let _active = active;
+            let executor = cx.background_executor().clone();
+            let timeout = Duration::from_secs(3);
+            let session_timeout = if client.is_via_collab() {
+                Duration::from_secs(10)
+            } else {
+                timeout
+            };
+            let session = client
+                .request(proto::GetRustCoverageTaskSession {
+                    project_id: request.project_id,
+                    authorization: None,
+                })
+                .with_timeout(session_timeout, &executor)
+                .await;
+            let session = match session {
+                Ok(response) => response.map_err(map_remote_coverage_error)?,
+                Err(_) => {
+                    // The previous wire schema drops unknown envelopes. Only
+                    // classify a silent probe as legacy if the host still answers.
+                    client
+                        .request(proto::Ping {})
+                        .with_timeout(timeout, &executor)
+                        .await??;
+                    return Err(SourceCoverageUnsupportedHost.into());
+                }
+            };
+            anyhow::ensure!(
+                session.operation_id == 0
+                    && session.native_receiver == 0
+                    && session.authorization.is_none(),
+                "Coverage host returned an invalid session response"
+            );
+            let session_token = match session.outcome {
+                Some(Outcome::SessionToken(token)) if token.len() == 16 => token,
+                Some(Outcome::Failure(failure)) => {
+                    return Err(native_coverage_task_failure(failure));
+                }
+                _ => bail!("Coverage host did not issue a session"),
+            };
+            anyhow::ensure!(
+                request.preset_id.is_none() || session.supports_named_presets,
+                "This project host does not support named Coverage presets. Choose Default or update the host."
+            );
+            let validate = |store: &Self, cx: &App| {
+                anyhow::ensure!(
+                    store.is_run_current(token, cx)
+                        && !TrustedWorktrees::has_restricted_worktrees(&store.worktree_store, cx),
+                    crate::source_coverage::SourceCoverageSourceChanged
+                );
+                anyhow::Ok(())
+            };
+            this.read_with(cx, validate)??;
+            let cancel = util::defer({
+                let client = client.clone();
+                let executor = executor.clone();
+                let cancellation = proto::CancelRustCoverageTask {
+                    project_id: request.project_id,
+                    operation_id: request.operation_id,
+                    session_token: session_token.clone(),
+                    authorization: None,
+                };
+                move || {
+                    let task_executor = executor.clone();
+                    executor
+                        .spawn(async move {
+                            match client
+                                .request(cancellation)
+                                .with_timeout(timeout, &task_executor)
+                                .await
+                            {
+                                Ok(Ok(_)) => {}
+                                Ok(Err(error)) => log::debug!(
+                                    "Coverage cancellation could not reach its host: {error:#}"
+                                ),
+                                Err(error) => {
+                                    log::debug!("Coverage cancellation response expired: {error:#}")
+                                }
+                            }
+                        })
+                        .detach();
+                }
+            });
+            let response = client
+                .request(proto::RunRustCoverageTask {
+                    session_token,
+                    ..request
+                })
+                .await
+                .map_err(map_remote_coverage_error)?;
+            anyhow::ensure!(
+                response.operation_id == token.generation
+                    && response.native_receiver == 0
+                    && response.authorization.is_none(),
+                "Coverage host returned a response for a different Task"
+            );
+            let outcome = response
+                .outcome
+                .context("Coverage host did not report a Task outcome")?;
+            cancel.abort();
+            match outcome {
+                Outcome::Coverage(response) => {
+                    let snapshot = snapshot_from_proto(response)?;
+                    anyhow::ensure!(
+                        snapshot.provider_id == provider_id,
+                        "Coverage host returned a different provider"
+                    );
+                    this.read_with(cx, validate)??;
+                    coverage
+                        .update(cx, |store, cx| {
+                            store.replace_remote(snapshot, request_version, cx)
+                        })
+                        .map(Some)
+                }
+                Outcome::Cancelled(true) => Ok(None),
+                Outcome::Failure(failure) => Err(native_coverage_task_failure(failure)),
+                _ => bail!("Coverage host returned an invalid Task outcome"),
+            }
+        });
+        Ok((token, capture))
     }
 
     pub fn interpret_artifact_for_run(
@@ -1508,16 +2179,7 @@ impl RustCoverageProviderStore {
                     loaded_text.as_bytes(),
                     |absolute_path| {
                         roots.iter().find_map(|(worktree_id, root)| {
-                            let relative = absolute_path.strip_prefix(root).ok()?;
-                            let path = util::rel_path::RelPath::new(
-                                relative,
-                                util::paths::PathStyle::local(),
-                            )
-                            .ok()?;
-                            Some(ProjectPath {
-                                worktree_id: *worktree_id,
-                                path: path.as_ref().into(),
-                            })
+                            resolve_reported_source(*worktree_id, root, absolute_path)
                         })
                     },
                 )
@@ -1713,6 +2375,36 @@ fn map_remote_coverage_error(error: anyhow::Error) -> anyhow::Error {
         SourceCoverageUnsupportedHost.into()
     } else {
         anyhow::anyhow!("The Rust coverage host rejected the request: {error}")
+    }
+}
+
+#[cfg(feature = "cargo-workspace")]
+fn native_coverage_task_failure(failure: i32) -> anyhow::Error {
+    use proto::RustCoverageTaskFailure;
+
+    match RustCoverageTaskFailure::from_i32(failure) {
+        Some(RustCoverageTaskFailure::Unsupported) => SourceCoverageUnsupportedHost.into(),
+        Some(RustCoverageTaskFailure::Stale) => {
+            crate::source_coverage::SourceCoverageSourceChanged.into()
+        }
+        Some(RustCoverageTaskFailure::Restricted) => {
+            anyhow::anyhow!("Trust the producing worktree before running coverage")
+        }
+        Some(RustCoverageTaskFailure::InvalidSelection) => {
+            anyhow::anyhow!("Select a runnable target in the current host Cargo workspace")
+        }
+        Some(RustCoverageTaskFailure::Busy) => {
+            anyhow::anyhow!("A Coverage Task is already running on the producing host")
+        }
+        Some(RustCoverageTaskFailure::HostFailed) => {
+            anyhow::anyhow!("The producing host could not run Cargo LLVM coverage")
+        }
+        Some(RustCoverageTaskFailure::PresetUnavailable) => {
+            anyhow::anyhow!(
+                "The Coverage preset is unavailable on the producing host. Check its Cargo settings and named preset opt-in."
+            )
+        }
+        _ => anyhow::anyhow!("Coverage host reported an unknown Task failure"),
     }
 }
 

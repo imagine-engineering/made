@@ -7,7 +7,6 @@
   - [Update](./update.md)
   - [Uninstall](./uninstall.md)
 - [Troubleshooting](./troubleshooting.md)
-  - [Made Doctor](./doctor.md)
 
 # Working with Code
 
@@ -49,6 +48,7 @@
 - [AI by Company](./ai/by-company.md)
 - [Agents](./ai/agents.md)
   - [Zed Agent](./ai/zed-agent.md)
+  - [Specification Workflow](./ai/specification-workflow.md)
   - [External Agents](./ai/external-agents.md)
   - [Terminal Threads](./ai/terminal-threads.md)
 - [Agent Panel](./ai/agent-panel.md)
@@ -224,11 +224,11 @@
 - [Developing Zed](./development.md)
   - [Product Flavors](./development/product-flavors.md)
   - [Groovy JVM Product Candidate](./development/groovy.md)
+    - [Groovy Prerelease Preparation](./development/groovy-prerelease.md)
   - [macOS](./development/macos.md)
   - [Linux](./development/linux.md)
   - [Windows](./development/windows.md)
   - [FreeBSD](./development/freebsd.md)
-  - [Multiplayer Build Profiles](./development/multiplayer-tools.md)
   - [Using Debuggers](./development/debuggers.md)
   - [Performance](./performance.md)
   - [Glossary](./development/glossary.md)

@@ -1,3 +1,7 @@
+use std::collections::VecDeque;
+
+use graphics_core::evaluate::UnaryNumericOperation;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AddMode {
     Scalar,
@@ -10,6 +14,32 @@ pub(crate) enum AddMode {
     VectorLists,
     ScalarVectorLists,
     VectorScalarLists,
+    SubtractScalar,
+    SubtractLists,
+    SubtractInteger,
+    SubtractVector,
+    SubtractScalarVector,
+    SubtractVectorScalar,
+    SubtractIntegerLists,
+    SubtractVectorLists,
+    SubtractScalarVectorLists,
+    SubtractVectorScalarLists,
+    Divide(DivideMode),
+    ReciprocalScalar,
+    ReciprocalVector,
+    ReciprocalList,
+    ReciprocalVectorList,
+    UnaryNumeric(UnaryNumericOperation, UnaryNumericMode),
+    AbsoluteValueInteger,
+    AbsoluteValueIntegerList,
+    RootScalar,
+    RootLists,
+    RootVector,
+    RootScalarVector,
+    RootVectorScalar,
+    RootVectorLists,
+    RootScalarVectorLists,
+    RootVectorScalarLists,
     Sort,
     MultiplyScalar,
     MultiplyLists,
@@ -27,7 +57,63 @@ pub(crate) enum AddMode {
     MixColor,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DivideMode {
+    Scalar,
+    Lists,
+    Integer,
+    Vector,
+    ScalarVector,
+    VectorScalar,
+    IntegerLists,
+    VectorLists,
+    ScalarVectorLists,
+    VectorScalarLists,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UnaryNumericMode {
+    Scalar,
+    Vector,
+    List,
+    VectorList,
+}
+
 impl AddMode {
+    pub(crate) fn unary_numeric_operation(self) -> Option<UnaryNumericOperation> {
+        match self {
+            Self::UnaryNumeric(operation, _) => Some(operation),
+            Self::AbsoluteValueInteger | Self::AbsoluteValueIntegerList => {
+                Some(UnaryNumericOperation::AbsoluteValue)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn has_single_input(self) -> bool {
+        self.is_reciprocal() || self.unary_numeric_operation().is_some()
+    }
+
+    pub(crate) fn is_divide(self) -> bool {
+        matches!(self, Self::Divide(_))
+    }
+
+    pub(crate) fn is_subtract(self) -> bool {
+        matches!(
+            self,
+            Self::SubtractScalar
+                | Self::SubtractLists
+                | Self::SubtractInteger
+                | Self::SubtractVector
+                | Self::SubtractScalarVector
+                | Self::SubtractVectorScalar
+                | Self::SubtractIntegerLists
+                | Self::SubtractVectorLists
+                | Self::SubtractScalarVectorLists
+                | Self::SubtractVectorScalarLists
+        )
+    }
+
     pub(crate) fn is_multiply(self) -> bool {
         matches!(
             self,
@@ -46,6 +132,30 @@ impl AddMode {
         )
     }
 
+    pub(crate) fn is_root(self) -> bool {
+        matches!(
+            self,
+            Self::RootScalar
+                | Self::RootLists
+                | Self::RootVector
+                | Self::RootScalarVector
+                | Self::RootVectorScalar
+                | Self::RootVectorLists
+                | Self::RootScalarVectorLists
+                | Self::RootVectorScalarLists
+        )
+    }
+
+    pub(crate) fn is_reciprocal(self) -> bool {
+        matches!(
+            self,
+            Self::ReciprocalScalar
+                | Self::ReciprocalVector
+                | Self::ReciprocalList
+                | Self::ReciprocalVectorList
+        )
+    }
+
     pub(crate) fn is_affine(self) -> bool {
         matches!(self, Self::MultiplyAffine | Self::MultiplyAffineLists)
     }
@@ -58,6 +168,26 @@ impl AddMode {
                 | Self::VectorLists
                 | Self::ScalarVectorLists
                 | Self::VectorScalarLists
+                | Self::SubtractLists
+                | Self::SubtractIntegerLists
+                | Self::SubtractVectorLists
+                | Self::SubtractScalarVectorLists
+                | Self::SubtractVectorScalarLists
+                | Self::Divide(
+                    DivideMode::Lists
+                        | DivideMode::IntegerLists
+                        | DivideMode::VectorLists
+                        | DivideMode::ScalarVectorLists
+                        | DivideMode::VectorScalarLists
+                )
+                | Self::ReciprocalList
+                | Self::ReciprocalVectorList
+                | Self::UnaryNumeric(_, UnaryNumericMode::List | UnaryNumericMode::VectorList)
+                | Self::AbsoluteValueIntegerList
+                | Self::RootLists
+                | Self::RootVectorLists
+                | Self::RootScalarVectorLists
+                | Self::RootVectorScalarLists
                 | Self::MultiplyLists
                 | Self::MultiplyIntegerLists
                 | Self::MultiplyVectorLists
@@ -74,6 +204,23 @@ impl AddMode {
                 | Self::VectorScalar
                 | Self::VectorLists
                 | Self::VectorScalarLists
+                | Self::SubtractVector
+                | Self::SubtractVectorScalar
+                | Self::SubtractVectorLists
+                | Self::SubtractVectorScalarLists
+                | Self::Divide(
+                    DivideMode::Vector
+                        | DivideMode::VectorScalar
+                        | DivideMode::VectorLists
+                        | DivideMode::VectorScalarLists
+                )
+                | Self::ReciprocalVector
+                | Self::ReciprocalVectorList
+                | Self::UnaryNumeric(_, UnaryNumericMode::Vector | UnaryNumericMode::VectorList)
+                | Self::RootVector
+                | Self::RootVectorScalar
+                | Self::RootVectorLists
+                | Self::RootVectorScalarLists
                 | Self::MultiplyVector
                 | Self::MultiplyVectorScalar
                 | Self::MultiplyVectorLists
@@ -88,6 +235,20 @@ impl AddMode {
                 | Self::ScalarVector
                 | Self::VectorLists
                 | Self::ScalarVectorLists
+                | Self::SubtractVector
+                | Self::SubtractScalarVector
+                | Self::SubtractVectorLists
+                | Self::SubtractScalarVectorLists
+                | Self::Divide(
+                    DivideMode::Vector
+                        | DivideMode::ScalarVector
+                        | DivideMode::VectorLists
+                        | DivideMode::ScalarVectorLists
+                )
+                | Self::RootVector
+                | Self::RootScalarVector
+                | Self::RootVectorLists
+                | Self::RootScalarVectorLists
                 | Self::MultiplyVector
                 | Self::MultiplyScalarVector
                 | Self::MultiplyVectorLists
@@ -107,6 +268,13 @@ enum Inputs {
     VectorLists(Vec<[f64; 2]>, Vec<[f64; 2]>),
     ScalarVectorLists(Vec<f64>, Vec<[f64; 2]>),
     VectorScalarLists(Vec<[f64; 2]>, Vec<f64>),
+    Subtract(NumericPairInputs),
+    Divide(NumericPairInputs),
+    Reciprocal(UnaryNumericInputs),
+    UnaryNumeric(UnaryNumericOperation, UnaryNumericInputs),
+    AbsoluteValueInteger(i64),
+    AbsoluteValueIntegerList(Vec<i64>),
+    Root(RootInputs),
     Sort(Vec<f64>, Vec<f64>, bool),
     Multiply(MultiplyInputs),
     InvertColor([f32; 4]),
@@ -130,6 +298,176 @@ enum Output {
     Color([f32; 4]),
 }
 
+enum NumericPairInputs {
+    Scalar(f64, f64),
+    Lists(Vec<f64>, Vec<f64>),
+    Integer(i64, i64),
+    Vector([f64; 2], [f64; 2]),
+    ScalarVector(f64, [f64; 2]),
+    VectorScalar([f64; 2], f64),
+    IntegerLists(Vec<i64>, Vec<i64>),
+    VectorLists(Vec<[f64; 2]>, Vec<[f64; 2]>),
+    ScalarVectorLists(Vec<f64>, Vec<[f64; 2]>),
+    VectorScalarLists(Vec<[f64; 2]>, Vec<f64>),
+}
+
+impl NumericPairInputs {
+    fn same_values(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Scalar(left, right), Self::Scalar(other_left, other_right)) => {
+                left.to_bits() == other_left.to_bits() && right.to_bits() == other_right.to_bits()
+            }
+            (Self::Lists(left, right), Self::Lists(other_left, other_right)) => {
+                same_values(left, other_left) && same_values(right, other_right)
+            }
+            (Self::Integer(left, right), Self::Integer(other_left, other_right)) => {
+                left == other_left && right == other_right
+            }
+            (Self::Vector(left, right), Self::Vector(other_left, other_right)) => {
+                same_values(left, other_left) && same_values(right, other_right)
+            }
+            (Self::ScalarVector(left, right), Self::ScalarVector(other_left, other_right)) => {
+                left.to_bits() == other_left.to_bits() && same_values(right, other_right)
+            }
+            (Self::VectorScalar(left, right), Self::VectorScalar(other_left, other_right)) => {
+                same_values(left, other_left) && right.to_bits() == other_right.to_bits()
+            }
+            (Self::IntegerLists(left, right), Self::IntegerLists(other_left, other_right)) => {
+                left == other_left && right == other_right
+            }
+            (Self::VectorLists(left, right), Self::VectorLists(other_left, other_right)) => {
+                same_vectors(left, other_left) && same_vectors(right, other_right)
+            }
+            (
+                Self::ScalarVectorLists(left, right),
+                Self::ScalarVectorLists(other_left, other_right),
+            ) => same_values(left, other_left) && same_vectors(right, other_right),
+            (
+                Self::VectorScalarLists(left, right),
+                Self::VectorScalarLists(other_left, other_right),
+            ) => same_vectors(left, other_left) && same_values(right, other_right),
+            _ => false,
+        }
+    }
+
+    fn evaluate_subtract(&self) -> Result<Output, graphics_core::AddEvaluationError> {
+        use graphics_core::evaluate as source;
+
+        Ok(match self {
+            Self::Scalar(left, right) => Output::Scalar(source::evaluate_subtract(*left, *right)?),
+            Self::Lists(left, right) => {
+                Output::Lists(source::evaluate_subtract_lists(left, right)?)
+            }
+            Self::Integer(left, right) => {
+                Output::Integer(source::evaluate_subtract_i64(*left, *right)?)
+            }
+            Self::Vector(left, right) => {
+                Output::Vector(source::evaluate_subtract_vector(*left, *right)?)
+            }
+            Self::ScalarVector(left, right) => {
+                Output::Vector(source::evaluate_subtract_scalar_vector(*left, *right)?)
+            }
+            Self::VectorScalar(left, right) => {
+                Output::Vector(source::evaluate_subtract_vector_scalar(*left, *right)?)
+            }
+            Self::IntegerLists(left, right) => {
+                Output::IntegerLists(source::evaluate_subtract_i64_lists(left, right)?)
+            }
+            Self::VectorLists(left, right) => {
+                Output::VectorLists(source::evaluate_subtract_vector_lists(left, right)?)
+            }
+            Self::ScalarVectorLists(left, right) => {
+                Output::VectorLists(source::evaluate_subtract_scalar_vector_lists(left, right)?)
+            }
+            Self::VectorScalarLists(left, right) => {
+                Output::VectorLists(source::evaluate_subtract_vector_scalar_lists(left, right)?)
+            }
+        })
+    }
+
+    fn evaluate_divide(&self) -> Result<Output, graphics_core::AddEvaluationError> {
+        use graphics_core::evaluate as source;
+
+        Ok(match self {
+            Self::Scalar(numerator, denominator) => {
+                Output::Scalar(source::evaluate_divide(*numerator, *denominator)?)
+            }
+            Self::Lists(numerators, denominators) => {
+                Output::Lists(source::evaluate_divide_lists(numerators, denominators)?)
+            }
+            Self::Integer(numerator, denominator) => {
+                Output::Integer(source::evaluate_divide_i64(*numerator, *denominator)?)
+            }
+            Self::Vector(numerator, denominator) => {
+                Output::Vector(source::evaluate_divide_vector(*numerator, *denominator)?)
+            }
+            Self::ScalarVector(numerator, denominator) => Output::Vector(
+                source::evaluate_divide_scalar_vector(*numerator, *denominator)?,
+            ),
+            Self::VectorScalar(numerator, denominator) => Output::Vector(
+                source::evaluate_divide_vector_scalar(*numerator, *denominator)?,
+            ),
+            Self::IntegerLists(numerators, denominators) => {
+                Output::IntegerLists(source::evaluate_divide_i64_lists(numerators, denominators)?)
+            }
+            Self::VectorLists(numerators, denominators) => Output::VectorLists(
+                source::evaluate_divide_vector_lists(numerators, denominators)?,
+            ),
+            Self::ScalarVectorLists(numerators, denominators) => Output::VectorLists(
+                source::evaluate_divide_scalar_vector_lists(numerators, denominators)?,
+            ),
+            Self::VectorScalarLists(numerators, denominators) => Output::VectorLists(
+                source::evaluate_divide_vector_scalar_lists(numerators, denominators)?,
+            ),
+        })
+    }
+
+    fn expression(&self, symbol: char) -> String {
+        match self {
+            Self::Scalar(left, right) => format!("{left} {symbol} {right}"),
+            Self::Lists(left, right) => format!("{left:?} {symbol} {right:?}"),
+            Self::Integer(left, right) => format!("{left} {symbol} {right}"),
+            Self::Vector(left, right) => format!("{left:?} {symbol} {right:?}"),
+            Self::ScalarVector(left, right) => format!("{left} {symbol} {right:?}"),
+            Self::VectorScalar(left, right) => format!("{left:?} {symbol} {right}"),
+            Self::IntegerLists(left, right) => format!("{left:?} {symbol} {right:?}"),
+            Self::VectorLists(left, right) => format!("{left:?} {symbol} {right:?}"),
+            Self::ScalarVectorLists(left, right) => format!("{left:?} {symbol} {right:?}"),
+            Self::VectorScalarLists(left, right) => format!("{left:?} {symbol} {right:?}"),
+        }
+    }
+
+    fn subtract_mode(&self) -> AddMode {
+        match self {
+            Self::Scalar(..) => AddMode::SubtractScalar,
+            Self::Lists(..) => AddMode::SubtractLists,
+            Self::Integer(..) => AddMode::SubtractInteger,
+            Self::Vector(..) => AddMode::SubtractVector,
+            Self::ScalarVector(..) => AddMode::SubtractScalarVector,
+            Self::VectorScalar(..) => AddMode::SubtractVectorScalar,
+            Self::IntegerLists(..) => AddMode::SubtractIntegerLists,
+            Self::VectorLists(..) => AddMode::SubtractVectorLists,
+            Self::ScalarVectorLists(..) => AddMode::SubtractScalarVectorLists,
+            Self::VectorScalarLists(..) => AddMode::SubtractVectorScalarLists,
+        }
+    }
+
+    fn divide_mode(&self) -> AddMode {
+        AddMode::Divide(match self {
+            Self::Scalar(..) => DivideMode::Scalar,
+            Self::Lists(..) => DivideMode::Lists,
+            Self::Integer(..) => DivideMode::Integer,
+            Self::Vector(..) => DivideMode::Vector,
+            Self::ScalarVector(..) => DivideMode::ScalarVector,
+            Self::VectorScalar(..) => DivideMode::VectorScalar,
+            Self::IntegerLists(..) => DivideMode::IntegerLists,
+            Self::VectorLists(..) => DivideMode::VectorLists,
+            Self::ScalarVectorLists(..) => DivideMode::ScalarVectorLists,
+            Self::VectorScalarLists(..) => DivideMode::VectorScalarLists,
+        })
+    }
+}
+
 impl Output {
     fn text(&self) -> String {
         match self {
@@ -143,6 +481,212 @@ impl Output {
             Self::Affine(value) => format!("{value:?}"),
             Self::AffineLists(value) => format!("{value:?}"),
             Self::Color(value) => format!("{value:?}"),
+        }
+    }
+}
+
+enum UnaryNumericInputs {
+    Scalar(f64),
+    Vector([f64; 2]),
+    List(Vec<f64>),
+    VectorList(Vec<[f64; 2]>),
+}
+
+impl UnaryNumericInputs {
+    fn parse(mode: UnaryNumericMode, value: &str, value_y: &str) -> Result<Self, String> {
+        Ok(match mode {
+            UnaryNumericMode::Scalar => Self::Scalar(parse_number(value, "value")?),
+            UnaryNumericMode::Vector => Self::Vector(parse_vector(value, value_y, "value")?),
+            UnaryNumericMode::List => Self::List(parse_number_list(value, "values")?),
+            UnaryNumericMode::VectorList => {
+                Self::VectorList(parse_vector_list(value, value_y, "value")?)
+            }
+        })
+    }
+
+    fn reciprocal_mode(&self) -> AddMode {
+        match self {
+            Self::Scalar(_) => AddMode::ReciprocalScalar,
+            Self::Vector(_) => AddMode::ReciprocalVector,
+            Self::List(_) => AddMode::ReciprocalList,
+            Self::VectorList(_) => AddMode::ReciprocalVectorList,
+        }
+    }
+
+    fn mode(&self) -> UnaryNumericMode {
+        match self {
+            Self::Scalar(_) => UnaryNumericMode::Scalar,
+            Self::Vector(_) => UnaryNumericMode::Vector,
+            Self::List(_) => UnaryNumericMode::List,
+            Self::VectorList(_) => UnaryNumericMode::VectorList,
+        }
+    }
+
+    fn same_values(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Scalar(first), Self::Scalar(second)) => first.to_bits() == second.to_bits(),
+            (Self::Vector(first), Self::Vector(second)) => same_values(first, second),
+            (Self::List(first), Self::List(second)) => same_values(first, second),
+            (Self::VectorList(first), Self::VectorList(second)) => same_vectors(first, second),
+            _ => false,
+        }
+    }
+
+    fn evaluate_reciprocal(&self) -> Result<Output, EvaluationError> {
+        use graphics_core::evaluate;
+        Ok(match self {
+            Self::Scalar(value) => Output::Scalar(evaluate::evaluate_reciprocal(*value)?),
+            Self::Vector(value) => Output::Vector(evaluate::evaluate_reciprocal_vector(*value)?),
+            Self::List(values) => Output::Lists(evaluate::evaluate_reciprocal_list(values)?),
+            Self::VectorList(values) => {
+                Output::VectorLists(evaluate::evaluate_reciprocal_vector_list(values)?)
+            }
+        })
+    }
+
+    fn evaluate_unary_numeric(
+        &self,
+        operation: UnaryNumericOperation,
+    ) -> Result<Output, EvaluationError> {
+        Ok(match self {
+            Self::Scalar(value) => Output::Scalar(operation.evaluate_scalar(*value)?),
+            Self::Vector(value) => Output::Vector(operation.evaluate_vector(*value)?),
+            Self::List(values) => Output::Lists(operation.evaluate_list(values)?),
+            Self::VectorList(values) => {
+                Output::VectorLists(operation.evaluate_vector_list(values)?)
+            }
+        })
+    }
+
+    fn expression(&self, operation: &str) -> String {
+        match self {
+            Self::Scalar(value) => format!("{operation} of {value}"),
+            Self::Vector(value) => format!("{operation} of {value:?}"),
+            Self::List(values) => format!("{operation} of {values:?}"),
+            Self::VectorList(values) => format!("{operation} of {values:?}"),
+        }
+    }
+}
+
+enum RootInputs {
+    Scalar(f64, f64),
+    Lists(Vec<f64>, Vec<f64>),
+    Vector([f64; 2], [f64; 2]),
+    ScalarVector(f64, [f64; 2]),
+    VectorScalar([f64; 2], f64),
+    VectorLists(Vec<[f64; 2]>, Vec<[f64; 2]>),
+    ScalarVectorLists(Vec<f64>, Vec<[f64; 2]>),
+    VectorScalarLists(Vec<[f64; 2]>, Vec<f64>),
+}
+
+impl RootInputs {
+    fn mode(&self) -> AddMode {
+        match self {
+            Self::Scalar(..) => AddMode::RootScalar,
+            Self::Lists(..) => AddMode::RootLists,
+            Self::Vector(..) => AddMode::RootVector,
+            Self::ScalarVector(..) => AddMode::RootScalarVector,
+            Self::VectorScalar(..) => AddMode::RootVectorScalar,
+            Self::VectorLists(..) => AddMode::RootVectorLists,
+            Self::ScalarVectorLists(..) => AddMode::RootScalarVectorLists,
+            Self::VectorScalarLists(..) => AddMode::RootVectorScalarLists,
+        }
+    }
+
+    fn same_values(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Scalar(radicand, degree), Self::Scalar(other_radicand, other_degree)) => {
+                radicand.to_bits() == other_radicand.to_bits()
+                    && degree.to_bits() == other_degree.to_bits()
+            }
+            (Self::Lists(radicands, degrees), Self::Lists(other_radicands, other_degrees)) => {
+                same_values(radicands, other_radicands) && same_values(degrees, other_degrees)
+            }
+            (Self::Vector(radicand, degree), Self::Vector(other_radicand, other_degree)) => {
+                same_values(radicand, other_radicand) && same_values(degree, other_degree)
+            }
+            (
+                Self::ScalarVector(radicand, degree),
+                Self::ScalarVector(other_radicand, other_degree),
+            ) => {
+                radicand.to_bits() == other_radicand.to_bits() && same_values(degree, other_degree)
+            }
+            (
+                Self::VectorScalar(radicand, degree),
+                Self::VectorScalar(other_radicand, other_degree),
+            ) => {
+                same_values(radicand, other_radicand) && degree.to_bits() == other_degree.to_bits()
+            }
+            (
+                Self::VectorLists(radicands, degrees),
+                Self::VectorLists(other_radicands, other_degrees),
+            ) => same_vectors(radicands, other_radicands) && same_vectors(degrees, other_degrees),
+            (
+                Self::ScalarVectorLists(radicands, degrees),
+                Self::ScalarVectorLists(other_radicands, other_degrees),
+            ) => same_values(radicands, other_radicands) && same_vectors(degrees, other_degrees),
+            (
+                Self::VectorScalarLists(radicands, degrees),
+                Self::VectorScalarLists(other_radicands, other_degrees),
+            ) => same_vectors(radicands, other_radicands) && same_values(degrees, other_degrees),
+            _ => false,
+        }
+    }
+
+    fn evaluate(&self) -> Result<Output, EvaluationError> {
+        use graphics_core::evaluate;
+        Ok(match self {
+            Self::Scalar(radicand, degree) => {
+                Output::Scalar(evaluate::evaluate_root(*radicand, *degree)?)
+            }
+            Self::Lists(radicands, degrees) => {
+                Output::Lists(evaluate::evaluate_root_lists(radicands, degrees)?)
+            }
+            Self::Vector(radicand, degree) => {
+                Output::Vector(evaluate::evaluate_root_vector(*radicand, *degree)?)
+            }
+            Self::ScalarVector(radicand, degree) => {
+                Output::Vector(evaluate::evaluate_root_scalar_vector(*radicand, *degree)?)
+            }
+            Self::VectorScalar(radicand, degree) => {
+                Output::Vector(evaluate::evaluate_root_vector_scalar(*radicand, *degree)?)
+            }
+            Self::VectorLists(radicands, degrees) => {
+                Output::VectorLists(evaluate::evaluate_root_vector_lists(radicands, degrees)?)
+            }
+            Self::ScalarVectorLists(radicands, degrees) => Output::VectorLists(
+                evaluate::evaluate_root_scalar_vector_lists(radicands, degrees)?,
+            ),
+            Self::VectorScalarLists(radicands, degrees) => Output::VectorLists(
+                evaluate::evaluate_root_vector_scalar_lists(radicands, degrees)?,
+            ),
+        })
+    }
+
+    fn expression(&self) -> String {
+        match self {
+            Self::Scalar(radicand, degree) => format!("Root of {radicand} with degree {degree}"),
+            Self::Lists(radicands, degrees) => {
+                format!("Root of {radicands:?} with degree {degrees:?}")
+            }
+            Self::Vector(radicand, degree) => {
+                format!("Root of {radicand:?} with degree {degree:?}")
+            }
+            Self::ScalarVector(radicand, degree) => {
+                format!("Root of {radicand} with degree {degree:?}")
+            }
+            Self::VectorScalar(radicand, degree) => {
+                format!("Root of {radicand:?} with degree {degree}")
+            }
+            Self::VectorLists(radicands, degrees) => {
+                format!("Root of {radicands:?} with degree {degrees:?}")
+            }
+            Self::ScalarVectorLists(radicands, degrees) => {
+                format!("Root of {radicands:?} with degree {degrees:?}")
+            }
+            Self::VectorScalarLists(radicands, degrees) => {
+                format!("Root of {radicands:?} with degree {degrees:?}")
+            }
         }
     }
 }
@@ -362,6 +906,17 @@ struct Evaluation {
 }
 
 impl Inputs {
+    fn unary_numeric_mode(&self) -> Option<AddMode> {
+        match self {
+            Self::UnaryNumeric(operation, inputs) => {
+                Some(AddMode::UnaryNumeric(*operation, inputs.mode()))
+            }
+            Self::AbsoluteValueInteger(_) => Some(AddMode::AbsoluteValueInteger),
+            Self::AbsoluteValueIntegerList(_) => Some(AddMode::AbsoluteValueIntegerList),
+            _ => None,
+        }
+    }
+
     fn same_values(&self, other: &Self) -> bool {
         match (self, other) {
             (
@@ -393,6 +948,24 @@ impl Inputs {
                 augend.to_bits() == other_augend.to_bits()
                     && addend.to_bits() == other_addend.to_bits()
             }
+            (Self::Subtract(inputs), Self::Subtract(other_inputs))
+            | (Self::Divide(inputs), Self::Divide(other_inputs)) => {
+                inputs.same_values(other_inputs)
+            }
+            (Self::Reciprocal(inputs), Self::Reciprocal(other_inputs)) => {
+                inputs.same_values(other_inputs)
+            }
+            (
+                Self::UnaryNumeric(operation, inputs),
+                Self::UnaryNumeric(other_operation, other_inputs),
+            ) => operation == other_operation && inputs.same_values(other_inputs),
+            (Self::AbsoluteValueInteger(first), Self::AbsoluteValueInteger(second)) => {
+                first == second
+            }
+            (Self::AbsoluteValueIntegerList(first), Self::AbsoluteValueIntegerList(second)) => {
+                first == second
+            }
+            (Self::Root(inputs), Self::Root(other_inputs)) => inputs.same_values(other_inputs),
             (Self::Lists(augend, addend), Self::Lists(other_augend, other_addend)) => {
                 same_values(augend, other_augend) && same_values(addend, other_addend)
             }
@@ -458,6 +1031,17 @@ impl Inputs {
                 graphics_core::raster::evaluate_invert_color_channels(*channels)?,
             ),
             Self::Multiply(inputs) => inputs.evaluate()?,
+            Self::Subtract(inputs) => inputs.evaluate_subtract()?,
+            Self::Divide(inputs) => inputs.evaluate_divide()?,
+            Self::Reciprocal(inputs) => inputs.evaluate_reciprocal()?,
+            Self::UnaryNumeric(operation, inputs) => inputs.evaluate_unary_numeric(*operation)?,
+            Self::AbsoluteValueInteger(value) => Output::Integer(
+                graphics_core::evaluate::evaluate_absolute_value_i64(*value)?,
+            ),
+            Self::AbsoluteValueIntegerList(values) => Output::IntegerLists(
+                graphics_core::evaluate::evaluate_absolute_value_i64_list(values)?,
+            ),
+            Self::Root(inputs) => inputs.evaluate()?,
             Self::Scalar(augend, addend) => {
                 Output::Scalar(graphics_core::evaluate_add(*augend, *addend))
             }
@@ -510,6 +1094,13 @@ impl Inputs {
             ),
             Self::InvertColor(channels) => format!("Invert RGBA {channels:?}"),
             Self::Multiply(inputs) => inputs.expression(),
+            Self::Subtract(inputs) => inputs.expression('−'),
+            Self::Divide(inputs) => inputs.expression('÷'),
+            Self::Reciprocal(inputs) => inputs.expression("Reciprocal"),
+            Self::UnaryNumeric(operation, inputs) => inputs.expression(operation.name()),
+            Self::AbsoluteValueInteger(value) => format!("Absolute Value of {value}"),
+            Self::AbsoluteValueIntegerList(values) => format!("Absolute Value of {values:?}"),
+            Self::Root(inputs) => inputs.expression(),
             Self::Scalar(augend, addend) => format!("{augend} + {addend}"),
             Self::Lists(augend, addend) => format!("{augend:?} + {addend:?}"),
             Self::Integer(augend, addend) => format!("{augend} + {addend}"),
@@ -1038,6 +1629,154 @@ impl GraphicsSession {
                 parse_number(augend, "augend")?,
                 parse_number(addend, "addend")?,
             ),
+            AddMode::SubtractScalar => Inputs::Subtract(NumericPairInputs::Scalar(
+                parse_number(augend, "minuend")?,
+                parse_number(addend, "subtrahend")?,
+            )),
+            AddMode::SubtractLists => Inputs::Subtract(NumericPairInputs::Lists(
+                parse_number_list(augend, "minuends")?,
+                parse_number_list(addend, "subtrahends")?,
+            )),
+            AddMode::SubtractInteger => Inputs::Subtract(NumericPairInputs::Integer(
+                parse_integer(augend, "minuend")?,
+                parse_integer(addend, "subtrahend")?,
+            )),
+            AddMode::SubtractVector => Inputs::Subtract(NumericPairInputs::Vector(
+                parse_vector(augend, augend_y, "minuend")?,
+                parse_vector(addend, addend_y, "subtrahend")?,
+            )),
+            AddMode::SubtractScalarVector => Inputs::Subtract(NumericPairInputs::ScalarVector(
+                parse_number(augend, "minuend")?,
+                parse_vector(addend, addend_y, "subtrahend")?,
+            )),
+            AddMode::SubtractVectorScalar => Inputs::Subtract(NumericPairInputs::VectorScalar(
+                parse_vector(augend, augend_y, "minuend")?,
+                parse_number(addend, "subtrahend")?,
+            )),
+            AddMode::SubtractIntegerLists => Inputs::Subtract(NumericPairInputs::IntegerLists(
+                parse_integer_list(augend, "minuends")?,
+                parse_integer_list(addend, "subtrahends")?,
+            )),
+            AddMode::SubtractVectorLists => Inputs::Subtract(NumericPairInputs::VectorLists(
+                parse_vector_list(augend, augend_y, "minuend")?,
+                parse_vector_list(addend, addend_y, "subtrahend")?,
+            )),
+            AddMode::SubtractScalarVectorLists => {
+                Inputs::Subtract(NumericPairInputs::ScalarVectorLists(
+                    parse_number_list(augend, "minuends")?,
+                    parse_vector_list(addend, addend_y, "subtrahend")?,
+                ))
+            }
+            AddMode::SubtractVectorScalarLists => {
+                Inputs::Subtract(NumericPairInputs::VectorScalarLists(
+                    parse_vector_list(augend, augend_y, "minuend")?,
+                    parse_number_list(addend, "subtrahends")?,
+                ))
+            }
+            AddMode::Divide(mode) => Inputs::Divide(match mode {
+                DivideMode::Scalar => NumericPairInputs::Scalar(
+                    parse_number(augend, "numerator")?,
+                    parse_number(addend, "denominator")?,
+                ),
+                DivideMode::Lists => NumericPairInputs::Lists(
+                    parse_number_list(augend, "numerators")?,
+                    parse_number_list(addend, "denominators")?,
+                ),
+                DivideMode::Integer => NumericPairInputs::Integer(
+                    parse_integer(augend, "numerator")?,
+                    parse_integer(addend, "denominator")?,
+                ),
+                DivideMode::Vector => NumericPairInputs::Vector(
+                    parse_vector(augend, augend_y, "numerator")?,
+                    parse_vector(addend, addend_y, "denominator")?,
+                ),
+                DivideMode::ScalarVector => NumericPairInputs::ScalarVector(
+                    parse_number(augend, "numerator")?,
+                    parse_vector(addend, addend_y, "denominator")?,
+                ),
+                DivideMode::VectorScalar => NumericPairInputs::VectorScalar(
+                    parse_vector(augend, augend_y, "numerator")?,
+                    parse_number(addend, "denominator")?,
+                ),
+                DivideMode::IntegerLists => NumericPairInputs::IntegerLists(
+                    parse_integer_list(augend, "numerators")?,
+                    parse_integer_list(addend, "denominators")?,
+                ),
+                DivideMode::VectorLists => NumericPairInputs::VectorLists(
+                    parse_vector_list(augend, augend_y, "numerator")?,
+                    parse_vector_list(addend, addend_y, "denominator")?,
+                ),
+                DivideMode::ScalarVectorLists => NumericPairInputs::ScalarVectorLists(
+                    parse_number_list(augend, "numerators")?,
+                    parse_vector_list(addend, addend_y, "denominator")?,
+                ),
+                DivideMode::VectorScalarLists => NumericPairInputs::VectorScalarLists(
+                    parse_vector_list(augend, augend_y, "numerator")?,
+                    parse_number_list(addend, "denominators")?,
+                ),
+            }),
+            AddMode::ReciprocalScalar => Inputs::Reciprocal(UnaryNumericInputs::parse(
+                UnaryNumericMode::Scalar,
+                augend,
+                augend_y,
+            )?),
+            AddMode::ReciprocalVector => Inputs::Reciprocal(UnaryNumericInputs::parse(
+                UnaryNumericMode::Vector,
+                augend,
+                augend_y,
+            )?),
+            AddMode::ReciprocalList => Inputs::Reciprocal(UnaryNumericInputs::parse(
+                UnaryNumericMode::List,
+                augend,
+                augend_y,
+            )?),
+            AddMode::ReciprocalVectorList => Inputs::Reciprocal(UnaryNumericInputs::parse(
+                UnaryNumericMode::VectorList,
+                augend,
+                augend_y,
+            )?),
+            AddMode::UnaryNumeric(operation, mode) => Inputs::UnaryNumeric(
+                operation,
+                UnaryNumericInputs::parse(mode, augend, augend_y)?,
+            ),
+            AddMode::AbsoluteValueInteger => {
+                Inputs::AbsoluteValueInteger(parse_integer(augend, "value")?)
+            }
+            AddMode::AbsoluteValueIntegerList => {
+                Inputs::AbsoluteValueIntegerList(parse_integer_list(augend, "values")?)
+            }
+            AddMode::RootScalar => Inputs::Root(RootInputs::Scalar(
+                parse_number(augend, "radicand")?,
+                parse_number(addend, "degree")?,
+            )),
+            AddMode::RootLists => Inputs::Root(RootInputs::Lists(
+                parse_number_list(augend, "radicands")?,
+                parse_number_list(addend, "degrees")?,
+            )),
+            AddMode::RootVector => Inputs::Root(RootInputs::Vector(
+                parse_vector(augend, augend_y, "radicand")?,
+                parse_vector(addend, addend_y, "degree")?,
+            )),
+            AddMode::RootScalarVector => Inputs::Root(RootInputs::ScalarVector(
+                parse_number(augend, "radicand")?,
+                parse_vector(addend, addend_y, "degree")?,
+            )),
+            AddMode::RootVectorScalar => Inputs::Root(RootInputs::VectorScalar(
+                parse_vector(augend, augend_y, "radicand")?,
+                parse_number(addend, "degree")?,
+            )),
+            AddMode::RootVectorLists => Inputs::Root(RootInputs::VectorLists(
+                parse_vector_list(augend, augend_y, "radicand")?,
+                parse_vector_list(addend, addend_y, "degree")?,
+            )),
+            AddMode::RootScalarVectorLists => Inputs::Root(RootInputs::ScalarVectorLists(
+                parse_number_list(augend, "radicands")?,
+                parse_vector_list(addend, addend_y, "degree")?,
+            )),
+            AddMode::RootVectorScalarLists => Inputs::Root(RootInputs::VectorScalarLists(
+                parse_vector_list(augend, augend_y, "radicand")?,
+                parse_number_list(addend, "degrees")?,
+            )),
             AddMode::Lists => Inputs::Lists(
                 parse_number_list(augend, "augend")?,
                 parse_number_list(addend, "addend")?,
@@ -1135,12 +1874,24 @@ impl GraphicsSession {
                 _ => format!("Last valid result: {}", self.result_text()),
             };
         }
+        let evaluated_unary_mode = self.evaluation.inputs.unary_numeric_mode();
         if (self.mode == AddMode::MixColor)
             != matches!(self.evaluation.inputs, Inputs::MixColor { .. })
             || (self.mode == AddMode::InvertColor)
                 != matches!(self.evaluation.inputs, Inputs::InvertColor(..))
             || (self.mode == AddMode::Sort) != matches!(self.evaluation.inputs, Inputs::Sort(..))
             || self.mode.is_multiply() != matches!(self.evaluation.inputs, Inputs::Multiply(..))
+            || (self.mode.is_subtract() || matches!(&self.evaluation.inputs, Inputs::Subtract(_)))
+                && !matches!(&self.evaluation.inputs, Inputs::Subtract(inputs) if inputs.subtract_mode() == self.mode)
+            || (self.mode.is_divide() || matches!(&self.evaluation.inputs, Inputs::Divide(_)))
+                && !matches!(&self.evaluation.inputs, Inputs::Divide(inputs) if inputs.divide_mode() == self.mode)
+            || (self.mode.is_reciprocal()
+                || matches!(&self.evaluation.inputs, Inputs::Reciprocal(_)))
+                && !matches!(&self.evaluation.inputs, Inputs::Reciprocal(inputs) if inputs.reciprocal_mode() == self.mode)
+            || (self.mode.unary_numeric_operation().is_some() || evaluated_unary_mode.is_some())
+                && evaluated_unary_mode != Some(self.mode)
+            || (self.mode.is_root() || matches!(&self.evaluation.inputs, Inputs::Root(_)))
+                && !matches!(&self.evaluation.inputs, Inputs::Root(inputs) if inputs.mode() == self.mode)
         {
             return format!("Last valid result: {}", self.result_text());
         }
@@ -3281,6 +4032,8 @@ pub enum ArtboardSessionError {
     MissingEncodedPngInput,
     GestureAlreadyActive,
     InvalidGesture,
+    NothingToUndo,
+    NothingToRedo,
 }
 
 impl std::fmt::Display for ArtboardSessionError {
@@ -3310,6 +4063,8 @@ impl std::fmt::Display for ArtboardSessionError {
             Self::InvalidGesture => {
                 formatter.write_str("The Artboard edit gesture is no longer owned by this session")
             }
+            Self::NothingToUndo => formatter.write_str("There is no Artboard edit to undo"),
+            Self::NothingToRedo => formatter.write_str("There is no Artboard edit to redo"),
         }
     }
 }
@@ -3408,6 +4163,8 @@ struct PendingArtboardGesture {
 
 pub struct GraphiteArtboardSession {
     document: graphics_core::evaluate::CpuSvgArtboardDocument,
+    undo: VecDeque<graphics_core::evaluate::CpuSvgArtboardEditState>,
+    redo: VecDeque<graphics_core::evaluate::CpuSvgArtboardEditState>,
     gesture: Option<PendingArtboardGesture>,
     png_cancellation: Option<std::sync::Arc<sim_tensor::CancellationToken>>,
     authority: Option<std::sync::Arc<ArtboardRequestAuthority>>,
@@ -3416,6 +4173,12 @@ pub struct GraphiteArtboardSession {
     diagnostic: Option<ArtboardSessionError>,
     generation: u64,
     resource_revoked: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ArtboardHistoryDirection {
+    Undo,
+    Redo,
 }
 
 impl gpui::EventEmitter<ArtboardSessionEvent> for GraphiteArtboardSession {}
@@ -3430,6 +4193,8 @@ impl GraphiteArtboardSession {
     pub fn new(document: graphics_core::evaluate::CpuSvgArtboardDocument) -> Self {
         Self {
             document,
+            undo: VecDeque::new(),
+            redo: VecDeque::new(),
             gesture: None,
             png_cancellation: None,
             authority: None,
@@ -3455,6 +4220,91 @@ impl GraphiteArtboardSession {
 
     pub fn revision(&self) -> u64 {
         self.document.revision()
+    }
+
+    pub(crate) fn can_move_history(&self, direction: ArtboardHistoryDirection) -> bool {
+        self.gesture.is_none()
+            && match direction {
+                ArtboardHistoryDirection::Undo => !self.undo.is_empty(),
+                ArtboardHistoryDirection::Redo => !self.redo.is_empty(),
+            }
+    }
+
+    fn record_authored_change(
+        &mut self,
+        previous: graphics_core::evaluate::CpuSvgArtboardEditState,
+    ) {
+        if self.document.edit_state() != previous {
+            self.undo.push_back(previous);
+            if self.undo.len() > graphite_editor::consts::MAX_UNDO_HISTORY_LEN {
+                self.undo.pop_front();
+            }
+            self.redo.clear();
+        }
+    }
+
+    pub(crate) fn move_history(
+        &mut self,
+        direction: ArtboardHistoryDirection,
+        expected_revision: u64,
+        cx: &mut gpui::Context<Self>,
+    ) -> Result<bool, ArtboardSessionError> {
+        use graphics_core::evaluate::{CpuSvgDocumentError, CpuSvgEncodedPngInput};
+
+        if self.gesture.is_some() {
+            return Err(ArtboardSessionError::GestureAlreadyActive);
+        }
+        if expected_revision != self.revision() {
+            return Err(ArtboardSessionError::Document(
+                CpuSvgDocumentError::StaleRevision,
+            ));
+        }
+        let previous = self.document.edit_state();
+        let configuration = self.document.configuration();
+        let (from, to, empty) = match direction {
+            ArtboardHistoryDirection::Undo => (
+                &mut self.undo,
+                &mut self.redo,
+                ArtboardSessionError::NothingToUndo,
+            ),
+            ArtboardHistoryDirection::Redo => (
+                &mut self.redo,
+                &mut self.undo,
+                ArtboardSessionError::NothingToRedo,
+            ),
+        };
+        let state = from.back().copied().ok_or(empty)?;
+        let changed = match (state.image_placement, self.document.encoded_png_input()) {
+            (Some(placement), Some(input)) => {
+                let input = CpuSvgEncodedPngInput::new(input.source().clone(), placement)
+                    .map_err(ArtboardSessionError::Document)?;
+                self.document.apply_encoded_png(
+                    expected_revision,
+                    state.parameters,
+                    configuration,
+                    input,
+                )
+            }
+            (None, None) => self
+                .document
+                .apply(expected_revision, state.parameters, configuration),
+            _ => return Err(ArtboardSessionError::MissingEncodedPngInput),
+        }
+        .map_err(ArtboardSessionError::Document)?;
+        if changed {
+            from.pop_back();
+            to.push_back(previous);
+            self.invalidate_changed_document();
+            self.changed(cx);
+        }
+        Ok(changed)
+    }
+
+    fn invalidate_changed_document(&mut self) {
+        self.cancel_owned_request();
+        if !self.resource_revoked {
+            self.diagnostic = None;
+        }
     }
 
     pub fn gesture(&self) -> Option<ArtboardGesture> {
@@ -3583,6 +4433,7 @@ impl GraphiteArtboardSession {
         let parameters = gesture.candidate.parameters();
         let configuration = gesture.candidate.configuration();
         let input = gesture.candidate.encoded_png_input().cloned();
+        let previous = self.document.edit_state();
         let changed = match input {
             Some(input) => {
                 self.document
@@ -3595,10 +4446,8 @@ impl GraphiteArtboardSession {
         .map_err(ArtboardSessionError::Document)?;
         self.gesture = None;
         if changed {
-            self.cancel_owned_request();
-            if !self.resource_revoked {
-                self.diagnostic = None;
-            }
+            self.record_authored_change(previous);
+            self.invalidate_changed_document();
         }
         self.changed(cx);
         Ok(changed)
@@ -3658,15 +4507,13 @@ impl GraphiteArtboardSession {
         configuration: graphite_std::application_io::RenderConfig,
         cx: &mut gpui::Context<Self>,
     ) -> Result<bool, graphics_core::evaluate::CpuSvgDocumentError> {
+        let previous = self.document.edit_state();
         let changed = self
             .document
             .apply(expected_revision, parameters, configuration)?;
         if changed {
-            self.cancel_owned_request();
-            // Keep editable metadata after permission loss without reviving evaluation authority.
-            if !self.resource_revoked {
-                self.diagnostic = None;
-            }
+            self.record_authored_change(previous);
+            self.invalidate_changed_document();
             self.changed(cx);
         }
         Ok(changed)
@@ -3699,10 +4546,7 @@ impl GraphiteArtboardSession {
             )
             .map_err(ArtboardSessionError::Document)?;
         if changed {
-            self.cancel_owned_request();
-            if !self.resource_revoked {
-                self.diagnostic = None;
-            }
+            self.invalidate_changed_document();
             self.changed(cx);
         }
         Ok(changed)
@@ -3722,6 +4566,7 @@ impl GraphiteArtboardSession {
             .clone();
         let input = graphics_core::evaluate::CpuSvgEncodedPngInput::new(source, placement)
             .map_err(ArtboardSessionError::Document)?;
+        let previous = self.document.edit_state();
         let changed = self
             .document
             .apply_encoded_png(
@@ -3732,11 +4577,8 @@ impl GraphiteArtboardSession {
             )
             .map_err(ArtboardSessionError::Document)?;
         if changed {
-            self.cancel_owned_request();
-            // Authoring retained work does not restore revoked resource authority.
-            if !self.resource_revoked {
-                self.diagnostic = None;
-            }
+            self.record_authored_change(previous);
+            self.invalidate_changed_document();
             self.changed(cx);
         }
         Ok(changed)

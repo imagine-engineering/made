@@ -2,12 +2,15 @@ use std::collections::{HashMap, HashSet};
 
 use editor::{Editor, ToOffset as _, actions::ShowCallHierarchy};
 use gpui::{
-    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
-    Render, ScrollStrategy, SharedString, Task, TaskExt as _, WeakEntity, Window, actions, div,
+    Anchor, App, AppContext as _, Context, DismissEvent, Entity, EventEmitter, FocusHandle,
+    Focusable, IntoElement, KeyBinding, Pixels, Point, PromptLevel, Render, ScrollStrategy,
+    SharedString, Subscription, Task, TaskExt as _, WeakEntity, Window, actions, anchored,
+    deferred, div,
 };
 use language::ToOffset as _;
 use project::{CallHierarchyCalls, CallHierarchyItem, Location, PreparedCallHierarchy, Project};
-use ui::{Button, IconName, prelude::*};
+use ui::{Button, ButtonStyle, ContextMenu, IconName, TintColor, prelude::*};
+use util::ResultExt as _;
 use workspace::{Item, SplitDirection, Workspace};
 
 use crate::language_tool_tree::{
@@ -15,7 +18,17 @@ use crate::language_tool_tree::{
     LanguageToolTreeHost, language_tool_tree, status_message,
 };
 
-actions!(call_hierarchy, [ShowIncomingCalls, ShowOutgoingCalls,]);
+actions!(
+    call_hierarchy,
+    [
+        ShowIncomingCalls,
+        ShowOutgoingCalls,
+        /// Show the full signature of the selected call hierarchy item.
+        ShowSignature,
+    ]
+);
+
+const KEY_CONTEXT: &str = "CallHierarchy";
 
 const MAX_CALL_HIERARCHY_NODES: usize = 10_000;
 const MAX_CALL_HIERARCHY_DEPTH: usize = 32;
@@ -87,9 +100,26 @@ pub struct CallHierarchyView {
     status: LanguageToolProviderStatus,
     prepare_task: Task<()>,
     in_flight: HashMap<LanguageToolNodeId, Task<()>>,
+    context_menu: Option<(Entity<ContextMenu>, Point<Pixels>, Subscription)>,
+}
+
+pub fn bind_keys(cx: &mut App) {
+    let context = Some(KEY_CONTEXT);
+    cx.bind_keys([
+        KeyBinding::new("up", language_tool_tree::SelectPrevious, context),
+        KeyBinding::new("down", language_tool_tree::SelectNext, context),
+        KeyBinding::new("home", language_tool_tree::SelectFirst, context),
+        KeyBinding::new("end", language_tool_tree::SelectLast, context),
+        KeyBinding::new("left", language_tool_tree::SelectParent, context),
+        KeyBinding::new("right", language_tool_tree::SelectFirstChild, context),
+        KeyBinding::new("space", language_tool_tree::ToggleExpanded, context),
+        KeyBinding::new("enter", language_tool_tree::ActivateSelected, context),
+        KeyBinding::new("alt-enter", ShowSignature, context),
+    ]);
 }
 
 pub fn init(cx: &mut App) {
+    bind_keys(cx);
     cx.observe_new(|workspace: &mut Workspace, _, _| {
         workspace.register_action(|workspace, _: &ShowCallHierarchy, window, cx| {
             open_for_active_editor(workspace, CallHierarchyDirection::Incoming, window, cx)
@@ -169,6 +199,7 @@ impl CallHierarchyView {
             status: LanguageToolProviderStatus::Loading,
             prepare_task: Task::ready(()),
             in_flight: HashMap::new(),
+            context_menu: None,
         };
         view.refresh(cx);
         view
@@ -298,9 +329,23 @@ impl CallHierarchyView {
             return;
         }
         self.direction = direction;
+        if matches!(self.root_status, LanguageToolProviderStatus::Loading) {
+            // The pending prepare request is shared by both directions.
+            cx.notify();
+            return;
+        }
         self.generation = self.generation.wrapping_add(1);
         self.reset_roots(cx);
         self.status = self.root_status.clone();
+        let expanded_roots = self
+            .roots
+            .iter()
+            .filter(|id| self.host.expanded().contains(*id))
+            .cloned()
+            .collect::<Vec<_>>();
+        for id in expanded_roots {
+            self.load_node(id, cx);
+        }
         self.rebuild_snapshot();
         self.host.select_first();
         cx.notify();
@@ -330,6 +375,7 @@ impl CallHierarchyView {
             .is_some_and(|node| matches!(node.children, ChildrenState::Unloaded))
         {
             self.load_node(id, cx);
+            self.rebuild_snapshot();
         }
         cx.notify();
     }
@@ -340,7 +386,6 @@ impl CallHierarchyView {
         };
         if node.cycle || node.depth >= MAX_CALL_HIERARCHY_DEPTH {
             node.children = ChildrenState::Loaded(Vec::new());
-            self.rebuild_snapshot();
             return;
         }
         node.children = ChildrenState::Loading;
@@ -348,7 +393,6 @@ impl CallHierarchyView {
         let project = self.project.clone();
         let direction = self.direction;
         let generation = self.generation;
-        self.rebuild_snapshot();
         let request_id = id.clone();
         let task = cx.spawn(async move |view, cx| {
             let request = project.update(cx, |project, cx| match direction {
@@ -527,10 +571,63 @@ impl CallHierarchyView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        window.focus(&self.focus_handle, cx);
         self.host.select(id);
         if click_count > 1 {
             self.activate_selected(window, cx);
         }
+        cx.notify();
+    }
+
+    fn show_signature(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self
+            .host
+            .selected()
+            .and_then(|id| self.nodes.get(id))
+            .map(|node| &node.item)
+        else {
+            return;
+        };
+        let Some(signature) = &item.detail else {
+            return;
+        };
+        let title = format!("Signature for {}", item.name);
+        let answer = window.prompt(PromptLevel::Info, &title, Some(signature), &["Close"], cx);
+        cx.spawn(async move |_, _| {
+            answer.await?;
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn deploy_context_menu(
+        &mut self,
+        id: LanguageToolNodeId,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(node) = self.nodes.get(&id) else {
+            return;
+        };
+        let has_signature = node.item.detail.is_some();
+        self.host.select(id);
+        let menu = ContextMenu::build(window, cx, |menu, _, _| {
+            menu.context(self.focus_handle.clone())
+                .when(has_signature, |menu| {
+                    menu.action("Show Full Signature", Box::new(ShowSignature))
+                })
+                .action(
+                    "Go to Source",
+                    Box::new(language_tool_tree::ActivateSelected),
+                )
+        });
+        window.focus(&menu.focus_handle(cx), cx);
+        let dismissal = cx.subscribe(&menu, |view, _, _: &DismissEvent, cx| {
+            view.context_menu = None;
+            cx.notify();
+        });
+        self.context_menu = Some((menu, position, dismissal));
         cx.notify();
     }
 }
@@ -554,7 +651,7 @@ impl Render for CallHierarchyView {
         let scroll_handle = self.host.scroll_handle().clone();
         let weak = cx.weak_entity();
         div()
-            .key_context("CallHierarchy")
+            .key_context(KEY_CONTEXT)
             .track_focus(&self.focus_handle)
             .size_full()
             .flex()
@@ -565,6 +662,9 @@ impl Render for CallHierarchyView {
             .on_action(cx.listener(|view, _: &ShowOutgoingCalls, _, cx| {
                 view.set_direction(CallHierarchyDirection::Outgoing, cx)
             }))
+            .on_action(
+                cx.listener(|view, _: &ShowSignature, window, cx| view.show_signature(window, cx)),
+            )
             .on_action(
                 cx.listener(|view, _: &language_tool_tree::SelectPrevious, _, cx| {
                     view.host.select_previous();
@@ -635,6 +735,7 @@ impl Render for CallHierarchyView {
                     for id in unloaded {
                         view.load_node(id, cx);
                     }
+                    view.rebuild_snapshot();
                     cx.notify();
                 }),
             )
@@ -659,14 +760,16 @@ impl Render for CallHierarchyView {
                     .child("Call Hierarchy")
                     .child(
                         Button::new("call-hierarchy-incoming", "Incoming")
-                            .disabled(self.direction == CallHierarchyDirection::Incoming)
+                            .toggle_state(self.direction == CallHierarchyDirection::Incoming)
+                            .selected_style(ButtonStyle::Tinted(TintColor::Accent))
                             .on_click(cx.listener(|view, _, _, cx| {
                                 view.set_direction(CallHierarchyDirection::Incoming, cx)
                             })),
                     )
                     .child(
                         Button::new("call-hierarchy-outgoing", "Outgoing")
-                            .disabled(self.direction == CallHierarchyDirection::Outgoing)
+                            .toggle_state(self.direction == CallHierarchyDirection::Outgoing)
+                            .selected_style(ButtonStyle::Tinted(TintColor::Accent))
                             .on_click(cx.listener(|view, _, _, cx| {
                                 view.set_direction(CallHierarchyDirection::Outgoing, cx)
                             })),
@@ -684,12 +787,29 @@ impl Render for CallHierarchyView {
                             .ok();
                     }
                 },
-                move |id, window, cx| {
-                    weak.update(cx, |view, cx| view.toggle_node(id, window, cx))
-                        .ok();
+                {
+                    let weak = weak.clone();
+                    move |id, window, cx| {
+                        weak.update(cx, |view, cx| view.toggle_node(id, window, cx))
+                            .log_err();
+                    }
                 },
-                |_, _, _, _| {},
+                move |id, position, window, cx| {
+                    weak.update(cx, |view, cx| {
+                        view.deploy_context_menu(id, position, window, cx)
+                    })
+                    .log_err();
+                },
             ))
+            .children(self.context_menu.as_ref().map(|(menu, position, _)| {
+                deferred(
+                    anchored()
+                        .position(*position)
+                        .anchor(Anchor::TopLeft)
+                        .child(menu.clone()),
+                )
+                .with_priority(1)
+            }))
     }
 }
 
@@ -722,6 +842,174 @@ impl Item for CallHierarchyView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    async fn call_hierarchy_reloads_expanded_root_when_direction_changes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use futures::StreamExt as _;
+        use language::{FakeLspAdapter, rust_lang};
+        use serde_json::json;
+        use util::path;
+
+        cx.update(|cx| {
+            settings::init(cx);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            init(cx);
+        });
+        const SIGNATURE: &str = "pub fn callee<T, F>(value: T, callback: F) -> Vec<T>\nwhere\n    T: Clone + Send,\n    F: Fn(&T) -> bool,";
+        let filesystem = project::FakeFs::new(cx.executor());
+        let source = path!("/workspace/lib.rs");
+        filesystem
+            .insert_tree(
+                path!("/workspace"),
+                json!({"lib.rs": "fn root() {}\nfn caller() {}\nfn callee() {}\nfn other() {}\n"}),
+            )
+            .await;
+        let project = Project::test(filesystem, [path!("/workspace").as_ref()], cx).await;
+        let languages = project.read_with(cx, |project, _| project.languages().clone());
+        languages.add(rust_lang());
+        let mut servers = languages.register_fake_lsp(
+            "Rust",
+            FakeLspAdapter {
+                capabilities: lsp::ServerCapabilities {
+                    call_hierarchy_provider: Some(lsp::CallHierarchyServerCapability::Simple(true)),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let (buffer, _handle) = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer_with_lsp(source, cx)
+            })
+            .await
+            .expect("fixture buffer");
+        let server = servers.next().await.expect("fake Rust server");
+        cx.executor().run_until_parked();
+        let item = move |name: &str, line| lsp::CallHierarchyItem {
+            name: name.to_string(),
+            kind: lsp::SymbolKind::FUNCTION,
+            tags: None,
+            detail: (name == "callee").then(|| SIGNATURE.to_string()),
+            uri: lsp::Uri::from_file_path(source).expect("fixture URI"),
+            range: lsp::Range::new(
+                lsp::Position::new(line, 0),
+                lsp::Position::new(line, 8 + name.len() as u32),
+            ),
+            selection_range: lsp::Range::new(
+                lsp::Position::new(line, 3),
+                lsp::Position::new(line, 3 + name.len() as u32),
+            ),
+            data: None,
+        };
+        server.set_request_handler::<lsp::request::CallHierarchyPrepare, _, _>(
+            move |_, _| async move { Ok(Some(vec![item("root", 0)])) },
+        );
+        server.set_request_handler::<lsp::request::CallHierarchyOutgoingCalls, _, _>(
+            move |_, _| async move {
+                Ok(Some(vec![
+                    lsp::CallHierarchyOutgoingCall {
+                        to: item("callee", 2),
+                        from_ranges: Vec::new(),
+                    },
+                    lsp::CallHierarchyOutgoingCall {
+                        to: item("other", 3),
+                        from_ranges: Vec::new(),
+                    },
+                ]))
+            },
+        );
+        server.set_request_handler::<lsp::request::CallHierarchyIncomingCalls, _, _>(
+            move |_, _| async move {
+                Ok(Some(vec![lsp::CallHierarchyIncomingCall {
+                    from: item("caller", 1),
+                    from_ranges: Vec::new(),
+                }]))
+            },
+        );
+        let position = buffer.read_with(cx, |buffer, _| buffer.anchor_before(4));
+        let view = cx.new(|cx| {
+            let mut view = CallHierarchyView::new(
+                WeakEntity::new_invalid(),
+                project,
+                WeakEntity::new_invalid(),
+                buffer,
+                position,
+                CallHierarchyDirection::Incoming,
+                cx,
+            );
+            view.set_direction(CallHierarchyDirection::Outgoing, cx);
+            view
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            assert!(!view.roots.is_empty(), "{:?}", view.root_status);
+            let root = view.roots.first().expect("prepared root").clone();
+            view.host.expand_nodes([root.clone()]);
+            view.load_node(root, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            let callee = view.host.visible_rows().get(1).expect("expanded callee");
+            assert_eq!(callee.label, "callee");
+            assert_eq!(callee.secondary_label.as_deref(), Some(SIGNATURE));
+        });
+
+        struct MountedHierarchy(Entity<CallHierarchyView>);
+
+        impl Render for MountedHierarchy {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(self.0.clone())
+            }
+        }
+
+        let window = cx.open_window(gpui::size(gpui::px(240.), gpui::px(200.)), |_, _| {
+            MountedHierarchy(view.clone())
+        });
+        {
+            let mut visual = gpui::VisualTestContext::from_window(*window, cx);
+            for width in [240., 720.] {
+                visual.simulate_resize(gpui::size(gpui::px(width), gpui::px(200.)));
+                visual.run_until_parked();
+                let row = visual
+                    .debug_bounds("call-hierarchy-node-1")
+                    .expect("callee row");
+                let preview = visual
+                    .debug_bounds("call-hierarchy-node-1:detail")
+                    .expect("signature preview");
+                let next_row = visual
+                    .debug_bounds("call-hierarchy-node-2")
+                    .expect("adjacent row");
+                assert!(preview.size.width > gpui::px(0.));
+                assert!(preview.top() >= row.top());
+                assert!(preview.bottom() <= row.bottom());
+                assert!(preview.right() <= row.right());
+                assert!(row.bottom() <= next_row.top());
+            }
+            visual.update(|window, cx| window.focus(&view.read(cx).focus_handle.clone(), cx));
+            visual.simulate_keystrokes("down alt-enter");
+        }
+        assert_eq!(
+            cx.pending_prompt(),
+            Some(("Signature for callee".to_string(), SIGNATURE.to_string()))
+        );
+        cx.simulate_prompt_answer("Close");
+
+        view.update(cx, |view, cx| {
+            view.set_direction(CallHierarchyDirection::Incoming, cx)
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.host
+                    .visible_rows()
+                    .get(1)
+                    .map(|row| row.label.as_str()),
+                Some("caller")
+            );
+        });
+    }
 
     #[test]
     fn call_hierarchy_cycles_and_direction_generations_cancel_stale_work() {

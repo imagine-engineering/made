@@ -850,6 +850,62 @@ impl ExecutionPresentationOwner {
         Ok(changed)
     }
 
+    pub(crate) async fn reconcile_unavailable_committed_outputs(
+        &self,
+        profile_id: ProfileId,
+        observations: Vec<(
+            crate::OutputExecutionScope,
+            Uuid,
+            crate::ExecutionOutputAvailability,
+        )>,
+    ) -> Result<bool, ExecutionPresentationError> {
+        if observations.is_empty() {
+            return Ok(false);
+        }
+        let _mutation = self.mutation_gate.lock().await;
+        let mut staged = self.service()?.stage_clone();
+        let profile = staged.profile_mut(profile_id)?;
+        let mut changed = false;
+        for (scope, output_id, availability) in observations {
+            if scope.profile_id != profile_id {
+                return Err(ExecutionPresentationError::CrossProfileAttempt {
+                    expected: profile_id,
+                    actual: scope.profile_id,
+                    attempt_id: scope.attempt_id,
+                });
+            }
+            let Some(presentation) = profile.presentations.get_mut(&scope.attempt_id) else {
+                continue;
+            };
+            if presentation.prompt_id != scope.prompt_id {
+                return Err(ExecutionPresentationError::InconsistentRecord(
+                    scope.attempt_id,
+                ));
+            }
+            let Some(output) = presentation
+                .outputs
+                .iter_mut()
+                .find(|output| output.output_id == output_id)
+            else {
+                continue;
+            };
+            let record = profile
+                .history
+                .record_mut(profile_id, scope.attempt_id)
+                .ok_or(HistoryError::UnknownAttempt(scope.attempt_id))?;
+            if record.observe_unavailable_committed_output(output_id, availability.clone())? {
+                output.availability = availability;
+                changed = true;
+            }
+        }
+        if changed {
+            profile.next_revision()?;
+            self.persist_staged_profile(profile_id, &staged).await?;
+            *self.service()? = staged;
+        }
+        Ok(changed)
+    }
+
     pub async fn apply_output_operation_durable(
         &self,
         profile_id: ProfileId,
@@ -2801,11 +2857,13 @@ pub(crate) fn validate_record_integrity(
                 output.removal_eligibility().is_allowed() && !reason.trim().is_empty()
             }
             crate::ExecutionOutputAvailability::Missing { .. }
-            | crate::ExecutionOutputAvailability::Expired { .. }
+            | crate::ExecutionOutputAvailability::Corrupt { .. } => {
+                output.matches_unavailable_commit(availability)
+            }
+            crate::ExecutionOutputAvailability::Expired { .. }
             | crate::ExecutionOutputAvailability::ExternallyDeleted { .. }
             | crate::ExecutionOutputAvailability::Forbidden { .. }
-            | crate::ExecutionOutputAvailability::Unsupported { .. }
-            | crate::ExecutionOutputAvailability::Corrupt { .. } => false,
+            | crate::ExecutionOutputAvailability::Unsupported { .. } => false,
         };
         if !valid {
             return Err(ExecutionPresentationError::InconsistentRecord(

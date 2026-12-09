@@ -3,13 +3,11 @@ pub mod agent_server_store;
 pub mod bookmark_store;
 pub mod buffer_store;
 #[cfg(feature = "cargo-workspace")]
+pub mod cargo_preset;
+#[cfg(feature = "cargo-workspace")]
 pub mod cargo_workspace;
 #[cfg(feature = "cargo-workspace")]
 pub mod cargo_workspace_store;
-#[cfg(feature = "multiplayer-tools")]
-pub mod collaboration_navigation;
-#[cfg(feature = "multiplayer-tools")]
-pub mod collaboration_repository;
 pub mod color_extractor;
 pub mod connection_manager;
 pub mod context_server_store;
@@ -30,6 +28,8 @@ pub mod profile_results_store;
 pub mod profile_results_wire;
 pub mod project_search;
 pub mod project_settings;
+#[cfg(feature = "cargo-workspace")]
+pub mod remote_linux_cargo_profile;
 #[cfg(feature = "rust-coverage")]
 pub mod rust_coverage_provider;
 #[cfg(feature = "rust-tests")]
@@ -568,6 +568,27 @@ pub struct ProjectPath {
     pub path: Arc<RelPath>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct LocalJavaTestDebugTask {
+    pub template: task::TaskTemplate,
+    pub fixed_port: Option<u16>,
+    pub source_root: PathBuf,
+}
+
+#[derive(Clone, Debug)]
+pub struct RemoteJavaTestDebugTask {
+    pub template: task::TaskTemplate,
+    pub port: u16,
+    pub announces_port: bool,
+    pub source_root: PathBuf,
+    #[cfg(feature = "jvm-tools")]
+    request: proto::ResolveJvmTestDebug,
+    #[cfg(feature = "jvm-tools")]
+    client_generation: u64,
+    #[cfg(feature = "jvm-tools")]
+    relative_source_root: Arc<RelPath>,
+}
+
 impl ProjectPath {
     pub fn from_file(value: &dyn language::File, cx: &App) -> Self {
         ProjectPath {
@@ -1055,6 +1076,8 @@ enum EntitySubscription {
     SettingsObserver(PendingEntitySubscription<SettingsObserver>),
     DapStore(PendingEntitySubscription<DapStore>),
     BreakpointStore(PendingEntitySubscription<BreakpointStore>),
+    #[cfg(feature = "cargo-workspace")]
+    CargoWorkspaceStore(PendingEntitySubscription<cargo_workspace_store::CargoWorkspaceStore>),
 }
 
 #[derive(Debug, Clone)]
@@ -1317,6 +1340,8 @@ impl Project {
         source_coverage::SourceCoverageStore::init(&client);
         #[cfg(feature = "rust-coverage")]
         rust_coverage_provider::RustCoverageProviderStore::init(&client);
+        #[cfg(feature = "rust-coverage")]
+        rust_coverage_provider::RustCoverageProviderStore::init_coverage_relay(&client);
         #[cfg(feature = "rust-tests")]
         rust_test_provider::RustTestProviderStore::init(&client);
         DapStore::init(&client, cx);
@@ -1988,6 +2013,8 @@ impl Project {
             remote_proto.subscribe_to_entity(REMOTE_SERVER_PROJECT_ID, &this.breakpoint_store);
             remote_proto.subscribe_to_entity(REMOTE_SERVER_PROJECT_ID, &this.settings_observer);
             remote_proto.subscribe_to_entity(REMOTE_SERVER_PROJECT_ID, &this.git_store);
+            #[cfg(feature = "cargo-workspace")]
+            remote_proto.subscribe_to_entity(REMOTE_SERVER_PROJECT_ID, &this.cargo_workspace_store);
             remote_proto.subscribe_to_entity(REMOTE_SERVER_PROJECT_ID, &this.agent_server_store);
 
             remote_proto.add_entity_message_handler(Self::handle_create_buffer_for_peer);
@@ -2049,6 +2076,8 @@ impl Project {
             EntitySubscription::BreakpointStore(
                 client.subscribe_to_entity::<BreakpointStore>(remote_id)?,
             ),
+            #[cfg(feature = "cargo-workspace")]
+            EntitySubscription::CargoWorkspaceStore(client.subscribe_to_entity(remote_id)?),
         ];
         let committer = get_git_committer(&cx).await;
         let response = client
@@ -2077,7 +2106,7 @@ impl Project {
 
     async fn from_join_project_response(
         response: TypedEnvelope<proto::JoinProjectResponse>,
-        subscriptions: [EntitySubscription; 8],
+        subscriptions: impl IntoIterator<Item = EntitySubscription>,
         client: Arc<Client>,
         run_tasks: bool,
         user_store: Entity<UserStore>,
@@ -2301,7 +2330,7 @@ impl Project {
                 user_store: user_store.clone(),
                 task_store,
                 #[cfg(feature = "cargo-workspace")]
-                cargo_workspace_store,
+                cargo_workspace_store: cargo_workspace_store.clone(),
                 #[cfg(feature = "structured-execution")]
                 structured_execution_store,
                 profile_results_store,
@@ -2388,6 +2417,10 @@ impl Project {
                 }
                 EntitySubscription::BreakpointStore(subscription) => {
                     subscription.set_entity(&breakpoint_store, &cx)
+                }
+                #[cfg(feature = "cargo-workspace")]
+                EntitySubscription::CargoWorkspaceStore(subscription) => {
+                    subscription.set_entity(&cargo_workspace_store, &cx)
                 }
             })
             .collect::<Vec<_>>();
@@ -2951,6 +2984,111 @@ impl Project {
         self.jvm_test_provider_store.as_ref()
     }
 
+    pub fn selected_java_test_debug_task(
+        &self,
+        _worktree: WorktreeId,
+        _node_id: &str,
+        _discovery_generation: u64,
+        _maven_port: Option<u16>,
+        _cx: &mut App,
+    ) -> Result<LocalJavaTestDebugTask> {
+        #[cfg(feature = "jvm-tools")]
+        {
+            let provider = self
+                .jvm_test_provider_store()
+                .context("The project host does not support selected Java test Debug")?;
+            let mut plan = provider.read(_cx).plan_selected_case_debug(
+                &structured_execution::StructuredNodeId(_node_id.to_owned()),
+                structured_execution::DiscoveryGeneration(_discovery_generation),
+                _cx,
+            )?;
+            anyhow::ensure!(
+                plan.worktree_id == _worktree && !self.is_remote(),
+                "The selected Java test no longer belongs to this local worktree"
+            );
+            let trusted = trusted_worktrees::TrustedWorktrees::try_get_global(_cx)
+                .context("Project trust is unavailable")?;
+            let worktrees = self.worktree_store();
+            anyhow::ensure!(
+                trusted.update(_cx, |trusted, cx| trusted
+                    .can_trust(&worktrees, _worktree, cx))
+                    && !trusted_worktrees::TrustedWorktrees::has_restricted_worktrees(
+                        &worktrees, _cx
+                    ),
+                "Trust the project before debugging the selected Java test"
+            );
+            let worktree = self
+                .worktree_for_id(_worktree, _cx)
+                .context("The selected Java test worktree closed")?;
+            let local = worktree
+                .read(_cx)
+                .as_local()
+                .context("The selected Java test requires a local worktree")?;
+            anyhow::ensure!(
+                local
+                    .snapshot()
+                    .entry_for_path(&plan.source_root)
+                    .is_some_and(|entry| entry.is_dir() && !entry.is_external && !entry.is_private),
+                "The selected Java test source directory is unavailable; refresh Tests"
+            );
+            let source_root = local.absolutize(&plan.source_root);
+            let fixed_port = if plan.build_tool == jvm_test_provider::JvmTestBuildTool::Gradle {
+                Some(plan.debug_port)
+            } else {
+                if let Some(port) = _maven_port {
+                    plan.configure_maven_port(port)?;
+                }
+                None
+            };
+            Ok(LocalJavaTestDebugTask {
+                template: plan.template,
+                fixed_port,
+                source_root,
+            })
+        }
+        #[cfg(not(feature = "jvm-tools"))]
+        anyhow::bail!("This product does not support selected Java test Debug")
+    }
+
+    pub fn prepare_remote_java_test_debug_task(
+        &self,
+        _worktree: WorktreeId,
+        _node_id: String,
+        _discovery_generation: u64,
+        _cx: &mut App,
+    ) -> Task<Result<RemoteJavaTestDebugTask>> {
+        #[cfg(feature = "jvm-tools")]
+        if self.remote_connection_state(_cx) == Some(remote::ConnectionState::Connected)
+            && let Some(provider) = self.jvm_test_provider_store()
+        {
+            return provider.update(_cx, |provider, cx| {
+                provider.prepare_remote_test_debug(_worktree, _node_id, _discovery_generation, cx)
+            });
+        }
+        Task::ready(Err(anyhow::anyhow!(
+            "Connect to a compatible Groovy project host before debugging the selected Java test"
+        )))
+    }
+
+    pub fn check_remote_java_test_debug_task(
+        &self,
+        _plan: &RemoteJavaTestDebugTask,
+        _check_readiness: bool,
+        _cx: &mut App,
+    ) -> Task<Result<bool>> {
+        #[cfg(feature = "jvm-tools")]
+        if self.remote_connection_state(_cx) == Some(remote::ConnectionState::Connected)
+            && let Some(provider) = self.jvm_test_provider_store()
+        {
+            return provider.update(_cx, |provider, cx| {
+                provider.check_remote_test_debug(_plan, _check_readiness, cx)
+            });
+        }
+        Task::ready(Err(anyhow::anyhow!(
+            "The Groovy project host disconnected while preparing Java test Debug"
+        )))
+    }
+
     #[inline]
     pub fn snippets(&self) -> &Entity<SnippetProvider> {
         &self.snippets
@@ -3473,6 +3611,10 @@ impl Project {
         self.client_state = ProjectClientState::Shared {
             remote_id: project_id,
         };
+        #[cfg(feature = "rust-coverage")]
+        self.rust_coverage_provider_store.update(cx, |store, _| {
+            store.set_coverage_relay_share(Some(project_id))
+        });
 
         cx.emit(Event::RemoteIdChanged(Some(project_id)));
         Ok(())
@@ -3488,6 +3630,12 @@ impl Project {
         // Reshare expires the old connection's leases even if its snapshot is invalid.
         self.source_coverage_store
             .update(cx, |store, cx| store.invalidate_remote_session(cx));
+        #[cfg(feature = "rust-coverage")]
+        {
+            let project_id = self.remote_id();
+            self.rust_coverage_provider_store
+                .update(cx, |store, _| store.set_coverage_relay_share(project_id));
+        }
         if let Some(store) = &self.profile_results_store {
             store.update(cx, |store, _| store.invalidate());
         }
@@ -3534,6 +3682,9 @@ impl Project {
         if self.host().map(|host| host.peer_id) != previous_host_peer {
             self.worktree_store
                 .update(cx, |store, _| store.reset_upstream_session());
+            #[cfg(feature = "cargo-workspace")]
+            self.cargo_workspace_store
+                .update(cx, |store, cx| store.reset_remote_host(cx));
         }
         self.source_coverage_store
             .update(cx, |store, cx| store.reconnected_to_host(cx));
@@ -3569,6 +3720,9 @@ impl Project {
         if let ProjectClientState::Shared { remote_id, .. } = self.client_state {
             self.client_state = ProjectClientState::Local;
             self.collaborators.clear();
+            #[cfg(feature = "rust-coverage")]
+            self.rust_coverage_provider_store
+                .update(cx, |store, _| store.set_coverage_relay_share(None));
             if let Some(store) = &self.profile_results_store {
                 store.update(cx, |store, _| store.invalidate());
             }
@@ -3583,6 +3737,9 @@ impl Project {
             self.task_store.update(cx, |task_store, cx| {
                 task_store.unshared(cx);
             });
+            #[cfg(feature = "cargo-workspace")]
+            self.cargo_workspace_store
+                .update(cx, |store, _| store.unshared());
             #[cfg(feature = "structured-execution")]
             self.structured_execution_store
                 .update(cx, |store, _| store.unshared());
@@ -4618,10 +4775,15 @@ impl Project {
 
     fn on_remote_client_event(
         &mut self,
-        _: Entity<RemoteClient>,
+        remote_client: Entity<RemoteClient>,
         event: &remote::RemoteClientEvent,
         cx: &mut Context<Self>,
     ) {
+        if self.remote_client.as_ref() == Some(&remote_client) {
+            self.environment.update(cx, |environment, _| {
+                environment.invalidate_remote_session();
+            });
+        }
         if matches!(
             event,
             remote::RemoteClientEvent::ConnectionStateChanged(
@@ -4824,7 +4986,8 @@ impl Project {
                 self.on_worktree_released(*id, cx);
             }
             WorktreeStoreEvent::WorktreeOrderChanged => cx.emit(Event::WorktreeOrderChanged),
-            WorktreeStoreEvent::WorktreeUpdateSent(_) => {}
+            WorktreeStoreEvent::WorktreeUpdateSent(_)
+            | WorktreeStoreEvent::WorktreePathPrivacyChanged(_) => {}
             WorktreeStoreEvent::WorktreeUpdatedEntries(worktree_id, changes) => {
                 self.client()
                     .telemetry()

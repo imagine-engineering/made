@@ -17,7 +17,13 @@ use collections::{BTreeMap, HashSet};
 use futures::{FutureExt as _, StreamExt as _};
 use gpui::{AppContext, AsyncWindowContext, Context, Entity, Task, TaskExt, WeakEntity};
 use language::Buffer;
+pub use project::task_store::resolve_task_reference;
 use project::{TaskSourceKind, WorktreeId};
+#[cfg(feature = "jvm-tools")]
+use project::{
+    task_inventory::JvmProjectBuildAction,
+    task_store::{JvmTaskTrigger, PreparedSavedJvmTask, SavedJvmTask, prepare_jvm_hook_tasks},
+};
 use remote::ConnectionState;
 use task::{
     DebugScenario, ResolvedTask, SaveStrategy, SharedTaskContext, SpawnInTerminal,
@@ -28,6 +34,14 @@ use ui::Window;
 use util::TryFutureExt;
 
 use crate::{SaveIntent, Toast, Workspace, notifications::NotificationId};
+
+#[cfg(all(target_os = "linux", feature = "rust-native-profiling"))]
+mod linux_native_profile;
+#[cfg(all(
+    any(target_os = "macos", target_os = "linux"),
+    feature = "rust-native-profiling"
+))]
+mod remote_linux_cargo_profile;
 
 #[cfg(any(test, feature = "test-support"))]
 fn native_capture_diagnostic_category(error: &anyhow::Error) -> &'static str {
@@ -122,6 +136,49 @@ impl TaskInvocationContext {
 }
 
 #[cfg(feature = "jvm-tools")]
+pub type SavedJvmTaskCheck = Box<dyn FnOnce(&project::Project, &gpui::App) -> Result<()>>;
+
+#[cfg(feature = "jvm-tools")]
+fn jvm_task_activation_project<'a>(
+    workspace: &'a Workspace,
+    project_id: gpui::EntityId,
+    worktree_id: WorktreeId,
+    activation: Option<JvmTaskTrigger>,
+    cx: &'a gpui::App,
+) -> Result<&'a project::Project> {
+    let project = workspace.project();
+    anyhow::ensure!(
+        project.entity_id() == project_id,
+        "The saved configuration's project changed; select it again"
+    );
+    let project = project.read(cx);
+    if let Some(activation) = activation {
+        anyhow::ensure!(
+            project
+                .lsp_store()
+                .read(cx)
+                .jvm_trigger_provider_is_current(worktree_id, activation),
+            "The Java provider changed during the saved configuration sequence"
+        );
+    }
+    Ok(project)
+}
+
+#[cfg(feature = "jvm-tools")]
+fn check_jvm_task_outcome(outcome: ScheduledTaskResult, phase: &str, label: &str) -> Result<()> {
+    anyhow::ensure!(
+        outcome == ScheduledTaskResult::Success,
+        "{phase} Task '{label}' {}. Remaining Tasks were skipped.",
+        match outcome {
+            ScheduledTaskResult::Cancelled => "was cancelled",
+            ScheduledTaskResult::Failure => "failed",
+            _ => "could not start",
+        }
+    );
+    Ok(())
+}
+
+#[cfg(feature = "jvm-tools")]
 fn groovy_jvm_worktree_trusted(
     project: &Entity<project::Project>,
     worktree_id: WorktreeId,
@@ -185,6 +242,23 @@ fn groovy_jvm_operation_block_reason(
         );
     }
     None
+}
+
+#[cfg(feature = "jvm-tools")]
+fn verify_groovy_jvm_host_inputs(
+    project: &Entity<project::Project>,
+    task: &ResolvedTask,
+    cx: &gpui::App,
+) -> Task<Result<()>> {
+    let task_store = project.read(cx).task_store();
+    let Some(inventory) = task_store.read(cx).task_inventory() else {
+        return Task::ready(Err(anyhow::anyhow!(
+            "The build Task inventory is unavailable"
+        )));
+    };
+    inventory
+        .read(cx)
+        .verify_jvm_operation_host_inputs(&task.id, cx)
 }
 
 #[cfg(feature = "jvm-tools")]
@@ -466,6 +540,7 @@ fn native_profile_retiring_preparation(
                 completion: Some(completion),
                 native_terminal: prepared.native_terminal,
                 pending_launch: prepared.pending_launch,
+                check_before_spawn: prepared.check_before_spawn,
             })
         })
     })
@@ -549,29 +624,14 @@ fn native_capture_phase_task_id(build_task_id: &TaskId) -> TaskId {
 }
 
 type TaskCompletionHandler = Box<dyn FnOnce(ScheduledTaskResult, &mut AsyncWindowContext)>;
-type TaskAdmissionHandler =
-    Box<dyn FnOnce(&TaskInvocationContext, &mut Workspace, &mut Context<Workspace>) -> Result<()>>;
+type TaskAdmissionHandler = Box<
+    dyn FnOnce(
+        &TaskInvocationContext,
+        &mut Workspace,
+        &mut Context<Workspace>,
+    ) -> Result<Option<project::terminals::TaskTerminalCheck>>,
+>;
 type TaskAdmissionPreflight = Box<dyn FnOnce(&Workspace, &gpui::App) -> bool>;
-
-pub fn resolve_task_reference(
-    tasks: Vec<(TaskSourceKind, TaskTemplate)>,
-    label: &str,
-    task_context: &TaskContext,
-) -> Result<(TaskSourceKind, ResolvedTask)> {
-    let mut matches = tasks
-        .into_iter()
-        .filter(|(_, template)| template.label == label);
-    let (source, template) = matches
-        .next()
-        .with_context(|| format!("pre-launch task `{label}` was not found"))?;
-    if matches.next().is_some() {
-        bail!("pre-launch task reference `{label}` is ambiguous");
-    }
-    let resolved = template
-        .resolve_task(&source.to_id_base(), task_context)
-        .with_context(|| format!("pre-launch task `{label}` could not be resolved"))?;
-    Ok((source, resolved))
-}
 
 impl Workspace {
     fn begin_native_profile_review(
@@ -682,13 +742,7 @@ impl Workspace {
         handle: &StructuredTaskHandle,
         cx: &mut gpui::App,
     ) {
-        if let Some(pending) = self
-            .pending_native_profile_reviews
-            .get_mut(&review.task_id)
-            .filter(|pending| {
-                pending.run_id == review.run_id && Arc::ptr_eq(&pending.current, &review.current)
-            })
-        {
+        if let Some(pending) = self.pending_native_profile_review_mut(review) {
             pending.supersession_handle = Some(handle.clone());
         }
         let current = review.current.clone();
@@ -703,6 +757,17 @@ impl Workspace {
                 revoke_native_profile_review(&current, &revocation);
             }
         });
+    }
+
+    fn pending_native_profile_review_mut(
+        &mut self,
+        review: &NativeProfileReviewLease,
+    ) -> Option<&mut PendingNativeProfileReview> {
+        self.pending_native_profile_reviews
+            .get_mut(&review.task_id)
+            .filter(|pending| {
+                pending.run_id == review.run_id && Arc::ptr_eq(&pending.current, &review.current)
+            })
     }
 
     fn native_profile_review_is_current(
@@ -868,6 +933,17 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        drop(self.run_jvm_operation_with_handle(receipt, window, cx)?);
+        Ok(())
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    pub fn run_jvm_operation_with_handle(
+        &mut self,
+        receipt: project::jvm_project::JvmBuildOperationReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Task<Result<StructuredTaskHandle>>> {
         anyhow::ensure!(
             self.terminal_provider.is_some(),
             "The Task terminal is unavailable; reopen the workspace and check terminal setup"
@@ -878,8 +954,19 @@ impl Workspace {
         );
         let project = self.project.read(cx);
         anyhow::ensure!(
-            !project.is_remote() && project.remote_connection_state(cx).is_none(),
-            "Discovered build operations require a local host; remote execution is not qualified"
+            !project.is_via_collab(),
+            "Discovered build operations require the local host or a direct remote connection"
+        );
+        if project.is_remote() {
+            anyhow::ensure!(
+                project.remote_connection_state(cx) == Some(ConnectionState::Connected),
+                "Reconnect to the project host before running this JVM Task"
+            );
+            return self.run_remote_jvm_operation(receipt, window, cx);
+        }
+        anyhow::ensure!(
+            project.remote_connection_state(cx).is_none(),
+            "The JVM Task project connection is unavailable"
         );
         let lsp_store = project.lsp_store();
         let (snapshot, current) = lsp_store
@@ -898,8 +985,120 @@ impl Workspace {
         let (source, resolved) = inventory.update(cx, |inventory, cx| {
             inventory.register_jvm_operation(receipt, &snapshot, current, cx)
         })?;
-        self.schedule_resolved_task(source, resolved, false, window, cx);
-        Ok(())
+        let handle =
+            self.schedule_resolved_task_with_structured_handle(source, resolved, false, window, cx);
+        Ok(Task::ready(Ok(handle)))
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    fn run_remote_jvm_operation(
+        &mut self,
+        receipt: project::jvm_project::JvmBuildOperationReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Task<Result<StructuredTaskHandle>>> {
+        let project = self.project.clone();
+        let path_style = project.read(cx).path_style(cx);
+        let lsp_store = project.read(cx).lsp_store();
+        let resolution = lsp_store.update(cx, |store, cx| {
+            store.resolve_remote_jvm_operation(receipt.clone(), None, cx)
+        })?;
+        let lsp_store = lsp_store.downgrade();
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        let prepared = cx.spawn_in(window, async move |workspace, cx| {
+            let mut sender = Some(sender);
+            let result = async {
+                let plan = resolution.await?;
+                anyhow::ensure!(
+                    path_style.is_absolute(&plan.working_directory)
+                        && path_style.is_absolute(&plan.command)
+                        && !plan.working_directory.chars().any(char::is_control)
+                        && !plan.command.chars().any(char::is_control)
+                        && !plan.windows_direct_program,
+                    "The host returned an unsupported JVM Task executable or working directory"
+                );
+                let authorization = plan.authorization.clone().context("Missing JVM Task authorization")?;
+                let task = SpawnInTerminal {
+                    id: TaskId(format!("groovy-remote-jvm:{}", authorization.task_id)),
+                    full_label: plan.label.clone(),
+                    label: plan.label.clone(),
+                    command: Some(plan.command.clone()),
+                    args: plan.arguments.clone(),
+                    cwd: Some(PathBuf::from(&plan.working_directory)),
+                    env: plan.environment.clone().into_iter().collect(),
+                    literal_command: true,
+                    literal_prefix_args: plan.arguments.len(),
+                    show_summary: true,
+                    ..Default::default()
+                };
+                let handle = StructuredTaskHandle::new(task.id.clone());
+                let check_before_spawn: project::terminals::TaskTerminalCheck = Box::new(move |cx| {
+                    cx.spawn(async move |cx| {
+                        let renewal = lsp_store.update(cx, |store, cx| {
+                            store.resolve_remote_jvm_operation(receipt, Some(authorization), cx)
+                        })??;
+                        anyhow::ensure!(renewal.await? == plan,
+                            "The host build operation changed; refresh and select the operation again");
+                        Ok(())
+                    })
+                });
+                let preparation: crate::TaskLaunchPreparation = Box::new(move |launch, _| {
+                    Task::ready(Ok(crate::PreparedTaskLaunch {
+                        launch,
+                        completion: None,
+                        native_terminal: None,
+                        pending_launch: None,
+                        check_before_spawn: Some(check_before_spawn),
+                    }))
+                });
+                let task = workspace.update_in(cx, |workspace, window, cx| {
+                    anyhow::ensure!(
+                        workspace.project == project
+                            && project.read(cx).remote_connection_state(cx) == Some(ConnectionState::Connected),
+                        "The JVM project host changed; reconnect and select the operation again"
+                    );
+                    let provider = workspace.terminal_provider.as_ref()
+                        .context("The Task terminal is unavailable; reopen the workspace and check terminal setup")?;
+                    Ok::<_, anyhow::Error>(provider.spawn_prepared(task, Some(handle.clone()), preparation, window, cx))
+                })??;
+                if let Some(sender) = sender.take() {
+                    drop(sender.send(Ok(handle.clone())));
+                }
+                let outcome = task.await;
+                cx.update(|_, cx| match &outcome {
+                    Some(Ok(status)) => {
+                        handle.mark_completed(*status, cx);
+                    }
+                    Some(Err(error)) => {
+                        handle.mark_spawn_error(error.to_string(), cx);
+                    }
+                    None => {
+                        handle.mark_spawn_error("The JVM Task terminal closed before reporting an exit", cx);
+                    }
+                })?;
+                outcome.transpose()?;
+                Ok::<_, anyhow::Error>(())
+            }.await;
+            if let Err(error) = result {
+                let message = error.to_string();
+                if let Some(sender) = sender.take() {
+                    drop(sender.send(Err(error)));
+                }
+                if let Err(closed) = workspace.update(cx, |workspace, cx| {
+                    workspace.show_toast(Toast::new(
+                        NotificationId::unique::<TaskSourceKind>(), message,
+                    ), cx);
+                }) {
+                    log::debug!("Remote JVM Task notice owner expired: {closed:#}");
+                }
+            }
+        });
+        self.scheduled_tasks.push(prepared);
+        Ok(cx.background_spawn(async move {
+            receiver
+                .await
+                .context("The JVM Task launch is no longer available")?
+        }))
     }
 
     pub fn schedule_resolved_task(
@@ -910,6 +1109,27 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
+        #[cfg(feature = "jvm-tools")]
+        match self.try_schedule_jvm_build_with_hooks(
+            &task_source_kind,
+            &resolved_task,
+            omit_history,
+            window,
+            cx,
+        ) {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(error) => {
+                self.show_toast(
+                    Toast::new(
+                        NotificationId::unique::<JvmProjectBuildAction>(),
+                        error.to_string(),
+                    ),
+                    cx,
+                );
+                return;
+            }
+        }
         self.schedule_resolved_task_internal(
             task_source_kind,
             resolved_task,
@@ -922,6 +1142,314 @@ impl Workspace {
             window,
             cx,
         );
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    pub fn schedule_saved_jvm_task(
+        &mut self,
+        project_id: gpui::EntityId,
+        (target, prepared): (SavedJvmTask, PreparedSavedJvmTask),
+        activation: Option<JvmTaskTrigger>,
+        omit_history: bool,
+        handle: Option<StructuredTaskHandle>,
+        sequence_check: Option<SavedJvmTaskCheck>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<ScheduledTaskResult>> {
+        let source = target.source.clone();
+        let task = prepared.task.clone();
+        let owner = cx.weak_entity();
+        let check = Box::new(move |cx: &mut gpui::AsyncApp| {
+            let result = owner
+                .read_with(cx, |workspace, cx| {
+                    let project = jvm_task_activation_project(
+                        workspace,
+                        project_id,
+                        target.worktree_id,
+                        activation,
+                        cx,
+                    )?;
+                    if let Some(check) = sequence_check {
+                        check(project, cx)?;
+                    }
+                    let current = target.prepare_for_hook(project, activation, cx)?;
+                    anyhow::ensure!(
+                        current == prepared,
+                        "Named configuration '{}' changed before launch; select it again",
+                        target.label
+                    );
+                    Ok(())
+                })
+                .and_then(|result| result);
+            Task::ready(result)
+        });
+        self.schedule_checked_task(source, task, omit_history, check, handle, window, cx)
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    fn try_schedule_jvm_build_with_hooks(
+        &mut self,
+        source: &TaskSourceKind,
+        task: &ResolvedTask,
+        omit_history: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<bool> {
+        let Some(worktree_id) = source.groovy_jvm_build_worktree() else {
+            return Ok(false);
+        };
+        let project = self.project.read(cx);
+        if project.is_via_collab() {
+            return Ok(false);
+        }
+        if let Some(message) = structured_task_connection_error(project.remote_connection_state(cx))
+        {
+            bail!("{message}");
+        }
+        let Some(inventory) = project.task_store().read(cx).task_inventory() else {
+            return Ok(false);
+        };
+        let Some(action) = inventory
+            .read(cx)
+            .groovy_jvm_build_action(worktree_id, task, cx)
+        else {
+            return Ok(false);
+        };
+        let store = project.lsp_store();
+        anyhow::ensure!(
+            [JvmTaskTrigger::BeforeBuild, JvmTaskTrigger::BeforeRebuild]
+                .into_iter()
+                .all(|phase| !store.read(cx).jvm_trigger_is_armed(worktree_id, phase)),
+            "A Groovy build sequence is already active for this project"
+        );
+        let (phase, before, after) = match action {
+            JvmProjectBuildAction::Build => (
+                "Build",
+                JvmTaskTrigger::BeforeBuild,
+                JvmTaskTrigger::AfterBuild,
+            ),
+            JvmProjectBuildAction::Rebuild => (
+                "Rebuild",
+                JvmTaskTrigger::BeforeRebuild,
+                JvmTaskTrigger::AfterRebuild,
+            ),
+        };
+        let before_tasks = prepare_jvm_hook_tasks(project, worktree_id, before, cx)?;
+        let after_tasks = prepare_jvm_hook_tasks(project, worktree_id, after, cx)?;
+        if before_tasks.is_empty() && after_tasks.is_empty() {
+            return Ok(false);
+        }
+        anyhow::ensure!(
+            *source == TaskSourceKind::groovy_jvm_build(worktree_id),
+            "The build Task source changed; select it again"
+        );
+        if let Some(message) =
+            groovy_jvm_task_block_reason(&self.project, worktree_id, Some(task), cx)
+        {
+            bail!("{message}");
+        }
+        anyhow::ensure!(
+            self.terminal_provider.is_some(),
+            "The Task terminal is unavailable"
+        );
+        store.update(cx, |store, cx| {
+            store.arm_jvm_trigger(worktree_id, before, cx)
+        })?;
+        let project_id = self.project.entity_id();
+        let remote_session = self.project.read(cx).is_via_remote_server().then(|| {
+            self.project
+                .read(cx)
+                .environment()
+                .read(cx)
+                .remote_session_generation()
+        });
+        let source = source.clone();
+        let task = task.clone();
+        let label = task.resolved.full_label.clone();
+        let store = store.downgrade();
+        let workspace = cx.weak_entity();
+        self.scheduled_tasks.push(window.spawn(cx, async move |cx| {
+            let result = async {
+                Self::run_saved_jvm_hook_tasks(
+                    &workspace,
+                    before_tasks,
+                    project_id,
+                    before,
+                    before,
+                    cx,
+                )
+                .await?;
+                let owner = workspace.clone();
+                let main = workspace
+                    .update_in(cx, |workspace, window, cx| {
+                        let check = Box::new(move |cx: &mut gpui::AsyncApp| {
+                            Task::ready(
+                                owner
+                                    .read_with(cx, |workspace, cx| {
+                                        let project = jvm_task_activation_project(
+                                            workspace,
+                                            project_id,
+                                            worktree_id,
+                                            Some(before),
+                                            cx,
+                                        )?;
+                                        if let Some(generation) = remote_session {
+                                            anyhow::ensure!(
+                                                project.remote_connection_state(cx) == Some(ConnectionState::Connected)
+                                                    && project.environment().read(cx).remote_session_generation() == generation,
+                                                "The project host changed during the Groovy build sequence"
+                                            );
+                                        }
+                                        Ok(())
+                                    })
+                                    .and_then(|result| result),
+                            )
+                        });
+                        workspace.schedule_resolved_task_with_terminal_check(
+                            source,
+                            task,
+                            omit_history,
+                            check,
+                            window,
+                            cx,
+                        )
+                    })?
+                    .await?;
+                check_jvm_task_outcome(main, phase, &label)?;
+                Self::run_saved_jvm_hook_tasks(
+                    &workspace,
+                    after_tasks,
+                    project_id,
+                    before,
+                    after,
+                    cx,
+                )
+                .await
+            }
+            .await;
+            let result =
+                if result.is_ok() {
+                    store.update(cx, |store, cx| {
+                    anyhow::ensure!(
+                        store.complete_jvm_trigger(worktree_id, before, cx),
+                        "The project or Java provider changed during the Groovy build sequence"
+                    );
+                    Ok(())
+                }).and_then(|completed| completed)
+                } else {
+                    if let Err(error) =
+                        store.update(cx, |store, _| store.cancel_jvm_trigger(worktree_id, before))
+                    {
+                        log::debug!("Groovy build activation owner expired: {error:#}");
+                    }
+                    result
+                };
+            if let Err(error) = workspace.update(cx, |workspace, cx| {
+                let notice = match result {
+                    Ok(()) => format!("{label} and its saved Tasks completed"),
+                    Err(error) => error.to_string(),
+                };
+                workspace.show_toast(
+                    Toast::new(
+                        NotificationId::composite::<JvmProjectBuildAction>(usize::from(
+                            worktree_id,
+                        )),
+                        notice,
+                    ),
+                    cx,
+                );
+            }) {
+                log::debug!("Groovy build notice owner expired: {error:#}");
+            }
+        }));
+        Ok(true)
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    pub async fn run_saved_jvm_hook_tasks(
+        workspace: &WeakEntity<Self>,
+        hooks: Vec<(SavedJvmTask, PreparedSavedJvmTask)>,
+        project_id: gpui::EntityId,
+        activation: JvmTaskTrigger,
+        phase: JvmTaskTrigger,
+        cx: &mut AsyncWindowContext,
+    ) -> Result<()> {
+        for (target, prepared) in hooks {
+            let label = target.label.clone();
+            let outcome = workspace
+                .update_in(cx, |workspace, window, cx| {
+                    workspace.show_toast(
+                        Toast::new(
+                            NotificationId::composite::<JvmTaskTrigger>(format!(
+                                "{}:{}",
+                                activation.label(),
+                                usize::from(target.worktree_id)
+                            )),
+                            format!("Running {} Task '{label}'", phase.label()),
+                        ),
+                        cx,
+                    );
+                    workspace.schedule_saved_jvm_task(
+                        project_id,
+                        (target, prepared),
+                        Some(activation),
+                        true,
+                        None,
+                        None,
+                        window,
+                        cx,
+                    )
+                })?
+                .await?;
+            check_jvm_task_outcome(outcome, phase.label(), &label)?;
+        }
+        Ok(())
+    }
+
+    pub fn schedule_resolved_task_with_terminal_check(
+        &mut self,
+        source: TaskSourceKind,
+        task: ResolvedTask,
+        omit_history: bool,
+        check: project::terminals::TaskTerminalCheck,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<ScheduledTaskResult>> {
+        self.schedule_checked_task(source, task, omit_history, check, None, window, cx)
+    }
+
+    fn schedule_checked_task(
+        &mut self,
+        source: TaskSourceKind,
+        task: ResolvedTask,
+        omit_history: bool,
+        check: project::terminals::TaskTerminalCheck,
+        handle: Option<StructuredTaskHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<ScheduledTaskResult>> {
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        self.schedule_resolved_task_internal(
+            source,
+            task,
+            omit_history,
+            handle,
+            Some(Box::new(move |outcome, _| {
+                if sender.send(outcome).is_err() {
+                    log::debug!("The caller no longer awaits its checked Task");
+                }
+            })),
+            Some(Box::new(move |_, _, _| Ok(Some(check)))),
+            None,
+            None,
+            window,
+            cx,
+        );
+        cx.background_spawn(async move {
+            receiver
+                .await
+                .context("The checked Task terminal is unavailable")
+        })
     }
 
     pub fn schedule_resolved_task_with_structured_handle(
@@ -1028,7 +1556,10 @@ impl Workspace {
             omit_history,
             None,
             Some(Box::new(on_complete)),
-            Some(Box::new(move |_, workspace, cx| admit(workspace, cx))),
+            Some(Box::new(move |_, workspace, cx| {
+                admit(workspace, cx)?;
+                Ok(None)
+            })),
             None,
             None,
             window,
@@ -1053,7 +1584,10 @@ impl Workspace {
             omit_history,
             None,
             Some(Box::new(on_complete)),
-            Some(Box::new(move |_, workspace, cx| admit(workspace, cx))),
+            Some(Box::new(move |_, workspace, cx| {
+                admit(workspace, cx)?;
+                Ok(None)
+            })),
             Some(Box::new(is_owned)),
             None,
             window,
@@ -1083,7 +1617,10 @@ impl Workspace {
             omit_history,
             None,
             Some(Box::new(on_complete)),
-            Some(Box::new(admit)),
+            Some(Box::new(move |invocation, workspace, cx| {
+                admit(invocation, workspace, cx)?;
+                Ok(None)
+            })),
             Some(Box::new(is_owned)),
             None,
             window,
@@ -1222,10 +1759,27 @@ impl Workspace {
             }
             return;
         }
+        #[cfg(feature = "jvm-tools")]
+        let jvm_host_input_check = groovy_jvm_operation_task
+            .as_ref()
+            .map(|operation| verify_groovy_jvm_host_inputs(&self.project, operation, cx));
         let native_build = resolved_task.stdout_report().cloned();
         let mut experimental_admission =
             || -> Result<Option<project::task_store::PendingExperimentalTaskLaunch>> {
                 ensure_generated_task_policy(&task_source_kind, resolved_task.original_task())?;
+                #[cfg(all(target_os = "linux", feature = "rust-native-profiling"))]
+                if native_build.as_ref().is_some_and(|report| {
+                    report.format == task::TaskStdoutReportFormat::CargoBuildJson
+                        && report.native_profile.is_some()
+                }) {
+                    anyhow::ensure!(
+                        matches!(&task_source_kind, TaskSourceKind::Language { name } if name.as_ref() == "Cargo")
+                            && admit.is_none()
+                            && admission_preflight.is_none()
+                            && selected_native_capture.is_none(),
+                        "Linux native Cargo Profile requires a selected Cargo Task"
+                    );
+                }
                 project::task_store::validate_experimental_task_requirements(
                     &resolved_task.resolved,
                     cx,
@@ -1310,6 +1864,13 @@ impl Workspace {
         let spawn_in_terminal = resolved_task.resolved.clone();
         let task_artifact = resolved_task.resolved_artifact().cloned();
         let task_artifact_group = resolved_task.resolved_artifact_group().cloned();
+        #[cfg(all(target_os = "macos", feature = "rust-native-profiling"))]
+        let native_cargo_coverage = matches!(&task_source_kind, TaskSourceKind::Language { name } if name.as_ref() == "Cargo")
+            && task_artifact_group
+                .as_ref()
+                .is_some_and(|group| group.format == "llvm-cov-json-v1")
+            && self.project.read(cx).is_local()
+            && !self.project.read(cx).fs().is_fake();
         let task_artifact_directory = Rc::new(std::cell::RefCell::new(
             declared_artifact_directory
                 .clone()
@@ -1451,6 +2012,27 @@ impl Workspace {
                     }));
                 }
             }
+            #[cfg(all(target_os = "linux", feature = "rust-native-profiling"))]
+            if let Some(report) = native_build
+                .as_ref()
+                .filter(|report| report.format == task::TaskStdoutReportFormat::CargoBuildJson)
+            {
+                self.schedule_linux_native_cargo_profile(
+                    linux_native_profile::LinuxNativeCargoProfileLaunch {
+                        run_id: task_run_id,
+                        build: spawn_in_terminal,
+                        report: report.clone(),
+                        pending: pending_launch,
+                        artifact_current,
+                        artifact_subscriptions,
+                    },
+                    structured_handle,
+                    on_complete,
+                    window,
+                    cx,
+                );
+                return;
+            }
             let mut native_review = match task_artifact_group
                 .as_ref()
                 .filter(|group| native_profile_group(group))
@@ -1552,6 +2134,11 @@ impl Workspace {
                     Some(lock) => Some(lock.lock().await),
                     None => None,
                 };
+                #[cfg(feature = "jvm-tools")]
+                let jvm_host_input_result = match jvm_host_input_check {
+                    Some(check) => check.await,
+                    None => Ok(()),
+                };
                 if let Some(is_owned) = admission_preflight {
                     let owned = match workspace.update(cx, |workspace, cx| is_owned(workspace, cx)) {
                         Ok(owned) => owned,
@@ -1636,7 +2223,19 @@ impl Workspace {
                 }
 
                 #[cfg(feature = "jvm-tools")]
-                if let Some(message) = groovy_jvm_task_worktree.and_then(|worktree_id| {
+                let jvm_host_input_result = match (jvm_host_input_result, groovy_jvm_operation_task.as_ref()) {
+                    (Ok(()), Some(operation)) => {
+                        match workspace.read_with(cx, |workspace, cx| {
+                            verify_groovy_jvm_host_inputs(&workspace.project, operation, cx)
+                        }) {
+                            Ok(check) => check.await,
+                            Err(_) => Err(anyhow::anyhow!("The JVM build project is no longer available")),
+                        }
+                    }
+                    (result, _) => result,
+                };
+                #[cfg(feature = "jvm-tools")]
+                if let Some(message) = jvm_host_input_result.err().map(|error| error.to_string()).or_else(|| groovy_jvm_task_worktree.and_then(|worktree_id| {
                     workspace
                         .update(cx, |workspace, cx| {
                             if let Some(operation)=groovy_jvm_operation_task.as_ref() {
@@ -1650,9 +2249,10 @@ impl Workspace {
                             )
                         })
                         .unwrap_or(Some("The JVM build project is no longer available"))
-                }) {
+                        .map(str::to_owned)
+                })) {
                     if let Some(handle) = structured_handle.as_ref() {
-                        if let Err(error) = cx.update(|_, cx| handle.mark_spawn_error(message, cx)) {
+                        if let Err(error) = cx.update(|_, cx| handle.mark_spawn_error(message.as_str(), cx)) {
                             log::debug!("JVM build could not report blocked trust: {error:#}");
                         }
                     }
@@ -1710,7 +2310,7 @@ impl Workspace {
                             *task_artifact_directory.borrow_mut() = launch.cwd.clone();
                         }
                     }
-                    if let Some(admit) = admit {
+                    let terminal_check = if let Some(admit) = admit {
                         let mut invocation = TaskInvocationContext::from_launch(
                             task_run_id,
                             &launch,
@@ -1718,8 +2318,10 @@ impl Workspace {
                             task_artifact_group.clone(),
                         );
                         invocation.artifact_directory = task_artifact_directory.borrow().clone();
-                        admit(&invocation, workspace, cx)?;
-                    }
+                        admit(&invocation, workspace, cx)?
+                    } else {
+                        None
+                    };
                     let build_preparation = native_build.map(|report| {
                         let project = workspace.project.downgrade();
                         let workspace = workspace.weak_handle();
@@ -1786,7 +2388,7 @@ impl Workspace {
                                         result
                                     })
                                 }) as crate::TaskLaunchCompletion;
-                                Ok(crate::PreparedTaskLaunch{launch,completion:Some(completion),native_terminal,pending_launch:None})
+                                Ok(crate::PreparedTaskLaunch{launch,completion:Some(completion),native_terminal,pending_launch:None,check_before_spawn:None})
                             })
                         }) as crate::TaskLaunchPreparation
                     });
@@ -1922,7 +2524,7 @@ impl Workspace {
                                 if !artifact_directory_is_explicit {
                                     *working_directory.borrow_mut() = launch.cwd.clone();
                                 }
-                                Ok(crate::PreparedTaskLaunch{launch,completion:selected_completion,native_terminal,pending_launch:None})
+                                Ok(crate::PreparedTaskLaunch{launch,completion:selected_completion,native_terminal,pending_launch:None,check_before_spawn:None})
                             })
                         }) as crate::TaskLaunchPreparation
                     });
@@ -1942,13 +2544,38 @@ impl Workspace {
                                     return Err(anyhow::Error::new(crate::TaskLaunchCancelled));
                                 }
                                 project.read_with(cx,|project,cx|project.revalidate_task_artifact_capture(&capture,&launch,cx))??;
+                                #[cfg(all(target_os = "macos", feature = "rust-native-profiling"))]
+                                if native_cargo_coverage {
+                                    let prepared = project.update(cx, |project, cx| {
+                                        project.prepare_local_macos_cargo_coverage_terminal(capture, &launch, cx)
+                                    })??.await?;
+                                    let verified_exit = prepared.completion;
+                                    let completion = Box::new(move |spawned: Task<Option<Result<ExitStatus>>>, cx: &mut AsyncWindowContext| {
+                                        cx.spawn(async move |_| {
+                                            match spawned.await {
+                                                Some(Ok(status)) => Some(verified_exit.await.and_then(|verified| {
+                                                    anyhow::ensure!(status == verified, "Coverage helper and Terminal reported different exit statuses");
+                                                    Ok(status)
+                                                })),
+                                                result => result,
+                                            }
+                                        })
+                                    }) as crate::TaskLaunchCompletion;
+                                    return Ok(crate::PreparedTaskLaunch {
+                                        launch,
+                                        completion: Some(completion),
+                                        native_terminal: Some(prepared.terminal),
+                                        pending_launch: None,
+                                        check_before_spawn: None,
+                                    });
+                                }
                                 let completion=Box::new(move|spawned:Task<Option<Result<ExitStatus>>>,cx:&mut AsyncWindowContext| {
                                     match project.update(cx,|project,cx|project.observe_task_artifact_capture(capture,spawned,cx)) {
                                         Ok(observed)=>observed,
                                         Err(error)=>Task::ready(Some(Err(error))),
                                     }
                                 }) as crate::TaskLaunchCompletion;
-                                Ok(crate::PreparedTaskLaunch{launch,completion:Some(completion),native_terminal:None,pending_launch:None})
+                                Ok(crate::PreparedTaskLaunch{launch,completion:Some(completion),native_terminal:None,pending_launch:None,check_before_spawn:None})
                             })
                         }) as crate::TaskLaunchPreparation
                     }));
@@ -1958,11 +2585,13 @@ impl Workspace {
                         ),
                         (preparation, _) => preparation,
                     };
-                    let preparation = match (preparation, pending_launch) {
-                        (preparation, Some(pending_launch)) => Some(Box::new(
+                    let preparation = if pending_launch.is_some() || terminal_check.is_some() {
+                        Some(Box::new(
                             move |launch: SpawnInTerminal, cx: &mut AsyncWindowContext| {
                                 cx.spawn(async move |cx| {
-                                    cx.update(|_, cx| pending_launch.check(&launch, cx))??;
+                                    if let Some(pending_launch) = pending_launch.as_ref() {
+                                        cx.update(|_, cx| pending_launch.check(&launch, cx))??;
+                                    }
                                     let mut prepared = match preparation {
                                         Some(prepare) => prepare(launch, cx).await?,
                                         None => crate::PreparedTaskLaunch {
@@ -1970,15 +2599,30 @@ impl Workspace {
                                             completion: None,
                                             native_terminal: None,
                                             pending_launch: None,
+                                            check_before_spawn: None,
                                         },
                                     };
-                                    cx.update(|_, cx| pending_launch.check(&prepared.launch, cx))??;
-                                    prepared.pending_launch = Some(pending_launch);
+                                    if let Some(pending_launch) = pending_launch {
+                                        cx.update(|_, cx| pending_launch.check(&prepared.launch, cx))??;
+                                        prepared.pending_launch = Some(pending_launch);
+                                    }
+                                    if let Some(check) = terminal_check {
+                                        anyhow::ensure!(
+                                            prepared.check_before_spawn.is_none(),
+                                            "Task preparation already supplied a terminal check"
+                                        );
+                                        if prepared.native_terminal.is_some() {
+                                            check(cx).await?;
+                                        } else {
+                                            prepared.check_before_spawn = Some(check);
+                                        }
+                                    }
                                     Ok(prepared)
                                 })
                             },
-                        ) as crate::TaskLaunchPreparation),
-                        (preparation, None) => preparation,
+                        ) as crate::TaskLaunchPreparation)
+                    } else {
+                        preparation
                     };
                     let spawned = workspace.terminal_provider.as_ref().map(|terminal_provider| {
                         match preparation {
@@ -3391,9 +4035,14 @@ mod tests {
         let (fixture, cx) = create_fixture(cx, SaveStrategy::None).await;
         fixture
             .fs
+            .insert_tree("/host", json!({"maven-settings.xml":"<settings/>"}))
+            .await;
+        fixture
+            .fs
             .insert_tree(
-                "/root/application",
-                json!({"pom.xml":"<project/>","Main.java":"class Main {}"}),
+                "/root/reactor",
+                json!({"pom.xml":"<project/>","mvnw":"#!/bin/sh",
+                    "application":{"pom.xml":"<project/>","Main.java":"class Main {}"}}),
             )
             .await;
         cx.update(|_, cx| project::trusted_worktrees::init(collections::HashMap::default(), cx));
@@ -3413,6 +4062,18 @@ mod tests {
         });
         let trust = cx.read(|cx| {
             project::trusted_worktrees::TrustedWorktrees::try_get_global(cx).expect("trust")
+        });
+        cx.update(|_, cx| {
+            cx.update_global::<settings::SettingsStore, _>(|settings, cx| {
+                settings.set_local_settings(
+                    worktree_id,
+                    settings::LocalSettingsPath::InWorktree(util::rel_path::RelPath::empty_arc()),
+                    settings::LocalSettingsKind::Settings,
+                    Some(r#"{"lsp":{"jdtls":{"settings":{"java.configuration.maven.userSettings":"/host/maven-settings.xml"}}}}"#),
+                    cx,
+                )
+            })
+            .expect("Maven host settings");
         });
         trust.update(cx, |trust, cx| {
             trust.trust(
@@ -3437,17 +4098,25 @@ mod tests {
             execute_command_provider:Some(lsp::ExecuteCommandOptions{commands:["java.project.getAll","java.project.getSettings","groovy.maven.importedProjects","groovy.gradle.importedProjects","groovy.maven.projects"].into_iter().map(str::to_owned).collect(),..Default::default()}),..Default::default()},
             initializer:Some(Box::new(|server| {server.set_request_handler::<lsp::request::ExecuteCommand,_,_>(|params,_|async move {
                 match params.command.as_str() {
-                    "java.project.getAll"=>Ok(Some(json!(["file:///root/application/"]))),
+                    "java.project.getAll"=>Ok(Some(if params.arguments.is_empty() {
+                        json!(["file:///root/reactor/application/"])
+                    } else {
+                        json!(["file:///root/reactor/application/","file:///root/reactor/"])
+                    })),
                     "java.project.getSettings"=>Ok(Some(json!({"org.eclipse.jdt.ls.core.sourcePaths":[],"org.eclipse.jdt.ls.core.classpathEntries":[]}))),
-                    "groovy.maven.importedProjects"|"groovy.gradle.importedProjects"=>Ok(Some(json!({"version":1,"rootUri":"file:///root/","projects":if params.command=="groovy.maven.importedProjects" {vec![json!({"projectUri":"file:///root/application/","javaNature":true})]}else{vec![]},"partial":false,"fullSynchronizationKnown":false}))),
+                    "groovy.maven.importedProjects"|"groovy.gradle.importedProjects"=>Ok(Some(json!({"version":1,"rootUri":"file:///root/","projects":if params.command=="groovy.maven.importedProjects" {vec![
+                        json!({"projectUri":"file:///root/reactor/application/","javaNature":true}),
+                        json!({"projectUri":"file:///root/reactor/","javaNature":false})]}else{vec![]},"partial":false,"fullSynchronizationKnown":false}))),
                     "groovy.maven.projects"=>Ok(Some(json!({"version":1,"rootUri":"file:///root/","cachedOnly":true,"reactorOrderKnown":false,"unavailablePomUris":[],
-                        "lifecycles":[{"id":"default","phases":["verify"]}],"projects":[{"pomUri":"file:///root/application/pom.xml","groupId":"fixture","artifactId":"application","version":"1","packaging":"jar","moduleUris":[],"profiles":{},"inheritedProfileDefinitionsKnown":false,"plugins":[]}]}))),
+                        "lifecycles":[{"id":"default","phases":["verify"]}],"projects":[
+                            {"pomUri":"file:///root/reactor/application/pom.xml","groupId":"fixture","artifactId":"application","version":"1","packaging":"jar","moduleUris":[],"profiles":{},"inheritedProfileDefinitionsKnown":false,"plugins":[]},
+                            {"pomUri":"file:///root/reactor/pom.xml","groupId":"fixture","artifactId":"reactor","version":"1","packaging":"pom","moduleUris":["file:///root/reactor/application/"],"profiles":{},"inheritedProfileDefinitionsKnown":false,"plugins":[]}]}))),
                     _=>anyhow::bail!("Unexpected operation fixture command"),
                 }
             });})),..Default::default()});
         let (_buffer, _open) = project
             .update(cx, |project, cx| {
-                project.open_local_buffer_with_lsp("/root/application/Main.java", cx)
+                project.open_local_buffer_with_lsp("/root/reactor/application/Main.java", cx)
             })
             .await
             .expect("source");
@@ -3480,7 +4149,15 @@ mod tests {
                 let receipt = JvmBuildOperationReceipt::new(
                     snapshot,
                     current,
-                    snapshot.projects[0].module_root.clone(),
+                    snapshot
+                        .projects
+                        .iter()
+                        .find(|module| {
+                            module.module_root.path.as_unix_str() == "reactor/application"
+                        })
+                        .expect("current reactor module")
+                        .module_root
+                        .clone(),
                     vec![JvmBuildOperation::MavenPhase {
                         lifecycle: "default".into(),
                         phase: "verify".into(),
@@ -3514,9 +4191,24 @@ mod tests {
         assert_eq!(spawns.lock().len(), 1);
         assert_eq!(
             spawns.lock()[0].args,
-            ["--offline", "--file", "application/pom.xml", "verify"]
+            [
+                "--offline",
+                "--settings",
+                "/host/maven-settings.xml",
+                "--file",
+                "application/pom.xml",
+                "verify",
+            ]
         );
-        assert_eq!(spawns.lock()[0].literal_prefix_args, 4);
+        assert_eq!(spawns.lock()[0].literal_prefix_args, 6);
+        assert_eq!(
+            spawns.lock()[0].command.as_deref(),
+            Some("/root/reactor/mvnw")
+        );
+        assert_eq!(
+            spawns.lock()[0].cwd.as_deref(),
+            Some(Path::new("/root/reactor"))
+        );
         let (source, resolved) = inventory
             .update(cx, |inventory, cx| {
                 inventory.register_jvm_operation(receipt, &snapshot, true, cx)
@@ -3595,6 +4287,31 @@ mod tests {
                 assert!(!message.contains("canary") && !message.contains("terminal setup"));
             }
             state => panic!("expected sanitized spawn failure, got {state:?}"),
+        }
+        assert_eq!(spawns.lock().len(), 3);
+        fixture
+            .fs
+            .insert_tree(
+                "/host",
+                json!({"maven-settings.xml":"<settings><offline>true</offline></settings>"}),
+            )
+            .await;
+        let changed = fixture.workspace.update_in(cx, |workspace, window, cx| {
+            workspace.schedule_resolved_task_with_structured_handle(
+                source.clone(),
+                replacement_task.clone(),
+                false,
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        match changed.state() {
+            task::StructuredTaskState::SpawnError { message } => {
+                assert!(message.contains("settings changed"));
+                assert!(!message.contains("/host"));
+            }
+            state => panic!("expected host input change to block spawn, got {state:?}"),
         }
         assert_eq!(spawns.lock().len(), 3);
         trust.update(cx, |trust, cx| {
@@ -3880,11 +4597,12 @@ mod tests {
                     };
                     let terminal = match project
                         .update(cx, |project, cx| {
-                            project.create_terminal_task_with_pending_launch(
+                            project.create_terminal_task_with_preflight(
                                 prepared.launch,
                                 handle,
                                 prepared.native_terminal,
                                 prepared.pending_launch,
+                                prepared.check_before_spawn,
                                 cx,
                             )
                         })

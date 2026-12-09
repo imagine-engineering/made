@@ -58,8 +58,6 @@ members = [
     "crates/codestral",
     "crates/collab",
     "crates/collab_ui",
-    "crates/collaboration_domain",
-    "crates/collaboration_workflow",
     "crates/collections",
     "crates/command_palette",
     "crates/command_palette_hooks",
@@ -169,7 +167,6 @@ members = [
     "crates/multi_buffer",
     "crates/net",
     "crates/node_runtime",
-    "crates/nostr_compat",
     "crates/native_task_helper",
     "crates/notifications",
     "crates/oauth_callback_server",
@@ -278,8 +275,6 @@ members = [
     # Services
     #
 
-    "services/push_gateway",
-    "services/pair_relay",
 
     #
     # Extensions
@@ -294,9 +289,6 @@ members = [
     # Tooling
     #
 
-    "tools/collaboration_migrate",
-    "tools/git_credential_nostr",
-    "tools/git_sign_nostr",
     "tooling/compliance",
     "tooling/perf",
     "tooling/xtask",
@@ -317,6 +309,9 @@ graphite-math-nodes = { package = "math-nodes", git = "https://github.com/Graphi
 graphite-core-types = { package = "core-types", git = "https://github.com/GraphiteEditor/Graphite", rev = "28ed22824fae8828756f6f4163db62f3585f21e0" }
 graphite-resource = { package = "graphene-resource", git = "https://github.com/GraphiteEditor/Graphite", rev = "28ed22824fae8828756f6f4163db62f3585f21e0", default-features = false }
 graphite-editor = { git = "https://github.com/GraphiteEditor/Graphite", rev = "28ed22824fae8828756f6f4163db62f3585f21e0", default-features = false }
+graphite-document-container = { package = "document-container", git = "https://github.com/GraphiteEditor/Graphite", rev = "28ed22824fae8828756f6f4163db62f3585f21e0", default-features = false }
+graphite-document-format = { package = "document-format", git = "https://github.com/GraphiteEditor/Graphite", rev = "28ed22824fae8828756f6f4163db62f3585f21e0", default-features = false }
+graphite-document-graph-storage = { package = "document-graph-storage", git = "https://github.com/GraphiteEditor/Graphite", rev = "28ed22824fae8828756f6f4163db62f3585f21e0", default-features = false }
 graphite-graph-craft = { package = "graph-craft", git = "https://github.com/GraphiteEditor/Graphite", rev = "28ed22824fae8828756f6f4163db62f3585f21e0", default-features = false }
 graphite-preprocessor = { package = "preprocessor", git = "https://github.com/GraphiteEditor/Graphite", rev = "28ed22824fae8828756f6f4163db62f3585f21e0", default-features = false }
 graphite-interpreted-executor = { package = "interpreted-executor", git = "https://github.com/GraphiteEditor/Graphite", rev = "28ed22824fae8828756f6f4163db62f3585f21e0", default-features = false }
@@ -363,11 +358,6 @@ cloud_api_client = { path = "crates/cloud_api_client" }
 cloud_api_types = { path = "crates/cloud_api_types" }
 cloud_llm_client = { path = "crates/cloud_llm_client" }
 collab = { path = "crates/collab" }
-collaboration_domain = { path = "crates/collaboration_domain" }
-collaboration_workflow = { path = "crates/collaboration_workflow" }
-push_gateway = { path = "services/push_gateway" }
-pair_relay = { path = "services/pair_relay" }
-nostr_compat = { path = "crates/nostr_compat" }
 collab_ui = { path = "crates/collab_ui" }
 collections = { path = "crates/collections", version = "0.1.0" }
 command_palette = { path = "crates/command_palette" }
@@ -792,7 +782,6 @@ notify-rust = "4"
 nucleo = "0.5"
 num-format = "0.4.4"
 objc = "0.2"
-nostr = { version = "=0.44.7", default-features = false, features = ["std", "nip49"] }
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSButton",
@@ -1140,6 +1129,8 @@ minidumper = { opt-level = 3 }
 serde_json = { opt-level = 3 }
 # The pinned registry initializer exceeds native dispatch-worker stacks without optimization.
 interpreted-executor = { opt-level = 1 }
+# Keep the pinned render preprocessor within the native dispatch-worker stack.
+preprocessor = { opt-level = 1 }
 # Build single-source-file crates with cg=1 as it helps make `cargo build` of a whole workspace a bit faster
 activity_indicator = { codegen-units = 1 }
 assets = { codegen-units = 1 }

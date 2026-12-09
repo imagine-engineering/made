@@ -1,17 +1,7 @@
 pub mod activity_acp;
 pub mod activity_actions;
-#[cfg(feature = "multiplayer-tools")]
-pub mod activity_collaboration;
 pub mod activity_diff_link;
-#[cfg(feature = "multiplayer-tools")]
-pub mod activity_git;
-#[cfg(feature = "multiplayer-tools")]
-pub mod activity_observer;
-#[cfg(feature = "multiplayer-tools")]
-pub mod activity_platform;
 pub mod activity_projection;
-#[cfg(feature = "multiplayer-tools")]
-pub mod activity_reconciliation;
 pub mod activity_reducer;
 mod agent_configuration;
 pub mod agent_connection_store;
@@ -20,18 +10,6 @@ mod agent_model_selector;
 mod agent_panel;
 mod agent_registry_ui;
 mod buffer_codegen;
-#[cfg(feature = "multiplayer-tools")]
-pub mod collaborative_activity_cards;
-#[cfg(feature = "multiplayer-tools")]
-pub mod collaborative_agent_settings;
-#[cfg(feature = "multiplayer-tools")]
-pub mod collaborative_composer;
-#[cfg(feature = "multiplayer-tools")]
-pub mod collaborative_participants;
-#[cfg(feature = "multiplayer-tools")]
-pub mod collaborative_review;
-#[cfg(feature = "multiplayer-tools")]
-pub mod collaborative_timeline;
 mod completion_provider;
 mod config_options;
 mod context;
@@ -44,8 +22,6 @@ mod external_source_prompt;
 mod favorite_models;
 mod inline_assistant;
 mod inline_prompt_editor;
-#[cfg(feature = "multiplayer-tools")]
-mod inline_terminal_view;
 mod language_model_selector;
 mod mention_set;
 mod message_editor;
@@ -53,7 +29,10 @@ mod mode_selector;
 mod model_selector;
 mod model_selector_popover;
 mod profile_selector;
+mod recipe_dashboard;
 mod recipes_view;
+mod specification_editor;
+pub use specification_editor::SpecificationEditor;
 mod terminal_codegen;
 mod terminal_inline_assistant;
 pub mod terminal_thread_metadata_store;
@@ -247,6 +226,18 @@ actions!(
         ToggleNewThreadMenu,
         /// Toggles the options menu for agent settings and preferences.
         ToggleOptionsMenu,
+        /// Open the active or selected project specification in the native workflow.
+        ResumeSpecification,
+        /// Run an independent review of the selected or active specification.
+        ReviewSpecification,
+        /// Move keyboard focus from the Markdown editor to its specification controls.
+        FocusSpecificationControls,
+        /// Open the actions for the specification task at the editor cursor.
+        OpenSpecificationTaskActions,
+        /// Opens the pending decision for the selected recipe run.
+        OpenRecipeDecision,
+        /// Compare an existing specification with explicitly selected code references.
+        CheckSpecificationDrift,
         /// Toggles the profile or mode selector for switching between agent profiles.
         ToggleProfileSelector,
         /// Cycles through available session modes.
@@ -370,14 +361,6 @@ actions!(
         ShowAllSidebarThreadMetadata,
     ]
 );
-
-/// Opens an existing native session referenced by Doctor history.
-#[derive(Clone, PartialEq, Deserialize, JsonSchema, Action)]
-#[action(namespace = agent)]
-#[serde(deny_unknown_fields)]
-pub struct OpenDoctorSession {
-    pub session_id: String,
-}
 
 /// Action to authorize a tool call with a specific permission option.
 /// This is used by the permission granularity dropdown to authorize tool calls.
@@ -621,53 +604,6 @@ pub(crate) fn humanize_token_count(count: u64) -> String {
 }
 
 pub fn bind_keys(cx: &mut App) {
-    #[cfg(feature = "multiplayer-tools")]
-    if !DisableAiSettings::get_global(cx).disable_ai
-        && AgentSettings::get_global(cx).enabled
-        && *settings::BaseKeymap::get_global(cx) != settings::BaseKeymap::None
-    {
-        let mut shortcut = gpui::KeyBinding::new(
-            "ctrl-`",
-            NewTerminalThread,
-            Some("AcpThread && CollaborativeConversation"),
-        );
-        shortcut.set_meta(settings::KeybindSource::Default.meta());
-        cx.bind_keys([shortcut]);
-        // Embedded PTYs inherit Editor context; route editing keys to the canonical terminal owner.
-        cx.bind_keys(
-            [
-                "backspace",
-                "shift-backspace",
-                "delete",
-                "left",
-                "right",
-                "home",
-                "end",
-                "tab",
-                "shift-tab",
-                "shift-left",
-                "shift-right",
-                "shift-home",
-                "shift-end",
-                "ctrl-h",
-                "ctrl-d",
-                "ctrl-a",
-                "ctrl-e",
-                "alt-backspace",
-            ]
-            .into_iter()
-            .map(|keystroke| {
-                let mut binding = gpui::KeyBinding::new(
-                    keystroke,
-                    terminal_view::SendKeystroke::new(keystroke),
-                    Some("CollaborativeConversation > Terminal"),
-                );
-                binding.set_meta(settings::KeybindSource::Default.meta());
-                binding
-            }),
-        );
-    }
-    #[cfg(not(feature = "multiplayer-tools"))]
     let _ = cx;
 }
 
@@ -714,6 +650,7 @@ pub fn init(
         init_language_model_settings(cx);
     }
     agent_panel::init(cx);
+    specification_editor::init(cx);
     context_server_configuration::init(language_registry, fs.clone(), cx);
     thread_metadata_store::init(cx);
     terminal_thread_metadata_store::init(cx);

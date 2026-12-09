@@ -1,8 +1,10 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     io::Read as _,
+    net::{Ipv4Addr, TcpListener},
     path::{Path, PathBuf},
-    time::Duration,
+    sync::Arc,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context as _, Result, bail, ensure};
@@ -30,12 +32,12 @@ use task::{
 use util::rel_path::RelPath;
 
 use crate::{
-    ProjectPath, WorktreeId,
+    ProjectPath, RemoteJavaTestDebugTask, WorktreeId,
     buffer_store::BufferStore,
     structured_execution::{
-        DiscoveryGeneration, StructuredExecutionEvent, StructuredExecutionStore,
-        StructuredExecutionStoreEvent, StructuredNode, StructuredNodeId, StructuredNodeKind,
-        StructuredNodeState, StructuredProviderId, StructuredProviderSnapshot,
+        DiscoveryGeneration, StructuredDebugCapability, StructuredExecutionEvent,
+        StructuredExecutionStore, StructuredExecutionStoreEvent, StructuredNode, StructuredNodeId,
+        StructuredNodeKind, StructuredNodeState, StructuredProviderId, StructuredProviderSnapshot,
         StructuredProviderStatus, StructuredRun, StructuredRunId, StructuredRunPhase,
         provider_status_to_proto,
     },
@@ -48,6 +50,10 @@ pub const JVM_JUNIT_PROVIDER_ID: &str = "jvm-junit";
 pub const MAX_JUNIT_REPORT_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_JUNIT_CASES: usize = 3_000;
 pub const MAX_JUNIT_REPORT_FILES: usize = 128;
+
+/// The fixed debug port Gradle's `--debug-jvm` and Maven Surefire's
+/// `-Dmaven.surefire.debug` open for the selected test's suspended JVM.
+pub const JAVA_TEST_DEBUG_PORT: u16 = 5005;
 pub const MAX_JUNIT_DISCOVERY_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_JUNIT_MODULES: usize = 128;
 pub const MAX_JUNIT_SOURCE_FILES: usize = 128;
@@ -55,10 +61,12 @@ pub const MAX_JUNIT_SOURCE_BYTES: usize = 1024 * 1024;
 pub const MAX_JUNIT_SOURCE_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 pub const JVM_TEST_DISCOVERY_PROTOCOL_VERSION: u32 = 1;
 pub const JVM_TEST_BOUNDED_ACTION_PROTOCOL_VERSION: u32 = 2;
+pub const JVM_TEST_DEBUG_PROTOCOL_VERSION: u32 = 1;
 const MAX_REMOTE_JVM_WORKTREES: usize = 128;
 const MAX_REMOTE_JVM_RUNS: usize = 32;
 const MAX_REMOTE_JVM_FIELD_BYTES: usize = 1024;
 const MAX_REMOTE_JVM_PLAN_BYTES: usize = 8192;
+const JVM_TEST_DEBUG_AUTHORIZATION_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_JUNIT_XML_DEPTH: usize = 32;
 const MAX_JUNIT_FIELD_BYTES: usize = 1_024;
 const JVM_TASK_SPAWN_FAILURE: &str =
@@ -89,6 +97,9 @@ pub struct JunitReportVersion {
     digest: [u8; 32],
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct JunitReportBaseline(Option<JunitReportVersion>);
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct JvmTestSelector {
     pub scope_path: ProjectPath,
@@ -105,6 +116,38 @@ pub struct JvmSelectedTestPlan {
     pub selector: JvmTestSelector,
     pub build_tool: JvmTestBuildTool,
     pub template: TaskTemplate,
+}
+
+/// The selected Java test's Debug plan: the pre-launch build runs the same
+/// selected-case Task with the build tool's debug flag so the suspended test
+/// JVM opens `debug_port` for the approved Java adapter to attach to.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JvmSelectedTestDebugPlan {
+    pub worktree_id: WorktreeId,
+    pub build_tool: JvmTestBuildTool,
+    pub template: TaskTemplate,
+    pub debug_port: u16,
+    pub source_root: Arc<RelPath>,
+}
+
+impl JvmSelectedTestDebugPlan {
+    pub fn configure_maven_port(&mut self, port: u16) -> Result<()> {
+        ensure!(
+            self.build_tool == JvmTestBuildTool::Maven && port != 0,
+            "A dedicated Java test Debug port requires Maven"
+        );
+        let argument = self
+            .template
+            .args
+            .last_mut()
+            .filter(|argument| argument.as_str() == "-Dmaven.surefire.debug")
+            .context("The selected Maven test did not have its Surefire Debug argument")?;
+        *argument = format!(
+            "-Dmaven.surefire.debug=-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=127.0.0.1:{port}"
+        );
+        self.debug_port = port;
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -158,10 +201,19 @@ impl JvmRemoteTestActionPlan {
 
 struct AuthorizedRemoteJvmRun {
     plan: JvmSelectedTestPlan,
-    previous_report: Option<JunitReportVersion>,
+    previous_report: Option<JunitReportBaseline>,
     task_id: Option<TaskId>,
     pending_cancel_confirmation: bool,
     report_maximum_bytes: Option<usize>,
+}
+
+struct AuthorizedRemoteJvmDebug {
+    id: u64,
+    node_id: StructuredNodeId,
+    discovery_generation: DiscoveryGeneration,
+    plan: JvmSelectedTestDebugPlan,
+    created_at: Instant,
+    preflighted: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -187,13 +239,16 @@ pub struct JvmTestProviderStore {
     closed: bool,
     disconnected: bool,
     selectors: HashMap<StructuredNodeId, JvmTestSelector>,
+    interrupted_gradle_case: Option<JvmVerifiedCase>,
     run_handles: HashMap<StructuredRunId, StructuredTaskHandle>,
     current_remote_discovery: Option<DiscoveryGeneration>,
+    remote_debug_supported: bool,
     active_remote_request_id: Option<u64>,
     active_remote_request_abort: Option<AbortHandle>,
     active_remote_requests: HashMap<(proto::PeerId, u64), AbortHandle>,
     cancelled_remote_requests: HashSet<(proto::PeerId, u64)>,
     authorized_remote_runs: HashMap<(proto::PeerId, StructuredRunId), AuthorizedRemoteJvmRun>,
+    authorized_remote_debug: HashMap<proto::PeerId, AuthorizedRemoteJvmDebug>,
     remote_lifecycle_tx: Option<mpsc::UnboundedSender<proto::UpdateJvmTestRun>>,
     _remote_lifecycle_task: Task<()>,
     #[cfg(any(test, feature = "test-support"))]
@@ -215,6 +270,7 @@ impl JvmTestProviderStore {
         client.add_entity_request_handler(Self::handle_get_discovery);
         client.add_entity_request_handler(Self::handle_cancel_discovery);
         client.add_entity_request_handler(Self::handle_resolve_action);
+        client.add_entity_request_handler(Self::handle_resolve_debug);
         client.add_entity_request_handler(Self::handle_update_run);
     }
 
@@ -231,6 +287,7 @@ impl JvmTestProviderStore {
                 request_id: request.request_id,
                 status: proto::StructuredProviderStatus::Mismatch as i32,
                 diagnostic: Some("Java test discovery protocol mismatch".to_string()),
+                selected_debug_protocol_version: 0,
             });
         }
         ensure!(
@@ -285,6 +342,14 @@ impl JvmTestProviderStore {
             request_id: request.request_id,
             status: provider_status_to_proto(snapshot.status),
             diagnostic: snapshot.diagnostic,
+            selected_debug_protocol_version: if cfg!(unix)
+                && request.project_id == proto::REMOTE_SERVER_PROJECT_ID
+                && envelope.original_sender_id.is_none()
+            {
+                JVM_TEST_DEBUG_PROTOCOL_VERSION
+            } else {
+                0
+            },
         })
     }
 
@@ -400,12 +465,9 @@ impl JvmTestProviderStore {
             Ok::<_, anyhow::Error>(plan)
         })?;
         let previous_report = this
-            .update(&mut cx, |store, cx| {
-                store.capture_report_version_with_limit(
-                    &plan,
-                    report_maximum_bytes.unwrap_or(MAX_JUNIT_DISCOVERY_BYTES),
-                    cx,
-                )
+            .update(&mut cx, |store, cx| match report_maximum_bytes {
+                Some(maximum) => store.capture_report_version_with_limit(&plan, maximum, cx),
+                None => store.capture_report_version(&plan, cx),
             })
             .await;
         let previous_report = match previous_report {
@@ -503,6 +565,158 @@ impl JvmTestProviderStore {
             }
         }
         response
+    }
+
+    async fn handle_resolve_debug(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::ResolveJvmTestDebug>,
+        mut cx: AsyncApp,
+    ) -> Result<proto::JvmTestDebugPlanResponse> {
+        let request = envelope.payload;
+        ensure!(
+            cfg!(unix)
+                && request.project_id == proto::REMOTE_SERVER_PROJECT_ID
+                && envelope.original_sender_id.is_none()
+                && request.protocol_version == JVM_TEST_DEBUG_PROTOCOL_VERSION,
+            "Selected Java test Debug requires a compatible direct Groovy project host"
+        );
+        validate_remote_jvm_field("Java test node ID", &request.node_id)?;
+        let peer = envelope.sender_id;
+        let worktree_id = WorktreeId::from_proto(request.worktree_id);
+        let node_id = StructuredNodeId(request.node_id);
+        let generation = DiscoveryGeneration(request.discovery_generation);
+        this.update(&mut cx, |store, cx| {
+            ensure!(
+                store.remote.is_none(),
+                "Selected Java test Debug reached a client proxy"
+            );
+            let same_selection = "The selected Java test Debug authorization changed; refresh Tests and select the case again";
+            let mut authorization = if request.authorization == 0 {
+                ensure!(!request.check_readiness, "{same_selection}");
+                store.authorized_remote_debug.retain(|_, plan| {
+                    plan.created_at.elapsed() < JVM_TEST_DEBUG_AUTHORIZATION_TIMEOUT
+                });
+                ensure!(
+                    store.authorized_remote_debug.contains_key(&peer)
+                        || store.authorized_remote_debug.len() < MAX_REMOTE_JVM_RUNS,
+                    "Too many pending remote Java test Debug sessions"
+                );
+                None
+            } else {
+                ensure!(
+                    store
+                        .authorized_remote_debug
+                        .get(&peer)
+                        .is_some_and(|plan| plan.id == request.authorization),
+                    "{same_selection}"
+                );
+                store.authorized_remote_debug.remove(&peer)
+            };
+            store.ensure_host_action_trusted(worktree_id, cx)?;
+            ensure!(
+                !TrustedWorktrees::has_restricted_worktrees(&store.worktree_store, cx),
+                "Trust the project before debugging the selected Java test"
+            );
+            ensure!(
+                cx.try_global::<dap::DapRegistry>()
+                    .and_then(|registry| registry.adapter("Java"))
+                    .is_some(),
+                "The approved Java Debug adapter is unavailable on the project host; install the Java extension there before debugging"
+            );
+            let mut plan = store.plan_selected_case_debug(&node_id, generation, cx)?;
+            ensure!(plan.worktree_id == worktree_id, "{same_selection}");
+            let visible_source = store
+                .worktree_store
+                .read(cx)
+                .worktree_for_id(worktree_id, cx)
+                .is_some_and(|worktree| {
+                    let worktree = worktree.read(cx);
+                    worktree.as_local().is_some_and(|local| {
+                        !local.is_path_private(&plan.source_root)
+                            && local.snapshot().entry_for_path(&plan.source_root).is_some_and(
+                                |entry| entry.is_dir() && !entry.is_external && !entry.is_private,
+                            )
+                    })
+                });
+            ensure!(
+                visible_source,
+                "The selected Java test source directory is unavailable; refresh Tests"
+            );
+            let announces_port = plan.build_tool == JvmTestBuildTool::Gradle;
+            if !announces_port {
+                let port = match &authorization {
+                    Some(previous) => previous.plan.debug_port,
+                    None => TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                        .context("Could not allocate a Java test Debug port on the project host")?
+                        .local_addr()?
+                        .port(),
+                };
+                plan.configure_maven_port(port)?;
+            }
+            let ready;
+            let id;
+            match authorization.as_mut() {
+                None => {
+                    store.next_run_id = store.next_run_id.wrapping_add(1).max(1);
+                    id = store.next_run_id;
+                    authorization = Some(AuthorizedRemoteJvmDebug {
+                        id,
+                        node_id: node_id.clone(),
+                        discovery_generation: generation,
+                        plan: plan.clone(),
+                        created_at: Instant::now(),
+                        preflighted: false,
+                    });
+                    ready = false;
+                }
+                Some(previous) => {
+                    ensure!(
+                        previous.created_at.elapsed() < JVM_TEST_DEBUG_AUTHORIZATION_TIMEOUT
+                            && previous.node_id == node_id
+                            && previous.discovery_generation == generation
+                            && previous.plan == plan
+                            && previous.preflighted == request.check_readiness,
+                        "{same_selection}"
+                    );
+                    id = previous.id;
+                    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, plan.debug_port));
+                    ready = match listener {
+                        Ok(_) => false,
+                        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => true,
+                        Err(error) => {
+                            return Err(error).context("Could not check the Java test Debug port on the project host");
+                        }
+                    };
+                    if !request.check_readiness {
+                        ensure!(!ready, "The Java test Debug port is already in use on the project host");
+                        previous.preflighted = true;
+                    }
+                }
+            }
+            validate_remote_jvm_template(&plan.template)?;
+            let template_json = serde_json::to_string(&plan.template)?;
+            ensure!(
+                template_json.len() <= MAX_REMOTE_JVM_PLAN_BYTES,
+                "Remote Java test Debug plan exceeds the supported limit"
+            );
+            let source_root = plan.source_root.as_unix_str();
+            validate_remote_jvm_field("Java test source directory", source_root)?;
+            if !ready && let Some(authorization) = authorization {
+                store.authorized_remote_debug.insert(peer, authorization);
+            }
+            Ok(proto::JvmTestDebugPlanResponse {
+                protocol_version: JVM_TEST_DEBUG_PROTOCOL_VERSION,
+                discovery_generation: generation.0,
+                node_id: node_id.0,
+                worktree_id: worktree_id.to_proto(),
+                authorization: id,
+                template_json,
+                source_root: source_root.to_owned(),
+                port: u32::from(plan.debug_port),
+                announces_port,
+                ready,
+            })
+        })
     }
 
     fn ensure_bounded_remote_run_idle(&self, cx: &gpui::App) -> Result<()> {
@@ -693,6 +907,205 @@ impl JvmTestProviderStore {
 
     pub fn is_remote(&self) -> bool {
         self.remote.is_some()
+    }
+
+    pub fn remote_debug_case(
+        &self,
+        node_id: &StructuredNodeId,
+        generation: DiscoveryGeneration,
+        cx: &gpui::App,
+    ) -> Result<(ProjectPath, String)> {
+        ensure!(
+            self.remote.as_ref().is_some_and(|(project_id, client)| {
+                *project_id == proto::REMOTE_SERVER_PROJECT_ID && !client.is_via_collab()
+            }) && !self.closed
+                && !self.disconnected,
+            "Connect to a direct Groovy project host before debugging the selected Java test"
+        );
+        ensure!(
+            self.current_remote_discovery == Some(generation),
+            "The selected Java test discovery is stale; refresh Tests"
+        );
+        ensure!(
+            self.remote_debug_supported,
+            "The project host does not support selected Java test Debug; reconnect to a compatible host"
+        );
+        let store = self.structured_store.read(cx);
+        let snapshot = store
+            .state()
+            .provider(&StructuredProviderId(JVM_JUNIT_PROVIDER_ID.into()))
+            .filter(|snapshot| snapshot.discovery_generation == generation)
+            .context("Remote Java test discovery is unavailable; refresh Tests")?;
+        let find_node = |id: &StructuredNodeId, kind| {
+            snapshot
+                .nodes
+                .iter()
+                .find(|node| &node.id == id && node.kind == kind)
+        };
+        let case = find_node(node_id, StructuredNodeKind::Case)
+            .context("Select a current Java test case to debug")?;
+        match &case.debug_capability {
+            Some(StructuredDebugCapability::Supported) => {}
+            Some(StructuredDebugCapability::Unsupported(reason)) => bail!("{reason}"),
+            None => {
+                bail!("The project host did not verify this Java test for Debug; refresh Tests")
+            }
+        }
+        let module = case
+            .parent_id
+            .as_ref()
+            .and_then(|id| find_node(id, StructuredNodeKind::Suite))
+            .and_then(|suite| suite.parent_id.as_ref())
+            .and_then(|id| find_node(id, StructuredNodeKind::Group))
+            .and_then(|group| group.path.clone())
+            .context("The selected Java test module is no longer visible; refresh Tests")?;
+        ensure!(
+            self.worktree_store
+                .read(cx)
+                .visible_worktrees(cx)
+                .any(|worktree| { worktree.read(cx).id() == module.worktree_id }),
+            "The selected Java test worktree is no longer visible; refresh Tests"
+        );
+        Ok((module, case.label.clone()))
+    }
+
+    pub(crate) fn prepare_remote_test_debug(
+        &self,
+        worktree_id: WorktreeId,
+        node_id: String,
+        discovery_generation: u64,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<RemoteJavaTestDebugTask>> {
+        let prepare = || {
+            let (module, _) = self.remote_debug_case(
+                &StructuredNodeId(node_id.clone()),
+                DiscoveryGeneration(discovery_generation),
+                cx,
+            )?;
+            ensure!(
+                module.worktree_id == worktree_id,
+                "The Java test worktree changed; refresh Tests"
+            );
+            let (project_id, client) = self
+                .remote
+                .clone()
+                .context("Remote Java Debug host is unavailable")?;
+            let request = proto::ResolveJvmTestDebug {
+                project_id,
+                protocol_version: JVM_TEST_DEBUG_PROTOCOL_VERSION,
+                discovery_generation,
+                node_id,
+                worktree_id: worktree_id.to_proto(),
+                authorization: 0,
+                check_readiness: false,
+            };
+            Ok((module, client, request))
+        };
+        let (module, client, mut request) = match prepare() {
+            Ok(prepared) => prepared,
+            Err(error) => return Task::ready(Err(error)),
+        };
+        let client_generation = self.generation;
+        cx.spawn(async move |this, cx| {
+            let response = client.request(request.clone()).await?;
+            validate_remote_debug_response(&request, &response)?;
+            ensure!(!response.ready, "The project host returned a started Java Debug plan");
+            let port = u16::try_from(response.port)?;
+            ensure!(port > 0, "The project host returned an invalid Java Debug port");
+            let template = serde_json::from_str(&response.template_json)?;
+            validate_remote_jvm_template(&template)?;
+            let relative = module.path.parent().unwrap_or(RelPath::empty())
+                .join(RelPath::from_unix_str("src/test/java")?);
+            ensure!(response.source_root == relative.as_unix_str(),
+                "The project host returned a Java Debug source directory outside the selected module");
+            let relative_source_root = relative.into_arc();
+            let source_root = this.read_with(cx, |store, cx| {
+                ensure!(store.generation == client_generation, "The project connection changed while preparing Java Debug");
+                let (current, _) = store.remote_debug_case(
+                    &StructuredNodeId(request.node_id.clone()),
+                    DiscoveryGeneration(request.discovery_generation),
+                    cx,
+                )?;
+                ensure!(current == module, "The selected Java test module changed; refresh Tests");
+                let root = store.worktree_store.read(cx).worktree_for_id(worktree_id, cx)
+                    .context("The selected Java Debug worktree closed")?;
+                let root = root.read(cx);
+                ensure!(root.is_visible() && root.snapshot().entry_for_path(&relative_source_root)
+                    .is_some_and(|source| source.is_dir() && !source.is_external && !source.is_private),
+                    "The selected Java Debug source directory is unavailable");
+                Ok::<_, anyhow::Error>(root.abs_path().join(relative_source_root.as_unix_str()))
+            })??;
+            request.authorization = response.authorization;
+            Ok(RemoteJavaTestDebugTask {
+                template,
+                source_root,
+                port,
+                announces_port: response.announces_port,
+                request,
+                client_generation,
+                relative_source_root,
+            })
+        })
+    }
+
+    pub(crate) fn check_remote_test_debug(
+        &self,
+        plan: &RemoteJavaTestDebugTask,
+        check_readiness: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<bool>> {
+        if self.generation != plan.client_generation
+            || self.closed
+            || self.disconnected
+            || self.current_remote_discovery
+                != Some(DiscoveryGeneration(plan.request.discovery_generation))
+        {
+            return Task::ready(Err(anyhow::anyhow!(
+                "The project connection or Java test selection changed while preparing Debug"
+            )));
+        }
+        let Some((_, client)) = self.remote.clone() else {
+            return Task::ready(Err(anyhow::anyhow!(
+                "Remote Java Debug host is unavailable"
+            )));
+        };
+        let plan = plan.clone();
+        cx.spawn(async move |this, cx| {
+            let request = proto::ResolveJvmTestDebug {
+                check_readiness,
+                ..plan.request
+            };
+            let response = client.request(request.clone()).await?;
+            validate_remote_debug_response(&request, &response)?;
+            ensure!(
+                response.authorization == request.authorization
+                    && response.port == u32::from(plan.port)
+                    && response.announces_port == plan.announces_port
+                    && response.source_root == plan.relative_source_root.as_unix_str()
+                    && serde_json::from_str::<TaskTemplate>(&response.template_json)?
+                        == plan.template
+                    && (check_readiness || !response.ready),
+                "The project host changed the Java Debug authorization"
+            );
+            this.read_with(cx, |store, cx| {
+                ensure!(
+                    !store.closed
+                        && !store.disconnected
+                        && store.generation == plan.client_generation,
+                    "The project connection or Java test selection changed while preparing Debug"
+                );
+                let (module, _) = store.remote_debug_case(
+                    &StructuredNodeId(request.node_id.clone()),
+                    DiscoveryGeneration(request.discovery_generation),
+                    cx,
+                )?;
+                ensure!(
+                    module.worktree_id.to_proto() == request.worktree_id,
+                    "The selected Java test worktree changed; refresh Tests"
+                );
+                Ok(response.ready)
+            })?
+        })
     }
 
     pub fn plan_remote_action(
@@ -1136,6 +1549,36 @@ impl JvmTestProviderStore {
         })
     }
 
+    /// Plans Debug for the selected Java test case through the same verified
+    /// gates as its run plan: the case must be in the current discovery with a
+    /// verified method selector and an available manifest and wrapper. The
+    /// pre-launch build appends the build tool's debug flag so the suspended
+    /// test JVM opens `JAVA_TEST_DEBUG_PORT`; the caller owns starting the
+    /// existing DAP session. Remote providers are refused explicitly.
+    pub fn plan_selected_case_debug(
+        &self,
+        node_id: &StructuredNodeId,
+        discovery_generation: DiscoveryGeneration,
+        cx: &gpui::App,
+    ) -> Result<JvmSelectedTestDebugPlan> {
+        let plan = self.plan_selected_case(node_id, discovery_generation, cx)?;
+        let (template, debug_port) = jvm_test_debug_template(plan.template, plan.build_tool);
+        let source_root = plan
+            .selector
+            .scope_path
+            .path
+            .parent()
+            .unwrap_or(RelPath::empty())
+            .join(RelPath::from_unix_str("src/test/java")?);
+        Ok(JvmSelectedTestDebugPlan {
+            worktree_id: plan.worktree_id,
+            build_tool: plan.build_tool,
+            template,
+            debug_port,
+            source_root: source_root.into(),
+        })
+    }
+
     pub fn plan_failed_case(
         &self,
         node_id: &StructuredNodeId,
@@ -1176,8 +1619,8 @@ impl JvmTestProviderStore {
         &self,
         plan: &JvmSelectedTestPlan,
         cx: &mut Context<Self>,
-    ) -> Task<Result<JunitReportVersion>> {
-        self.capture_report_version_with_limit(plan, MAX_JUNIT_DISCOVERY_BYTES, cx)
+    ) -> Task<Result<JunitReportBaseline>> {
+        self.capture_report_baseline(plan, MAX_JUNIT_DISCOVERY_BYTES, true, cx)
     }
 
     pub fn capture_report_version_with_limit(
@@ -1185,7 +1628,17 @@ impl JvmTestProviderStore {
         plan: &JvmSelectedTestPlan,
         maximum_bytes: usize,
         cx: &mut Context<Self>,
-    ) -> Task<Result<JunitReportVersion>> {
+    ) -> Task<Result<JunitReportBaseline>> {
+        self.capture_report_baseline(plan, maximum_bytes, false, cx)
+    }
+
+    fn capture_report_baseline(
+        &self,
+        plan: &JvmSelectedTestPlan,
+        maximum_bytes: usize,
+        allow_recovery: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<JunitReportBaseline>> {
         let prepared = (|| {
             ensure!(
                 (1..=MAX_JUNIT_DISCOVERY_BYTES).contains(&maximum_bytes),
@@ -1213,6 +1666,11 @@ impl JvmTestProviderStore {
             Ok(value) => value,
             Err(error) => return Task::ready(Err(error)),
         };
+        let allow_missing = allow_recovery
+            && self
+                .interrupted_gradle_case
+                .as_ref()
+                .is_some_and(|case| case.matches_selector(&plan.selector));
         let plan = plan.clone();
         cx.background_spawn(async move {
             let reports = collect_junit_reports_with_budget(
@@ -1225,15 +1683,18 @@ impl JvmTestProviderStore {
             )
             .await?
             .0;
-            let (_, version) = matching_junit_case(&reports, &plan.selector)?;
-            Ok(version.clone())
+            match find_junit_case(&reports, &plan.selector)? {
+                Some((_, version)) => Ok(JunitReportBaseline(Some(version.clone()))),
+                None if allow_missing => Ok(JunitReportBaseline(None)),
+                None => bail!("The selected Java test has no matching JUnit report"),
+            }
         })
     }
 
     pub fn register_run_handle(
         &mut self,
         plan: JvmSelectedTestPlan,
-        previous_report: JunitReportVersion,
+        previous_report: JunitReportBaseline,
         handle: StructuredTaskHandle,
         cx: &mut Context<Self>,
     ) -> Result<StructuredRunId> {
@@ -1249,7 +1710,7 @@ impl JvmTestProviderStore {
     pub fn register_run_handle_with_limit(
         &mut self,
         plan: JvmSelectedTestPlan,
-        previous_report: JunitReportVersion,
+        previous_report: JunitReportBaseline,
         handle: StructuredTaskHandle,
         maximum_bytes: usize,
         cx: &mut Context<Self>,
@@ -1357,7 +1818,7 @@ impl JvmTestProviderStore {
         &mut self,
         run_id: &StructuredRunId,
         plan: &JvmSelectedTestPlan,
-        previous_report: &JunitReportVersion,
+        previous_report: &JunitReportBaseline,
         event: &StructuredTaskLifecycleEvent,
         maximum_bytes: usize,
         cx: &mut Context<Self>,
@@ -1376,7 +1837,7 @@ impl JvmTestProviderStore {
         &mut self,
         run_id: &StructuredRunId,
         plan: &JvmSelectedTestPlan,
-        previous_report: &JunitReportVersion,
+        previous_report: &JunitReportBaseline,
         event: &StructuredTaskLifecycleEvent,
         maximum_bytes: usize,
         cx: &mut Context<Self>,
@@ -1397,6 +1858,15 @@ impl JvmTestProviderStore {
                 anyhow::Ok(())
             }),
             StructuredTaskState::Cancelled { .. } | StructuredTaskState::SpawnError { .. } => {
+                if matches!(
+                    event.state,
+                    StructuredTaskState::Cancelled {
+                        termination_confirmed: true,
+                        ..
+                    }
+                ) {
+                    self.remember_interrupted_gradle_case(Some(run_id), cx);
+                }
                 self.structured_store.update(cx, |store, cx| {
                     store.apply_task_lifecycle(&provider_id, run_id, event, cx)?;
                     anyhow::Ok(())
@@ -1434,9 +1904,11 @@ impl JvmTestProviderStore {
                         )
                         .await?
                         .0;
-                        Ok::<_, anyhow::Error>(
-                            fresh_junit_case(&reports, &plan.selector, &previous_report)?.clone(),
-                        )
+                        let case = match &previous_report.0 {
+                            Some(version) => fresh_junit_case(&reports, &plan.selector, version)?,
+                            None => matching_junit_case(&reports, &plan.selector)?.0,
+                        };
+                        Ok::<_, anyhow::Error>(case.clone())
                     }
                     .await;
                     this.update(cx, |provider, cx| {
@@ -1472,6 +1944,14 @@ impl JvmTestProviderStore {
         {
             log::debug!("Ignored an obsolete Java test result");
             return Ok(());
+        }
+        if result.is_ok()
+            && self
+                .interrupted_gradle_case
+                .as_ref()
+                .is_some_and(|case| case.matches_selector(&plan.selector))
+        {
+            self.interrupted_gradle_case = None;
         }
         self.structured_store.update(cx, |store, cx| {
             let project_generation = store.state().project_generation();
@@ -1558,13 +2038,16 @@ impl JvmTestProviderStore {
             closed: false,
             disconnected: false,
             selectors: HashMap::new(),
+            interrupted_gradle_case: None,
             run_handles: HashMap::new(),
             current_remote_discovery: None,
+            remote_debug_supported: false,
             active_remote_request_id: None,
             active_remote_request_abort: None,
             active_remote_requests: HashMap::new(),
             cancelled_remote_requests: HashSet::new(),
             authorized_remote_runs: HashMap::new(),
+            authorized_remote_debug: HashMap::new(),
             remote_lifecycle_tx: None,
             _remote_lifecycle_task: Task::ready(()),
             #[cfg(any(test, feature = "test-support"))]
@@ -1600,19 +2083,21 @@ impl JvmTestProviderStore {
         let structured_results = structured_store.clone();
         let remote_lifecycle_task = cx.spawn(async move |_, cx| {
             while let Some(request) = remote_lifecycle_rx.next().await {
-                let terminal = match remote_jvm_lifecycle_from_proto(&request) {
-                    Ok(event) => event.state.is_terminal(),
+                let state = match remote_jvm_lifecycle_from_proto(&request) {
+                    Ok(event) => event.state,
                     Err(error) => {
                         log::warn!("Invalid remote Java test lifecycle: {error:#}");
                         continue;
                     }
                 };
+                let terminal = state.is_terminal();
+                let cancelled = matches!(state, StructuredTaskState::Cancelled { .. });
                 let run_id = StructuredRunId(request.run_id.clone());
                 let abandon_unlaunched = request.abandon_unlaunched;
-                match lifecycle_client.request(request).await {
-                    Ok(_) => {}
-                    Err(error) => {
-                        log::warn!("Failed to publish remote Java test lifecycle: {error:#}");
+                if let Err(error) = lifecycle_client.request(request).await {
+                    log::warn!("Failed to publish remote Java test lifecycle: {error:#}");
+                    // A reconnected peer cannot update the old run. Read the host's outcome.
+                    if !cancelled {
                         continue;
                     }
                 }
@@ -1658,13 +2143,16 @@ impl JvmTestProviderStore {
             closed: false,
             disconnected: false,
             selectors: HashMap::new(),
+            interrupted_gradle_case: None,
             run_handles: HashMap::new(),
             current_remote_discovery: None,
+            remote_debug_supported: false,
             active_remote_request_id: None,
             active_remote_request_abort: None,
             active_remote_requests: HashMap::new(),
             cancelled_remote_requests: HashSet::new(),
             authorized_remote_runs: HashMap::new(),
+            authorized_remote_debug: HashMap::new(),
             remote_lifecycle_tx: Some(remote_lifecycle_tx),
             _remote_lifecycle_task: remote_lifecycle_task,
             #[cfg(any(test, feature = "test-support"))]
@@ -1679,12 +2167,14 @@ impl JvmTestProviderStore {
 
     pub fn close(&mut self, cx: &mut Context<Self>) {
         self.closed = true;
+        self.interrupted_gradle_case = None;
         self.invalidate(cx);
         for (_, abort) in self.active_remote_requests.drain() {
             abort.abort();
         }
         self.cancelled_remote_requests.clear();
         self.authorized_remote_runs.clear();
+        self.authorized_remote_debug.clear();
         self.run_handles.clear();
     }
 
@@ -1703,6 +2193,79 @@ impl JvmTestProviderStore {
     }
 
     pub fn invalidate(&mut self, cx: &mut Context<Self>) {
+        self.invalidate_with_reason(
+            "Java test selection changed during the Task",
+            "Java test selection changed; refresh Tests before running again",
+            cx,
+        );
+    }
+
+    pub fn native_transport_disconnected(&mut self, cx: &mut Context<Self>) {
+        self.remember_interrupted_gradle_case(None, cx);
+        for (_, abort) in self.active_remote_requests.drain() {
+            abort.abort();
+        }
+        self.cancelled_remote_requests.clear();
+        self.invalidate_with_reason(
+            "Connection to the Java test Task client was interrupted",
+            "Connection to the Java test Task client was interrupted; refresh Tests before running again",
+            cx,
+        );
+    }
+
+    fn remember_interrupted_gradle_case(
+        &mut self,
+        confirmed_run: Option<&StructuredRunId>,
+        cx: &gpui::App,
+    ) {
+        let provider_id = StructuredProviderId(JVM_JUNIT_PROVIDER_ID.to_string());
+        let interrupted = self
+            .structured_store
+            .read(cx)
+            .state()
+            .provider(&provider_id)
+            .and_then(|snapshot| {
+                let run = snapshot.current_run.as_ref()?;
+                match confirmed_run {
+                    Some(id)
+                        if *id == run.id
+                            && matches!(
+                                run.phase,
+                                StructuredRunPhase::Running | StructuredRunPhase::Cancelled
+                            ) => {}
+                    None if run.phase == StructuredRunPhase::Running => {}
+                    _ => return None,
+                }
+                let [node_id] = run.scope_node_ids.as_slice() else {
+                    return None;
+                };
+                let selector = self.selectors.get(node_id)?;
+                if !matches!(
+                    selector.scope_path.path.file_name(),
+                    Some("build.gradle" | "build.gradle.kts")
+                ) {
+                    return None;
+                }
+                let node = snapshot.nodes.iter().find(|node| node.id == *node_id)?;
+                Some(JvmVerifiedCase {
+                    scope_path: selector.scope_path.clone(),
+                    module_path: selector.module_path.clone(),
+                    class_name: selector.class_name.clone(),
+                    display_name: node.label.clone(),
+                    method_name: selector.method_name.clone(),
+                })
+            });
+        if interrupted.is_some() {
+            self.interrupted_gradle_case = interrupted;
+        }
+    }
+
+    fn invalidate_with_reason(
+        &mut self,
+        event_message: &str,
+        diagnostic: &str,
+        cx: &mut Context<Self>,
+    ) {
         if let Some((project_id, client)) = &self.remote {
             for handle in self.run_handles.values() {
                 if !handle.state().is_terminal() {
@@ -1728,7 +2291,9 @@ impl JvmTestProviderStore {
             }
             self.generation = self.generation.wrapping_add(1);
             self.current_remote_discovery = None;
+            self.remote_debug_supported = false;
             self.selectors.clear();
+            cx.notify();
             return;
         }
         for handle in self.run_handles.values() {
@@ -1756,9 +2321,7 @@ impl JvmTestProviderStore {
                             node_id: node_id.clone(),
                             state: StructuredNodeState::Cancelled,
                             duration_millis: None,
-                            message: Some(
-                                "Java test selection changed during the Task".to_string(),
-                            ),
+                            message: Some(event_message.to_string()),
                             location: None,
                         },
                         None,
@@ -1769,7 +2332,7 @@ impl JvmTestProviderStore {
                     &provider_id,
                     &run.id,
                     StructuredRunPhase::Cancelled,
-                    Some("Java test selection changed; refresh Tests before running again"),
+                    Some(diagnostic),
                 )?;
                 cx.emit(StructuredExecutionStoreEvent::Changed(provider_id.clone()));
             }
@@ -1781,6 +2344,8 @@ impl JvmTestProviderStore {
         self.generation = self.generation.wrapping_add(1);
         self.selectors.clear();
         self.authorized_remote_runs.clear();
+        self.authorized_remote_debug.clear();
+        cx.notify();
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) -> Task<Result<StructuredProviderSnapshot>> {
@@ -1859,7 +2424,7 @@ impl JvmTestProviderStore {
                         snapshot.discovery_generation.0 == response.discovery_generation,
                         "Java test discovery changed during remote refresh"
                     );
-                    Ok(snapshot)
+                    Ok((snapshot, response.selected_debug_protocol_version))
                 };
                 let result = Abortable::new(operation, abort_registration)
                     .await
@@ -1870,7 +2435,12 @@ impl JvmTestProviderStore {
                         store.active_remote_request_abort = None;
                     }
                     ensure!(store.generation == generation && !store.closed, "Stale Java test discovery");
-                    let snapshot = result?;
+                    let (mut snapshot, debug_version) = result?;
+                    store.remote_debug_supported =
+                        debug_version == JVM_TEST_DEBUG_PROTOCOL_VERSION;
+                    if !store.remote_debug_supported {
+                        apply_java_test_remote_debug_capability(&mut snapshot);
+                    }
                     store.current_remote_discovery = Some(snapshot.discovery_generation);
                     Ok(snapshot)
                 })?
@@ -1894,10 +2464,18 @@ impl JvmTestProviderStore {
         let fs = self.worktree_store.read(cx).fs();
         let structured_store = self.structured_store.clone();
         let buffer_store = self.buffer_store.upgrade();
+        let recovery_case = self.interrupted_gradle_case.clone();
         cx.spawn(async move |this, cx| {
             let fs = fs.context("The Java test project host has no local filesystem")?;
             let buffer_store = buffer_store.context("The Java test project buffer store has closed")?;
             let (scopes, visible_sources) = scopes?;
+            let recovery_case = recovery_case.filter(|case| {
+                scopes.iter().any(|scope| {
+                    scope.manifest == case.scope_path
+                        && scope.module_path == case.module_path
+                        && scope.build_tool == JvmTestBuildTool::Gradle
+                })
+            });
             let mut reports = Vec::new();
             let mut remaining_bytes = MAX_JUNIT_DISCOVERY_BYTES;
             let mut total_cases = 0usize;
@@ -1935,9 +2513,29 @@ impl JvmTestProviderStore {
                     }
                 }
             }
-            let (verified_cases, skipped_sources) =
-                verify_report_sources(&reports, &visible_sources, &buffer_store, cx).await;
-            let discovery = JvmTestDiscovery::from_reports(&reports, generation, &verified_cases)?;
+            let recovery_case = recovery_case.filter(|interrupted| {
+                total_cases < MAX_JUNIT_CASES
+                    && !reports.iter().any(|report| {
+                        report.scope_path == interrupted.scope_path
+                            && report.module_path == interrupted.module_path
+                            && report.cases.iter().any(|case| {
+                                case.class_name == interrupted.class_name
+                                    && simple_method_name(&case.display_name) == Some(interrupted.method_name.as_str())
+                            })
+                    })
+            });
+            let (verified_cases, skipped_sources) = verify_report_sources(
+                &reports,
+                recovery_case.as_ref(),
+                &visible_sources,
+                &buffer_store,
+                cx,
+            )
+            .await;
+            let recovered = recovery_case.as_ref().filter(|case| verified_cases.contains(*case));
+            let discovery = JvmTestDiscovery::from_reports_and_recovered_case(
+                &reports, generation, &verified_cases, recovered,
+            )?;
             let mut snapshot = discovery.snapshot;
             let display_only_cases = snapshot
                 .nodes
@@ -1951,6 +2549,12 @@ impl JvmTestProviderStore {
                 snapshot.status = StructuredProviderStatus::Stale;
                 snapshot.diagnostic = Some(
                     "Test names come from JUnit reports; only tests run in this session have verified results"
+                        .to_string(),
+                );
+            }
+            if recovered.is_some() && reports.is_empty() {
+                snapshot.diagnostic = Some(
+                    "The interrupted Gradle test was verified from saved source. Run it to produce a fresh JUnit report."
                         .to_string(),
                 );
             }
@@ -1990,12 +2594,13 @@ impl JvmTestProviderStore {
                     None => source_diagnostic,
                 });
             }
-            this.update(cx, |store, _| {
+            this.update(cx, |store, cx| {
                 ensure!(
                     !store.closed && store.generation == generation.0,
                     "stale Java test discovery generation"
                 );
                 store.selectors = discovery.selectors;
+                cx.notify();
                 Ok(())
             })??;
             structured_store.update(cx, |store, cx| {
@@ -2095,7 +2700,7 @@ fn filter_visible_report_cases(
         let scope_path = &report.scope_path;
         let module_path = &report.module_path;
         report.cases.retain(|case| {
-            source_path_for_case(scope_path, module_path, case)
+            source_path_for_case(scope_path, module_path, &case.class_name)
                 .is_some_and(|path| visible_sources.contains_key(&path))
         });
     }
@@ -2105,9 +2710,9 @@ fn filter_visible_report_cases(
 fn source_path_for_case(
     scope_path: &ProjectPath,
     module_path: &str,
-    case: &JunitCase,
+    class_name: &str,
 ) -> Option<ProjectPath> {
-    let class_name = case.class_name.split('$').next()?;
+    let class_name = class_name.split('$').next()?;
     let module = if module_path == "." {
         "".to_string()
     } else {
@@ -2126,21 +2731,25 @@ fn source_path_for_case(
 
 async fn verify_report_sources(
     reports: &[JunitReport],
+    recovery_case: Option<&JvmVerifiedCase>,
     visible_sources: &HashMap<ProjectPath, u64>,
     buffer_store: &Entity<BufferStore>,
     cx: &mut gpui::AsyncApp,
 ) -> (HashSet<JvmVerifiedCase>, usize) {
-    let mut cases_by_source: HashMap<ProjectPath, Vec<(usize, usize)>> = HashMap::new();
-    for (report_index, report) in reports.iter().enumerate() {
-        for (case_index, case) in report.cases.iter().enumerate() {
-            if let Some(source_path) =
-                source_path_for_case(&report.scope_path, &report.module_path, case)
-            {
-                cases_by_source
-                    .entry(source_path)
-                    .or_default()
-                    .push((report_index, case_index));
-            }
+    let candidates = report_cases(reports)
+        .map(|(identity, _)| identity)
+        .chain(recovery_case.map(JvmTestCaseIdentity::from));
+    let mut cases_by_source: HashMap<ProjectPath, Vec<JvmTestCaseIdentity<'_>>> = HashMap::new();
+    for candidate in candidates {
+        if let Some(source_path) = source_path_for_case(
+            candidate.scope_path,
+            candidate.module_path,
+            candidate.class_name,
+        ) {
+            cases_by_source
+                .entry(source_path)
+                .or_default()
+                .push(candidate);
         }
     }
     let mut sources: Vec<_> = cases_by_source.into_iter().collect();
@@ -2159,7 +2768,7 @@ async fn verify_report_sources(
         .timer(Duration::from_secs(5))
         .boxed()
         .shared();
-    for (source_path, case_indices) in sources {
+    for (source_path, cases) in sources {
         if opened_sources >= MAX_JUNIT_SOURCE_FILES {
             skipped_sources += 1;
             continue;
@@ -2244,11 +2853,8 @@ async fn verify_report_sources(
         }
         let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
         for runnable in snapshot.runnable_ranges(0..snapshot.len()) {
-            for (report_index, case_index) in &case_indices {
-                let report = &reports[*report_index];
-                let case = &report.cases[*case_index];
-                if let Some(verified) = verify_junit_runnable(report, case, &source_path, &runnable)
-                {
+            for case in &cases {
+                if let Some(verified) = verify_java_test_source(*case, &source_path, &runnable) {
                     verified_cases.insert(verified);
                 }
             }
@@ -2315,6 +2921,14 @@ pub fn matching_junit_case<'a>(
     reports: &'a [JunitReport],
     selector: &JvmTestSelector,
 ) -> Result<(&'a JunitCase, &'a JunitReportVersion)> {
+    find_junit_case(reports, selector)?
+        .context("The selected Java test has no matching JUnit report")
+}
+
+fn find_junit_case<'a>(
+    reports: &'a [JunitReport],
+    selector: &JvmTestSelector,
+) -> Result<Option<(&'a JunitCase, &'a JunitReportVersion)>> {
     let mut matches = reports
         .iter()
         .filter(|report| {
@@ -2331,15 +2945,15 @@ pub fn matching_junit_case<'a>(
                 })
                 .map(move |case| (case, report.version.as_ref()))
         });
-    let (case, version) = matches
-        .next()
-        .context("The selected Java test has no matching JUnit report")?;
+    let Some((case, version)) = matches.next() else {
+        return Ok(None);
+    };
     ensure!(
         matches.next().is_none(),
         "The selected Java test has ambiguous JUnit reports"
     );
     let version = version.context("The selected JUnit report has no host file version")?;
-    Ok((case, version))
+    Ok(Some((case, version)))
 }
 
 pub fn fresh_junit_case<'a>(
@@ -2490,6 +3104,22 @@ fn validate_remote_jvm_field(name: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+fn validate_remote_debug_response(
+    request: &proto::ResolveJvmTestDebug,
+    response: &proto::JvmTestDebugPlanResponse,
+) -> Result<()> {
+    ensure!(
+        response.protocol_version == JVM_TEST_DEBUG_PROTOCOL_VERSION
+            && response.discovery_generation == request.discovery_generation
+            && response.node_id == request.node_id
+            && response.worktree_id == request.worktree_id
+            && response.authorization != 0
+            && response.template_json.len() <= MAX_REMOTE_JVM_PLAN_BYTES,
+        "The project host returned an incompatible Java Debug plan"
+    );
+    Ok(())
+}
+
 fn validate_remote_jvm_template(template: &TaskTemplate) -> Result<()> {
     validate_remote_jvm_field("Java test task label", &template.label)?;
     ensure!(
@@ -2622,6 +3252,19 @@ fn remote_jvm_lifecycle_from_proto(
     })
 }
 
+/// Appends the build tool's debug flag to a selected Java test's Task so the
+/// test JVM suspends on `JAVA_TEST_DEBUG_PORT` for the approved Java adapter.
+fn jvm_test_debug_template(
+    mut template: TaskTemplate,
+    build_tool: JvmTestBuildTool,
+) -> (TaskTemplate, u16) {
+    match build_tool {
+        JvmTestBuildTool::Maven => template.args.push("-Dmaven.surefire.debug".to_string()),
+        JvmTestBuildTool::Gradle => template.args.push("--debug-jvm".to_string()),
+    }
+    (template, JAVA_TEST_DEBUG_PORT)
+}
+
 pub fn selected_junit_task(
     selector: &JvmTestSelector,
     build_tool: JvmTestBuildTool,
@@ -2702,13 +3345,76 @@ pub struct JvmVerifiedCase {
     pub method_name: String,
 }
 
+impl JvmVerifiedCase {
+    fn matches_selector(&self, selector: &JvmTestSelector) -> bool {
+        self.scope_path == selector.scope_path
+            && self.module_path == selector.module_path
+            && self.class_name == selector.class_name
+            && self.method_name == selector.method_name
+    }
+}
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+struct JvmTestCaseIdentity<'a> {
+    scope_path: &'a ProjectPath,
+    module_path: &'a str,
+    class_name: &'a str,
+    display_name: &'a str,
+}
+
+impl<'a> From<&'a JvmVerifiedCase> for JvmTestCaseIdentity<'a> {
+    fn from(case: &'a JvmVerifiedCase) -> Self {
+        Self {
+            scope_path: &case.scope_path,
+            module_path: &case.module_path,
+            class_name: &case.class_name,
+            display_name: &case.display_name,
+        }
+    }
+}
+
+fn report_cases(
+    reports: &[JunitReport],
+) -> impl Iterator<Item = (JvmTestCaseIdentity<'_>, &JunitCase)> {
+    reports.iter().flat_map(|report| {
+        report.cases.iter().map(move |case| {
+            (
+                JvmTestCaseIdentity {
+                    scope_path: &report.scope_path,
+                    module_path: &report.module_path,
+                    class_name: &case.class_name,
+                    display_name: &case.display_name,
+                },
+                case,
+            )
+        })
+    })
+}
+
 pub fn verify_junit_runnable(
     report: &JunitReport,
     case: &JunitCase,
     source_path: &ProjectPath,
     runnable: &RunnableRange,
 ) -> Option<JvmVerifiedCase> {
-    if source_path.worktree_id != report.scope_path.worktree_id
+    verify_java_test_source(
+        JvmTestCaseIdentity {
+            scope_path: &report.scope_path,
+            module_path: &report.module_path,
+            class_name: &case.class_name,
+            display_name: &case.display_name,
+        },
+        source_path,
+        runnable,
+    )
+}
+
+fn verify_java_test_source(
+    case: JvmTestCaseIdentity<'_>,
+    source_path: &ProjectPath,
+    runnable: &RunnableRange,
+) -> Option<JvmVerifiedCase> {
+    if source_path.worktree_id != case.scope_path.worktree_id
         || runnable.runnable.language.name() != LanguageName::new("Java")
         || !runnable
             .runnable
@@ -2732,7 +3438,7 @@ pub fn verify_junit_runnable(
             .all(|segment| !segment.is_empty() && simple_method_name(segment) == Some(segment)))
         || simple_method_name(class) != Some(class.as_str())
         || simple_method_name(method) != Some(method.as_str())
-        || simple_method_name(&case.display_name) != Some(method.as_str())
+        || simple_method_name(case.display_name) != Some(method.as_str())
     {
         return None;
     }
@@ -2744,10 +3450,10 @@ pub fn verify_junit_runnable(
     if case.class_name != qualified_class {
         return None;
     }
-    let module_prefix = if report.module_path == "." {
+    let module_prefix = if case.module_path == "." {
         String::new()
     } else {
-        format!("{}/", report.module_path)
+        format!("{}/", case.module_path)
     };
     let package_path = if package.is_empty() {
         String::new()
@@ -2759,10 +3465,10 @@ pub fn verify_junit_runnable(
         return None;
     }
     Some(JvmVerifiedCase {
-        scope_path: report.scope_path.clone(),
-        module_path: report.module_path.clone(),
+        scope_path: case.scope_path.clone(),
+        module_path: case.module_path.to_owned(),
         class_name: qualified_class,
-        display_name: case.display_name.clone(),
+        display_name: case.display_name.to_owned(),
         method_name: method.clone(),
     })
 }
@@ -2936,6 +3642,15 @@ impl JvmTestDiscovery {
         generation: DiscoveryGeneration,
         verified_cases: &HashSet<JvmVerifiedCase>,
     ) -> Result<Self> {
+        Self::from_reports_and_recovered_case(reports, generation, verified_cases, None)
+    }
+
+    fn from_reports_and_recovered_case(
+        reports: &[JunitReport],
+        generation: DiscoveryGeneration,
+        verified_cases: &HashSet<JvmVerifiedCase>,
+        recovered_case: Option<&JvmVerifiedCase>,
+    ) -> Result<Self> {
         let provider_id = StructuredProviderId(JVM_JUNIT_PROVIDER_ID.to_string());
         let root_id = StructuredNodeId(JVM_JUNIT_PROVIDER_ID.to_string());
         let mut nodes = vec![StructuredNode {
@@ -2953,29 +3668,36 @@ impl JvmTestDiscovery {
         let mut groups = BTreeMap::new();
         let mut suites = BTreeMap::new();
         let mut counts = HashMap::new();
-        for report in reports {
-            for case in &report.cases {
-                *counts
-                    .entry((
-                        &report.scope_path,
-                        &report.module_path,
-                        &case.class_name,
-                        &case.display_name,
-                    ))
-                    .or_insert(0usize) += 1;
-            }
+        let cases = || {
+            report_cases(reports)
+                .map(|(identity, case)| (identity, Some(case)))
+                .chain(recovered_case.map(|case| (JvmTestCaseIdentity::from(case), None)))
+        };
+        let mut case_count = 0;
+        for (identity, _) in cases() {
+            *counts.entry(identity).or_insert(0usize) += 1;
+            case_count += 1;
         }
+        ensure!(
+            case_count <= MAX_JUNIT_CASES,
+            "JUnit discovery contains more than {MAX_JUNIT_CASES} cases"
+        );
         let mut occurrences = HashMap::new();
-        for report in reports {
-            let group_key = (&report.scope_path, report.module_path.as_str());
+        for (identity, result) in cases() {
+            let JvmTestCaseIdentity {
+                scope_path,
+                module_path,
+                class_name,
+                display_name,
+            } = identity;
             let group_id = groups
-                .entry(group_key)
+                .entry((scope_path, module_path))
                 .or_insert_with(|| {
                     let id = node_id(&[
                         "module",
-                        &report.scope_path.worktree_id.to_string(),
-                        report.scope_path.path.as_unix_str(),
-                        &report.module_path,
+                        &scope_path.worktree_id.to_string(),
+                        scope_path.path.as_unix_str(),
+                        module_path,
                     ]);
                     nodes.push(StructuredNode {
                         experimental_feature: None,
@@ -2983,98 +3705,84 @@ impl JvmTestDiscovery {
                         debug_capability: None,
                         id: id.clone(),
                         parent_id: Some(root_id.clone()),
-                        label: report.module_path.clone(),
+                        label: module_path.to_owned(),
                         kind: StructuredNodeKind::Group,
-                        path: Some(report.scope_path.clone()),
+                        path: Some(scope_path.clone()),
                     });
                     id
                 })
                 .clone();
-            for case in &report.cases {
-                if results.len() >= MAX_JUNIT_CASES {
-                    bail!("JUnit discovery contains more than {MAX_JUNIT_CASES} cases");
+            let suite_id = suites
+                .entry((scope_path, module_path, class_name))
+                .or_insert_with(|| {
+                    let id = node_id(&[
+                        "suite",
+                        &scope_path.worktree_id.to_string(),
+                        scope_path.path.as_unix_str(),
+                        module_path,
+                        class_name,
+                    ]);
+                    nodes.push(StructuredNode {
+                        experimental_feature: None,
+                        experimental_feature_enabled: None,
+                        debug_capability: None,
+                        id: id.clone(),
+                        parent_id: Some(group_id),
+                        label: class_name.to_owned(),
+                        kind: StructuredNodeKind::Suite,
+                        path: None,
+                    });
+                    id
+                })
+                .clone();
+            let occurrence = occurrences.entry(identity).or_insert(0usize);
+            let case_id = node_id(&[
+                "case",
+                &scope_path.worktree_id.to_string(),
+                scope_path.path.as_unix_str(),
+                module_path,
+                class_name,
+                display_name,
+                &occurrence.to_string(),
+            ]);
+            *occurrence += 1;
+            nodes.push(StructuredNode {
+                experimental_feature: None,
+                experimental_feature_enabled: None,
+                debug_capability: Some(StructuredDebugCapability::Supported),
+                id: case_id.clone(),
+                parent_id: Some(suite_id),
+                label: display_name.to_owned(),
+                kind: StructuredNodeKind::Case,
+                path: None,
+            });
+            if counts.get(&identity) == Some(&1)
+                && let Some(method_name) = simple_method_name(display_name)
+            {
+                let verified_case = JvmVerifiedCase {
+                    scope_path: scope_path.clone(),
+                    module_path: module_path.to_owned(),
+                    class_name: class_name.to_owned(),
+                    display_name: display_name.to_owned(),
+                    method_name: method_name.to_owned(),
+                };
+                if verified_cases.contains(&verified_case) {
+                    selectors.insert(
+                        case_id.clone(),
+                        JvmTestSelector {
+                            scope_path: verified_case.scope_path,
+                            module_path: verified_case.module_path,
+                            class_name: verified_case.class_name,
+                            method_name: verified_case.method_name,
+                        },
+                    );
                 }
-                let suite_key = (
-                    &report.scope_path,
-                    report.module_path.as_str(),
-                    case.class_name.as_str(),
-                );
-                let suite_id = suites
-                    .entry(suite_key)
-                    .or_insert_with(|| {
-                        let id = node_id(&[
-                            "suite",
-                            &report.scope_path.worktree_id.to_string(),
-                            report.scope_path.path.as_unix_str(),
-                            &report.module_path,
-                            &case.class_name,
-                        ]);
-                        nodes.push(StructuredNode {
-                            experimental_feature: None,
-                            experimental_feature_enabled: None,
-                            debug_capability: None,
-                            id: id.clone(),
-                            parent_id: Some(group_id.clone()),
-                            label: case.class_name.clone(),
-                            kind: StructuredNodeKind::Suite,
-                            path: None,
-                        });
-                        id
-                    })
-                    .clone();
-                let key = (
-                    &report.scope_path,
-                    &report.module_path,
-                    &case.class_name,
-                    &case.display_name,
-                );
-                let occurrence = occurrences.entry(key).or_insert(0usize);
-                let case_id = node_id(&[
-                    "case",
-                    &report.scope_path.worktree_id.to_string(),
-                    report.scope_path.path.as_unix_str(),
-                    &report.module_path,
-                    &case.class_name,
-                    &case.display_name,
-                    &occurrence.to_string(),
-                ]);
-                *occurrence += 1;
-                nodes.push(StructuredNode {
-                    experimental_feature: None,
-                    experimental_feature_enabled: None,
-                    debug_capability: None,
-                    id: case_id.clone(),
-                    parent_id: Some(suite_id),
-                    label: case.display_name.clone(),
-                    kind: StructuredNodeKind::Case,
-                    path: None,
-                });
-                if counts.get(&key) == Some(&1)
-                    && let Some(method_name) = simple_method_name(&case.display_name)
-                {
-                    let verified_case = JvmVerifiedCase {
-                        scope_path: report.scope_path.clone(),
-                        module_path: report.module_path.clone(),
-                        class_name: case.class_name.clone(),
-                        display_name: case.display_name.clone(),
-                        method_name: method_name.to_string(),
-                    };
-                    if verified_cases.contains(&verified_case) {
-                        selectors.insert(
-                            case_id.clone(),
-                            JvmTestSelector {
-                                scope_path: verified_case.scope_path,
-                                module_path: verified_case.module_path,
-                                class_name: verified_case.class_name,
-                                method_name: verified_case.method_name,
-                            },
-                        );
-                    }
-                }
+            }
+            if let Some(case) = result {
                 results.push((case_id, case.state, case.message.clone()));
             }
         }
-        let status = if results.is_empty() {
+        let status = if case_count == 0 {
             StructuredProviderStatus::Empty
         } else {
             StructuredProviderStatus::Current
@@ -3148,6 +3856,16 @@ fn remote_java_spawn_errors_do_not_export_raw_task_diagnostics() {
     }
 }
 
+fn apply_java_test_remote_debug_capability(snapshot: &mut StructuredProviderSnapshot) {
+    for node in &mut snapshot.nodes {
+        if node.kind == StructuredNodeKind::Case {
+            node.debug_capability = Some(StructuredDebugCapability::Unsupported(
+                "The project host does not support selected Java test Debug; reconnect to a compatible host".to_string(),
+            ));
+        }
+    }
+}
+
 fn validate_remote_report_limit(requested: Option<usize>, acknowledged: Option<u64>) -> Result<()> {
     ensure!(
         acknowledged == requested.map(|maximum| maximum as u64),
@@ -3186,4 +3904,89 @@ fn doctor_jvm_reproduction_old_action_protocol_cannot_collect_bounded_reports() 
     assert!(validate_jvm_action_protocol(2, true).is_ok());
     assert!(validate_jvm_action_protocol(1, true).is_err());
     assert!(validate_jvm_action_protocol(2, false).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn selected_java_test_debug_template_appends_the_build_tool_debug_flag() {
+    let mut gradle = TaskTemplate::default();
+    gradle.args = vec![
+        "test".to_string(),
+        "--tests".to_string(),
+        "a.B#c".to_string(),
+    ];
+    let (template, port) = jvm_test_debug_template(gradle, JvmTestBuildTool::Gradle);
+    assert_eq!(
+        template.args,
+        vec![
+            "test".to_string(),
+            "--tests".to_string(),
+            "a.B#c".to_string(),
+            "--debug-jvm".to_string()
+        ],
+    );
+    assert_eq!(port, JAVA_TEST_DEBUG_PORT);
+    assert_eq!(JAVA_TEST_DEBUG_PORT, 5005);
+
+    let mut maven = TaskTemplate::default();
+    maven.args = vec!["-Dtest=a.B#c".to_string(), "test".to_string()];
+    let (template, port) = jvm_test_debug_template(maven, JvmTestBuildTool::Maven);
+    assert_eq!(
+        template.args,
+        vec![
+            "-Dtest=a.B#c".to_string(),
+            "test".to_string(),
+            "-Dmaven.surefire.debug".to_string()
+        ],
+    );
+    assert_eq!(port, JAVA_TEST_DEBUG_PORT);
+}
+
+#[cfg(test)]
+#[test]
+fn java_discovery_reports_selected_debug_unavailable_on_older_hosts() {
+    let report = JunitReport {
+        scope_path: ProjectPath {
+            worktree_id: WorktreeId::from_usize(1),
+            path: RelPath::from_unix_str("src/test/java").unwrap().into(),
+        },
+        module_path: ".".to_string(),
+        cases: vec![JunitCase {
+            class_name: "org.evidence.Case".to_string(),
+            display_name: "method()".to_string(),
+            state: StructuredNodeState::Passed,
+            message: None,
+        }],
+        version: None,
+    };
+    let discovery =
+        JvmTestDiscovery::from_reports(&[report], DiscoveryGeneration(1), &HashSet::new())
+            .expect("valid discovery");
+    let case_capability = |snapshot: &StructuredProviderSnapshot| {
+        snapshot
+            .nodes
+            .iter()
+            .filter(|node| node.kind == StructuredNodeKind::Case)
+            .map(|node| node.debug_capability.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        case_capability(&discovery.snapshot),
+        vec![Some(StructuredDebugCapability::Supported)]
+    );
+
+    let mut remote_snapshot = discovery.snapshot;
+    apply_java_test_remote_debug_capability(&mut remote_snapshot);
+    assert_eq!(
+        case_capability(&remote_snapshot),
+        vec![Some(StructuredDebugCapability::Unsupported(
+            "The project host does not support selected Java test Debug; reconnect to a compatible host"
+                .to_string()
+        ))]
+    );
+    for node in &remote_snapshot.nodes {
+        if node.kind != StructuredNodeKind::Case {
+            assert_eq!(node.debug_capability, None);
+        }
+    }
 }

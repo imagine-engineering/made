@@ -22,7 +22,7 @@ use mappings::mouse::{
     scroll_report,
 };
 
-use async_channel::{Receiver, Sender};
+use async_channel::{Receiver, Sender, bounded};
 use collections::{HashMap, VecDeque};
 use futures::StreamExt;
 use pty_info::{ProcessIdGetter, PtyProcessInfo};
@@ -826,19 +826,219 @@ impl NativeTerminalEnvironment {
     }
 }
 
-#[derive(Clone, Copy)]
+#[cfg(all(target_os = "macos", feature = "rust-coverage"))]
+pub use native_task_helper::task_actor::MacOsTaskImage;
+
+#[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+pub use native_task_helper::{
+    linux_task_completion::{
+        CoverageTaskReportReservation, LinuxCargoProfileInvocation, LinuxCargoRuntimeInvocation,
+        NativeProfileTaskDestination, NativeProfileTaskReservation, SealedCoverageTaskReport,
+        SealedNativeProfileTask,
+    },
+    task_completion::{ObservedTaskBuildInvocation, TaskBuildInvocation},
+};
+
+#[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+use native_task_helper::linux_task_completion::{
+    LinuxTaskCompletion, LinuxTaskMode, LinuxTaskReceipt,
+};
+
+#[cfg(all(target_os = "macos", feature = "rust-coverage"))]
+use native_task_helper::macos_coverage_task::MacOsCoverageTaskCompletion;
+
+#[cfg(all(target_os = "macos", feature = "rust-coverage"))]
+pub use native_task_helper::{
+    task_artifact::{CoverageTaskReportReservation, SealedCoverageTaskReport},
+    task_completion::TaskBuildInvocation,
+};
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    feature = "rust-coverage"
+))]
+use native_task_helper::task_actor::OriginalTaskActor;
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    feature = "rust-coverage"
+))]
+struct OriginalTaskSpawn {
+    #[cfg(target_os = "linux")]
+    expected_image: std::fs::File,
+    #[cfg(target_os = "macos")]
+    expected_image: Arc<MacOsTaskImage>,
+    original_actor: futures::channel::oneshot::Sender<OriginalTaskActor>,
+}
+
+#[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+pub struct CoverageTaskObservation {
+    completion: LinuxTaskCompletion,
+    invocation: TaskBuildInvocation,
+    report: CoverageTaskReportReservation,
+    original_actor: futures::channel::oneshot::Receiver<OriginalTaskActor>,
+    terminal_exit: Receiver<Option<ExitStatus>>,
+    executor: BackgroundExecutor,
+}
+
+#[cfg(all(target_os = "macos", feature = "rust-coverage"))]
+pub struct MacOsCoverageTaskObservation {
+    result: Receiver<Result<(ExitStatus, Option<SealedCoverageTaskReport>)>>,
+}
+
+#[cfg(all(target_os = "macos", feature = "rust-coverage"))]
+impl MacOsCoverageTaskObservation {
+    pub async fn finish(self) -> Result<(ExitStatus, Option<SealedCoverageTaskReport>)> {
+        self.result
+            .recv()
+            .await
+            .context("Coverage Task observer stopped")?
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+impl CoverageTaskObservation {
+    pub async fn finish(self) -> Result<(ExitStatus, Option<SealedCoverageTaskReport>)> {
+        let actor = self
+            .original_actor
+            .await
+            .context("Coverage Task was not launched")?;
+        let receipt = self
+            .completion
+            .observe(actor, self.invocation, Some(self.report))
+            .await?;
+        let status = futures::future::select(
+            Box::pin(self.terminal_exit.recv()),
+            self.executor.timer(Duration::from_secs(10)),
+        )
+        .await;
+        let status = match status {
+            futures::future::Either::Left((result, _)) => {
+                result?.context("Coverage Task closed before Terminal observed its exit")?
+            }
+            futures::future::Either::Right(_) => {
+                anyhow::bail!("Terminal did not observe the Coverage Task exit")
+            }
+        };
+        Ok(receipt.verify_exit(status)?)
+    }
+}
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    feature = "rust-coverage"
+))]
+impl OriginalTaskSpawn {
+    fn admit_pty(self, child: &mut std::process::Child) -> std::io::Result<()> {
+        #[cfg(target_os = "linux")]
+        let actor = OriginalTaskActor::from_std_child(child, &self.expected_image)?;
+        #[cfg(target_os = "macos")]
+        let actor = OriginalTaskActor::from_macos_std_child(child, &self.expected_image)?;
+        self.send_actor(actor)
+    }
+
+    fn admit_subprocess(self, child: &mut util::process::Child) -> std::io::Result<()> {
+        #[cfg(target_os = "linux")]
+        let actor = OriginalTaskActor::from_smol_child(child, &self.expected_image)?;
+        #[cfg(target_os = "macos")]
+        let actor = OriginalTaskActor::from_macos_smol_child(child, &self.expected_image)?;
+        self.send_actor(actor)
+    }
+
+    fn send_actor(self, actor: OriginalTaskActor) -> std::io::Result<()> {
+        self.original_actor.send(actor).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "The Task observer closed before launch",
+            )
+        })
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+pub enum LinuxNativeTaskOutcome<Output> {
+    Completed(ExitStatus, Option<Output>),
+    Cancelled,
+}
+
+#[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+pub struct LinuxNativeTaskObservation<Output> {
+    result: Receiver<Result<LinuxNativeTaskOutcome<Output>>>,
+}
+
+#[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+impl<Output> LinuxNativeTaskObservation<Output> {
+    pub async fn finish(self) -> Result<LinuxNativeTaskOutcome<Output>> {
+        self.result
+            .recv()
+            .await
+            .context("Native Task observer stopped")?
+    }
+}
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    feature = "rust-coverage"
+))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NativeTaskTermination {
+    Completed,
+    Cancelled,
+}
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    feature = "rust-coverage"
+))]
+struct NativeTaskControl {
+    cancel: Sender<()>,
+    finished: Sender<()>,
+    termination: Arc<parking_lot::Mutex<Option<NativeTaskTermination>>>,
+    cancellation_requested: bool,
+}
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    feature = "rust-coverage"
+))]
+impl NativeTaskControl {
+    fn cancel(&mut self) {
+        if !self.cancellation_requested && !self.finished.is_closed() {
+            self.cancellation_requested = self.cancel.try_send(()).is_ok();
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+enum LinuxTerminalTask {
+    Coverage(Sender<Option<ExitStatus>>),
+    Cancellable(LinuxTaskMode, NativeTaskControl, Sender<Option<ExitStatus>>),
+}
+
 enum TerminalEnvironmentMode {
     Inherited,
     #[cfg(target_os = "macos")]
     ExactNative,
+    #[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+    LinuxTask(OriginalTaskSpawn, LinuxTerminalTask),
+    #[cfg(all(target_os = "macos", feature = "rust-coverage"))]
+    MacOsCoverage(
+        OriginalTaskSpawn,
+        NativeTaskControl,
+        Sender<Option<ExitStatus>>,
+    ),
 }
 
 impl TerminalEnvironmentMode {
-    fn clears_environment(self) -> bool {
+    fn clears_environment(&self) -> bool {
         match self {
             Self::Inherited => false,
             #[cfg(target_os = "macos")]
             Self::ExactNative => true,
+            #[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+            Self::LinuxTask(..) => true,
+            #[cfg(all(target_os = "macos", feature = "rust-coverage"))]
+            Self::MacOsCoverage(..) => true,
         }
     }
 }
@@ -849,8 +1049,11 @@ pub fn complete_native_terminal_environment(
     cx: &App,
 ) -> Result<HashMap<String, String>> {
     anyhow::ensure!(
-        cfg!(target_os = "macos"),
-        "Checked native Task environments currently require macOS"
+        cfg!(any(
+            target_os = "macos",
+            all(target_os = "linux", feature = "rust-coverage")
+        )),
+        "Checked native Task environments require supported local Terminal support"
     );
     validate_native_terminal_environment(overrides)?;
     let mut inherited = HashMap::default();
@@ -1051,6 +1254,44 @@ enum PtyEvent {
     Event(TerminalBackendEvent),
 }
 
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    feature = "rust-coverage"
+))]
+fn native_task_terminal_events(
+    events: futures::channel::mpsc::UnboundedSender<PtyEvent>,
+    terminal_exit: Sender<Option<ExitStatus>>,
+    finished: Sender<()>,
+    executor: &BackgroundExecutor,
+) -> futures::channel::mpsc::UnboundedSender<PtyEvent> {
+    let (backend, mut incoming) = unbounded();
+    executor
+        .spawn(async move {
+            let mut terminal_exit = Some(terminal_exit);
+            while let Some(event) = incoming.next().await {
+                let status = match &event {
+                    PtyEvent::Event(TerminalBackendEvent::ChildExit(status)) => Some(Some(*status)),
+                    PtyEvent::Event(TerminalBackendEvent::Exit) => Some(None),
+                    _ => None,
+                };
+                if let Some(status) = status
+                    && let Some(terminal_exit) = terminal_exit.take()
+                {
+                    if let Err(error) = terminal_exit.try_send(status) {
+                        log::debug!("Native Task observer closed before Terminal exit: {error}");
+                    }
+                    // The UI and the result consumer must see the same verified termination.
+                    finished.closed().await;
+                }
+                if events.unbounded_send(event).is_err() && terminal_exit.is_none() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    backend
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalBounds {
     pub cell_width: Pixels,
@@ -1221,6 +1462,7 @@ fn init_command_startup_marker_command(shell_kind: ShellKind, marker_id: u64) ->
 pub struct TerminalBuilder {
     terminal: Terminal,
     events_rx: UnboundedReceiver<PtyEvent>,
+    remote_task_cancel_command: Option<util::command::Command>,
 }
 
 impl TerminalBuilder {
@@ -1264,9 +1506,20 @@ impl TerminalBuilder {
 
         let terminal = Terminal {
             task: None,
+            remote_task_cancellation: None,
             terminal_type: TerminalType::DisplayOnly,
             subprocess: None,
             completion_tx: None,
+            #[cfg(all(
+                any(target_os = "linux", target_os = "macos"),
+                feature = "rust-coverage"
+            ))]
+            coverage_exit: None,
+            #[cfg(all(
+                any(target_os = "linux", target_os = "macos"),
+                feature = "rust-coverage"
+            ))]
+            native_task: None,
             task_completion: OnceLock::new(),
             term,
             term_config: config,
@@ -1325,6 +1578,7 @@ impl TerminalBuilder {
         TerminalBuilder {
             terminal,
             events_rx,
+            remote_task_cancel_command: None,
         }
     }
 
@@ -1439,6 +1693,449 @@ impl TerminalBuilder {
             path_style,
             TerminalEnvironmentMode::ExactNative,
         )
+    }
+
+    #[cfg(all(target_os = "macos", feature = "rust-coverage"))]
+    pub fn new_with_macos_coverage_task(
+        launch: SpawnInTerminal,
+        structured_task: Option<task::StructuredTaskHandle>,
+        invocation: TaskBuildInvocation,
+        report: CoverageTaskReportReservation,
+        helper_path: &Path,
+        image: Arc<MacOsTaskImage>,
+        window_id: u64,
+        cx: &App,
+    ) -> Result<(Task<Result<Self>>, MacOsCoverageTaskObservation)> {
+        let completion = MacOsCoverageTaskCompletion::bind()?;
+        let shell = Shell::WithArguments {
+            program: helper_path
+                .to_str()
+                .context("Coverage Task helper path is not Unicode")?
+                .to_owned(),
+            args: completion.helper_arguments()?,
+            title_override: None,
+        };
+        let mut environment = HashMap::from_iter([(
+            util::macos_task_completion::TASK_COMPLETION_TOKEN_ENV.into(),
+            completion.helper_token(),
+        )]);
+        if std::env::var("ZED_ALLOW_ROOT").as_deref() == Ok("true") {
+            environment.insert("ZED_ALLOW_ROOT".into(), "true".into());
+        }
+        Ok(Self::new_with_macos_coverage_process(
+            launch,
+            structured_task,
+            invocation,
+            report,
+            image,
+            completion,
+            shell,
+            environment,
+            window_id,
+            cx,
+        ))
+    }
+
+    #[cfg(all(target_os = "macos", feature = "rust-coverage"))]
+    fn new_with_macos_coverage_process(
+        launch: SpawnInTerminal,
+        structured_task: Option<task::StructuredTaskHandle>,
+        invocation: TaskBuildInvocation,
+        report: CoverageTaskReportReservation,
+        image: Arc<MacOsTaskImage>,
+        completion: MacOsCoverageTaskCompletion,
+        shell: Shell,
+        environment: HashMap<String, String>,
+        window_id: u64,
+        cx: &App,
+    ) -> (Task<Result<Self>>, MacOsCoverageTaskObservation) {
+        let (terminal_exit_sender, terminal_exit) = bounded(1);
+        let (cancel_sender, cancel) = bounded(1);
+        let (finished, finish_guard) = bounded(1);
+        let (result_sender, result) = bounded(1);
+        let (completion_sender, completion_rx) = bounded(1);
+        let (actor_sender, original_actor) = futures::channel::oneshot::channel();
+        let termination = Arc::new(parking_lot::Mutex::new(None));
+        let control = NativeTaskControl {
+            cancel: cancel_sender,
+            finished,
+            termination: termination.clone(),
+            cancellation_requested: false,
+        };
+        let builder = Self::new_with_environment_mode(
+            Some(invocation.working_directory().to_path_buf()),
+            Some(TaskState {
+                status: TaskStatus::Running,
+                completion_rx,
+                spawned_task: launch,
+                structured_task,
+            }),
+            shell,
+            environment,
+            SettingsCursorShape::default(),
+            AlternateScroll::On,
+            None,
+            Vec::new(),
+            0,
+            false,
+            window_id,
+            Some(completion_sender),
+            cx,
+            Vec::new(),
+            PathStyle::local(),
+            TerminalEnvironmentMode::MacOsCoverage(
+                OriginalTaskSpawn {
+                    expected_image: image,
+                    original_actor: actor_sender,
+                },
+                control,
+                terminal_exit_sender,
+            ),
+        );
+        let executor = cx.background_executor().clone();
+        cx.background_spawn(async move {
+            let observed = async {
+                let actor = original_actor
+                    .await
+                    .context("Coverage Task was not launched")?;
+                let cancellation = futures::future::select(
+                    Box::pin(cancel.recv()),
+                    Box::pin(result_sender.closed()),
+                );
+                let receipt = match futures::future::select(
+                    Box::pin(completion.observe(actor, invocation, report)),
+                    Box::pin(cancellation),
+                )
+                .await
+                {
+                    futures::future::Either::Left((receipt, _)) => Some(receipt),
+                    futures::future::Either::Right((_, observation)) => {
+                        // Socket closure lets the helper reap its workload before the Terminal is released.
+                        drop(observation);
+                        None
+                    }
+                };
+                let status = match futures::future::select(
+                    Box::pin(terminal_exit.recv()),
+                    executor.timer(Duration::from_secs(10)),
+                )
+                .await
+                {
+                    futures::future::Either::Left((status, _)) => {
+                        status?.context("Coverage Task closed before Terminal observed its exit")?
+                    }
+                    futures::future::Either::Right(_) => {
+                        bail!("Terminal did not observe the Coverage Task exit")
+                    }
+                };
+                let Some(receipt) = receipt else {
+                    *termination.lock() = Some(NativeTaskTermination::Cancelled);
+                    bail!("Coverage Task was cancelled");
+                };
+                let result = receipt?.verify_exit(status)?;
+                *termination.lock() = Some(NativeTaskTermination::Completed);
+                Ok(result)
+            }
+            .await;
+            if let Err(error) = result_sender.try_send(observed) {
+                log::debug!("Coverage Task result owner closed: {error}");
+            }
+            drop(finish_guard);
+        })
+        .detach();
+        (builder, MacOsCoverageTaskObservation { result })
+    }
+
+    #[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+    pub fn new_with_coverage_task(
+        launch: SpawnInTerminal,
+        structured_task: Option<task::StructuredTaskHandle>,
+        invocation: TaskBuildInvocation,
+        report: CoverageTaskReportReservation,
+        window_id: u64,
+        cx: &App,
+    ) -> Result<(Task<Result<Self>>, CoverageTaskObservation)> {
+        let completion = LinuxTaskCompletion::bind()?;
+        let (terminal_exit_sender, terminal_exit) = bounded(1);
+        let (builder, original_actor) = Self::new_with_linux_task(
+            launch,
+            structured_task,
+            &invocation,
+            &completion,
+            LinuxTerminalTask::Coverage(terminal_exit_sender),
+            window_id,
+            cx,
+        )?;
+        Ok((
+            builder,
+            CoverageTaskObservation {
+                completion,
+                invocation,
+                report,
+                original_actor,
+                terminal_exit,
+                executor: cx.background_executor().clone(),
+            },
+        ))
+    }
+
+    #[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+    pub fn new_with_native_profile_task(
+        launch: SpawnInTerminal,
+        structured_task: Option<task::StructuredTaskHandle>,
+        invocation: TaskBuildInvocation,
+        report: NativeProfileTaskReservation,
+        window_id: u64,
+        cx: &App,
+    ) -> Result<(
+        Task<Result<Self>>,
+        LinuxNativeTaskObservation<SealedNativeProfileTask>,
+    )> {
+        Self::new_with_cancellable_linux_task(
+            launch,
+            structured_task,
+            invocation,
+            LinuxTaskMode::NativeProfile,
+            move |completion, actor, invocation, cancel| {
+                completion.observe_cancellable_profile(actor, invocation, report, cancel)
+            },
+            window_id,
+            cx,
+        )
+    }
+
+    #[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+    pub fn new_with_native_cargo_profile_task(
+        launch: SpawnInTerminal,
+        structured_task: Option<task::StructuredTaskHandle>,
+        invocation: LinuxCargoProfileInvocation,
+        report: NativeProfileTaskReservation,
+        window_id: u64,
+        cx: &App,
+    ) -> Result<(
+        Task<Result<Self>>,
+        LinuxNativeTaskObservation<SealedNativeProfileTask>,
+    )> {
+        Self::new_with_cancellable_linux_task(
+            launch,
+            structured_task,
+            invocation.collector().clone(),
+            LinuxTaskMode::CargoProfile,
+            move |completion, actor, _, cancel| {
+                completion.observe_cargo_profile(actor, invocation, report, cancel)
+            },
+            window_id,
+            cx,
+        )
+    }
+
+    #[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+    pub fn new_with_native_cargo_build_task(
+        launch: SpawnInTerminal,
+        structured_task: Option<task::StructuredTaskHandle>,
+        invocation: TaskBuildInvocation,
+        report_limit: usize,
+        window_id: u64,
+        cx: &App,
+    ) -> Result<(Task<Result<Self>>, LinuxNativeTaskObservation<Vec<u8>>)> {
+        Self::new_with_cancellable_linux_task(
+            launch,
+            structured_task,
+            invocation,
+            LinuxTaskMode::CargoBuild,
+            move |completion, actor, invocation, cancel| {
+                completion.observe_cargo_build(actor, invocation, report_limit, cancel)
+            },
+            window_id,
+            cx,
+        )
+    }
+
+    #[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+    pub fn new_with_native_cargo_runtime_task(
+        launch: SpawnInTerminal,
+        structured_task: Option<task::StructuredTaskHandle>,
+        invocation: LinuxCargoRuntimeInvocation,
+        window_id: u64,
+        cx: &App,
+    ) -> Result<(
+        Task<Result<Self>>,
+        LinuxNativeTaskObservation<ObservedTaskBuildInvocation>,
+    )> {
+        Self::new_with_cancellable_linux_task(
+            launch,
+            structured_task,
+            invocation.cargo().clone(),
+            LinuxTaskMode::CargoRuntime,
+            move |completion, actor, _, cancel| {
+                completion.observe_cargo_runtime(actor, invocation, cancel)
+            },
+            window_id,
+            cx,
+        )
+    }
+
+    #[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+    fn new_with_cancellable_linux_task<Output, Observation>(
+        launch: SpawnInTerminal,
+        structured_task: Option<task::StructuredTaskHandle>,
+        invocation: TaskBuildInvocation,
+        helper_mode: LinuxTaskMode,
+        observe: impl FnOnce(
+            LinuxTaskCompletion,
+            OriginalTaskActor,
+            TaskBuildInvocation,
+            futures::future::BoxFuture<'static, ()>,
+        ) -> Observation
+        + Send
+        + 'static,
+        window_id: u64,
+        cx: &App,
+    ) -> Result<(Task<Result<Self>>, LinuxNativeTaskObservation<Output>)>
+    where
+        Output: Send + 'static,
+        Observation: Future<Output = std::io::Result<LinuxTaskReceipt<Output>>> + Send + 'static,
+    {
+        let completion = LinuxTaskCompletion::bind()?;
+        let (terminal_exit_sender, terminal_exit) = bounded(1);
+        let (cancel_sender, cancel) = bounded(1);
+        let (finished, finish_guard) = bounded(1);
+        let (result_sender, result) = bounded(1);
+        let termination = Arc::new(parking_lot::Mutex::new(None));
+        let control = NativeTaskControl {
+            cancel: cancel_sender,
+            finished,
+            termination: termination.clone(),
+            cancellation_requested: false,
+        };
+        let (builder, original_actor) = Self::new_with_linux_task(
+            launch,
+            structured_task,
+            &invocation,
+            &completion,
+            LinuxTerminalTask::Cancellable(helper_mode, control, terminal_exit_sender),
+            window_id,
+            cx,
+        )?;
+        let executor = cx.background_executor().clone();
+        cx.background_spawn(async move {
+            let observed = async {
+                let actor = original_actor
+                    .await
+                    .context("Native Task was not launched")?;
+                let result_owner = result_sender.clone();
+                let cancellation = async move {
+                    futures::future::select(
+                        Box::pin(cancel.recv()),
+                        Box::pin(result_owner.closed()),
+                    )
+                    .await;
+                };
+                let receipt = observe(completion, actor, invocation, cancellation.boxed()).await;
+                let status = futures::future::select(
+                    Box::pin(terminal_exit.recv()),
+                    executor.timer(Duration::from_secs(10)),
+                )
+                .await;
+                let receipt = receipt?;
+                let status = match status {
+                    futures::future::Either::Left((status, _)) => {
+                        status?.context("Native Task closed before Terminal observed its exit")?
+                    }
+                    futures::future::Either::Right(_) => {
+                        bail!("Terminal did not observe the Native Task exit")
+                    }
+                };
+                let cancelled = receipt.was_cancelled();
+                let (status, output) = receipt.verify_exit(status)?;
+                if cancelled {
+                    *termination.lock() = Some(NativeTaskTermination::Cancelled);
+                    Ok(LinuxNativeTaskOutcome::Cancelled)
+                } else {
+                    *termination.lock() = Some(NativeTaskTermination::Completed);
+                    Ok(LinuxNativeTaskOutcome::Completed(status, output))
+                }
+            }
+            .await;
+            if let Err(error) = result_sender.try_send(observed) {
+                log::debug!("Native Task result owner closed: {error}");
+            }
+            drop(finish_guard);
+        })
+        .detach();
+        Ok((builder, LinuxNativeTaskObservation { result }))
+    }
+
+    #[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+    fn new_with_linux_task(
+        launch: SpawnInTerminal,
+        structured_task: Option<task::StructuredTaskHandle>,
+        invocation: &TaskBuildInvocation,
+        completion: &LinuxTaskCompletion,
+        observer: LinuxTerminalTask,
+        window_id: u64,
+        cx: &App,
+    ) -> Result<(
+        Task<Result<Self>>,
+        futures::channel::oneshot::Receiver<OriginalTaskActor>,
+    )> {
+        let helper_mode = match &observer {
+            LinuxTerminalTask::Coverage(_) => LinuxTaskMode::Coverage,
+            LinuxTerminalTask::Cancellable(mode, ..) => *mode,
+        };
+        let helper = std::env::current_exe()?;
+        let helper = helper
+            .to_str()
+            .context("Native Task helper path is not Unicode")?;
+        let expected_image = std::fs::File::open("/proc/self/exe")?;
+        let socket = completion.socket();
+        let socket = socket
+            .to_str()
+            .context("Native Task socket path is not Unicode")?;
+        let mut helper_environment = HashMap::default();
+        if std::env::var("ZED_ALLOW_ROOT").as_deref() == Ok("true") {
+            helper_environment.insert("ZED_ALLOW_ROOT".into(), "true".into());
+        }
+        let (completion_sender, completion_rx) = bounded(1);
+        let (actor_sender, original_actor) = futures::channel::oneshot::channel();
+        let builder = Self::new_with_environment_mode(
+            Some(invocation.working_directory().to_path_buf()),
+            Some(TaskState {
+                status: TaskStatus::Running,
+                completion_rx,
+                spawned_task: launch,
+                structured_task,
+            }),
+            Shell::WithArguments {
+                program: helper.to_owned(),
+                args: vec![
+                    helper_mode.command().into(),
+                    "--socket".into(),
+                    socket.into(),
+                ],
+                title_override: None,
+            },
+            helper_environment,
+            SettingsCursorShape::default(),
+            AlternateScroll::On,
+            None,
+            Vec::new(),
+            0,
+            false,
+            window_id,
+            Some(completion_sender),
+            cx,
+            Vec::new(),
+            PathStyle::local(),
+            TerminalEnvironmentMode::LinuxTask(
+                OriginalTaskSpawn {
+                    expected_image,
+                    original_actor: actor_sender,
+                },
+                observer,
+            ),
+        );
+        Ok((builder, original_actor))
     }
 
     fn new_with_environment_mode(
@@ -1604,12 +2301,54 @@ impl TerminalBuilder {
             //Spawn a task so the Alacritty EventLoop (or the subprocess reader) can communicate with us
             //TODO: Remove with a bounded sender which can be dispatched on &self
             let (events_tx, events_rx) = unbounded();
+            #[cfg(all(
+                any(target_os = "linux", target_os = "macos"),
+                feature = "rust-coverage"
+            ))]
+            let (original_spawn, coverage_exit, native_task, events_tx) = match environment_mode {
+                #[cfg(target_os = "linux")]
+                TerminalEnvironmentMode::LinuxTask(spawn, LinuxTerminalTask::Coverage(exit)) => {
+                    (Some(spawn), Some(exit), None, events_tx)
+                }
+                #[cfg(target_os = "linux")]
+                TerminalEnvironmentMode::LinuxTask(
+                    spawn,
+                    LinuxTerminalTask::Cancellable(_, control, exit),
+                ) => {
+                    let events_tx = native_task_terminal_events(
+                        events_tx,
+                        exit,
+                        control.finished.clone(),
+                        &background_executor,
+                    );
+                    (Some(spawn), None, Some(control), events_tx)
+                }
+                #[cfg(target_os = "macos")]
+                TerminalEnvironmentMode::MacOsCoverage(spawn, control, exit) => {
+                    let events_tx = native_task_terminal_events(
+                        events_tx,
+                        exit,
+                        control.finished.clone(),
+                        &background_executor,
+                    );
+                    (Some(spawn), None, Some(control), events_tx)
+                }
+                _ => (None, None, None, events_tx),
+            };
             //Set up the terminal...
             let term = new_term(
                 &config,
                 TerminalBounds::default(),
                 events_tx.clone(),
                 alternate_scroll,
+            );
+
+            anyhow::ensure!(
+                !task
+                    .as_ref()
+                    .and_then(|task| task.structured_task.as_ref())
+                    .is_some_and(|handle| handle.state().is_terminal()),
+                "The structured Task was cancelled before process creation"
             );
 
             // When `no_pty` is set (headless hosts), run the task as a plain
@@ -1632,7 +2371,14 @@ impl TerminalBuilder {
                     term.clone(),
                     events_tx,
                     &background_executor,
-                ) {
+                    #[cfg(all(
+                        any(target_os = "linux", target_os = "macos"),
+                        feature = "rust-coverage"
+                    ))]
+                    original_spawn,
+                )
+                .await
+                {
                     Ok(subprocess) => subprocess,
                     Err(error) => {
                         bail!(TerminalError {
@@ -1704,6 +2450,23 @@ impl TerminalBuilder {
                     }
                 };
 
+                #[cfg(all(
+                    any(target_os = "linux", target_os = "macos"),
+                    feature = "rust-coverage"
+                ))]
+                let pty = if let Some(spawn) = original_spawn {
+                    let mut pty = pty;
+                    if let Err(error) = spawn.admit_pty(pty.child_mut()) {
+                        if let Err(stop_error) = pty.child_mut().kill() {
+                            log::debug!("Native Task helper was already unavailable: {stop_error}");
+                        }
+                        return Err(error.into());
+                    }
+                    pty
+                } else {
+                    pty
+                };
+
                 let pty_info = PtyProcessInfo::new(ProcessIdGetter::from(&pty));
 
                 //And connect them together
@@ -1722,9 +2485,20 @@ impl TerminalBuilder {
             let no_task = task.is_none();
             let terminal = Terminal {
                 task,
+                remote_task_cancellation: None,
                 terminal_type,
                 subprocess,
                 completion_tx,
+                #[cfg(all(
+                    any(target_os = "linux", target_os = "macos"),
+                    feature = "rust-coverage"
+                ))]
+                coverage_exit,
+                #[cfg(all(
+                    any(target_os = "linux", target_os = "macos"),
+                    feature = "rust-coverage"
+                ))]
+                native_task,
                 task_completion: OnceLock::new(),
                 term,
                 term_config: config,
@@ -1824,12 +2598,98 @@ impl TerminalBuilder {
             Ok(TerminalBuilder {
                 terminal,
                 events_rx,
+                remote_task_cancel_command: None,
             })
         };
         cx.background_spawn(fut)
     }
 
+    pub fn with_remote_task_cancellation(
+        mut self,
+        command: Option<util::command::Command>,
+    ) -> Self {
+        self.remote_task_cancel_command = command;
+        self
+    }
+
     pub fn subscribe(mut self, cx: &Context<Terminal>) -> Terminal {
+        #[cfg(all(
+            any(target_os = "linux", target_os = "macos"),
+            feature = "rust-coverage"
+        ))]
+        if let Some(profile) = &self.terminal.native_task
+            && let Some(handle) = self
+                .terminal
+                .task
+                .as_ref()
+                .and_then(|task| task.structured_task.clone())
+        {
+            let finished = profile.finished.clone();
+            let termination = profile.termination.clone();
+            let terminal_id = task::StructuredTerminalId(cx.entity_id().as_u64());
+            cx.spawn(async move |_, cx| {
+                finished.closed().await;
+                if *termination.lock() == Some(NativeTaskTermination::Cancelled) {
+                    cx.update(|cx| handle.mark_cancelled(Some(terminal_id), true, cx));
+                }
+            })
+            .detach();
+        }
+        if let Some(mut command) = self.remote_task_cancel_command.take() {
+            let (send, receive) = bounded(1);
+            self.terminal.remote_task_cancellation = Some(RemoteTaskCancellation {
+                signal: send,
+                requested: false,
+                confirmed: false,
+            });
+            let handle = self
+                .terminal
+                .task
+                .as_ref()
+                .and_then(|task| task.structured_task.clone());
+            let terminal_id = task::StructuredTerminalId(cx.entity_id().as_u64());
+            command
+                .kill_on_drop(true)
+                .stdin(util::command::Stdio::null())
+                .stdout(util::command::Stdio::null())
+                .stderr(util::command::Stdio::null());
+            cx.spawn(async move |terminal, cx| {
+                while receive.recv().await.is_ok() {
+                    let timer = cx.background_executor().timer(Duration::from_secs(25));
+                    let result = futures::future::select(Box::pin(command.status()), timer).await;
+                    if matches!(result, futures::future::Either::Left((Ok(status), _)) if status.success()) {
+                        let terminal_finished = terminal
+                            .update(cx, |terminal, _| {
+                                if let Some(cancellation) = &mut terminal.remote_task_cancellation {
+                                    cancellation.confirmed = true;
+                                }
+                                terminal.process_finished
+                            })
+                            .unwrap_or(true);
+                        if terminal_finished && let Some(handle) = &handle {
+                            cx.update(|cx| handle.mark_cancelled(Some(terminal_id), true, cx));
+                        }
+                        break;
+                    }
+                    if terminal
+                        .update(cx, |terminal, cx| {
+                            if let Some(cancellation) = &mut terminal.remote_task_cancellation {
+                                cancellation.requested = false;
+                            }
+                            terminal.write_output(
+                                b"\nCould not confirm Task cancellation on the project host.\n",
+                                cx,
+                            );
+                        })
+                        .is_err()
+                    {
+                        log::warn!("Could not confirm cancellation for the closed remote Task");
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         //Event loop
         self.terminal.event_loop_task = cx.spawn(async move |terminal, cx| {
             while let Some(event) = self.events_rx.next().await {
@@ -1994,6 +2854,16 @@ pub struct Terminal {
     /// subprocess and the task pumping its output into the grid.
     subprocess: Option<SubprocessHandle>,
     completion_tx: Option<Sender<Option<ExitStatus>>>,
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        feature = "rust-coverage"
+    ))]
+    coverage_exit: Option<Sender<Option<ExitStatus>>>,
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        feature = "rust-coverage"
+    ))]
+    native_task: Option<NativeTaskControl>,
     task_completion:
         OnceLock<futures::future::Shared<futures::future::BoxFuture<'static, Option<ExitStatus>>>>,
     term: Arc<AlacrittyTermLock>,
@@ -2016,6 +2886,7 @@ pub struct Terminal {
     selection_phase: SelectionPhase,
     hyperlink_regex_searches: RegexSearches,
     task: Option<TaskState>,
+    remote_task_cancellation: Option<RemoteTaskCancellation>,
     vi_mode_enabled: bool,
     is_remote_terminal: bool,
     last_mouse_move_time: Instant,
@@ -2040,6 +2911,12 @@ pub struct Terminal {
     input_log: Vec<Vec<u8>>,
     #[cfg(any(test, feature = "test-support"))]
     pty_write_log: std::cell::RefCell<Vec<Vec<u8>>>,
+}
+
+struct RemoteTaskCancellation {
+    signal: Sender<()>,
+    requested: bool,
+    confirmed: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -3567,6 +4444,17 @@ impl Terminal {
         if let Some(task) = self.task()
             && task.status == TaskStatus::Running
         {
+            #[cfg(all(
+                any(target_os = "linux", target_os = "macos"),
+                feature = "rust-coverage"
+            ))]
+            if let Some(profile) = &mut self.native_task {
+                profile.cancel();
+                return;
+            }
+            if self.request_remote_task_cancellation() {
+                return;
+            }
             match &self.terminal_type {
                 TerminalType::Pty { info, .. } => {
                     // First kill the foreground process group (the command running in the shell)
@@ -3583,6 +4471,16 @@ impl Terminal {
                 }
             }
         }
+    }
+
+    fn request_remote_task_cancellation(&mut self) -> bool {
+        let Some(cancellation) = &mut self.remote_task_cancellation else {
+            return false;
+        };
+        if !cancellation.requested {
+            cancellation.requested = cancellation.signal.try_send(()).is_ok();
+        }
+        true
     }
 
     pub fn can_reuse_interactive_process(&self) -> bool {
@@ -3709,10 +4607,45 @@ impl Terminal {
         if let Some(tx) = &self.completion_tx {
             tx.try_send(exit_status).ok();
         }
+        #[cfg(all(
+            any(target_os = "linux", target_os = "macos"),
+            feature = "rust-coverage"
+        ))]
+        if let Some(sender) = self.coverage_exit.take()
+            && let Err(error) = sender.try_send(exit_status)
+        {
+            log::debug!("Coverage Task observer closed before Terminal exit: {error}");
+        }
         if let Some(e) = exit_status {
             self.child_exited = Some(e);
         }
         self.complete_init_command_startup_handshake();
+        if exit_status.and_then(|status| status.code()).is_none() {
+            self.request_remote_task_cancellation();
+        }
+        let cancellation_requested = self
+            .remote_task_cancellation
+            .as_ref()
+            .is_some_and(|cancellation| cancellation.requested);
+        let termination_confirmed = self
+            .remote_task_cancellation
+            .as_ref()
+            .is_none_or(|cancellation| cancellation.confirmed);
+        #[cfg(all(
+            any(target_os = "linux", target_os = "macos"),
+            feature = "rust-coverage"
+        ))]
+        let (cancellation_requested, termination_confirmed) = self.native_task.as_ref().map_or(
+            (cancellation_requested, termination_confirmed),
+            |profile| {
+                let termination = *profile.termination.lock();
+                let cancelled = termination == Some(NativeTaskTermination::Cancelled);
+                (
+                    cancelled || termination.is_none() && profile.cancellation_requested,
+                    cancelled,
+                )
+            },
+        );
         let task = match &mut self.task {
             Some(task) => task,
             None => {
@@ -3745,14 +4678,21 @@ impl Terminal {
         };
         if let Some(handle) = task.structured_task.as_ref() {
             match handle.state() {
-                task::StructuredTaskState::Cancelled { terminal_id, .. } => {
-                    handle.mark_cancelled(terminal_id, true, cx);
+                state
+                    if cancellation_requested
+                        || matches!(state, task::StructuredTaskState::Cancelled { .. }) =>
+                {
+                    handle.mark_cancelled(state.terminal_id(), termination_confirmed, cx);
                 }
                 _ => {
                     if let Some(exit_status) = exit_status {
                         handle.mark_completed(exit_status, cx);
                     } else {
-                        handle.mark_cancelled(handle.state().terminal_id(), true, cx);
+                        handle.mark_cancelled(
+                            handle.state().terminal_id(),
+                            termination_confirmed,
+                            cx,
+                        );
                     }
                 }
             }
@@ -3900,7 +4840,7 @@ impl SubprocessHandle {
 /// Spawns `program`/`args` as a plain subprocess with piped stdout/stderr and
 /// drives its output into `term`, mirroring what the Alacritty event loop does
 /// for a PTY but without one. Used when [`HeadlessTerminal`] is enabled.
-fn spawn_task_subprocess(
+async fn spawn_task_subprocess(
     program: String,
     args: Vec<String>,
     env: HashMap<String, String>,
@@ -3909,6 +4849,11 @@ fn spawn_task_subprocess(
     term: Arc<AlacrittyTermLock>,
     events_tx: futures::channel::mpsc::UnboundedSender<PtyEvent>,
     executor: &BackgroundExecutor,
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        feature = "rust-coverage"
+    ))]
+    original_spawn: Option<OriginalTaskSpawn>,
 ) -> Result<SubprocessHandle> {
     use futures::io::AsyncReadExt as _;
     use std::process::Stdio;
@@ -3925,14 +4870,31 @@ fn spawn_task_subprocess(
 
     let mut child =
         util::process::Child::spawn(command, Stdio::null(), Stdio::piped(), Stdio::piped())?;
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        feature = "rust-coverage"
+    ))]
+    if let Some(spawn) = original_spawn {
+        if let Err(error) = spawn.admit_subprocess(&mut child) {
+            use std::ops::DerefMut as _;
+            let stop = child.deref_mut().kill();
+            child.status().await?;
+            if let Err(stop) = stop
+                && stop.raw_os_error() != Some(libc::ESRCH)
+            {
+                return Err(stop.into());
+            }
+            return Err(error.into());
+        }
+    }
     let process_id = child.id();
+    let status = child.status();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let child = Arc::new(parking_lot::Mutex::new(Some(child)));
 
     let reader = executor.spawn({
         let child = child.clone();
-        let executor = executor.clone();
         async move {
             // stdout and stderr are pumped concurrently, each through its own
             // parser; the shared term mutex serializes grid mutation.
@@ -3971,22 +4933,11 @@ fn spawn_task_subprocess(
             let stderr = stderr.map(|reader| Box::new(reader) as BoxedReader);
             futures::future::join(pump(stdout), pump(stderr)).await;
 
-            // Both pipes are closed, so the child has exited or is about to.
-            // Poll for its status without holding the lock across an await.
-            let status = loop {
-                let status = match child.lock().as_mut() {
-                    Some(child) => match child.try_status() {
-                        Ok(status) => status,
-                        Err(error) => {
-                            log::warn!("failed to get subprocess exit status: {error}");
-                            break None;
-                        }
-                    },
-                    None => Some(ExitStatus::default()),
-                };
-                match status {
-                    Some(status) => break Some(status),
-                    None => executor.timer(Duration::from_millis(20)).await,
+            let status = match status.await {
+                Ok(status) => Some(status),
+                Err(error) => {
+                    log::warn!("failed to get subprocess exit status: {error}");
+                    None
                 }
             };
             child.lock().take();
@@ -4007,6 +4958,32 @@ fn spawn_task_subprocess(
 
 impl Drop for Terminal {
     fn drop(&mut self) {
+        #[cfg(all(
+            any(target_os = "linux", target_os = "macos"),
+            feature = "rust-coverage"
+        ))]
+        if let Some(mut profile) = self.native_task.take() {
+            profile.cancel();
+            let terminal_type =
+                std::mem::replace(&mut self.terminal_type, TerminalType::DisplayOnly);
+            let subprocess = self.subprocess.take();
+            self.background_executor
+                .spawn(async move {
+                    // Closing the PTY first would signal the helper before it can reap the group.
+                    profile.finished.closed().await;
+                    if let TerminalType::Pty { pty_tx, .. } = terminal_type {
+                        pty_tx.shutdown();
+                    }
+                    if let Some(subprocess) = subprocess {
+                        subprocess.kill();
+                    }
+                })
+                .detach();
+            return;
+        }
+        if !self.process_finished {
+            self.request_remote_task_cancellation();
+        }
         if let Some(subprocess) = self.subprocess.take() {
             subprocess.kill();
         }
@@ -4255,6 +5232,268 @@ mod tests {
             resolve_windows_task_program("cargo.cmd", &HashMap::default(), Some(directory.path()))
                 .is_err()
         );
+    }
+
+    #[cfg(all(target_os = "macos", feature = "rust-coverage"))]
+    #[test]
+    #[ignore = "run as the actual child of the macOS Coverage Terminal fixture"]
+    fn macos_coverage_terminal_helper() {
+        let socket =
+            PathBuf::from(std::env::var_os("COPPER_TEST_COVERAGE_SOCKET").expect("test socket"));
+        match futures_lite::future::block_on(
+            native_task_helper::macos_coverage_task::run_macos_coverage_task(&socket),
+        ) {
+            Ok(status) => {
+                native_task_helper::task_completion::exit_with_observed_task_status(status)
+            }
+            Err(error) => {
+                eprintln!("Coverage fixture helper failed: {error}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "macos", feature = "rust-coverage"))]
+    async fn start_macos_coverage_terminal(
+        cx: &mut TestAppContext,
+        no_pty: bool,
+        directory: PathBuf,
+        script: &str,
+    ) -> (
+        gpui::Entity<Terminal>,
+        MacOsCoverageTaskObservation,
+        PathBuf,
+    ) {
+        let executable = std::env::current_exe().expect("current signed test executable");
+        let signing = util::command::new_command("/usr/bin/codesign")
+            .args(["--display", "--verbose=4"])
+            .arg(&executable)
+            .output()
+            .await
+            .expect("read signing identifier");
+        assert!(signing.status.success());
+        let details = String::from_utf8_lossy(&signing.stderr);
+        let hash = details
+            .lines()
+            .find_map(|line| line.strip_prefix("CDHash="))
+            .expect("signed executable hash");
+        assert_eq!(hash.len(), 40);
+        let cdhash = std::array::from_fn(|index| {
+            u8::from_str_radix(&hash[2 * index..2 * index + 2], 16).expect("signing hash byte")
+        });
+        let image = MacOsTaskImage::from_running_host(
+            std::fs::File::open(&executable).expect("retained fixture executable"),
+            |_, offset| {
+                assert_eq!(offset, 0, "native Cargo fixture is a thin executable");
+                Ok(cdhash)
+            },
+        )
+        .expect("actual running image");
+        let completion = MacOsCoverageTaskCompletion::bind().expect("private Coverage listener");
+        let mut helper_arguments = completion
+            .helper_arguments()
+            .expect("literal helper command");
+        let environment = HashMap::from_iter([
+            (
+                "COPPER_TEST_COVERAGE_SOCKET".into(),
+                helper_arguments.pop().expect("helper socket"),
+            ),
+            (
+                util::macos_task_completion::TASK_COMPLETION_TOKEN_ENV.into(),
+                completion.helper_token(),
+            ),
+        ]);
+        let report = CoverageTaskReportReservation::new(4096).expect("private report");
+        let report_path = report.path();
+        let invocation = TaskBuildInvocation::new(
+            "/bin/sh".into(),
+            vec![
+                "-c".into(),
+                script.into(),
+                "test-coverage".into(),
+                report_path.to_str().expect("UTF-8 report").into(),
+                "literal argument with spaces".into(),
+            ],
+            directory.clone(),
+            [
+                (
+                    "COVERAGE_VALUE".into(),
+                    "literal environment with spaces".into(),
+                ),
+                (
+                    "COVERAGE_DIRECTORY".into(),
+                    directory.to_str().expect("UTF-8 cwd").into(),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        )
+        .expect("bounded literal invocation");
+        let shell = Shell::WithArguments {
+            program: executable.to_str().expect("UTF-8 executable").into(),
+            args: [
+                "--exact",
+                "tests::macos_coverage_terminal_helper",
+                "--ignored",
+                "--nocapture",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+            title_override: None,
+        };
+        let (builder, observation) = cx.update(|cx| {
+            cx.set_global(HeadlessTerminal(no_pty));
+            TerminalBuilder::new_with_macos_coverage_process(
+                SpawnInTerminal::default(),
+                None,
+                invocation,
+                report,
+                Arc::new(image),
+                completion,
+                shell,
+                environment,
+                42,
+                cx,
+            )
+        });
+        let builder = builder.await.expect("real Coverage Task Terminal");
+        (cx.new(|cx| builder.subscribe(cx)), observation, report_path)
+    }
+
+    #[cfg(all(target_os = "macos", feature = "rust-coverage"))]
+    #[gpui::test]
+    async fn macos_coverage_terminal_seals_report_with_actual_exit(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.executor().allow_parking();
+        let directory = tempfile::tempdir_in("/private/tmp").expect("private workload cwd");
+        let checks = format!(
+            r#"test "$COVERAGE_VALUE" = 'literal environment with spaces' &&
+            test "$2" = 'literal argument with spaces' &&
+            test "$PWD" = "$COVERAGE_DIRECTORY" &&
+            test -z "$(/usr/bin/printenv {})" || exit 91;"#,
+            util::macos_task_completion::TASK_COMPLETION_TOKEN_ENV,
+        );
+        for no_pty in [false, true] {
+            for (workload, expected) in [
+                (r#"printf 'coverage-fixture' > "$1""#, Some(0)),
+                ("exit 81", Some(81)),
+                (
+                    r#"printf 'replacement' > "$1.other"; /bin/mv "$1.other" "$1""#,
+                    None,
+                ),
+            ] {
+                let script = format!("{checks} {workload}");
+                let (terminal, observation, report_path) = start_macos_coverage_terminal(
+                    cx,
+                    no_pty,
+                    directory.path().to_path_buf(),
+                    &script,
+                )
+                .await;
+                match expected {
+                    Some(code) => {
+                        let (status, report) = observation
+                            .finish()
+                            .await
+                            .expect("authenticated completion");
+                        assert_eq!(status.code(), Some(code));
+                        let actual = terminal
+                            .read_with(cx, |terminal, cx| terminal.wait_for_completed_task(cx))
+                            .await
+                            .expect("original Terminal exit");
+                        assert_eq!(actual.code(), Some(code));
+                        if code == 0 {
+                            assert_eq!(
+                                report
+                                    .expect("sealed report")
+                                    .read()
+                                    .expect("retained bytes"),
+                                b"coverage-fixture"
+                            );
+                        } else {
+                            assert!(report.is_none());
+                        }
+                    }
+                    None => assert!(matches!(observation.finish().await, Err(error)
+                        if error.to_string().contains("was replaced"))),
+                }
+                assert!(!report_path.exists(), "run-private report was retired");
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "macos", feature = "rust-coverage"))]
+    async fn wait_for_macos_coverage_process_tick() {
+        // The fixture is an independently running OS process. Advancing the virtual
+        // clock here can consume the IPC deadline before the native child is scheduled.
+        let result = util::command::new_command("/bin/sleep")
+            .arg("0.01")
+            .output()
+            .await
+            .expect("native readiness poll");
+        assert!(result.status.success());
+    }
+
+    #[cfg(all(target_os = "macos", feature = "rust-coverage"))]
+    #[gpui::test]
+    async fn macos_coverage_terminal_cancellation_reaps_workload(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.executor().allow_parking();
+        for no_pty in [false, true] {
+            for close_terminal in [false, true] {
+                let directory = tempfile::tempdir_in("/private/tmp").expect("private workload cwd");
+                let (terminal, observation, report_path) = start_macos_coverage_terminal(
+                    cx,
+                    no_pty,
+                    directory.path().to_path_buf(),
+                    r#"/bin/sleep 60 & printf '%s %s' "$$" "$!" > workload-pids; wait"#,
+                )
+                .await;
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                let pids = loop {
+                    if let Ok(pids) =
+                        std::fs::read_to_string(directory.path().join("workload-pids"))
+                    {
+                        let pids: Vec<i32> = pids
+                            .split_whitespace()
+                            .filter_map(|value| value.parse().ok())
+                            .collect();
+                        if pids.len() == 2 {
+                            break pids;
+                        }
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "Coverage Task workload did not start"
+                    );
+                    wait_for_macos_coverage_process_tick().await;
+                };
+                if close_terminal {
+                    cx.update(move |_| drop(terminal));
+                } else {
+                    terminal.update(cx, |terminal, _| terminal.kill_active_task());
+                }
+                assert!(matches!(observation.finish().await, Err(error)
+                    if error.to_string() == "Coverage Task was cancelled"));
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                for pid in pids {
+                    assert!(pid > 1);
+                    while unsafe { libc::kill(pid, 0) } == 0 {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "Coverage Task workload was not reaped"
+                        );
+                        wait_for_macos_coverage_process_tick().await;
+                    }
+                    assert_eq!(
+                        std::io::Error::last_os_error().raw_os_error(),
+                        Some(libc::ESRCH)
+                    );
+                }
+                assert!(!report_path.exists(), "cancelled task published no report");
+            }
+        }
     }
 
     #[cfg(target_os = "macos")]

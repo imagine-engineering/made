@@ -8,6 +8,7 @@ use std::{
 // This proves original-process identity only. Host Task admission, nonce, image
 // authorization and the original Task completion must still be checked by their owners.
 pub struct OriginalTaskActor {
+    #[cfg(target_os = "linux")]
     process_id: u32,
     expected_image: File,
     image_identity: ImageIdentity,
@@ -17,6 +18,20 @@ pub struct OriginalTaskActor {
 
 pub struct AuthenticatedTaskActor {
     actor: OriginalTaskActor,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) struct ExpectedTaskExec {
+    actor: OriginalTaskActor,
+    image: File,
+    identity: ImageIdentity,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) struct TaskRuntimeSnapshot {
+    pub arguments: Vec<u8>,
+    pub environment: Vec<u8>,
+    pub directory: Metadata,
 }
 
 impl OriginalTaskActor {
@@ -32,6 +47,15 @@ impl OriginalTaskActor {
         }
         actor.revalidate()?;
         Ok(actor)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn from_owned_unreaped_child(
+        child: &Child,
+        expected_image: &File,
+    ) -> io::Result<Self> {
+        // The spawn owner must keep the process group ID reserved through cleanup.
+        Self::pin_unwaited_child(child.id(), expected_image)
     }
 
     /// Call before creating a status future or reader that can wait this child.
@@ -51,6 +75,58 @@ impl OriginalTaskActor {
         Ok(actor)
     }
 
+    /// Pin the owned child before handing it to a waiter. Image admission completes
+    /// when the listener checks the connected peer.
+    #[cfg(target_os = "macos")]
+    pub fn from_macos_std_child(child: &mut Child, image: &MacOsTaskImage) -> io::Result<Self> {
+        if child.try_wait()?.is_some() {
+            return Err(exited_actor());
+        }
+        let actor = Self::pin_macos_child(child.id(), image)?;
+        if child.try_wait()?.is_some() {
+            return Err(exited_actor());
+        }
+        actor.lifetime.ensure_running()?;
+        Ok(actor)
+    }
+
+    /// Pin the owned child before creating any status future for it.
+    #[cfg(target_os = "macos")]
+    pub fn from_macos_smol_child(
+        child: &mut smol::process::Child,
+        image: &MacOsTaskImage,
+    ) -> io::Result<Self> {
+        if child.try_status()?.is_some() {
+            return Err(exited_actor());
+        }
+        let actor = Self::pin_macos_child(child.id(), image)?;
+        if child.try_status()?.is_some() {
+            return Err(exited_actor());
+        }
+        actor.lifetime.ensure_running()?;
+        Ok(actor)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn pin_macos_child(process_id: u32, image: &MacOsTaskImage) -> io::Result<Self> {
+        let (expected_image, image_identity, lifetime) = image.pin_child(process_id)?;
+        Ok(Self {
+            expected_image,
+            image_identity,
+            lifetime,
+            retired: false,
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn pin_unwaited_child(_process_id: u32, _expected_image: &File) -> io::Result<Self> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "macOS original Task image binding requires the existing kernel-image policy",
+        ))
+    }
+
+    #[cfg(target_os = "linux")]
     fn pin_unwaited_child(process_id: u32, expected_image: &File) -> io::Result<Self> {
         let image_identity = ImageIdentity::read(expected_image)?;
         let lifetime = ProcessLifetime::pin(process_id)?;
@@ -65,10 +141,21 @@ impl OriginalTaskActor {
         Ok(actor)
     }
 
+    /// The Task listener must separately check its one-use invocation token and owner.
     pub fn authenticate_peer<S: AsRawFd>(
         mut self,
         connection: &S,
     ) -> io::Result<AuthenticatedTaskActor> {
+        #[cfg(target_os = "linux")]
+        self.check_peer(connection)?;
+        #[cfg(target_os = "macos")]
+        self.lifetime.authenticate_peer(connection.as_raw_fd())?;
+        self.revalidate()?;
+        Ok(AuthenticatedTaskActor { actor: self })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_peer(&self, connection: &impl AsRawFd) -> io::Result<()> {
         let peer = peer_identity(connection.as_raw_fd())?;
         if peer.process_id != self.process_id || peer.user_id != current_user_id() {
             return Err(io::Error::new(
@@ -76,8 +163,24 @@ impl OriginalTaskActor {
                 "Task connection does not belong to its original actor",
             ));
         }
-        self.revalidate()?;
-        Ok(AuthenticatedTaskActor { actor: self })
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn expect_exec(self, image: File) -> io::Result<ExpectedTaskExec> {
+        self.lifetime.ensure_running()?;
+        let identity = ImageIdentity::read(&image)?;
+        if self.image_identity == identity {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "A Task exec transition requires a distinct runner image",
+            ));
+        }
+        Ok(ExpectedTaskExec {
+            actor: self,
+            image,
+            identity,
+        })
     }
 
     fn revalidate(&mut self) -> io::Result<()> {
@@ -89,14 +192,21 @@ impl OriginalTaskActor {
         }
         let result = (|| {
             self.lifetime.ensure_running()?;
-            if ImageIdentity::read(&self.expected_image)? != self.image_identity
-                || ImageIdentity::read(&self.lifetime.executable()?)? != self.image_identity
-            {
+            if ImageIdentity::read(&self.expected_image)? != self.image_identity {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "Original Task actor image changed",
                 ));
             }
+            #[cfg(target_os = "linux")]
+            if ImageIdentity::read(&self.lifetime.executable()?)? != self.image_identity {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Original Task actor image changed",
+                ));
+            }
+            #[cfg(target_os = "macos")]
+            self.lifetime.revalidate_image()?;
             self.lifetime.ensure_running()
         })();
         // An actor can exec back to an old image. Exclusive ownership and the
@@ -108,13 +218,47 @@ impl OriginalTaskActor {
     }
 }
 
+#[cfg(target_os = "linux")]
+impl ExpectedTaskExec {
+    pub(crate) fn authenticate(
+        self,
+        connection: &impl AsRawFd,
+    ) -> io::Result<AuthenticatedTaskActor> {
+        let Self {
+            mut actor,
+            image,
+            identity,
+        } = self;
+        actor.check_peer(connection)?;
+        actor.lifetime.ensure_running()?;
+        if ImageIdentity::read(&actor.expected_image)? != actor.image_identity {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Original Cargo image changed during the Task",
+            ));
+        }
+        actor.expected_image = image;
+        actor.image_identity = identity;
+        actor.revalidate()?;
+        Ok(AuthenticatedTaskActor { actor })
+    }
+}
+
 impl AuthenticatedTaskActor {
     pub fn revalidate(&mut self) -> io::Result<()> {
         self.actor.revalidate()
     }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn runtime_snapshot(&mut self) -> io::Result<TaskRuntimeSnapshot> {
+        self.revalidate()?;
+        let snapshot = self.actor.lifetime.runtime_snapshot()?;
+        self.revalidate()?;
+        Ok(snapshot)
+    }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct ImageIdentity {
     device: u64,
     inode: u64,
@@ -152,6 +296,7 @@ impl ImageIdentity {
     }
 }
 
+#[cfg(target_os = "linux")]
 struct PeerIdentity {
     process_id: u32,
     user_id: u32,
@@ -160,6 +305,58 @@ struct PeerIdentity {
 fn current_user_id() -> u32 {
     // geteuid has no failure result and does not change process credentials.
     unsafe { libc::geteuid() }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn require_task_parent(connection: &impl AsRawFd) -> io::Result<u32> {
+    let peer = peer_identity(connection.as_raw_fd())?;
+    let parent = unsafe { libc::getppid() } as u32;
+    if parent == 0 || peer.process_id != parent || peer.user_id != current_user_id() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Task connection does not belong to its launch owner",
+        ));
+    }
+    Ok(parent)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) struct CoverageTaskParent {
+    process_id: u32,
+    image: ImageIdentity,
+    lifetime: ProcessLifetime,
+}
+
+#[cfg(target_os = "linux")]
+impl CoverageTaskParent {
+    pub(crate) fn authenticate(connection: &impl AsRawFd) -> io::Result<Self> {
+        let parent = require_task_parent(connection)?;
+        let parent = Self {
+            process_id: parent,
+            image: ImageIdentity::read(&File::open("/proc/self/exe")?)?,
+            lifetime: ProcessLifetime::pin(parent)?,
+        };
+        parent.revalidate()?;
+        Ok(parent)
+    }
+
+    fn current_process_parent() -> u32 {
+        // Linux supplies the parent in this process's PID namespace.
+        unsafe { libc::getppid() as u32 }
+    }
+
+    pub(crate) fn revalidate(&self) -> io::Result<()> {
+        self.lifetime.ensure_running()?;
+        if Self::current_process_parent() != self.process_id
+            || ImageIdentity::read(&self.lifetime.executable()?)? != self.image
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Coverage Task launch owner image did not match the helper",
+            ));
+        }
+        self.lifetime.ensure_running()
+    }
 }
 
 fn exited_actor() -> io::Error {
@@ -173,11 +370,17 @@ fn exited_actor() -> io::Error {
 use linux::{ProcessLifetime, peer_identity};
 
 #[cfg(target_os = "macos")]
-use macos::{ProcessLifetime, peer_identity};
+use macos::ProcessLifetime;
+
+#[cfg(target_os = "macos")]
+pub use macos::{MacOsTaskCodeDirectory, MacOsTaskImage};
+
+#[cfg(target_os = "macos")]
+pub(crate) use macos::MacOsCoverageTaskParent;
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::{PeerIdentity, exited_actor};
+    use super::{PeerIdentity, TaskRuntimeSnapshot, exited_actor};
     use std::{
         ffi::CStr,
         fs::{File, OpenOptions},
@@ -265,6 +468,17 @@ mod linux {
             )?;
             open_proc_file(&self.directory, c"exe")
         }
+
+        pub(super) fn runtime_snapshot(&self) -> io::Result<TaskRuntimeSnapshot> {
+            let arguments = read_bounded_proc_file(&self.directory, c"cmdline", 40 * 1024)?;
+            let environment = read_bounded_proc_file(&self.directory, c"environ", 66 * 1024)?;
+            let directory = open_proc_file(&self.directory, c"cwd")?.metadata()?;
+            Ok(TaskRuntimeSnapshot {
+                arguments,
+                environment,
+                directory,
+            })
+        }
     }
 
     #[cfg(test)]
@@ -349,6 +563,20 @@ mod linux {
         Ok(unsafe { File::from_raw_fd(descriptor) })
     }
 
+    fn read_bounded_proc_file(directory: &File, name: &CStr, limit: usize) -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        open_proc_file(directory, name)?
+            .take((limit + 1) as u64)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Original Task actor runtime exceeds its limit",
+            ));
+        }
+        Ok(bytes)
+    }
+
     fn read_start_time(directory: &File) -> io::Result<u64> {
         let mut bytes = Vec::new();
         open_proc_file(directory, c"stat")?
@@ -414,37 +642,343 @@ mod linux {
 
 #[cfg(target_os = "macos")]
 mod macos {
-    use super::PeerIdentity;
-    use std::{fs::File, io, os::fd::RawFd};
+    use super::{ImageIdentity, current_user_id, exited_actor};
+    use std::{
+        fs::File,
+        io, mem,
+        os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+        sync::Arc,
+    };
 
-    pub(super) struct ProcessLifetime;
+    const MAX_CODE_DIRECTORIES: usize = 16;
+    const CS_OPS_STATUS: u32 = 0;
+    const CS_OPS_CDHASH: u32 = 5;
+    const CS_OPS_PIDOFFSET: u32 = 6;
+    const CS_VALID: u32 = 1;
 
-    fn unsupported_image_binding() -> io::Error {
-        io::Error::new(
-            io::ErrorKind::Unsupported,
-            "macOS original Task image binding requires the existing kernel-image policy",
-        )
+    #[derive(Eq, PartialEq)]
+    pub struct MacOsTaskCodeDirectory {
+        pub slice_offset: u64,
+        pub cdhash: [u8; 20],
+    }
+
+    pub struct MacOsTaskImage {
+        file: File,
+        identity: ImageIdentity,
+        code_directories: Arc<[MacOsTaskCodeDirectory]>,
+    }
+
+    impl MacOsTaskImage {
+        /// Seal the retained file only if its validated slice is the host's running main image.
+        pub fn from_running_host(
+            file: File,
+            validate: impl FnOnce(&File, u64) -> io::Result<[u8; 20]>,
+        ) -> io::Result<Self> {
+            let expected = MainImageQuery::CurrentProcess.read()?;
+            let image = Self::from_retained_file(file, |retained| {
+                if validate(retained, expected.slice_offset)? != expected.cdhash {
+                    return Err(image_changed());
+                }
+                Ok(vec![expected])
+            })?;
+            image.revalidate_running_host()?;
+            Ok(image)
+        }
+
+        pub fn revalidate_running_host(&self) -> io::Result<()> {
+            if ImageIdentity::read(&self.file)? != self.identity
+                || !self
+                    .code_directories
+                    .contains(&MainImageQuery::CurrentProcess.read()?)
+            {
+                return Err(image_changed());
+            }
+            Ok(())
+        }
+
+        /// `validate` must apply the host's signing policy and derive the admitted
+        /// CodeDirectory hashes and slice offsets from this retained main executable.
+        pub fn from_retained_file(
+            file: File,
+            validate: impl FnOnce(&File) -> io::Result<Vec<MacOsTaskCodeDirectory>>,
+        ) -> io::Result<Self> {
+            let identity = ImageIdentity::read(&file)?;
+            let code_directories = validate(&file)?;
+            if code_directories.is_empty()
+                || code_directories.len() > MAX_CODE_DIRECTORIES
+                || code_directories
+                    .iter()
+                    .any(|entry| entry.slice_offset >= identity.size)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Invalid admitted Task image CodeDirectories",
+                ));
+            }
+            if ImageIdentity::read(&file)? != identity {
+                return Err(image_changed());
+            }
+            Ok(Self {
+                file,
+                identity,
+                code_directories: code_directories.into(),
+            })
+        }
+
+        pub(super) fn pin_child(
+            &self,
+            process_id: u32,
+        ) -> io::Result<(File, ImageIdentity, ProcessLifetime)> {
+            if ImageIdentity::read(&self.file)? != self.identity {
+                return Err(image_changed());
+            }
+            Ok((
+                self.file.try_clone()?,
+                self.identity.clone(),
+                ProcessLifetime::pin(process_id, self.code_directories.clone())?,
+            ))
+        }
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct AuditToken([u32; 8]);
+
+    #[link(name = "bsm")]
+    unsafe extern "C" {
+        fn audit_token_to_pid(token: AuditToken) -> libc::pid_t;
+        fn audit_token_to_euid(token: AuditToken) -> libc::uid_t;
+    }
+
+    unsafe extern "C" {
+        fn csops(
+            process_id: libc::pid_t,
+            operation: libc::c_uint,
+            output: *mut libc::c_void,
+            size: libc::size_t,
+        ) -> libc::c_int;
+        fn csops_audittoken(
+            process_id: libc::pid_t,
+            operation: libc::c_uint,
+            output: *mut libc::c_void,
+            size: libc::size_t,
+            token: *const AuditToken,
+        ) -> libc::c_int;
+    }
+
+    pub(super) struct ProcessLifetime {
+        process_id: libc::pid_t,
+        queue: OwnedFd,
+        code_directories: Arc<[MacOsTaskCodeDirectory]>,
+        audit_token: Option<AuditToken>,
     }
 
     impl ProcessLifetime {
-        pub(super) fn pin(_process_id: u32) -> io::Result<Self> {
-            // Reopening proc_pidpath can read a replacement file rather than the
-            // executable actually mapped by the original child. The existing
-            // Project image issuer must establish that authority before enabling this path.
-            Err(unsupported_image_binding())
+        fn pin(
+            process_id: u32,
+            code_directories: Arc<[MacOsTaskCodeDirectory]>,
+        ) -> io::Result<Self> {
+            let process_id = libc::pid_t::try_from(process_id).map_err(io::Error::other)?;
+            let descriptor = unsafe { libc::kqueue() };
+            if descriptor < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let queue = unsafe { OwnedFd::from_raw_fd(descriptor) };
+            if unsafe { libc::fcntl(queue.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let event = libc::kevent {
+                ident: process_id as libc::uintptr_t,
+                filter: libc::EVFILT_PROC,
+                flags: libc::EV_ADD | libc::EV_ONESHOT,
+                fflags: libc::NOTE_EXIT | libc::NOTE_EXEC,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            };
+            if unsafe {
+                libc::kevent(
+                    queue.as_raw_fd(),
+                    &event,
+                    1,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null(),
+                )
+            } < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self {
+                process_id,
+                queue,
+                code_directories,
+                audit_token: None,
+            })
         }
 
         pub(super) fn ensure_running(&self) -> io::Result<()> {
-            Err(unsupported_image_binding())
+            let mut event = mem::MaybeUninit::<libc::kevent>::uninit();
+            let timeout = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            let ready = unsafe {
+                libc::kevent(
+                    self.queue.as_raw_fd(),
+                    std::ptr::null(),
+                    0,
+                    event.as_mut_ptr(),
+                    1,
+                    &timeout,
+                )
+            };
+            if ready < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if ready == 0 {
+                return Ok(());
+            }
+            let event = unsafe { event.assume_init() };
+            if event.flags & libc::EV_ERROR != 0 {
+                return Err(io::Error::from_raw_os_error(event.data as i32));
+            }
+            if event.fflags & libc::NOTE_EXIT != 0 {
+                return Err(exited_actor());
+            }
+            // An exec can return to the same CodeDirectory before the next check.
+            Err(image_changed())
         }
 
-        pub(super) fn executable(&self) -> io::Result<File> {
-            Err(unsupported_image_binding())
+        pub(super) fn authenticate_peer(&mut self, connection: RawFd) -> io::Result<()> {
+            self.ensure_running()?;
+            let token = peer_token(connection, self.process_id)?;
+            self.audit_token = Some(token);
+            Ok(())
+        }
+
+        pub(super) fn revalidate_image(&self) -> io::Result<()> {
+            let token = self.audit_token.as_ref().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "Task peer is not authenticated",
+                )
+            })?;
+            if !self
+                .code_directories
+                .contains(&MainImageQuery::Peer(self.process_id, token).read()?)
+            {
+                return Err(image_changed());
+            }
+            Ok(())
         }
     }
 
-    pub(super) fn peer_identity(_connection: RawFd) -> io::Result<PeerIdentity> {
-        Err(unsupported_image_binding())
+    fn peer_token(connection: RawFd, process_id: libc::pid_t) -> io::Result<AuditToken> {
+        let mut user = 0;
+        let mut group = 0;
+        if unsafe { libc::getpeereid(connection, &mut user, &mut group) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut token = AuditToken([0; 8]);
+        let mut size = mem::size_of::<AuditToken>() as libc::socklen_t;
+        if unsafe {
+            libc::getsockopt(
+                connection,
+                libc::SOL_LOCAL,
+                libc::LOCAL_PEERTOKEN,
+                (&mut token as *mut AuditToken).cast(),
+                &mut size,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if size as usize != mem::size_of::<AuditToken>()
+            || user != current_user_id()
+            || unsafe { audit_token_to_euid(token) } != user
+            || unsafe { audit_token_to_pid(token) } != process_id
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Task connection does not belong to its original actor",
+            ));
+        }
+        Ok(token)
+    }
+
+    pub(crate) struct MacOsCoverageTaskParent {
+        process_id: libc::pid_t,
+        token: AuditToken,
+        image: MacOsTaskCodeDirectory,
+    }
+
+    impl MacOsCoverageTaskParent {
+        pub(crate) fn authenticate(connection: RawFd) -> io::Result<Self> {
+            let process_id = unsafe { libc::getppid() };
+            if process_id <= 1 {
+                return Err(exited_actor());
+            }
+            let parent = Self {
+                process_id,
+                token: peer_token(connection, process_id)?,
+                image: MainImageQuery::CurrentProcess.read()?,
+            };
+            parent.revalidate()?;
+            Ok(parent)
+        }
+
+        pub(crate) fn revalidate(&self) -> io::Result<()> {
+            if unsafe { libc::getppid() } != self.process_id
+                || MainImageQuery::Peer(self.process_id, &self.token).read()? != self.image
+            {
+                return Err(image_changed());
+            }
+            Ok(())
+        }
+    }
+
+    enum MainImageQuery<'a> {
+        CurrentProcess,
+        Peer(libc::pid_t, &'a AuditToken),
+    }
+
+    impl MainImageQuery<'_> {
+        fn read(&self) -> io::Result<MacOsTaskCodeDirectory> {
+            let flags = u32::from_ne_bytes(self.signing_value(CS_OPS_STATUS)?);
+            if flags & CS_VALID == 0 {
+                return Err(image_changed());
+            }
+            let offset = i64::from_ne_bytes(self.signing_value(CS_OPS_PIDOFFSET)?);
+            Ok(MacOsTaskCodeDirectory {
+                slice_offset: u64::try_from(offset).map_err(io::Error::other)?,
+                cdhash: self.signing_value(CS_OPS_CDHASH)?,
+            })
+        }
+
+        fn signing_value<const SIZE: usize>(&self, operation: u32) -> io::Result<[u8; SIZE]> {
+            let mut value = [0; SIZE];
+            let output = value.as_mut_ptr().cast();
+            let result = unsafe {
+                match self {
+                    Self::CurrentProcess => csops(0, operation, output, value.len()),
+                    // The kernel checks both the PID and process epoch for a peer.
+                    Self::Peer(process_id, token) => {
+                        csops_audittoken(*process_id, operation, output, value.len(), *token)
+                    }
+                }
+            };
+            if result != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(value)
+        }
+    }
+
+    fn image_changed() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Original Task actor image changed",
+        )
     }
 }
 

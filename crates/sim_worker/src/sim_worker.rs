@@ -901,11 +901,8 @@ async fn run_initialized_worker_process(
                         }
                         match &envelope.message {
                             sim_types::WorkerMessage::Execute { plan } => {
-                                let worker_plan: NativeImageWorkerPlan =
-                                    serde_json::from_slice(plan).map_err(|error| {
-                                        anyhow::anyhow!("invalid native image worker plan: {error}")
-                                    })?;
-                                worker_plan.validate()?;
+                                let worker_plan =
+                                    NativeImageWorkerPlan::decode_from_worker_request(plan)?;
                                 validate_worker_plan_has_no_serialized_handles(&worker_plan)?;
                                 if let Some(provider_registry) = &worker_plan.provider_registry
                                     && !provider_registry_pin_is_available(
@@ -1768,12 +1765,15 @@ fn prepare_native_image_memory(
         })?;
     let node_count = u64::try_from(worker_plan.plan.nodes.len())
         .map_err(|_| anyhow::anyhow!("native image node accounting overflowed"))?;
-    let memory_request = native_image_memory_request_with_codec(
+    let mut memory_request = native_image_memory_request_with_codec(
         input_asset_bytes,
         node_count,
         worker_plan.metadata_enabled,
         codec_bytes,
     )?;
+    memory_request.workspace_bytes = memory_request
+        .workspace_bytes
+        .max(worker_plan.explicit_png_staging_bytes());
     let memory_snapshot = session.memory_snapshot()?;
     let backend = session
         .accepted_backend()

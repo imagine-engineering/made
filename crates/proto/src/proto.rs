@@ -258,18 +258,30 @@ messages!(
     (GetChannelMessagesResponse, Background),
     (GetCargoWorkspace, Background),
     (CargoWorkspaceResponse, Background),
+    (CargoWorkspaceInvalidated, Foreground),
     (GetRustTestDiscovery, Background),
     (CancelRustTestDiscovery, Foreground),
     (RustTestDiscoveryResponse, Background),
     (GetJvmTestDiscovery, Background),
+    (ResolveJvmTestDebug, Background),
+    (JvmTestDebugPlanResponse, Background),
     (CancelJvmTestDiscovery, Foreground),
     (JvmTestDiscoveryResponse, Background),
     (GetJdtlsProjectSnapshot, Background),
+    (SynchronizeRemoteGradleMetadata, Foreground),
+    (ReimportRemoteGradleProjects, Foreground),
+    (ReimportRemoteMavenProjects, Foreground),
+    (CancelRemoteJvmBuildReimport, Foreground),
+    (CancelRemoteJvmBuildReimportResponse, Foreground),
+    (CheckKotlinLspRelease, Background),
+    (KotlinLspReleaseResponse, Background),
     (JdtlsProjectSnapshotResponse, Background),
     (GetKotlinWorkspaceSnapshot, Background),
     (KotlinWorkspaceSnapshotResponse, Background),
     (SetJvmProjectConsumers, Foreground),
     (JvmProjectConsumersResponse, Foreground),
+    (ResolveJvmBuildOperation, Foreground),
+    (JvmBuildOperationResponse, Foreground),
     (ResolveJvmTestAction, Foreground),
     (JvmTestActionPlanResponse, Foreground),
     (UpdateJvmTestRun, Foreground),
@@ -283,6 +295,15 @@ messages!(
     (GetSourceCoverage, Background),
     (SourceCoverageResponse, Background),
     (InterpretRustCoverageArtifact, Background),
+    (RunRustCoverageTask, Background),
+    (CancelRustCoverageTask, Foreground),
+    (RustCoverageTaskResponse, Background),
+    (GetRustCoverageTaskSession, Background),
+    (GetLinuxCargoProfileSupport, Background),
+    (PrepareLinuxCargoProfile, Background),
+    (FinishLinuxCargoProfileReview, Background),
+    (CancelLinuxCargoProfile, Foreground),
+    (LinuxCargoProfileResponse, Background),
     (ImportProfileResults, Background),
     (PrepareProfileTaskBinding, Background),
     (GetProfileTaskBinding, Background),
@@ -651,9 +672,19 @@ request_messages!(
     (GetRustTestDiscovery, RustTestDiscoveryResponse),
     (CancelRustTestDiscovery, Ack),
     (GetJvmTestDiscovery, JvmTestDiscoveryResponse),
+    (ResolveJvmTestDebug, JvmTestDebugPlanResponse),
     (GetJdtlsProjectSnapshot, JdtlsProjectSnapshotResponse),
+    (SynchronizeRemoteGradleMetadata, Ack),
+    (ReimportRemoteGradleProjects, Ack),
+    (ReimportRemoteMavenProjects, Ack),
+    (
+        CancelRemoteJvmBuildReimport,
+        CancelRemoteJvmBuildReimportResponse
+    ),
+    (CheckKotlinLspRelease, KotlinLspReleaseResponse),
     (GetKotlinWorkspaceSnapshot, KotlinWorkspaceSnapshotResponse),
     (SetJvmProjectConsumers, JvmProjectConsumersResponse),
+    (ResolveJvmBuildOperation, JvmBuildOperationResponse),
     (CancelJvmTestDiscovery, Ack),
     (ResolveJvmTestAction, JvmTestActionPlanResponse),
     (UpdateJvmTestRun, Ack),
@@ -666,6 +697,13 @@ request_messages!(
     (GetStructuredExecutionEvents, StructuredExecutionEventChunk),
     (GetSourceCoverage, SourceCoverageResponse),
     (InterpretRustCoverageArtifact, SourceCoverageResponse),
+    (RunRustCoverageTask, RustCoverageTaskResponse),
+    (CancelRustCoverageTask, RustCoverageTaskResponse),
+    (GetRustCoverageTaskSession, RustCoverageTaskResponse),
+    (GetLinuxCargoProfileSupport, LinuxCargoProfileResponse),
+    (PrepareLinuxCargoProfile, LinuxCargoProfileResponse),
+    (FinishLinuxCargoProfileReview, LinuxCargoProfileResponse),
+    (CancelLinuxCargoProfile, LinuxCargoProfileResponse),
     (ImportProfileResults, ProfileResultPage),
     (PrepareProfileTaskBinding, ProfileTaskBindingResponse),
     (GetProfileTaskBinding, ProfileTaskBindingResponse),
@@ -960,12 +998,20 @@ entity_messages!(
     FormatBuffers,
     GetCodeActions,
     GetCargoWorkspace,
+    CargoWorkspaceInvalidated,
     GetRustTestDiscovery,
     CancelRustTestDiscovery,
     GetJvmTestDiscovery,
+    ResolveJvmTestDebug,
     GetJdtlsProjectSnapshot,
+    SynchronizeRemoteGradleMetadata,
+    ReimportRemoteGradleProjects,
+    ReimportRemoteMavenProjects,
+    CancelRemoteJvmBuildReimport,
+    CheckKotlinLspRelease,
     GetKotlinWorkspaceSnapshot,
     SetJvmProjectConsumers,
+    ResolveJvmBuildOperation,
     CancelJvmTestDiscovery,
     ResolveJvmTestAction,
     UpdateJvmTestRun,
@@ -975,6 +1021,13 @@ entity_messages!(
     GetStructuredExecutionEvents,
     GetSourceCoverage,
     InterpretRustCoverageArtifact,
+    RunRustCoverageTask,
+    CancelRustCoverageTask,
+    GetRustCoverageTaskSession,
+    GetLinuxCargoProfileSupport,
+    PrepareLinuxCargoProfile,
+    FinishLinuxCargoProfileReview,
+    CancelLinuxCargoProfile,
     ImportProfileResults,
     PrepareProfileTaskBinding,
     GetProfileTaskBinding,
@@ -1277,6 +1330,7 @@ pub fn split_worktree_update(mut message: UpdateWorktree) -> impl Iterator<Item 
             removed_entries,
             scan_id: message.scan_id,
             is_last_update: done && message.is_last_update,
+            path_privacy_changed: done && message.path_privacy_changed,
             updated_repositories,
             removed_repositories,
         })
@@ -1363,6 +1417,29 @@ impl LspQuery {
 mod tests {
 
     use super::*;
+
+    #[test]
+    fn worktree_privacy_change_is_sent_after_the_entry_chunks() {
+        let update = UpdateWorktree {
+            path_privacy_changed: true,
+            is_last_update: true,
+            updated_entries: (0..=MAX_WORKTREE_UPDATE_MAX_CHUNK_SIZE)
+                .map(|index| Entry {
+                    id: index as u64,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let chunks = split_worktree_update(update).collect::<Vec<_>>();
+        let [first, last] = chunks.as_slice() else {
+            panic!("expected two worktree chunks");
+        };
+        assert!(!first.path_privacy_changed);
+        assert!(!first.is_last_update);
+        assert!(last.path_privacy_changed);
+        assert!(last.is_last_update);
+    }
 
     fn collaboration_policy_request() -> GetCollaborationFilePolicy {
         GetCollaborationFilePolicy {
@@ -1827,6 +1904,7 @@ mod tests {
         );
 
         let response = JvmProjectConsumersResponse {
+            supports_reimport_cancellation: false,
             protocol_version: 1,
             generation: 19,
             accepted_roots: roots,
@@ -1873,6 +1951,7 @@ mod tests {
         check::<KotlinWorkspaceSnapshotResponse>(&[0xfa, 0x20, 0]);
         check::<GetCargoWorkspace>(&[0xf2, 0x1d, 0]);
         check::<CargoWorkspaceResponse>(&[0xfa, 0x1d, 0]);
+        check::<CargoWorkspaceInvalidated>(&[0x8a, 0x22, 0]);
     }
 
     #[test]
@@ -2131,6 +2210,72 @@ mod tests {
             .expect("source coverage response should decode");
         assert_eq!(decoded, response);
         assert!(!String::from_utf8_lossy(&bytes).contains("/Users/"));
+    }
+
+    #[test]
+    fn rust_coverage_task_uses_project_relative_selectors_and_stable_envelope_numbers() {
+        let authorization = Some(RustCoverageTaskAuthorization {
+            project_id: 7,
+            participant_id: 4,
+            generation: 6,
+        });
+        let run = RunRustCoverageTask {
+            project_id: 7,
+            operation_id: 2,
+            workspace_root: Some(ProjectPath {
+                worktree_id: 4,
+                path: "workspace".into(),
+            }),
+            package_manifest: Some(ProjectPath {
+                worktree_id: 4,
+                path: "workspace/bin/Cargo.toml".into(),
+            }),
+            target_kind: RustCoverageTargetKind::Binary as i32,
+            target_name: "worker".into(),
+            session_token: vec![3; 16],
+            authorization: authorization.clone(),
+            preset_id: Some("host-coverage".into()),
+        };
+        assert_eq!(run.remote_entity_id(), 7);
+        let cancel = CancelRustCoverageTask {
+            project_id: 7,
+            operation_id: run.operation_id,
+            session_token: run.session_token.clone(),
+            authorization: authorization.clone(),
+        };
+        assert_eq!(cancel.remote_entity_id(), 7);
+        let session = GetRustCoverageTaskSession {
+            project_id: 7,
+            authorization: authorization.clone(),
+        };
+        assert_eq!(session.remote_entity_id(), 7);
+        let response = RustCoverageTaskResponse {
+            operation_id: 0,
+            outcome: Some(rust_coverage_task_response::Outcome::SessionToken(vec![
+                3;
+                16
+            ])),
+            native_receiver: 1,
+            authorization,
+            supports_named_presets: true,
+        };
+        assert!(!RustCoverageTaskResponse::default().supports_named_presets);
+        for (tag, message) in [
+            (546, run.into_envelope(0, None, None)),
+            (547, cancel.into_envelope(0, None, None)),
+            (548, response.into_envelope(0, None, None)),
+            (549, session.into_envelope(0, None, None)),
+        ] {
+            let mut header = Vec::new();
+            prost::encoding::encode_key(
+                tag,
+                prost::encoding::WireType::LengthDelimited,
+                &mut header,
+            );
+            let bytes = message.encode_to_vec();
+            assert!(bytes.windows(header.len()).any(|window| window == header));
+            assert_eq!(Envelope::decode(bytes.as_slice()).expect("decode"), message);
+        }
     }
 
     #[test]

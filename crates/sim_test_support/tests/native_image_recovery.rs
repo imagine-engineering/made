@@ -175,7 +175,7 @@ fn val_recovery_003() -> Result<(), Box<dyn Error>> {
     smol::block_on(supervisor.execute(
         plan.prompt_id,
         crash_attempt,
-        serde_json::to_vec(&worker_plan)?,
+        worker_plan.encode_for_worker()?,
     ))?;
     let active_snapshot = supervisor.snapshot();
     let private_started = smol::block_on(await_private_execution_started(
@@ -245,7 +245,7 @@ fn val_recovery_003() -> Result<(), Box<dyn Error>> {
     smol::block_on(recovered.execute(
         plan.prompt_id,
         retry_attempt,
-        serde_json::to_vec(&retry_worker_plan)?,
+        retry_worker_plan.encode_for_worker()?,
     ))?;
     let retry_result = smol::block_on(await_completed(
         &recovered,

@@ -19,6 +19,8 @@ mod folding_ranges;
 mod inlay_hints;
 #[cfg(feature = "jvm-tools")]
 mod jdtls_ext;
+#[cfg(feature = "jvm-tools")]
+pub(crate) use jdtls_ext::recover_pinned_companion_commands;
 pub mod json_language_server_ext;
 #[cfg(feature = "jvm-tools")]
 mod kotlin_lsp_ext;
@@ -42,6 +44,8 @@ use crate::jvm_project::{
 };
 #[cfg(feature = "jvm-tools")]
 use crate::project_settings::SettingsObserver;
+#[cfg(feature = "jvm-tools")]
+use crate::task_inventory::JvmBuildTool;
 use crate::{
     CodeAction, Completion, CompletionDisplayOptions, CompletionResponse, CompletionSource,
     CoreCompletion, Hover, InlayHint, InlayId, LocationLink, LspAction, LspPullDiagnostics,
@@ -362,6 +366,10 @@ pub struct LocalLspStore {
     #[cfg(feature = "jvm-tools")]
     host_jvm_session: Option<HostJvmSession>,
     #[cfg(feature = "jvm-tools")]
+    remote_build_reimports: HashMap<WorktreeId, HostJvmBuildReimport>,
+    #[cfg(feature = "jvm-tools")]
+    host_jvm_task_inventory: Option<WeakEntity<crate::Inventory>>,
+    #[cfg(feature = "jvm-tools")]
     manual_language_server_action: std::sync::Weak<()>,
     #[cfg(feature = "jvm-tools")]
     project_settings_observer: Option<WeakEntity<SettingsObserver>>,
@@ -420,6 +428,16 @@ struct HostJvmSession {
     pending_plan: Option<Arc<JvmConsumerPlan>>,
     pending_abort: Option<futures::future::AbortHandle>,
     accepted_generation: Option<u64>,
+    last_reimport_request_id: u64,
+    build_operation: Option<proto::JvmBuildOperationAuthorization>,
+}
+
+#[cfg(feature = "jvm-tools")]
+struct HostJvmBuildReimport {
+    stamp: JvmConsumerStamp,
+    request_id: u64,
+    abort: futures::future::AbortHandle,
+    import_token: Option<jvm_project::ProviderRefreshToken>,
 }
 
 #[cfg(feature = "jvm-tools")]
@@ -504,6 +522,7 @@ impl LocalLspStore {
                 abort.abort();
             }
             session.accepted_generation = None;
+            session.build_operation = None;
         }
         for consumer in self.registered_project_languages.values_mut() {
             consumer.remote_jvm = None;
@@ -809,6 +828,8 @@ impl LocalLspStore {
             }
         };
         let pending_workspace_folders = Arc::<Mutex<BTreeSet<Uri>>>::default();
+        #[cfg(feature = "jvm-tools")]
+        let kotlin_binary_path = Arc::new(Mutex::new(None));
 
         let pending_server = cx.spawn({
             let adapter = adapter.clone();
@@ -817,8 +838,14 @@ impl LocalLspStore {
             #[cfg(any(test, feature = "test-support"))]
             let lsp_store = self.weak.clone();
             let pending_workspace_folders = pending_workspace_folders.clone();
+            #[cfg(feature = "jvm-tools")]
+            let kotlin_binary_path = kotlin_binary_path.clone();
             async move |cx| {
                 let binary = binary.await?;
+                #[cfg(feature = "jvm-tools")]
+                if server_name == LanguageServerName::new_static("kotlin-lsp") {
+                    *kotlin_binary_path.lock() = Some(binary.path.clone());
+                }
                 #[cfg(any(test, feature = "test-support"))]
                 if let Some(server) = lsp_store
                     .update(&mut cx.clone(), |this, cx| {
@@ -851,6 +878,8 @@ impl LocalLspStore {
 
         let startup = {
             let server_name = adapter.name.0.clone();
+            #[cfg(feature = "jvm-tools")]
+            let provider_fs = delegate.fs.clone();
             let delegate = delegate as Arc<dyn LspAdapterDelegate>;
             let key = key.clone();
             let adapter = adapter.clone();
@@ -871,6 +900,8 @@ impl LocalLspStore {
                 .semantic_tokens
                 .use_tree_sitter();
             cx.spawn(async move |cx| {
+                #[cfg(feature = "jvm-tools")]
+                let mut pinned_companion = false;
                 let result = async {
                     let language_server = pending_server.await?;
 
@@ -907,7 +938,15 @@ impl LocalLspStore {
                     }
 
                     #[cfg(feature = "jvm-tools")]
-                    jvm_controls.apply_initialization(&mut initialization_options)?;
+                    {
+                        if server_name.as_ref() == "jdtls" {
+                            jdtls_ext::apply_build_import_settings_at_startup(
+                                &workspace_config,
+                                &mut initialization_options,
+                            );
+                        }
+                        jvm_controls.apply_initialization(&mut initialization_options)?;
+                    }
 
                     #[cfg(feature = "jvm-tools")]
                     if matches!(language_name.as_ref(), "Java" | "Kotlin") {
@@ -941,11 +980,30 @@ impl LocalLspStore {
                         adapter.adapter.prepare_initialize_params(params, cx)
                     })?;
 
+                    #[cfg(feature = "jvm-tools")]
+                    if server_name.as_ref() == "jdtls" && language_name.as_ref() == "Java" {
+                        let companion_fs = provider_fs.clone();
+                        let initialization_options =
+                            initialization_params.initialization_options.clone();
+                        pinned_companion = cx
+                            .background_executor()
+                            .spawn(async move {
+                                jdtls_ext::has_pinned_companion(
+                                    companion_fs.as_ref(),
+                                    initialization_options.as_ref(),
+                                )
+                                .await
+                            })
+                            .await;
+                    }
+
                     Self::setup_lsp_messages(
                         lsp_store.clone(),
                         &language_server,
                         delegate.clone(),
                         adapter.clone(),
+                        #[cfg(feature = "jvm-tools")]
+                        cx,
                     );
 
                     let did_change_configuration_params = lsp::DidChangeConfigurationParams {
@@ -993,6 +1051,8 @@ impl LocalLspStore {
                                     key,
                                     language_name,
                                     pending_workspace_folders,
+                                    #[cfg(feature = "jvm-tools")]
+                                    pinned_companion,
                                     cx,
                                 );
                             })
@@ -1008,6 +1068,28 @@ impl LocalLspStore {
                             &format!("{err:#}"),
                             &log,
                         );
+                        #[cfg(feature = "jvm-tools")]
+                        let status_error = if status_error.starts_with(KOTLIN_LSP_EXPIRED) {
+                            let binary_path = kotlin_binary_path.lock().take();
+                            let version = match binary_path {
+                                Some(path) => {
+                                    kotlin_lsp_ext::standalone_binary_version(
+                                        provider_fs.as_ref(),
+                                        &path,
+                                    )
+                                    .await
+                                }
+                                None => None,
+                            };
+                            match version {
+                                Some(version) => format!(
+                                    "{status_error}\nInstalled Kotlin LSP version: {version}"
+                                ),
+                                None => status_error,
+                            }
+                        } else {
+                            status_error
+                        };
                         delegate.update_status(
                             adapter.name(),
                             BinaryStatus::Failed {
@@ -1228,9 +1310,16 @@ impl LocalLspStore {
         language_server: &LanguageServer,
         delegate: Arc<dyn LspAdapterDelegate>,
         adapter: Arc<CachedLspAdapter>,
+        #[cfg(feature = "jvm-tools")] cx: &AsyncApp,
     ) {
         let name = language_server.name();
         let server_id = language_server.server_id();
+        #[cfg(feature = "jvm-tools")]
+        let fallback_memory_failed = (name
+            == LanguageServerName::new_static("kotlin-language-server"))
+        .then(|| {
+            kotlin_lsp_ext::register_fallback_memory_health(lsp_store.clone(), language_server, cx)
+        });
         #[cfg(feature = "jvm-tools")]
         let jdtls_pending_import_failure = Arc::new(atomic::AtomicU8::new(0));
         language_server
@@ -1658,9 +1747,10 @@ impl LocalLspStore {
                             .store(failure as u8, atomic::Ordering::Release);
                     }
                     #[cfg(feature = "jvm-tools")]
-                    let fallback_health = fallback_name
-                        .as_ref()
-                        .and_then(|_| kotlin_lsp_ext::fallback_log_health(&params.message));
+                    let fallback_health =
+                        fallback_memory_failed.as_ref().and_then(|memory_failed| {
+                            kotlin_lsp_ext::fallback_log_health(&params.message, memory_failed)
+                        });
                     if let Some(this) = this.upgrade() {
                         this.update(cx, |_, cx| {
                             cx.emit(LspStoreEvent::LanguageServerLog(
@@ -3484,6 +3574,8 @@ impl LocalLspStore {
         };
         let initial_snapshot = buffer.text_snapshot();
         let worktree_id = file.worktree_id(cx);
+        #[cfg(feature = "jvm-tools")]
+        let source_path = file.path().clone();
 
         let Some(language) = buffer.language().cloned() else {
             return;
@@ -3590,6 +3682,8 @@ impl LocalLspStore {
             let snapshot = LspBufferSnapshot {
                 version: 0,
                 snapshot: initial_snapshot.clone(),
+                #[cfg(feature = "jvm-tools")]
+                fallback_definition_refreshed: false,
             };
 
             let mut registered = false;
@@ -3614,6 +3708,26 @@ impl LocalLspStore {
                 .or_default()
                 .insert(server.server_id());
             if registered {
+                #[cfg(feature = "jvm-tools")]
+                if language_name.as_ref() == "Java"
+                    && server.name() == LanguageServerName::new_static("jdtls")
+                    && jvm_project::supports_loose_java_source_registration(&server)
+                {
+                    let source = ProjectPath {
+                        worktree_id,
+                        path: source_path.clone(),
+                    };
+                    let server = server.clone();
+                    let store = cx.weak_entity();
+                    cx.defer(move |cx| {
+                        let Some(store) = store.upgrade() else {
+                            return;
+                        };
+                        store.update(cx, |store, cx| {
+                            store.register_open_loose_java_source(source, server, None, cx)
+                        });
+                    });
+                }
                 cx.emit(LspStoreEvent::LanguageServerUpdate {
                     language_server_id: server.server_id(),
                     name: None,
@@ -4848,6 +4962,8 @@ struct RemoteJvmConsumerIntent {
     generation: u64,
     requested_roots: Option<Vec<ProjectPath>>,
     accepted_roots: Vec<ProjectPath>,
+    supports_reimport_cancellation: bool,
+    last_reimport_request_id: u64,
     withdrawal_needed: bool,
     request_task: Option<Task<()>>,
 }
@@ -4908,6 +5024,8 @@ pub struct LspStore {
     pub language_server_statuses: BTreeMap<LanguageServerId, LanguageServerStatus>,
     #[cfg(feature = "jvm-tools")]
     jdtls_projects: HashMap<WorktreeId, JdtlsProjectState>,
+    #[cfg(feature = "jvm-tools")]
+    jdtls_project_settings: HashMap<WorktreeId, Option<LspSettings>>,
     #[cfg(all(feature = "jvm-tools", feature = "test-support"))]
     jdtls_snapshot_reply_gate: Option<JdtlsSnapshotReplyGate>,
     #[cfg(all(feature = "jvm-tools", feature = "test-support"))]
@@ -4915,7 +5033,12 @@ pub struct LspStore {
     #[cfg(feature = "jvm-tools")]
     reviewed_jvm_dependencies: HashMap<(ProjectPath, String), ReviewedJvmDependencySnapshot>,
     #[cfg(feature = "jvm-tools")]
-    jdtls_refresh_tasks: HashMap<WorktreeId, Task<()>>,
+    jdtls_refresh_tasks: HashMap<WorktreeId, JdtlsProjectTask>,
+    #[cfg(feature = "jvm-tools")]
+    pending_jvm_reloads: HashMap<WorktreeId, PendingJvmReload>,
+    #[cfg(feature = "jvm-tools")]
+    pending_jvm_triggers:
+        HashMap<(WorktreeId, crate::task_store::JvmTaskTrigger), JvmTriggerActivation>,
     #[cfg(feature = "jvm-tools")]
     kotlin_workspace_projects: HashMap<WorktreeId, KotlinWorkspaceState>,
     #[cfg(feature = "jvm-tools")]
@@ -4975,6 +5098,27 @@ fn emit_jvm_provider_health(
     message: &str,
     cx: &mut AsyncApp,
 ) {
+    emit_jvm_provider_status(
+        lsp_store,
+        server_id,
+        name,
+        proto::StatusUpdate {
+            message: Some(message.to_string()),
+            status: Some(proto::status_update::Status::Health(health as i32)),
+            ..Default::default()
+        },
+        cx,
+    );
+}
+
+#[cfg(feature = "jvm-tools")]
+fn emit_jvm_provider_status(
+    lsp_store: &WeakEntity<LspStore>,
+    server_id: LanguageServerId,
+    name: &LanguageServerName,
+    status: proto::StatusUpdate,
+    cx: &mut AsyncApp,
+) {
     let result = lsp_store.update(cx, |store, cx| {
         let is_current_server = store.as_local().is_some_and(|local| {
             local
@@ -4988,10 +5132,7 @@ fn emit_jvm_provider_health(
         cx.emit(LspStoreEvent::LanguageServerUpdate {
             language_server_id: server_id,
             name: Some(name.clone()),
-            message: proto::update_language_server::Variant::StatusUpdate(proto::StatusUpdate {
-                message: Some(message.to_string()),
-                status: Some(proto::status_update::Status::Health(health as i32)),
-            }),
+            message: proto::update_language_server::Variant::StatusUpdate(status),
         });
     });
     if let Err(error) = result {
@@ -5007,6 +5148,7 @@ fn language_server_startup_status_error(
     #[cfg(feature = "jvm-tools")]
     if let Some(message) = jvm_download_capability_error(_name, error, stderr)
         .or_else(|| jdtls_startup_error(_name, error, stderr))
+        .or_else(|| kotlin_lsp_startup_error(_name, error, stderr))
     {
         return message.to_owned();
     }
@@ -5046,6 +5188,44 @@ fn jvm_download_capability_error(
         ),
         _ => None,
     }
+}
+
+const KOTLIN_LSP_EXPIRED: &str = "The Kotlin LSP build on the project host has expired.";
+
+pub fn kotlin_lsp_version(value: &str) -> Option<Version> {
+    let value = value.strip_prefix("ILS-").unwrap_or(value);
+    let value = value.strip_suffix("-EAP").unwrap_or(value);
+    if value.len() > 32
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.')
+    {
+        return None;
+    }
+    Version::parse(value).ok()
+}
+
+pub fn kotlin_lsp_expiry(message: &str) -> Option<Option<Version>> {
+    let details = message.strip_prefix(KOTLIN_LSP_EXPIRED)?;
+    Some(
+        details.lines().find_map(|line| {
+            kotlin_lsp_version(line.strip_prefix("Installed Kotlin LSP version: ")?)
+        }),
+    )
+}
+
+#[cfg(feature = "jvm-tools")]
+fn kotlin_lsp_startup_error(
+    name: &LanguageServerName,
+    error: &str,
+    stderr: &str,
+) -> Option<&'static str> {
+    const EXPIRED: &str = "This build of kotlin-server has expired.";
+    (name == &LanguageServerName::new_static("kotlin-lsp")
+        && (error.contains(EXPIRED) || stderr.contains(EXPIRED)))
+    .then_some(
+        "The Kotlin LSP build on the project host has expired. Kotlin support could not start because this EAP build is time-limited. Install a newer standalone server on the project host, update lsp.kotlin-lsp.binary.path if it points to the expired binary, and restart the language server. You can also explicitly select kotlin-language-server in Kotlin language settings.",
+    )
 }
 
 #[cfg(feature = "jvm-tools")]
@@ -5316,11 +5496,44 @@ fn merge_call_hierarchy_calls(responses: Vec<CallHierarchyCalls>) -> CallHierarc
 }
 
 impl LspStore {
+    pub fn supports_kotlin_lsp_release_check(&self) -> bool {
+        #[cfg(feature = "jvm-tools")]
+        return !self.isolated_recipe_test
+            && (self.as_local().is_some() || self.remote_kotlin_release_connection().is_some());
+        #[cfg(not(feature = "jvm-tools"))]
+        false
+    }
+
+    pub fn check_kotlin_lsp_release(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Result<Task<Result<Option<Version>>>> {
+        #[cfg(feature = "jvm-tools")]
+        return self.check_kotlin_lsp_release_on_host(cx);
+        #[cfg(not(feature = "jvm-tools"))]
+        {
+            let _ = cx;
+            anyhow::bail!("Kotlin LSP release checks are unavailable in this build")
+        }
+    }
+
     pub fn init(client: &AnyProtoClient) {
         #[cfg(feature = "jvm-tools")]
         client.add_entity_request_handler(Self::handle_set_jvm_project_consumers);
         #[cfg(feature = "jvm-tools")]
         client.add_entity_request_handler(Self::handle_get_jdtls_project_snapshot);
+        #[cfg(feature = "jvm-tools")]
+        client.add_entity_request_handler(Self::handle_synchronize_remote_gradle_metadata);
+        #[cfg(feature = "jvm-tools")]
+        client.add_entity_request_handler(Self::handle_reimport_remote_gradle_projects);
+        #[cfg(feature = "jvm-tools")]
+        client.add_entity_request_handler(Self::handle_reimport_remote_maven_projects);
+        #[cfg(feature = "jvm-tools")]
+        client.add_entity_request_handler(Self::handle_cancel_remote_jvm_build_reimport);
+        #[cfg(feature = "jvm-tools")]
+        client.add_entity_request_handler(Self::handle_check_kotlin_lsp_release);
+        #[cfg(feature = "jvm-tools")]
+        client.add_entity_request_handler(Self::handle_resolve_jvm_build_operation);
         #[cfg(feature = "jvm-tools")]
         client.add_entity_request_handler(Self::handle_get_kotlin_workspace_snapshot);
         client.add_entity_request_handler(Self::handle_lsp_query);
@@ -5399,17 +5612,21 @@ impl LspStore {
                         .any(|path| matches!(path, PathTrust::AbsPath(_)))
                     {
                         this.jdtls_projects.clear();
+                        this.jdtls_project_settings.clear();
                         this.reviewed_jvm_dependencies.clear();
                         this.jdtls_refresh_tasks.clear();
+                        this.pending_jvm_reloads.clear();
                         this.kotlin_workspace_projects.clear();
                         this.kotlin_workspace_refresh_tasks.clear();
                     } else {
                         for path in paths {
                             if let PathTrust::Worktree(worktree_id) = path {
                                 this.jdtls_projects.remove(worktree_id);
+                                this.jdtls_project_settings.remove(worktree_id);
                                 this.reviewed_jvm_dependencies
                                     .retain(|(root, _), _| root.worktree_id != *worktree_id);
                                 this.jdtls_refresh_tasks.remove(worktree_id);
+                                this.pending_jvm_reloads.remove(worktree_id);
                                 this.kotlin_workspace_projects.remove(worktree_id);
                                 this.kotlin_workspace_refresh_tasks.remove(worktree_id);
                             }
@@ -5644,6 +5861,10 @@ impl LspStore {
                 #[cfg(feature = "jvm-tools")]
                 host_jvm_session: None,
                 #[cfg(feature = "jvm-tools")]
+                remote_build_reimports: Default::default(),
+                #[cfg(feature = "jvm-tools")]
+                host_jvm_task_inventory: None,
+                #[cfg(feature = "jvm-tools")]
                 manual_language_server_action: std::sync::Weak::new(),
                 #[cfg(feature = "jvm-tools")]
                 project_settings_observer: None,
@@ -5664,6 +5885,8 @@ impl LspStore {
             language_server_statuses: Default::default(),
             #[cfg(feature = "jvm-tools")]
             jdtls_projects: Default::default(),
+            #[cfg(feature = "jvm-tools")]
+            jdtls_project_settings: Default::default(),
             #[cfg(all(feature = "jvm-tools", feature = "test-support"))]
             jdtls_snapshot_reply_gate: None,
             #[cfg(all(feature = "jvm-tools", feature = "test-support"))]
@@ -5672,6 +5895,10 @@ impl LspStore {
             reviewed_jvm_dependencies: Default::default(),
             #[cfg(feature = "jvm-tools")]
             jdtls_refresh_tasks: Default::default(),
+            #[cfg(feature = "jvm-tools")]
+            pending_jvm_reloads: Default::default(),
+            #[cfg(feature = "jvm-tools")]
+            pending_jvm_triggers: Default::default(),
             #[cfg(feature = "jvm-tools")]
             kotlin_workspace_projects: Default::default(),
             #[cfg(feature = "jvm-tools")]
@@ -5782,6 +6009,8 @@ impl LspStore {
             language_server_statuses: Default::default(),
             #[cfg(feature = "jvm-tools")]
             jdtls_projects: Default::default(),
+            #[cfg(feature = "jvm-tools")]
+            jdtls_project_settings: Default::default(),
             #[cfg(all(feature = "jvm-tools", feature = "test-support"))]
             jdtls_snapshot_reply_gate: None,
             #[cfg(all(feature = "jvm-tools", feature = "test-support"))]
@@ -5790,6 +6019,10 @@ impl LspStore {
             reviewed_jvm_dependencies: Default::default(),
             #[cfg(feature = "jvm-tools")]
             jdtls_refresh_tasks: Default::default(),
+            #[cfg(feature = "jvm-tools")]
+            pending_jvm_reloads: Default::default(),
+            #[cfg(feature = "jvm-tools")]
+            pending_jvm_triggers: Default::default(),
             #[cfg(feature = "jvm-tools")]
             kotlin_workspace_projects: Default::default(),
             #[cfg(feature = "jvm-tools")]
@@ -5877,6 +6110,7 @@ impl LspStore {
                         this.update_local_worktree_language_servers(&worktree, changes, cx);
                     }
                     worktree::Event::LocalSettingsInvalidated(_)
+                    | worktree::Event::PathPrivacyChanged
                     | worktree::Event::UpdatedGitRepositories(_)
                     | worktree::Event::DeletedEntry(_)
                     | worktree::Event::Deleted
@@ -5939,7 +6173,8 @@ impl LspStore {
                     if let Some(state) = self.jdtls_projects.get_mut(worktree_id) {
                         // JDTLS writes these descriptors during import, while its project data is already stale.
                         // Semantic build inputs still invalidate the operation; SDK phases recheck descriptor ownership.
-                        let metadata_during_import = state.import_operation().is_some()
+                        let import = state.import_operation();
+                        let metadata_during_import = import.is_some()
                             && changes
                                 .iter()
                                 .filter(|(path, _, _)| jvm_project::is_project_input(path.as_ref()))
@@ -5947,8 +6182,19 @@ impl LspStore {
                                     matches!(path.file_name(), Some(".project" | ".classpath"))
                                 });
                         if !metadata_during_import {
-                            if let Err(error) = state.mark_stale() {
+                            let failed_server = import
+                                .map(|import| import.server_id())
+                                .or_else(|| state.failed_import());
+                            let result = if let Some(server_id) = failed_server {
+                                state.mark_import_failed(server_id)
+                            } else {
+                                state.mark_stale()
+                            };
+                            if let Err(error) = result {
                                 log::warn!("Could not invalidate JDTLS project state: {error:#}");
+                            }
+                            if let Some(import) = import {
+                                self.clear_pending_jvm_startup(import.server_id(), None);
                             }
                             self.jdtls_refresh_tasks.remove(worktree_id);
                         }
@@ -5961,8 +6207,15 @@ impl LspStore {
                         self.kotlin_workspace_refresh_tasks.remove(worktree_id);
                         cx.notify();
                     }
+                    self.schedule_jvm_reload(*worktree_id, changes, cx);
                 }
             }
+            #[cfg(feature = "jvm-tools")]
+            WorktreeStoreEvent::WorktreePathPrivacyChanged(worktree_id) => {
+                self.refresh_remote_jvm_paths(*worktree_id, cx);
+            }
+            #[cfg(not(feature = "jvm-tools"))]
+            WorktreeStoreEvent::WorktreePathPrivacyChanged(_) => {}
             WorktreeStoreEvent::WorktreeReleased(..)
             | WorktreeStoreEvent::WorktreeOrderChanged
             | WorktreeStoreEvent::WorktreeUpdatedGitRepositories(..)
@@ -6776,6 +7029,32 @@ impl LspStore {
         request.check_capabilities(capabilities)
     }
 
+    #[cfg(feature = "jvm-tools")]
+    fn fallback_definition_snapshot(
+        &mut self,
+        buffer: &Buffer,
+        server_id: LanguageServerId,
+        version: &Global,
+        abs_path: &Path,
+        cx: &mut App,
+    ) -> Option<&mut LspBufferSnapshot> {
+        if &buffer.version() != version
+            || File::from_dyn(buffer.file())
+                .and_then(File::as_local)?
+                .abs_path(cx)
+                != abs_path
+        {
+            return None;
+        }
+        self.language_server_for_local_buffer(buffer, server_id, cx)?;
+        self.as_local_mut()?
+            .buffer_snapshots
+            .get_mut(&buffer.remote_id())?
+            .get_mut(&server_id)?
+            .last_mut()
+            .filter(|snapshot| snapshot.snapshot.version() == version)
+    }
+
     pub fn request_lsp<R>(
         &mut self,
         buffer: Entity<Buffer>,
@@ -6947,6 +7226,10 @@ impl LspStore {
         let request_timeout = ProjectSettings::get_global(cx)
             .global_lsp_settings
             .get_request_timeout();
+        #[cfg(feature = "jvm-tools")]
+        let fallback_definition_version = (TypeId::of::<R>() == TypeId::of::<GetDefinitions>()
+            && kotlin_lsp_ext::supports_pinned_fallback_definition_refresh(&language_server))
+        .then(|| buffer.read(cx).version());
 
         cx.spawn(async move |this, cx| {
             if (is_on_type_formatting || is_rename)
@@ -6973,6 +7256,44 @@ impl LspStore {
                 })?
             {
                 return Ok(Default::default());
+            }
+            #[cfg(feature = "jvm-tools")]
+            if let Some(version) = fallback_definition_version.as_ref() {
+                let server_id = language_server.server_id();
+                let needs_refresh = this.update(cx, |store, cx| {
+                    buffer.update(cx, |buffer, cx| {
+                        store
+                            .fallback_definition_snapshot(buffer, server_id, version, &abs_path, cx)
+                            .map(|snapshot| {
+                                snapshot.version > 0 && !snapshot.fallback_definition_refreshed
+                            })
+                    })
+                })?;
+                let Some(needs_refresh) = needs_refresh else {
+                    return Ok(Default::default());
+                };
+                if needs_refresh {
+                    kotlin_lsp_ext::refresh_fallback_definition(
+                        &language_server,
+                        &abs_path,
+                        request_timeout,
+                    )
+                    .await?;
+                    let refreshed = this.update(cx, |store, cx| {
+                        buffer.update(cx, |buffer, cx| {
+                            let Some(snapshot) = store.fallback_definition_snapshot(
+                                buffer, server_id, version, &abs_path, cx,
+                            ) else {
+                                return false;
+                            };
+                            snapshot.fallback_definition_refreshed = true;
+                            true
+                        })
+                    })?;
+                    if !refreshed {
+                        return Ok(Default::default());
+                    }
+                }
             }
             let lsp_request = language_server.request::<R::LspRequest>(lsp_params, request_timeout);
 
@@ -7014,6 +7335,24 @@ impl LspStore {
             };
 
             let result = lsp_request.await.into_response();
+            #[cfg(feature = "jvm-tools")]
+            if let Some(version) = fallback_definition_version.as_ref()
+                && !this.update(&mut cx.clone(), |store, cx| {
+                    buffer.update(cx, |buffer, cx| {
+                        store
+                            .fallback_definition_snapshot(
+                                buffer,
+                                language_server.server_id(),
+                                version,
+                                &abs_path,
+                                cx,
+                            )
+                            .is_some()
+                    })
+                })?
+            {
+                return Ok(Default::default());
+            }
 
             let response = result.map_err(|err| {
                 let message = format!(
@@ -7065,35 +7404,56 @@ impl LspStore {
 
         #[cfg(feature = "jvm-tools")]
         if self.as_local().is_some() {
+            let mut invalidated_imports = Vec::new();
             for (worktree_id, state) in &mut self.jdtls_projects {
                 let location = SettingsLocation {
                     worktree_id: *worktree_id,
                     path: RelPath::empty(),
                 };
                 let settings = ProjectSettings::get(Some(location), cx);
-                if state
-                    .snapshot()
-                    .and_then(|snapshot| snapshot.metadata.as_ref())
-                    .is_some_and(|facts| {
-                        match facts.matches_settings(
-                            settings
-                                .jvm_builds
-                                .as_ref()
-                                .and_then(|settings| settings.maven.as_ref()),
-                        ) {
-                            Ok(current) => !current,
-                            Err(error) => {
-                                log::warn!(
-                                    "Could not validate Maven selection settings: {error:#}"
-                                );
-                                true
-                            }
+                let provider_settings = settings.lsp.get(&LanguageServerName::new_static("jdtls"));
+                let provider_changed = self
+                    .jdtls_project_settings
+                    .get_mut(worktree_id)
+                    .is_some_and(|previous| {
+                        if previous.as_ref() == provider_settings {
+                            return false;
                         }
-                    })
+                        *previous = provider_settings.cloned();
+                        true
+                    });
+                if provider_changed
+                    || state
+                        .snapshot()
+                        .and_then(|snapshot| snapshot.metadata.as_ref())
+                        .is_some_and(|facts| {
+                            match facts.matches_settings(
+                                settings
+                                    .jvm_builds
+                                    .as_ref()
+                                    .and_then(|settings| settings.maven.as_ref()),
+                            ) {
+                                Ok(current) => !current,
+                                Err(error) => {
+                                    log::warn!(
+                                        "Could not validate Maven selection settings: {error:#}"
+                                    );
+                                    true
+                                }
+                            }
+                        })
                 {
-                    state.mark_stale().log_err();
+                    if let Some(import) = state.import_operation().filter(|_| provider_changed) {
+                        invalidated_imports.push(import.server_id());
+                        state.mark_import_failed(import.server_id()).log_err();
+                    } else {
+                        state.mark_stale().log_err();
+                    }
                     self.jdtls_refresh_tasks.remove(worktree_id);
                 }
+            }
+            for server_id in invalidated_imports {
+                self.clear_pending_jvm_startup(server_id, None);
             }
         }
         self.request_workspace_config_refresh();
@@ -7851,6 +8211,7 @@ impl LspStore {
                 session.last_generation = request.generation;
                 session.pending_generation = Some(request.generation);
                 session.pending_plan = Some(plan.clone());
+                session.build_operation = None;
                 if plan.is_empty() {
                     session.accepted_generation = None;
                 }
@@ -7916,6 +8277,7 @@ impl LspStore {
                     protocol_version: 1,
                     generation: request.generation,
                     accepted_roots: roots.iter().map(ProjectPath::to_proto).collect(),
+                    supports_reimport_cancellation: true,
                 };
                 ensure!(
                     response.encoded_len() <= 1_048_576,
@@ -7932,6 +8294,7 @@ impl LspStore {
                 session.pending_plan = None;
                 drop(session.pending_abort.take());
                 session.accepted_generation = Some(request.generation);
+                session.build_operation = None;
                 for (root, name, language) in admitted {
                     let stamp = JvmConsumerStamp {
                         peer,
@@ -8009,9 +8372,18 @@ impl LspStore {
             pending_plan: None,
             pending_abort: None,
             accepted_generation: None,
+            last_reimport_request_id: 0,
+            build_operation: None,
         });
         self.refresh_server_tree(cx);
         Ok(())
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    pub fn set_host_jvm_task_inventory(&mut self, inventory: &Entity<crate::Inventory>) {
+        if let Some(local) = self.as_local_mut() {
+            local.host_jvm_task_inventory = Some(inventory.downgrade());
+        }
     }
 
     #[cfg(feature = "jvm-tools")]
@@ -8156,6 +8528,8 @@ impl LspStore {
                 });
                 if scope_current && valid {
                     remote.jvm_consumers.accepted_roots = roots;
+                    remote.jvm_consumers.supports_reimport_cancellation = result
+                        .is_ok_and(|response| response.supports_reimport_cancellation);
                     if !remote.jvm_consumers.enabled {
                         remote.jvm_consumers.requested_roots = None;
                     }
@@ -8319,6 +8693,376 @@ impl LspStore {
         self.as_remote()
             .map(|remote| remote.jvm_consumers.accepted_roots.as_slice())
             .unwrap_or_default()
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    fn remote_jvm_operation_scope(
+        &self,
+        receipt: &jvm_project::JvmBuildOperationReceipt,
+        cx: &App,
+    ) -> Result<(&AnyProtoClient, u64, u64)> {
+        let remote = self
+            .as_remote()
+            .filter(|remote| {
+                remote.upstream_project_id == proto::REMOTE_SERVER_PROJECT_ID
+                    && remote.jvm_consumers.connected
+                    && remote.jvm_consumers.accepted_roots.iter().any(|root| {
+                        root.worktree_id == receipt.worktree_id
+                            && receipt.module_root.path.starts_with(&root.path)
+                    })
+            })
+            .context(
+                "The current remote connection does not own this JVM module; reconnect and refresh",
+            )?;
+        let client = remote
+            .upstream_client
+            .as_ref()
+            .filter(|client| !client.is_via_collab())
+            .context("Discovered JVM operations require a direct project host connection")?;
+        ensure!(
+            receipt.module_root.worktree_id == receipt.worktree_id
+                && TrustedWorktrees::try_get_global(cx).is_some_and(|trusted| {
+                    let trusted = trusted.read(cx);
+                    trusted.observed_worktree_trust(&self.worktree_store, receipt.worktree_id, cx)
+                        == Some(true)
+                        && !trusted.has_restricted_worktrees(&self.worktree_store, cx)
+                })
+                && self
+                    .worktree_store
+                    .read(cx)
+                    .worktree_for_id(receipt.worktree_id, cx)
+                    .is_some_and(|tree| {
+                        let tree = tree.read(cx);
+                        tree.is_visible()
+                            && project_input_is_visible(
+                                &tree.snapshot(),
+                                &receipt.module_root,
+                                receipt.worktree_id,
+                                true,
+                            )
+                    }),
+            "Trust and reopen the current host module before running JVM operations"
+        );
+        let host_generation = self
+            .jdtls_project_snapshot(receipt.worktree_id)
+            .filter(|(snapshot, current)| {
+                *current && snapshot.generation == receipt.generation
+                    && snapshot.server_id == receipt.server_id
+            })
+            .and_then(|_| self.jdtls_projects.get(&receipt.worktree_id))
+            .and_then(|state| state.host_operation_generation(receipt.server_id, receipt.generation))
+            .context("Current host build metadata is unavailable; refresh the module or update the host and retry")?;
+        Ok((client, remote.jvm_consumers.generation, host_generation))
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    pub fn can_resolve_remote_jvm_operation(
+        &self,
+        receipt: &jvm_project::JvmBuildOperationReceipt,
+        cx: &App,
+    ) -> bool {
+        self.remote_jvm_operation_scope(receipt, cx).is_ok()
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    fn remote_build_action_scope(
+        &self,
+        tool: JvmBuildTool,
+        selected: Option<WorktreeId>,
+        cx: &App,
+    ) -> Result<(&AnyProtoClient, u64, WorktreeId)> {
+        let name = tool.name();
+        let remote = self
+            .as_remote()
+            .filter(|remote| {
+                remote.upstream_project_id == proto::REMOTE_SERVER_PROJECT_ID
+                    && remote.jvm_consumers.connected
+            })
+            .with_context(|| {
+                format!("Connect directly to the Groovy project host to work with {name} projects")
+            })?;
+        let client = remote
+            .upstream_client
+            .as_ref()
+            .filter(|client| !client.is_via_collab())
+            .with_context(|| {
+                format!("{name} project actions require a direct project host connection")
+            })?;
+        let worktrees = remote
+            .jvm_consumers
+            .accepted_roots
+            .iter()
+            .map(|root| root.worktree_id)
+            .filter(|id| selected.is_none_or(|selected| selected == *id))
+            .collect::<BTreeSet<_>>();
+        let worktree_id = worktrees
+            .first()
+            .copied()
+            .filter(|_| worktrees.len() == 1)
+            .with_context(|| format!("Select a {name} worktree admitted by the current host"))?;
+        ensure!(
+            TrustedWorktrees::try_get_global(cx).is_some_and(|trusted| {
+                let trusted = trusted.read(cx);
+                trusted.observed_worktree_trust(&self.worktree_store, worktree_id, cx) == Some(true)
+                    && !trusted.has_restricted_worktrees(&self.worktree_store, cx)
+            }),
+            "Trust the current {name} worktree before running {name} project actions"
+        );
+        Ok((client, remote.jvm_consumers.generation, worktree_id))
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    pub fn can_synchronize_remote_gradle_metadata(
+        &self,
+        selected: Option<WorktreeId>,
+        cx: &App,
+    ) -> bool {
+        self.can_reimport_remote_build_projects(JvmBuildTool::Gradle, selected, cx)
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    pub fn can_reimport_remote_build_projects(
+        &self,
+        tool: JvmBuildTool,
+        selected: Option<WorktreeId>,
+        cx: &App,
+    ) -> bool {
+        self.remote_build_action_scope(tool, selected, cx).is_ok()
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    pub fn synchronize_remote_gradle_metadata(
+        &self,
+        selected: Option<WorktreeId>,
+        cx: &mut Context<Self>,
+    ) -> Result<Task<Result<()>>> {
+        let (client, session_generation, worktree_id) =
+            self.remote_build_action_scope(JvmBuildTool::Gradle, selected, cx)?;
+        let client = client.clone();
+        Ok(cx.spawn(async move |this, cx| {
+            let request = client.request(proto::SynchronizeRemoteGradleMetadata {
+                project_id: proto::REMOTE_SERVER_PROJECT_ID,
+                protocol_version: 1,
+                session_generation,
+                worktree_id: worktree_id.to_proto(),
+            });
+            let deadline = cx.background_executor().timer(Duration::from_secs(65));
+            match futures::future::select(Box::pin(request), Box::pin(deadline)).await {
+                Either::Left((result, _)) => { result?; }
+                Either::Right(_) => return Err(anyhow!("Gradle metadata synchronization timed out; check the project host and retry")),
+            }
+            this.update(cx, |store, cx| {
+                let (current_client, current_generation, _) = store.remote_build_action_scope(JvmBuildTool::Gradle, Some(worktree_id), cx)?;
+                ensure!(
+                    current_client.is_same_instance(&client) && current_generation == session_generation,
+                    "The Gradle project host changed; reconnect and refresh"
+                );
+                store.refresh_jdtls_project(worktree_id, cx);
+                Ok(())
+            })?
+        }))
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    pub fn prepare_remote_build_reimport(
+        &self,
+        tool: JvmBuildTool,
+        selected: Option<WorktreeId>,
+        cx: &App,
+    ) -> Result<RemoteJvmBuildReimport> {
+        let (client, session_generation, worktree_id) =
+            self.remote_build_action_scope(tool, selected, cx)?;
+        Ok(RemoteJvmBuildReimport {
+            tool,
+            worktree_id,
+            session_generation,
+            client: client.clone(),
+        })
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    pub fn reimport_remote_build_projects(
+        &mut self,
+        reimport: RemoteJvmBuildReimport,
+        cx: &mut Context<Self>,
+    ) -> Result<(RemoteJvmReimportCancellation, Task<Result<()>>)> {
+        let RemoteJvmBuildReimport {
+            tool,
+            worktree_id,
+            session_generation,
+            client,
+        } = reimport;
+        let (current_client, current_generation, _) =
+            self.remote_build_action_scope(tool, Some(worktree_id), cx)?;
+        ensure!(
+            current_client.is_same_instance(&client) && current_generation == session_generation,
+            "The {} project host changed before reimport; refresh and retry",
+            tool.name()
+        );
+        let LspStoreMode::Remote(remote) = &mut self.mode else {
+            anyhow::bail!("A remote reimport requires the current project host");
+        };
+        let request_id = if remote.jvm_consumers.supports_reimport_cancellation {
+            let id = remote
+                .jvm_consumers
+                .last_reimport_request_id
+                .checked_add(1)
+                .context("Reconnect to the project host before reimporting")?;
+            remote.jvm_consumers.last_reimport_request_id = id;
+            Some(id)
+        } else {
+            None
+        };
+        let project_id = proto::REMOTE_SERVER_PROJECT_ID;
+        let protocol_version = 1;
+        let wire_worktree_id = worktree_id.to_proto();
+        let request = match tool {
+            JvmBuildTool::Maven => {
+                Either::Left(client.request(proto::ReimportRemoteMavenProjects {
+                    project_id,
+                    protocol_version,
+                    session_generation,
+                    worktree_id: wire_worktree_id,
+                    request_id,
+                }))
+            }
+            JvmBuildTool::Gradle => {
+                Either::Right(client.request(proto::ReimportRemoteGradleProjects {
+                    project_id,
+                    protocol_version,
+                    session_generation,
+                    worktree_id: wire_worktree_id,
+                    request_id,
+                }))
+            }
+        };
+        let (cancel, cancelled) = oneshot::channel();
+        let cancellation = RemoteJvmReimportCancellation {
+            worktree_id,
+            cancel: request_id.map(|_| cancel),
+        };
+        let task = cx.spawn(async move |this, cx| {
+            let name = tool.name();
+            let operation = async {
+                let Some(request_id) = request_id else {
+                    return request.await;
+                };
+                match futures::future::select(Box::pin(request), cancelled).await {
+                    Either::Left((result, _)) => result,
+                    Either::Right((signal, mut request)) => {
+                        if signal.is_ok() {
+                            // A cancel sent immediately can reach the handler before the start is admitted.
+                            for _ in 0..3 {
+                                let replied = client.request(proto::CancelRemoteJvmBuildReimport {
+                                    project_id,
+                                    session_generation,
+                                    worktree_id: wire_worktree_id,
+                                    request_id,
+                                }).await.context("The project host did not acknowledge cancellation; refresh before retrying")?;
+                                if replied.cancelled {
+                                    return Err(RemoteJvmReimportCancelled.into());
+                                }
+                                let retry = cx.background_executor().timer(Duration::from_millis(150));
+                                match futures::future::select(request, Box::pin(retry)).await {
+                                    Either::Left((result, _)) => return result,
+                                    Either::Right((_, pending)) => request = pending,
+                                }
+                            }
+                        }
+                        request.await
+                    }
+                }
+            };
+            let deadline = cx.background_executor().timer(Duration::from_secs(245));
+            match futures::future::select(Box::pin(operation), Box::pin(deadline)).await {
+                Either::Left((result, _)) => {
+                    result?;
+                }
+                Either::Right(_) => {
+                    anyhow::bail!("{name} reimport timed out; check the project host and refresh")
+                }
+            }
+            this.update(cx, |store, cx| {
+                let (current_client, current_generation, _) =
+                    store.remote_build_action_scope(tool, Some(worktree_id), cx)?;
+                ensure!(
+                    current_client.is_same_instance(&client)
+                        && current_generation == session_generation,
+                    "The {name} project host changed; reconnect and refresh"
+                );
+                store.refresh_jdtls_project(worktree_id, cx);
+                Ok(())
+            })?
+        });
+        Ok((cancellation, task))
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    pub fn resolve_remote_jvm_operation(
+        &self,
+        receipt: jvm_project::JvmBuildOperationReceipt,
+        authorization: Option<proto::JvmBuildOperationAuthorization>,
+        cx: &mut Context<Self>,
+    ) -> Result<Task<Result<proto::JvmBuildOperationResponse>>> {
+        let (client, session_generation, host_generation) =
+            self.remote_jvm_operation_scope(&receipt, cx)?;
+        let client = client.clone();
+        let request = proto::ResolveJvmBuildOperation {
+            project_id: proto::REMOTE_SERVER_PROJECT_ID,
+            protocol_version: 1,
+            session_generation,
+            worktree_id: receipt.worktree_id.to_proto(),
+            server_id: receipt.server_id.to_proto(),
+            snapshot_generation: host_generation,
+            module_path: receipt.module_root.path.as_unix_str().to_owned(),
+            selection_json: receipt.remote_selection_json()?,
+            authorization: authorization.clone(),
+        };
+        ensure!(
+            request.encoded_len() <= 262_144,
+            "The JVM operation exceeds the host size limit"
+        );
+        Ok(cx.spawn(async move |this, cx| {
+            let deadline = cx.background_executor().timer(Duration::from_secs(15));
+            let response = match futures::future::select(
+                Box::pin(client.request(request)),
+                Box::pin(deadline),
+            )
+            .await
+            {
+                Either::Left((result, _)) => result?,
+                Either::Right(_) => {
+                    return Err(anyhow!(
+                        "JVM operation validation timed out; check the host connection and retry"
+                    ));
+                }
+            };
+            this.read_with(cx, |store, cx| {
+                let (current_client, current_session, current_host) =
+                    store.remote_jvm_operation_scope(&receipt, cx)?;
+                ensure!(
+                    current_client.is_same_instance(&client)
+                        && (current_session, current_host) == (session_generation, host_generation),
+                    "The JVM host connection or build metadata changed; refresh and retry"
+                );
+                ensure!(
+                    response.protocol_version == 1
+                        && response.encoded_len() <= 262_144
+                        && usize::try_from(response.literal_prefix_arguments).ok()
+                            == Some(response.arguments.len())
+                        && response.authorization.as_ref().is_some_and(|current| {
+                            !current.task_id.is_empty()
+                                && current.token.len() == 32
+                                && current.token.bytes().all(|byte| byte.is_ascii_hexdigit())
+                                && authorization
+                                    .as_ref()
+                                    .is_none_or(|expected| expected == current)
+                        }),
+                    "The host returned an invalid JVM operation plan; update the host and retry"
+                );
+                Ok(response)
+            })?
+        }))
     }
 
     #[cfg(feature = "jvm-tools")]
@@ -11720,6 +12464,8 @@ impl LspStore {
             buffer_snapshots.push(LspBufferSnapshot {
                 version: next_version,
                 snapshot: next_snapshot.clone(),
+                #[cfg(feature = "jvm-tools")]
+                fallback_definition_refreshed: false,
             });
 
             language_server
@@ -11746,6 +12492,14 @@ impl LspStore {
     ) -> Option<()> {
         let file = File::from_dyn(buffer.read(cx).file())?;
         let worktree_id = file.worktree_id(cx);
+        #[cfg(feature = "jvm-tools")]
+        if let Some(pending) = self.pending_jvm_reloads.get_mut(&worktree_id)
+            && let Some(change) = pending.changed.get_mut(file.path())
+            && let Some(saved_mtime) = buffer.read(cx).saved_mtime()
+            && change.mtime == Some(saved_mtime)
+        {
+            change.saved_in_editor = true;
+        }
         let worktree_path = file.path().clone();
         let abs_path = file.as_local()?.abs_path(cx);
         let text_document = lsp::TextDocumentIdentifier {
@@ -11812,14 +12566,14 @@ impl LspStore {
         maybe!(async move {
             let mut refreshed_servers = HashSet::default();
             let servers = lsp_store
-                .update(cx, |lsp_store, cx| {
-                    let local = lsp_store.as_local()?;
+                .update(cx, |store, cx| {
+                    let local = store.as_local()?;
 
                     let servers = local
                         .language_server_ids
                         .iter()
                         .filter_map(|(seed, state)| {
-                            let worktree = lsp_store
+                            let worktree = store
                                 .worktree_store
                                 .read(cx)
                                 .worktree_for_id(seed.worktree_id, cx);
@@ -11850,6 +12604,10 @@ impl LspStore {
                                     let toolchain = seed.toolchain.clone();
                                     #[cfg(feature = "jvm-tools")]
                                     let jvm_startup = seed.settings.jvm_startup.clone();
+                                    #[cfg(feature = "jvm-tools")]
+                                    let jdtls_owner = (server.name()
+                                        == LanguageServerName::new_static("jdtls"))
+                                    .then(|| (lsp_store.clone(), seed.clone()));
                                     Some(cx.spawn(async move |_, cx| {
                                         let settings =
                                             LocalLspStore::workspace_configuration_for_adapter(
@@ -11865,6 +12623,17 @@ impl LspStore {
                                             )
                                             .await
                                             .ok()?;
+                                        #[cfg(feature = "jvm-tools")]
+                                        if let Some((owner, seed)) = jdtls_owner {
+                                            return owner
+                                                .update(cx, |store, _| {
+                                                    store.notify_jdtls_configuration(
+                                                        &seed, server_id, settings,
+                                                    )
+                                                })
+                                                .ok()
+                                                .flatten();
+                                        }
                                         server
                                             .notify::<lsp::notification::DidChangeConfiguration>(
                                                 lsp::DidChangeConfigurationParams { settings },
@@ -11892,6 +12661,39 @@ impl LspStore {
             Some(())
         })
         .await;
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    fn notify_jdtls_configuration(
+        &mut self,
+        seed: &LanguageServerSeed,
+        server_id: LanguageServerId,
+        settings: Value,
+    ) -> Option<()> {
+        let local = self.as_local_mut()?;
+        if local.language_server_ids.get(seed)?.id != server_id {
+            return None;
+        }
+        let LanguageServerState::Running {
+            server,
+            last_jdtls_configuration,
+            ..
+        } = local.language_servers.get_mut(&server_id)?
+        else {
+            return None;
+        };
+        // JDTLS replaces its preferences instance even for identical notifications.
+        if last_jdtls_configuration.as_ref() != Some(&settings) {
+            server
+                .notify::<lsp::notification::DidChangeConfiguration>(
+                    lsp::DidChangeConfigurationParams {
+                        settings: settings.clone(),
+                    },
+                )
+                .log_err()?;
+            *last_jdtls_configuration = Some(settings);
+        }
+        Some(())
     }
 
     fn maintain_workspace_config(
@@ -11975,9 +12777,13 @@ impl LspStore {
         #[cfg(feature = "jvm-tools")]
         {
             self.jdtls_projects.remove(&id_to_remove);
+            self.jdtls_project_settings.remove(&id_to_remove);
             self.reviewed_jvm_dependencies
                 .retain(|(root, _), _| root.worktree_id != id_to_remove);
             self.jdtls_refresh_tasks.remove(&id_to_remove);
+            self.pending_jvm_reloads.remove(&id_to_remove);
+            self.pending_jvm_triggers
+                .retain(|(id, _), _| *id != id_to_remove);
             self.kotlin_workspace_projects.remove(&id_to_remove);
             self.kotlin_workspace_refresh_tasks.remove(&id_to_remove);
         }
@@ -12081,6 +12887,7 @@ impl LspStore {
         #[cfg(feature = "jvm-tools")]
         {
             self.jdtls_projects.clear();
+            self.jdtls_project_settings.clear();
             self.reviewed_jvm_dependencies.clear();
             self.jdtls_refresh_tasks.clear();
             self.kotlin_workspace_projects.clear();
@@ -12488,6 +13295,8 @@ impl LspStore {
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Buffer>>> {
         let path_style = self.worktree_store.read(cx).path_style();
+        #[cfg(feature = "jvm-tools")]
+        let jdtls_proxy_source = self.pinned_jdtls_proxy_source(&abs_path, language_server_id);
         cx.spawn(async move |lsp_store, cx| {
             // Escape percent-encoded string.
             let current_scheme = abs_path.scheme().to_owned();
@@ -12573,6 +13382,20 @@ impl LspStore {
                     })
                 })?
                 .await?;
+            #[cfg(feature = "jvm-tools")]
+            if let Some(classfile) = jdtls_proxy_source
+                && cx
+                    .background_executor()
+                    .spawn(async move {
+                        jdtls_ext::jdtls_cached_classfile_uri(&classfile, &std::env::temp_dir())
+                    })
+                    .await
+                    .log_err()
+                    .flatten()
+                    .is_some()
+            {
+                buffer.update(cx, |buffer, cx| buffer.mark_read_only_source(cx));
+            }
             // we want to adhere to the read-only settings of the worktree we came from in case we opened an invisible one
             if let Some((source_ws, worktree_root)) = source_ws {
                 buffer.update(cx, |buffer, cx| {
@@ -12761,7 +13584,7 @@ impl LspStore {
         <T::LspRequest as lsp::request::Request>::Params: Send,
         <T::LspRequest as lsp::request::Request>::Result: Send,
     {
-        let sender_id = envelope.original_sender_id().unwrap_or_default();
+        let sender_id = envelope.original_sender_id.unwrap_or(envelope.sender_id);
         let buffer_id = T::buffer_id_from_proto(&envelope.payload)?;
         let buffer_handle = this.update(&mut cx, |this, cx| {
             this.buffer_store.read(cx).get_existing(buffer_id)
@@ -12801,7 +13624,7 @@ impl LspStore {
         mut cx: AsyncApp,
     ) -> Result<proto::Ack> {
         use proto::lsp_query::Request;
-        let sender_id = envelope.original_sender_id().unwrap_or_default();
+        let sender_id = envelope.original_sender_id.unwrap_or(envelope.sender_id);
         let lsp_query = envelope.payload;
         let lsp_request_id = LspRequestId(lsp_query.lsp_request_id);
         let server_id = lsp_query.server_id.map(LanguageServerId::from_proto);
@@ -13554,6 +14377,37 @@ impl LspStore {
                 non_lsp @ proto::update_language_server::Variant::StatusUpdate(_)
                 | non_lsp @ proto::update_language_server::Variant::RegisteredForBuffer(_)
                 | non_lsp @ proto::update_language_server::Variant::MetadataUpdated(_) => {
+                    #[cfg(feature = "jvm-tools")]
+                    if let proto::update_language_server::Variant::StatusUpdate(status) = &non_lsp
+                        && envelope.payload.server_name.as_deref() == Some("kotlin-lsp")
+                    {
+                        let phase = match status.kotlin_workspace_import {
+                            Some(phase) => proto::KotlinWorkspaceImportPhase::from_i32(phase),
+                            None if status.status
+                                == Some(proto::status_update::Status::Health(
+                                    proto::ServerHealth::Ok as i32,
+                                ))
+                                && status.message.as_deref()
+                                    == Some(kotlin_lsp_ext::IMPORT_SUCCEEDED_MESSAGE) =>
+                            {
+                                Some(proto::KotlinWorkspaceImportPhase::KotlinWorkspaceImportSucceeded)
+                            }
+                            None => None,
+                        };
+                        if let Some(phase) = phase {
+                            lsp_store.on_remote_kotlin_import_event(language_server_id, phase, cx);
+                        }
+                    } else if let proto::update_language_server::Variant::StatusUpdate(status) =
+                        &non_lsp
+                        && envelope.payload.server_name.as_deref() == Some("jdtls")
+                        && let Some(blocked) = status.jdtls_build_import_blocked
+                        && let Some(worktree_id) =
+                            lsp_store.remote_jvm_import_worktree(language_server_id, "jdtls", cx)
+                    {
+                        lsp_store.apply_jdtls_import_blocked(
+                            language_server_id, worktree_id, blocked, cx,
+                        );
+                    }
                     cx.emit(LspStoreEvent::LanguageServerUpdate {
                         language_server_id,
                         name: envelope
@@ -14078,6 +14932,680 @@ impl LspStore {
     }
 
     #[cfg(feature = "jvm-tools")]
+    fn host_jdtls_task_snapshot_allowed(&self, project_id: u64, peer: proto::PeerId) -> bool {
+        self.ensure_host_jvm_consumer_scope(project_id, peer)
+            .is_ok()
+            && self.as_local().is_some_and(|local| {
+                local
+                    .host_jvm_task_inventory
+                    .as_ref()
+                    .and_then(WeakEntity::upgrade)
+                    .is_some()
+            })
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    fn host_jvm_operation_session(
+        &self,
+        project_id: u64,
+        stamp: JvmConsumerStamp,
+        module: &ProjectPath,
+        cx: &App,
+    ) -> Result<&HostJvmSession> {
+        self.ensure_host_jvm_consumer_scope(project_id, stamp.peer)?;
+        let local = self
+            .as_local()
+            .context("The JVM operation requires the project host")?;
+        let session = local
+            .host_jvm_session
+            .as_ref()
+            .filter(|session| session.admits(stamp) && session.pending_generation.is_none())
+            .context("JVM project ownership changed; refresh and select the operation again")?;
+        ensure!(
+            TrustedWorktrees::try_get_global(cx).is_some_and(|trusted| {
+                let trusted = trusted.read(cx);
+                trusted.observed_worktree_trust(&self.worktree_store, module.worktree_id, cx)
+                    == Some(true)
+                    && !trusted.has_restricted_worktrees(&self.worktree_store, cx)
+            }),
+            "Trust the current host project before running JVM operations"
+        );
+        ensure!(
+            local.project_language_root_is_current(module, cx)
+                && local
+                    .registered_project_languages
+                    .iter()
+                    .any(|((root, language), consumer)| {
+                        root.worktree_id == module.worktree_id
+                            && module.path.starts_with(&root.path)
+                            && *language == LanguageName::new_static("Java")
+                            && consumer.remote_jvm == Some(stamp)
+                            && local.project_language_root_is_current(root, cx)
+                    }),
+            "The selected JVM module is outside the current host project selection; refresh and retry"
+        );
+        Ok(session)
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    async fn handle_resolve_jvm_build_operation(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::ResolveJvmBuildOperation>,
+        mut cx: AsyncApp,
+    ) -> Result<proto::JvmBuildOperationResponse> {
+        const MAX_REQUEST_BYTES: usize = 262_144;
+        let request = envelope.payload;
+        ensure!(
+            envelope.original_sender_id.is_none()
+                && request.protocol_version == 1
+                && request.encoded_len() <= MAX_REQUEST_BYTES,
+            "Unsupported JVM operation request; reconnect with the current Groovy client"
+        );
+        let stamp = JvmConsumerStamp {
+            peer: envelope.sender_id,
+            generation: request.session_generation,
+        };
+        let receipt = jvm_project::JvmBuildOperationReceipt::from_remote_selection(&request)?;
+        let stale_authorization = || {
+            anyhow!("JVM operation authorization changed; refresh and select the operation again")
+        };
+        let (inventory, resolved, authorization) = this.update(&mut cx, |store, cx| {
+            let session = store.host_jvm_operation_session(
+                request.project_id,
+                stamp,
+                &receipt.module_root,
+                cx,
+            )?;
+            let inventory = store
+                .as_local()
+                .and_then(|local| local.host_jvm_task_inventory.as_ref())
+                .and_then(WeakEntity::upgrade)
+                .context("Tasks are unavailable on the JVM project host")?;
+            if let Some(authorization) = request.authorization.as_ref() {
+                ensure!(
+                    session.build_operation.as_ref() == Some(authorization),
+                    "{}",
+                    stale_authorization()
+                );
+                let id = task::TaskId(authorization.task_id.clone());
+                let resolved = inventory
+                    .read(cx)
+                    .registered_jvm_operation(&id, &receipt)
+                    .cloned()
+                    .ok_or_else(stale_authorization)?;
+                return Ok((inventory, resolved, authorization.clone()));
+            }
+
+            let (snapshot, current) = store
+                .jdtls_project_snapshot(receipt.worktree_id)
+                .context("Current host build metadata is unavailable; refresh and retry")?;
+            let (_, resolved) = inventory.update(cx, |inventory, cx| {
+                inventory.register_jvm_operation(receipt.clone(), snapshot, current, cx)
+            })?;
+            let authorization = proto::JvmBuildOperationAuthorization {
+                task_id: resolved.id.0.clone(),
+                token: uuid::Uuid::new_v4().simple().to_string(),
+            };
+            let session = store
+                .as_local_mut()
+                .and_then(|local| local.host_jvm_session.as_mut())
+                .context("The JVM project host connection is unavailable")?;
+            session.build_operation = Some(authorization.clone());
+            Ok::<_, anyhow::Error>((inventory, resolved, authorization))
+        })?;
+        inventory
+            .read_with(&cx, |inventory, cx| {
+                inventory.verify_jvm_operation_host_inputs(&resolved.id, cx)
+            })
+            .await?;
+        this.update(&mut cx, |store, cx| {
+            let session = store.host_jvm_operation_session(
+                request.project_id,
+                stamp,
+                &receipt.module_root,
+                cx,
+            )?;
+            ensure!(
+                session.build_operation.as_ref() == Some(&authorization),
+                "{}",
+                stale_authorization()
+            );
+            let (snapshot, current) = store
+                .jdtls_project_snapshot(receipt.worktree_id)
+                .context("Current host build metadata is unavailable; refresh and retry")?;
+            ensure!(
+                inventory.read(cx).jvm_operation_is_current(
+                    receipt.worktree_id,
+                    &resolved,
+                    snapshot,
+                    current,
+                    cx
+                ),
+                "The host build operation changed; refresh and select the operation again"
+            );
+            let spawn = resolved.resolved;
+            ensure!(
+                spawn.literal_command && spawn.literal_prefix_args == spawn.args.len(),
+                "The JVM operation cannot be represented as literal arguments"
+            );
+            let response = proto::JvmBuildOperationResponse {
+                protocol_version: 1,
+                authorization: Some(authorization),
+                label: spawn.label,
+                command: spawn
+                    .command
+                    .context("The host build command is unavailable")?,
+                arguments: spawn.args,
+                working_directory: spawn
+                    .cwd
+                    .as_deref()
+                    .and_then(Path::to_str)
+                    .context("The host build directory needs a valid Unicode path")?
+                    .to_owned(),
+                environment: spawn.env.into_iter().collect(),
+                literal_prefix_arguments: u32::try_from(spawn.literal_prefix_args)?,
+                windows_direct_program: spawn.windows_direct_program,
+            };
+            ensure!(
+                response.encoded_len() <= MAX_REQUEST_BYTES,
+                "The JVM operation exceeds the host size limit"
+            );
+            Ok(response)
+        })
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    fn ensure_host_build_action_scope(
+        &self,
+        tool: JvmBuildTool,
+        worktree_id: WorktreeId,
+        remote_scope: (u64, JvmConsumerStamp),
+        cx: &App,
+    ) -> Result<()> {
+        let name = tool.name();
+        let (project_id, stamp) = remote_scope;
+        self.ensure_host_jvm_consumer_scope(project_id, stamp.peer)?;
+        let worktree = self
+            .worktree_store
+            .read(cx)
+            .worktree_for_id(worktree_id, cx)
+            .with_context(|| format!("The {name} worktree is unavailable on the project host"))?;
+        let location = SettingsLocation {
+            worktree_id,
+            path: RelPath::empty(),
+        };
+        let settings = ProjectSettings::get(Some(location), cx);
+        settings.jvm_build_selection_intent(SettingsStore::global(cx), location)?;
+        let mut build_settings = settings.jvm_builds.clone().unwrap_or_default();
+        match tool {
+            JvmBuildTool::Maven => {
+                build_settings.gradle = Some(settings::GradleBuildSettingsContent {
+                    selected_build_files: Some(Vec::new()),
+                    ..Default::default()
+                });
+            }
+            JvmBuildTool::Gradle => {
+                build_settings.maven = Some(settings::MavenBuildSettingsContent {
+                    selected_poms: Some(Vec::new()),
+                    ..Default::default()
+                });
+            }
+        }
+        let roots = jvm_project::default_jvm_build_roots(
+            &worktree.read(cx).snapshot(),
+            worktree_id,
+            Some(&build_settings),
+        )?;
+        ensure!(
+            !roots.is_empty(),
+            "Select a {name} build on the project host before running {name} project actions"
+        );
+        for root in roots {
+            self.host_jvm_operation_session(project_id, stamp, &root, cx)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    async fn handle_synchronize_remote_gradle_metadata(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::SynchronizeRemoteGradleMetadata>,
+        mut cx: AsyncApp,
+    ) -> Result<proto::Ack> {
+        let request = envelope.payload;
+        ensure!(
+            envelope.original_sender_id.is_none() && request.protocol_version == 1,
+            "Gradle metadata synchronization requires a current direct Groovy connection"
+        );
+        let worktree_id = WorktreeId::from_proto(request.worktree_id);
+        let scope = (
+            request.project_id,
+            JvmConsumerStamp {
+                peer: envelope.sender_id,
+                generation: request.session_generation,
+            },
+        );
+        let token = this.update(&mut cx, |store, cx| {
+            store.ensure_host_build_action_scope(JvmBuildTool::Gradle, worktree_id, scope, cx)?;
+            ensure!(
+                !store.jdtls_project_query_pending(worktree_id)
+                    && store.jdtls_project_import_token(worktree_id).is_none(),
+                "Java project metadata is already refreshing; wait and retry"
+            );
+            store.synchronize_gradle_project_with_scope(Some(worktree_id), Some(scope), cx)?;
+            store
+                .jdtls_project_query_token(worktree_id)
+                .context("Gradle metadata synchronization did not start on the host")
+        })?;
+        ensure!(
+            Self::wait_for_host_build_project_query(
+                &this,
+                JvmBuildTool::Gradle,
+                token,
+                scope,
+                &mut cx
+            )
+            .await?,
+            "Gradle metadata synchronization failed or was superseded; check the host and retry"
+        );
+        Ok(proto::Ack {})
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    async fn wait_for_host_build_project_query(
+        this: &Entity<Self>,
+        tool: JvmBuildTool,
+        token: jvm_project::ProviderRefreshToken,
+        scope: (u64, JvmConsumerStamp),
+        cx: &mut AsyncApp,
+    ) -> Result<bool> {
+        let worktree_id = token.worktree_id();
+        Self::wait_for_host_jdtls_query(
+            this,
+            token,
+            move |store, cx| {
+                store
+                    .ensure_host_build_action_scope(tool, worktree_id, scope, cx)
+                    .is_ok()
+            },
+            tool.name(),
+            cx,
+        )
+        .await?;
+        this.read_with(cx, |store, cx| {
+            store.ensure_host_build_action_scope(tool, worktree_id, scope, cx)?;
+            if let Some(recovery) = store
+                .jdtls_projects
+                .get(&worktree_id)
+                .and_then(|state| state.query_recovery(token))
+            {
+                return Err(recovery.into());
+            }
+            Ok(store
+                .jdtls_project_snapshot(worktree_id)
+                .is_some_and(|(snapshot, current)| {
+                    current
+                        && snapshot.server_id == token.server_id()
+                        && snapshot.generation == token.generation()
+                }))
+        })
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    async fn wait_for_host_jdtls_query(
+        this: &Entity<Self>,
+        token: jvm_project::ProviderRefreshToken,
+        scope_is_current: impl Fn(&Self, &mut Context<Self>) -> bool + 'static,
+        operation: &'static str,
+        cx: &mut AsyncApp,
+    ) -> Result<()> {
+        let worktree_id = token.worktree_id();
+        let wait = this.update(cx, |store, cx| {
+            if store.jdtls_project_query_token(worktree_id) != Some(token)
+                || !scope_is_current(store, cx)
+            {
+                return None;
+            }
+            let (send, response) = oneshot::channel();
+            let mut send = Some(send);
+            let subscription = cx.observe_self(move |store, cx| {
+                if store.jdtls_project_query_token(worktree_id) == Some(token)
+                    && scope_is_current(store, cx)
+                {
+                    return;
+                }
+                if let Some(send) = send.take()
+                    && send.send(()).is_err()
+                {
+                    log::debug!("Remote {operation} requester dropped");
+                }
+            });
+            Some((response, subscription))
+        });
+        if let Some((response, _subscription)) = wait {
+            let deadline = cx.background_executor().timer(Duration::from_secs(60));
+            match futures::future::select(response, Box::pin(deadline)).await {
+                Either::Left((result, _)) => {
+                    result.with_context(|| format!("The {operation} owner disappeared"))?
+                }
+                Either::Right(_) => {
+                    anyhow::bail!("{operation} did not finish before the host request timed out")
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    async fn handle_reimport_remote_gradle_projects(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::ReimportRemoteGradleProjects>,
+        cx: AsyncApp,
+    ) -> Result<proto::Ack> {
+        let request = envelope.payload;
+        ensure!(
+            envelope.original_sender_id.is_none() && request.protocol_version == 1,
+            "Gradle reimport requires a current direct Groovy connection"
+        );
+        let worktree_id = WorktreeId::from_proto(request.worktree_id);
+        let scope = (
+            request.project_id,
+            JvmConsumerStamp {
+                peer: envelope.sender_id,
+                generation: request.session_generation,
+            },
+        );
+        Self::handle_host_build_reimport(
+            this,
+            JvmBuildTool::Gradle,
+            worktree_id,
+            scope,
+            request.request_id,
+            cx,
+        )
+        .await
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    async fn handle_reimport_remote_maven_projects(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::ReimportRemoteMavenProjects>,
+        cx: AsyncApp,
+    ) -> Result<proto::Ack> {
+        let request = envelope.payload;
+        ensure!(
+            envelope.original_sender_id.is_none() && request.protocol_version == 1,
+            "Maven reimport requires a current direct Groovy connection"
+        );
+        let worktree_id = WorktreeId::from_proto(request.worktree_id);
+        let scope = (
+            request.project_id,
+            JvmConsumerStamp {
+                peer: envelope.sender_id,
+                generation: request.session_generation,
+            },
+        );
+        Self::handle_host_build_reimport(
+            this,
+            JvmBuildTool::Maven,
+            worktree_id,
+            scope,
+            request.request_id,
+            cx,
+        )
+        .await
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    async fn handle_host_build_reimport(
+        this: Entity<Self>,
+        tool: JvmBuildTool,
+        worktree_id: WorktreeId,
+        scope: (u64, JvmConsumerStamp),
+        request_id: Option<u64>,
+        mut cx: AsyncApp,
+    ) -> Result<proto::Ack> {
+        let Some(request_id) = request_id else {
+            return Self::reimport_build_projects_on_host(this, tool, worktree_id, scope, None, cx)
+                .await;
+        };
+        let (abort, registration) = futures::future::AbortHandle::new_pair();
+        this.update(&mut cx, |store, cx| {
+            store.ensure_host_build_action_scope(tool, worktree_id, scope, cx)?;
+            let local = store
+                .as_local_mut()
+                .context("The project host is unavailable")?;
+            ensure!(
+                !local.remote_build_reimports.contains_key(&worktree_id),
+                "A build reimport is already active on the project host"
+            );
+            let session = local
+                .host_jvm_session
+                .as_mut()
+                .context("The project host is unavailable")?;
+            ensure!(
+                request_id > session.last_reimport_request_id,
+                "This build reimport request has already changed; refresh before retrying"
+            );
+            session.last_reimport_request_id = request_id;
+            local.remote_build_reimports.insert(
+                worktree_id,
+                HostJvmBuildReimport {
+                    stamp: scope.1,
+                    request_id,
+                    abort,
+                    import_token: None,
+                },
+            );
+            Ok::<_, anyhow::Error>(())
+        })?;
+        let result = futures::future::Abortable::new(
+            Self::reimport_build_projects_on_host(
+                this.clone(),
+                tool,
+                worktree_id,
+                scope,
+                Some(request_id),
+                cx.clone(),
+            ),
+            registration,
+        )
+        .await;
+        this.update(&mut cx, |store, _| {
+            if let Some(local) = store.as_local_mut()
+                && local
+                    .remote_build_reimports
+                    .get(&worktree_id)
+                    .is_some_and(|active| {
+                        active.stamp == scope.1 && active.request_id == request_id
+                    })
+            {
+                local.remote_build_reimports.remove(&worktree_id);
+            }
+        });
+        result.map_err(|_| RemoteJvmReimportCancelled)?
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    async fn handle_cancel_remote_jvm_build_reimport(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::CancelRemoteJvmBuildReimport>,
+        mut cx: AsyncApp,
+    ) -> Result<proto::CancelRemoteJvmBuildReimportResponse> {
+        ensure!(
+            envelope.original_sender_id.is_none(),
+            "Cancelling a build reimport requires a current direct Groovy connection"
+        );
+        let request = envelope.payload;
+        let worktree_id = WorktreeId::from_proto(request.worktree_id);
+        let stamp = JvmConsumerStamp {
+            peer: envelope.sender_id,
+            generation: request.session_generation,
+        };
+        let cancelled = this.update(&mut cx, |store, cx| {
+            store.ensure_host_jvm_consumer_scope(request.project_id, stamp.peer)?;
+            let local = store
+                .as_local()
+                .context("The project host is unavailable")?;
+            if !local
+                .host_jvm_session
+                .as_ref()
+                .is_some_and(|session| session.admits(stamp))
+            {
+                return Ok(false);
+            }
+            let Some(active) = local
+                .remote_build_reimports
+                .get(&worktree_id)
+                .filter(|active| active.stamp == stamp && active.request_id == request.request_id)
+            else {
+                return Ok(false);
+            };
+            let import_token = active.import_token;
+            active.abort.abort();
+            if let Some(token) = import_token {
+                store.cancel_selected_project_phase_for_token(token, cx)?;
+            }
+            Ok::<_, anyhow::Error>(true)
+        })?;
+        Ok(proto::CancelRemoteJvmBuildReimportResponse { cancelled })
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    async fn reimport_build_projects_on_host(
+        this: Entity<Self>,
+        tool: JvmBuildTool,
+        worktree_id: WorktreeId,
+        scope: (u64, JvmConsumerStamp),
+        request_id: Option<u64>,
+        mut cx: AsyncApp,
+    ) -> Result<proto::Ack> {
+        let name = tool.name();
+        let refresh = this.update(&mut cx, |store, cx| {
+            store.ensure_host_build_action_scope(tool, worktree_id, scope, cx)?;
+            if let Some(active) = store
+                .as_local()
+                .and_then(|local| local.remote_build_reimports.get(&worktree_id))
+            {
+                ensure!(
+                    active.stamp == scope.1 && Some(active.request_id) == request_id,
+                    "A build reimport is already active on the project host"
+                );
+            }
+            ensure!(
+                !store.jdtls_project_query_pending(worktree_id)
+                    && store.jdtls_project_import_token(worktree_id).is_none(),
+                "Java project metadata is already refreshing; wait and retry"
+            );
+            if store
+                .jdtls_project_snapshot(worktree_id)
+                .is_some_and(|(_, current)| current)
+            {
+                return Ok(None);
+            }
+            let server_id = store
+                .live_jdtls_server_id(worktree_id)
+                .context("Java language server is unavailable on the project host")?;
+            store.schedule_local_jdtls_project_refresh(
+                server_id,
+                worktree_id,
+                None,
+                true,
+                None,
+                None,
+                cx,
+            )?;
+            store
+                .jdtls_project_query_token(worktree_id)
+                .context("Java project refresh did not start on the host")
+                .map(Some)
+        })?;
+        if let Some(refresh) = refresh {
+            ensure!(
+                Self::wait_for_host_build_project_query(&this, tool, refresh, scope, &mut cx)
+                    .await?,
+                "Could not refresh current Java project ownership; check the host and retry reimporting"
+            );
+        }
+        let (import, token, _subscription) = this.update(&mut cx, |store, cx| {
+            store.ensure_host_build_action_scope(tool, worktree_id, scope, cx)?;
+            ensure!(
+                !store.jdtls_project_query_pending(worktree_id),
+                "Java project metadata is already refreshing; wait and retry"
+            );
+            let target = match tool {
+                JvmBuildTool::Maven => SelectedJdtlsPhaseTarget::SavedMaven {
+                    intent: store.effective_maven_selection(worktree_id, cx)?,
+                    reload_defaults: true,
+                    remote_scope: Some(scope),
+                },
+                JvmBuildTool::Gradle => SelectedJdtlsPhaseTarget::GradleModules {
+                    intent: store.effective_saved_gradle_selection(worktree_id, cx)?,
+                    remote_scope: Some(scope),
+                },
+            };
+            let import = store.execute_selected_local_jdtls_phase(worktree_id, target, cx)?;
+            let token = store
+                .jdtls_project_import_token(worktree_id)
+                .with_context(|| format!("{name} reimport did not start on the host"))?;
+            if let Some(active) = store
+                .as_local_mut()
+                .and_then(|local| local.remote_build_reimports.get_mut(&worktree_id))
+                .filter(|active| active.stamp == scope.1 && Some(active.request_id) == request_id)
+            {
+                active.import_token = Some(token);
+            }
+            let subscription = cx.observe_self(move |store, cx| {
+                if store.jdtls_project_import_token(worktree_id) == Some(token)
+                    && store
+                        .ensure_host_build_action_scope(tool, worktree_id, scope, cx)
+                        .is_err()
+                {
+                    store
+                        .cancel_selected_project_phase_for_token(token, cx)
+                        .log_err();
+                }
+            });
+            Ok::<_, anyhow::Error>((import, token, subscription))
+        })?;
+        let deadline = cx.background_executor().timer(Duration::from_secs(120));
+        match futures::future::select(import, Box::pin(deadline)).await {
+            Either::Left((result, _)) => result?,
+            Either::Right(_) => {
+                this.update(&mut cx, |store, cx| {
+                    store
+                        .cancel_selected_project_phase_for_token(token, cx)
+                        .log_err();
+                });
+                anyhow::bail!("{name} reimport timed out; check the project host and refresh")
+            }
+        }
+        let refresh = this.read_with(&cx, |store, cx| {
+            store.ensure_host_build_action_scope(tool, worktree_id, scope, cx)?;
+            Ok::<_, anyhow::Error>(store.jdtls_project_query_token(worktree_id))
+        })?;
+        if let Some(refresh) = refresh {
+            ensure!(
+                Self::wait_for_host_build_project_query(&this, tool, refresh, scope, &mut cx)
+                    .await?,
+                "{name} projects were reimported. Refresh Java project data on the host before retrying"
+            );
+        }
+        this.read_with(&cx, |store, cx| {
+            store.ensure_host_build_action_scope(tool, worktree_id, scope, cx)?;
+            ensure!(
+                store.jdtls_project_snapshot(worktree_id).is_some_and(|(snapshot, current)| {
+                    current && snapshot.server_id == token.server_id()
+                        && snapshot.generation > token.generation()
+                }),
+                "{name} projects were reimported, but current Java project data is unavailable; refresh the host and retry"
+            );
+            Ok::<_, anyhow::Error>(())
+        })?;
+        Ok(proto::Ack {})
+    }
+
+    #[cfg(feature = "jvm-tools")]
     async fn handle_get_jdtls_project_snapshot(
         this: Entity<Self>,
         envelope: TypedEnvelope<proto::GetJdtlsProjectSnapshot>,
@@ -14086,6 +15614,10 @@ impl LspStore {
         let request = envelope.payload;
         let response_limit = jvm_project::jdtls_snapshot_size_limit(request.protocol_version)?;
         let worktree_id = WorktreeId::from_proto(request.worktree_id);
+        let task_snapshot_request =
+            request.protocol_version >= 8 && envelope.original_sender_id.is_none();
+        let project_id = request.project_id;
+        let peer = envelope.sender_id;
         let (server_id, server, worktree, request_timeout) =
             this.update(&mut cx, |store, cx| {
                 store.host_jvm_snapshot_provider(
@@ -14096,8 +15628,73 @@ impl LspStore {
                     cx,
                 )
             })?;
+        // A fallback read can display dependencies but cannot authorize a Task.
+        // A current direct client can wait for the ordinary host-owned read refresh.
+        let refresh = this.update(&mut cx, |store, cx| {
+            if !task_snapshot_request || !store.host_jdtls_task_snapshot_allowed(project_id, peer) {
+                return Ok(None);
+            }
+            if let Some(state) = store.jdtls_projects.get(&worktree_id) {
+                ensure!(
+                    state.blocked_provider_import() != Some(server_id),
+                    "Host Java project import is blocked"
+                );
+                if state.import_operation().is_some()
+                    || state.failed_import() == Some(server_id)
+                    || (state.snapshot_is_current()
+                        && state
+                            .snapshot()
+                            .is_some_and(|snapshot| snapshot.server_id == server_id))
+                {
+                    return Ok(None);
+                }
+                if let Some(token) = state.pending_query()
+                    && token.server_id() == server_id
+                {
+                    return Ok(Some(token));
+                }
+            }
+            store.schedule_local_jdtls_project_refresh(
+                server_id,
+                worktree_id,
+                None,
+                true,
+                None,
+                None,
+                cx,
+            )?;
+            Ok::<_, anyhow::Error>(store.jdtls_project_query_token(worktree_id))
+        })?;
+        if let Some(token) = refresh {
+            let original_worktree = worktree.clone();
+            Self::wait_for_host_jdtls_query(
+                &this,
+                token,
+                move |store, cx| {
+                    store.host_jdtls_task_snapshot_allowed(project_id, peer)
+                        && store
+                            .ensure_host_jvm_snapshot_current(
+                                project_id,
+                                worktree_id,
+                                &original_worktree,
+                                server_id,
+                                "jdtls",
+                                "Java project",
+                                cx,
+                            )
+                            .is_ok()
+                },
+                "Java project metadata",
+                &mut cx,
+            )
+            .await?;
+        }
         let (cached_snapshot, host_generation) = this.update(&mut cx, |store, _| {
             let state = store.jdtls_projects.entry(worktree_id).or_default();
+            ensure!(
+                state.blocked_provider_import() != Some(server_id),
+                "Host Java project import is blocked"
+            );
             ensure!(
                 state.import_operation().is_none(),
                 "Java project import is in progress; retry after it completes"
@@ -14172,6 +15769,9 @@ impl LspStore {
                     .transpose()?
                     .flatten();
                 partial |= had_selection && maven_selection.is_none();
+                let host_operation_generation = (task_snapshot_request
+                    && store.host_jdtls_task_snapshot_allowed(project_id, peer))
+                .then_some(host_generation);
                 let response = proto::JdtlsProjectSnapshotResponse {
                     protocol_version: request.protocol_version,
                     request_id: request.request_id,
@@ -14188,6 +15788,7 @@ impl LspStore {
                         .collect::<Result<Vec<_>>>()?,
                     partial,
                     maven_selection,
+                    host_operation_generation,
                 };
                 ensure!(
                     response.encoded_len() <= response_limit,
@@ -14197,25 +15798,28 @@ impl LspStore {
             });
         }
         let background_executor = cx.background_executor().clone();
-        let (maven_root, imported_build_root) = this.read_with(&cx, |_, cx| {
+        let (worktree_root, maven_root, imported_build_root) = this.read_with(&cx, |_, cx| {
             let worktree = worktree.read(cx);
+            let worktree_root = worktree.abs_path().as_ref().to_path_buf();
             let maven_root = (request.protocol_version >= 2)
                 .then(|| jvm_build_provider_roots(worktree).1)
                 .flatten();
             let imported_build_root =
-                (request.protocol_version >= 4).then(|| worktree.abs_path().as_ref().to_path_buf());
-            (maven_root, imported_build_root)
+                (request.protocol_version >= 4).then(|| worktree_root.clone());
+            (worktree_root, maven_root, imported_build_root)
         });
-        let raw_projects = match jvm_project::query_jdtls_projects(
+        let query = match jvm_project::query_jdtls_projects(
             server,
             request_timeout,
             background_executor,
+            &worktree_root,
             maven_root,
             imported_build_root,
+            false,
         )
         .await
         {
-            Ok(query) => query.projects,
+            Ok(query) => query,
             Err(error) => {
                 log::warn!("Host JDTLS project query failed: {error:#}");
                 return Err(anyhow!("Could not read host Java project data"));
@@ -14241,7 +15845,7 @@ impl LspStore {
             let worktree = worktree.read(cx);
             let snapshot = worktree.snapshot();
             let (projects, partial) = jvm_project::projects_from_provider(
-                raw_projects,
+                query.projects,
                 &worktree.abs_path(),
                 worktree_id,
                 worktree.path_style(),
@@ -14259,8 +15863,9 @@ impl LspStore {
                         jvm_project::project_to_proto_for_version(project, request.protocol_version)
                     })
                     .collect::<Result<Vec<_>>>()?,
-                partial,
+                partial: partial || query.partial,
                 maven_selection: None,
+                host_operation_generation: None,
             };
             ensure!(
                 response.encoded_len() <= response_limit,
@@ -14284,8 +15889,8 @@ impl LspStore {
             "Kotlin workspace snapshot protocol mismatch"
         );
         let worktree_id = WorktreeId::from_proto(request.worktree_id);
-        let (server_id, server, worktree, request_timeout, background_executor) =
-            this.update(&mut cx, |store, cx| {
+        let (server_id, server, worktree, request_timeout, background_executor, generation) = this
+            .update(&mut cx, |store, cx| {
                 let (server_id, server, worktree, request_timeout) = store
                     .host_jvm_snapshot_provider(
                         request.project_id,
@@ -14294,12 +15899,18 @@ impl LspStore {
                         "Kotlin project",
                         cx,
                     )?;
+                let state = store.kotlin_workspace_projects.get(&worktree_id);
+                ensure!(
+                    state.is_none_or(|state| state.can_query(server_id)),
+                    "Host Kotlin project import is incomplete"
+                );
                 Ok::<_, anyhow::Error>((
                     server_id,
                     server,
                     worktree,
                     request_timeout,
                     cx.background_executor().clone(),
+                    state.map_or(0, KotlinWorkspaceState::generation),
                 ))
             })?;
         let bytes =
@@ -14322,6 +15933,14 @@ impl LspStore {
                 "Kotlin project",
                 cx,
             )?;
+            ensure!(
+                store
+                    .kotlin_workspace_projects
+                    .get(&worktree_id)
+                    .map_or(0, KotlinWorkspaceState::generation)
+                    == generation,
+                "Host Kotlin project changed during the dependency query"
+            );
             let worktree = worktree.read(cx);
             let snapshot = worktree.snapshot();
             let (projects, partial) = jvm_project::projects_from_kotlin_workspace(
@@ -14619,6 +16238,7 @@ impl LspStore {
         let state = self.jdtls_projects.get(&worktree_id)?;
         let snapshot = state.snapshot()?;
         (snapshot.worktree_id == worktree_id
+            && state.blocked_provider_import() != Some(snapshot.server_id)
             && self.provider_project_server_is_live(
                 snapshot.server_id,
                 worktree_id,
@@ -14664,7 +16284,7 @@ impl LspStore {
     pub fn jdtls_project_import_failed(&self, worktree_id: WorktreeId) -> bool {
         self.jdtls_projects
             .get(&worktree_id)
-            .and_then(|state| state.failed_import())
+            .and_then(|state| state.blocked_provider_import().or(state.failed_import()))
             .is_some_and(|server_id| {
                 self.provider_project_server_is_live(
                     server_id,
@@ -14692,6 +16312,27 @@ impl LspStore {
     #[cfg(feature = "jvm-tools")]
     pub fn jdtls_project_query_pending(&self, worktree_id: WorktreeId) -> bool {
         self.jdtls_project_query_token(worktree_id).is_some()
+    }
+
+    /// The identity of the live Java provider serving one worktree, used as
+    /// the causality anchor for activation triggers: ordinary refreshes keep
+    /// it while a replaced or vanished provider invalidates armed sequences.
+    #[cfg(feature = "jvm-tools")]
+    fn live_jdtls_server_id(&self, worktree_id: WorktreeId) -> Option<LanguageServerId> {
+        let server_id = self
+            .language_server_statuses
+            .iter()
+            .find(|(_, status)| {
+                status.name == LanguageServerName::new_static("jdtls")
+                    && status.worktree == Some(worktree_id)
+            })
+            .map(|(server_id, _)| *server_id)?;
+        self.provider_project_server_is_live(
+            server_id,
+            worktree_id,
+            LanguageServerName::new_static("jdtls"),
+        )
+        .then_some(server_id)
     }
 
     #[cfg(feature = "jvm-tools")]
@@ -14761,14 +16402,18 @@ impl LspStore {
     pub fn kotlin_workspace_query_pending(&self, worktree_id: WorktreeId) -> bool {
         self.kotlin_workspace_projects
             .get(&worktree_id)
-            .and_then(|state| state.pending_query())
-            .is_some_and(|token| {
-                token.worktree_id() == worktree_id
-                    && self.provider_project_server_is_live(
-                        token.server_id(),
-                        worktree_id,
-                        LanguageServerName::new_static("kotlin-lsp"),
-                    )
+            .and_then(|state| {
+                state
+                    .pending_query()
+                    .map(|token| token.server_id())
+                    .or(state.started_import())
+            })
+            .is_some_and(|server_id| {
+                self.provider_project_server_is_live(
+                    server_id,
+                    worktree_id,
+                    LanguageServerName::new_static("kotlin-lsp"),
+                )
             })
     }
 
@@ -14795,7 +16440,7 @@ impl LspStore {
     fn on_kotlin_workspace_import_event(
         &mut self,
         server_id: LanguageServerId,
-        event: kotlin_lsp_ext::KotlinImportEvent,
+        phase: proto::KotlinWorkspaceImportPhase,
         cx: &mut Context<Self>,
     ) {
         let worktree_ids = self
@@ -14808,29 +16453,138 @@ impl LspStore {
             .map(|(seed, _)| seed.worktree_id)
             .collect::<Vec<_>>();
         for worktree_id in worktree_ids {
-            let state = self
-                .kotlin_workspace_projects
-                .entry(worktree_id)
-                .or_default();
-            let update = match event {
-                kotlin_lsp_ext::KotlinImportEvent::Finished { successful: false } => {
-                    state.mark_import_failed(server_id)
-                }
-                kotlin_lsp_ext::KotlinImportEvent::Finished { successful: true } => {
-                    state.mark_import_succeeded(server_id)
-                }
-                kotlin_lsp_ext::KotlinImportEvent::Started => state.mark_stale(),
-            };
-            if let Err(error) = update {
-                log::warn!("Could not invalidate Kotlin workspace import: {error:#}");
-                continue;
+            self.apply_kotlin_import_event(server_id, worktree_id, phase, cx);
+        }
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    fn on_remote_kotlin_import_event(
+        &mut self,
+        server_id: LanguageServerId,
+        phase: proto::KotlinWorkspaceImportPhase,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(worktree_id) = self.remote_jvm_import_worktree(server_id, "kotlin-lsp", cx) {
+            self.apply_kotlin_import_event(server_id, worktree_id, phase, cx);
+        }
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    fn remote_jvm_import_worktree(
+        &self,
+        server_id: LanguageServerId,
+        provider: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Option<WorktreeId> {
+        if !self.as_remote().is_some_and(|remote| {
+            remote.upstream_project_id == proto::REMOTE_SERVER_PROJECT_ID
+                && remote
+                    .upstream_client
+                    .as_ref()
+                    .is_some_and(|client| !client.is_via_collab())
+        }) {
+            return None;
+        }
+        let worktree_id = self
+            .language_server_statuses
+            .get(&server_id)
+            .filter(|status| status.name == LanguageServerName::new_static(provider))
+            .and_then(|status| status.worktree)?;
+        if !self
+            .worktree_store
+            .read(cx)
+            .worktree_for_id(worktree_id, cx)
+            .is_some_and(|worktree| worktree.read(cx).is_visible())
+            || TrustedWorktrees::try_get_global(cx).is_none_or(|trusted| {
+                !trusted.update(cx, |trusted, cx| {
+                    trusted.can_trust(&self.worktree_store, worktree_id, cx)
+                })
+            })
+        {
+            return None;
+        }
+        Some(worktree_id)
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    fn on_jdtls_import_blocked(
+        &mut self,
+        server_id: LanguageServerId,
+        blocked: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let worktree_ids = self
+            .as_local()
+            .into_iter()
+            .flat_map(|local| local.language_server_ids.iter())
+            .filter(|(seed, server)| {
+                seed.name == LanguageServerName::new_static("jdtls") && server.id == server_id
+            })
+            .map(|(seed, _)| seed.worktree_id)
+            .collect::<Vec<_>>();
+        for worktree_id in worktree_ids {
+            self.apply_jdtls_import_blocked(server_id, worktree_id, blocked, cx);
+        }
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    fn apply_jdtls_import_blocked(
+        &mut self,
+        server_id: LanguageServerId,
+        worktree_id: WorktreeId,
+        blocked: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let state = self.jdtls_projects.entry(worktree_id).or_default();
+        match state.update_provider_import_blocked(server_id, blocked) {
+            Ok(false) => return,
+            Ok(true) => {}
+            Err(error) => {
+                log::warn!("Could not update blocked JDTLS import: {error:#}");
+                return;
             }
-            self.kotlin_workspace_refresh_tasks.remove(&worktree_id);
-            cx.notify();
-            if matches!(
-                event,
-                kotlin_lsp_ext::KotlinImportEvent::Finished { successful: true }
-            ) {
+        }
+        self.jdtls_refresh_tasks.remove(&worktree_id);
+        cx.notify();
+        if !blocked {
+            self.schedule_jdtls_project_refresh(server_id, worktree_id, cx);
+        }
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    fn apply_kotlin_import_event(
+        &mut self,
+        server_id: LanguageServerId,
+        worktree_id: WorktreeId,
+        phase: proto::KotlinWorkspaceImportPhase,
+        cx: &mut Context<Self>,
+    ) {
+        use proto::KotlinWorkspaceImportPhase::*;
+
+        let is_remote = self.as_remote().is_some();
+        let state = self
+            .kotlin_workspace_projects
+            .entry(worktree_id)
+            .or_default();
+        if is_remote && phase != KotlinWorkspaceImportSucceeded {
+            state.invalidate_server(server_id);
+        }
+        let update = match phase {
+            KotlinWorkspaceImportStarted => state.mark_import_started(server_id),
+            KotlinWorkspaceImportFailed => state.mark_import_failed(server_id),
+            KotlinWorkspaceImportSucceeded => state.mark_import_succeeded(server_id),
+        };
+        if let Err(error) = update {
+            log::warn!("Could not invalidate Kotlin workspace import: {error:#}");
+            return;
+        }
+        self.kotlin_workspace_refresh_tasks.remove(&worktree_id);
+        cx.notify();
+
+        if phase == KotlinWorkspaceImportSucceeded {
+            if is_remote {
+                self.schedule_remote_kotlin_workspace_refresh(server_id, worktree_id, cx);
+            } else {
                 self.schedule_kotlin_workspace_refresh(server_id, worktree_id, cx);
             }
         }
@@ -14862,12 +16616,14 @@ impl LspStore {
         {
             return;
         }
-        let Ok(token) = self
+        let state = self
             .kotlin_workspace_projects
             .entry(worktree_id)
-            .or_default()
-            .begin(server_id, worktree_id)
-        else {
+            .or_default();
+        if !state.can_query(server_id) {
+            return;
+        }
+        let Ok(token) = state.begin(server_id, worktree_id) else {
             log::warn!("Remote Kotlin workspace generation exhausted");
             return;
         };
@@ -14986,12 +16742,14 @@ impl LspStore {
         {
             return;
         }
-        let Ok(token) = self
+        let state = self
             .kotlin_workspace_projects
             .entry(worktree_id)
-            .or_default()
-            .begin(server_id, worktree_id)
-        else {
+            .or_default();
+        if !state.can_query(server_id) {
+            return;
+        }
+        let Ok(token) = state.begin(server_id, worktree_id) else {
             log::warn!("Kotlin workspace generation exhausted");
             return;
         };
@@ -15070,6 +16828,30 @@ impl LspStore {
     }
 
     #[cfg(feature = "jvm-tools")]
+    fn refresh_remote_jvm_paths(&mut self, worktree_id: WorktreeId, cx: &mut Context<Self>) {
+        if !self.as_remote().is_some_and(|remote| {
+            remote.upstream_project_id == proto::REMOTE_SERVER_PROJECT_ID
+                && remote
+                    .upstream_client
+                    .as_ref()
+                    .is_some_and(|client| !client.is_via_collab())
+        }) {
+            return;
+        }
+        if let Some(state) = self.jdtls_projects.get_mut(&worktree_id) {
+            state.invalidate_worktree(worktree_id);
+            self.jdtls_refresh_tasks.remove(&worktree_id);
+            self.refresh_jdtls_project(worktree_id, cx);
+        }
+        if let Some(state) = self.kotlin_workspace_projects.get_mut(&worktree_id) {
+            state.invalidate_worktree(worktree_id);
+            self.kotlin_workspace_refresh_tasks.remove(&worktree_id);
+            self.refresh_kotlin_workspace(worktree_id, cx);
+        }
+        cx.notify();
+    }
+
+    #[cfg(feature = "jvm-tools")]
     pub fn invalidate_remote_jvm_projects(&mut self, cx: &mut Context<Self>) {
         if self.as_remote().is_none() {
             return;
@@ -15108,11 +16890,22 @@ impl LspStore {
             .map(|(server_id, _)| *server_id);
         if let Some(server_id) = server_id {
             if self.as_local().is_some() {
+                // A replacement read loses previously configured facts once the snapshot is stale.
+                if let Some(read) = self
+                    .jdtls_refresh_tasks
+                    .get(&worktree_id)
+                    .and_then(|task| task.snapshot_read)
+                    && read.server_id() == server_id
+                    && self.jdtls_project_query_token(worktree_id) == Some(read)
+                {
+                    return;
+                }
                 self.schedule_local_jdtls_project_refresh(
                     server_id,
                     worktree_id,
                     None,
                     true,
+                    None,
                     None,
                     cx,
                 )
@@ -15180,6 +16973,63 @@ impl LspStore {
             .language_server_for_id(server_id)
             .context("Java language server is unavailable; check extension setup")?;
         let mut selection = match target {
+            SelectedJdtlsPhaseTarget::ReloadBuilds { maven, gradle, .. } => {
+                let maven = maven
+                    .as_ref()
+                    .map(|target| {
+                        self.selected_jdtls_phase_provider(worktree_id, target, phase, cx)
+                            .map(|(_, _, _, prepared)| Box::new(prepared))
+                    })
+                    .transpose()?;
+                let gradle = gradle
+                    .as_ref()
+                    .map(|target| {
+                        self.selected_jdtls_phase_provider(worktree_id, target, phase, cx)
+                            .map(|(_, _, _, prepared)| Box::new(prepared))
+                    })
+                    .transpose()?;
+                return Ok((
+                    server_id,
+                    server,
+                    worktree,
+                    PreparedJdtlsPhase::ReloadBuilds { maven, gradle },
+                ));
+            }
+            SelectedJdtlsPhaseTarget::StartupDefault(provider) => {
+                let location = SettingsLocation {
+                    worktree_id,
+                    path: RelPath::empty(),
+                };
+                let settings = ProjectSettings::get(Some(location), cx);
+                let controls = settings
+                    .jvm_build_selection_intent(SettingsStore::global(cx), location)?
+                    .startup_import_controls();
+                ensure!(
+                    controls.uncontrolled_default() == Some(*provider),
+                    "Saved JVM startup settings changed; restart the language server before retrying"
+                );
+                let entries = worktree.read(cx).snapshot();
+                let roots = jvm_project::imported_build_read_roots(
+                    server
+                        .workspace_folders()
+                        .iter()
+                        .map(|folder| folder.as_str().to_owned()),
+                    entries.abs_path().as_ref(),
+                )?;
+                ensure!(
+                    roots.iter().any(|root| root == entries.abs_path().as_ref()),
+                    "Java tooling does not own the startup worktree; review initialized folders and restart before retrying"
+                );
+                let defaults = match provider {
+                    jvm_project::JdtlsStartupDefault::Maven => StartupDefaultRoots::Maven(
+                        jvm_project::MavenDefaultImportRootsQuery::new(&entries, worktree_id)?,
+                    ),
+                    jvm_project::JdtlsStartupDefault::Gradle => StartupDefaultRoots::Gradle(
+                        jvm_project::GradleDefaultImportRootsQuery::new(&entries, worktree_id)?,
+                    ),
+                };
+                PreparedJdtlsPhase::StartupDefault(roots, Box::new(defaults))
+            }
             SelectedJdtlsPhaseTarget::Maven(poms) => {
                 let worktree = worktree.read(cx);
                 ensure!(
@@ -15291,14 +17141,40 @@ impl LspStore {
                 };
                 PreparedJdtlsPhase::MavenReactor(selection)
             }
-            SelectedJdtlsPhaseTarget::SavedMaven(intent) => {
-                let pom_masks = intent.ignored_pom_patterns.clone();
+            SelectedJdtlsPhaseTarget::SavedMaven {
+                intent,
+                reload_defaults,
+                remote_scope,
+            } => {
+                if let Some(scope) = *remote_scope {
+                    self.ensure_host_build_action_scope(
+                        JvmBuildTool::Maven,
+                        worktree_id,
+                        scope,
+                        cx,
+                    )?;
+                }
                 ensure!(
-                    &self.effective_saved_maven_selection(worktree_id, cx)? == intent,
+                    self.effective_maven_selection(worktree_id, cx)?.as_ref() == intent.as_ref(),
                     "Saved Maven selection changed during application; import may be partial, review settings and refresh before retrying"
                 );
+                let mut content = intent.clone().unwrap_or_default();
+                let pom_masks = content.ignored_pom_patterns.clone();
+                let entries = worktree.read(cx).snapshot();
+                let reload_inputs = (*reload_defaults && content.selected_poms.is_none())
+                    .then(|| jvm_project::default_maven_import_inputs(&entries, worktree_id))
+                    .transpose()?;
+                if let Some(inputs) = &reload_inputs {
+                    content.selected_poms = Some(
+                        inputs
+                            .iter()
+                            .map(|pom| pom.path.as_unix_str().to_owned())
+                            .collect(),
+                    );
+                }
                 let content = settings::JvmBuildSettingsContent {
-                    maven: Some(intent.clone()),
+                    reload: None,
+                    maven: Some(content),
                     gradle: None,
                 };
                 let settings = jvm_project::JvmBuildSelectionIntent::from_settings(Some(&content))?;
@@ -15326,7 +17202,6 @@ impl LspStore {
                         "Current complete Maven ownership is unavailable; refresh before applying ignored projects"
                     );
                 }
-                let entries = worktree.read(cx).snapshot();
                 let default_inputs = (intent.selected_poms.is_none()
                     && (!intent.ignored_projects.is_empty()
                         || !intent.ignored_pom_patterns.is_empty()))
@@ -15347,6 +17222,18 @@ impl LspStore {
                 };
                 let mut targets = Vec::new();
                 if let Some(plan) = plan {
+                    if let Some((project_id, stamp)) = *remote_scope {
+                        for pom in &plan.selected_poms {
+                            let directory = ProjectPath {
+                                worktree_id,
+                                path: Arc::from(pom.path.parent().unwrap_or(RelPath::empty())),
+                            };
+                            self.host_jvm_operation_session(project_id, stamp, &directory, cx)?;
+                        }
+                        for directory in &plan.unlink_projects {
+                            self.host_jvm_operation_session(project_id, stamp, directory, cx)?;
+                        }
+                    }
                     ensure!(
                         plan.ignored_projects.iter().all(|path| {
                             project_input_is_visible(
@@ -15381,7 +17268,7 @@ impl LspStore {
                 }
                 PreparedJdtlsPhase::SavedMaven {
                     phases: prepared,
-                    default_inputs,
+                    default_inputs: reload_inputs.or(default_inputs),
                 }
             }
             SelectedJdtlsPhaseTarget::GradleGraph {
@@ -15476,7 +17363,18 @@ impl LspStore {
                     configuration,
                 )?)
             }
-            SelectedJdtlsPhaseTarget::GradleModules(intent) => {
+            SelectedJdtlsPhaseTarget::GradleModules {
+                intent,
+                remote_scope,
+            } => {
+                if let Some(scope) = remote_scope {
+                    self.ensure_host_build_action_scope(
+                        JvmBuildTool::Gradle,
+                        worktree_id,
+                        *scope,
+                        cx,
+                    )?;
+                }
                 let mut ignored = Vec::new();
                 let mut ignored_root = false;
                 let mut default_roots = None;
@@ -15508,8 +17406,16 @@ impl LspStore {
                         .flatten()
                 };
                 if let Some(scoped) = scoped {
+                    ensure!(
+                        remote_scope.is_none() || !scoped.is_empty_selection(),
+                        "Select a Gradle build on the project host before reimporting"
+                    );
                     PreparedJdtlsPhase::GradleScoped(Box::new(scoped))
                 } else {
+                    ensure!(
+                        remote_scope.is_none(),
+                        "Scoped Gradle reimport is unavailable; check the Groovy provider on the project host and refresh"
+                    );
                     if let Some(intent) = intent {
                         if intent.selected_build_files.is_none()
                             && intent
@@ -15708,14 +17614,7 @@ impl LspStore {
         };
         ensure!(
             selection.default_maven_inputs().is_none()
-                || server
-                    .capabilities()
-                    .execute_command_provider
-                    .as_ref()
-                    .is_some_and(|provider| provider
-                        .commands
-                        .iter()
-                        .any(|command| { command == "groovy.maven.defaultImportRoots" })),
+                || jvm_project::MavenDefaultImportRootsQuery::is_supported(&server),
             "Maven default-root discovery provider is unavailable; check extension setup or select explicit POM roots and refresh before retrying"
         );
         ensure!(
@@ -15725,20 +17624,12 @@ impl LspStore {
                     default_roots: Some(_),
                     ..
                 }
-            ) || server
-                .capabilities()
-                .execute_command_provider
-                .as_ref()
-                .is_some_and(|provider| {
-                    provider
-                        .commands
-                        .iter()
-                        .any(|command| command == "groovy.gradle.defaultImportRoots")
-                }),
+            ) || jvm_project::GradleDefaultImportRootsQuery::is_supported(&server),
             "Gradle default-root discovery provider is unavailable; check extension setup or select explicit build files and refresh before retrying"
         );
         ensure!(
-            matches!(target, SelectedJdtlsPhaseTarget::SavedMaven(_))
+            matches!(target, SelectedJdtlsPhaseTarget::SavedMaven { .. })
+                || matches!(&selection, PreparedJdtlsPhase::StartupDefault(..))
                 || matches!(&selection, PreparedJdtlsPhase::GradleScoped(_))
                 || server
                     .capabilities()
@@ -15940,26 +17831,213 @@ impl LspStore {
     }
 
     #[cfg(feature = "jvm-tools")]
+    fn register_open_loose_java_source(
+        &mut self,
+        source: ProjectPath,
+        server: Arc<LanguageServer>,
+        deferred: Option<LooseJavaSourceRegistration>,
+        cx: &mut Context<Self>,
+    ) {
+        let server_id = server.server_id();
+        let worktree_id = source.worktree_id;
+        let capture = move |store: &Self, source: &ProjectPath, cx: &mut Context<Self>| {
+            let worktree = store
+                .worktree_store
+                .read(cx)
+                .worktree_for_id(worktree_id, cx)?;
+            let entries = worktree.read(cx).snapshot();
+            if !worktree.read(cx).is_local()
+                || !worktree.read(cx).is_visible()
+                || !store
+                    .language_server_statuses
+                    .get(&server_id)
+                    .is_some_and(|status| status.worktree == Some(worktree_id))
+                || !TrustedWorktrees::try_get_global(cx)?.update(cx, |trusted, cx| {
+                    trusted.can_trust(&store.worktree_store, worktree_id, cx)
+                })
+            {
+                return None;
+            }
+            let location = SettingsLocation {
+                worktree_id,
+                path: RelPath::empty(),
+            };
+            let settings = SettingsStore::global(cx);
+            ProjectSettings::get(Some(location), cx)
+                .jvm_build_selection_intent(settings, location)
+                .ok()?
+                .startup_import_controls()
+                .uncontrolled_default()?;
+            let buffer = store.buffer_store.read(cx).get_by_path(source)?;
+            let buffer_id = buffer.read(cx).remote_id();
+            store
+                .as_local()?
+                .buffer_snapshots
+                .get(&buffer_id)?
+                .get(&server_id)?;
+            Some((
+                worktree,
+                entries.abs_path().clone(),
+                LooseJavaSourceRegistration {
+                    entry: jvm_project::loose_java_startup_entry(&entries, &source.path)?,
+                    settings_revision: settings.observed_revision()?,
+                    buffer_id,
+                },
+            ))
+        };
+        let Some(authorization) = capture(self, &source, cx) else {
+            return;
+        };
+        if deferred.is_some_and(|deferred| deferred != authorization.2) {
+            return;
+        }
+        let current_generation = move |store: &Self| {
+            let state = store.jdtls_projects.get(&worktree_id)?;
+            (state.snapshot_is_current() && state.snapshot()?.server_id == server_id)
+                .then(|| state.generation())
+        };
+        let startup_pending = self
+            .as_local()
+            .and_then(|local| local.language_servers.get(&server_id))
+            .is_some_and(|state| match state {
+                LanguageServerState::Running {
+                    pending_startup_default,
+                    pending_maven_startup,
+                    pending_gradle_startup,
+                    ..
+                } => {
+                    pending_startup_default.is_some()
+                        || pending_maven_startup.is_some()
+                        || pending_gradle_startup.is_some()
+                }
+                LanguageServerState::Starting { .. } => false,
+            });
+        let generation = current_generation(self);
+        if startup_pending || generation.is_none() {
+            if self
+                .jdtls_projects
+                .get(&worktree_id)
+                .is_some_and(|state| state.failed_import() == Some(server_id))
+            {
+                return;
+            }
+            if let Some(LanguageServerState::Running {
+                deferred_loose_java_sources,
+                ..
+            }) = self
+                .as_local_mut()
+                .and_then(|local| local.language_servers.get_mut(&server_id))
+                && (deferred_loose_java_sources.len() < 128
+                    || deferred_loose_java_sources.contains_key(&source))
+            {
+                deferred_loose_java_sources.insert(source, authorization.2);
+            }
+            return;
+        }
+        let (_, root, registration) = &authorization;
+        let root = root.clone();
+        let buffer_id = registration.buffer_id;
+        let request_timeout = ProjectSettings::get_global(cx)
+            .global_lsp_settings
+            .get_request_timeout();
+        cx.spawn(async move |this, cx| {
+            if !this.update(cx, |store, cx| {
+                current_generation(store) == generation
+                    && capture(store, &source, cx).as_ref() == Some(&authorization)
+            })? {
+                return Ok(());
+            }
+            let registered = jvm_project::add_loose_java_startup_source(
+                &server,
+                &root,
+                &root.join(source.path.as_std_path()),
+                request_timeout,
+            )
+            .await?;
+            if registered {
+                this.update(cx, |store, cx| {
+                    if current_generation(store) != generation
+                        || capture(store, &source, cx).as_ref() != Some(&authorization)
+                    {
+                        return Ok(());
+                    }
+                    let Some(buffer) = store.buffer_store.read(cx).get_by_path(&source) else {
+                        return Ok(());
+                    };
+                    let snapshot = buffer.read(cx).text_snapshot();
+                    let Some(versions) = store
+                        .as_local_mut()
+                        .and_then(|local| local.buffer_snapshots.get_mut(&buffer_id))
+                        .and_then(|servers| servers.get_mut(&server_id))
+                    else {
+                        return Ok(());
+                    };
+                    let version = versions
+                        .last()
+                        .and_then(|previous| previous.version.checked_add(1))
+                        .context("Could not advance the Java document version")?;
+                    let uri = file_path_to_lsp_url(&root.join(source.path.as_std_path()))?;
+                    // The existing compilation unit can still point at the default project.
+                    server.notify::<lsp::notification::DidCloseTextDocument>(
+                        lsp::DidCloseTextDocumentParams {
+                            text_document: lsp::TextDocumentIdentifier::new(uri.clone()),
+                        },
+                    )?;
+                    server.notify::<lsp::notification::DidOpenTextDocument>(
+                        lsp::DidOpenTextDocumentParams {
+                            text_document: lsp::TextDocumentItem::new(
+                                uri,
+                                "java".to_owned(),
+                                version,
+                                snapshot.text(),
+                            ),
+                        },
+                    )?;
+                    versions.push(LspBufferSnapshot {
+                        version,
+                        snapshot,
+                        fallback_definition_refreshed: false,
+                    });
+                    Ok::<_, anyhow::Error>(())
+                })??;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    #[cfg(feature = "jvm-tools")]
     fn clear_pending_jvm_startup(
         &mut self,
         server_id: LanguageServerId,
         target: Option<&SelectedJdtlsPhaseTarget>,
     ) {
         if let Some(LanguageServerState::Running {
+            pending_startup_default,
             pending_maven_startup,
             pending_gradle_startup,
+            deferred_loose_java_sources,
             ..
         }) = self
             .as_local_mut()
             .and_then(|local| local.language_servers.get_mut(&server_id))
         {
-            if target.is_none_or(|target| matches!(target, SelectedJdtlsPhaseTarget::SavedMaven(_)))
+            if target.is_none() {
+                deferred_loose_java_sources.clear();
+            }
+            if target
+                .is_none_or(|target| matches!(target, SelectedJdtlsPhaseTarget::StartupDefault(_)))
+            {
+                *pending_startup_default = None;
+            }
+            if target
+                .is_none_or(|target| matches!(target, SelectedJdtlsPhaseTarget::SavedMaven { .. }))
             {
                 *pending_maven_startup = None;
             }
-            if target
-                .is_none_or(|target| matches!(target, SelectedJdtlsPhaseTarget::GradleModules(_)))
-            {
+            if target.is_none_or(|target| {
+                matches!(target, SelectedJdtlsPhaseTarget::GradleModules { .. })
+            }) {
                 *pending_gradle_startup = None;
             }
         }
@@ -15979,8 +18057,8 @@ impl LspStore {
         {
             return;
         }
-        // Empty Maven selection completes without a phase or follow-up read.
-        for _ in 0..2 {
+        // An empty saved selection can complete without a phase or follow-up read.
+        for _ in 0..3 {
             if self.jdtls_projects.get(&worktree_id).is_none_or(|state| {
                 !state.snapshot_is_current()
                     || state
@@ -15996,21 +18074,52 @@ impl LspStore {
                 .and_then(|local| local.language_servers.get_mut(&server_id))
             {
                 Some(LanguageServerState::Running {
+                    pending_startup_default,
                     pending_maven_startup,
                     pending_gradle_startup,
                     ..
-                }) => pending_maven_startup
+                }) => pending_startup_default
                     .take()
-                    .map(|intent| intent.map(SelectedJdtlsPhaseTarget::SavedMaven))
+                    .map(|provider| Ok(SelectedJdtlsPhaseTarget::StartupDefault(provider)))
+                    .or_else(|| {
+                        pending_maven_startup.take().map(|intent| {
+                            intent.map(|intent| SelectedJdtlsPhaseTarget::SavedMaven {
+                                intent: Some(intent),
+                                reload_defaults: false,
+                                remote_scope: None,
+                            })
+                        })
+                    })
                     .or_else(|| {
                         pending_gradle_startup.take().map(|intent| {
-                            intent
-                                .map(|intent| SelectedJdtlsPhaseTarget::GradleModules(Some(intent)))
+                            intent.map(|intent| SelectedJdtlsPhaseTarget::GradleModules {
+                                intent: Some(intent),
+                                remote_scope: None,
+                            })
                         })
                     }),
                 _ => None,
             };
             let Some(target) = target else {
+                if let Some(LanguageServerState::Running {
+                    server,
+                    deferred_loose_java_sources,
+                    ..
+                }) = self
+                    .as_local_mut()
+                    .and_then(|local| local.language_servers.get_mut(&server_id))
+                {
+                    let server = server.clone();
+                    let sources = std::mem::take(deferred_loose_java_sources);
+                    for (source, registration) in sources {
+                        self.register_open_loose_java_source(
+                            source,
+                            server.clone(),
+                            Some(registration),
+                            cx,
+                        );
+                    }
+                }
                 return;
             };
             let result = target.map_err(anyhow::Error::msg).and_then(|target| {
@@ -16037,17 +18146,26 @@ impl LspStore {
         worktree_id: WorktreeId,
         cx: &App,
     ) -> Result<settings::MavenBuildSettingsContent> {
+        self.effective_maven_selection(worktree_id, cx)?
+            .context("Saved Maven settings are absent; select build roots or use provider defaults")
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    fn effective_maven_selection(
+        &self,
+        worktree_id: WorktreeId,
+        cx: &App,
+    ) -> Result<Option<settings::MavenBuildSettingsContent>> {
         let location = SettingsLocation {
             worktree_id,
             path: RelPath::empty(),
         };
         let settings = ProjectSettings::get(Some(location), cx);
         settings.jvm_build_selection_intent(SettingsStore::global(cx), location)?;
-        settings
+        Ok(settings
             .jvm_builds
             .as_ref()
-            .and_then(|settings| settings.maven.clone())
-            .context("Saved Maven settings are absent; select build roots or use provider defaults")
+            .and_then(|settings| settings.maven.clone()))
     }
 
     #[cfg(feature = "jvm-tools")]
@@ -16074,12 +18192,424 @@ impl LspStore {
         worktree_id: WorktreeId,
         cx: &mut Context<Self>,
     ) -> Result<Task<Result<()>>> {
-        let intent = self.effective_saved_maven_selection(worktree_id, cx)?;
-        self.execute_selected_local_jdtls_phase(
+        self.import_local_jvm_build(worktree_id, LocalJvmBuildImport::SavedMaven, cx)
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    pub fn reload_local_maven_projects(
+        &mut self,
+        worktree_id: WorktreeId,
+        cx: &mut Context<Self>,
+    ) -> Result<Task<Result<()>>> {
+        self.import_local_jvm_build(worktree_id, LocalJvmBuildImport::ReloadMaven, cx)
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    pub fn reload_local_jvm_builds(
+        &mut self,
+        worktree_id: WorktreeId,
+        cx: &mut Context<Self>,
+    ) -> Result<Task<Result<()>>> {
+        self.reload_jvm_builds(worktree_id, false, cx)
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    pub fn import_local_jvm_build(
+        &mut self,
+        worktree_id: WorktreeId,
+        action: LocalJvmBuildImport,
+        cx: &mut Context<Self>,
+    ) -> Result<Task<Result<()>>> {
+        if matches!(action, LocalJvmBuildImport::ReloadAll) {
+            return self.reload_local_jvm_builds(worktree_id, cx);
+        }
+        let target = self.local_jvm_build_import_target(worktree_id, action, cx)?;
+        self.execute_selected_local_jdtls_phase(worktree_id, target, cx)
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    pub fn check_local_jvm_build_import(
+        &self,
+        worktree_id: WorktreeId,
+        action: LocalJvmBuildImport,
+        cx: &mut Context<Self>,
+    ) -> Result<bool> {
+        ensure!(
+            self.jdtls_projects
+                .get(&worktree_id)
+                .is_none_or(|state| state.import_operation().is_none()),
+            "Java project import is in progress; wait or cancel before importing"
+        );
+        let target = self.local_jvm_build_import_target(worktree_id, action, cx)?;
+        let (_, _, _, prepared) =
+            self.selected_jdtls_phase_provider(worktree_id, &target, None, cx)?;
+        Ok(!prepared.is_empty_import())
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    fn local_jvm_build_import_target(
+        &self,
+        worktree_id: WorktreeId,
+        action: LocalJvmBuildImport,
+        cx: &App,
+    ) -> Result<SelectedJdtlsPhaseTarget> {
+        Ok(match action {
+            LocalJvmBuildImport::SavedMaven => SelectedJdtlsPhaseTarget::SavedMaven {
+                intent: Some(self.effective_saved_maven_selection(worktree_id, cx)?),
+                reload_defaults: false,
+                remote_scope: None,
+            },
+            LocalJvmBuildImport::ReloadMaven => SelectedJdtlsPhaseTarget::SavedMaven {
+                intent: self.effective_maven_selection(worktree_id, cx)?,
+                reload_defaults: true,
+                remote_scope: None,
+            },
+            LocalJvmBuildImport::GradleSelection => SelectedJdtlsPhaseTarget::GradleModules {
+                intent: self.effective_saved_gradle_selection(worktree_id, cx)?,
+                remote_scope: None,
+            },
+            LocalJvmBuildImport::ReloadAll => self.jvm_reload_target(worktree_id, false, cx)?,
+        })
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    fn schedule_jvm_reload(
+        &mut self,
+        worktree_id: WorktreeId,
+        changes: &UpdatedEntriesSet,
+        cx: &mut Context<Self>,
+    ) {
+        use settings::JvmBuildReload;
+
+        let Some(state) = self.jdtls_projects.get(&worktree_id) else {
+            return;
+        };
+        let Some(snapshot) = state.snapshot() else {
+            return;
+        };
+        let server_id = snapshot.server_id;
+        if self.as_local().is_none() || state.failed_import().is_some() {
+            return;
+        }
+        let location = SettingsLocation {
             worktree_id,
-            SelectedJdtlsPhaseTarget::SavedMaven(intent),
-            cx,
-        )
+            path: RelPath::empty(),
+        };
+        let policy = ProjectSettings::get(Some(location), cx)
+            .jvm_builds
+            .as_ref()
+            .and_then(|builds| builds.reload)
+            .unwrap_or_default();
+        if policy == JvmBuildReload::Manual {
+            return;
+        }
+        let Some(worktree) = self
+            .worktree_store
+            .read(cx)
+            .worktree_for_id(worktree_id, cx)
+        else {
+            return;
+        };
+        if !worktree.read(cx).is_local() || !worktree.read(cx).is_visible() {
+            return;
+        }
+        let mut changed = self
+            .pending_jvm_reloads
+            .remove(&worktree_id)
+            .map(|pending| pending.changed)
+            .unwrap_or_default();
+        let worktree = worktree.read(cx);
+        for (path, _, change) in changes.iter() {
+            if *change == PathChange::Loaded
+                || matches!(path.file_name(), Some(".project" | ".classpath"))
+                || !jvm_project::is_project_input(path)
+            {
+                continue;
+            }
+            let entry = worktree.entry_for_path(path);
+            if entry.is_some_and(|entry| entry.is_private || entry.is_external || entry.is_ignored)
+            {
+                continue;
+            }
+            let mtime = entry.and_then(|entry| entry.mtime);
+            let update = changed.entry(path.clone()).or_insert(JvmReloadChange {
+                mtime,
+                saved_in_editor: false,
+            });
+            if update.mtime != mtime {
+                *update = JvmReloadChange {
+                    mtime,
+                    saved_in_editor: false,
+                };
+            }
+            if changed.len() > 128 {
+                log::warn!(
+                    "Automatic JVM reload exceeds the input limit; reload the build explicitly"
+                );
+                return;
+            }
+        }
+        if changed.is_empty() {
+            return;
+        }
+        let generation = state.generation();
+        let revision = SettingsStore::global(cx).observed_revision();
+        let timer = cx.background_executor().timer(Duration::from_millis(300));
+        let task = cx.spawn(async move |this, cx| {
+            timer.await;
+            this.update(cx, |store, cx| {
+                let Some(pending) = store.pending_jvm_reloads.remove(&worktree_id) else {
+                    return;
+                };
+                if revision.is_none()
+                    || SettingsStore::global(cx).observed_revision() != revision
+                    || store.jdtls_projects.get(&worktree_id).is_none_or(|state| {
+                        state.generation() != generation
+                            || state.failed_import().is_some()
+                            || state.import_operation().is_some()
+                            || state
+                                .snapshot()
+                                .is_none_or(|snapshot| snapshot.server_id != server_id)
+                    })
+                    || (policy == JvmBuildReload::ExternalChanges
+                        && pending
+                            .changed
+                            .values()
+                            .all(|change| change.saved_in_editor))
+                {
+                    return;
+                }
+                if !TrustedWorktrees::try_get_global(cx).is_some_and(|trusted| {
+                    trusted.update(cx, |trusted, cx| {
+                        trusted.can_trust(&store.worktree_store, worktree_id, cx)
+                    })
+                }) {
+                    return;
+                }
+                if let Err(error) = store.schedule_local_jdtls_project_refresh(
+                    server_id,
+                    worktree_id,
+                    None,
+                    false,
+                    None,
+                    None,
+                    cx,
+                ) {
+                    log::warn!(
+                        "Automatic JVM reload could not read current project ownership: {error:#}"
+                    );
+                    return;
+                }
+                if let Some(query) = store.jdtls_project_query_token(worktree_id)
+                    && let Some(revision) = revision
+                    && let Some(LanguageServerState::Running {
+                        reload_after_snapshot,
+                        ..
+                    }) = store
+                        .as_local_mut()
+                        .and_then(|local| local.language_servers.get_mut(&server_id))
+                {
+                    *reload_after_snapshot = Some((query, revision));
+                }
+            })
+            .log_err();
+        });
+        self.pending_jvm_reloads.insert(
+            worktree_id,
+            PendingJvmReload {
+                changed,
+                _task: task,
+            },
+        );
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    fn reload_jvm_builds(
+        &mut self,
+        worktree_id: WorktreeId,
+        after_build_change: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<Task<Result<()>>> {
+        let task = match self.reload_jvm_builds_inner(worktree_id, after_build_change, cx) {
+            Ok(task) => task,
+            Err(error) => {
+                self.cancel_jvm_trigger(worktree_id, crate::task_store::JvmTaskTrigger::AfterSync);
+                return Err(error);
+            }
+        };
+        // An armed after-sync activation is joined to this reload: a failed
+        // reload drops the activation instead of leaving it armed, and the
+        // completing caller releases it causally after observing success.
+        if !self
+            .pending_jvm_triggers
+            .contains_key(&(worktree_id, crate::task_store::JvmTaskTrigger::AfterSync))
+        {
+            return Ok(task);
+        }
+        Ok(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |store, cx| {
+                if result.is_err() {
+                    store.cancel_jvm_trigger(
+                        worktree_id,
+                        crate::task_store::JvmTaskTrigger::AfterSync,
+                    );
+                    cx.notify();
+                }
+            })
+            .log_err();
+            result
+        }))
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    fn reload_jvm_builds_inner(
+        &mut self,
+        worktree_id: WorktreeId,
+        after_build_change: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<Task<Result<()>>> {
+        let target = self.jvm_reload_target(worktree_id, after_build_change, cx)?;
+        self.execute_selected_local_jdtls_phase(worktree_id, target, cx)
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    fn jvm_reload_target(
+        &self,
+        worktree_id: WorktreeId,
+        after_build_change: bool,
+        cx: &App,
+    ) -> Result<SelectedJdtlsPhaseTarget> {
+        let worktree = self
+            .worktree_store
+            .read(cx)
+            .worktree_for_id(worktree_id, cx)
+            .context("JVM project folder is unavailable; reopen it")?;
+        let entries = worktree.read(cx).snapshot();
+        let maven = self.effective_maven_selection(worktree_id, cx)?;
+        let gradle = self.effective_saved_gradle_selection(worktree_id, cx)?;
+        let has_maven = maven.is_some()
+            || !jvm_project::default_maven_import_inputs(&entries, worktree_id)?.is_empty();
+        let has_gradle = gradle.is_some()
+            || !jvm_project::default_gradle_import_inputs(&entries, worktree_id)?.is_empty();
+        ensure!(
+            has_maven || has_gradle,
+            "No Maven or Gradle build inputs are available for reload"
+        );
+        Ok(SelectedJdtlsPhaseTarget::ReloadBuilds {
+            after_build_change,
+            maven: has_maven.then(|| {
+                Box::new(SelectedJdtlsPhaseTarget::SavedMaven {
+                    intent: maven,
+                    reload_defaults: true,
+                    remote_scope: None,
+                })
+            }),
+            gradle: has_gradle.then(|| {
+                Box::new(SelectedJdtlsPhaseTarget::GradleModules {
+                    intent: gradle,
+                    remote_scope: None,
+                })
+            }),
+        })
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    pub fn arm_jvm_trigger(
+        &mut self,
+        worktree_id: WorktreeId,
+        trigger: crate::task_store::JvmTaskTrigger,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let trusted = TrustedWorktrees::try_get_global(cx).is_some_and(|trusted| {
+            trusted.update(cx, |trusted, cx| {
+                trusted.can_trust(&self.worktree_store, worktree_id, cx)
+            })
+        });
+        ensure!(
+            trusted,
+            "The project folder is not trusted; trust it before arming the {} trigger",
+            trigger.label(),
+        );
+        ensure!(
+            !self
+                .pending_jvm_triggers
+                .contains_key(&(worktree_id, trigger)),
+            "The {} trigger sequence is already active for this project; wait for it to complete",
+            trigger.label(),
+        );
+        // The live Java provider identity is the activation's causality
+        // anchor: ordinary refreshes keep it, while a replaced or vanished
+        // provider invalidates the activation before its sequence can fire.
+        let server_id = self.live_jdtls_server_id(worktree_id).context(
+            "The JVM project has no live Java provider; start it before arming a trigger",
+        )?;
+        self.pending_jvm_triggers.insert(
+            (worktree_id, trigger),
+            JvmTriggerActivation { trigger, server_id },
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    pub fn jvm_trigger_is_armed(
+        &self,
+        worktree_id: WorktreeId,
+        trigger: crate::task_store::JvmTaskTrigger,
+    ) -> bool {
+        self.pending_jvm_triggers
+            .contains_key(&(worktree_id, trigger))
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    pub fn jvm_trigger_provider_is_current(
+        &self,
+        worktree_id: WorktreeId,
+        trigger: crate::task_store::JvmTaskTrigger,
+    ) -> bool {
+        self.pending_jvm_triggers
+            .get(&(worktree_id, trigger))
+            .is_some_and(|activation| {
+                self.live_jdtls_server_id(worktree_id) == Some(activation.server_id)
+            })
+    }
+
+    /// Releases an armed trigger activation when its operation completes. A
+    /// replaced or vanished Java provider drops the activation instead of
+    /// firing it, as does trust revoked between arming and completion.
+    /// Returns whether the activation completed.
+    #[cfg(feature = "jvm-tools")]
+    pub fn complete_jvm_trigger(
+        &mut self,
+        worktree_id: WorktreeId,
+        trigger: crate::task_store::JvmTaskTrigger,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(activation) = self.pending_jvm_triggers.get(&(worktree_id, trigger)) else {
+            return false;
+        };
+        let armed = activation.server_id;
+        let trusted = TrustedWorktrees::try_get_global(cx).is_some_and(|trusted| {
+            trusted.update(cx, |trusted, cx| {
+                trusted.can_trust(&self.worktree_store, worktree_id, cx)
+            })
+        });
+        self.pending_jvm_triggers.remove(&(worktree_id, trigger));
+        if !trusted {
+            return false;
+        }
+        self.live_jdtls_server_id(worktree_id) == Some(armed)
+    }
+
+    /// Drops an armed activation whose operation was cancelled or failed, so
+    /// a later activation is not rejected as a reentry.
+    #[cfg(feature = "jvm-tools")]
+    pub fn cancel_jvm_trigger(
+        &mut self,
+        worktree_id: WorktreeId,
+        trigger: crate::task_store::JvmTaskTrigger,
+    ) {
+        self.pending_jvm_triggers.remove(&(worktree_id, trigger));
     }
 
     #[cfg(feature = "jvm-tools")]
@@ -16251,7 +18781,13 @@ impl LspStore {
                 log::debug!("{name} graph lost its project binding");
             }
         });
-        self.jdtls_refresh_tasks.insert(worktree_id, query);
+        self.jdtls_refresh_tasks.insert(
+            worktree_id,
+            JdtlsProjectTask {
+                _task: query,
+                snapshot_read: None,
+            },
+        );
         cx.notify();
         Ok(cx.background_spawn(async move {
             receiver.await.map_err(|_| {
@@ -16342,12 +18878,7 @@ impl LspStore {
         worktree_id: WorktreeId,
         cx: &mut Context<Self>,
     ) -> Result<Task<Result<()>>> {
-        let intent = self.effective_saved_gradle_selection(worktree_id, cx)?;
-        self.execute_selected_local_jdtls_phase(
-            worktree_id,
-            SelectedJdtlsPhaseTarget::GradleModules(intent),
-            cx,
-        )
+        self.import_local_jvm_build(worktree_id, LocalJvmBuildImport::GradleSelection, cx)
     }
 
     #[cfg(feature = "jvm-tools")]
@@ -16392,12 +18923,17 @@ impl LspStore {
         target: SelectedJdtlsPhaseTarget,
         cx: &mut Context<Self>,
     ) -> Result<Task<Result<()>>> {
+        ensure!(
+            self.jdtls_projects
+                .get(&worktree_id)
+                .is_none_or(|state| state.import_operation().is_none()),
+            "Java project import is in progress; wait or cancel before importing"
+        );
         let name = target.name();
         let operation = target.operation();
         let (server_id, server, worktree, selection) =
             self.selected_jdtls_phase_provider(worktree_id, &target, None, cx)?;
-        if matches!(&selection, PreparedJdtlsPhase::SavedMaven { phases, .. } if phases.is_empty())
-        {
+        if selection.is_empty_import() {
             self.clear_pending_jvm_startup(server_id, Some(&target));
             return Ok(Task::ready(Ok(())));
         }
@@ -16415,7 +18951,7 @@ impl LspStore {
             })
             .transpose()?;
         // Dynamic JDTLS settings can change without replacing the server that answered discovery.
-        let default_lsp_settings = language_server_settings_for(
+        let lsp_settings = language_server_settings_for(
             SettingsLocation {
                 worktree_id,
                 path: RelPath::empty(),
@@ -16424,26 +18960,59 @@ impl LspStore {
             cx,
         )
         .cloned();
+        let startup_folders = matches!(target, SelectedJdtlsPhaseTarget::StartupDefault(_))
+            .then(|| server.workspace_folders());
+        let settings_revision = (startup_folders.is_some()
+            || matches!(
+                target,
+                SelectedJdtlsPhaseTarget::ReloadBuilds {
+                    after_build_change: true,
+                    ..
+                }
+            ))
+        .then(|| {
+            SettingsStore::global(cx).observed_revision().context(
+                "Java startup settings revision is unavailable; restart the language server",
+            )
+        })
+        .transpose()?;
         let token = self
             .jdtls_projects
             .entry(worktree_id)
             .or_default()
             .begin_import_operation(server_id, worktree_id)?;
+        self.jdtls_project_settings
+            .insert(worktree_id, lsp_settings.clone());
         self.clear_pending_jvm_startup(server_id, Some(&target));
         let request_timeout = ProjectSettings::get_global(cx)
             .global_lsp_settings
             .get_request_timeout();
         let (sender, receiver) = oneshot::channel();
         let import = cx.spawn(async move |this, cx| {
+            let settings_are_current = |cx: &App| {
+                language_server_settings_for(
+                    SettingsLocation { worktree_id, path: RelPath::empty() },
+                    &LanguageServerName::new_static("jdtls"),
+                    cx,
+                ) == lsp_settings.as_ref()
+                    && settings_revision.is_none_or(|revision| {
+                        SettingsStore::global(cx).observed_revision() == Some(revision)
+                    })
+            };
+            let mut startup_changed_membership = false;
             let result = async {
-              let mut phases = match selection {
-                  PreparedJdtlsPhase::SavedMaven { phases, .. } => phases,
-                  phase => vec![phase],
-              };
+              let mut phases = selection.into_import_phases();
               if default_roots_query.is_some() {
                   // M2E can cover nested candidates in one reactor phase; execute containing roots first.
-                  phases.sort_by_key(|phase| phase.maven_reactor_pom().map(|pom| pom.components().count()).unwrap_or(0));
+                  phases.sort_by_key(|phase| {
+                      if phase.gradle_phase().is_some() {
+                          usize::MAX
+                      } else {
+                          phase.maven_reactor_pom().map_or(0, |pom| pom.components().count())
+                      }
+                  });
               }
+              let mut discovered_roots = None;
               let mut expanded_poms: Option<(BTreeSet<PathBuf>, BTreeSet<PathBuf>)> = None;
               for selection in phases {
                 if default_roots_query.is_some() && selection.maven_reactor_pom().is_some_and(|pom| expanded_poms.as_ref().is_some_and(|(imported, ignored)| imported.contains(pom) || ignored.contains(pom))) {
@@ -16454,44 +19023,160 @@ impl LspStore {
                 ensure!(current_server == server_id && current_worktree == worktree && current_worktree.read(cx).abs_path() == root
                     && store.jdtls_projects.get(&worktree_id).is_some_and(|state| state.import_operation() == Some(token))
                     && current_selection.default_maven_inputs() == default_inputs.as_deref()
-                    && (default_inputs.is_none() || language_server_settings_for(
-                        SettingsLocation { worktree_id, path: RelPath::empty() },
-                        &LanguageServerName::new_static("jdtls"), cx,
-                    ) == default_lsp_settings.as_ref()),
+                    && settings_are_current(cx),
                     "{name} project permission or inputs changed; review trust and refresh before retrying");
                 Ok(())
                 }).map_err(|_| anyhow!("{name} project closed before {operation}; reopen and refresh before retrying"))??;
-                if let Some(query) = &default_roots_query {
+                if let Some(query) = &default_roots_query
+                    && discovered_roots.is_none()
+                {
                     let roots = query.query(server.clone(), request_timeout).await?;
                     this.update(cx, |store, cx| {
                         let (current_server, _, current_worktree, current_selection) = store.selected_jdtls_phase_provider(worktree_id, &target, Some(token), cx)?;
                         ensure!(current_server == server_id && current_worktree == worktree && current_worktree.read(cx).abs_path() == root
                             && store.jdtls_projects.get(&worktree_id).is_some_and(|state| state.import_operation() == Some(token))
                             && current_selection.default_maven_inputs() == default_inputs.as_deref()
-                    && (default_inputs.is_none() || language_server_settings_for(
-                        SettingsLocation { worktree_id, path: RelPath::empty() },
-                        &LanguageServerName::new_static("jdtls"), cx,
-                    ) == default_lsp_settings.as_ref()),
+                            && settings_are_current(cx),
                             "Maven permission or inputs changed during default-root discovery; refresh before retrying");
                         query.validate_current(&worktree.read(cx).snapshot(), worktree_id)
                     }).map_err(|_| anyhow!("Maven project closed during default-root discovery; reopen and refresh before retrying"))??;
-                    if selection.maven_reactor_pom().is_some_and(|pom| !roots.poms.contains(pom)) {
-                        continue;
-                    }
+                    discovered_roots = Some(roots.poms);
+                }
+                if discovered_roots.as_ref().is_some_and(|roots| {
+                    selection.maven_reactor_pom().is_some_and(|pom| !roots.contains(pom))
+                }) {
+                    continue;
                 }
                 let facts = match selection {
+                    PreparedJdtlsPhase::StartupDefault(scopes, defaults) => {
+                        let authorize = |store: &LspStore, cx: &mut Context<LspStore>| -> Result<()> {
+                            let (current_server, current_provider, current_worktree, _) =
+                                store.selected_jdtls_phase_provider(worktree_id, &target, Some(token), cx)?;
+                            ensure!(current_server == server_id && current_worktree == worktree
+                                && current_worktree.read(cx).abs_path() == root
+                                && Some(current_provider.workspace_folders()) == startup_folders
+                                && settings_are_current(cx)
+                                && store.jdtls_projects.get(&worktree_id).is_some_and(|state| state.import_operation() == Some(token)),
+                                "Java startup permission, settings or initialized folders changed; review the project and refresh before retrying");
+                            let snapshot = current_worktree.read(cx).snapshot();
+                            match defaults.as_ref() {
+                                StartupDefaultRoots::Maven(query) => query.validate_current(&snapshot, worktree_id),
+                                StartupDefaultRoots::Gradle(query) => query.validate_current(&snapshot, worktree_id),
+                            }
+                        };
+                        let recheck = |cx: &mut gpui::AsyncApp| this.update(cx, |store, cx| authorize(store, cx))
+                            .map_err(|_| anyhow!("Java startup project closed; reopen and refresh before retrying"))?;
+                        recheck(cx)?;
+                        ensure!(jvm_project::PlainJavaStartupImport::is_supported(&server),
+                            "Single-provider startup requires the current Groovy JDTLS bundle; update the provider and restart the language server");
+                        match defaults.as_ref() {
+                            StartupDefaultRoots::Maven(query) => {
+                                let (enabled, defaults) = query.query_import_state(server.clone(), request_timeout).await?;
+                                recheck(cx)?;
+                                if enabled {
+                                    let mut imported = defaults.retained_poms;
+                                    let mut poms = defaults.poms.into_iter().collect::<Vec<_>>();
+                                    poms.sort_by_key(|pom| pom.components().count());
+                                    for pom in poms {
+                                        if imported.contains(&pom) { continue; }
+                                        let facts = jvm_project::MavenReactorImport::new(root.as_ref(), &pom, &[])?
+                                            .execute_phase(server.clone(), request_timeout).await?;
+                                        startup_changed_membership = true;
+                                        recheck(cx)?;
+                                        this.update(cx, |_, cx| validate_current_maven_reactor_inputs(
+                                            &worktree.read(cx).snapshot(), root.as_ref(), worktree_id, &facts.imported_poms,
+                                        ))??;
+                                        imported.extend(facts.imported_poms);
+                                    }
+                                }
+                            }
+                            StartupDefaultRoots::Gradle(query) => {
+                                let (enabled, defaults) = query.query_import_state(server.clone(), request_timeout).await?;
+                                recheck(cx)?;
+                                if enabled {
+                                    for build in defaults {
+                                        jvm_project::SelectedGradleImport::new_scoped(root.as_ref(), &build)?
+                                            .execute_phase(server.clone(), request_timeout).await?;
+                                        startup_changed_membership = true;
+                                        recheck(cx)?;
+                                    }
+                                }
+                            }
+                        }
+                        let plain = this.update(cx, |_, cx| {
+                            let snapshot = worktree.read(cx).snapshot();
+                            scopes.into_iter().map(|scope| jvm_project::PlainJavaStartupImport::new(&snapshot, scope))
+                                .collect::<Result<Vec<_>>>()
+                        })??;
+                        for import in &plain {
+                            recheck(cx)?;
+                            this.update(cx, |_, cx| import.validate_current(&worktree.read(cx).snapshot()))??;
+                            startup_changed_membership |= import.execute_phase(server.clone(), request_timeout).await?;
+                            recheck(cx)?;
+                        }
+                        if jvm_project::supports_loose_java_source_registration(&server) {
+                            let sources = this.update(cx, |store, cx| {
+                                let snapshot = worktree.read(cx).snapshot();
+                                let mut sources = BTreeMap::new();
+                                for buffer in store.buffer_store.read(cx).buffers() {
+                                    let buffer = buffer.read(cx);
+                                    let Some(file) = File::from_dyn(buffer.file()) else { continue; };
+                                    if file.worktree_id(cx) == worktree_id
+                                        && let Some(entry) = jvm_project::loose_java_startup_entry(&snapshot, file.path())
+                                    {
+                                        sources.insert(entry.path.clone(), entry);
+                                    }
+                                    if sources.len() > 128 {
+                                        return Err(anyhow!("Too many open Java files for startup source resolution"));
+                                    }
+                                }
+                                Ok(sources)
+                            })??;
+                            for (path, entry) in sources {
+                                recheck(cx)?;
+                                this.update(cx, |_, cx| {
+                                    ensure!(
+                                        jvm_project::loose_java_startup_entry(&worktree.read(cx).snapshot(), &path).as_ref() == Some(&entry),
+                                        "Loose Java source changed during startup; refresh before retrying"
+                                    );
+                                    Ok::<_, anyhow::Error>(())
+                                })??;
+                                startup_changed_membership |= jvm_project::add_loose_java_startup_source(
+                                    &server, &root, &root.join(path.as_std_path()), request_timeout,
+                                ).await?;
+                                recheck(cx)?;
+                            }
+                        }
+                        None
+                    }
                     PreparedJdtlsPhase::GradleScoped(mut plan) => {
+                        let remote_scope = match &target {
+                            SelectedJdtlsPhaseTarget::GradleModules { remote_scope, .. } => *remote_scope,
+                            _ => None,
+                        };
                         let authorize = |plan: &jvm_project::ScopedGradleImports, store: &LspStore, cx: &mut Context<LspStore>| -> Result<()> {
                             let (current_server, current_provider, current_worktree, current_selection) = store.selected_jdtls_phase_provider(worktree_id, &target, Some(token), cx)?;
                             ensure!(current_server == server_id && current_worktree == worktree
                                 && current_worktree.read(cx).abs_path() == root
-                                && matches!(current_selection, PreparedJdtlsPhase::GradleScoped(_))
+                                && matches!(current_selection.gradle_phase(), Some(PreparedJdtlsPhase::GradleScoped(_)))
                                 && store.jdtls_projects.get(&worktree_id).is_some_and(|state| state.import_operation() == Some(token))
-                                && language_server_settings_for(SettingsLocation { worktree_id, path: RelPath::empty() },
-                                    &LanguageServerName::new_static("jdtls"), cx) == default_lsp_settings.as_ref(),
+                                && settings_are_current(cx),
                                 "Scoped Gradle import permission, inputs or host settings changed; import may be partial, refresh before retrying");
                             plan.validate_current(&current_worktree.read(cx).snapshot(), worktree_id)?;
-                            plan.validate_initialized_folders(&current_provider)
+                            plan.validate_initialized_folders(&current_provider)?;
+                            if let Some((project_id, stamp)) = remote_scope {
+                                let path_style = current_worktree.read(cx).path_style();
+                                for import in plan.imports() {
+                                    let (_, build) = import.scoped_roots()?;
+                                    let relative = path_style.strip_prefix(build, root.as_ref())
+                                        .context("The selected Gradle build is outside the current host worktree")?;
+                                    store.host_jvm_operation_session(project_id, stamp, &ProjectPath {
+                                        worktree_id,
+                                        path: relative.into(),
+                                    }, cx)?;
+                                }
+                            }
+                            Ok(())
                         };
                         if let Some(query) = plan.default_query() {
                             this.update(cx, |store, cx| authorize(&plan, store, cx))
@@ -16502,6 +19187,8 @@ impl LspStore {
                             plan.resolve_defaults(roots, &server)?;
                         }
                         let reconcile_cached = plan.is_empty_selection() || jvm_project::ScopedGradleImports::supports_cached_reconciliation(&server);
+                        ensure!(remote_scope.is_none() || reconcile_cached,
+                            "Scoped Gradle ownership is unavailable; check the Groovy provider on the project host and refresh");
                         if reconcile_cached {
                             let mut associations = Vec::new();
                             for scope in plan.initialized_roots() {
@@ -16543,7 +19230,10 @@ impl LspStore {
                         };
                         read_ownership(cx, false, reconcile_cached).await?;
                         if reconcile_cached {
-                            for scope in plan.cached_unlink_scopes()? {
+                            let unlink_scopes = plan.cached_unlink_scopes()?;
+                            ensure!(remote_scope.is_none() || unlink_scopes.is_empty(),
+                                "Deselected Gradle projects are still linked on the host; apply the saved selection on the host before reimporting");
+                            for scope in unlink_scopes {
                                 this.update(cx, |store, cx| authorize(&plan, store, cx))
                                     .map_err(|_| anyhow!("Gradle project closed before unlink; refresh before retrying"))??;
                                 let current = plan.query_cached_associations(&scope, server.clone(), request_timeout).await?;
@@ -16644,10 +19334,9 @@ impl LspStore {
                             let (current_server, _, current_worktree, current_selection) = store.selected_jdtls_phase_provider(worktree_id, &target, Some(token), cx)?;
                             ensure!(current_server == server_id && current_worktree == worktree
                                 && current_worktree.read(cx).abs_path() == root
-                                && matches!(current_selection, PreparedJdtlsPhase::GradleModules { .. })
+                                && matches!(current_selection.gradle_phase(), Some(PreparedJdtlsPhase::GradleModules { .. }))
                                 && store.jdtls_projects.get(&worktree_id).is_some_and(|state| state.import_operation() == Some(token))
-                                && language_server_settings_for(SettingsLocation { worktree_id, path: RelPath::empty() },
-                                    &LanguageServerName::new_static("jdtls"), cx) == default_lsp_settings.as_ref(),
+                                && settings_are_current(cx),
                                 "Gradle module policy permission, inputs or host settings changed; import may be partial, refresh before retrying");
                             if let Some(query) = &default_roots {
                                 query.validate_current(&current_worktree.read(cx).snapshot(), worktree_id)?;
@@ -16717,11 +19406,11 @@ impl LspStore {
                         ensure!(current_server == server_id && current_worktree == worktree && current_worktree.read(cx).abs_path() == root
                             && store.jdtls_projects.get(&worktree_id).is_some_and(|state| state.import_operation() == Some(token))
                             && current_selection.default_maven_inputs() == default_inputs.as_deref()
-                    && (default_inputs.is_none() || language_server_settings_for(
-                        SettingsLocation { worktree_id, path: RelPath::empty() },
-                        &LanguageServerName::new_static("jdtls"), cx,
-                    ) == default_lsp_settings.as_ref()),
+                            && settings_are_current(cx),
                             "Maven project changed during selection application; import may be partial, refresh before retrying");
+                        if let Some(query) = &default_roots_query {
+                            query.validate_current(&current_worktree.read(cx).snapshot(), worktree_id)?;
+                        }
                         validate_current_maven_reactor_inputs(&worktree.read(cx).snapshot(), root.as_ref(), worktree_id, &facts.imported_poms)?;
                         validate_current_maven_reactor_inputs(&worktree.read(cx).snapshot(), root.as_ref(), worktree_id, &facts.ignored_poms)
                     }).map_err(|_| anyhow!("Maven project closed during selection application; import may be partial, reopen and refresh before retrying"))??;
@@ -16741,11 +19430,11 @@ impl LspStore {
                     .and_then(|(current_server, _, current_worktree, current_selection)| {
                         ensure!(current_server == server_id && current_worktree == worktree && current_worktree.read(cx).abs_path() == root
                             && current_selection.default_maven_inputs() == default_inputs.as_deref()
-                    && (default_inputs.is_none() || language_server_settings_for(
-                        SettingsLocation { worktree_id, path: RelPath::empty() },
-                        &LanguageServerName::new_static("jdtls"), cx,
-                    ) == default_lsp_settings.as_ref()),
+                            && settings_are_current(cx),
                             "{name} project changed during {operation}; refresh before retrying");
+                        if let Some(query) = &default_roots_query {
+                            query.validate_current(&current_worktree.read(cx).snapshot(), worktree_id)?;
+                        }
                         Ok(())
                     });
                 let result = authorization.and(result).and_then(|expanded_poms| {
@@ -16770,24 +19459,37 @@ impl LspStore {
                     .with_context(|| format!("{name} project changed during {operation}; refresh before retrying"))?;
                 ensure!(state.import_operation() == Some(token),
                     "{name} {operation} cancelled or inputs changed; import may be partial, refresh before retrying");
-                let should_refresh = result.is_ok();
+                let startup_unchanged = result.is_ok()
+                    && matches!(target, SelectedJdtlsPhaseTarget::StartupDefault(_))
+                    && !startup_changed_membership;
+                let should_refresh = result.is_ok() && !startup_unchanged;
                 let maven_selection = result.as_ref().ok().and_then(|facts| facts.clone());
-                if should_refresh {
+                if startup_unchanged {
+                    state.finish_import_without_membership_change(token);
+                    if let Some(LanguageServerState::Running { imported_ownership, .. }) = store.as_local_mut()
+                        .and_then(|local| local.language_servers.get_mut(&server_id))
+                        && let Some((generation, _)) = imported_ownership {
+                            *generation = token;
+                        }
+                } else if should_refresh {
                     state.finish_import_operation(token);
                 } else {
                     state.fail(token);
                     state.mark_import_failed(server_id).log_err();
                 }
-                if !should_refresh {
+                if result.is_err() {
                     store.clear_pending_jvm_startup(server_id, None);
                 }
                 cx.notify();
                 if sender.send(result.map(|_| ())).is_err() {
                     log::debug!("Selected {name} {operation} caller no longer awaits the result");
                 }
+                if startup_unchanged {
+                    store.apply_pending_jvm_startup(server_id, worktree_id, cx);
+                }
                 if should_refresh {
                     if let Err(error) = store.schedule_local_jdtls_project_refresh(
-                        server_id, worktree_id, None, false, maven_selection, cx,
+                        server_id, worktree_id, None, false, maven_selection, None, cx,
                     ) {
                         if let Some(state) = store.jdtls_projects.get_mut(&worktree_id) {
                             state.mark_import_failed(server_id).log_err();
@@ -16802,7 +19504,13 @@ impl LspStore {
                 log::debug!("Selected {name} {operation} lost its current project binding");
             }
         });
-        self.jdtls_refresh_tasks.insert(worktree_id, import);
+        self.jdtls_refresh_tasks.insert(
+            worktree_id,
+            JdtlsProjectTask {
+                _task: import,
+                snapshot_read: None,
+            },
+        );
         cx.notify();
         Ok(cx.background_spawn(async move {
             receiver.await.map_err(|_| anyhow!("{name} {operation} cancelled or project changed; import may be partial, refresh before retrying"))?
@@ -16884,6 +19592,16 @@ impl LspStore {
     pub fn synchronize_local_gradle_project(
         &mut self,
         selected_worktree_id: Option<WorktreeId>,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        self.synchronize_gradle_project_with_scope(selected_worktree_id, None, cx)
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    fn synchronize_gradle_project_with_scope(
+        &mut self,
+        selected_worktree_id: Option<WorktreeId>,
+        remote_scope: Option<(u64, JvmConsumerStamp)>,
         cx: &mut Context<Self>,
     ) -> Result<()> {
         ensure!(
@@ -16978,6 +19696,7 @@ impl LspStore {
             Some(gradle_root),
             false,
             None,
+            remote_scope,
             cx,
         )
     }
@@ -17040,6 +19759,14 @@ impl LspStore {
                 }
             }
             if let Err(error) = this.update(cx, |store, cx| {
+                if store
+                    .jdtls_projects
+                    .get(&worktree_id)
+                    .and_then(|state| state.pending_query())
+                    != Some(token)
+                {
+                    return;
+                }
                 let server_is_current =
                     store
                         .language_server_statuses
@@ -17103,11 +19830,22 @@ impl LspStore {
                         &snapshot,
                         &projects,
                     )?;
-                    Ok((projects, response.partial, metadata))
+                    Ok((
+                        projects,
+                        response.partial,
+                        metadata,
+                        response.host_operation_generation,
+                    ))
                 });
                 match parsed {
-                    Ok((projects, partial, metadata)) => {
-                        if state.finish_with_metadata(token, projects, partial, metadata) {
+                    Ok((projects, partial, metadata, host_operation_generation)) => {
+                        if state.finish_remote(
+                            token,
+                            projects,
+                            partial,
+                            metadata,
+                            host_operation_generation,
+                        ) {
                             cx.notify();
                         }
                     }
@@ -17122,7 +19860,13 @@ impl LspStore {
                 log::debug!("Remote JDTLS reply arrived after project teardown: {error:#}");
             }
         });
-        self.jdtls_refresh_tasks.insert(worktree_id, refresh);
+        self.jdtls_refresh_tasks.insert(
+            worktree_id,
+            JdtlsProjectTask {
+                _task: refresh,
+                snapshot_read: None,
+            },
+        );
     }
 
     #[cfg(feature = "jvm-tools")]
@@ -17133,7 +19877,12 @@ impl LspStore {
         cx: &mut Context<Self>,
     ) {
         if self.jdtls_projects.get(&worktree_id).is_some_and(|state| {
-            state.import_operation().is_some() || state.failed_import() == Some(server_id)
+            state.import_operation().is_some()
+                || state.failed_import() == Some(server_id)
+                || state.blocked_provider_import() == Some(server_id)
+                || state
+                    .pending_query()
+                    .is_some_and(|token| token.server_id() == server_id)
         }) {
             return;
         }
@@ -17149,8 +19898,16 @@ impl LspStore {
         }) {
             return;
         }
-        self.schedule_local_jdtls_project_refresh(server_id, worktree_id, None, false, None, cx)
-            .log_err();
+        self.schedule_local_jdtls_project_refresh(
+            server_id,
+            worktree_id,
+            None,
+            false,
+            None,
+            None,
+            cx,
+        )
+        .log_err();
     }
 
     #[cfg(feature = "jvm-tools")]
@@ -17161,6 +19918,7 @@ impl LspStore {
         gradle_synchronization_root: Option<PathBuf>,
         preserve_current_gradle_metadata: bool,
         maven_selection: Option<jvm_project::MavenSelectionFacts>,
+        remote_scope: Option<(u64, JvmConsumerStamp)>,
         cx: &mut Context<Self>,
     ) -> Result<()> {
         let server = self
@@ -17235,9 +19993,19 @@ impl LspStore {
             .selected_build_files
             .as_ref()
             .is_some_and(Vec::is_empty);
+        let pinned_companion = matches!(
+            self.as_local()
+                .and_then(|local| local.language_servers.get(&server_id)),
+            Some(LanguageServerState::Running {
+                pinned_companion: true,
+                ..
+            })
+        ) && server.version().as_deref()
+            == Some(jdtls_ext::PINNED_COMPANION_JDTLS_VERSION);
         let mut metadata_plan = if gradle_synchronization_root.is_some()
             && !empty_metadata_selection
-            && jvm_project::ScopedGradleImports::metadata_commands_available(&server)
+            && (pinned_companion
+                || jvm_project::ScopedGradleImports::metadata_commands_available(&server))
         {
             let mut plan = jvm_project::ScopedGradleImports::for_metadata(
                 &worktree.read(cx).snapshot(),
@@ -17274,6 +20042,8 @@ impl LspStore {
             .or_default()
             .begin_with_metadata(server_id, worktree_id, maven_selection.clone())
             .context("Could not advance Java project generation; reopen the project")?;
+        self.jdtls_project_settings
+            .insert(worktree_id, metadata_lsp_settings.clone());
         cx.notify();
         let request_timeout = ProjectSettings::get_global(cx)
             .global_lsp_settings
@@ -17294,14 +20064,20 @@ impl LspStore {
         let requires_trust = gradle_synchronization_root.is_some()
             || trusted_build_root.is_some()
             || maven_selection.is_some();
+        let worktree_root = worktree.read(cx).abs_path();
+        let snapshot_read = gradle_synchronization_root.is_none().then_some(token);
         let refresh = cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(250))
                 .await;
             let result = jvm_project::query_jdtls_projects(
-                server.clone(), request_timeout, background_executor, maven_root, trusted_build_root,
+                server.clone(), request_timeout, background_executor, &worktree_root, maven_root, trusted_build_root,
+                pinned_companion,
             ).await;
             let authorize_metadata = |plan: Option<&jvm_project::ScopedGradleImports>, store: &Self, cx: &mut Context<Self>| -> Result<()> {
+                if let Some(scope) = remote_scope {
+                    store.ensure_host_build_action_scope(JvmBuildTool::Gradle, worktree_id, scope, cx)?;
+                }
                 let current_worktree = store.worktree_store.read(cx).worktree_for_id(worktree_id, cx)
                     .context("Gradle project closed; reopen and refresh before synchronizing metadata")?;
                 let current_provider = store.language_server_for_id(server_id)
@@ -17345,6 +20121,15 @@ impl LspStore {
                             authorize_metadata(Some(plan), store, cx)?;
                             plan.resolve_metadata_associations(associations, &worktree.read(cx).snapshot(), &server)
                         }).map_err(|_| anyhow!("Gradle project closed during metadata ownership validation"))??;
+                        for scope in plan.initialized_roots().to_vec() {
+                            this.update(cx, |store, cx| authorize_metadata(Some(plan), store, cx))
+                                .map_err(|_| anyhow!("Gradle project closed before cached composite topology read"))??;
+                            let snapshot = this.update(cx, |_, cx| worktree.read(cx).snapshot())
+                                .map_err(|_| anyhow!("Gradle project closed during cached composite topology read"))?;
+                            plan.capture_grouping_roots(&scope, server.clone(), request_timeout, &snapshot).await?;
+                            this.update(cx, |store, cx| authorize_metadata(Some(plan), store, cx))
+                                .map_err(|_| anyhow!("Gradle project closed during cached composite topology read"))??;
+                        }
                         let verify_ownership = async |cx: &mut AsyncApp| -> Result<()> {
                             let mut identities = BTreeSet::new();
                             for scope in plan.initialized_roots() {
@@ -17381,6 +20166,9 @@ impl LspStore {
                 (result, _) => result,
             };
             if let Err(error) = this.update(cx, |store, cx| {
+                if !store.jdtls_projects.get(&worktree_id).is_some_and(|state| state.pending_query() == Some(token)) {
+                    return;
+                }
                 let server_is_current =
                     store
                         .language_server_statuses
@@ -17452,7 +20240,7 @@ impl LspStore {
                                 });
                             }
                         }
-                        let (projects, mut partial) = jvm_project::filter_provider_projects(projects, partial, &snapshot, false);
+                        let (projects, mut partial) = jvm_project::filter_provider_projects(projects, partial || query.partial, &snapshot, false);
                         ownership.complete &= projects.iter().filter(|project| project.membership.is_imported()).count() == ownership.imported_count;
                         ownership.namespace_complete &= projects.iter().filter(|project| project.membership.is_imported()).count() == ownership.imported_count;
                         let had_selection = maven_selection.is_some();
@@ -17472,16 +20260,33 @@ impl LspStore {
                         };
                         partial |= had_selection && metadata.is_none();
                         if state.finish_with_metadata(token, projects, partial, metadata) {
-                            if let Some(LanguageServerState::Running { imported_ownership, .. }) = store.as_local_mut().and_then(|local| local.language_servers.get_mut(&server_id)) {
+                            let mut reload = None;
+                            if let Some(LanguageServerState::Running { imported_ownership, reload_after_snapshot, .. }) = store.as_local_mut().and_then(|local| local.language_servers.get_mut(&server_id)) {
                                 *imported_ownership = Some((token, ownership));
+                                reload = reload_after_snapshot.take();
                             }
                             cx.notify();
                             store.apply_pending_jvm_startup(server_id, worktree_id, cx);
+                            if reload.is_some_and(|(query, revision)| {
+                                query == token && SettingsStore::global(cx).observed_revision() == Some(revision)
+                            }) && store.jdtls_project_import_token(worktree_id).is_none() {
+                                match store.reload_jvm_builds(worktree_id, true, cx) {
+                                    Ok(reload) => reload.detach_and_log_err(cx),
+                                    Err(error) => {
+                                        if let Some(state) = store.jdtls_projects.get_mut(&worktree_id) {
+                                            state.mark_import_failed(server_id).log_err();
+                                        }
+                                        log::warn!("Automatic JVM reload could not start: {error:#}");
+                                        cx.notify();
+                                    }
+                                }
+                            }
                         }
                     }
                     Err(error) => {
                         log::warn!("Could not refresh JDTLS project data: {error:#}");
-                        if state.fail(token) {
+                        let recovery = error.downcast_ref::<jvm_project::GradleTopologyUnavailable>().copied();
+                        if state.fail_with_recovery(token, recovery) {
                             if store.language_server_statuses.get(&server_id).is_some_and(|status| status.worktree == Some(worktree_id)) {
                                 store.clear_pending_jvm_startup(server_id, None);
                             }
@@ -17493,7 +20298,13 @@ impl LspStore {
                 log::debug!("JDTLS project reply arrived after project teardown: {error:#}");
             }
         });
-        self.jdtls_refresh_tasks.insert(worktree_id, refresh);
+        self.jdtls_refresh_tasks.insert(
+            worktree_id,
+            JdtlsProjectTask {
+                _task: refresh,
+                snapshot_read,
+            },
+        );
         Ok(())
     }
 
@@ -17624,10 +20435,14 @@ impl LspStore {
             && let Some(worktree_id) = self
                 .language_server_statuses
                 .get(&language_server_id)
-                .filter(|status| status.name == LanguageServerName::new_static("jdtls"))
+                .filter(|status| {
+                    status.name == LanguageServerName::new_static("jdtls")
+                        && !status.pending_work.values().any(jdtls_import_work)
+                })
                 .and_then(|status| status.worktree)
             && let Some(state) = self.jdtls_projects.get_mut(&worktree_id)
             && state.import_operation().is_none()
+            && state.failed_import() != Some(language_server_id)
         {
             if let Err(error) = state.mark_stale() {
                 log::warn!("Could not invalidate JDTLS project state: {error:#}");
@@ -17728,7 +20543,8 @@ impl LspStore {
                 .is_some_and(|work| !work.is_disk_based_diagnostics_progress);
             #[cfg(feature = "jvm-tools")]
             {
-                jdtls_completed_import = completed_work.as_ref().is_some_and(jdtls_import_work);
+                jdtls_completed_import = completed_work.as_ref().is_some_and(jdtls_import_work)
+                    && !status.pending_work.values().any(jdtls_import_work);
             }
             if refresh_inlay_hints {
                 self.refresh_inlay_hints_on_work_end(language_server_id, cx);
@@ -19175,8 +21991,16 @@ impl LspStore {
         key: LanguageServerSeed,
         language_name: LanguageName,
         workspace_folders: Arc<Mutex<BTreeSet<Uri>>>,
+        #[cfg(feature = "jvm-tools")] pinned_companion: bool,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(feature = "jvm-tools")]
+        let pending_startup_default = key
+            .settings
+            .jvm_startup
+            .as_ref()
+            .ok()
+            .and_then(|controls| controls.uncontrolled_default());
         #[cfg(feature = "jvm-tools")]
         let pending_maven_startup = (language_server.name()
             == LanguageServerName::new_static("jdtls"))
@@ -19237,11 +22061,23 @@ impl LspStore {
                 server: language_server.clone(),
                 simulate_disk_based_diagnostics_completion: None,
                 #[cfg(feature = "jvm-tools")]
+                pinned_companion,
+                #[cfg(feature = "jvm-tools")]
+                last_jdtls_configuration: (language_server.name()
+                    == LanguageServerName::new_static("jdtls"))
+                .then(|| language_server.configuration().clone()),
+                #[cfg(feature = "jvm-tools")]
+                pending_startup_default,
+                #[cfg(feature = "jvm-tools")]
                 pending_maven_startup,
                 #[cfg(feature = "jvm-tools")]
                 pending_gradle_startup,
                 #[cfg(feature = "jvm-tools")]
+                deferred_loose_java_sources: BTreeMap::new(),
+                #[cfg(feature = "jvm-tools")]
                 imported_ownership: None,
+                #[cfg(feature = "jvm-tools")]
+                reload_after_snapshot: None,
             },
         );
         local
@@ -19403,6 +22239,8 @@ impl LspStore {
                             vec![LspBufferSnapshot {
                                 version: 0,
                                 snapshot: buffer.text_snapshot(),
+                                #[cfg(feature = "jvm-tools")]
+                                fallback_definition_refreshed: false,
                             }]
                         });
 
@@ -20649,6 +23487,7 @@ fn subscribe_to_binary_statuses(
                                 status: Some(proto::status_update::Status::Binary(
                                     binary_status as i32,
                                 )),
+                                ..Default::default()
                             },
                         ),
                     });
@@ -21188,6 +24027,41 @@ impl LanguageServerWatchedPaths {
 struct LspBufferSnapshot {
     version: i32,
     snapshot: TextBufferSnapshot,
+    #[cfg(feature = "jvm-tools")]
+    fallback_definition_refreshed: bool,
+}
+
+#[cfg(feature = "jvm-tools")]
+struct JdtlsProjectTask {
+    _task: Task<()>,
+    snapshot_read: Option<jvm_project::ProviderRefreshToken>,
+}
+
+#[cfg(feature = "jvm-tools")]
+struct PendingJvmReload {
+    changed: BTreeMap<Arc<RelPath>, JvmReloadChange>,
+    _task: Task<()>,
+}
+
+#[cfg(feature = "jvm-tools")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct JvmTriggerActivation {
+    trigger: crate::task_store::JvmTaskTrigger,
+    server_id: lsp::LanguageServerId,
+}
+
+#[cfg(feature = "jvm-tools")]
+struct JvmReloadChange {
+    mtime: Option<fs::MTime>,
+    saved_in_editor: bool,
+}
+
+#[cfg(feature = "jvm-tools")]
+#[derive(PartialEq, Eq)]
+pub struct LooseJavaSourceRegistration {
+    entry: worktree::Entry,
+    settings_revision: u64,
+    buffer_id: BufferId,
 }
 
 /// A prompt requested by LSP server.
@@ -21345,9 +24219,19 @@ pub enum LanguageServerState {
         simulate_disk_based_diagnostics_completion: Option<Task<()>>,
         workspace_diagnostics_refresh_tasks: HashMap<Option<String>, WorkspaceRefreshTask>,
         #[cfg(feature = "jvm-tools")]
+        pinned_companion: bool,
+        #[cfg(feature = "jvm-tools")]
+        last_jdtls_configuration: Option<Value>,
+        #[cfg(feature = "jvm-tools")]
+        pending_startup_default: Option<jvm_project::JdtlsStartupDefault>,
+        #[cfg(feature = "jvm-tools")]
         pending_maven_startup: Option<Result<settings::MavenBuildSettingsContent, &'static str>>,
         #[cfg(feature = "jvm-tools")]
         pending_gradle_startup: Option<Result<settings::GradleBuildSettingsContent, &'static str>>,
+        #[cfg(feature = "jvm-tools")]
+        deferred_loose_java_sources: BTreeMap<ProjectPath, LooseJavaSourceRegistration>,
+        #[cfg(feature = "jvm-tools")]
+        reload_after_snapshot: Option<(jvm_project::ProviderRefreshToken, u64)>,
         #[cfg(feature = "jvm-tools")]
         imported_ownership: Option<(
             jvm_project::ProviderRefreshToken,
@@ -21408,20 +24292,94 @@ pub struct LanguageServerProgress {
 }
 
 #[cfg(feature = "jvm-tools")]
+#[derive(Clone, Copy)]
+pub enum LocalJvmBuildImport {
+    SavedMaven,
+    GradleSelection,
+    ReloadMaven,
+    ReloadAll,
+}
+
+#[cfg(feature = "jvm-tools")]
+pub struct RemoteJvmBuildReimport {
+    tool: JvmBuildTool,
+    worktree_id: WorktreeId,
+    session_generation: u64,
+    client: AnyProtoClient,
+}
+
+#[cfg(feature = "jvm-tools")]
+pub struct RemoteJvmReimportCancellation {
+    worktree_id: WorktreeId,
+    cancel: Option<oneshot::Sender<()>>,
+}
+
+#[cfg(feature = "jvm-tools")]
+impl RemoteJvmReimportCancellation {
+    pub fn cancellable_worktree(&self) -> Option<WorktreeId> {
+        self.cancel.as_ref().map(|_| self.worktree_id)
+    }
+
+    pub fn cancel(&mut self) -> bool {
+        self.cancel
+            .take()
+            .is_some_and(|cancel| cancel.send(()).is_ok())
+    }
+}
+
+#[cfg(feature = "jvm-tools")]
+#[derive(Debug)]
+pub struct RemoteJvmReimportCancelled;
+
+#[cfg(feature = "jvm-tools")]
+impl std::fmt::Display for RemoteJvmReimportCancelled {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Selected import cancelled on the project host. Refresh provider data and review build selection before retrying.")
+    }
+}
+
+#[cfg(feature = "jvm-tools")]
+impl std::error::Error for RemoteJvmReimportCancelled {}
+
+#[cfg(feature = "jvm-tools")]
+impl RemoteJvmBuildReimport {
+    pub fn worktree_id(&self) -> WorktreeId {
+        self.worktree_id
+    }
+
+    pub fn tool(&self) -> JvmBuildTool {
+        self.tool
+    }
+}
+
+#[cfg(feature = "jvm-tools")]
 enum SelectedJdtlsPhaseTarget {
+    ReloadBuilds {
+        after_build_change: bool,
+        maven: Option<Box<Self>>,
+        gradle: Option<Box<Self>>,
+    },
+    StartupDefault(jvm_project::JdtlsStartupDefault),
     Maven(Vec<ProjectPath>),
     MavenGraph(ProjectPath),
     GradleGraph {
         module: ProjectPath,
         configuration: String,
     },
-    SavedMaven(settings::MavenBuildSettingsContent),
+    SavedMaven {
+        intent: Option<settings::MavenBuildSettingsContent>,
+        reload_defaults: bool,
+        remote_scope: Option<(u64, JvmConsumerStamp)>,
+    },
     MavenReactor {
         pom: ProjectPath,
         excluded_projects: Vec<ProjectPath>,
         pom_masks: Option<Vec<String>>,
     },
-    GradleModules(Option<settings::GradleBuildSettingsContent>),
+    GradleModules {
+        intent: Option<settings::GradleBuildSettingsContent>,
+        remote_scope: Option<(u64, JvmConsumerStamp)>,
+    },
     Unlink {
         provider: jvm_project::JdtlsUnlinkProvider,
         modules: Vec<ProjectPath>,
@@ -21432,11 +24390,13 @@ enum SelectedJdtlsPhaseTarget {
 impl SelectedJdtlsPhaseTarget {
     fn name(&self) -> &'static str {
         match self {
+            Self::ReloadBuilds { .. } => "JVM build",
+            Self::StartupDefault(_) => "Java startup",
             Self::Maven(_)
             | Self::MavenGraph(_)
             | Self::MavenReactor { .. }
-            | Self::SavedMaven(_) => "Maven",
-            Self::GradleModules(_) | Self::GradleGraph { .. } => "Gradle",
+            | Self::SavedMaven { .. } => "Maven",
+            Self::GradleModules { .. } | Self::GradleGraph { .. } => "Gradle",
             Self::Unlink { provider, .. } => provider.name(),
         }
     }
@@ -21451,15 +24411,17 @@ impl SelectedJdtlsPhaseTarget {
 
     fn command(&self) -> &'static str {
         match self {
+            Self::ReloadBuilds { .. } => "",
+            Self::StartupDefault(_) => "",
             Self::Maven(_) => "groovy.maven.importSelected",
             Self::MavenGraph(_) => "groovy.maven.dependencyGraph",
             Self::GradleGraph { .. } => "groovy.gradle.dependencyGraph",
-            Self::SavedMaven(_) => "",
+            Self::SavedMaven { .. } => "",
             Self::MavenReactor {
                 pom_masks: Some(_), ..
             } => "groovy.maven.importReactorWithMasks",
             Self::MavenReactor { .. } => "groovy.maven.importReactor",
-            Self::GradleModules(_) => "groovy.gradle.moduleStates",
+            Self::GradleModules { .. } => "groovy.gradle.moduleStates",
             Self::Unlink { provider, .. } => provider.command(),
         }
     }
@@ -21473,6 +24435,11 @@ enum SelectedJdtlsDependencyGraph {
 
 #[cfg(feature = "jvm-tools")]
 enum PreparedJdtlsPhase {
+    ReloadBuilds {
+        maven: Option<Box<Self>>,
+        gradle: Option<Box<Self>>,
+    },
+    StartupDefault(Vec<PathBuf>, Box<StartupDefaultRoots>),
     Maven(jvm_project::SelectedMavenImport),
     MavenGraph(jvm_project::SelectedMavenDependencyGraph),
     GradleGraph(jvm_project::SelectedGradleDependencyGraph),
@@ -21491,6 +24458,12 @@ enum PreparedJdtlsPhase {
         phases: Vec<PreparedJdtlsPhase>,
         default_inputs: Option<Vec<ProjectPath>>,
     },
+}
+
+#[cfg(feature = "jvm-tools")]
+enum StartupDefaultRoots {
+    Maven(jvm_project::MavenDefaultImportRootsQuery),
+    Gradle(jvm_project::GradleDefaultImportRootsQuery),
 }
 
 #[cfg(feature = "jvm-tools")]
@@ -21576,9 +24549,42 @@ fn validate_current_maven_reactor_inputs(
 
 #[cfg(feature = "jvm-tools")]
 impl PreparedJdtlsPhase {
+    fn is_empty_import(&self) -> bool {
+        match self {
+            Self::SavedMaven { phases, .. } => phases.is_empty(),
+            Self::ReloadBuilds { maven, gradle } => {
+                gradle.is_none() && maven.as_deref().is_none_or(Self::is_empty_import)
+            }
+            _ => false,
+        }
+    }
+
+    fn into_import_phases(self) -> Vec<Self> {
+        match self {
+            Self::SavedMaven { phases, .. } => phases,
+            Self::ReloadBuilds { maven, gradle } => maven
+                .into_iter()
+                .chain(gradle)
+                .flat_map(|phase| phase.into_import_phases())
+                .collect(),
+            phase => vec![phase],
+        }
+    }
+
+    fn gradle_phase(&self) -> Option<&Self> {
+        match self {
+            Self::ReloadBuilds { gradle, .. } => gradle.as_deref(),
+            Self::GradleScoped(_) | Self::GradleModules { .. } => Some(self),
+            _ => None,
+        }
+    }
+
     fn default_maven_inputs(&self) -> Option<&[ProjectPath]> {
         match self {
             Self::SavedMaven { default_inputs, .. } => default_inputs.as_deref(),
+            Self::ReloadBuilds { maven, .. } => {
+                maven.as_deref().and_then(Self::default_maven_inputs)
+            }
             _ => None,
         }
     }
@@ -21596,7 +24602,12 @@ impl PreparedJdtlsPhase {
         request_timeout: Duration,
     ) -> Result<Option<jvm_project::MavenReactorPhaseFacts>> {
         match self {
-            Self::SavedMaven { .. } => {
+            Self::StartupDefault(..) => {
+                anyhow::bail!(
+                    "Java startup requires its owned phase sequence; refresh before retrying"
+                )
+            }
+            Self::SavedMaven { .. } | Self::ReloadBuilds { .. } => {
                 anyhow::bail!("Saved Maven phase preparation changed; refresh before retrying")
             }
             Self::GradleScoped(_) | Self::GradleModules { .. } => {
@@ -22590,6 +25601,7 @@ mod tests {
                 panic!("intent request");
             };
             let response = proto::JvmProjectConsumersResponse {
+                supports_reimport_cancellation: false,
                 protocol_version: 1,
                 generation: request.generation + u64::from(wrong_generation),
                 accepted_roots: request.roots.clone(),
@@ -22990,6 +26002,39 @@ mod tests {
 
     #[cfg(all(feature = "jvm-tools", feature = "test-support"))]
     #[gpui::test]
+    async fn kotlin_release_check_tracks_the_direct_host_connection(cx: &mut gpui::TestAppContext) {
+        let fixture = RemoteJvmClientFixture::new(cx).await;
+        fixture._local.read_with(cx, |project, cx| {
+            assert!(
+                project
+                    .lsp_store()
+                    .read(cx)
+                    .supports_kotlin_lsp_release_check()
+            );
+        });
+        fixture.store.update(cx, |store, cx| {
+            store.remote_jvm_connection_state_changed(true, cx);
+            assert!(
+                !store.supports_kotlin_lsp_release_check(),
+                "a shared project cannot check the release"
+            );
+            let LspStoreMode::Remote(remote) = &mut store.mode else {
+                panic!("remote fixture");
+            };
+            remote.upstream_project_id = proto::REMOTE_SERVER_PROJECT_ID;
+            assert!(store.supports_kotlin_lsp_release_check());
+            store.remote_jvm_connection_state_changed(false, cx);
+            assert!(
+                !store.supports_kotlin_lsp_release_check(),
+                "a disconnected host cannot check the release"
+            );
+            store.remote_jvm_connection_state_changed(true, cx);
+            assert!(store.supports_kotlin_lsp_release_check());
+        });
+    }
+
+    #[cfg(all(feature = "jvm-tools", feature = "test-support"))]
+    #[gpui::test]
     async fn remote_jvm_client_restart_refuses_lost_authority(cx: &mut gpui::TestAppContext) {
         for condition in ["untrusted", "missing-trust", "exhausted"] {
             let mut fixture = RemoteJvmClientFixture::new(cx).await;
@@ -23157,6 +26202,191 @@ mod tests {
                 .requested_roots
                 .is_none()
         }));
+    }
+
+    #[cfg(all(feature = "jvm-tools", feature = "test-support"))]
+    #[gpui::test]
+    async fn remote_jdtls_snapshot_ignores_reply_after_connection_invalidation(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use proto::EnvelopedMessage as _;
+        let mut fixture = RemoteJvmClientFixture::new(cx).await;
+        fixture.trust(true, cx);
+        let worktree_id = fixture.root.worktree_id;
+        let server_id = LanguageServerId(42);
+        fixture.store.update(cx, |store, _| {
+            store.language_server_statuses.insert(
+                server_id,
+                LanguageServerStatus {
+                    name: LanguageServerName::new_static("jdtls"),
+                    language_name: None,
+                    server_version: None,
+                    server_readable_version: None,
+                    pending_work: Default::default(),
+                    has_pending_diagnostic_updates: false,
+                    progress_tokens: Default::default(),
+                    worktree: Some(worktree_id),
+                    binary: None,
+                    configuration: None,
+                    workspace_folders: Default::default(),
+                    process_id: None,
+                },
+            );
+        });
+        let mut previous_generation = 0;
+        for invalidate in [true, false] {
+            let (started, observed) = oneshot::channel();
+            let (release, held) = oneshot::channel();
+            fixture.store.update(cx, |store, cx| {
+                store.gate_next_remote_jdtls_reply_for_test(started, held);
+                store.refresh_jdtls_project(worktree_id, cx);
+            });
+            cx.run_until_parked();
+            let (message_id, request) = fixture
+                .take_messages()
+                .into_iter()
+                .find_map(|envelope| {
+                    if let Some(proto::envelope::Payload::GetJdtlsProjectSnapshot(request)) =
+                        envelope.payload
+                    {
+                        Some((envelope.id, request))
+                    } else {
+                        None
+                    }
+                })
+                .expect("framed snapshot request");
+            assert!(request.request_id > previous_generation);
+            previous_generation = request.request_id;
+            fixture
+                .input
+                .unbounded_send(
+                    proto::JdtlsProjectSnapshotResponse {
+                        protocol_version: request.protocol_version,
+                        request_id: request.request_id,
+                        worktree_id: request.worktree_id,
+                        server_id: server_id.to_proto(),
+                        host_operation_generation: Some(701),
+                        ..Default::default()
+                    }
+                    .into_envelope(message_id + 2000, Some(message_id), None),
+                )
+                .expect("deliver host response");
+            cx.run_until_parked();
+            observed
+                .await
+                .expect("reply reached admission")
+                .expect("host response");
+            if invalidate {
+                fixture
+                    .store
+                    .update(cx, |store, cx| store.invalidate_remote_jvm_projects(cx));
+                // The executor can retire the cancelled task before the test releases it.
+                if release.send(()).is_err() {
+                    log::debug!("Cancelled remote snapshot task already retired");
+                }
+            } else {
+                release.send(()).expect("release current reply");
+            }
+            cx.run_until_parked();
+            fixture.store.read_with(cx, |store, _| {
+                let snapshot = store.jdtls_project_snapshot(worktree_id);
+                if invalidate {
+                    assert!(snapshot.is_none());
+                } else {
+                    let (snapshot, current) = snapshot.expect("new snapshot");
+                    assert!(current);
+                    assert_eq!(snapshot.generation, previous_generation);
+                    assert_eq!(
+                        store.jdtls_projects[&worktree_id]
+                            .host_operation_generation(server_id, snapshot.generation),
+                        Some(701)
+                    );
+                }
+            });
+        }
+
+        let receipt = jvm_project::JvmBuildOperationReceipt {
+            server_id,
+            worktree_id,
+            generation: previous_generation,
+            module_root: fixture.root.clone(),
+            operations: vec![jvm_project::JvmBuildOperation::GradleTask {
+                path: ":check".into(),
+            }],
+            maven_options: Default::default(),
+        };
+        fixture.store.update(cx, |store, _| {
+            let LspStoreMode::Remote(remote) = &mut store.mode else {
+                panic!("remote fixture")
+            };
+            remote.upstream_project_id = proto::REMOTE_SERVER_PROJECT_ID;
+            remote.jvm_consumers.connected = true;
+            remote.jvm_consumers.generation = 14;
+            remote.jvm_consumers.accepted_roots = vec![fixture.root.clone()];
+        });
+        for invalidate in [false, true] {
+            let resolve = fixture
+                .store
+                .update(cx, |store, cx| {
+                    store.resolve_remote_jvm_operation(receipt.clone(), None, cx)
+                })
+                .expect("start a request for the current host snapshot");
+            cx.run_until_parked();
+            let (message_id, request) = fixture
+                .take_messages()
+                .into_iter()
+                .find_map(|envelope| {
+                    if let Some(proto::envelope::Payload::ResolveJvmBuildOperation(request)) =
+                        envelope.payload
+                    {
+                        Some((envelope.id, request))
+                    } else {
+                        None
+                    }
+                })
+                .expect("framed operation request");
+            assert_eq!(request.snapshot_generation, 701);
+            assert_eq!(request.session_generation, 14);
+            assert_ne!(request.snapshot_generation, receipt.generation);
+            assert_eq!(
+                jvm_project::JvmBuildOperationReceipt::from_remote_selection(&request)
+                    .expect("typed selection")
+                    .operations,
+                receipt.operations,
+            );
+            if invalidate {
+                fixture
+                    .store
+                    .update(cx, |store, cx| store.invalidate_remote_jvm_projects(cx));
+            }
+            let response = proto::JvmBuildOperationResponse {
+                protocol_version: 1,
+                authorization: Some(proto::JvmBuildOperationAuthorization {
+                    task_id: "host-task".into(),
+                    token: "a".repeat(32),
+                }),
+                arguments: vec!["--offline".into(), ":check".into()],
+                literal_prefix_arguments: 2,
+                ..Default::default()
+            };
+            fixture
+                .input
+                .unbounded_send(response.clone().into_envelope(
+                    message_id + 2000,
+                    Some(message_id),
+                    None,
+                ))
+                .expect("deliver host operation plan");
+            let result = resolve.await;
+            if invalidate {
+                assert!(result.is_err(), "an old operation reply must be discarded");
+            } else {
+                assert_eq!(
+                    result.expect("admit the current host operation plan"),
+                    response
+                );
+            }
+        }
     }
 
     #[cfg(all(feature = "jvm-tools", feature = "test-support"))]
@@ -23359,6 +26589,7 @@ mod tests {
                 panic!("current bounded intent");
             };
             let mut response = proto::JvmProjectConsumersResponse {
+                supports_reimport_cancellation: false,
                 protocol_version: 1,
                 generation: intent.generation,
                 accepted_roots: intent.roots.clone(),
@@ -24118,6 +27349,342 @@ mod tests {
             })
             .expect("current native host session");
         fixture.trust(cx, true);
+    }
+
+    #[cfg(all(feature = "jvm-tools", feature = "test-support"))]
+    #[gpui::test]
+    async fn remote_reimport_cancellation_matches_only_the_active_direct_request(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let fixture = ProjectLanguageFixture::new(cx).await;
+        fixture
+            .fs
+            .insert_tree(
+                "/project-consumer",
+                serde_json::json!({"pom.xml": "<project/>"}),
+            )
+            .await;
+        fixture.settings(
+            r#"{"languages":{"Kotlin":{"enable_language_server":false}}}"#,
+            cx,
+        );
+        configure_host_jvm_fixture(&fixture, cx);
+        let acceptance = host_jvm_fixture_intent(&fixture, 1, true, cx)
+            .await
+            .expect("admit the current project scope");
+        assert!(acceptance.supports_reimport_cancellation);
+
+        let peer = proto::PeerId { owner_id: 0, id: 1 };
+        let worktree_id = fixture.root.worktree_id;
+        let active_request = 2;
+        let (abort, registration) = futures::future::AbortHandle::new_pair();
+        fixture.store.update(cx, |store, _| {
+            store
+                .as_local_mut()
+                .expect("project host")
+                .remote_build_reimports
+                .insert(
+                    worktree_id,
+                    HostJvmBuildReimport {
+                        stamp: JvmConsumerStamp {
+                            peer,
+                            generation: 1,
+                        },
+                        request_id: active_request,
+                        abort,
+                        import_token: None,
+                    },
+                );
+        });
+        let envelope = |generation, worktree, request, sender, original_sender_id| TypedEnvelope {
+            sender_id: sender,
+            original_sender_id,
+            message_id: 1,
+            received_at: Instant::now(),
+            payload: proto::CancelRemoteJvmBuildReimport {
+                project_id: proto::REMOTE_SERVER_PROJECT_ID,
+                session_generation: generation,
+                worktree_id: worktree,
+                request_id: request,
+            },
+        };
+        let wire_worktree = worktree_id.to_proto();
+        for wrong in [
+            envelope(1, wire_worktree, 1, peer, None),
+            envelope(9, wire_worktree, active_request, peer, None),
+            envelope(1, wire_worktree + 1, active_request, peer, None),
+        ] {
+            let reply = LspStore::handle_cancel_remote_jvm_build_reimport(
+                fixture.store.clone(),
+                wrong,
+                cx.to_async(),
+            )
+            .await
+            .expect("superseded or missing requests are a no-op");
+            assert!(!reply.cancelled);
+        }
+        for foreign in [
+            envelope(1, wire_worktree, active_request, peer, Some(peer)),
+            envelope(
+                1,
+                wire_worktree,
+                active_request,
+                proto::PeerId { owner_id: 0, id: 9 },
+                None,
+            ),
+        ] {
+            assert!(
+                LspStore::handle_cancel_remote_jvm_build_reimport(
+                    fixture.store.clone(),
+                    foreign,
+                    cx.to_async(),
+                )
+                .await
+                .is_err()
+            );
+        }
+        let still_running = fixture.store.read_with(cx, |store, _| {
+            !store
+                .as_local()
+                .expect("project host")
+                .remote_build_reimports[&worktree_id]
+                .abort
+                .is_aborted()
+        });
+        assert!(still_running);
+        let reply = LspStore::handle_cancel_remote_jvm_build_reimport(
+            fixture.store.clone(),
+            envelope(1, wire_worktree, active_request, peer, None),
+            cx.to_async(),
+        )
+        .await
+        .expect("matching direct cancellation");
+        assert!(reply.cancelled);
+        assert!(
+            futures::future::Abortable::new(futures::future::ready(()), registration)
+                .await
+                .is_err()
+        );
+    }
+
+    #[cfg(all(feature = "jvm-tools", feature = "test-support"))]
+    #[gpui::test]
+    async fn remote_jvm_operations_bind_selection_and_authorization_to_the_host(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use jvm_project::{
+            GradleProject, GradleTask, JdtlsImportedBuildKind, JdtlsProject,
+            JdtlsProjectMembership, MavenLifecycle, MavenProject,
+        };
+
+        let mut fixture = ProjectLanguageFixture::new(cx).await;
+        fixture
+            .fs
+            .insert_tree(
+                "/project-consumer",
+                serde_json::json!({
+                    "mvnw": "", "mvnw.cmd": "", "gradlew": "", "gradlew.bat": "", "build.gradle": ""
+                }),
+            )
+            .await;
+        fixture.settings(
+            r#"{"languages":{"Kotlin":{"enable_language_server":false}}}"#,
+            cx,
+        );
+        configure_host_jvm_fixture(&fixture, cx);
+        let inventory = fixture
+            .project
+            .read_with(cx, |project, cx| {
+                project.task_store().read(cx).task_inventory().cloned()
+            })
+            .expect("host Tasks inventory");
+        fixture
+            .store
+            .update(cx, |store, _| store.set_host_jvm_task_inventory(&inventory));
+        host_jvm_fixture_intent(&fixture, 1, true, cx)
+            .await
+            .expect("admit host JVM provider");
+        let server = fixture.servers.next().await.expect("host Java provider");
+        ProjectLanguageFixture::pump(cx);
+        let worktree_id = fixture.root.worktree_id;
+        let server_id = server.server.server_id();
+
+        for gradle in [false, true] {
+            let generation = fixture
+                .store
+                .update(cx, |store, _| -> Result<u64> {
+                    let state = store.jdtls_projects.entry(worktree_id).or_default();
+                    let token = state.begin(server_id, worktree_id)?;
+                    let mut project = JdtlsProject {
+                        module_root: fixture.root.clone(),
+                        membership: JdtlsProjectMembership::ImportedJava,
+                        imported_build_kind: JdtlsImportedBuildKind::Maven,
+                        source_roots: vec![],
+                        project_references: vec![],
+                        library_entries: 0,
+                        library_files: vec![],
+                        library_artifacts: vec![],
+                        project_vm_known: false,
+                        project_vm_java_major: None,
+                        server_launch_java_major: None,
+                        java_source_level: None,
+                        java_target_level: None,
+                        gradle: None,
+                        maven: None,
+                    };
+                    if gradle {
+                        project.imported_build_kind = JdtlsImportedBuildKind::Gradle;
+                        project.gradle = Some(GradleProject {
+                            dependency_graph: None,
+                            build_root: fixture.root.clone(),
+                            project_path: ":".into(),
+                            tasks: ["check", "assemble"]
+                                .map(|name| GradleTask {
+                                    path: format!(":{name}"),
+                                    name: name.into(),
+                                    group: None,
+                                    description: None,
+                                    options_known: false,
+                                    options: vec![],
+                                })
+                                .to_vec(),
+                            source_sets_known: false,
+                            source_sets: vec![],
+                            configurations_known: false,
+                            configurations: vec![],
+                        });
+                    } else {
+                        project.maven = Some(MavenProject {
+                            pom: ProjectPath {
+                                worktree_id,
+                                path: RelPath::from_unix_str("pom.xml")?.into(),
+                            },
+                            modules: vec![],
+                            group_id: "test".into(),
+                            artifact_id: "app".into(),
+                            version: "1".into(),
+                            packaging: "jar".into(),
+                            profiles: Default::default(),
+                            profile_definitions_known: false,
+                            profile_definitions: vec![],
+                            reactor_position: None,
+                            reactor_order_problem: None,
+                            plugins: vec![],
+                            lifecycles: vec![MavenLifecycle {
+                                id: "default".into(),
+                                phases: vec!["compile".into(), "verify".into()],
+                            }],
+                            dependency_graph: None,
+                        });
+                    }
+                    assert!(state.finish(token, vec![project], false));
+                    Ok(token.generation())
+                })
+                .expect("admit current Buildship or Maven metadata");
+            let selection = if gradle {
+                serde_json::json!({"operations": [
+                    {"GradleTask": {"path": ":check"}}, {"GradleTask": {"path": ":assemble"}}
+                ]})
+            } else {
+                serde_json::json!({"operations": [
+                    {"MavenPhase": {"lifecycle": "default", "phase": "compile"}},
+                    {"MavenPhase": {"lifecycle": "default", "phase": "verify"}}
+                ], "maven_options": {"threads": "0.50C"}})
+            };
+            let mut request = TypedEnvelope {
+                sender_id: proto::PeerId { owner_id: 0, id: 1 },
+                original_sender_id: None,
+                message_id: 3,
+                received_at: std::time::Instant::now(),
+                payload: proto::ResolveJvmBuildOperation {
+                    project_id: proto::REMOTE_SERVER_PROJECT_ID,
+                    protocol_version: 1,
+                    session_generation: 1,
+                    worktree_id: worktree_id.to_proto(),
+                    server_id: server_id.to_proto(),
+                    snapshot_generation: generation,
+                    module_path: String::new(),
+                    selection_json: selection.to_string(),
+                    authorization: None,
+                },
+            };
+            let send = |request, cx: &gpui::TestAppContext| {
+                LspStore::handle_resolve_jvm_build_operation(
+                    fixture.store.clone(),
+                    request,
+                    cx.to_async(),
+                )
+            };
+            let first = send(request.clone(), cx)
+                .await
+                .expect("resolve the selected host operations");
+            let expected = if gradle {
+                [":check", ":assemble"]
+            } else {
+                ["compile", "verify"]
+            };
+            assert!(first.arguments.ends_with(&expected.map(str::to_owned)));
+            assert_eq!(
+                first.arguments.first().map(String::as_str),
+                Some("--offline")
+            );
+            assert_eq!(
+                first.literal_prefix_arguments as usize,
+                first.arguments.len()
+            );
+            assert!(
+                first
+                    .command
+                    .contains(if gradle { "gradlew" } else { "mvnw" })
+            );
+            if !gradle {
+                assert!(
+                    first
+                        .arguments
+                        .windows(2)
+                        .any(|args| args == ["--threads", "0.5C"])
+                );
+            }
+            request.payload.authorization = first.authorization.clone();
+            assert_eq!(
+                send(request.clone(), cx)
+                    .await
+                    .expect("renew the current host authorization"),
+                first
+            );
+
+            let mut forwarded = request.clone();
+            forwarded.original_sender_id = Some(request.sender_id);
+            assert!(send(forwarded, cx).await.is_err());
+            let mut wrong_peer = request.clone();
+            wrong_peer.sender_id.id += 1;
+            assert!(send(wrong_peer, cx).await.is_err());
+            let mut stale = request.clone();
+            stale.payload.snapshot_generation -= 1;
+            assert!(send(stale, cx).await.is_err());
+            let mut injected = request.clone();
+            injected.payload.authorization = None;
+            let mut selection = selection.clone();
+            selection["command"] = "client-supplied command".into();
+            injected.payload.selection_json = selection.to_string();
+            assert!(send(injected, cx).await.is_err());
+
+            let previous = request.clone();
+            request.payload.authorization = None;
+            let next = send(request.clone(), cx)
+                .await
+                .expect("supersede the current host authorization");
+            assert_ne!(first.authorization, next.authorization);
+            assert!(send(previous, cx).await.is_err());
+            request.payload.authorization = next.authorization;
+            let mut stale_session = request.clone();
+            stale_session.payload.session_generation += 1;
+            assert!(send(stale_session, cx).await.is_err());
+            if gradle {
+                fixture.trust(cx, false);
+                assert!(send(request, cx).await.is_err());
+            }
+        }
     }
 
     #[cfg(all(feature = "jvm-tools", feature = "test-support"))]
@@ -25217,6 +28784,1178 @@ mod tests {
 
     #[cfg(all(feature = "jvm-tools", feature = "test-support"))]
     #[gpui::test]
+    async fn reload_maven_uses_provider_defaults_without_saved_selection(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        check_jvm_reload(cx, false, false, None, false).await;
+    }
+
+    #[cfg(all(feature = "jvm-tools", feature = "test-support"))]
+    #[gpui::test]
+    async fn reload_all_jvm_builds_serializes_maven_and_gradle(cx: &mut gpui::TestAppContext) {
+        check_jvm_reload(cx, true, false, None, false).await;
+    }
+
+    #[cfg(all(feature = "jvm-tools", feature = "test-support"))]
+    #[gpui::test]
+    async fn reload_all_jvm_builds_cancellation_skips_gradle(cx: &mut gpui::TestAppContext) {
+        check_jvm_reload(cx, true, true, None, false).await;
+    }
+
+    #[cfg(all(feature = "jvm-tools", feature = "test-support"))]
+    #[gpui::test]
+    async fn automatic_jvm_reload_distinguishes_external_changes(cx: &mut gpui::TestAppContext) {
+        check_jvm_reload(
+            cx,
+            true,
+            false,
+            Some((settings::JvmBuildReload::ExternalChanges, false)),
+            false,
+        )
+        .await;
+    }
+
+    #[cfg(all(feature = "jvm-tools", feature = "test-support"))]
+    #[gpui::test]
+    async fn automatic_jvm_reload_coalesces_editor_saves(cx: &mut gpui::TestAppContext) {
+        check_jvm_reload(
+            cx,
+            true,
+            false,
+            Some((settings::JvmBuildReload::AllChanges, false)),
+            false,
+        )
+        .await;
+    }
+
+    #[cfg(all(feature = "jvm-tools", feature = "test-support"))]
+    #[gpui::test]
+    async fn automatic_jvm_reload_discards_queued_work_when_disabled(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        check_jvm_reload(
+            cx,
+            true,
+            false,
+            Some((settings::JvmBuildReload::AllChanges, true)),
+            false,
+        )
+        .await;
+    }
+
+    #[cfg(all(feature = "jvm-tools", feature = "test-support"))]
+    #[gpui::test]
+    async fn manual_jvm_reload_stales_build_without_importing(cx: &mut gpui::TestAppContext) {
+        check_jvm_reload(
+            cx,
+            true,
+            false,
+            Some((settings::JvmBuildReload::Manual, false)),
+            false,
+        )
+        .await;
+    }
+
+    #[cfg(all(feature = "jvm-tools", feature = "test-support"))]
+    #[gpui::test]
+    async fn automatic_jvm_reload_discards_queued_work_after_worktree_removal(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        check_jvm_reload(
+            cx,
+            true,
+            false,
+            Some((settings::JvmBuildReload::AllChanges, false)),
+            true,
+        )
+        .await;
+    }
+
+    #[cfg(all(feature = "jvm-tools", feature = "test-support"))]
+    async fn check_jvm_reload(
+        cx: &mut gpui::TestAppContext,
+        reload_all: bool,
+        cancel: bool,
+        policy: Option<(settings::JvmBuildReload, bool)>,
+        unlink_pending: bool,
+    ) {
+        let mut fixture = ProjectLanguageFixture::new(cx).await;
+        fixture
+            .fs
+            .write(Path::new("/project-consumer/build.gradle"), b"plugins {}")
+            .await
+            .expect("create Gradle build");
+        let languages = fixture
+            .project
+            .read_with(cx, |project, _| project.languages().clone());
+        languages.remove_lsp_adapter(
+            &fixture.language.name(),
+            &LanguageServerName::new_static("jdtls"),
+        );
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        fixture.servers = languages.register_fake_lsp("Java", language::FakeLspAdapter {
+            name: "jdtls",
+            capabilities: lsp::ServerCapabilities {
+                execute_command_provider: Some(lsp::ExecuteCommandOptions {
+                    commands: [
+                        "groovy.maven.defaultImportRoots", "groovy.maven.importReactor",
+                        "groovy.gradle.rootState", "groovy.gradle.applyRootState", "groovy.gradle.moduleStates",
+                        "groovy.gradle.applyModuleStates", "groovy.gradle.importSelected",
+                    ].into_iter().map(str::to_owned).collect(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            initializer: Some(Box::new({
+                let calls = calls.clone();
+                move |server| {
+                    let calls = calls.clone();
+                    server.set_request_handler::<lsp::request::ExecuteCommand, _, _>(move |parameters, _| {
+                        let calls = calls.clone();
+                        async move {
+                            let root = "file:///project-consumer/";
+                            let pom = "file:///project-consumer/pom.xml";
+                            let nested = "file:///project-consumer/nested/pom.xml";
+                            Ok(Some(match parameters.command.as_str() {
+                                "groovy.maven.defaultImportRoots" => {
+                                    assert_eq!(parameters.arguments[0]["candidatePomUris"], serde_json::json!([nested, pom]));
+                                    calls.lock().push(parameters.command);
+                                    serde_json::json!({"version":1,"rootUri":root,"rootPomUris":[pom],"retainedPomUris":[],
+                                        "cachedOnly":true,"readOnly":true,"partial":false,"fullSynchronizationKnown":false})
+                                }
+                                "groovy.maven.importReactor" => {
+                                    assert_eq!(parameters.arguments[0]["pomUri"], pom);
+                                    calls.lock().push(parameters.command);
+                                    if cancel {
+                                        std::future::pending::<()>().await;
+                                    }
+                                    serde_json::json!({"version":1,"rootUri":root,"reactorPomUri":pom,"excludedProjectUris":[],
+                                        "importedPomUris":[pom,nested],"selectedImportPhaseComplete":true,"fullSynchronizationKnown":false})
+                                }
+                                "groovy.gradle.rootState" => serde_json::json!({"version":1,"rootUri":root,
+                                    "workspaceState":"open","descriptionAvailable":true,"fullSynchronizationKnown":false}),
+                                "groovy.gradle.moduleStates" => serde_json::json!({"version":1,"rootUri":root,
+                                    "modules":[],"fullSynchronizationKnown":false}),
+                                "groovy.gradle.importSelected" => {
+                                    assert_eq!(parameters.arguments[0]["offline"], true);
+                                    calls.lock().push(parameters.command);
+                                    serde_json::json!({"version":1,"rootUri":root,
+                                        "selectedImportPhaseComplete":true,"fullSynchronizationKnown":false})
+                                }
+                                _ => serde_json::json!([]),
+                            }))
+                        }
+                    });
+                }
+            })),
+            ..Default::default()
+        });
+        fixture.trust(cx, true);
+        fixture.register(cx).expect("start Java provider");
+        let _server = fixture.servers.next().await.expect("Java provider");
+        ProjectLanguageFixture::pump(cx);
+        let worktree_id = fixture.root.worktree_id;
+        fixture
+            .store
+            .update(cx, |store, cx| store.refresh_jdtls_project(worktree_id, cx));
+        ProjectLanguageFixture::pump(cx);
+        assert!(calls.lock().is_empty());
+        if let Some((policy, disable_pending)) = policy {
+            fixture.settings(
+                &serde_json::json!({"jvm_builds":{"reload":policy}}).to_string(),
+                cx,
+            );
+            let pom = fixture
+                .project
+                .update(cx, |project, cx| {
+                    project.open_local_buffer("/project-consumer/pom.xml", cx)
+                })
+                .await
+                .expect("open POM");
+            pom.update(cx, |buffer, cx| {
+                buffer.edit([(0..0, "<!-- editor save -->\n")], None, cx);
+            });
+            fixture
+                .project
+                .update(cx, |project, cx| project.save_buffer(pom, cx))
+                .await
+                .expect("save POM");
+            if unlink_pending {
+                assert!(
+                    fixture.store.read_with(cx, |store, _| {
+                        store.pending_jvm_reloads.contains_key(&worktree_id)
+                    }),
+                    "the editor save must queue a coalesced reload"
+                );
+                fixture
+                    .project
+                    .update(cx, |project, cx| project.remove_worktree(worktree_id, cx));
+                ProjectLanguageFixture::pump(cx);
+                assert!(
+                    calls.lock().is_empty(),
+                    "a removed worktree cannot run its queued reload"
+                );
+                assert!(fixture.store.read_with(cx, |store, _| {
+                    store.pending_jvm_reloads.is_empty()
+                        && store.jdtls_project_snapshot(worktree_id).is_none()
+                }));
+                return;
+            }
+            if disable_pending {
+                assert!(fixture.store.read_with(cx, |store, _| {
+                    store.pending_jvm_reloads.contains_key(&worktree_id)
+                }));
+                fixture.settings(r#"{"jvm_builds":{"reload":"manual"}}"#, cx);
+                ProjectLanguageFixture::pump(cx);
+                assert!(
+                    calls.lock().is_empty(),
+                    "disabled policy cancels queued reload"
+                );
+                return;
+            }
+            if policy == settings::JvmBuildReload::Manual {
+                ProjectLanguageFixture::pump(cx);
+                assert!(calls.lock().is_empty());
+                assert!(fixture.store.read_with(cx, |store, _| {
+                    store
+                        .jdtls_project_snapshot(worktree_id)
+                        .is_some_and(|(_, current)| !current)
+                }));
+                return;
+            }
+            if policy == settings::JvmBuildReload::AllChanges {
+                let nested = fixture
+                    .project
+                    .update(cx, |project, cx| {
+                        project.open_local_buffer("/project-consumer/nested/pom.xml", cx)
+                    })
+                    .await
+                    .expect("open nested POM");
+                nested.update(cx, |buffer, cx| {
+                    buffer.edit([(0..0, "<!-- second editor save -->\n")], None, cx);
+                });
+                fixture
+                    .project
+                    .update(cx, |project, cx| project.save_buffer(nested, cx))
+                    .await
+                    .expect("save nested POM");
+            } else {
+                ProjectLanguageFixture::pump(cx);
+                assert!(calls.lock().is_empty(), "an editor save is excluded");
+                fixture
+                    .fs
+                    .write(Path::new("/project-consumer/build.gradle"), b"plugins {}\n")
+                    .await
+                    .expect("external Gradle change");
+                fixture
+                    .fs
+                    .write(
+                        Path::new("/project-consumer/nested/pom.xml"),
+                        b"<project> </project>",
+                    )
+                    .await
+                    .expect("external Maven change");
+            }
+            ProjectLanguageFixture::pump(cx);
+            ProjectLanguageFixture::pump(cx);
+            assert_eq!(
+                calls.lock().as_slice(),
+                [
+                    "groovy.maven.defaultImportRoots",
+                    "groovy.maven.importReactor",
+                    "groovy.gradle.importSelected"
+                ]
+            );
+            return;
+        }
+        let reload = fixture
+            .store
+            .update(cx, |store, cx| {
+                if reload_all {
+                    store.reload_local_jvm_builds(worktree_id, cx)
+                } else {
+                    store.reload_local_maven_projects(worktree_id, cx)
+                }
+            })
+            .expect("prepare build reload");
+        if cancel {
+            ProjectLanguageFixture::pump(cx);
+            fixture.store.update(cx, |store, cx| {
+                let token = store
+                    .jdtls_project_import_token(worktree_id)
+                    .expect("held reload");
+                assert!(store.reload_local_jvm_builds(worktree_id, cx).is_err());
+                assert_eq!(store.jdtls_project_import_token(worktree_id), Some(token));
+                assert!(
+                    store
+                        .cancel_selected_project_phase_for_token(token, cx)
+                        .expect("cancel reload")
+                );
+            });
+            assert!(reload.await.is_err());
+        } else {
+            reload.await.expect("reload effective build selection");
+        }
+        let mut expected = vec![
+            "groovy.maven.defaultImportRoots",
+            "groovy.maven.importReactor",
+        ];
+        if reload_all && !cancel {
+            expected.push("groovy.gradle.importSelected");
+        }
+        assert_eq!(calls.lock().as_slice(), expected);
+    }
+
+    #[cfg(all(feature = "jvm-tools", feature = "test-support"))]
+    #[gpui::test]
+    async fn jvm_trigger_activation_gates_and_causal_completion(cx: &mut gpui::TestAppContext) {
+        use crate::task_store::JvmTaskTrigger;
+
+        let mut fixture = ProjectLanguageFixture::new(cx).await;
+        let worktree_id = fixture.root.worktree_id;
+        let arm = |fixture: &ProjectLanguageFixture, cx: &mut gpui::TestAppContext| {
+            fixture.store.update(cx, |store, cx| {
+                store.arm_jvm_trigger(worktree_id, JvmTaskTrigger::AfterSync, cx)
+            })
+        };
+        let complete = |fixture: &ProjectLanguageFixture, cx: &mut gpui::TestAppContext| {
+            fixture.store.update(cx, |store, cx| {
+                store.complete_jvm_trigger(worktree_id, JvmTaskTrigger::AfterSync, cx)
+            })
+        };
+        let armed = |fixture: &ProjectLanguageFixture, cx: &mut gpui::TestAppContext| {
+            fixture.store.read_with(cx, |store, _| {
+                store
+                    .pending_jvm_triggers
+                    .contains_key(&(worktree_id, JvmTaskTrigger::AfterSync))
+            })
+        };
+
+        // Untrusted worktrees cannot arm activation triggers.
+        fixture.trust(cx, false);
+        let error = arm(&fixture, cx).expect_err("untrusted arming").to_string();
+        assert!(error.contains("not trusted"), "{error}");
+
+        // A project without a live Java provider cannot arm either.
+        fixture.trust(cx, true);
+        let error = arm(&fixture, cx)
+            .expect_err("providerless arming")
+            .to_string();
+        assert!(error.contains("no live Java provider"), "{error}");
+
+        fixture.register(cx).expect("start Java provider");
+        let _server = fixture.servers.next().await.expect("Java provider");
+        ProjectLanguageFixture::pump(cx);
+        fixture
+            .store
+            .update(cx, |store, cx| store.refresh_jdtls_project(worktree_id, cx));
+        ProjectLanguageFixture::pump(cx);
+
+        // Reentry is rejected while an activation is armed.
+        arm(&fixture, cx).expect("arm after-sync trigger");
+        let error = arm(&fixture, cx).expect_err("reentry").to_string();
+        assert!(error.contains("already active"), "{error}");
+
+        // Causal completion releases the activation exactly once.
+        assert!(complete(&fixture, cx), "the live provider completes");
+        assert!(!armed(&fixture, cx));
+        assert!(
+            !complete(&fixture, cx),
+            "a consumed activation cannot re-complete"
+        );
+
+        // Trust revoked between arming and completion drops the activation.
+        arm(&fixture, cx).expect("arm before revocation");
+        fixture.trust(cx, false);
+        assert!(!complete(&fixture, cx), "revoked trust cannot complete");
+        assert!(!armed(&fixture, cx));
+
+        // Removing the worktree drops every armed activation.
+        fixture.trust(cx, true);
+        fixture.register(cx).expect("restart Java provider");
+        let _recovered = fixture.servers.next().await.expect("Java provider");
+        ProjectLanguageFixture::pump(cx);
+        arm(&fixture, cx).expect("arm before removal");
+        fixture
+            .project
+            .update(cx, |project, cx| project.remove_worktree(worktree_id, cx));
+        ProjectLanguageFixture::pump(cx);
+        assert!(!armed(&fixture, cx));
+    }
+
+    #[cfg(all(feature = "jvm-tools", feature = "test-support"))]
+    #[gpui::test]
+    async fn jvm_after_sync_trigger_completes_causally_after_reload(cx: &mut gpui::TestAppContext) {
+        use crate::task_store::JvmTaskTrigger;
+
+        let mut fixture = ProjectLanguageFixture::new(cx).await;
+        let languages = fixture
+            .project
+            .read_with(cx, |project, _| project.languages().clone());
+        languages.remove_lsp_adapter(
+            &fixture.language.name(),
+            &LanguageServerName::new_static("jdtls"),
+        );
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        fixture.servers = languages.register_fake_lsp(
+            "Java",
+            language::FakeLspAdapter {
+                name: "jdtls",
+                capabilities: lsp::ServerCapabilities {
+                    execute_command_provider: Some(lsp::ExecuteCommandOptions {
+                        commands: ["groovy.maven.defaultImportRoots", "groovy.maven.importReactor"]
+                            .into_iter()
+                            .map(str::to_owned)
+                            .collect(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                initializer: Some(Box::new({
+                    let calls = calls.clone();
+                    move |server| {
+                        let calls = calls.clone();
+                        server
+                            .set_request_handler::<lsp::request::ExecuteCommand, _, _>(
+                                move |parameters, _| {
+                                    let calls = calls.clone();
+                                    async move {
+                                        let root = "file:///project-consumer/";
+                                        let pom = "file:///project-consumer/pom.xml";
+                                        Ok(Some(match parameters.command.as_str() {
+                                            "groovy.maven.defaultImportRoots" => {
+                                                calls.lock().push(parameters.command.clone());
+                                                serde_json::json!({"version":1,"rootUri":root,
+                                                    "rootPomUris":[pom],"retainedPomUris":[],
+                                                    "cachedOnly":true,"readOnly":true,"partial":false,
+                                                    "fullSynchronizationKnown":false})
+                                            }
+                                            "groovy.maven.importReactor" => {
+                                                calls.lock().push(parameters.command.clone());
+                                                serde_json::json!({"version":1,"rootUri":root,
+                                                    "reactorPomUri":pom,"excludedProjectUris":[],
+                                                    "importedPomUris":[pom],
+                                                    "selectedImportPhaseComplete":true,
+                                                    "fullSynchronizationKnown":false})
+                                            }
+                                            _ => serde_json::json!([]),
+                                        }))
+                                    }
+                                },
+                            );
+                    }
+                })),
+                ..Default::default()
+            },
+        );
+        fixture.trust(cx, true);
+        fixture.register(cx).expect("start Java provider");
+        let _server = fixture.servers.next().await.expect("Java provider");
+        ProjectLanguageFixture::pump(cx);
+        let worktree_id = fixture.root.worktree_id;
+        fixture
+            .store
+            .update(cx, |store, cx| store.refresh_jdtls_project(worktree_id, cx));
+        ProjectLanguageFixture::pump(cx);
+
+        fixture
+            .store
+            .update(cx, |store, cx| {
+                store.arm_jvm_trigger(worktree_id, JvmTaskTrigger::AfterSync, cx)
+            })
+            .expect("arm after-sync trigger");
+        let reload = fixture
+            .store
+            .update(cx, |store, cx| {
+                store.reload_local_jvm_builds(worktree_id, cx)
+            })
+            .expect("prepare build reload");
+        reload.await.expect("reload succeeds");
+        assert_eq!(
+            calls.lock().as_slice(),
+            [
+                "groovy.maven.defaultImportRoots",
+                "groovy.maven.importReactor"
+            ]
+        );
+        // The completing caller releases the activation causally after the
+        // reload it joined observed success.
+        assert!(
+            fixture.store.update(cx, |store, cx| {
+                store.complete_jvm_trigger(worktree_id, JvmTaskTrigger::AfterSync, cx)
+            }),
+            "the same live provider completes the activation"
+        );
+        assert!(
+            fixture
+                .store
+                .read_with(cx, |store, _| store.pending_jvm_triggers.is_empty())
+        );
+    }
+
+    #[cfg(all(feature = "jvm-tools", feature = "test-support"))]
+    #[gpui::test]
+    async fn jvm_failed_reload_cancels_armed_after_sync_trigger(cx: &mut gpui::TestAppContext) {
+        use crate::task_store::JvmTaskTrigger;
+
+        let mut fixture = ProjectLanguageFixture::new(cx).await;
+        fixture.trust(cx, true);
+        fixture.register(cx).expect("start Java provider");
+        let _server = fixture.servers.next().await.expect("Java provider");
+        ProjectLanguageFixture::pump(cx);
+        let worktree_id = fixture.root.worktree_id;
+        fixture
+            .store
+            .update(cx, |store, cx| store.refresh_jdtls_project(worktree_id, cx));
+        ProjectLanguageFixture::pump(cx);
+
+        fixture
+            .store
+            .update(cx, |store, cx| {
+                store.arm_jvm_trigger(worktree_id, JvmTaskTrigger::AfterSync, cx)
+            })
+            .expect("arm after-sync trigger");
+        // Removing every Maven and Gradle build input makes the reload refuse
+        // to start, which drops its joined activation instead of leaving it
+        // armed for a sync that cannot happen.
+        fixture
+            .fs
+            .remove_file(Path::new("/project-consumer/pom.xml"), Default::default())
+            .await
+            .expect("remove POM");
+        fixture
+            .fs
+            .remove_file(
+                Path::new("/project-consumer/nested/pom.xml"),
+                Default::default(),
+            )
+            .await
+            .expect("remove nested POM");
+        ProjectLanguageFixture::pump(cx);
+        let error = fixture
+            .store
+            .update(cx, |store, cx| {
+                store.reload_local_jvm_builds(worktree_id, cx)
+            })
+            .expect_err("no build inputs remain")
+            .to_string();
+        assert!(error.contains("No Maven or Gradle build inputs"), "{error}");
+        assert!(
+            fixture
+                .store
+                .read_with(cx, |store, _| store.pending_jvm_triggers.is_empty())
+        );
+    }
+
+    #[cfg(all(feature = "jvm-tools", feature = "test-support"))]
+    #[gpui::test]
+    async fn jdtls_initializes_with_the_effective_build_import_settings(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut fixture = ProjectLanguageFixture::new(cx).await;
+        let languages = fixture
+            .project
+            .read_with(cx, |project, _| project.languages().clone());
+        languages.remove_lsp_adapter(
+            &fixture.language.name(),
+            &LanguageServerName::new_static("jdtls"),
+        );
+        let (initialized, initialization) = futures::channel::oneshot::channel();
+        let initialized = Arc::new(std::sync::Mutex::new(Some(initialized)));
+        fixture.servers = languages.register_fake_lsp(
+            "Java",
+            language::FakeLspAdapter {
+                name: "jdtls",
+                initialization_options: Some(serde_json::json!({
+                    "bundles": ["fixture-bundle"],
+                    "settings": {"java": {"autobuild": {"enabled": false}}},
+                })),
+                initializer: Some(Box::new(move |server| {
+                    let initialized = initialized.clone();
+                    server.set_request_handler::<lsp::request::Initialize, _, _>(
+                        move |parameters, _| {
+                            initialized
+                                .lock()
+                                .expect("JDTLS initialization sender")
+                                .take()
+                                .expect("first JDTLS initialization")
+                                .send(parameters)
+                                .expect("record JDTLS initialization");
+                            async {
+                                Ok(lsp::InitializeResult {
+                                    capabilities: Default::default(),
+                                    server_info: None,
+                                })
+                            }
+                        },
+                    );
+                })),
+                ..Default::default()
+            },
+        );
+        let build_jdk = serde_json::json!("/fixture/gradle-jdk");
+        let maven_user_settings = serde_json::json!("/fixture/maven-user-settings.xml");
+        let maven_global_settings = serde_json::json!("/fixture/maven-global-settings.xml");
+        let live_configuration = serde_json::json!({
+            "java": {
+                "configuration": {
+                    "maven": {"userSettings": maven_user_settings},
+                    "updateBuildConfiguration": "automatic",
+                },
+                "import": {
+                    "gradle": {"java": {"home": build_jdk}},
+                    "maven": {"enabled": true, "offline": {"enabled": true}},
+                },
+            },
+            "java.import.gradle.offline.enabled": true,
+            "java.configuration.maven.globalSettings": maven_global_settings,
+        });
+        languages.register_fake_lsp_adapter(
+            "Kotlin",
+            language::FakeLspAdapter {
+                name: "jvm-import-settings-contributor",
+                additional_workspace_configuration: HashMap::from_iter([(
+                    LanguageServerName::new_static("jdtls"),
+                    live_configuration.clone(),
+                )]),
+                ..Default::default()
+            },
+        );
+        fixture.trust(cx, true);
+        fixture.register(cx).expect("start Java provider");
+        let mut server = fixture.servers.next().await.expect("Java provider");
+        let options = initialization
+            .await
+            .expect("JDTLS initialization request")
+            .initialization_options
+            .expect("JDTLS initialization options");
+        assert_eq!(
+            options["settings"]["java.import.gradle.java.home"], build_jdk,
+            "JDTLS needs the build JDK in its first import settings"
+        );
+        assert_eq!(
+            options["settings"]["java.import.gradle.offline.enabled"],
+            true
+        );
+        assert_eq!(
+            options["settings"]["java.import.maven.offline.enabled"], true,
+            "JDTLS needs Maven offline mode in its first import settings"
+        );
+        assert_eq!(options["settings"]["java.import.maven.enabled"], true);
+        assert_eq!(
+            options["settings"]["java.configuration.maven.userSettings"],
+            maven_user_settings
+        );
+        assert_eq!(
+            options["settings"]["java.configuration.maven.globalSettings"],
+            maven_global_settings
+        );
+        assert_eq!(
+            options["settings"]["java.configuration.updateBuildConfiguration"],
+            "automatic"
+        );
+        assert_eq!(options["bundles"], serde_json::json!(["fixture-bundle"]));
+        assert_eq!(options["settings"]["java"]["autobuild"]["enabled"], false);
+        let notification = server
+            .receive_notification::<lsp::notification::DidChangeConfiguration>()
+            .await;
+        assert_eq!(notification.settings, live_configuration);
+    }
+
+    #[cfg(all(feature = "jvm-tools", feature = "test-support"))]
+    #[gpui::test]
+    async fn jdtls_workspace_configuration_only_notifies_on_effective_changes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut fixture = ProjectLanguageFixture::new(cx).await;
+        fixture.trust(cx, true);
+        fixture.register(cx).expect("start Java provider");
+        let mut server = fixture.servers.next().await.expect("Java provider");
+        ProjectLanguageFixture::pump(cx);
+        let initial = server
+            .receive_notification::<lsp::notification::DidChangeConfiguration>()
+            .await
+            .settings;
+        for _ in 0..2 {
+            fixture
+                .store
+                .update(cx, |store, _| store.request_workspace_config_refresh());
+            ProjectLanguageFixture::pump(cx);
+        }
+        assert!(
+            server
+                .try_receive_notification::<lsp::notification::DidChangeConfiguration>()
+                .now_or_never()
+                .is_none()
+        );
+
+        let languages = fixture
+            .project
+            .read_with(cx, |project, _| project.languages().clone());
+        languages.register_fake_lsp_adapter(
+            "Kotlin",
+            language::FakeLspAdapter {
+                name: "gradle-settings-contributor",
+                additional_workspace_configuration: HashMap::from_iter([(
+                    LanguageServerName::new_static("jdtls"),
+                    serde_json::json!({"java":{"import":{"gradle":{"offline":{"enabled":true}}}}}),
+                )]),
+                ..Default::default()
+            },
+        );
+        fixture
+            .store
+            .update(cx, |store, _| store.request_workspace_config_refresh());
+        ProjectLanguageFixture::pump(cx);
+        let changed = server
+            .try_receive_notification::<lsp::notification::DidChangeConfiguration>()
+            .now_or_never()
+            .flatten()
+            .expect("changed effective configuration")
+            .settings;
+        assert_eq!(
+            changed.pointer("/java/import/gradle/offline/enabled"),
+            Some(&Value::Bool(true))
+        );
+        languages.remove_lsp_adapter(
+            &LanguageName::new_static("Kotlin"),
+            &LanguageServerName::new_static("gradle-settings-contributor"),
+        );
+        fixture
+            .store
+            .update(cx, |store, _| store.request_workspace_config_refresh());
+        ProjectLanguageFixture::pump(cx);
+        assert_eq!(
+            server
+                .try_receive_notification::<lsp::notification::DidChangeConfiguration>()
+                .now_or_never()
+                .flatten()
+                .expect("restored effective configuration")
+                .settings,
+            initial
+        );
+        assert!(
+            server
+                .try_receive_notification::<lsp::notification::DidChangeConfiguration>()
+                .now_or_never()
+                .is_none()
+        );
+        assert_eq!(fixture.running_ids(cx), [server.server.server_id()]);
+    }
+
+    #[cfg(all(feature = "jvm-tools", feature = "test-support"))]
+    #[gpui::test]
+    async fn jdtls_settings_changes_retire_current_and_pending_snapshots(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut fixture = ProjectLanguageFixture::new(cx).await;
+        fixture.trust(cx, true);
+        fixture.register(cx).expect("start Java provider");
+        let server = fixture.servers.next().await.expect("Java provider");
+        ProjectLanguageFixture::pump(cx);
+        let worktree_id = fixture.root.worktree_id;
+        let server_id = server.server.server_id();
+        let completed = fixture.store.update(cx, |store, cx| {
+            store.refresh_jdtls_project(worktree_id, cx);
+            let state = store.jdtls_projects.get_mut(&worktree_id).expect("state");
+            let completed = state.pending_query().expect("initial query");
+            assert!(state.finish(completed, Vec::new(), false));
+            completed
+        });
+        fixture.settings(r#"{"tab_size": 2}"#, cx);
+        fixture.store.read_with(cx, |store, _| {
+            let (_, current) = store.jdtls_project_snapshot(worktree_id).expect("snapshot");
+            assert!(current, "unrelated settings leave the JVM snapshot current");
+        });
+        let held = fixture.store.update(cx, |store, cx| {
+            store.refresh_jdtls_project(worktree_id, cx);
+            store
+                .jdtls_project_query_token(worktree_id)
+                .expect("held query")
+        });
+        fixture.settings(
+            r#"{"lsp":{"jdtls":{"settings":{"java":{"import":{"gradle":{"java":{"home":"/missing-jdk"}}}}}}}}"#,
+            cx,
+        );
+        fixture.settings(r#"{}"#, cx);
+        fixture.store.update(cx, |store, cx| {
+            let (snapshot, current) = store
+                .jdtls_project_snapshot(worktree_id)
+                .expect("retained snapshot");
+            assert!(!current);
+            assert_eq!(snapshot.generation, completed.generation());
+            let state = store.jdtls_projects.get_mut(&worktree_id).expect("state");
+            assert!(!state.finish(held, Vec::new(), false));
+            assert_ne!(state.pending_query(), Some(held));
+            store.schedule_jdtls_project_refresh(server_id, worktree_id, cx);
+            let fresh = store
+                .jdtls_project_query_token(worktree_id)
+                .expect("fresh query");
+            assert!(fresh.generation() > held.generation());
+            let state = store.jdtls_projects.get_mut(&worktree_id).expect("state");
+            assert!(state.finish(fresh, Vec::new(), false));
+            assert!(
+                store
+                    .jdtls_project_snapshot(worktree_id)
+                    .expect("fresh snapshot")
+                    .1
+            );
+        });
+    }
+
+    #[cfg(all(feature = "jvm-tools", feature = "test-support"))]
+    #[gpui::test]
+    async fn jdtls_import_progress_coalesces_snapshot_refresh(cx: &mut gpui::TestAppContext) {
+        let mut fixture = ProjectLanguageFixture::new(cx).await;
+        fixture.trust(cx, true);
+        fixture.register(cx).expect("start Java provider");
+        let server = fixture.servers.next().await.expect("Java provider");
+        ProjectLanguageFixture::pump(cx);
+        let worktree_id = fixture.root.worktree_id;
+        let server_id = server.server.server_id();
+        let first = ProgressToken::Number(1);
+        let second = ProgressToken::Number(2);
+        fixture.store.update(cx, |store, cx| {
+            let state = store.jdtls_projects.entry(worktree_id).or_default();
+            let token = state.begin(server_id, worktree_id).expect("initial query");
+            assert!(state.finish(token, Vec::new(), false));
+            let progress = LanguageServerProgress {
+                is_disk_based_diagnostics_progress: false,
+                is_cancellable: false,
+                title: Some("Importing Maven projects".into()),
+                message: None,
+                percentage: None,
+                last_update_at: cx.background_executor().now(),
+            };
+            store.on_lsp_work_start(server_id, first.clone(), progress.clone(), cx);
+            let generation = store.jdtls_projects[&worktree_id].generation();
+            assert!(generation > token.generation());
+            store.on_lsp_work_start(server_id, second.clone(), progress.clone(), cx);
+            assert_eq!(store.jdtls_projects[&worktree_id].generation(), generation);
+
+            store.on_lsp_work_end(server_id, first, cx);
+            assert!(!store.jdtls_project_query_pending(worktree_id));
+            store.on_lsp_work_end(server_id, second, cx);
+            let query = store
+                .jdtls_project_query_token(worktree_id)
+                .expect("one refresh");
+            store.schedule_jdtls_project_refresh(server_id, worktree_id, cx);
+            assert_eq!(store.jdtls_project_query_token(worktree_id), Some(query));
+
+            let state = store
+                .jdtls_projects
+                .get_mut(&worktree_id)
+                .expect("project state");
+            state.mark_import_failed(server_id).expect("cancel import");
+            let late = ProgressToken::Number(3);
+            store.on_lsp_work_start(server_id, late.clone(), progress, cx);
+            store.on_lsp_work_end(server_id, late, cx);
+            assert!(store.jdtls_project_import_failed(worktree_id));
+            assert!(!store.jdtls_project_query_pending(worktree_id));
+        });
+    }
+
+    #[cfg(all(feature = "jvm-tools", feature = "test-support"))]
+    #[gpui::test]
+    async fn external_build_edit_cancels_current_jdtls_import(cx: &mut gpui::TestAppContext) {
+        let mut fixture = ProjectLanguageFixture::new(cx).await;
+        fixture.trust(cx, true);
+        fixture.register(cx).expect("start Java provider");
+        let server = fixture.servers.next().await.expect("Java provider");
+        ProjectLanguageFixture::pump(cx);
+        let worktree_id = fixture.root.worktree_id;
+        let server_id = server.server.server_id();
+        let local_pom = fixture
+            .project
+            .update(cx, |project, cx| {
+                project.open_local_buffer("/project-consumer/nested/pom.xml", cx)
+            })
+            .await
+            .expect("open nested reactor POM");
+        let import = fixture.store.update(cx, |store, _| {
+            let state = store.jdtls_projects.entry(worktree_id).or_default();
+            let query = state.begin(server_id, worktree_id).expect("initial query");
+            assert!(state.finish(query, Vec::new(), false));
+            state
+                .begin_import_operation(server_id, worktree_id)
+                .expect("start import")
+        });
+
+        fixture
+            .fs
+            .write(
+                Path::new("/project-consumer/Main.java"),
+                b"class Main { int field; }",
+            )
+            .await
+            .expect("edit ordinary Java source");
+        fixture
+            .fs
+            .write(
+                Path::new("/project-consumer/.project"),
+                b"<projectDescription/>",
+            )
+            .await
+            .expect("create provider-owned descriptor");
+        ProjectLanguageFixture::pump(cx);
+        fixture.store.read_with(cx, |store, _| {
+            assert_eq!(store.jdtls_project_import_token(worktree_id), Some(import));
+        });
+
+        fixture
+            .fs
+            .write(
+                Path::new("/project-consumer/pom.xml"),
+                b"<project><artifactId>changed</artifactId></project>",
+            )
+            .await
+            .expect("edit reactor POM");
+        ProjectLanguageFixture::pump(cx);
+        fixture.store.update(cx, |store, _| {
+            assert!(store.jdtls_project_import_token(worktree_id).is_none());
+            assert!(store.jdtls_project_import_failed(worktree_id));
+            let state = store
+                .jdtls_projects
+                .get_mut(&worktree_id)
+                .expect("provider state");
+            assert!(state.generation() > import.generation());
+            assert!(!state.snapshot_is_current());
+            assert!(!state.finish_import_without_membership_change(import));
+        });
+        local_pom.update(cx, |buffer, cx| {
+            buffer.edit([(0..0, "<!-- local edit -->\n")], None, cx);
+        });
+        fixture
+            .project
+            .update(cx, |project, cx| project.save_buffer(local_pom, cx))
+            .await
+            .expect("save a second reactor POM");
+        ProjectLanguageFixture::pump(cx);
+        fixture.store.read_with(cx, |store, _| {
+            assert!(store.jdtls_project_import_failed(worktree_id));
+        });
+    }
+
+    #[cfg(all(feature = "jvm-tools", feature = "test-support"))]
+    #[gpui::test]
+    async fn already_initialized_java_startup_dispatches_later_opened_source(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        check_later_opened_java_source(cx, LooseJavaSourceTiming::AfterStartup).await;
+    }
+
+    #[cfg(all(feature = "jvm-tools", feature = "test-support"))]
+    #[gpui::test]
+    async fn later_opened_java_source_rejects_prior_import_generation(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        check_later_opened_java_source(cx, LooseJavaSourceTiming::HeldReply).await;
+    }
+
+    #[cfg(all(feature = "jvm-tools", feature = "test-support"))]
+    #[gpui::test]
+    async fn later_opened_java_source_waits_for_startup_import(cx: &mut gpui::TestAppContext) {
+        check_later_opened_java_source(cx, LooseJavaSourceTiming::DuringImport).await;
+    }
+
+    #[cfg(all(feature = "jvm-tools", feature = "test-support"))]
+    #[gpui::test]
+    async fn later_opened_java_source_drops_deferred_source_after_settings_change(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        check_later_opened_java_source(cx, LooseJavaSourceTiming::SettingsChange).await;
+    }
+
+    #[cfg(all(feature = "jvm-tools", feature = "test-support"))]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum LooseJavaSourceTiming {
+        AfterStartup,
+        HeldReply,
+        DuringImport,
+        SettingsChange,
+    }
+
+    #[cfg(all(feature = "jvm-tools", feature = "test-support"))]
+    async fn check_later_opened_java_source(
+        cx: &mut gpui::TestAppContext,
+        timing: LooseJavaSourceTiming,
+    ) {
+        let mut fixture = ProjectLanguageFixture::new(cx).await;
+        fixture
+            .fs
+            .insert_tree(
+                "/project-consumer/loose/src/example",
+                serde_json::json!({"Loose.java": "package example; class Loose {}"}),
+            )
+            .await;
+        let languages = fixture
+            .project
+            .read_with(cx, |project, _| project.languages().clone());
+        languages.remove_lsp_adapter(
+            &fixture.language.name(),
+            &LanguageServerName::new_static("jdtls"),
+        );
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let (release, receiver) = oneshot::channel();
+        let receiver = Arc::new(Mutex::new(Some(receiver)));
+        fixture.servers = languages.register_fake_lsp(
+            "Java",
+            language::FakeLspAdapter {
+                name: "jdtls",
+                capabilities: lsp::ServerCapabilities {
+                    execute_command_provider: Some(lsp::ExecuteCommandOptions {
+                        commands: vec!["groovy.java.addLooseSource".into()],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                initializer: Some(Box::new({
+                    let calls = calls.clone();
+                    move |server| {
+                        let calls = calls.clone();
+                        let receiver = receiver.clone();
+                        server.set_request_handler::<lsp::request::ExecuteCommand, _, _>(
+                            move |parameters, _| {
+                                let registered = parameters.command == "groovy.java.addLooseSource";
+                                let held = if registered {
+                                    calls.lock().push(parameters.arguments);
+                                    receiver.lock().take()
+                                } else {
+                                    None
+                                };
+                                async move {
+                                    if let Some(held) = held {
+                                        held.await.expect("release loose Java provider reply");
+                                    }
+                                    let roots = registered.then_some(util::uri!("file:///project-consumer/loose/src/"));
+                                    Ok(Some(serde_json::json!({"version":1,"sourceRoots":roots.into_iter().collect::<Vec<_>>()})))
+                                }
+                            },
+                        );
+                    }
+                })),
+                ..Default::default()
+            },
+        );
+        fixture.settings(r#"{"jvm_builds":{"maven":{"selected_poms":[]}}}"#, cx);
+        fixture.trust(cx, true);
+        fixture
+            .register(cx)
+            .expect("start provider before a document opens");
+        let mut server = fixture.servers.next().await.expect("Java provider");
+        ProjectLanguageFixture::pump(cx);
+        let worktree_id = fixture.root.worktree_id;
+        let import = fixture.store.update(cx, |store, _| {
+            let state = store.jdtls_projects.entry(worktree_id).or_default();
+            let token = state
+                .begin(server.server.server_id(), worktree_id)
+                .expect("query token");
+            assert!(state.finish(token, Vec::new(), false));
+            matches!(
+                timing,
+                LooseJavaSourceTiming::DuringImport | LooseJavaSourceTiming::SettingsChange
+            )
+            .then(|| {
+                state
+                    .begin_import_operation(server.server.server_id(), worktree_id)
+                    .expect("startup import token")
+            })
+        });
+        let (_buffer, _handle) = fixture
+            .project
+            .update(cx, |project, cx| {
+                project.open_local_buffer_with_lsp(
+                    "/project-consumer/loose/src/example/Loose.java",
+                    cx,
+                )
+            })
+            .await
+            .expect("open loose Java source");
+        ProjectLanguageFixture::pump(cx);
+        let opened = server
+            .receive_notification::<lsp::notification::DidOpenTextDocument>()
+            .await;
+        if let Some(token) = import {
+            assert!(calls.lock().is_empty());
+            if timing == LooseJavaSourceTiming::SettingsChange {
+                fixture.settings(
+                    r#"{"jvm_builds":{"maven":{"selected_poms":[]}},"lsp":{"jdtls":{"settings":{"java":{"import":{"gradle":{"enabled":false}}}}}}}"#,
+                    cx,
+                );
+            }
+            fixture.store.update(cx, |store, cx| {
+                let state = store
+                    .jdtls_projects
+                    .get_mut(&worktree_id)
+                    .expect("project state");
+                let finished = state.finish_import_without_membership_change(token);
+                assert_eq!(finished, timing != LooseJavaSourceTiming::SettingsChange);
+                if !finished {
+                    assert_eq!(state.failed_import(), Some(server.server.server_id()));
+                    assert!(!state.snapshot_is_current());
+                }
+                store.apply_pending_jvm_startup(server.server.server_id(), worktree_id, cx);
+            });
+            ProjectLanguageFixture::pump(cx);
+            if timing == LooseJavaSourceTiming::SettingsChange {
+                assert!(calls.lock().is_empty());
+                return;
+            }
+        }
+        assert_eq!(
+            calls.lock().as_slice(),
+            [vec![serde_json::json!({
+                "rootUri": util::uri!("file:///project-consumer/"),
+                "sourceUri": util::uri!("file:///project-consumer/loose/src/example/Loose.java"),
+            })]]
+        );
+        if timing == LooseJavaSourceTiming::HeldReply {
+            fixture.store.update(cx, |store, _| {
+                let state = store
+                    .jdtls_projects
+                    .get_mut(&worktree_id)
+                    .expect("project state");
+                let token = state
+                    .begin(server.server.server_id(), worktree_id)
+                    .expect("replacement query token");
+                assert!(state.finish(token, Vec::new(), false));
+            });
+        }
+        release.send(()).expect("release held provider response");
+        ProjectLanguageFixture::pump(cx);
+        if timing == LooseJavaSourceTiming::HeldReply {
+            assert!(
+                server
+                    .try_receive_notification::<lsp::notification::DidCloseTextDocument>()
+                    .now_or_never()
+                    .is_none()
+            );
+            let buffer_id = _buffer.read_with(cx, |buffer, _| buffer.remote_id());
+            fixture.store.read_with(cx, |store, _| {
+                let versions = &store.as_local().expect("local store").buffer_snapshots[&buffer_id]
+                    [&server.server.server_id()];
+                assert_eq!(versions.len(), 1);
+                assert_eq!(versions[0].version, opened.text_document.version);
+            });
+            return;
+        }
+        let closed = server
+            .receive_notification::<lsp::notification::DidCloseTextDocument>()
+            .await;
+        let rebound = server
+            .receive_notification::<lsp::notification::DidOpenTextDocument>()
+            .await;
+        assert_eq!(closed.text_document.uri, opened.text_document.uri);
+        assert_eq!(rebound.text_document.uri, opened.text_document.uri);
+        assert_eq!(rebound.text_document.text, opened.text_document.text);
+        assert_eq!(
+            rebound.text_document.version,
+            opened.text_document.version + 1
+        );
+    }
+
+    #[cfg(all(feature = "jvm-tools", feature = "test-support"))]
+    #[gpui::test]
     async fn project_language_consumer_initializes_joint_controls_and_restores_defaults(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -25276,22 +30015,28 @@ mod tests {
             false
         );
         let mut previous = original.server.server_id();
-        for (settings, maven, gradle) in [
+        for (settings, maven, gradle, workspace_folders) in [
             (
-                r#"{"jvm_builds":{"maven":{"selected_poms":[]}}}"#,
+                r#"{"jvm_builds":{"maven":{"selected_poms":[]}},"lsp":{"jdtls":{"initialization_options":{"workspaceFolders":["file:///workspace/loose-java","file:///workspace"]}}}}"#,
                 true,
                 false,
+                Some(serde_json::json!([
+                    "file:///workspace/loose-java",
+                    "file:///workspace"
+                ])),
             ),
             (
                 r#"{"jvm_builds":{"gradle":{"selected_build_files":[]}}}"#,
                 false,
                 true,
+                None,
             ),
-            ("{}", false, false),
+            ("{}", false, false, None),
             (
                 r#"{"jvm_builds":{"maven":{"selected_poms":[]},"gradle":{"selected_build_files":[]}}}"#,
                 true,
                 true,
+                None,
             ),
         ] {
             let count = requests.lock().expect("initialize requests").len();
@@ -25305,7 +30050,7 @@ mod tests {
             let options = requests.last().expect("current initialize");
             assert_eq!(
                 options.get("projectConfigurations"),
-                (maven && gradle).then(|| serde_json::json!([])).as_ref()
+                (maven || gradle).then(|| serde_json::json!([])).as_ref()
             );
             assert_eq!(
                 options["settings"]["java"]["import"]["maven"]["enabled"],
@@ -25317,6 +30062,7 @@ mod tests {
             );
             assert_eq!(options["bundles"], serde_json::json!(["fixture-bundle"]));
             assert_eq!(options["fixture"], "retained");
+            assert_eq!(options.get("workspaceFolders"), workspace_folders.as_ref());
         }
     }
 
@@ -25864,6 +30610,28 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "jvm-tools")]
+    #[test]
+    fn expired_kotlin_lsp_has_a_host_recovery_action_without_private_details() {
+        let name = LanguageServerName::from("kotlin-lsp");
+        let stderr =
+            "Log file: /private/host/intellij-server.log\nThis build of kotlin-server has expired.";
+        let message = language_server_startup_status_error(&name, "Server reset", stderr);
+        assert!(message.contains("project host has expired"));
+        assert!(message.contains("lsp.kotlin-lsp.binary.path"));
+        assert!(message.contains("explicitly select kotlin-language-server"));
+        assert!(!message.contains("/private/host"));
+        assert!(
+            language_server_startup_status_error(
+                &LanguageServerName::from("kotlin-language-server"),
+                "Server reset",
+                stderr,
+            )
+            .contains(stderr)
+        );
+    }
+
+    #[cfg(feature = "jvm-tools")]
     #[test]
     fn non_jvm_download_denials_retain_the_existing_startup_status() {
         let denied = "capability for download_file https://example.invalid/server.zip is not granted by the extension host";

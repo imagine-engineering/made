@@ -84,13 +84,6 @@ pub fn init(cx: &mut App) {
         };
         let multi_workspace = workspace.multi_workspace().cloned();
         let item = cx.new(|cx| TitleBar::new("title-bar", workspace, multi_workspace, window, cx));
-        #[cfg(feature = "multiplayer-tools")]
-        {
-            let project_status = cx.new(|cx| ProjectStatus::new(&item, cx));
-            workspace.status_bar().update(cx, |status_bar, cx| {
-                status_bar.add_left_item(project_status, window, cx);
-            });
-        }
         workspace.set_titlebar_item(item.into(), window, cx);
 
         workspace.register_action(|workspace, _: &SimulateUpdateAvailable, _window, cx| {
@@ -174,103 +167,6 @@ struct ProjectTitleContext {
     linked_worktree_name: Option<SharedString>,
 }
 
-#[cfg(feature = "multiplayer-tools")]
-struct ProjectStatus {
-    title_bar: WeakEntity<TitleBar>,
-    _subscription: Subscription,
-}
-
-#[cfg(feature = "multiplayer-tools")]
-impl ProjectStatus {
-    fn new(title_bar: &Entity<TitleBar>, cx: &mut Context<Self>) -> Self {
-        Self {
-            title_bar: title_bar.downgrade(),
-            _subscription: cx.observe(title_bar, |_, _, cx| cx.notify()),
-        }
-    }
-}
-
-#[cfg(feature = "multiplayer-tools")]
-impl workspace::StatusItemView for ProjectStatus {
-    fn is_collaborative_primary(&self) -> bool {
-        true
-    }
-
-    fn set_active_pane_item(
-        &mut self,
-        _active_pane_item: Option<&dyn workspace::ItemHandle>,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        cx.notify();
-    }
-
-    fn hide_setting(&self, _cx: &App) -> Option<workspace::HideStatusItem> {
-        None
-    }
-}
-
-#[cfg(feature = "multiplayer-tools")]
-impl Render for ProjectStatus {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(title_bar) = self.title_bar.upgrade() else {
-            return gpui::Empty.into_any_element();
-        };
-        title_bar.update(cx, |title_bar, cx| {
-            let Some(workspace) = title_bar.workspace.upgrade() else {
-                return gpui::Empty.into_any_element();
-            };
-            if workspace.read(cx).workspace_presentation()
-                != workspace::WorkspacePresentation::Collaborative
-            {
-                return gpui::Empty.into_any_element();
-            }
-            let ProjectTitleContext {
-                project_name,
-                repository,
-                linked_worktree_name,
-            } = title_bar.project_title_context(cx);
-            let timeline_width = workspace.read(cx).collaborative_timeline_width(window, cx);
-            // Reserve the narrow footer budget for model, diff and Send controls before
-            // allowing project and branch labels to use the wider conversation column.
-            let extra_label_width =
-                ((f32::from(timeline_width) / f32::from(window.rem_size()) - 32.) / 2.).max(0.);
-            let project_width = rems(3. + extra_label_width.min(5.));
-            let branch_width = rems(3.5 + extra_label_width.min(6.5));
-            let settings = TitleBarSettings::get_global(cx);
-            let show_project = settings.show_project_items;
-            let show_git = ProjectSettings::get_global(cx).git.enabled.status;
-            h_flex()
-                .debug_selector(|| "NATIVE-PROJECT-STATUS".to_owned())
-                .gap_0p5()
-                .flex_shrink_0()
-                .when(show_project, |this| {
-                    this.child(
-                        div()
-                            .debug_selector(|| "NATIVE-PROJECT-PICKER".to_owned())
-                            .child(title_bar.render_project_name(
-                                project_name,
-                                Anchor::BottomLeft,
-                                Some(project_width),
-                                window,
-                                cx,
-                            )),
-                    )
-                })
-                .when_some(repository.filter(|_| show_git), |this, repository| {
-                    this.children(title_bar.render_worktree_and_branch(
-                        repository,
-                        linked_worktree_name,
-                        Anchor::BottomLeft,
-                        Some(branch_width),
-                        cx,
-                    ))
-                })
-                .into_any_element()
-        })
-    }
-}
-
 impl Render for TitleBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.multi_workspace.is_none() {
@@ -291,35 +187,6 @@ impl Render for TitleBar {
         let is_git_enabled = ProjectSettings::get_global(cx).git.enabled.status;
 
         let show_menus = show_menus(cx);
-
-        if let Some(collaborative_title_bar) = self
-            .workspace
-            .upgrade()
-            .and_then(|workspace| workspace.read(cx).collaborative_title_bar(cx))
-        {
-            if show_menus {
-                self.platform_titlebar.update(cx, |this, _| {
-                    this.set_button_layout(button_layout);
-                    this.set_children(
-                        self.application_menu
-                            .clone()
-                            .map(|menu| menu.into_any_element()),
-                    );
-                });
-
-                return v_flex()
-                    .w_full()
-                    .child(self.platform_titlebar.clone().into_any_element())
-                    .child(collaborative_title_bar)
-                    .into_any_element();
-            }
-
-            self.platform_titlebar.update(cx, |this, _| {
-                this.set_button_layout(button_layout);
-                this.set_children(Some(collaborative_title_bar));
-            });
-            return self.platform_titlebar.clone().into_any_element();
-        }
 
         let mut children = <ArrayVec<_, 5>>::new();
 
@@ -355,13 +222,7 @@ impl Render for TitleBar {
                             title_bar
                                 .when(title_bar_settings.show_project_items, |title_bar| {
                                     title_bar.children(self.render_project_host(cx)).child(
-                                        self.render_project_name(
-                                            project_name,
-                                            Anchor::TopLeft,
-                                            None,
-                                            window,
-                                            cx,
-                                        ),
+                                        self.render_project_name(project_name, Anchor::TopLeft, cx),
                                     )
                                 })
                                 .when_some(
@@ -894,8 +755,6 @@ impl TitleBar {
         &self,
         name: Option<SharedString>,
         anchor: Anchor,
-        compact_width: Option<gpui::Rems>,
-        _: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let workspace = self.workspace.clone();
@@ -955,11 +814,6 @@ impl TitleBar {
             .trigger_with_tooltip(
                 Button::new("project_name_trigger", display_name)
                     .label_size(LabelSize::Small)
-                    .when_some(compact_width, |this, width| {
-                        this.size(ButtonSize::Compact)
-                            .max_width(width)
-                            .truncate(true)
-                    })
                     .tab_index(0isize)
                     .when(self.worktree_count(cx) > 1, |this| {
                         this.end_icon(
@@ -970,7 +824,7 @@ impl TitleBar {
                     })
                     .selected_style(ButtonStyle::Tinted(TintColor::Accent))
                     .when(!is_project_selected, |s| s.color(Color::Muted)),
-                move |_window, cx| {
+                |_window, cx| {
                     Tooltip::for_action("Recent Projects", &zed_actions::OpenRecent::default(), cx)
                 },
             )

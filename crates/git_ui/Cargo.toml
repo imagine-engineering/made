@@ -21,7 +21,6 @@ agentic = [
     "zed_actions/agentic",
     "editor/agentic",
 ]
-multiplayer-tools = ["dep:collaboration_domain", "workspace/multiplayer-tools"]
 test-support = [
     "multi_buffer/test-support",
     "remote_connection/test-support",
@@ -39,7 +38,6 @@ buffer_diff.workspace = true
 call = { workspace = true, optional = true }
 client.workspace = true
 collections.workspace = true
-collaboration_domain = { workspace = true, optional = true }
 component.workspace = true
 db.workspace = true
 editor.workspace = true

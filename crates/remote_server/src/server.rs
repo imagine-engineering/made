@@ -1,5 +1,11 @@
 mod headless_project;
 
+#[cfg(all(target_os = "linux", feature = "rust-tools"))]
+mod linux_cargo_profile;
+
+#[cfg(target_os = "linux")]
+mod docker_task;
+
 #[cfg(test)]
 mod remote_editing_tests;
 
@@ -59,8 +65,18 @@ use std::{
 use thiserror::Error;
 use util::{ResultExt, command::new_command};
 
+#[cfg(all(
+    target_os = "linux",
+    feature = "rust-tools-process-test",
+    feature = "test-support"
+))]
+mod linux_task_completion_fixture;
+
 #[derive(Subcommand)]
 pub enum Commands {
+    #[cfg(all(target_os = "linux", feature = "rust-tools"))]
+    #[command(hide = true)]
+    CheckLinuxCargoRuntimeObserver,
     #[cfg(target_os = "macos")]
     #[command(hide = true)]
     ObserveTask {
@@ -74,6 +90,18 @@ pub enum Commands {
         capture_build_stdout: bool,
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<std::ffi::OsString>,
+    },
+    #[cfg(all(
+        target_os = "linux",
+        feature = "rust-tools-process-test",
+        feature = "test-support"
+    ))]
+    #[command(hide = true)]
+    TaskCompletionFixture {
+        #[arg(long)]
+        directory: PathBuf,
+        #[arg(value_enum)]
+        scenario: linux_task_completion_fixture::Scenario,
     },
     Run {
         #[arg(long, hide = true)]
@@ -110,10 +138,35 @@ pub enum Commands {
         #[arg(long)]
         process_id: u32,
     },
+    #[cfg(feature = "jvm-tools")]
+    #[command(hide = true)]
+    JavaDebugRelay { endpoint: std::net::SocketAddr },
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    DockerTaskRun {
+        identity: String,
+        #[arg(last = true, required = true, allow_hyphen_values = true)]
+        command: Vec<std::ffi::OsString>,
+    },
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    DockerTaskCancel { identity: String },
     Version {
         #[arg(long, hide = true)]
         isolated_recipe_test: bool,
     },
+}
+
+#[cfg(all(target_os = "linux", feature = "rust-tools"))]
+fn linux_cargo_runtime_observer_bytes() -> Result<&'static [u8]> {
+    #[cfg(embedded_linux_runtime_observer)]
+    {
+        Ok(include_bytes!(env!("ZED_LINUX_RUNTIME_OBSERVER")))
+    }
+    #[cfg(not(embedded_linux_runtime_observer))]
+    {
+        anyhow::bail!("This Linux host build has no packaged Cargo runtime observer")
+    }
 }
 
 pub fn run(command: Commands) -> anyhow::Result<()> {
@@ -121,6 +174,13 @@ pub fn run(command: Commands) -> anyhow::Result<()> {
     use release_channel::{RELEASE_CHANNEL, ReleaseChannel};
 
     match command {
+        #[cfg(all(target_os = "linux", feature = "rust-tools"))]
+        Commands::CheckLinuxCargoRuntimeObserver => {
+            native_task_helper::linux_cargo_runtime::PackagedLinuxCargoRuntime::unpack(
+                linux_cargo_runtime_observer_bytes()?,
+            )?;
+            Ok(())
+        }
         #[cfg(target_os = "macos")]
         Commands::ObserveTask {
             socket,
@@ -159,6 +219,18 @@ pub fn run(command: Commands) -> anyhow::Result<()> {
                 util::macos_task_completion::register_and_exec(&socket, &mut command)
             };
             Err(error.into())
+        }
+        #[cfg(all(
+            target_os = "linux",
+            feature = "rust-tools-process-test",
+            feature = "test-support"
+        ))]
+        Commands::TaskCompletionFixture {
+            directory,
+            scenario,
+        } => {
+            linux_task_completion_fixture::run(&directory, scenario)?;
+            Ok(())
         }
         Commands::Run {
             isolated_recipe_test,
@@ -206,6 +278,23 @@ pub fn run(command: Commands) -> anyhow::Result<()> {
             );
             Ok(())
         }
+        #[cfg(feature = "jvm-tools")]
+        Commands::JavaDebugRelay { endpoint } => smol::block_on(relay_java_debug_adapter(
+            endpoint,
+            smol::Unblock::new(std::io::stdin()),
+            smol::Unblock::new(std::io::stdout()),
+        )),
+        #[cfg(target_os = "linux")]
+        Commands::DockerTaskRun { identity, command } => {
+            let (program, arguments) = command
+                .split_first()
+                .context("Missing Docker Task command")?;
+            let mut command = std::process::Command::new(program);
+            command.args(arguments);
+            std::process::exit(docker_task::run(&identity, command)?);
+        }
+        #[cfg(target_os = "linux")]
+        Commands::DockerTaskCancel { identity } => docker_task::cancel(&identity),
         Commands::Version {
             isolated_recipe_test,
         } => {
@@ -236,6 +325,47 @@ pub fn run(command: Commands) -> anyhow::Result<()> {
             Ok(())
         }
     }
+}
+
+#[cfg(feature = "jvm-tools")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "The stdio relay runs outside GPUI"
+)]
+async fn relay_java_debug_adapter(
+    endpoint: std::net::SocketAddr,
+    mut input: impl smol::io::AsyncRead + Unpin,
+    mut output: impl smol::io::AsyncWrite + Unpin,
+) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+
+    anyhow::ensure!(
+        endpoint.ip().is_loopback() && endpoint.port() != 0,
+        "Java Debug requires a loopback adapter endpoint"
+    );
+    let mut adapter = smol::net::TcpStream::connect(endpoint)
+        .await
+        .context("Could not connect to the Java Debug adapter in the container")?;
+    let mut writer = adapter.clone();
+    let send = async move {
+        smol::io::copy(&mut input, &mut writer).await?;
+        writer.shutdown(std::net::Shutdown::Write)?;
+        // Java Debug can keep its socket open after DAP disconnect. Allow final events to drain.
+        smol::Timer::after(std::time::Duration::from_secs(2)).await;
+        Ok(())
+    };
+    let receive = async move {
+        let mut buffer = [0; 8192];
+        loop {
+            let count = adapter.read(&mut buffer).await?;
+            if count == 0 {
+                return Ok(());
+            }
+            output.write_all(&buffer[..count]).await?;
+            output.flush().await?;
+        }
+    };
+    smol::future::race(send, receive).await
 }
 
 pub static VERSION: LazyLock<String> = LazyLock::new(|| match *RELEASE_CHANNEL {
@@ -543,6 +673,35 @@ impl NativeProjectTransport {
 
 impl gpui::EventEmitter<bool> for NativeProjectTransport {}
 
+fn scope_native_coverage_reply(message: &mut Envelope, connection: proto::PeerId) -> bool {
+    let Some(proto::envelope::Payload::RustCoverageTaskResponse(response)) =
+        message.payload.as_mut()
+    else {
+        return true;
+    };
+    if response.native_receiver != connection.id {
+        return false;
+    }
+    response.native_receiver = 0;
+    true
+}
+
+fn scope_native_profile_reply(message: &mut Envelope, connection: proto::PeerId) -> bool {
+    use proto::envelope::Payload;
+    let receiver = match message.payload.as_mut() {
+        Some(Payload::LinuxCargoProfileResponse(response)) => &mut response.native_receiver,
+        Some(Payload::ProfileResultPage(response)) if response.native_receiver != 0 => {
+            &mut response.native_receiver
+        }
+        _ => return true,
+    };
+    if *receiver != connection.id {
+        return false;
+    }
+    *receiver = 0;
+    true
+}
+
 fn start_server(
     listeners: ServerListeners,
     log_rx: Receiver<Vec<u8>>,
@@ -692,10 +851,15 @@ async fn handle_native_connection(
             }
 
             outgoing_message  = outgoing_rx.next().fuse() => {
-                let Some(message) = outgoing_message else {
+                let Some(mut message) = outgoing_message else {
                     log::error!("stdout handler, no message");
                     break;
                 };
+                if !scope_native_coverage_reply(&mut message, connection_id)
+                    || !scope_native_profile_reply(&mut message, connection_id)
+                {
+                    continue;
+                }
 
                 if let Err(error) =
                     write_message(&mut stdout_stream, &mut output_buffer, message).await
@@ -881,6 +1045,8 @@ fn execute_run_with_ownership(
 
         log::info!("gpui app started, initializing server");
         let project_transport = cx.new(|_| NativeProjectTransport::default());
+        #[cfg(all(target_os = "linux", feature = "rust-tools"))]
+        let coverage_transport = project_transport.clone();
         #[cfg(feature = "rust-tools")]
         let profile_import_transport = project_transport.clone();
         #[cfg(feature = "jvm-tools")]
@@ -973,6 +1139,13 @@ fn execute_run_with_ownership(
                 store.observe_transport(&profile_import_transport, false, cx);
             });
         });
+        #[cfg(all(target_os = "linux", feature = "rust-tools"))]
+        if !isolated_recipe_test {
+            project.update(cx, |project, cx| {
+                project.observe_coverage_transport(&coverage_transport, cx);
+                project.observe_linux_cargo_profile_transport(&coverage_transport, cx);
+            });
+        }
         #[cfg(feature = "jvm-tools")]
         if !isolated_recipe_test {
             project.update(cx, |project, cx| {
@@ -1846,6 +2019,47 @@ fn is_file_in_use(file_name: &OsStr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "jvm-tools")]
+    #[test]
+    fn java_debug_relay_keeps_the_adapter_reply_after_input_closes() -> anyhow::Result<()> {
+        use std::net::{Ipv4Addr, Shutdown};
+
+        smol::block_on(async {
+            let listener = smol::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+            let mut output = futures::io::Cursor::new(Vec::new());
+            let relay = relay_java_debug_adapter(
+                listener.local_addr()?,
+                futures::io::Cursor::new(b"debug request"),
+                &mut output,
+            );
+            let adapter = async {
+                let (mut stream, _) = listener.accept().await?;
+                let mut request = Vec::new();
+                stream.read_to_end(&mut request).await?;
+                assert_eq!(request, b"debug request");
+                stream.write_all(b"debug response").await?;
+                stream.shutdown(Shutdown::Write)?;
+                Ok::<_, anyhow::Error>(())
+            };
+            futures::try_join!(relay, adapter)?;
+            assert_eq!(output.into_inner(), b"debug response");
+            Ok(())
+        })
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    #[test]
+    fn java_debug_relay_rejects_an_adapter_outside_loopback() -> anyhow::Result<()> {
+        let error = smol::block_on(relay_java_debug_adapter(
+            "192.0.2.1:5005".parse()?,
+            futures::io::Cursor::new(Vec::<u8>::new()),
+            futures::io::Cursor::new(Vec::new()),
+        ))
+        .expect_err("the relay must reject non-loopback addresses before connecting");
+        assert!(error.to_string().contains("loopback"));
+        Ok(())
+    }
 
     fn doctor_restart_fixture_paths(root: &Path) -> ServerPaths {
         ServerPaths {

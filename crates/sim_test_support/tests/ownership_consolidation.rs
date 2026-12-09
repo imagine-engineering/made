@@ -651,6 +651,7 @@ fn file_sha256(path: &Path) -> Result<String, Box<dyn std::error::Error>> {
     Ok(format!("{:x}", Sha256::digest(fs::read(path)?)))
 }
 
+const COREX_ENABLEMENT_SPEC: &str = ".agents/specs/comfy-corex-enablement";
 const MOVED_COREX_TASKS: [&str; 5] = [
     "comfy-parity-device-foundation-iluvatar-corex-ixuca-comfy-model-0020",
     "comfy-parity-native-device-iluvatar-corex-ixuca-comfy-model-0020",
@@ -662,8 +663,11 @@ const MOVED_COREX_TASKS: [&str; 5] = [
 #[test]
 #[ignore = "requires the local CoreX enablement task plan"]
 fn moved_corex_tasks_remain_open_in_the_local_plan() -> Result<(), Box<dyn std::error::Error>> {
-    let tasks =
-        fs::read_to_string(repository_root()?.join(".agents/local/corex-enablement/tasks.md"))?;
+    let tasks = fs::read_to_string(
+        repository_root()?
+            .join(COREX_ENABLEMENT_SPEC)
+            .join("tasks.md"),
+    )?;
     let statuses = task_completion_statuses(&tasks)?;
     for task in MOVED_COREX_TASKS {
         assert_eq!(statuses.get(task), Some(&false), "{task}");
@@ -1412,7 +1416,7 @@ fn val_ownership_task397_conditioning_auxiliary_resources_001()
         .ok_or("STYLE_MODEL ownership concern is missing")?;
     assert_eq!(
         format!("{:x}", Sha256::digest(serde_json::to_vec(style_concern)?)),
-        "99dcdc8147873af5190bf3db75279634c0c1ddf854ea0ed1c16955b5ffbe102b"
+        "80711674d276f39f5047f4a042af523da1195df68f5c03e5628cac917a3a3a78"
     );
 
     let catalog = fs::read_to_string(
@@ -8599,7 +8603,7 @@ fn run_ownership_validation(
         .pointer("/scope_transfers/corex_enablement")
         .is_some_and(|transfer| {
             transfer.get("destination_spec").and_then(serde_json::Value::as_str)
-                == Some(".agents/local/corex-enablement")
+                == Some(COREX_ENABLEMENT_SPEC)
                 && transfer
                     .get("retained_task_id")
                     .and_then(serde_json::Value::as_str)
@@ -11700,7 +11704,11 @@ fn run_ownership_validation(
                     .contains("for (class_type, runtime) in self.registry.descriptors()")
                 && worker_process.contains("RegistryDeploymentCommit")
                 && worker_process.contains("apply_compiled_registry_commit(")
-                && worker_process.contains("worker_plan.validate()?")
+                && worker_process.contains("NativeImageWorkerPlan::decode_from_worker_request(plan)?")
+                && runtime_controller_production
+                    .split_once("pub fn decode_from_worker_request(")
+                    .and_then(|(_, decoder)| decoder.split_once("pub fn explicit_png_staging_bytes("))
+                    .is_some_and(|(decoder, _)| decoder.contains("plan.validate()?;"))
                 && plugin_registry_adapter_production.contains("fn invocation_inputs(")
                 && plugin_registry_adapter_production.contains("BTreeMap<String, NativeValue>")
                 && plugin_registry_adapter_production.contains("fn invocation_outputs(")
@@ -11884,7 +11892,8 @@ fn run_ownership_validation(
             "workspace_persistence_uses_serializable_item_owner",
             workflow_item.contains("impl SerializableItem for GraphWorkspaceItem")
                 && workflow_item
-                    .contains("db::static_connection!(ComfyWorkflowDb, [WorkspaceDb]);")
+                    .contains("db::static_connection!(SimWorkflowDb, [WorkspaceDb]);")
+                && workflow_item.contains("const NAME: &str = \"ComfyWorkflowDb\";")
                 && !workflow_item.contains("struct RuntimeWorkspace"),
         ),
         (
@@ -19451,7 +19460,7 @@ fn val_ownership_native_video_component_h264_mp4_10bit_backing_001()
         "let bit_depth = components.bit_depth()",
         "NativeVideoBitDepth::Ten => crate::NativeVideoPixelFormat::Yuv420p10le",
         "zed.sim.media.video.encoded-h264-mp4.v1",
-        "111, 135, 190, 43",
+        "fn encoded_h264_mp4_video_binds_component_identity_and_portable_storage(",
     ] {
         assert!(
             media.contains(required),
@@ -19486,20 +19495,64 @@ fn val_ownership_native_video_component_h264_mp4_10bit_backing_001()
             "ten-bit backing adapter lacks {required}"
         );
     }
-    let fixture = fs::read_to_string(root.join(
-        "crates/sim_test_support/fixtures/video/component-h264-mp4-10bit-backing/manifest.json",
-    ))?;
-    for required in [
-        "synthetic-component-h264-mp4-eight-and-ten-bit-backing",
+    let video_fixtures = root.join("crates/sim_test_support/fixtures/video");
+    let manifest: serde_json::Value = serde_json::from_slice(&fs::read(
+        video_fixtures.join("component-h264-mp4-10bit-backing/manifest.json"),
+    )?)?;
+    assert_eq!(
+        manifest["truth_mode"].as_str(),
+        Some("synthetic-component-h264-mp4-eight-and-ten-bit-backing")
+    );
+    let contract = &manifest["contract"];
+    assert_eq!(
+        contract["service_identity_version"].as_str(),
+        Some("zed.sim.component-h264-mp4-backing-service.v2")
+    );
+    for key in [
         "source_depth_is_authoritative",
         "actor_owned_tensor_moved_without_second_copy",
         "eight_bit_semantic_identity_byte_stable",
-        "zed.sim.component-h264-mp4-backing-service.v2",
-        "trim_window_video_slice_or_save_video_effect",
     ] {
-        assert!(
-            fixture.contains(required),
-            "ten-bit backing fixture lacks {required}"
+        assert_eq!(
+            contract[key].as_bool(),
+            Some(true),
+            "ten-bit contract: {key}"
+        );
+    }
+    assert_eq!(
+        manifest["claims"],
+        serde_json::json!({
+            "synthetic_depth_exact_backing_service_and_payload_execution": true,
+            "licensed_or_installed_ffmpeg_or_libx264_package": false,
+            "synthetic_bytes_are_valid_playable_mp4": false,
+            "decoded_numeric_or_pyav_encoder_or_byte_identity": false,
+            "aac_audio_or_container_metadata": false,
+            "demux_decode_path_or_load_video": false,
+            "trim_window_video_slice_or_save_video_effect": false,
+            "handle_cache_persistence_recovery_or_publication": false,
+            "all_native_heap_allocations_intercepted": false
+        }),
+        "ten-bit backing fixture claims must match its synthetic validation scope"
+    );
+    for (key, relative_path) in [
+        (
+            "component_backing_service_manifest_sha256",
+            "component-h264-mp4-backing-service/manifest.json",
+        ),
+        (
+            "encoded_video_backing_manifest_sha256",
+            "encoded-video-backing-payload/manifest.json",
+        ),
+        (
+            "ten_bit_thread_bridge_manifest_sha256",
+            "codec-h264-mp4-10bit-thread-bridge/manifest.json",
+        ),
+    ] {
+        let actual = file_sha256(&video_fixtures.join(relative_path))?;
+        assert_eq!(
+            manifest["dependencies"][key].as_str(),
+            Some(actual.as_str()),
+            "ten-bit backing fixture has a stale digest for {relative_path}",
         );
     }
 

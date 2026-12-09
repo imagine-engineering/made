@@ -6,6 +6,7 @@ use crate::{
         CheckedAttentionInvocation,
     },
 };
+use rayon::prelude::{IndexedParallelIterator, ParallelIterator, ParallelSliceMut};
 use sim_types::DeviceKind;
 use thiserror::Error;
 
@@ -623,12 +624,22 @@ fn convolution_into_checked(
     output: &mut [f32],
     cancellation: &CancellationToken,
 ) -> Result<(), OperatorIndirectionError> {
-    output.fill(0.0);
+    if checked.geometry.spatial_dimensions == 2
+        && !checked.geometry.transposed
+        && checked.geometry.padding_mode == ConvolutionPaddingMode::Zeros
+    {
+        return convolution_2d_rows(checked, input, weight, bias, output, cancellation);
+    }
+    if output.is_empty() {
+        return Ok(());
+    }
     if let Some(bias) = bias {
-        for (index, output_value) in output.iter_mut().enumerate() {
-            let coordinates = unravel_index_usize(index, &checked.output_shape)?;
-            *output_value = bias[coordinates[1]];
+        let plane = checked_product(&checked.output_shape[2..], "convolution output plane")?;
+        for (index, output_plane) in output.chunks_mut(plane).enumerate() {
+            output_plane.fill(bias[index % checked.output_channels]);
         }
+    } else {
+        output.fill(0.0);
     }
     checked.for_each_connection(
         cancellation,
@@ -639,6 +650,109 @@ fn convolution_into_checked(
         },
     )?;
     Ok(())
+}
+
+fn convolution_2d_rows(
+    checked: &CheckedConvolution<'_>,
+    input: &[f32],
+    weight: &[f32],
+    bias: Option<&[f32]>,
+    output: &mut [f32],
+    cancellation: &CancellationToken,
+) -> Result<(), OperatorIndirectionError> {
+    if output.is_empty() {
+        return Ok(());
+    }
+    let input_channels = checked.input_shape[1];
+    let input_height = checked.input_shape[2];
+    let input_width = checked.input_shape[3];
+    let output_height = checked.output_shape[2];
+    let output_width = checked.output_shape[3];
+    let kernel_height = checked.kernel_shape[0];
+    let kernel_width = checked.kernel_shape[1];
+    let stride_y = checked.geometry.stride[0];
+    let stride_x = checked.geometry.stride[1];
+    let dilation_y = checked.geometry.dilation[0];
+    let dilation_x = checked.geometry.dilation[1];
+    let padding_y = checked.geometry.padding[0];
+    let padding_x = checked.geometry.padding[1];
+    let input_plane = input_height * input_width;
+    let kernel_size = kernel_height * kernel_width;
+    let weight_plane = checked.input_channels_per_group * kernel_size;
+
+    let accumulate_row = |(row_index, row): (usize, &mut [f32])| -> Result<(), OperatorIndirectionError> {
+        cancellation.check()?;
+        let output_y = row_index % output_height;
+        let channel_index = row_index / output_height;
+        let output_channel = channel_index % checked.output_channels;
+        let batch = channel_index / checked.output_channels;
+        let group = output_channel / checked.output_channels_per_group;
+        let first_input_plane =
+            (batch * input_channels + group * checked.input_channels_per_group) * input_plane;
+        let first_weight = output_channel * weight_plane;
+        row.fill(bias.map_or(0.0, |values| values[output_channel]));
+
+        // Each output still accumulates in channel, kernel row, kernel column order.
+        // Moving the independent columns to the innermost loop allows vectorized FMA.
+        for input_channel in 0..checked.input_channels_per_group {
+            let input_offset = first_input_plane + input_channel * input_plane;
+            let weight_offset = first_weight + input_channel * kernel_size;
+            for kernel_y in 0..kernel_height {
+                let Some(input_y) = (output_y * stride_y + kernel_y * dilation_y)
+                    .checked_sub(padding_y)
+                    .filter(|&coordinate| coordinate < input_height)
+                else {
+                    continue;
+                };
+                let source_offset = input_offset + input_y * input_width;
+                let source = &input[source_offset..source_offset + input_width];
+                let kernel_offset = weight_offset + kernel_y * kernel_width;
+                for kernel_x in 0..kernel_width {
+                    cancellation.check()?;
+                    let offset = kernel_x * dilation_x;
+                    let first = padding_x.saturating_sub(offset).div_ceil(stride_x);
+                    let end = (input_width + padding_x)
+                        .saturating_sub(offset)
+                        .div_ceil(stride_x)
+                        .min(output_width);
+                    if first >= end {
+                        continue;
+                    }
+                    let first_source = first * stride_x + offset - padding_x;
+                    let weight = weight[kernel_offset + kernel_x];
+                    let destination = &mut row[first..end];
+                    if stride_x == 1 {
+                        let source = &source[first_source..first_source + destination.len()];
+                        for (destination, source) in destination.iter_mut().zip(source) {
+                            *destination = source.mul_add(weight, *destination);
+                        }
+                    } else {
+                        for (column, destination) in destination.iter_mut().enumerate() {
+                            *destination = source[first_source + column * stride_x]
+                                .mul_add(weight, *destination);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    };
+
+    if output.len().saturating_mul(weight_plane) >= 262_144 {
+        let workers = rayon::current_num_threads().min(16);
+        if workers > 1 {
+            let rows_per_job = (output.len() / output_width).div_ceil(workers).max(8);
+            return output
+                .par_chunks_mut(output_width)
+                .with_min_len(rows_per_job)
+                .enumerate()
+                .try_for_each(accumulate_row);
+        }
+    }
+    output
+        .chunks_mut(output_width)
+        .enumerate()
+        .try_for_each(accumulate_row)
 }
 
 pub fn convolution_vjp_with_context_exact_native(
@@ -1200,21 +1314,37 @@ impl<'a> CheckedConvolution<'a> {
             self.for_each_transposed_connection(cancellation, visitor)
         } else {
             let output_count = self.output_count()?;
+            let spatial_dimensions = self.geometry.spatial_dimensions;
+            let rank = spatial_dimensions + 2;
+            let kernel_count = checked_product(&self.kernel_shape, "convolution kernel")?;
+            let mut output_coordinates = [0; 5];
+            let mut input_coordinates = [0; 5];
+            let mut weight_coordinates = [0; 5];
+            let mut kernel_coordinates = [0; 3];
             for output_index in 0..output_count {
                 check_periodically(output_index, cancellation)?;
-                let output_coordinates = unravel_index_usize(output_index, &self.output_shape)?;
+                unravel_index_usize_into(
+                    output_index,
+                    &self.output_shape,
+                    &mut output_coordinates[..rank],
+                )?;
                 let batch = output_coordinates[0];
                 let output_channel = output_coordinates[1];
                 let group = output_channel / self.output_channels_per_group;
+                input_coordinates[0] = batch;
+                weight_coordinates[0] = output_channel;
                 for input_in_group in 0..self.input_channels_per_group {
                     let input_channel = group * self.input_channels_per_group + input_in_group;
-                    let kernel_count = checked_product(&self.kernel_shape, "convolution kernel")?;
+                    input_coordinates[1] = input_channel;
+                    weight_coordinates[1] = input_in_group;
                     for kernel_index in 0..kernel_count {
-                        let kernel_coordinates =
-                            unravel_index_usize(kernel_index, &self.kernel_shape)?;
-                        let mut input_coordinates = vec![batch, input_channel];
+                        unravel_index_usize_into(
+                            kernel_index,
+                            &self.kernel_shape,
+                            &mut kernel_coordinates[..spatial_dimensions],
+                        )?;
                         let mut inside = true;
-                        for dimension in 0..self.geometry.spatial_dimensions {
+                        for dimension in 0..spatial_dimensions {
                             let source = output_coordinates[dimension + 2]
                                 .checked_mul(self.geometry.stride[dimension])
                                 .and_then(|value| {
@@ -1236,16 +1366,16 @@ impl<'a> CheckedConvolution<'a> {
                                 inside = false;
                                 break;
                             };
-                            input_coordinates.push(source);
+                            input_coordinates[dimension + 2] = source;
                         }
                         if !inside {
                             continue;
                         }
-                        let mut weight_coordinates = vec![output_channel, input_in_group];
-                        weight_coordinates.extend_from_slice(&kernel_coordinates);
+                        weight_coordinates[2..rank]
+                            .copy_from_slice(&kernel_coordinates[..spatial_dimensions]);
                         visitor(
-                            ravel_index(&input_coordinates, &self.input_shape)?,
-                            ravel_index(&weight_coordinates, &self.weight_shape)?,
+                            ravel_index(&input_coordinates[..rank], &self.input_shape)?,
+                            ravel_index(&weight_coordinates[..rank], &self.weight_shape)?,
                             output_index,
                             output_channel,
                         )?;
@@ -1263,18 +1393,35 @@ impl<'a> CheckedConvolution<'a> {
     ) -> Result<(), OperatorIndirectionError> {
         let input_count = checked_product(&self.input_shape, "transposed-convolution input")?;
         let kernel_count = checked_product(&self.kernel_shape, "transposed-convolution kernel")?;
+        let spatial_dimensions = self.geometry.spatial_dimensions;
+        let rank = spatial_dimensions + 2;
+        let mut input_coordinates = [0; 5];
+        let mut output_coordinates = [0; 5];
+        let mut weight_coordinates = [0; 5];
+        let mut kernel_coordinates = [0; 3];
         for input_index in 0..input_count {
             check_periodically(input_index, cancellation)?;
-            let input_coordinates = unravel_index_usize(input_index, &self.input_shape)?;
+            unravel_index_usize_into(
+                input_index,
+                &self.input_shape,
+                &mut input_coordinates[..rank],
+            )?;
             let input_channel = input_coordinates[1];
             let group = input_channel / self.input_channels_per_group;
+            output_coordinates[0] = input_coordinates[0];
+            weight_coordinates[0] = input_channel;
             for output_in_group in 0..self.output_channels_per_group {
                 let output_channel = group * self.output_channels_per_group + output_in_group;
+                output_coordinates[1] = output_channel;
+                weight_coordinates[1] = output_in_group;
                 for kernel_index in 0..kernel_count {
-                    let kernel_coordinates = unravel_index_usize(kernel_index, &self.kernel_shape)?;
-                    let mut output_coordinates = vec![input_coordinates[0], output_channel];
+                    unravel_index_usize_into(
+                        kernel_index,
+                        &self.kernel_shape,
+                        &mut kernel_coordinates[..spatial_dimensions],
+                    )?;
                     let mut inside = true;
-                    for dimension in 0..self.geometry.spatial_dimensions {
+                    for dimension in 0..spatial_dimensions {
                         let destination = input_coordinates[dimension + 2]
                             .checked_mul(self.geometry.stride[dimension])
                             .and_then(|value| {
@@ -1296,17 +1443,17 @@ impl<'a> CheckedConvolution<'a> {
                             inside = false;
                             break;
                         }
-                        output_coordinates.push(destination);
+                        output_coordinates[dimension + 2] = destination;
                     }
                     if !inside {
                         continue;
                     }
-                    let mut weight_coordinates = vec![input_channel, output_in_group];
-                    weight_coordinates.extend_from_slice(&kernel_coordinates);
+                    weight_coordinates[2..rank]
+                        .copy_from_slice(&kernel_coordinates[..spatial_dimensions]);
                     visitor(
                         input_index,
-                        ravel_index(&weight_coordinates, &self.weight_shape)?,
-                        ravel_index(&output_coordinates, &self.output_shape)?,
+                        ravel_index(&weight_coordinates[..rank], &self.weight_shape)?,
+                        ravel_index(&output_coordinates[..rank], &self.output_shape)?,
                         output_channel,
                     )?;
                 }
@@ -1443,21 +1590,29 @@ fn unravel_index(mut linear: usize, shape: &[u64]) -> Result<Vec<u64>, OperatorI
 }
 
 fn unravel_index_usize(
-    mut linear: usize,
+    linear: usize,
     shape: &[usize],
 ) -> Result<Vec<usize>, OperatorIndirectionError> {
     let mut coordinates = vec![0; shape.len()];
-    for dimension in (0..shape.len()).rev() {
-        let extent = shape[dimension];
+    unravel_index_usize_into(linear, shape, &mut coordinates)?;
+    Ok(coordinates)
+}
+
+fn unravel_index_usize_into(
+    mut linear: usize,
+    shape: &[usize],
+    coordinates: &mut [usize],
+) -> Result<(), OperatorIndirectionError> {
+    for (&extent, coordinate) in shape.iter().zip(coordinates).rev() {
         if extent == 0 {
             return Err(OperatorIndirectionError::Invalid(
                 "zero-sized dimensions are unsupported for this operator",
             ));
         }
-        coordinates[dimension] = linear % extent;
+        *coordinate = linear % extent;
         linear /= extent;
     }
-    Ok(coordinates)
+    Ok(())
 }
 
 fn ravel_index(coordinates: &[usize], shape: &[usize]) -> Result<usize, OperatorIndirectionError> {

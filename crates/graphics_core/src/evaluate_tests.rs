@@ -8,6 +8,492 @@ use std::{collections::HashSet, error::Error, time::Duration};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
+#[test]
+fn at_gra_node_262_3_ellipse_ranked_geometry_and_handles_match_the_pinned_source() {
+    use graphite_core_types::NodeParameter as _;
+    use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::resolve_proto_node_type;
+    use graphite_std::{Vector, vector_nodes::generator_nodes::ellipse};
+    use graphite_vector_types::vector::{algorithms::shapes, misc::HandleId};
+
+    let graph = |horizontal, vertical| {
+        let mut template = resolve_proto_node_type(ellipse::IDENTIFIER)
+            .expect("pinned Ellipse definition")
+            .default_node_template();
+        template.normalize_stored_types();
+        for (index, value) in [
+            (ellipse::RadiusXInput::INDEX, horizontal),
+            (ellipse::RadiusYInput::INDEX, vertical),
+        ] {
+            *template.inputs.get_mut(index).expect("pinned radius slot") =
+                NodeInput::value(value, false);
+        }
+        let node_id = NodeId(27);
+        NodeNetwork {
+            nodes: [(node_id, template.into_parts().0)].into_iter().collect(),
+            exports: vec![NodeInput::node(node_id, 0)],
+            ..Default::default()
+        }
+    };
+
+    block_on(async {
+        let radii = [[32.5, 17.25], [0., 9.5], [-12.75, 9.5]];
+        let mut items = List::new();
+        for [radius_x, radius_y] in radii {
+            let evaluator = NumericGraphEvaluator::prepare(graph(
+                TaggedValue::Number(radius_x),
+                TaggedValue::Number(radius_y),
+            ))
+            .await
+            .expect("compiled item constructor")
+            .0;
+            assert_eq!(
+                evaluator.output_type(),
+                Some(graphite_std::future!(Item<Vector>)),
+            );
+            let item: Item<Vector> = evaluator
+                .tree()
+                .eval(evaluator.output(), Context::default())
+                .await
+                .expect("typed item output");
+            let source_radius = DVec2::new(radius_x, radius_y);
+            let source =
+                Vector::from_bezpath(shapes::ellipse_bezpath(-source_radius, source_radius));
+            let vector = item.element();
+            assert_eq!(vector.point_domain, source.point_domain);
+            assert_eq!(vector.segment_domain, source.segment_domain);
+            let segments = vector.segment_domain.ids();
+            assert_eq!(segments.len(), 4);
+            assert_eq!(
+                vector.colinear_manipulators,
+                segments
+                    .iter()
+                    .zip(segments.iter().cycle().skip(1))
+                    .map(|(segment, next)| { [HandleId::end(*segment), HandleId::primary(*next)] })
+                    .collect::<Vec<_>>(),
+            );
+            items.push(item);
+        }
+        for (horizontal, vertical, expected) in [
+            (vec![32.5, 0., -12.75], vec![17.25, 9.5], items),
+            (vec![32.5], Vec::new(), List::new()),
+        ] {
+            let evaluator = NumericGraphEvaluator::prepare(graph(
+                TaggedValue::Numbers(horizontal),
+                TaggedValue::Numbers(vertical),
+            ))
+            .await
+            .expect("compiled mapped constructor")
+            .0;
+            assert_eq!(
+                evaluator.output_type(),
+                Some(graphite_std::future!(List<Vector>)),
+            );
+            let actual: List<Vector> = evaluator
+                .tree()
+                .eval(evaluator.output(), Context::default())
+                .await
+                .expect("typed list output");
+            assert_eq!(actual, expected);
+        }
+    });
+}
+
+#[test]
+fn at_gra_node_101_103_113_2_rounding_keeps_pinned_values_types_and_attributes() -> TestResult {
+    use UnaryNumericOperation::{Ceiling, Floor, Round};
+
+    for (operation, negative, positive) in [(Ceiling, -1., 2.), (Floor, -2., 1.), (Round, -2., 2.)]
+    {
+        assert_eq!(operation.evaluate_scalar(-1.5)?, negative);
+        assert_eq!(
+            operation.evaluate_vector([-1.5, 1.5])?,
+            [negative, positive]
+        );
+        assert!(operation.evaluate_list(&[])?.is_empty());
+        assert!(operation.evaluate_vector_list(&[])?.is_empty());
+        assert_eq!(operation.evaluate_list(&[1.5])?, [positive]);
+        assert_eq!(
+            operation.evaluate_list(&[-1.5, 1.5, 1.5])?,
+            [negative, positive, positive]
+        );
+        assert_eq!(
+            operation.evaluate_vector_list(&[[-1.5, 1.5], [1.5, -1.5]])?,
+            [[negative, positive], [positive, negative]]
+        );
+        assert_eq!(
+            operation.evaluate_scalar(-0.)?.to_bits(),
+            (-0_f64).to_bits()
+        );
+        assert_eq!(
+            operation.evaluate_scalar(f64::NEG_INFINITY)?,
+            f64::NEG_INFINITY
+        );
+        assert!(operation.evaluate_scalar(f64::NAN)?.is_nan());
+
+        let values: List<DVec2> = [
+            Item::new_from_element(DVec2::new(-1.5, 1.5)).with_attribute("index", 4_i64),
+            Item::new_from_element(DVec2::new(1.5, -1.5)).with_attribute("index", 9_i64),
+        ]
+        .into_iter()
+        .collect();
+        let rounded = evaluate_unary_numeric!(
+            operation,
+            values,
+            CeilingNodeMapped,
+            FloorNodeMapped,
+            RoundNodeMapped,
+            AbsoluteValueNodeMapped,
+            SignNodeMapped
+        )?;
+        assert_eq!(rounded.attribute::<i64>("index", 0), Some(&4));
+        assert_eq!(rounded.attribute::<i64>("index", 1), Some(&9));
+        assert_eq!(
+            vector_elements(rounded),
+            [[negative, positive], [positive, negative]]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn at_gra_node_099_2_absolute_value_keeps_source_types_order_and_attributes() -> TestResult {
+    let operation = UnaryNumericOperation::AbsoluteValue;
+    assert_eq!(operation.evaluate_scalar(-1.5)?, 1.5);
+    assert_eq!(operation.evaluate_scalar(-0.)?.to_bits(), 0_f64.to_bits());
+    assert!(operation.evaluate_scalar(f64::NAN)?.is_nan());
+    assert_eq!(operation.evaluate_vector([-2.5, 4.])?, [2.5, 4.]);
+    assert!(operation.evaluate_list(&[])?.is_empty());
+    assert_eq!(operation.evaluate_list(&[-2.5])?, [2.5]);
+    assert_eq!(operation.evaluate_list(&[-2.5, 4., -2.5])?, [2.5, 4., 2.5]);
+    assert!(operation.evaluate_vector_list(&[])?.is_empty());
+    assert_eq!(
+        operation.evaluate_vector_list(&[[-2.5, 4.], [2.5, -4.]])?,
+        [[2.5, 4.], [2.5, 4.]]
+    );
+
+    assert_eq!(
+        evaluate_absolute_value_i64(-9_007_199_254_740_993)?,
+        9_007_199_254_740_993
+    );
+    assert!(evaluate_absolute_value_i64_list(&[])?.is_empty());
+    assert_eq!(evaluate_absolute_value_i64_list(&[-3])?, [3]);
+    assert_eq!(
+        evaluate_absolute_value_i64_list(&[-3, -i64::MAX, -3])?,
+        [3, i64::MAX, 3]
+    );
+    let minimum = std::panic::catch_unwind(|| std::hint::black_box(i64::MIN).abs());
+    match minimum {
+        Ok(wrapped) => {
+            assert_eq!(evaluate_absolute_value_i64(i64::MIN)?, wrapped);
+            assert_eq!(
+                evaluate_absolute_value_i64_list(&[1, i64::MIN])?,
+                [1, wrapped]
+            );
+        }
+        Err(_) => {
+            assert!(evaluate_absolute_value_i64(i64::MIN).is_err());
+            assert!(evaluate_absolute_value_i64_list(&[1, i64::MIN]).is_err());
+        }
+    }
+    let values = [
+        Item::new_from_element(-3_i64).with_attribute("source", 4_i64),
+        Item::new_from_element(-3_i64).with_attribute("source", 9_i64),
+    ]
+    .into_iter()
+    .collect::<List<_>>();
+    let node = graphite_math_nodes::AbsoluteValueNodeMapped::new(Input(values));
+    let output = evaluate_source_node(&node)?;
+    assert_eq!(output.attribute::<i64>("source", 0), Some(&4));
+    assert_eq!(output.attribute::<i64>("source", 1), Some(&9));
+    assert_eq!(
+        output
+            .into_iter()
+            .map(Item::into_element)
+            .collect::<Vec<_>>(),
+        [3, 3]
+    );
+    Ok(())
+}
+
+#[test]
+fn at_gra_node_114_2_sign_keeps_source_components_zero_and_attributes() -> TestResult {
+    let operation = UnaryNumericOperation::Sign;
+    assert_eq!(operation.evaluate_scalar(-1.5)?, -1.);
+    assert_eq!(operation.evaluate_scalar(-0.)?.to_bits(), 0_f64.to_bits());
+    assert_eq!(
+        operation.evaluate_scalar(f64::NAN)?.to_bits(),
+        0_f64.to_bits()
+    );
+    assert_eq!(operation.evaluate_scalar(f64::INFINITY)?, 1.);
+    assert_eq!(operation.evaluate_vector([-2.5, 4.])?, [-1., 1.]);
+    assert!(operation.evaluate_list(&[])?.is_empty());
+    assert_eq!(operation.evaluate_list(&[-2.5])?, [-1.]);
+    assert_eq!(operation.evaluate_list(&[-2.5, 4., -2.5])?, [-1., 1., -1.]);
+    assert!(operation.evaluate_vector_list(&[])?.is_empty());
+    assert_eq!(
+        operation.evaluate_vector_list(&[[-2.5, 4.], [2.5, -4.]])?,
+        [[-1., 1.], [1., -1.]]
+    );
+    let values = [
+        Item::new_from_element(DVec2::new(-2.5, 4.)).with_attribute("source", 11_i64),
+        Item::new_from_element(DVec2::new(2.5, -0.)).with_attribute("source", 19_i64),
+    ]
+    .into_iter()
+    .collect::<List<_>>();
+    let node = graphite_math_nodes::SignNodeMapped::new(Input(values));
+    let output = evaluate_source_node(&node)?;
+    assert_eq!(output.attribute::<i64>("source", 0), Some(&11));
+    assert_eq!(output.attribute::<i64>("source", 1), Some(&19));
+    assert_eq!(vector_elements(output), [[-1., 1.], [1., 0.]]);
+    Ok(())
+}
+
+#[test]
+fn at_gra_node_078_2_divide_preserves_pinned_numeric_types_zeros_and_overflow() -> TestResult {
+    assert_eq!(evaluate_divide(9., -3.)?, -3.);
+    assert_eq!(evaluate_divide(9., -0.)?.to_bits(), 0_f64.to_bits());
+    assert!(evaluate_divide(9., f64::NAN)?.is_nan());
+    assert_eq!(evaluate_divide_i64(-7, 2)?, -3);
+    assert_eq!(evaluate_divide_i64(7, 0)?, 0);
+    assert_eq!(evaluate_divide_i64(i64::MIN, -1)?, 0);
+    assert_eq!(
+        evaluate_divide_lists(&[10., 1., 6.], &[2., 0.])?,
+        [5., 0., 0.]
+    );
+    assert_eq!(
+        evaluate_divide_i64_lists(&[8, i64::MIN, -9], &[-1, -1, 2])?,
+        [-8, 0, -4]
+    );
+    assert!(evaluate_divide_lists(&[1.], &[])?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn at_gra_node_078_2_divide_keeps_vector_components_and_numerator_attributes() -> TestResult {
+    assert_eq!(evaluate_divide_vector([6., 7.], [2., 0.])?, [3., 0.]);
+    assert_eq!(evaluate_divide_scalar_vector(6., [0., -3.])?, [0., -2.]);
+    assert_eq!(evaluate_divide_vector_scalar([6., -8.], 2.)?, [3., -4.]);
+    assert_eq!(
+        evaluate_divide_vector_lists(&[[6., -8.]], &[[2., 0.], [3., -4.]])?,
+        [[3., 0.], [2., 2.]]
+    );
+    assert_eq!(
+        evaluate_divide_scalar_vector_lists(&[6.], &[[0., -3.], [2., 6.]])?,
+        [[0., -2.], [3., 1.]]
+    );
+    assert_eq!(
+        evaluate_divide_vector_scalar_lists(&[[6., -8.]], &[2., 0.])?,
+        [[3., -4.], [0., 0.]]
+    );
+    let numerators = [Item::new_from_element(DVec2::new(6., -8.)).with_attribute("origin", 17_i64)]
+        .into_iter()
+        .collect();
+    let denominators = [
+        Item::new_from_element(2.).with_attribute("denominator", true),
+        Item::new_from_element(0.),
+    ]
+    .into_iter()
+    .collect();
+    let result = divide_list_items(numerators, denominators)?;
+    for index in 0..result.len() {
+        assert_eq!(result.attribute::<i64>("origin", index), Some(&17));
+        assert!(result.attribute::<bool>("denominator", index).is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn at_gra_node_085_2_reciprocal_keeps_source_types_and_zero_semantics() -> TestResult {
+    assert_eq!(evaluate_reciprocal(-4.)?, -0.25);
+    assert_eq!(evaluate_reciprocal(-0.)?.to_bits(), 0_f64.to_bits());
+    assert_eq!(
+        evaluate_reciprocal(f64::NEG_INFINITY)?.to_bits(),
+        (-0_f64).to_bits()
+    );
+    assert!(evaluate_reciprocal(f64::NAN)?.is_nan());
+    assert_eq!(evaluate_reciprocal_vector([4., -2.])?, [0.25, -0.5]);
+    assert_eq!(evaluate_reciprocal_list(&[2., 0., -8.])?, [0.5, 0., -0.125]);
+    assert!(evaluate_reciprocal_list(&[])?.is_empty());
+    assert_eq!(
+        evaluate_reciprocal_vector_list(&[[0., -4.], [2., 8.]])?,
+        [[0., -0.25], [0.5, 0.125]]
+    );
+    Ok(())
+}
+
+#[test]
+fn at_gra_node_085_2_reciprocal_preserves_ordered_input_attributes() -> TestResult {
+    let first = Item::new_from_element(DVec2::new(-4., 0.)).with_attribute("value", 1_i64);
+    let second = Item::new_from_element(DVec2::new(0., 8.)).with_attribute("value", 2_i64);
+    let node = graphite_math_nodes::ReciprocalNodeMapped::new(Input(
+        [first, second].into_iter().collect::<List<_>>(),
+    ));
+    let result = evaluate_source_node(&node)?;
+    assert_eq!(
+        result.iter_element_values().copied().collect::<Vec<_>>(),
+        [DVec2::new(-0.25, 0.), DVec2::new(0., 0.125)]
+    );
+    assert_eq!(result.attribute::<i64>("value", 0), Some(&1));
+    assert_eq!(result.attribute::<i64>("value", 1), Some(&2));
+    Ok(())
+}
+
+#[test]
+fn at_gra_node_086_2_root_preserves_source_degree_and_domain_semantics() -> TestResult {
+    assert_eq!(evaluate_root(81., 2.)?, 9.);
+    assert_eq!(evaluate_root(-64., 3.)?, -4.);
+    assert_eq!(evaluate_root(81., 0.)?, 0.);
+    assert_eq!(evaluate_root(-64., -2.)?, 0.);
+    assert_eq!(evaluate_root(-0., 2.)?.to_bits(), (-0_f64).to_bits());
+    assert!(evaluate_root(-4., 2.)?.is_nan());
+    assert_eq!(
+        evaluate_root_lists(&[81., -64., 64., 125.], &[2., 3.])?,
+        [9., -4., 4., 5.]
+    );
+    assert!(evaluate_root_lists(&[4.], &[])?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn at_gra_node_086_2_root_uses_pinned_vector_mappings_and_radicand_attributes() -> TestResult {
+    assert_eq!(evaluate_root_vector([81., -64.], [2., 3.])?, [9., -4.]);
+    assert_eq!(evaluate_root_scalar_vector(64., [2., 3.])?, [8., 4.]);
+    assert_eq!(evaluate_root_vector_scalar([81., 64.], 2.)?, [9., 8.]);
+    assert_eq!(
+        evaluate_root_vector_lists(&[[81., -64.]], &[[2., 3.], [0., 3.]])?,
+        [[9., -4.], [0., -4.]]
+    );
+    assert_eq!(
+        evaluate_root_scalar_vector_lists(&[64., 81.], &[[2., 0.]])?,
+        [[8., 0.], [9., 0.]]
+    );
+    assert_eq!(
+        evaluate_root_vector_scalar_lists(&[[64., 81.]], &[2., 0.])?,
+        [[8., 9.], [0., 0.]]
+    );
+
+    let radicand = Item::new_from_element(64_f64).with_attribute("side", String::from("radicand"));
+    let degree = Item::new_from_element(2_f64).with_attribute("degree-only", true);
+    let item = root_item(radicand.clone(), degree.clone())?;
+    assert_eq!(item.into_parts(), (8., radicand.clone().into_parts().1));
+    let items = root_list_items(
+        [radicand].into_iter().collect(),
+        [degree, Item::new_from_element(3.)].into_iter().collect(),
+    )?;
+    assert_eq!(
+        items.iter_element_values().copied().collect::<Vec<_>>(),
+        [8., 4.]
+    );
+    for index in 0..items.len() {
+        assert_eq!(
+            items.attribute::<String>("side", index).map(String::as_str),
+            Some("radicand")
+        );
+        assert!(items.attribute::<bool>("degree-only", index).is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn at_gra_node_087_2_subtract_f64_preserves_operand_order_and_source_mapping() -> TestResult {
+    assert_eq!(evaluate_subtract(2., 5.)?, -3.);
+    assert_eq!(evaluate_subtract(0., -3.)?, 3.);
+    assert_eq!(evaluate_subtract(-0., 0.)?.to_bits(), (-0_f64).to_bits());
+    assert!(evaluate_subtract(f64::INFINITY, f64::INFINITY)?.is_nan());
+    assert_eq!(
+        evaluate_subtract_lists(&[2., -3., 7.], &[5., 1.])?,
+        vec![-3., -4., 6.]
+    );
+    assert_eq!(
+        evaluate_subtract_lists(&[2.], &[5., 1., -3.])?,
+        vec![-3., 1., 5.]
+    );
+    assert!(evaluate_subtract_lists(&[], &[5.])?.is_empty());
+    assert!(evaluate_subtract_lists(&[5.], &[])?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn at_gra_node_087_2_subtract_uses_exact_integer_and_vector_pairs() -> TestResult {
+    assert_eq!(
+        evaluate_subtract_i64(9_007_199_254_740_993, 2)?,
+        9_007_199_254_740_991
+    );
+    assert_eq!(
+        evaluate_subtract_i64_lists(&[9_007_199_254_740_993, -3], &[2])?,
+        [9_007_199_254_740_991, -5]
+    );
+    assert_eq!(evaluate_subtract_vector([1., -2.], [3., 5.])?, [-2., -7.]);
+    assert_eq!(evaluate_subtract_scalar_vector(2., [3., -5.])?, [-1., 7.]);
+    assert_eq!(evaluate_subtract_vector_scalar([3., -5.], 2.)?, [1., -7.]);
+    assert_eq!(
+        evaluate_subtract_vector_lists(&[[1., -2.], [4., 1.]], &[[3., 5.]])?,
+        [[-2., -7.], [1., -4.]]
+    );
+    assert_eq!(
+        evaluate_subtract_scalar_vector_lists(&[2.], &[[3., -5.], [-1., 0.]])?,
+        [[-1., 7.], [3., 2.]]
+    );
+    assert_eq!(
+        evaluate_subtract_vector_scalar_lists(&[[3., -5.]], &[2., -1.])?,
+        [[1., -7.], [4., -4.]]
+    );
+    assert!(evaluate_subtract_i64_lists(&[], &[2])?.is_empty());
+    assert!(evaluate_subtract_vector_lists(&[], &[[3., 5.]])?.is_empty());
+    assert!(evaluate_subtract_scalar_vector_lists(&[2.], &[])?.is_empty());
+    assert!(evaluate_subtract_vector_scalar_lists(&[[3., 5.]], &[])?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn at_gra_node_087_2_subtract_integer_overflow_follows_source_profile() -> TestResult {
+    let scalar_underflow = evaluate_subtract_i64(i64::MIN, 1);
+    let late_list_underflow = evaluate_subtract_i64_lists(&[8, i64::MIN], &[1]);
+    if cfg!(debug_assertions) {
+        assert_eq!(scalar_underflow, Err(AddEvaluationError));
+        assert_eq!(late_list_underflow, Err(AddEvaluationError));
+    } else {
+        assert_eq!(scalar_underflow?, i64::MAX);
+        assert_eq!(late_list_underflow?, [7, i64::MAX]);
+    }
+    assert_eq!(evaluate_subtract_i64(i64::MIN, 0)?, i64::MIN);
+    Ok(())
+}
+
+#[test]
+fn at_gra_node_087_2_subtract_preserves_left_attributes_in_items_and_mapped_slots() -> TestResult {
+    let minuend =
+        Item::new_from_element(DVec2::new(5., -3.)).with_attribute("name", String::from("minuend"));
+    let subtrahend = Item::new_from_element(2_f64).with_attribute("right-only", true);
+    let scalar = subtract_item(minuend.clone(), subtrahend.clone())?;
+    assert_eq!(scalar.element().to_array(), [3., -5.]);
+    let (scalar, attributes) = scalar.into_parts();
+    assert_eq!(scalar.to_array(), [3., -5.]);
+    assert_eq!(attributes, minuend.clone().into_parts().1);
+
+    let list = subtract_list_items(
+        [minuend].into_iter().collect(),
+        [subtrahend, Item::new_from_element(-1.)]
+            .into_iter()
+            .collect(),
+    )?;
+    assert_eq!(list.len(), 2);
+    assert_eq!(
+        list.iter_element_values()
+            .map(|value| value.to_array())
+            .collect::<Vec<_>>(),
+        [[3., -5.], [6., -2.]]
+    );
+    for index in 0..list.len() {
+        assert_eq!(
+            list.attribute::<String>("name", index).map(String::as_str),
+            Some("minuend")
+        );
+        assert!(list.attribute::<bool>("right-only", index).is_none());
+    }
+    Ok(())
+}
+
 fn configuration() -> RenderConfig {
     RenderConfig {
         viewport: Footprint {
@@ -2694,4 +3180,149 @@ fn linked_engine_payload_rejects_original_layer_identifier_overflow_before_sourc
         Err(ArtboardPersistenceError::UnsupportedPayload)
     ));
     Ok(())
+}
+
+fn basic_brush_test_configuration() -> RenderConfig {
+    RenderConfig {
+        viewport: Footprint {
+            transform: DAffine2::IDENTITY,
+            resolution: UVec2::new(64, 48),
+            ..Footprint::DEFAULT
+        },
+        scale: 1.,
+        export_format: ExportFormat::Raster,
+        for_export: false,
+        render_mode: RenderMode::Normal,
+        ..RenderConfig::default()
+    }
+}
+
+#[test]
+fn at_gra_node_161_basic_brush_checks_tiled_viewport_and_work_before_render() {
+    let strokes = [Stroke {
+        position: vec![DVec2::new(8., 24.), DVec2::new(56., 24.)],
+        ..Stroke::default()
+    }];
+    let style = BasicBrushStyle {
+        color: Color::BLACK,
+        diameter: 12.,
+        hardness: 25.,
+        flow: 100.,
+    };
+    let budget = BasicBrushRenderBudget {
+        viewport: CpuSvgEvaluationBudget {
+            max_viewport_pixels: 64 * 48,
+            max_output_bytes: 64 * 1024,
+        },
+        strokes: crate::raster::BrushStrokeBudget {
+            max_strokes: 1,
+            max_samples: 2,
+        },
+        max_work: u64::from(TILE_SIZE + 6).pow(2) * 3 + 128,
+    };
+    let configuration = basic_brush_test_configuration();
+    assert!(validate_basic_brush_work(&strokes, style, configuration, budget).is_ok());
+    assert!(matches!(
+        validate_basic_brush_work(
+            &strokes,
+            style,
+            configuration,
+            BasicBrushRenderBudget {
+                max_work: budget.max_work - 1,
+                ..budget
+            }
+        ),
+        Err(BasicBrushRenderError::BudgetExceeded),
+    ));
+    let singular = RenderConfig {
+        viewport: Footprint {
+            transform: DAffine2::from_scale(DVec2::new(1., 0.)),
+            ..configuration.viewport
+        },
+        ..configuration
+    };
+    assert!(matches!(
+        validate_basic_brush_work(&strokes, style, singular, budget),
+        Err(BasicBrushRenderError::InvalidFootprint),
+    ));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires a physical Metal device"]
+fn at_gra_node_161_metal_rasterizes_the_pinned_basic_brush_chain() {
+    futures::executor::block_on(async {
+        let renderer = CanvasGpuRenderer::new()
+            .await
+            .expect("initialize Graphite Metal");
+        let adapter = renderer
+            .metal_adapter_name()
+            .expect("physical Metal adapter");
+        let configuration = basic_brush_test_configuration();
+        let budget = BasicBrushRenderBudget {
+            viewport: CpuSvgEvaluationBudget {
+                max_viewport_pixels: 64 * 48,
+                max_output_bytes: 64 * 1024,
+            },
+            strokes: crate::raster::BrushStrokeBudget {
+                max_strokes: 8,
+                max_samples: 64,
+            },
+            max_work: 1024 * 1024,
+        };
+        let strokes = vec![Stroke {
+            position: vec![
+                DVec2::new(12., 24.),
+                DVec2::new(31., 24.),
+                DVec2::new(52., 24.),
+            ],
+            pressure: graphite_std::brush::Channel::Samples(vec![0.55, 1., 0.8]),
+            seed: 31,
+            ..Stroke::default()
+        }];
+        let render = async |strokes, diameter, color| {
+            let output = renderer
+                .render_basic_brush(
+                    strokes,
+                    BasicBrushStyle {
+                        color,
+                        diameter,
+                        hardness: 35.,
+                        flow: 90.,
+                    },
+                    configuration,
+                    budget,
+                )
+                .await
+                .expect("real brush raster");
+            let RenderOutputType::Buffer {
+                data,
+                width,
+                height,
+            } = output.data
+            else {
+                panic!("Metal output has readback pixels");
+            };
+            assert_eq!((width, height), (64, 48));
+            data
+        };
+        let canvas = render(Vec::new(), 6., Color::BLACK).await;
+        let thin = render(strokes.clone(), 6., Color::BLACK).await;
+        let black = render(strokes.clone(), 16., Color::BLACK).await;
+        let red = render(strokes, 16., Color::RED).await;
+        let painted_pixels = |pixels: &[u8]| {
+            pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(canvas.as_chunks::<4>().0)
+                .filter(|(actual, background)| actual != background)
+                .count()
+        };
+        let thin = painted_pixels(&thin);
+        let thick = painted_pixels(&black);
+        assert!(thick > thin && thin > 0);
+        assert_ne!(black, red);
+        eprintln!("Basic Brush Metal adapter {adapter}, thin pixels {thin}, thick pixels {thick}");
+    });
 }

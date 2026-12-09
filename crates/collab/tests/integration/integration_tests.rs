@@ -1559,6 +1559,7 @@ async fn test_project_reconnect(
         .await
         .unwrap();
 
+    executor.run_until_parked();
     let project_b1 = client_b.join_remote_project(project1_id, cx_b).await;
     let project_b2 = client_b.join_remote_project(project2_id, cx_b).await;
     let project_b3 = client_b.join_remote_project(project3_id, cx_b).await;
@@ -1567,6 +1568,19 @@ async fn test_project_reconnect(
     let worktree1_id = worktree_a1.read_with(cx_a, |worktree, _| {
         assert!(worktree.has_update_observer());
         worktree.id()
+    });
+    project_b1.read_with(cx_b, |project, cx| {
+        let worktree = project
+            .worktree_for_id(worktree1_id, cx)
+            .expect("guest worktree from the join snapshot");
+        let worktree = worktree.read(cx);
+        assert_eq!(
+            worktree
+                .entry_for_path(rel_path("a.txt"))
+                .expect("joined file")
+                .size,
+            1
+        );
     });
     let (worktree_a2, _) = project_a1
         .update(cx_a, |p, cx| {
@@ -1753,6 +1767,10 @@ async fn test_project_reconnect(
         .await;
     client_a
         .fs()
+        .insert_file(path!("/root-1/dir1/b.txt"), "updated b".into())
+        .await;
+    client_a
+        .fs()
         .remove_file(
             path!("/root-1/dir1/subdir2/i.txt").as_ref(),
             Default::default(),
@@ -1798,14 +1816,12 @@ async fn test_project_reconnect(
 
     project_b1.read_with(cx_b, |project, cx| {
         assert!(!project.is_disconnected(cx));
+        let worktree = project
+            .worktree_for_id(worktree1_id, cx)
+            .expect("guest worktree after reconnect");
+        let worktree = worktree.read(cx).snapshot();
         assert_eq!(
-            project
-                .worktree_for_id(worktree1_id, cx)
-                .unwrap()
-                .read(cx)
-                .snapshot()
-                .paths()
-                .collect::<Vec<_>>(),
+            worktree.paths().collect::<Vec<_>>(),
             vec![
                 rel_path("a.txt"),
                 rel_path("b.txt"),
@@ -1815,6 +1831,20 @@ async fn test_project_reconnect(
                 rel_path("subdir2/h.txt"),
                 rel_path("subdir2/j.txt")
             ]
+        );
+        assert_eq!(
+            worktree
+                .entry_for_path(rel_path("b.txt"))
+                .expect("file updated while disconnected")
+                .size,
+            "updated b".len() as u64
+        );
+        assert_eq!(
+            worktree
+                .entry_for_path(rel_path("subdir2/j.txt"))
+                .expect("file created while disconnected")
+                .size,
+            "j-contents".len() as u64
         );
         assert!(project.worktree_for_id(worktree2_id, cx).is_none());
         assert_eq!(

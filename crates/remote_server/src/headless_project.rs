@@ -31,7 +31,11 @@ use project::{
 };
 use rpc::{
     AnyProtoClient, TypedEnvelope,
-    proto::{self, REMOTE_SERVER_PEER_ID, REMOTE_SERVER_PROJECT_ID},
+    proto::{
+        self, REMOTE_SERVER_PEER_ID, REMOTE_SERVER_PROJECT_ID,
+        RustCoverageTaskFailure as CoverageFailure,
+        rust_coverage_task_response::Outcome as CoverageOutcome,
+    },
 };
 use smol::process::Child;
 
@@ -86,8 +90,135 @@ pub struct HeadlessProject {
     pub _toolchain_store: Entity<ToolchainStore>,
     pub kernels: HashMap<String, Child>,
     doctor_restart: Option<(String, bool, remote::RemoteRequestActivity)>,
+    #[cfg(all(target_os = "linux", feature = "rust-tools"))]
+    coverage_transport: Option<CoverageTaskTransport>,
+    #[cfg(all(target_os = "linux", feature = "rust-tools"))]
+    pub(crate) linux_cargo_profile_transport: Option<crate::linux_cargo_profile::ProfileTransport>,
     #[cfg(feature = "jvm-tools")]
     jvm_transport_subscription: Option<gpui::Subscription>,
+}
+
+#[cfg(all(target_os = "linux", feature = "rust-tools"))]
+struct CoverageTaskTransport {
+    connection: Entity<crate::NativeProjectTransport>,
+    _subscription: gpui::Subscription,
+    native: Option<CoverageTaskSession>,
+    forwarded: HashMap<proto::PeerId, (proto::RustCoverageTaskAuthorization, CoverageTaskSession)>,
+    active: Option<ActiveCoverageTask>,
+}
+
+#[cfg(all(target_os = "linux", feature = "rust-tools"))]
+pub struct HostCargoProfileRuntime {
+    runtime: project::cargo_workspace_store::LinuxNativeCargoRuntime,
+    runner: native_task_helper::linux_cargo_runtime::PackagedLinuxCargoRuntime,
+}
+
+#[cfg(all(target_os = "linux", feature = "rust-tools"))]
+pub struct HostCargoProfileCapture {
+    prepared: project::cargo_workspace_store::PreparedHostCargoProfileCapture,
+    runner: native_task_helper::linux_cargo_runtime::PackagedLinuxCargoRuntime,
+}
+
+#[cfg(all(target_os = "linux", feature = "rust-tools"))]
+impl HostCargoProfileCapture {
+    pub fn paths(&self) -> &[ProjectPath; 2] {
+        self.prepared.paths()
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "rust-tools"))]
+struct CoverageTaskSession {
+    token: uuid::Uuid,
+    last_operation: u64,
+}
+
+#[cfg(all(target_os = "linux", feature = "rust-tools"))]
+impl CoverageTaskSession {
+    fn new() -> Self {
+        Self {
+            token: uuid::Uuid::new_v4(),
+            last_operation: 0,
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "rust-tools"))]
+impl CoverageTaskTransport {
+    fn session(
+        &mut self,
+        forwarded_peer: Option<proto::PeerId>,
+        authorization: Option<proto::RustCoverageTaskAuthorization>,
+        issue: bool,
+    ) -> Result<&mut CoverageTaskSession, CoverageFailure> {
+        let (peer, authorization) = match (forwarded_peer, authorization) {
+            (None, None) => return self.native.as_mut().ok_or(CoverageFailure::Stale),
+            (Some(peer), Some(authorization))
+                if authorization.project_id != 0
+                    && authorization.participant_id != 0
+                    && authorization.generation != 0 =>
+            {
+                (peer, authorization)
+            }
+            _ => return Err(CoverageFailure::Restricted),
+        };
+        if issue {
+            let previous = self.forwarded.get(&peer);
+            if previous.is_some_and(|(previous, _)| {
+                (authorization.participant_id, authorization.generation)
+                    < (previous.participant_id, previous.generation)
+            }) {
+                return Err(CoverageFailure::Stale);
+            }
+            if previous.is_none_or(|(previous, _)| *previous != authorization) {
+                if let Some((_, previous)) = previous
+                    && self
+                        .active
+                        .as_ref()
+                        .is_some_and(|active| active.session == previous.token)
+                {
+                    drop(self.active.take());
+                }
+                if self.forwarded.len() >= 256
+                    && !self.forwarded.contains_key(&peer)
+                    && let Some(expired) = self.forwarded.iter().find_map(|(peer, (_, session))| {
+                        self.active
+                            .as_ref()
+                            .is_none_or(|active| active.session != session.token)
+                            .then_some(*peer)
+                    })
+                {
+                    self.forwarded.remove(&expired);
+                }
+                self.forwarded
+                    .insert(peer, (authorization.clone(), CoverageTaskSession::new()));
+            }
+        }
+        self.forwarded
+            .get_mut(&peer)
+            .filter(|(current, _)| *current == authorization)
+            .map(|(_, session)| session)
+            .ok_or(CoverageFailure::Stale)
+    }
+
+    fn validate_session(
+        &mut self,
+        forwarded_peer: Option<proto::PeerId>,
+        authorization: Option<proto::RustCoverageTaskAuthorization>,
+        token: &[u8],
+    ) -> Result<&mut CoverageTaskSession, CoverageFailure> {
+        let session = self.session(forwarded_peer, authorization, false)?;
+        if session.token.as_bytes() != token {
+            return Err(CoverageFailure::Stale);
+        }
+        Ok(session)
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "rust-tools"))]
+struct ActiveCoverageTask {
+    session: uuid::Uuid,
+    operation_id: u64,
+    cancellation: Option<futures::channel::oneshot::Sender<()>>,
 }
 
 pub struct HeadlessAppState {
@@ -101,6 +232,434 @@ pub struct HeadlessAppState {
 }
 
 impl HeadlessProject {
+    #[cfg(all(target_os = "linux", feature = "rust-tools"))]
+    pub(crate) fn observe_coverage_transport(
+        &mut self,
+        connection: &Entity<crate::NativeProjectTransport>,
+        cx: &mut Context<Self>,
+    ) {
+        let subscription = cx.subscribe(connection, |host, _, connected, cx| {
+            if let Some(transport) = host.coverage_transport.as_mut() {
+                transport.native = connected.then(CoverageTaskSession::new);
+                transport.forwarded.clear();
+                drop(transport.active.take());
+            }
+            if !connected {
+                host.source_coverage_store
+                    .update(cx, |store, cx| store.disconnect_host_rust_coverage(cx))
+                    .log_err();
+            }
+        });
+        self.coverage_transport = Some(CoverageTaskTransport {
+            connection: connection.clone(),
+            _subscription: subscription,
+            native: connection
+                .read(cx)
+                .connection_id
+                .map(|_| CoverageTaskSession::new()),
+            forwarded: HashMap::default(),
+            active: None,
+        });
+    }
+
+    #[cfg(all(target_os = "linux", feature = "rust-tools"))]
+    fn coverage_transport_for(
+        &mut self,
+        peer: proto::PeerId,
+        cx: &App,
+    ) -> Result<&mut CoverageTaskTransport, CoverageFailure> {
+        let transport = self
+            .coverage_transport
+            .as_mut()
+            .ok_or(CoverageFailure::Unsupported)?;
+        if transport.connection.read(cx).connection_id != Some(peer) {
+            return Err(CoverageFailure::Restricted);
+        }
+        Ok(transport)
+    }
+
+    async fn handle_get_rust_coverage_task_session(
+        this: Entity<Self>,
+        message: TypedEnvelope<proto::GetRustCoverageTaskSession>,
+        cx: AsyncApp,
+    ) -> Result<proto::RustCoverageTaskResponse> {
+        let peer = message.sender_id;
+        let authorization = message.payload.authorization;
+        #[cfg(all(target_os = "linux", feature = "rust-tools"))]
+        let outcome = {
+            use feature_flags::{FeatureFlagAppExt as _, RustCoverageExperimentalFeatureFlag};
+            let mut cx = cx;
+            this.update(&mut cx, |host, cx| {
+                if !cx.has_flag::<RustCoverageExperimentalFeatureFlag>() {
+                    return Err(CoverageFailure::Unsupported);
+                }
+                let transport = host.coverage_transport_for(peer, cx)?;
+                let session =
+                    transport.session(message.original_sender_id, authorization.clone(), true)?;
+                Ok(CoverageOutcome::SessionToken(
+                    session.token.as_bytes().to_vec(),
+                ))
+            })
+        };
+        #[cfg(not(all(target_os = "linux", feature = "rust-tools")))]
+        let outcome = {
+            drop((this, cx));
+            Err(CoverageFailure::Unsupported)
+        };
+        Ok(Self::coverage_task_response(
+            peer,
+            0,
+            authorization,
+            outcome,
+        ))
+    }
+
+    async fn handle_run_rust_coverage_task(
+        this: Entity<Self>,
+        message: TypedEnvelope<proto::RunRustCoverageTask>,
+        cx: AsyncApp,
+    ) -> Result<proto::RustCoverageTaskResponse> {
+        let peer = message.sender_id;
+        let operation_id = message.payload.operation_id;
+        #[cfg(all(target_os = "linux", feature = "rust-tools"))]
+        let authorization = message.payload.authorization.clone();
+        #[cfg(not(all(target_os = "linux", feature = "rust-tools")))]
+        let authorization = message.payload.authorization;
+        #[cfg(all(target_os = "linux", feature = "rust-tools"))]
+        let outcome = Self::run_rust_coverage_request(this, message, cx).await;
+        #[cfg(not(all(target_os = "linux", feature = "rust-tools")))]
+        let outcome = {
+            drop((this, cx));
+            Err(CoverageFailure::Unsupported)
+        };
+        Ok(Self::coverage_task_response(
+            peer,
+            operation_id,
+            authorization,
+            outcome,
+        ))
+    }
+
+    #[cfg(all(target_os = "linux", feature = "rust-tools"))]
+    async fn run_rust_coverage_request(
+        this: Entity<Self>,
+        message: TypedEnvelope<proto::RunRustCoverageTask>,
+        mut cx: AsyncApp,
+    ) -> Result<CoverageOutcome, CoverageFailure> {
+        use feature_flags::{FeatureFlagAppExt as _, RustCoverageExperimentalFeatureFlag};
+        use project::cargo_workspace::{CargoTargetKind, CargoWorkspaceKey};
+        use project::cargo_workspace_store::{
+            CargoCoverageSelection, HostCoveragePresetUnavailable,
+        };
+
+        let peer = message.sender_id;
+        let mut request = message.payload;
+        let operation_id = request.operation_id;
+        let authorization = request.authorization.take();
+        let session_token = std::mem::take(&mut request.session_token);
+        let (task, cancellation) = this.update(&mut cx, |host, cx| {
+            if !cx.has_flag::<RustCoverageExperimentalFeatureFlag>() {
+                return Err(CoverageFailure::Unsupported);
+            }
+            if TrustedWorktrees::has_restricted_worktrees(&host.worktree_store, cx) {
+                return Err(CoverageFailure::Restricted);
+            }
+            let transport = host.coverage_transport_for(peer, cx)?;
+            let active = transport.active.is_some();
+            let session = transport.validate_session(
+                message.original_sender_id,
+                authorization.clone(),
+                &session_token,
+            )?;
+            if operation_id <= session.last_operation {
+                return Err(CoverageFailure::Stale);
+            }
+            if active {
+                return Err(CoverageFailure::Busy);
+            }
+            let path = |path: Option<proto::ProjectPath>| {
+                path.filter(|path| path.worktree_id != 0 && path.path.len() <= 4096)
+                    .and_then(ProjectPath::from_proto)
+                    .ok_or(CoverageFailure::InvalidSelection)
+            };
+            let target_kind = match request.target_kind() {
+                proto::RustCoverageTargetKind::Binary => CargoTargetKind::Binary,
+                proto::RustCoverageTargetKind::Example => CargoTargetKind::Example,
+                _ => return Err(CoverageFailure::InvalidSelection),
+            };
+            let selection = CargoCoverageSelection {
+                workspace: CargoWorkspaceKey {
+                    root: path(request.workspace_root)?,
+                },
+                package_manifest: path(request.package_manifest)?,
+                target_kind,
+                target_name: request.target_name,
+                preset_id: request.preset_id,
+            };
+            session.last_operation = operation_id;
+            let session = session.token;
+            let task = host
+                .run_selected_host_coverage_task(selection, cx)
+                .map_err(|error| {
+                    log::debug!("Could not admit the selected Coverage Task: {error:#}");
+                    if error.is::<HostCoveragePresetUnavailable>() {
+                        CoverageFailure::PresetUnavailable
+                    } else {
+                        CoverageFailure::InvalidSelection
+                    }
+                })?;
+            let (cancel, cancellation) = futures::channel::oneshot::channel();
+            host.coverage_transport_for(peer, cx)?.active = Some(ActiveCoverageTask {
+                session,
+                operation_id,
+                cancellation: Some(cancel),
+            });
+            Ok((task, cancellation))
+        })?;
+        let completed = match futures::future::select(task, cancellation).await {
+            futures::future::Either::Left((result, _)) => Some(result),
+            futures::future::Either::Right((_, task)) => {
+                drop(task);
+                None
+            }
+        };
+        this.update(&mut cx, |host, cx| {
+            let transport = host.coverage_transport_for(peer, cx)?;
+            let session = transport
+                .validate_session(message.original_sender_id, authorization, &session_token)?
+                .token;
+            if transport.active.as_ref().is_none_or(|active| {
+                active.operation_id != operation_id || active.session != session
+            }) {
+                return Err(CoverageFailure::Stale);
+            }
+            let active = transport.active.take().ok_or(CoverageFailure::Stale)?;
+            let Some(completed) = completed.filter(|_| active.cancellation.is_some()) else {
+                return Ok(CoverageOutcome::Cancelled(true));
+            };
+            let completed = completed.map_err(|error| {
+                if error.is::<project::source_coverage::SourceCoverageSourceChanged>() {
+                    CoverageFailure::Stale
+                } else if error.is::<HostCoveragePresetUnavailable>() {
+                    log::debug!("Could not resolve the selected Coverage preset: {error:#}");
+                    CoverageFailure::PresetUnavailable
+                } else {
+                    log::warn!("Selected Coverage Task failed on its producing host: {error:#}");
+                    CoverageFailure::HostFailed
+                }
+            })?;
+            let response = host
+                .source_coverage_store
+                .read(cx)
+                .export_host_rust_coverage(&completed, cx)
+                .map_err(|_| CoverageFailure::Stale)?;
+            Ok(CoverageOutcome::Coverage(response))
+        })
+    }
+
+    async fn handle_cancel_rust_coverage_task(
+        this: Entity<Self>,
+        message: TypedEnvelope<proto::CancelRustCoverageTask>,
+        cx: AsyncApp,
+    ) -> Result<proto::RustCoverageTaskResponse> {
+        let peer = message.sender_id;
+        let operation_id = message.payload.operation_id;
+        let authorization = message.payload.authorization;
+        #[cfg(all(target_os = "linux", feature = "rust-tools"))]
+        let outcome = {
+            let mut cx = cx;
+            this.update(&mut cx, |host, cx| {
+                let transport = host.coverage_transport_for(peer, cx)?;
+                let session = transport
+                    .validate_session(
+                        message.original_sender_id,
+                        authorization.clone(),
+                        &message.payload.session_token,
+                    )?
+                    .token;
+                match transport.active.as_mut() {
+                    Some(active)
+                        if active.session == session && active.operation_id == operation_id =>
+                    {
+                        drop(active.cancellation.take());
+                    }
+                    _ => {
+                        // A cancelled run may still be queued for dispatch.
+                        let session = transport.session(
+                            message.original_sender_id,
+                            authorization.clone(),
+                            false,
+                        )?;
+                        if operation_id <= session.last_operation {
+                            return Err(CoverageFailure::Stale);
+                        }
+                        session.last_operation = operation_id;
+                    }
+                }
+                Ok(CoverageOutcome::Cancelled(true))
+            })
+        };
+        #[cfg(not(all(target_os = "linux", feature = "rust-tools")))]
+        let outcome = {
+            drop((this, cx));
+            Err(CoverageFailure::Unsupported)
+        };
+        Ok(Self::coverage_task_response(
+            peer,
+            operation_id,
+            authorization,
+            outcome,
+        ))
+    }
+
+    fn coverage_task_response(
+        peer: proto::PeerId,
+        operation_id: u64,
+        authorization: Option<proto::RustCoverageTaskAuthorization>,
+        outcome: Result<CoverageOutcome, CoverageFailure>,
+    ) -> proto::RustCoverageTaskResponse {
+        let supports_named_presets = matches!(&outcome, Ok(CoverageOutcome::SessionToken(_)));
+        proto::RustCoverageTaskResponse {
+            operation_id,
+            outcome: Some(
+                outcome.unwrap_or_else(|failure| CoverageOutcome::Failure(failure as i32)),
+            ),
+            native_receiver: peer.id,
+            authorization,
+            supports_named_presets,
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "rust-tools"))]
+    pub fn run_selected_host_coverage_task(
+        &self,
+        selection: project::cargo_workspace_store::CargoCoverageSelection,
+        cx: &mut Context<Self>,
+    ) -> Result<gpui::Task<Result<project::source_coverage::SourceCoverageSnapshot>>> {
+        let planned = self.cargo_workspace_store.update(cx, |store, cx| {
+            store.prepare_host_coverage_task(selection, cx)
+        })?;
+        Ok(cx.spawn(async move |this, cx| {
+            let mut prepared = planned.await?;
+            let prerequisite = this.read_with(cx, |host, cx| {
+                host.cargo_workspace_store
+                    .read(cx)
+                    .take_host_coverage_prerequisite(&mut prepared, cx)
+            })??;
+            if let Some(prerequisite) = prerequisite {
+                this.update(cx, |host, cx| {
+                    host.task_store.update(cx, |store, cx| {
+                        store.run_host_coverage_prerequisite(&prerequisite, cx)
+                    })
+                })??
+                .await?;
+                prerequisite.revalidate().await?;
+            }
+            this.update(cx, |host, cx| {
+                let (run_id, launch, group) = host
+                    .cargo_workspace_store
+                    .read(cx)
+                    .take_host_coverage_launch(prepared, cx)?;
+                host.run_host_coverage_task(run_id, launch, &group, cx)
+            })??
+            .await
+        }))
+    }
+
+    #[cfg(all(target_os = "linux", feature = "rust-tools"))]
+    pub fn build_selected_host_cargo_profile(
+        &self,
+        selection: project::cargo_workspace_store::HostCargoProfileSelection,
+        cx: &mut Context<Self>,
+    ) -> Result<gpui::Task<Result<project::cargo_workspace_store::LinuxNativeCargoWorkload>>> {
+        self.cargo_workspace_store.update(cx, |store, cx| {
+            store.build_selected_headless_cargo_profile(selection, cx)
+        })
+    }
+
+    #[cfg(all(target_os = "linux", feature = "rust-tools"))]
+    pub fn prepare_selected_host_cargo_profile_runtime(
+        &self,
+        workload: project::cargo_workspace_store::LinuxNativeCargoWorkload,
+        cx: &mut Context<Self>,
+    ) -> Result<gpui::Task<Result<HostCargoProfileRuntime>>> {
+        let bytes = crate::linux_cargo_runtime_observer_bytes()?;
+        let store = self.cargo_workspace_store.clone();
+        Ok(cx.spawn(async move |_, cx| {
+            let runner = cx
+                .background_spawn(async move {
+                    native_task_helper::linux_cargo_runtime::PackagedLinuxCargoRuntime::unpack(
+                        bytes,
+                    )
+                })
+                .await
+                .context("Opening the Linux host's packaged Cargo runtime observer")?;
+            let runtime = store
+                .update(cx, |store, cx| {
+                    store.prepare_selected_headless_cargo_profile_runtime(
+                        workload,
+                        runner.path().to_path_buf(),
+                        cx,
+                    )
+                })?
+                .await?;
+            Ok(HostCargoProfileRuntime { runtime, runner })
+        }))
+    }
+
+    #[cfg(all(target_os = "linux", feature = "rust-tools"))]
+    pub fn prepare_selected_host_cargo_profile_capture(
+        &self,
+        runtime: HostCargoProfileRuntime,
+        cx: &mut Context<Self>,
+    ) -> Result<gpui::Task<Result<HostCargoProfileCapture>>> {
+        let HostCargoProfileRuntime { runtime, runner } = runtime;
+        let prepared = self.cargo_workspace_store.update(cx, |store, cx| {
+            store.prepare_selected_headless_cargo_profile_capture(runtime, cx)
+        })?;
+        Ok(cx.spawn(async move |_, _| {
+            Ok(HostCargoProfileCapture {
+                prepared: prepared.await?,
+                runner,
+            })
+        }))
+    }
+
+    #[cfg(all(target_os = "linux", feature = "rust-tools"))]
+    pub fn capture_selected_host_cargo_profile(
+        &self,
+        capture: HostCargoProfileCapture,
+        cx: &mut Context<Self>,
+    ) -> Result<gpui::Task<Result<project::cargo_workspace_store::CapturedHostCargoProfile>>> {
+        let HostCargoProfileCapture { prepared, runner } = capture;
+        let capture = self.cargo_workspace_store.update(cx, |store, cx| {
+            store.capture_selected_headless_cargo_profile(prepared, cx)
+        })?;
+        Ok(cx.spawn(async move |_, _| {
+            let _runner = runner;
+            capture.await
+        }))
+    }
+
+    #[cfg(all(target_os = "linux", feature = "rust-tools"))]
+    pub fn run_host_coverage_task(
+        &self,
+        run_id: String,
+        launch: task::SpawnInTerminal,
+        group: &task::TaskArtifactGroup,
+        cx: &mut Context<Self>,
+    ) -> Result<gpui::Task<Result<project::source_coverage::SourceCoverageSnapshot>>> {
+        self.task_store.update(cx, |store, cx| {
+            store.run_host_coverage_task(
+                self.rust_coverage_provider_store.clone(),
+                run_id,
+                launch,
+                group,
+                cx,
+            )
+        })
+    }
+
     #[cfg(feature = "jvm-tools")]
     pub(crate) fn observe_jvm_transport(
         &mut self,
@@ -112,11 +671,15 @@ impl HeadlessProject {
             .update(cx, |store, cx| store.set_host_jvm_session(peer, cx))
             .log_err();
         self.jvm_transport_subscription =
-            Some(cx.subscribe(transport, |this, transport, _connected, cx| {
+            Some(cx.subscribe(transport, |this, transport, connected, cx| {
                 let peer = transport.read(cx).connection_id;
                 this.lsp_store
                     .update(cx, |store, cx| store.set_host_jvm_session(peer, cx))
                     .log_err();
+                if !connected {
+                    this.jvm_test_provider_store
+                        .update(cx, |store, cx| store.native_transport_disconnected(cx));
+                }
             }));
     }
 
@@ -251,6 +814,14 @@ impl HeadlessProject {
             buffer_store.shared(REMOTE_SERVER_PROJECT_ID, session.clone(), cx);
             buffer_store
         });
+        #[cfg(all(target_os = "linux", feature = "rust-tools"))]
+        if !isolated_recipe_test {
+            cargo_workspace_store
+                .update(cx, |store, cx| {
+                    store.register_headless_profile_host(&buffer_store, cx)
+                })
+                .log_err();
+        }
         #[cfg(feature = "jvm-tools")]
         let jvm_test_provider_store = cx.new(|cx| {
             project::jvm_test_provider::JvmTestProviderStore::local(
@@ -355,6 +926,10 @@ impl HeadlessProject {
             );
             #[cfg(feature = "jvm-tools")]
             lsp_store.set_project_settings_observer(&settings_observer);
+            #[cfg(feature = "jvm-tools")]
+            if let Some(inventory) = task_store.read(cx).task_inventory() {
+                lsp_store.set_host_jvm_task_inventory(inventory);
+            }
             lsp_store.shared(REMOTE_SERVER_PROJECT_ID, session.clone(), cx);
             lsp_store
         });
@@ -467,6 +1042,11 @@ impl HeadlessProject {
         session.add_entity_request_handler(Self::handle_trust_worktrees);
         session.add_entity_request_handler(Self::handle_restrict_worktrees);
         session.add_entity_request_handler(Self::handle_download_file_by_path);
+        session.add_entity_request_handler(Self::handle_run_rust_coverage_task);
+        session.add_entity_request_handler(Self::handle_cancel_rust_coverage_task);
+        session.add_entity_request_handler(Self::handle_get_rust_coverage_task_session);
+        #[cfg(all(target_os = "linux", feature = "rust-tools"))]
+        crate::linux_cargo_profile::register_handlers(&session);
 
         session.add_entity_message_handler(Self::handle_find_search_candidates_cancel);
         session.add_entity_request_handler(BufferStore::handle_update_buffer_from_owner);
@@ -544,6 +1124,10 @@ impl HeadlessProject {
             _toolchain_store: toolchain_store,
             kernels: Default::default(),
             doctor_restart: None,
+            #[cfg(all(target_os = "linux", feature = "rust-tools"))]
+            coverage_transport: None,
+            #[cfg(all(target_os = "linux", feature = "rust-tools"))]
+            linux_cargo_profile_transport: None,
             #[cfg(feature = "jvm-tools")]
             jvm_transport_subscription: None,
         }

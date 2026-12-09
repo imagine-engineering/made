@@ -23,6 +23,7 @@ mod read_file_tool;
 mod rename_tool;
 mod skill_tool;
 mod spawn_agent_tool;
+pub(crate) mod spec_workflow_tool;
 mod symbol_locator;
 mod terminal_tool;
 mod tool_permissions;
@@ -212,6 +213,7 @@ tools! {
     ListDirectoryTool,
     MovePathTool,
     ProposeRecipeTool,
+    spec_workflow_tool::SpecWorkflowTool,
     ReadFileTool,
     RenameTool,
     SkillTool,
@@ -247,16 +249,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fetch_and_terminal_are_forbidden_in_restricted_mode() {
-        assert!(!tool_allowed_in_restricted_mode(FetchTool::NAME));
-        assert!(!tool_allowed_in_restricted_mode(TerminalTool::NAME));
-
-        // Every other built-in tool, and unknown (e.g. MCP) tools, are allowed.
+    fn restricted_mode_blocks_fetch_terminal_and_specification_workflow() {
+        let forbidden_tools = [
+            FetchTool::NAME,
+            TerminalTool::NAME,
+            spec_workflow_tool::SpecWorkflowTool::NAME,
+        ];
+        for name in forbidden_tools {
+            assert!(!tool_allowed_in_restricted_mode(name));
+        }
         for name in ALL_TOOL_NAMES {
-            let expected = *name != FetchTool::NAME && *name != TerminalTool::NAME;
             assert_eq!(
                 tool_allowed_in_restricted_mode(name),
-                expected,
+                !forbidden_tools.contains(name),
                 "unexpected restricted-mode policy for tool `{name}`"
             );
         }
