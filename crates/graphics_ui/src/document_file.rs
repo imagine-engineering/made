@@ -8080,19 +8080,15 @@ impl GraphiteDocumentItem {
         } else {
             None
         };
-        let extend_points = clicked_point.and_then(|point| {
+        let extend_points = clicked_point.and_then(|_| {
             let tool = canvas.path_tool.as_ref()?;
             let shift_only = event.modifiers
                 == gpui::Modifiers {
                     shift: true,
                     ..Default::default()
                 };
-            (shift_only
-                && path_mode.points()
-                && tool.selected_segments.is_empty()
-                && !tool.selected.is_empty()
-                && (tool.selected.len() > 1 || !tool.selected.contains(&point)))
-            .then_some(tool.selected.as_slice())
+            (shift_only && path_mode.points() && tool.selected_segments.is_empty())
+                .then_some(tool.selected.as_slice())
         });
         let drag_group = extend_points.or_else(|| {
             point_click
@@ -42166,11 +42162,19 @@ pub(crate) mod tests {
         check_native_saved_path_anchor_drag(cx, SavedPathAnchorDrag::ShiftExtend).await;
     }
 
+    #[gpui::test]
+    async fn at_gra_path_004_2_workspace_shift_drags_a_single_saved_path_anchor(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_saved_path_anchor_drag(cx, SavedPathAnchorDrag::ShiftSingle).await;
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum SavedPathAnchorDrag {
         Single,
         Selected,
         ShiftExtend,
+        ShiftSingle,
     }
 
     async fn check_native_saved_path_anchor_drag(
@@ -42178,8 +42182,10 @@ pub(crate) mod tests {
         case: SavedPathAnchorDrag,
     ) {
         let extend_selection = case == SavedPathAnchorDrag::ShiftExtend;
-        let move_selection = case != SavedPathAnchorDrag::Single;
-        let offset = if extend_selection {
+        let single_shift = case == SavedPathAnchorDrag::ShiftSingle;
+        let shift_drag = extend_selection || single_shift;
+        let move_selection = extend_selection || case == SavedPathAnchorDrag::Selected;
+        let offset = if shift_drag {
             DVec2::new(24., 0.)
         } else {
             DVec2::new(20., 14.)
@@ -42189,7 +42195,7 @@ pub(crate) mod tests {
             origin,
             curve_to_artboard,
             ..
-        } = saved_vector_fixture_with_full_path(None, None, extend_selection).await;
+        } = saved_vector_fixture_with_full_path(None, None, shift_drag).await;
         let (workspace, window) = native_workspace(cx).await;
         window.simulate_resize(gpui::size(px(1400.), px(1050.)));
         let filesystem = workspace.read_with(window, |workspace, cx| {
@@ -42291,7 +42297,7 @@ pub(crate) mod tests {
         let (target, drag_start) = added_anchor.unwrap_or((point, start));
         let drag_start = in_window(drag_start);
         let destination = drag_start + gpui::point(px(offset.x as f32), px(offset.y as f32));
-        let first_step = if extend_selection {
+        let first_step = if shift_drag {
             gpui::point(px(8.), px(0.))
         } else {
             gpui::point(px(8.), px(4.))
@@ -42300,12 +42306,24 @@ pub(crate) mod tests {
             shift: true,
             ..Default::default()
         };
-        let modifiers = if extend_selection {
+        let modifiers = if shift_drag {
             shift
         } else {
             Default::default()
         };
-        let begin = |window: &mut gpui::VisualTestContext| {
+        let begin = |window: &mut gpui::VisualTestContext, already_selected: bool| {
+            if single_shift {
+                window.simulate_keystrokes("alt-a");
+                window.run_until_parked();
+                paint(window);
+                assert_selected_path_anchor_group(&item, window, &[]);
+                click_graph_point(window, drag_start, gpui::MouseButton::Left, shift);
+                assert_selected_path_anchor_group(&item, window, &[point]);
+                if !already_selected {
+                    click_graph_point(window, drag_start, gpui::MouseButton::Left, shift);
+                    assert_selected_path_anchor_group(&item, window, &[]);
+                }
+            }
             if let Some((other, position)) = other_anchor {
                 click_graph_point(
                     window,
@@ -42328,7 +42346,7 @@ pub(crate) mod tests {
             window.simulate_mouse_move(destination, gpui::MouseButton::Left, modifiers);
             window.run_until_parked();
             paint(window);
-            if move_selection {
+            if move_selection || single_shift {
                 assert_selected_path_anchor_group(&item, window, &group);
             }
             item.read_with(window, |item, cx| {
@@ -42364,8 +42382,19 @@ pub(crate) mod tests {
             window.run_until_parked();
             paint(window);
         };
-        let assert_cancelled = |window: &gpui::VisualTestContext| {
+        let assert_cancelled = |window: &gpui::VisualTestContext, already_selected: bool| {
             item.read_with(window, |item, cx| {
+                if single_shift
+                    && let Some(tool) = item
+                        .scene_canvas
+                        .as_ref()
+                        .and_then(|canvas| canvas.path_tool.as_ref())
+                {
+                    let expected = already_selected.then_some(
+                        graphite_std::vector::misc::ManipulatorPointId::Anchor(point),
+                    );
+                    assert_eq!(tool.selected.as_slice(), expected.as_slice());
+                }
                 if let Some((anchor, _)) = added_anchor
                     && let Some(tool) = item
                         .scene_canvas
@@ -42391,12 +42420,12 @@ pub(crate) mod tests {
                 assert!(!item.is_dirty(cx));
             });
         };
-        begin(window);
+        begin(window, true);
         window.simulate_keystrokes("escape");
         release(window);
-        assert_cancelled(window);
+        assert_cancelled(window, true);
 
-        begin(window);
+        begin(window, false);
         window.update(|window, cx| {
             window.dispatch_event(
                 gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
@@ -42408,12 +42437,12 @@ pub(crate) mod tests {
             );
         });
         release(window);
-        assert_cancelled(window);
+        assert_cancelled(window, false);
 
-        begin(window);
+        begin(window, false);
         window.dispatch_action(ToggleCanvasGraphOverlay);
         release(window);
-        assert_cancelled(window);
+        assert_cancelled(window, false);
         item.read_with(window, |item, _| {
             let canvas = item.scene_canvas.as_ref().expect("Canvas");
             assert!(canvas.graph_overlay.is_some());
@@ -42424,7 +42453,7 @@ pub(crate) mod tests {
         paint(window);
         click(window, tool);
 
-        begin(window);
+        begin(window, false);
         let draft_pixels = item.read_with(window, |item, _| {
             item.scene_canvas
                 .as_ref()
@@ -42454,7 +42483,7 @@ pub(crate) mod tests {
         };
         let after = working_archive(window);
         assert_eq!(after.history_len(), contents.history_len() + 1);
-        if move_selection {
+        if move_selection || single_shift {
             assert_selected_path_anchor_group(&item, window, &group);
         }
         let anchors = async |archive: &InspectedGddV1| {
@@ -42599,6 +42628,13 @@ pub(crate) mod tests {
         check_native_saved_path_handle_drag(cx, SavedPathDragCase::ShiftMixedHandle).await;
     }
 
+    #[gpui::test]
+    async fn at_gra_path_004_2_workspace_shift_drags_a_single_saved_path_handle(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_saved_path_handle_drag(cx, SavedPathDragCase::ShiftSingle).await;
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum SavedPathDragCase {
         Handle,
@@ -42609,6 +42645,7 @@ pub(crate) mod tests {
         ShiftExtend,
         ShiftMixedAnchor,
         ShiftMixedHandle,
+        ShiftSingle,
     }
 
     async fn check_native_saved_path_handle_drag(cx: &mut TestAppContext, case: SavedPathDragCase) {
@@ -42626,8 +42663,10 @@ pub(crate) mod tests {
                 | SavedPathDragCase::ShiftMixedAnchor
                 | SavedPathDragCase::ShiftMixedHandle
         );
+        let single_shift = case == SavedPathDragCase::ShiftSingle;
+        let shift_drag = extend_selection || single_shift;
         let move_selection = mixed || extend_selection || case == SavedPathDragCase::Handles;
-        let full_fixture = check_angle_lock || move_selection;
+        let full_fixture = check_angle_lock || move_selection || single_shift;
         let SavedVectorFixture {
             original,
             origin,
@@ -42677,7 +42716,7 @@ pub(crate) mod tests {
             Default::default(),
         );
         click(window, "GRAPHITE-GDD-CANVAS-PATH-POINTS");
-        if move_selection {
+        if move_selection || single_shift {
             click(window, "GRAPHITE-GDD-PATH-HANDLE-OVERLAY");
             click(window, "MENU_ITEM-All Handles");
         }
@@ -42792,12 +42831,12 @@ pub(crate) mod tests {
             shift: true,
             ..Default::default()
         };
-        let press_modifiers = if extend_selection {
+        let press_modifiers = if shift_drag {
             shift
         } else {
             Default::default()
         };
-        let offset = if extend_selection {
+        let offset = if shift_drag {
             DVec2::new(24., 0.)
         } else {
             DVec2::new(19., -13.)
@@ -42827,7 +42866,34 @@ pub(crate) mod tests {
                 }
             });
         };
-        let begin_drag = |window: &mut gpui::VisualTestContext, modifiers: gpui::Modifiers| {
+        let assert_single_selection = |window: &gpui::VisualTestContext, selected: bool| {
+            item.read_with(window, |item, _| {
+                let tool = item
+                    .scene_canvas
+                    .as_ref()
+                    .and_then(|canvas| canvas.path_tool.as_ref())
+                    .expect("Path tool");
+                assert_eq!(
+                    tool.selected.as_slice(),
+                    selected.then_some(*point).as_slice()
+                );
+            });
+        };
+        let begin_drag = |window: &mut gpui::VisualTestContext,
+                          modifiers: gpui::Modifiers,
+                          already_selected: bool| {
+            if single_shift {
+                window.simulate_keystrokes("alt-a");
+                window.run_until_parked();
+                paint(window);
+                assert_single_selection(window, false);
+                click_graph_point(window, start, gpui::MouseButton::Left, shift);
+                assert_single_selection(window, true);
+                if !already_selected {
+                    click_graph_point(window, start, gpui::MouseButton::Left, shift);
+                    assert_single_selection(window, false);
+                }
+            }
             if move_selection {
                 click_graph_point(
                     window,
@@ -42864,6 +42930,9 @@ pub(crate) mod tests {
             if move_selection {
                 assert_drag_selection(window, true);
             }
+            if single_shift {
+                assert_single_selection(window, true);
+            }
             item.read_with(window, |item, cx| {
                 assert!(Arc::ptr_eq(&item.model.read(cx).revision, &revision));
                 let canvas = item.scene_canvas.as_ref().expect("Canvas");
@@ -42893,7 +42962,9 @@ pub(crate) mod tests {
                     let nearest = (raw.y.atan2(raw.x) / increment).round();
                     assert!((steps - nearest).abs() < 1e-5);
                     assert!((raw - snapped).dot(snapped).abs() < 1e-3);
-                    assert!(!dragged.position.abs_diff_eq(cursor, 0.05));
+                    if !single_shift {
+                        assert!(!dragged.position.abs_diff_eq(cursor, 0.05));
+                    }
                 } else {
                     assert!(dragged.position.abs_diff_eq(cursor, 1e-3));
                 }
@@ -42934,7 +43005,15 @@ pub(crate) mod tests {
                 (draft.to_vec(), dragged.position)
             })
         };
-        begin_drag(window, if move_selection { press_modifiers } else { alt });
+        begin_drag(
+            window,
+            if move_selection || single_shift {
+                press_modifiers
+            } else {
+                alt
+            },
+            single_shift,
+        );
         window.simulate_keystrokes("escape");
         window.run_until_parked();
         paint(window);
@@ -42953,6 +43032,9 @@ pub(crate) mod tests {
         });
         if extend_selection {
             assert_drag_selection(window, false);
+        }
+        if single_shift {
+            assert_single_selection(window, true);
         }
         let (pixels, saved_handle, release, release_modifiers) = if check_angle_lock {
             let control = gpui::Modifiers {
@@ -43022,17 +43104,20 @@ pub(crate) mod tests {
                     < 1e-5
             );
             (pixels, second, release, control)
-        } else if move_selection {
-            let (pixels, position) = begin_drag(window, press_modifiers);
+        } else if move_selection || single_shift {
+            let (pixels, position) = begin_drag(window, press_modifiers, false);
             (pixels, position, destination, press_modifiers)
         } else {
             let shift_alt = gpui::Modifiers { shift: true, ..alt };
-            let (pixels, snapped_position) = begin_drag(window, shift_alt);
+            let (pixels, snapped_position) = begin_drag(window, shift_alt, false);
             (pixels, snapped_position, destination, shift_alt)
         };
         window.simulate_mouse_up(release, gpui::MouseButton::Left, release_modifiers);
         window.run_until_parked();
         paint(window);
+        if single_shift {
+            assert_single_selection(window, false);
+        }
         let edited = geometry(window);
         assert_eq!(edited.0.len(), original_anchors.len());
         for ((point, position), (after_point, actual)) in original_anchors.iter().zip(&edited.0) {

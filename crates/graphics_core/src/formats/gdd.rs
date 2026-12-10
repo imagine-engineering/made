@@ -1771,7 +1771,7 @@ impl GddCanvasPathDragGesture {
         if extend {
             group.insert(point);
         }
-        if group.len() < 2 || !group.contains(&point) {
+        if (!extend && group.len() < 2) || !group.contains(&point) {
             return Err(GddArchiveError::InvalidPathAnchorGeometry);
         }
         let vector = self
