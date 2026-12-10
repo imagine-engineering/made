@@ -8091,10 +8091,6 @@ impl GraphiteDocumentItem {
                 && path_mode.points()
                 && tool.selected_segments.is_empty()
                 && !tool.selected.is_empty()
-                && tool
-                    .selected
-                    .iter()
-                    .all(|selected| selected.as_anchor().is_some() == point.as_anchor().is_some())
                 && (tool.selected.len() > 1 || !tool.selected.contains(&point)))
             .then_some(tool.selected.as_slice())
         });
@@ -42589,6 +42585,20 @@ pub(crate) mod tests {
         check_native_saved_path_handle_drag(cx, SavedPathDragCase::ShiftExtend).await;
     }
 
+    #[gpui::test]
+    async fn at_gra_path_004_2_workspace_shift_drags_an_anchor_into_mixed_saved_path_selection(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_saved_path_handle_drag(cx, SavedPathDragCase::ShiftMixedAnchor).await;
+    }
+
+    #[gpui::test]
+    async fn at_gra_path_004_2_workspace_shift_drags_a_handle_into_mixed_saved_path_selection(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_saved_path_handle_drag(cx, SavedPathDragCase::ShiftMixedHandle).await;
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum SavedPathDragCase {
         Handle,
@@ -42597,15 +42607,25 @@ pub(crate) mod tests {
         MixedFromAnchor,
         MixedFromHandle,
         ShiftExtend,
+        ShiftMixedAnchor,
+        ShiftMixedHandle,
     }
 
     async fn check_native_saved_path_handle_drag(cx: &mut TestAppContext, case: SavedPathDragCase) {
         let check_angle_lock = case == SavedPathDragCase::AngleLock;
         let mixed = matches!(
             case,
-            SavedPathDragCase::MixedFromAnchor | SavedPathDragCase::MixedFromHandle
+            SavedPathDragCase::MixedFromAnchor
+                | SavedPathDragCase::MixedFromHandle
+                | SavedPathDragCase::ShiftMixedAnchor
+                | SavedPathDragCase::ShiftMixedHandle
         );
-        let extend_selection = case == SavedPathDragCase::ShiftExtend;
+        let extend_selection = matches!(
+            case,
+            SavedPathDragCase::ShiftExtend
+                | SavedPathDragCase::ShiftMixedAnchor
+                | SavedPathDragCase::ShiftMixedHandle
+        );
         let move_selection = mixed || extend_selection || case == SavedPathDragCase::Handles;
         let full_fixture = check_angle_lock || move_selection;
         let SavedVectorFixture {
@@ -42700,8 +42720,11 @@ pub(crate) mod tests {
         let [(point, start), (other, other_start), ..] = original_handles.as_slice() else {
             panic!("expected two cubic handles");
         };
-        let added_handle =
-            extend_selection.then(|| *original_handles.get(2).expect("third independent handle"));
+        let added_handle = matches!(
+            case,
+            SavedPathDragCase::ShiftExtend | SavedPathDragCase::ShiftMixedHandle
+        )
+        .then(|| *original_handles.get(2).expect("third independent handle"));
         let selected_anchor = mixed.then(|| {
             let vector = source_topology.as_ref().expect("original F-PATH Vector");
             let anchor = other.get_anchor(vector).expect("other handle's anchor");
@@ -42719,15 +42742,39 @@ pub(crate) mod tests {
                     position,
                 )
             });
+        let added_anchor = (case == SavedPathDragCase::ShiftMixedAnchor).then(|| {
+            let vector = source_topology.as_ref().expect("original F-PATH Vector");
+            let attached = point.get_anchor(vector).expect("selected handle anchor");
+            let (selected, _) = selected_anchor.expect("second selected point");
+            original_anchors
+                .iter()
+                .find(|(id, _)| *id != attached && *id != selected)
+                .copied()
+                .expect("independent unselected anchor")
+        });
+        let moving_anchors = selected_anchor
+            .into_iter()
+            .chain(added_anchor)
+            .collect::<Vec<_>>();
+        let added_point = added_handle.or_else(|| {
+            added_anchor.map(|(id, position)| {
+                (
+                    graphite_std::vector::misc::ManipulatorPointId::Anchor(id),
+                    position,
+                )
+            })
+        });
         let selected_control_moves = |control: graphite_std::vector::misc::ManipulatorPointId| {
             control == *point
-                || if let Some((anchor, _)) = selected_anchor {
-                    control.get_anchor(source_topology.as_ref().expect("original F-PATH Vector"))
-                        == Some(anchor)
+                || added_handle.is_some_and(|(added, _)| control == added)
+                || if mixed {
+                    let owner = control
+                        .get_anchor(source_topology.as_ref().expect("original F-PATH Vector"));
+                    moving_anchors
+                        .iter()
+                        .any(|(anchor, _)| owner == Some(*anchor))
                 } else {
-                    move_selection
-                        && (control == *other
-                            || added_handle.is_some_and(|(added, _)| control == added))
+                    move_selection && control == *other
                 }
         };
         let (history, revision) = item.read_with(window, |item, cx| {
@@ -42758,7 +42805,7 @@ pub(crate) mod tests {
         let handle_start = in_window(*start);
         let (target, start) = if case == SavedPathDragCase::MixedFromAnchor {
             (secondary_point, in_window(secondary_position))
-        } else if let Some((point, position)) = added_handle {
+        } else if let Some((point, position)) = added_point {
             (point, in_window(position))
         } else {
             (*point, handle_start)
@@ -42771,11 +42818,11 @@ pub(crate) mod tests {
                     .as_ref()
                     .and_then(|canvas| canvas.path_tool.as_ref())
                     .expect("Path tool");
-                let expected_count = 2 + usize::from(includes_added && added_handle.is_some());
+                let expected_count = 2 + usize::from(includes_added && added_point.is_some());
                 assert_eq!(tool.selected.len(), expected_count);
                 assert!(tool.selected.contains(point));
                 assert!(tool.selected.contains(&secondary_point));
-                if let Some((added, _)) = added_handle {
+                if let Some((added, _)) = added_point {
                     assert_eq!(tool.selected.contains(&added), includes_added);
                 }
             });
@@ -42867,7 +42914,7 @@ pub(crate) mod tests {
                         };
                         assert!(marker.position.abs_diff_eq(expected, 1e-3));
                     }
-                    if let Some((anchor, position)) = selected_anchor {
+                    for &(anchor, position) in &moving_anchors {
                         let anchors = preview.anchors.as_ref().expect("draft anchor markers");
                         let (_, actual) = anchors
                             .iter()
@@ -42990,7 +43037,7 @@ pub(crate) mod tests {
         assert_eq!(edited.0.len(), original_anchors.len());
         for ((point, position), (after_point, actual)) in original_anchors.iter().zip(&edited.0) {
             assert_eq!(point, after_point);
-            let expected = if selected_anchor.is_some_and(|(anchor, _)| anchor == *point) {
+            let expected = if moving_anchors.iter().any(|(anchor, _)| anchor == point) {
                 *position + offset
             } else {
                 *position
@@ -43000,7 +43047,7 @@ pub(crate) mod tests {
         assert_eq!(edited.1[0].0, *point);
         assert!(edited.1[0].1.abs_diff_eq(saved_handle, 1e-3));
         if move_selection {
-            assert_drag_selection(window, false);
+            assert_drag_selection(window, mixed && extend_selection);
             assert_eq!(edited.1.len(), original_handles.len());
             for ((point, position), (after_point, actual)) in original_handles.iter().zip(&edited.1)
             {
