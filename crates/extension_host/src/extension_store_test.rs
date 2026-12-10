@@ -869,6 +869,47 @@ async fn component_inventory_candidate_is_canonical_fresh_and_digest_stable(
 }
 
 #[gpui::test]
+async fn component_inventory_initializes_only_a_missing_store(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let root = tempfile::tempdir().expect("create disposable profile");
+    let extensions_dir = root.path().join("extensions");
+    let fs = Arc::new(RealFs::new(None, cx.executor()));
+    let (first, concurrent) = futures::join!(
+        ExtensionStore::initialize_component_inventory(&fs, &extensions_dir),
+        ExtensionStore::initialize_component_inventory(&fs, &extensions_dir),
+    );
+    first.expect("initialize the first inventory");
+    concurrent.expect("reuse the concurrent inventory");
+    let empty =
+        ExtensionStore::canonical_component_inventory_candidate(fs.clone(), &extensions_dir)
+            .await
+            .expect("read the freshly initialized canonical inventory");
+    assert!(empty.components().is_empty());
+    assert_eq!(empty.payload_bytes(), 0);
+    let index = extensions_dir.join("index.json");
+    let canonical_index = fs.load(&index).await.expect("read the canonical index");
+    ExtensionStore::initialize_component_inventory(&fs, &extensions_dir)
+        .await
+        .expect("reuse the existing inventory");
+    assert_eq!(
+        fs.load(&index).await.expect("read the existing index"),
+        canonical_index,
+    );
+
+    let incomplete_store = root.path().join("incomplete");
+    fs.create_dir(&incomplete_store.join("installed"))
+        .await
+        .expect("create an incomplete installed directory");
+    ExtensionStore::initialize_component_inventory(&fs, &incomplete_store)
+        .await
+        .expect("skip initialization of the existing store");
+    let rejected = ExtensionStore::canonical_component_inventory_candidate(fs, &incomplete_store)
+        .await
+        .expect_err("an existing store with a missing index must remain rejected");
+    assert!(rejected.diagnostic().contains("extension index is missing"));
+}
+
+#[gpui::test]
 async fn component_inventory_candidate_exact_replay_is_adapter_idempotent(cx: &mut TestAppContext) {
     init_test(cx);
     let fs = FakeFs::new(cx.executor());

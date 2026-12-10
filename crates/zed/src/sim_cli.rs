@@ -1106,16 +1106,23 @@ fn prepare_native_runtime_for_profile(
         plugin_security.component_registry_generation(),
     )
     .map_err(|error| NativeApiHostError::Runtime(error.to_string()))?;
-    let extension_fs: Arc<dyn ::fs::Fs> = Arc::new(::fs::RealFs::new(
+    let extension_fs = Arc::new(::fs::RealFs::new(
         None,
         gpui_platform::background_executor(),
     ));
-    let candidate = smol::block_on(
+    let candidate = smol::block_on(async {
+        let extensions_dir = paths::extensions_dir();
+        extension_host::ExtensionStore::initialize_component_inventory(
+            &extension_fs,
+            extensions_dir,
+        )
+        .await?;
         extension_host::ExtensionStore::canonical_component_inventory_candidate(
             extension_fs,
-            paths::extensions_dir(),
-        ),
-    )
+            extensions_dir,
+        )
+        .await
+    })
     .map_err(|error| NativeApiHostError::Runtime(error.to_string()))?;
     let (components, candidate_identity) = candidate.into_parts();
     smol::block_on(component_router.synchronize(components))

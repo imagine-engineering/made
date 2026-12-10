@@ -2553,6 +2553,46 @@ impl ExtensionStore {
         errors
     }
 
+    pub async fn initialize_component_inventory(
+        fs: &fs::RealFs,
+        extensions_dir: &Path,
+    ) -> Result<(), ComponentInventoryRejection> {
+        if fs
+            .metadata(extensions_dir)
+            .await
+            .map_err(ComponentInventoryRejection::new)?
+            .is_some()
+        {
+            return Ok(());
+        }
+
+        let parent = extensions_dir
+            .parent()
+            .ok_or_else(|| ComponentInventoryRejection::new("extension directory has no parent"))?;
+        let staging = tempfile::tempdir_in(parent).map_err(ComponentInventoryRejection::new)?;
+        let inventory = staging.path().join("extensions");
+        fs.create_dir(&inventory.join("installed"))
+            .await
+            .map_err(ComponentInventoryRejection::new)?;
+        let index = serde_json::to_vec(&ExtensionIndex::default())
+            .map_err(ComponentInventoryRejection::new)?;
+        fs.create_new_file_atomically(inventory.join("index.json"), index.into())
+            .await
+            .map_err(ComponentInventoryRejection::new)?;
+        // Publish both paths together and leave a concurrent desktop or headless initializer intact.
+        fs.rename(
+            &inventory,
+            extensions_dir,
+            RenameOptions {
+                ignore_if_exists: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(ComponentInventoryRejection::new)?;
+        staging.close().map_err(ComponentInventoryRejection::new)
+    }
+
     pub async fn canonical_component_inventory_candidate(
         fs: Arc<dyn Fs>,
         extensions_dir: &Path,
