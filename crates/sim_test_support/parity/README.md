@@ -42,3 +42,11 @@ Both model commands write to this checkout's `target/comfy-parity/`, including
 when Cargo build products are directed elsewhere by `CARGO_TARGET_DIR`. The
 sampler suite checks the receipts against their current producers and the
 cataloged contract digests.
+
+Run `cargo test --locked -p sim_test_support val_native_boundary_001` for the
+native image worker foundation and local release-boundary fixture. Both write
+to `target/comfy-parity/` under the active Cargo target directory. The foundation
+writes `val-native-boundary-foundation-001.json`. The release-boundary fixture
+writes `val-native-boundary-001.json` and lists the outstanding release checks,
+including inspection of the shipped binaries and signatures and execution with
+OS-enforced network denial.

@@ -1500,7 +1500,7 @@ fn val_native_boundary_001() -> Result<(), Box<dyn Error>> {
 
     write_artifact(
         &workspace_root,
-        "val-native-boundary-001.json",
+        "val-native-boundary-foundation-001.json",
         "VAL-NATIVE-BOUNDARY-001",
         "task-2-foundation-and-task-19-native-image-boundary",
         json!({

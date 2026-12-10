@@ -922,6 +922,11 @@ fn runtime_trace_cases() -> Result<BTreeMap<&'static str, bool>, Box<dyn Error>>
         true,
         0,
     )?;
+    let empty_path = fixture
+        .config
+        .environment
+        .iter()
+        .any(|(name, value)| name == "PATH" && value.is_empty());
     let mut supervisor = smol::block_on(RuntimeSupervisor::start(fixture.config))?;
     let ready = supervisor.snapshot().health == WorkerHealth::BackendReady
         && supervisor
@@ -977,7 +982,8 @@ fn runtime_trace_cases() -> Result<BTreeMap<&'static str, bool>, Box<dyn Error>>
         ("isolated_native_worker_reaches_cpu_readiness", ready),
         (
             "isolated_host_has_no_source_tree_or_executable_path",
-            !isolated_root.join("projects/comfy").exists()
+            empty_path
+                && !isolated_root.join("projects/comfy").exists()
                 && !isolated_root.join("ComfyUI").exists()
                 && !isolated_root.join("ComfyUI-Frontend").exists()
                 && supervisor
@@ -1074,28 +1080,20 @@ fn write_artifact(
     let directory = target_directory(workspace_root).join("comfy-parity");
     fs::create_dir_all(&directory)?;
     let output = directory.join("val-native-boundary-001.json");
-    let temporary = directory.join("val-native-boundary-001.json.tmp");
-    match fs::remove_file(&temporary) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
+    let mut temporary = tempfile::NamedTempFile::new_in(&directory)?;
     let artifact = json!({
         "validation_id": "VAL-NATIVE-BOUNDARY-001",
         "validation": "VAL-NATIVE-BOUNDARY-001",
-        "schema_version": 1,
-        "scope": "packaged-native-runtime-release-boundary",
+        "schema_version": 2,
+        "scope": "native-runtime-release-boundary-fixture",
         "environment": {
             "operating_system": std::env::consts::OS,
             "architecture": std::env::consts::ARCH,
             "backend": "native-rust-cpu",
             "worker_path_available": false,
-            "worker_source_tree_available": false,
-            "worker_network_api_available": false,
-            "python_processes": 0,
-            "node_processes": 0,
-            "browser_processes": 0,
-            "external_comfy_connections": 0,
+            "worker_working_directory_contains_source_snapshots": false,
+            "worker_network_api_markers_detected": false,
+            "external_engine_binary_markers_detected": false,
         },
         "fixture_digests": {
             "cargo_metadata_sha256": format!("{:x}", Sha256::digest(metadata)),
@@ -1142,14 +1140,19 @@ fn write_artifact(
         "cases": cases,
         "skipped": [],
         "release_closure": {
-            "claimed": true,
-            "stage": "packaged-native-release-boundary",
-            "remaining_gates": [],
-            "reason": "Dependency, package, signed companion worker, settings, menu, CLI, legacy refusal, binary, source, private IPC, isolated readiness, first-slice, network-API, and external-engine checks all passed.",
+            "claimed": false,
+            "stage": "native-worker-fixture",
+            "remaining_gates": [
+                "release package manifest and companion worker signature inspection on target platforms",
+                "shipped Zed and worker binary inspection",
+                "OS-enforced network-denied execution of the shipped runtime",
+                "terminal dependency and runtime-trace audit after all native tasks",
+            ],
+            "reason": "Package plans, dependency and source boundaries, and private IPC for a local native worker fixture passed.",
         },
     });
-    fs::write(&temporary, serde_json::to_vec_pretty(&artifact)?)?;
-    fs::rename(temporary, output)?;
+    serde_json::to_writer_pretty(temporary.as_file_mut(), &artifact)?;
+    temporary.persist(output)?;
     Ok(())
 }
 
