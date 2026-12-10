@@ -31,6 +31,8 @@ use graphite_std::{
 };
 use settings::SettingsStore;
 
+use crate::canvas_overlay::CanvasOverlay;
+
 pub(crate) struct CanvasFillPress {
     pub edit: GddCanvasFillEdit,
     pub pane: gpui::Bounds<gpui::Pixels>,
@@ -306,6 +308,12 @@ pub(crate) enum CanvasPathTarget {
         group_point: Option<ManipulatorPointId>,
         prior_shift_selection: Option<Vec<ManipulatorPointId>>,
     },
+    MoveSegments {
+        gesture: Box<GddCanvasPathDragGesture>,
+        segment: SegmentId,
+        previous: Vec<SegmentId>,
+        moved: bool,
+    },
     MoldSegment {
         gesture: Box<GddCanvasPathSegmentGesture>,
         moved: bool,
@@ -324,6 +332,7 @@ impl CanvasPathTarget {
                 ..
             } => group_point.or_else(|| gesture.selected_handle()),
             Self::MoldSegment { .. }
+            | Self::MoveSegments { .. }
             | Self::Transform(_)
             | Self::Drawing(_)
             | Self::CircleRadius(_)
@@ -349,7 +358,8 @@ impl CanvasPathTarget {
                 Self::AnchorGroup {
                     extend_selection: true,
                     ..
-                } => gpui::Modifiers {
+                }
+                | Self::MoveSegments { .. } => gpui::Modifiers {
                     shift: modifiers.shift,
                     ..Default::default()
                 },
@@ -395,6 +405,7 @@ pub(crate) struct CanvasPathPreview {
     pub image: Arc<RenderImage>,
     pub anchors: Option<Arc<[(graphite_std::vector::PointId, DVec2)]>>,
     pub handles: Option<Arc<[GddCanvasPathHandleMarker]>>,
+    pub segments: Option<Arc<CanvasOverlay>>,
 }
 
 pub(crate) struct CanvasPathAnchorDrag {

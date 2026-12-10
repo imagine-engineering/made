@@ -1822,6 +1822,21 @@ impl GddCanvasPathDragGesture {
         Ok((self.anchor_group_edit()?, self.selection().collect()))
     }
 
+    pub fn segment_selection(&self) -> impl Iterator<Item = SegmentId> + '_ {
+        self.shape.selected_segments().copied()
+    }
+
+    pub fn finish_segment_move(
+        mut self,
+        pointer: GddCanvasPathPointer,
+    ) -> Result<(Option<GddCanvasPathEdit>, BTreeSet<SegmentId>), GddArchiveError> {
+        self.release(pointer)?;
+        Ok((
+            self.anchor_group_edit()?,
+            self.segment_selection().collect(),
+        ))
+    }
+
     pub fn anchor_group_edit(&self) -> Result<Option<GddCanvasPathEdit>, GddArchiveError> {
         let input = path_handle_gesture_input(&self.document.network_interface, self.path)?;
         Ok((input != &self.original_input).then(|| GddCanvasPathEdit {
@@ -12247,6 +12262,96 @@ impl InspectedGddV1 {
             target,
             delete_pressed: pointer.alt,
         })
+    }
+
+    pub fn start_canvas_path_segment_move(
+        &self,
+        document: &DocumentMessageHandler,
+        artwork: &GddCanvasArtworkHit,
+        (segment, selected): (SegmentId, &[SegmentId]),
+        context: OverlayContext,
+        pointer: GddCanvasPathPointer,
+        (points_enabled, handle_overlay): (bool, PathOverlayMode),
+    ) -> Result<GddCanvasPathDragGesture, GddArchiveError> {
+        use graphite_std::vector_types::kurbo::PathSeg;
+
+        let (layer, path) = self
+            .canvas_path_layer(document, artwork)
+            .ok_or(GddArchiveError::UnsupportedCanvasPathTransform)?;
+        let interface = &document.network_interface;
+        let vector = interface
+            .compute_modified_vector(layer)
+            .ok_or(GddArchiveError::UnsupportedCanvasPathTransform)?;
+        let storage_id = StorageMetadataView::new(interface)
+            .storage_node_id(&[], path)
+            .ok_or(GddArchiveError::StaleGraphNode)?;
+        let mut gesture = self.prepare_canvas_path_drag(
+            document,
+            artwork,
+            storage_id,
+            context.viewport.size().into_dvec2(),
+            context.viewport.scale(),
+            pointer,
+        )?;
+        for options in [
+            PathOptionsUpdate::PointEditingMode {
+                enabled: points_enabled,
+            },
+            PathOptionsUpdate::SegmentEditingMode { enabled: true },
+            PathOptionsUpdate::OverlayModeType(handle_overlay),
+        ] {
+            gesture.dispatch(PathToolMessage::UpdateOptions { options }, pointer)?;
+        }
+        let state = gesture.shape.selected_shape_state.entry(layer).or_default();
+        let mut selected_anchors = BTreeSet::new();
+        for &selected_segment in selected {
+            let (start, end, _) = vector
+                .segment_points_from_id(selected_segment)
+                .ok_or(GddArchiveError::StaleGraphNode)?;
+            state.select_segment(selected_segment);
+            if !points_enabled {
+                state.select_point(ManipulatorPointId::Anchor(start));
+                state.select_point(ManipulatorPointId::Anchor(end));
+                selected_anchors.extend([start, end]);
+            }
+        }
+        let retain = pointer.shift || selected.contains(&segment);
+        let mut expected = if retain {
+            selected.iter().copied().collect::<BTreeSet<_>>()
+        } else {
+            selected_anchors.clear();
+            BTreeSet::new()
+        };
+        expected.insert(segment);
+        gesture.dispatch(source_canvas_path_pointer_move(), pointer)?;
+        gesture.dispatch(PathToolMessage::Overlays { context }, pointer)?;
+        gesture.dispatch(source_canvas_path_mouse_down(), pointer)?;
+        if gesture.segment_selection().collect::<BTreeSet<_>>() != expected
+            || gesture.selection().collect::<HashSet<_>>()
+                != selected_anchors
+                    .iter()
+                    .copied()
+                    .map(ManipulatorPointId::Anchor)
+                    .collect()
+        {
+            return Err(GddArchiveError::UnsupportedCanvasPathTransform);
+        }
+        for &selected in &expected {
+            let (start, end, _) = vector
+                .segment_points_from_id(selected)
+                .ok_or(GddArchiveError::StaleGraphNode)?;
+            gesture.anchor_group.extend([start, end]);
+        }
+        for (segment, curve, start, end) in vector.segment_iter() {
+            if matches!(curve, PathSeg::Quad(_))
+                && gesture.anchor_group.contains(&end)
+                && !selected_anchors.contains(&start)
+            {
+                // The source can move a quadratic control with its end anchor.
+                gesture.group_handles.insert(HandleId::primary(segment));
+            }
+        }
+        Ok(gesture)
     }
 
     fn start_canvas_path_handle_drag(
