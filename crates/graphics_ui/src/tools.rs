@@ -304,6 +304,7 @@ pub(crate) enum CanvasPathTarget {
     Handle {
         gesture: Box<GddCanvasPathDragGesture>,
         group_point: Option<ManipulatorPointId>,
+        prior_shift_selection: Option<Vec<ManipulatorPointId>>,
     },
     MoldSegment {
         gesture: Box<GddCanvasPathSegmentGesture>,
@@ -320,6 +321,7 @@ impl CanvasPathTarget {
             Self::Handle {
                 gesture,
                 group_point,
+                ..
             } => group_point.or_else(|| gesture.selected_handle()),
             Self::MoldSegment { .. }
             | Self::Transform(_)

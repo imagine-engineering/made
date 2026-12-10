@@ -1980,14 +1980,22 @@ impl SavedSceneCanvas {
     ) -> Option<crate::tools::CanvasPathAnchorDrag> {
         let tool = self.path_tool.as_mut()?;
         let mut drag = tool.drag.take()?;
-        if let CanvasPathTarget::AnchorGroup {
-            point,
-            added_to_selection: true,
-            ..
-        } = &drag.target
-        {
-            tool.selected
-                .retain(|selected| selected.as_anchor() != Some(*point));
+        match &drag.target {
+            CanvasPathTarget::AnchorGroup {
+                point,
+                added_to_selection: true,
+                ..
+            } => {
+                tool.selected
+                    .retain(|selected| selected.as_anchor() != Some(*point));
+            }
+            CanvasPathTarget::Handle {
+                prior_shift_selection: Some(selection),
+                ..
+            } => {
+                tool.selected.clone_from(selection);
+            }
+            _ => {}
         }
         if let Some(preview) = drag.preview.take() {
             cx.drop_image(preview.image, window);
@@ -8072,26 +8080,38 @@ impl GraphiteDocumentItem {
         } else {
             None
         };
-        let extend_anchors = anchor.as_ref().and_then(|anchor| {
+        let extend_points = clicked_point.and_then(|point| {
             let tool = canvas.path_tool.as_ref()?;
             let shift_only = event.modifiers
                 == gpui::Modifiers {
                     shift: true,
                     ..Default::default()
                 };
-            let point = graphite_std::vector::misc::ManipulatorPointId::Anchor(anchor.point());
             (shift_only
+                && path_mode.points()
                 && tool.selected_segments.is_empty()
                 && !tool.selected.is_empty()
                 && tool
                     .selected
                     .iter()
-                    .all(|point| point.as_anchor().is_some())
+                    .all(|selected| selected.as_anchor().is_some() == point.as_anchor().is_some())
                 && (tool.selected.len() > 1 || !tool.selected.contains(&point)))
             .then_some(tool.selected.as_slice())
         });
+        let drag_group = extend_points.or_else(|| {
+            point_click
+                .as_ref()
+                .filter(|click| {
+                    click.selected.len() > 1
+                        && canvas
+                            .path_tool
+                            .as_ref()
+                            .is_some_and(|tool| tool.selected_segments.is_empty())
+                })
+                .map(|click| click.selected.as_slice())
+        });
         let selection_target = segment.map(CanvasPathSelectionTarget::Segment).or_else(|| {
-            if !event.modifiers.shift || extend_anchors.is_some() {
+            if !event.modifiers.shift || extend_points.is_some() {
                 return None;
             }
             handle
@@ -8154,29 +8174,31 @@ impl GraphiteDocumentItem {
         };
         let target = match (handle, mold) {
             (Some(handle), _) => {
-                let selected = point_click
-                    .as_ref()
-                    .filter(|click| {
-                        click.selected.len() > 1
-                            && canvas
-                                .path_tool
-                                .as_ref()
-                                .is_some_and(|tool| tool.selected_segments.is_empty())
-                    })
-                    .map_or(&[][..], |click| click.selected.as_slice());
                 match archive.start_canvas_path_handle_gesture_with_selection(
                     document,
                     &artwork,
-                    (&handle, selected),
+                    (&handle, drag_group.unwrap_or_default()),
                     viewport.logical_size(),
                     viewport.scale,
                     pointer,
                 ) {
                     Ok(gesture) => CanvasPathTarget::Handle {
                         gesture: Box::new(gesture),
-                        group_point: (!selected.is_empty()).then(|| handle.point()),
+                        group_point: drag_group.map(|_| handle.point()),
+                        prior_shift_selection: extend_points.map(|selection| selection.to_vec()),
                     },
                     Err(GddArchiveError::SourcePathToolUnavailable) => {
+                        if extend_points.is_some() {
+                            return self.begin_scene_path_selection(
+                                CanvasPathSelectionGesture::Pick(CanvasPathSelectionTarget::Point(
+                                    handle.point(),
+                                )),
+                                pane,
+                                start,
+                                window,
+                                cx,
+                            );
+                        }
                         CanvasPathTarget::DirectHandle(Arc::new(handle))
                     }
                     Err(error) => {
@@ -8234,6 +8256,7 @@ impl GraphiteDocumentItem {
                         Ok(Some(gesture)) => CanvasPathTarget::Handle {
                             gesture: Box::new(gesture),
                             group_point: None,
+                            prior_shift_selection: None,
                         },
                         Ok(None) => CanvasPathTarget::Anchor(Arc::new(anchor)),
                         Err(error) => {
@@ -8243,18 +8266,7 @@ impl GraphiteDocumentItem {
                             return true;
                         }
                     }
-                } else if let Some(points) = extend_anchors.or_else(|| {
-                    point_click
-                        .as_ref()
-                        .filter(|click| {
-                            click.selected.len() > 1
-                                && canvas
-                                    .path_tool
-                                    .as_ref()
-                                    .is_some_and(|tool| tool.selected_segments.is_empty())
-                        })
-                        .map(|click| click.selected.as_slice())
-                }) {
+                } else if let Some(points) = drag_group {
                     match archive.start_canvas_path_anchor_group_gesture(
                         document,
                         &artwork,
@@ -8266,8 +8278,8 @@ impl GraphiteDocumentItem {
                         Ok(gesture) => CanvasPathTarget::AnchorGroup {
                             point: anchor.point(),
                             gesture: Box::new(gesture),
-                            extend_selection: extend_anchors.is_some(),
-                            added_to_selection: extend_anchors.is_some_and(|selected| {
+                            extend_selection: extend_points.is_some(),
+                            added_to_selection: extend_points.is_some_and(|selected| {
                                 !selected.contains(
                                     &graphite_std::vector::misc::ManipulatorPointId::Anchor(
                                         anchor.point(),
@@ -8276,7 +8288,7 @@ impl GraphiteDocumentItem {
                             }),
                         },
                         Err(GddArchiveError::SourcePathToolUnavailable) => {
-                            if extend_anchors.is_some() {
+                            if extend_points.is_some() {
                                 let point = graphite_std::vector::misc::ManipulatorPointId::Anchor(
                                     anchor.point(),
                                 );
@@ -8324,6 +8336,15 @@ impl GraphiteDocumentItem {
                     .push(graphite_std::vector::misc::ManipulatorPointId::Anchor(
                         *point,
                     ));
+            }
+            CanvasPathTarget::Handle {
+                group_point: Some(point),
+                prior_shift_selection: Some(_),
+                ..
+            } => {
+                if !tool.selected.contains(point) {
+                    tool.selected.push(*point);
+                }
             }
             CanvasPathTarget::MoldSegment { .. }
             | CanvasPathTarget::AnchorGroup { .. }
@@ -8661,6 +8682,7 @@ impl GraphiteDocumentItem {
                 CanvasPathTarget::Handle {
                     mut gesture,
                     group_point,
+                    ..
                 } => {
                     let pointer = motion.pointer_at(drag.start);
                     gesture
@@ -42560,6 +42582,13 @@ pub(crate) mod tests {
         check_native_saved_path_handle_drag(cx, SavedPathDragCase::MixedFromHandle).await;
     }
 
+    #[gpui::test]
+    async fn at_gra_path_004_2_workspace_shift_drags_a_saved_path_handle_into_the_selection(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_saved_path_handle_drag(cx, SavedPathDragCase::ShiftExtend).await;
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum SavedPathDragCase {
         Handle,
@@ -42567,6 +42596,7 @@ pub(crate) mod tests {
         AngleLock,
         MixedFromAnchor,
         MixedFromHandle,
+        ShiftExtend,
     }
 
     async fn check_native_saved_path_handle_drag(cx: &mut TestAppContext, case: SavedPathDragCase) {
@@ -42575,7 +42605,8 @@ pub(crate) mod tests {
             case,
             SavedPathDragCase::MixedFromAnchor | SavedPathDragCase::MixedFromHandle
         );
-        let move_selection = mixed || case == SavedPathDragCase::Handles;
+        let extend_selection = case == SavedPathDragCase::ShiftExtend;
+        let move_selection = mixed || extend_selection || case == SavedPathDragCase::Handles;
         let full_fixture = check_angle_lock || move_selection;
         let SavedVectorFixture {
             original,
@@ -42669,6 +42700,8 @@ pub(crate) mod tests {
         let [(point, start), (other, other_start), ..] = original_handles.as_slice() else {
             panic!("expected two cubic handles");
         };
+        let added_handle =
+            extend_selection.then(|| *original_handles.get(2).expect("third independent handle"));
         let selected_anchor = mixed.then(|| {
             let vector = source_topology.as_ref().expect("original F-PATH Vector");
             let anchor = other.get_anchor(vector).expect("other handle's anchor");
@@ -42692,7 +42725,9 @@ pub(crate) mod tests {
                     control.get_anchor(source_topology.as_ref().expect("original F-PATH Vector"))
                         == Some(anchor)
                 } else {
-                    move_selection && control == *other
+                    move_selection
+                        && (control == *other
+                            || added_handle.is_some_and(|(added, _)| control == added))
                 }
         };
         let (history, revision) = item.read_with(window, |item, cx| {
@@ -42706,24 +42741,43 @@ pub(crate) mod tests {
             alt: true,
             ..Default::default()
         };
-        let offset = DVec2::new(19., -13.);
+        let shift = gpui::Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        let press_modifiers = if extend_selection {
+            shift
+        } else {
+            Default::default()
+        };
+        let offset = if extend_selection {
+            DVec2::new(24., 0.)
+        } else {
+            DVec2::new(19., -13.)
+        };
         let handle_start = in_window(*start);
         let (target, start) = if case == SavedPathDragCase::MixedFromAnchor {
             (secondary_point, in_window(secondary_position))
+        } else if let Some((point, position)) = added_handle {
+            (point, in_window(position))
         } else {
             (*point, handle_start)
         };
         let destination = start + gpui::point(px(offset.x as f32), px(offset.y as f32));
-        let assert_drag_selection = |window: &gpui::VisualTestContext| {
+        let assert_drag_selection = |window: &gpui::VisualTestContext, includes_added: bool| {
             item.read_with(window, |item, _| {
                 let tool = item
                     .scene_canvas
                     .as_ref()
                     .and_then(|canvas| canvas.path_tool.as_ref())
                     .expect("Path tool");
-                assert_eq!(tool.selected.len(), 2);
+                let expected_count = 2 + usize::from(includes_added && added_handle.is_some());
+                assert_eq!(tool.selected.len(), expected_count);
                 assert!(tool.selected.contains(point));
                 assert!(tool.selected.contains(&secondary_point));
+                if let Some((added, _)) = added_handle {
+                    assert_eq!(tool.selected.contains(&added), includes_added);
+                }
             });
         };
         let begin_drag = |window: &mut gpui::VisualTestContext, modifiers: gpui::Modifiers| {
@@ -42743,11 +42797,17 @@ pub(crate) mod tests {
                         ..Default::default()
                     },
                 );
-                assert_drag_selection(window);
+                assert_drag_selection(window, false);
+                if extend_selection {
+                    click_graph_point(window, start, gpui::MouseButton::Left, shift);
+                    assert_drag_selection(window, true);
+                    click_graph_point(window, start, gpui::MouseButton::Left, shift);
+                    assert_drag_selection(window, false);
+                }
             }
-            window.simulate_mouse_down(start, gpui::MouseButton::Left, Default::default());
+            window.simulate_mouse_down(start, gpui::MouseButton::Left, press_modifiers);
             paint(window);
-            window.simulate_mouse_move(destination, gpui::MouseButton::Left, Default::default());
+            window.simulate_mouse_move(destination, gpui::MouseButton::Left, press_modifiers);
             window.simulate_event(gpui::ModifiersChangedEvent {
                 modifiers,
                 capslock: Default::default(),
@@ -42755,7 +42815,7 @@ pub(crate) mod tests {
             window.run_until_parked();
             paint(window);
             if move_selection {
-                assert_drag_selection(window);
+                assert_drag_selection(window, true);
             }
             item.read_with(window, |item, cx| {
                 assert!(Arc::ptr_eq(&item.model.read(cx).revision, &revision));
@@ -42776,7 +42836,7 @@ pub(crate) mod tests {
                     .find(|handle| handle.point == *point)
                     .expect("moved handle");
                 let cursor = original_handles[0].1 + offset;
-                if modifiers.shift {
+                if modifiers.shift && !extend_selection {
                     let (_, document, _) = item.scene_path_context(cx).expect("document transform");
                     let to_document = document.metadata().document_to_viewport.inverse();
                     let raw = to_document.transform_vector2(cursor - dragged.anchor);
@@ -42827,14 +42887,7 @@ pub(crate) mod tests {
                 (draft.to_vec(), dragged.position)
             })
         };
-        begin_drag(
-            window,
-            if move_selection {
-                Default::default()
-            } else {
-                alt
-            },
-        );
+        begin_drag(window, if move_selection { press_modifiers } else { alt });
         window.simulate_keystrokes("escape");
         window.run_until_parked();
         paint(window);
@@ -42851,6 +42904,9 @@ pub(crate) mod tests {
                     .is_some_and(|tool| tool.drag.is_none())
             );
         });
+        if extend_selection {
+            assert_drag_selection(window, false);
+        }
         let (pixels, saved_handle, release, release_modifiers) = if check_angle_lock {
             let control = gpui::Modifiers {
                 control: true,
@@ -42920,8 +42976,8 @@ pub(crate) mod tests {
             );
             (pixels, second, release, control)
         } else if move_selection {
-            let (pixels, position) = begin_drag(window, Default::default());
-            (pixels, position, destination, Default::default())
+            let (pixels, position) = begin_drag(window, press_modifiers);
+            (pixels, position, destination, press_modifiers)
         } else {
             let shift_alt = gpui::Modifiers { shift: true, ..alt };
             let (pixels, snapped_position) = begin_drag(window, shift_alt);
@@ -42944,7 +43000,7 @@ pub(crate) mod tests {
         assert_eq!(edited.1[0].0, *point);
         assert!(edited.1[0].1.abs_diff_eq(saved_handle, 1e-3));
         if move_selection {
-            assert_drag_selection(window);
+            assert_drag_selection(window, false);
             assert_eq!(edited.1.len(), original_handles.len());
             for ((point, position), (after_point, actual)) in original_handles.iter().zip(&edited.1)
             {

@@ -12269,7 +12269,7 @@ impl InspectedGddV1 {
         let expected = if selected.is_empty() {
             HashSet::from([point])
         } else {
-            gesture.seed_group(point, selected, false)?
+            gesture.seed_group(point, selected, pointer.shift)?
         };
         gesture.dispatch(source_canvas_path_mouse_down(), pointer)?;
         if gesture.selection().collect::<HashSet<_>>() != expected {
