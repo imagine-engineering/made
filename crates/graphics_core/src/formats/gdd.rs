@@ -1829,11 +1829,14 @@ impl GddCanvasPathDragGesture {
     pub fn finish_segment_move(
         mut self,
         pointer: GddCanvasPathPointer,
-    ) -> Result<(Option<GddCanvasPathEdit>, BTreeSet<SegmentId>), GddArchiveError> {
+    ) -> Result<(Option<GddCanvasPathEdit>, GddCanvasPathSegmentSelection), GddArchiveError> {
         self.release(pointer)?;
         Ok((
             self.anchor_group_edit()?,
-            self.segment_selection().collect(),
+            GddCanvasPathSegmentSelection {
+                points: self.selection().collect(),
+                segments: self.segment_selection().collect(),
+            },
         ))
     }
 
@@ -1873,6 +1876,11 @@ impl GddCanvasPathDragGesture {
             }),
         )
     }
+}
+
+pub struct GddCanvasPathSegmentSelection {
+    pub points: HashSet<ManipulatorPointId>,
+    pub segments: BTreeSet<SegmentId>,
 }
 
 pub enum GddCanvasPathSegmentMode {
@@ -12268,7 +12276,11 @@ impl InspectedGddV1 {
         &self,
         document: &DocumentMessageHandler,
         artwork: &GddCanvasArtworkHit,
-        (segment, selected): (SegmentId, &[SegmentId]),
+        (segment, selected_segments, selected_points): (
+            SegmentId,
+            &[SegmentId],
+            &[ManipulatorPointId],
+        ),
         context: OverlayContext,
         pointer: GddCanvasPathPointer,
         (points_enabled, handle_overlay): (bool, PathOverlayMode),
@@ -12304,7 +12316,17 @@ impl InspectedGddV1 {
         }
         let state = gesture.shape.selected_shape_state.entry(layer).or_default();
         let mut selected_anchors = BTreeSet::new();
-        for &selected_segment in selected {
+        for &point in selected_points {
+            let anchor = point
+                .as_anchor()
+                .ok_or(GddArchiveError::UnsupportedCanvasPathTransform)?;
+            if vector.point_domain.position_from_id(anchor).is_none() {
+                return Err(GddArchiveError::StaleGraphNode);
+            }
+            state.select_point(point);
+            selected_anchors.insert(anchor);
+        }
+        for &selected_segment in selected_segments {
             let (start, end, _) = vector
                 .segment_points_from_id(selected_segment)
                 .ok_or(GddArchiveError::StaleGraphNode)?;
@@ -12315,9 +12337,9 @@ impl InspectedGddV1 {
                 selected_anchors.extend([start, end]);
             }
         }
-        let retain = pointer.shift || selected.contains(&segment);
+        let retain = pointer.shift || selected_segments.contains(&segment);
         let mut expected = if retain {
-            selected.iter().copied().collect::<BTreeSet<_>>()
+            selected_segments.iter().copied().collect::<BTreeSet<_>>()
         } else {
             selected_anchors.clear();
             BTreeSet::new()
@@ -12336,6 +12358,9 @@ impl InspectedGddV1 {
         {
             return Err(GddArchiveError::UnsupportedCanvasPathTransform);
         }
+        gesture
+            .anchor_group
+            .extend(selected_anchors.iter().copied());
         for &selected in &expected {
             let (start, end, _) = vector
                 .segment_points_from_id(selected)

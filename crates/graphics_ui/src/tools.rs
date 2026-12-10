@@ -312,6 +312,7 @@ pub(crate) enum CanvasPathTarget {
         gesture: Box<GddCanvasPathDragGesture>,
         segment: SegmentId,
         previous: Vec<SegmentId>,
+        previous_points: Vec<ManipulatorPointId>,
         moved: bool,
     },
     MoldSegment {
