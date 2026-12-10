@@ -296,6 +296,14 @@ struct FlameBar {
     width: f32,
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Default)]
+struct FlamegraphPaintWork {
+    rows: usize,
+    bars: usize,
+    quads: usize,
+}
+
 fn flamegraph_bar_at(bars: &[FlameBar], position: f32) -> Option<&FlameBar> {
     if !(0.0..1.0).contains(&position) {
         return None;
@@ -381,7 +389,7 @@ pub struct ProfileView {
     zoom_task: Task<()>,
     flame_rows: Arc<Vec<Vec<FlameBar>>>,
     #[cfg(test)]
-    painted_flame_bars: Arc<std::sync::atomic::AtomicUsize>,
+    flamegraph_paint_work: Rc<Cell<FlamegraphPaintWork>>,
     #[cfg(test)]
     import_application_time: Option<std::time::Duration>,
     #[cfg(test)]
@@ -575,7 +583,7 @@ impl ProfileView {
             zoom_task: Task::ready(()),
             flame_rows: Arc::new(Vec::new()),
             #[cfg(test)]
-            painted_flame_bars: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            flamegraph_paint_work: Rc::default(),
             #[cfg(test)]
             import_application_time: None,
             #[cfg(test)]
@@ -1877,7 +1885,7 @@ impl Render for ProfileView {
             let hovered = self.hovered_bar.map(|(_, index)| index);
             let label_width = (48.0 / f32::from(pane_width).max(1.0)).min(1.0);
             #[cfg(test)]
-            let painted_bars = self.painted_flame_bars.clone();
+            let paint_work = self.flamegraph_paint_work.clone();
             let row_count = rows.len();
             let render_rows = move |range: std::ops::Range<usize>, _: &mut Window, cx: &mut App| {
                 let colors = cx.theme().colors();
@@ -1910,7 +1918,7 @@ impl Render for ProfileView {
                         let hover_view = view.clone();
                         let leave_view = view.clone();
                         #[cfg(test)]
-                        let painted_bars = painted_bars.clone();
+                        let paint_work = paint_work.clone();
                         div()
                             .relative()
                             .h_7()
@@ -1925,6 +1933,15 @@ impl Render for ProfileView {
                                     move |bounds, _, window, _| {
                                         let Some(bars) = paint_rows.get(depth) else {
                                             return;
+                                        };
+                                        #[cfg(test)]
+                                        let (mut painted_bars, mut painted_quads) = (0, 0);
+                                        let mut paint_quad = |bounds, background| {
+                                            window.paint_quad(gpui::fill(bounds, background));
+                                            #[cfg(test)]
+                                            {
+                                                painted_quads += 1;
+                                            }
                                         };
                                         let mut pending: Option<gpui::Bounds<gpui::Pixels>> = None;
                                         for (position, bar) in
@@ -1957,7 +1974,7 @@ impl Render for ProfileView {
                                                 run.size.width = bar_bounds.right() - run.left();
                                             } else {
                                                 if let Some(run) = pending.take() {
-                                                    window.paint_quad(gpui::fill(run, palette[0]));
+                                                    paint_quad(run, palette[0]);
                                                 }
                                                 if batch {
                                                     pending = Some(bar_bounds);
@@ -1976,16 +1993,24 @@ impl Render for ProfileView {
                                                     } else {
                                                         background
                                                     };
-                                                    window.paint_quad(gpui::fill(
-                                                        bar_bounds, background,
-                                                    ));
+                                                    paint_quad(bar_bounds, background);
                                                 }
                                             }
                                             #[cfg(test)]
-                                            painted_bars.fetch_add(1, Ordering::Relaxed);
+                                            {
+                                                painted_bars += 1;
+                                            }
                                         }
                                         if let Some(run) = pending {
-                                            window.paint_quad(gpui::fill(run, palette[0]));
+                                            paint_quad(run, palette[0]);
+                                        }
+                                        #[cfg(test)]
+                                        {
+                                            let mut work = paint_work.get();
+                                            work.rows += 1;
+                                            work.bars += painted_bars;
+                                            work.quads += painted_quads;
+                                            paint_work.set(work);
                                         }
                                     },
                                 )
@@ -3017,6 +3042,7 @@ mod tests {
             workspace::MultiWorkspace::test_new(project.clone(), window, cx)
         });
         let workspace = container.read_with(cx, |container, _| container.workspace().clone());
+        let viewport = gpui::size(px(1600.0), px(720.0));
         for flat in [false, true] {
             let mut profile = large_profile();
             if flat {
@@ -3031,6 +3057,8 @@ mod tests {
             let rows =
                 profile_flamegraph(&profile, None, || false).expect("maximum supported flamegraph");
             assert_eq!(rows.len(), if flat { 1 } else { 256 });
+            let node_count = profile.nodes.len();
+            let root_count = profile.roots.len();
             let view = cx.new(|cx| ProfileView::new(project.clone(), workspace.downgrade(), cx));
             view.update(cx, |view, _| {
                 view.result = Some(Arc::new(profile));
@@ -3040,11 +3068,13 @@ mod tests {
             workspace.update_in(cx, |workspace, window, cx| {
                 workspace.add_item_to_active_pane(Box::new(view.clone()), None, true, window, cx);
             });
-            cx.simulate_resize(gpui::size(px(1600.0), px(720.0)));
+            cx.simulate_resize(viewport);
             cx.run_until_parked();
             view.read_with(cx, |view, _| {
-                view.painted_flame_bars.store(0, Ordering::Relaxed);
+                view.flamegraph_paint_work
+                    .set(FlamegraphPaintWork::default());
             });
+            // A shared runner can preempt the draw, so use elapsed time only for diagnostics.
             let started = std::time::Instant::now();
             cx.update(|window, cx| {
                 window.refresh();
@@ -3054,30 +3084,35 @@ mod tests {
             let root = cx
                 .debug_bounds("native-flamegraph-row-0")
                 .expect("first row painted");
-            assert!(root.size.width > px(1000.0) && root.size.width <= px(1600.0));
+            assert!(root.size.width > px(1000.0) && root.size.width <= viewport.width);
+            assert!(root.size.height > px(0.0));
             assert!(
                 cx.debug_bounds("native-flamegraph-row-255").is_none(),
                 "deep offscreen row must remain virtualized"
             );
-            let painted = view.read_with(cx, |view, _| {
-                view.painted_flame_bars.load(Ordering::Relaxed)
-            });
-            if flat {
-                assert_eq!(painted, 100_000, "subpixel frames must not disappear");
-            } else {
-                assert!(
-                    painted > 0 && painted < 100_000,
-                    "only visible depths paint"
-                );
-            }
+            let work = view.read_with(cx, |view, _| view.flamegraph_paint_work.get());
             eprintln!(
-                "native-profile-flamegraph nodes=100000 flat={flat} painted={painted} foreground_us={}",
-                elapsed.as_micros()
+                "native-profile-flamegraph nodes={node_count} flat={flat} painted={} foreground_us={} rows={} quads={}",
+                work.bars,
+                elapsed.as_micros(),
+                work.rows,
+                work.quads
             );
-            assert!(
-                elapsed <= std::time::Duration::from_millis(250),
-                "100,000-node flamegraph paint took {elapsed:?}"
-            );
+            if flat {
+                assert_eq!(work.rows, 1);
+                assert_eq!(work.bars, node_count, "subpixel frames must not disappear");
+                assert_eq!(work.quads, 1, "contiguous subpixel frames must batch");
+            } else {
+                let row_budget =
+                    (f32::from(viewport.height) / f32::from(root.size.height)).ceil() as usize;
+                assert!(
+                    (1..=row_budget).contains(&work.rows),
+                    "painted {} rows in a viewport that can fit at most {row_budget}",
+                    work.rows
+                );
+                assert!((1..=work.rows * root_count).contains(&work.bars));
+                assert!((1..=work.bars).contains(&work.quads));
+            }
         }
         cx.deactivate_window();
         container.update_in(cx, |_, window, _| window.remove_window());
