@@ -8192,6 +8192,39 @@ impl GraphiteDocumentItem {
                             return true;
                         }
                     }
+                } else if let Some(click) = point_click.as_ref().filter(|click| {
+                    click.selected.len() > 1
+                        && click
+                            .selected
+                            .iter()
+                            .all(|point| point.as_anchor().is_some())
+                        && canvas
+                            .path_tool
+                            .as_ref()
+                            .is_some_and(|tool| tool.selected_segments.is_empty())
+                }) {
+                    match archive.start_canvas_path_anchor_group_gesture(
+                        document,
+                        &artwork,
+                        (&anchor, &click.selected),
+                        viewport.logical_size(),
+                        viewport.scale,
+                        pointer,
+                    ) {
+                        Ok(gesture) => CanvasPathTarget::AnchorGroup {
+                            point: anchor.point(),
+                            gesture: Box::new(gesture),
+                        },
+                        Err(GddArchiveError::SourcePathToolUnavailable) => {
+                            CanvasPathTarget::Anchor(Arc::new(anchor))
+                        }
+                        Err(error) => {
+                            self.copy_feedback = Some((error.to_string().into(), Color::Error));
+                            cx.stop_propagation();
+                            cx.notify();
+                            return true;
+                        }
+                    }
                 } else {
                     CanvasPathTarget::Anchor(Arc::new(anchor))
                 }
@@ -8207,7 +8240,10 @@ impl GraphiteDocumentItem {
         tool.position_form = None;
         tool.pending_region = None;
         tool.last_path_point_click = None;
-        if !matches!(target, CanvasPathTarget::MoldSegment { .. }) {
+        if !matches!(
+            target,
+            CanvasPathTarget::MoldSegment { .. } | CanvasPathTarget::AnchorGroup { .. }
+        ) {
             tool.selected = target.point().into_iter().collect();
             tool.selected_segments.clear();
         }
@@ -8495,6 +8531,18 @@ impl GraphiteDocumentItem {
                 CanvasPathTarget::Anchor(anchor) => {
                     Ok((delta != DVec2::ZERO).then_some(CanvasPathEdit::Anchor(anchor, delta)))
                 }
+                CanvasPathTarget::AnchorGroup { gesture, .. } => gesture
+                    .finish_anchor_group(motion.pointer_at(drag.start))
+                    .map(|(edit, selected)| {
+                        if let Some(tool) = &mut canvas.path_tool {
+                            tool.selected.retain(|point| {
+                                point
+                                    .as_anchor()
+                                    .is_some_and(|point| selected.contains(&point))
+                            });
+                        }
+                        edit.map(|edit| CanvasPathEdit::Path(Box::new(edit)))
+                    }),
                 CanvasPathTarget::DirectHandle(handle) => {
                     self.prepare_direct_path_handle_edit(&handle, motion, cx)
                 }
@@ -8699,7 +8747,8 @@ impl GraphiteDocumentItem {
                         *moved |= motion.offset.length() > graphite_editor::consts::DRAG_THRESHOLD;
                         gesture.move_pointer(motion.pointer_at(drag.start))
                     }
-                    CanvasPathTarget::Handle { gesture, .. } => {
+                    CanvasPathTarget::Handle { gesture, .. }
+                    | CanvasPathTarget::AnchorGroup { gesture, .. } => {
                         gesture.move_pointer(motion.pointer_at(drag.start))
                     }
                     CanvasPathTarget::Transform(gesture) => {
@@ -10123,6 +10172,9 @@ impl GraphiteDocumentItem {
         let edit = match &drag.target {
             CanvasPathTarget::Anchor(anchor) => Ok((motion.offset != DVec2::ZERO)
                 .then(|| CanvasPathEdit::Anchor(anchor.clone(), motion.offset))),
+            CanvasPathTarget::AnchorGroup { gesture, .. } => gesture
+                .anchor_group_edit()
+                .map(|edit| edit.map(|edit| CanvasPathEdit::Path(Box::new(edit)))),
             CanvasPathTarget::DirectHandle(handle) => {
                 self.prepare_direct_path_handle_edit(handle, motion, cx)
             }
@@ -41971,6 +42023,17 @@ pub(crate) mod tests {
     async fn at_gra_path_004_2_workspace_drags_and_reopens_a_saved_path_anchor(
         cx: &mut TestAppContext,
     ) {
+        check_native_saved_path_anchor_drag(cx, false).await;
+    }
+
+    #[gpui::test]
+    async fn at_gra_path_004_2_workspace_drags_and_reopens_selected_saved_path_anchors(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_saved_path_anchor_drag(cx, true).await;
+    }
+
+    async fn check_native_saved_path_anchor_drag(cx: &mut TestAppContext, move_selection: bool) {
         let SavedVectorFixture {
             original,
             origin,
@@ -42022,16 +42085,17 @@ pub(crate) mod tests {
         );
         click(window, tool);
 
-        let (point, start, revision, contents, node, path_delta) =
+        let (point, start, other_anchor, revision, contents, node, path_delta) =
             item.read_with(window, |item, cx| {
                 let (archive, document, artwork) =
                     item.scene_path_context(cx).expect("editable Path");
-                let (point, start) = archive
+                let mut anchors = archive
                     .canvas_path_anchor_positions(document, &artwork)
                     .expect("visible Path anchors")
-                    .into_iter()
-                    .next()
-                    .expect("cubic anchor");
+                    .into_iter();
+                let (point, start) = anchors.next().expect("first cubic anchor");
+                let other_anchor =
+                    move_selection.then(|| anchors.next().expect("second cubic anchor"));
                 let pick = archive
                     .pick_canvas_path_anchor(document, &artwork, start)
                     .expect("source anchor");
@@ -42043,6 +42107,7 @@ pub(crate) mod tests {
                 (
                     point,
                     start,
+                    other_anchor,
                     model.revision.clone(),
                     model.gdd_contents().expect("source GDD").clone(),
                     pick,
@@ -42066,6 +42131,19 @@ pub(crate) mod tests {
         let start = pane.origin + gpui::point(px(start.x as f32), px(start.y as f32));
         let destination = start + gpui::point(px(20.), px(14.));
         let begin = |window: &mut gpui::VisualTestContext| {
+            if let Some((other, position)) = other_anchor {
+                click_graph_point(window, start, gpui::MouseButton::Left, Default::default());
+                click_graph_point(
+                    window,
+                    pane.origin + gpui::point(px(position.x as f32), px(position.y as f32)),
+                    gpui::MouseButton::Left,
+                    gpui::Modifiers {
+                        shift: true,
+                        ..Default::default()
+                    },
+                );
+                assert_selected_path_anchor_group(&item, window, [point, other]);
+            }
             window.simulate_mouse_down(start, gpui::MouseButton::Left, Default::default());
             paint(window);
             window.simulate_mouse_move(
@@ -42076,6 +42154,9 @@ pub(crate) mod tests {
             window.simulate_mouse_move(destination, gpui::MouseButton::Left, Default::default());
             window.run_until_parked();
             paint(window);
+            if let Some((other, _)) = other_anchor {
+                assert_selected_path_anchor_group(&item, window, [point, other]);
+            }
             item.read_with(window, |item, cx| {
                 let drag = item
                     .scene_canvas
@@ -42186,6 +42267,9 @@ pub(crate) mod tests {
         };
         let after = working_archive(window);
         assert_eq!(after.history_len(), contents.history_len() + 1);
+        if let Some((other, _)) = other_anchor {
+            assert_selected_path_anchor_group(&item, window, [point, other]);
+        }
         let anchors = async |archive: &InspectedGddV1| {
             let edited_node = archive
                 .graph_nodes()
@@ -42204,7 +42288,9 @@ pub(crate) mod tests {
             original_anchors.iter().zip(&edited)
         {
             assert_eq!(before_id, after_id);
-            let expected = if *before_id == point {
+            let expected = if *before_id == point
+                || other_anchor.is_some_and(|(other, _)| *before_id == other)
+            {
                 *before + path_delta
             } else {
                 *before
@@ -42249,6 +42335,26 @@ pub(crate) mod tests {
                 .expect("untouched source ZIP"),
             original.as_ref()
         );
+    }
+
+    fn assert_selected_path_anchor_group(
+        item: &Entity<GraphiteDocumentItem>,
+        window: &gpui::VisualTestContext,
+        expected: [graphite_std::vector::PointId; 2],
+    ) {
+        item.read_with(window, |item, _| {
+            let tool = item
+                .scene_canvas
+                .as_ref()
+                .and_then(|canvas| canvas.path_tool.as_ref())
+                .expect("Path tool");
+            assert_eq!(tool.selected.len(), expected.len());
+            for point in expected {
+                assert!(tool.selected.contains(
+                    &graphite_std::vector::misc::ManipulatorPointId::Anchor(point)
+                ));
+            }
+        });
     }
 
     #[gpui::test]

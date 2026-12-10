@@ -288,6 +288,10 @@ impl CanvasPathSelectionPress {
 
 pub(crate) enum CanvasPathTarget {
     Anchor(Arc<GddCanvasPathAnchor>),
+    AnchorGroup {
+        point: graphite_std::vector::PointId,
+        gesture: Box<GddCanvasPathDragGesture>,
+    },
     DirectHandle(Arc<GddCanvasPathHandle>),
     Transform(Box<GddCanvasPathTransformGesture>),
     Drawing(Box<GddCanvasDrawingGesture>),
@@ -308,6 +312,7 @@ impl CanvasPathTarget {
     pub fn point(&self) -> Option<ManipulatorPointId> {
         match self {
             Self::Anchor(anchor) => Some(ManipulatorPointId::Anchor(anchor.point())),
+            Self::AnchorGroup { point, .. } => Some(ManipulatorPointId::Anchor(*point)),
             Self::DirectHandle(handle) => Some(handle.point()),
             Self::Handle { gesture } => gesture.selected_handle(),
             Self::MoldSegment { .. }
@@ -333,7 +338,7 @@ impl CanvasPathTarget {
         CanvasPathMotion {
             offset,
             modifiers: match self {
-                Self::Anchor(_) => gpui::Modifiers::default(),
+                Self::Anchor(_) | Self::AnchorGroup { .. } => gpui::Modifiers::default(),
                 Self::DirectHandle(_)
                 | Self::Handle { .. }
                 | Self::MoldSegment { .. }

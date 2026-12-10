@@ -1622,6 +1622,7 @@ pub struct GddCanvasPathDragGesture {
     couple_anchor: bool,
     toggle_collinearity: bool,
     moved_anchors: BTreeSet<PointId>,
+    anchor_group: BTreeSet<PointId>,
 }
 
 impl GddCanvasPathDragGesture {
@@ -1707,17 +1708,23 @@ impl GddCanvasPathDragGesture {
                                 relative_position,
                                 ..
                             }),
-                    } if layer == self.layer && relative_position.is_finite() => Ok(modification),
+                    } if layer == self.layer
+                        && self.anchor_group.is_empty()
+                        && relative_position.is_finite() =>
+                    {
+                        Ok(modification)
+                    }
                     GraphOperationMessage::Vector {
                         layer,
                         modification_type:
                             modification @ VectorModificationType::ApplyPointDelta { point, delta },
                     } if layer == self.layer
-                        && self.couple_anchor
                         && delta.is_finite()
-                        && self
-                            .selection()
-                            .any(|selected| selected.as_anchor() == Some(point)) =>
+                        && (self.anchor_group.contains(&point)
+                            || (self.couple_anchor
+                                && self
+                                    .selection()
+                                    .any(|selected| selected.as_anchor() == Some(point)))) =>
                     {
                         Ok(modification)
                     }
@@ -1725,7 +1732,7 @@ impl GddCanvasPathDragGesture {
                         layer,
                         modification_type:
                             modification @ VectorModificationType::SetG1Continuous { .. },
-                    } if layer == self.layer => Ok(modification),
+                    } if layer == self.layer && self.anchor_group.is_empty() => Ok(modification),
                     _ => Err(GddArchiveError::UnsupportedCanvasPathHandle),
                 })
                 .collect::<Result<Vec<_>, _>>()?;
@@ -1752,6 +1759,37 @@ impl GddCanvasPathDragGesture {
         mut self,
         pointer: GddCanvasPathPointer,
     ) -> Result<Option<GddCanvasPathHandleEdit>, GddArchiveError> {
+        self.release(pointer)?;
+        self.edit()
+    }
+
+    pub fn finish_anchor_group(
+        mut self,
+        pointer: GddCanvasPathPointer,
+    ) -> Result<(Option<GddCanvasPathEdit>, BTreeSet<PointId>), GddArchiveError> {
+        self.release(pointer)?;
+        let selected = self
+            .selection()
+            .map(|point| point.as_anchor())
+            .collect::<Option<BTreeSet<_>>>()
+            .ok_or(GddArchiveError::InvalidPathAnchorGeometry)?;
+        Ok((self.anchor_group_edit()?, selected))
+    }
+
+    pub fn anchor_group_edit(&self) -> Result<Option<GddCanvasPathEdit>, GddArchiveError> {
+        let input = path_handle_gesture_input(&self.document.network_interface, self.path)?;
+        Ok((input != &self.original_input).then(|| GddCanvasPathEdit {
+            snapshot: self.snapshot.clone(),
+            storage_id: self.storage_id,
+            source_vector: self.source_vector.clone(),
+            change: CanvasPathChange::Transform {
+                anchors: self.anchor_group.clone(),
+            },
+            changes: CanvasPathChanges::Input(Box::new(input.clone())),
+        }))
+    }
+
+    fn release(&mut self, pointer: GddCanvasPathPointer) -> Result<(), GddArchiveError> {
         self.move_pointer(pointer)?;
         self.dispatch(
             PathToolMessage::DragStop {
@@ -1759,8 +1797,7 @@ impl GddCanvasPathDragGesture {
                 shrink_selection: Key::Alt,
             },
             pointer,
-        )?;
-        self.edit()
+        )
     }
 
     pub fn edit(&self) -> Result<Option<GddCanvasPathHandleEdit>, GddArchiveError> {
@@ -11967,6 +12004,60 @@ impl InspectedGddV1 {
         })
     }
 
+    pub fn start_canvas_path_anchor_group_gesture(
+        &self,
+        document: &DocumentMessageHandler,
+        artwork: &GddCanvasArtworkHit,
+        (anchor, points): (&GddCanvasPathAnchor, &[ManipulatorPointId]),
+        size: DVec2,
+        scale: f64,
+        pointer: GddCanvasPathPointer,
+    ) -> Result<GddCanvasPathDragGesture, GddArchiveError> {
+        if !Arc::ptr_eq(&anchor.snapshot, &self.snapshot) {
+            return Err(GddArchiveError::StaleGraphNode);
+        }
+        let group = points
+            .iter()
+            .map(|point| point.as_anchor())
+            .collect::<Option<BTreeSet<_>>>()
+            .filter(|group| {
+                group.len() > 1 && group.len() == points.len() && group.contains(&anchor.point)
+            })
+            .ok_or(GddArchiveError::InvalidPathAnchorGeometry)?;
+        let mut gesture = self.prepare_canvas_path_drag(
+            document,
+            artwork,
+            anchor.storage_id,
+            size,
+            scale,
+            pointer,
+        )?;
+        let current = document
+            .network_interface
+            .compute_modified_vector(gesture.layer)
+            .ok_or(GddArchiveError::InvalidPathAnchorGeometry)?;
+        for &point in points {
+            if point.get_position(&current).is_none() {
+                return Err(GddArchiveError::InvalidPathAnchorGeometry);
+            }
+            gesture
+                .shape
+                .select_point_by_layer_and_id(point, gesture.layer);
+        }
+        gesture.anchor_group = group;
+        gesture.dispatch(source_canvas_path_mouse_down(), pointer)?;
+        if gesture
+            .selection()
+            .map(|point| point.as_anchor())
+            .collect::<Option<BTreeSet<_>>>()
+            .as_ref()
+            != Some(&gesture.anchor_group)
+        {
+            return Err(GddArchiveError::InvalidPathAnchorGeometry);
+        }
+        Ok(gesture)
+    }
+
     pub fn start_canvas_path_handle_gesture(
         &self,
         document: &DocumentMessageHandler,
@@ -12207,6 +12298,7 @@ impl InspectedGddV1 {
             couple_anchor: false,
             toggle_collinearity: false,
             moved_anchors: BTreeSet::new(),
+            anchor_group: BTreeSet::new(),
         })
     }
 
