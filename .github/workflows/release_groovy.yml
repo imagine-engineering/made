@@ -52,7 +52,6 @@ jobs:
         QUALIFICATION_VERSION: ${{ inputs.qualification_version }}
         PUBLISH_RELEASE_TYPE: ${{ inputs.release_type || 'invalid' }}
         INCLUDE_UNSIGNED_DOWNLOADS: ${{ inputs.include_unsigned_downloads }}
-        RELEASE_GATES: ${{ toJSON(vars) }}
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     - name: release::generate_release_bundle_plans
       if: steps.resolve-release.outputs.already_published != 'true'
@@ -109,7 +108,6 @@ jobs:
       run: python3 script/product_release.py create-groovy-tag
       env:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        RELEASE_GATES: ${{ toJSON(vars) }}
         EXPECTED_COMMIT: ${{ needs.prepare_release.outputs.commit_sha }}
         EXPECTED_PRODUCT: ${{ needs.prepare_release.outputs.product_id }}
         EXPECTED_TAG: ${{ needs.prepare_release.outputs.tag }}
@@ -871,7 +869,6 @@ jobs:
       run: python3 script/product_release.py draft
       env:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        RELEASE_GATES: ${{ toJSON(vars) }}
         EXPECTED_COMMIT: ${{ needs.prepare_release.outputs.commit_sha }}
         EXPECTED_PRODUCT: ${{ needs.prepare_release.outputs.product_id }}
         EXPECTED_TAG: ${{ needs.prepare_release.outputs.tag }}

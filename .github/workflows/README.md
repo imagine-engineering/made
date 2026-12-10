@@ -1,6 +1,6 @@
 # Validation scope
 
-The required `run_tests` workflow validates the enabled Copper (`rust`) product rather than every test target in the repository. Its `copper_tests` job is generated from the product manifest features and an explicit package list in `tooling/xtask/src/tasks/workflows/run_tests.rs`.
+The required `run_tests` workflow runs Copper's product test suite and builds the application and server targets for Copper (`rust`) and Groovy (`jvm`) in `product_smoke`. The workflow generator uses catalog features and an explicit Copper test package list.
 
 ### Graphics product boundary
 

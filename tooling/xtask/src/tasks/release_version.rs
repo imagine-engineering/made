@@ -275,7 +275,7 @@ mod tests {
             resolve_tag_for_scope(&manifest, "copper-v0.1.0", PreparationScope::MacosOnly).is_err()
         );
         assert!(
-            resolve_tag_for_scope(&manifest, "groovy-v0.1.0", PreparationScope::MacosOnly).is_err()
+            resolve_tag_for_scope(&manifest, "game-v0.1.0", PreparationScope::MacosOnly).is_err()
         );
         assert!(resolve_tag(&manifest, "rust-v0.1.0").is_err());
         Ok(())
@@ -353,7 +353,7 @@ mod tests {
             "copper-v1.2.3-01",
             "copper-v1.2.3\n",
             "copper-v65536.0.0",
-            "groovy-v1.0.0-rc.1",
+            "groovy-v1.0.0-01",
             "jvm-v1.0.0-rc.1",
             "game-v1.0.0",
         ] {
@@ -365,26 +365,15 @@ mod tests {
     }
 
     #[test]
-    fn catalog_keeps_products_independent_even_if_future_groovy_is_qualified() -> Result<()> {
-        let mut manifest = ProductManifest::load()?;
-        let rust_targets = manifest.product("rust")?.targets.clone();
-        let groovy = manifest
-            .products
-            .iter_mut()
-            .find(|product| product.id == "jvm")
-            .context("Groovy")?;
-        groovy.status = ProductStatus::Enabled;
-        groovy.targets = rust_targets;
+    fn catalog_keeps_copper_and_groovy_releases_independent() -> Result<()> {
+        let manifest = ProductManifest::load()?;
         let decision = resolve_tag(&manifest, "groovy-v3.2.1-rc.1")?;
         assert_eq!(decision.product_id, "jvm");
         assert_eq!(decision.update_namespace, "jvm");
-        assert!(
-            decision.matrix["include"]
-                .as_array()
-                .context("matrix")?
-                .iter()
-                .all(|row| row["product"] == "jvm")
-        );
+        assert!(decision.release_gate_variable.is_none());
+        let rows = decision.matrix["include"].as_array().context("matrix")?;
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|row| row["product"] == "jvm"));
         let macos_only =
             resolve_tag_for_scope(&manifest, "groovy-v3.2.1-rc.1", PreparationScope::MacosOnly)?;
         let rows = macos_only.matrix["include"].as_array().context("matrix")?;

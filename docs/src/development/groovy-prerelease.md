@@ -1,9 +1,8 @@
 # Groovy prerelease preparation
 
 The proposed first version is `0.1.0-rc.1` with tag `groovy-v0.1.0-rc.1`.
-Groovy remains planned in the shared catalog. The prerelease requires approval
-to enable its three targets and its separate `GROOVY_RELEASE_ENABLED` gate.
-The release controller also requires successful exact-commit main-push CI.
+Groovy is enabled for Apple Silicon macOS, Windows x86_64, and Linux x86_64.
+The release controller requires successful exact-commit main-push CI.
 The **Release Groovy** workflow accepts a base tag such as `groovy-v0.1.0` and
 resolves it to `groovy-v0.1.0-rc.1`. Enter the full tag for a later candidate,
 such as `groovy-v0.1.0-rc.2`. Choose **prerelease** and run from `main` after

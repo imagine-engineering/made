@@ -18,7 +18,6 @@ MIXED_PREVIEW_SCOPE = "macos-with-unsigned-downloads"
 MIXED_PREVIEW_TARGETS = {("macos", APPLE_SILICON_TARGET), ("linux", "x86_64-unknown-linux-gnu"),
                          ("windows", "x86_64-pc-windows-msvc")}
 PACKAGE_EXTENSIONS = {"macos": ".dmg", "linux": ".tar.gz", "windows": ".exe"}
-GROOVY_RELEASE_GATE = "GROOVY_RELEASE_ENABLED"
 UNSIGNED_DOWNLOAD_NOTE = (
     "**Windows and Linux: unsigned, manual install.** These packages passed platform smoke checks "
     "and have SHA-256 checksums. Download them here for manual installation. Automatic updates "
@@ -170,13 +169,13 @@ def check_release_ci(name, decision):
         check_mixed_preview(decision)
     if decision["preparation_scope"] == "macos-only":
         check_macos_only(decision)
-    if decision["product_id"] != "rust":
+    if decision["product_id"] == "jvm" and decision["preparation_scope"] == "full":
+        raise ValueError("Groovy releases require the macOS-only or mixed prerelease package scope")
+    if decision["product_id"] not in ("rust", "jvm"):
         variable = decision.get("release_gate_variable")
         gates = json.loads(os.environ.get("RELEASE_GATES", "{}"))
         if not variable or gates.get(variable) != "true":
             raise ValueError(f"{variable or 'product release gate'} must be configured after release qualification")
-        if decision["product_id"] == "jvm":
-            check_groovy_scope(decision)
     # GitHub's compare endpoint also proves both commits exist in this repository.
     main = api(f"repos/{name}/commits/main")["sha"]
     comparison = api(f"repos/{name}/compare/{decision['commit_sha']}...{main}")
@@ -278,12 +277,6 @@ def check_mixed_preview_targets(rows):
         raise ValueError("unsigned downloads require the Apple Silicon macOS, Windows x86_64, and Linux x86_64 catalog targets")
 
 
-def check_groovy_scope(decision):
-    if (decision["preparation_scope"] not in ("macos-only", MIXED_PREVIEW_SCOPE)
-            or decision.get("release_gate_variable") != GROOVY_RELEASE_GATE):
-        raise ValueError("Groovy requires its independent gate and an approved package scope")
-
-
 def package_signing(decision, platform):
     if decision["preparation_scope"] == MIXED_PREVIEW_SCOPE and platform != "macos":
         return "off"
@@ -374,7 +367,6 @@ def plan_product_release(product_id, product_name, tag, release_type, include_un
                     tag_object_sha=reference["object"]["sha"] if reference else None,
                     create_tag=reference is None)
     if product_id == "jvm":
-        # Check the independent gate even on the already-published recovery path.
         decision["ci"] = check_release_ci(name, decision)
     release = existing_release(name, tag)
     if reference and report_published(name, decision, release):
@@ -687,8 +679,6 @@ def checked_decision():
         if product_id not in ("rust", "jvm") or decision["product_id"] != product_id:
             raise ValueError("downloaded decision differs from the requested release product")
         check_release_type(decision, release_type)
-        if product_id == "jvm":
-            check_groovy_scope(decision)
         if include_unsigned_downloads:
             check_mixed_preview(decision)
         else:
@@ -840,7 +830,6 @@ def qualify_product(product_id, version, commit, release_type):
     else:
         check_macos_only(result)
     if product_id == "jvm":
-        check_groovy_scope(result)
         for row in result["matrix"]["include"]:
             if row["platform"] == "macos":
                 continue

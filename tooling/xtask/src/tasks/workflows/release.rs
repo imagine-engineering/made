@@ -210,7 +210,6 @@ fn prepare_release(groovy: bool) -> (NamedJob, PreparedRelease) {
     .add_env(("QUALIFICATION_VERSION", "${{ inputs.qualification_version }}"))
     .add_env(("PUBLISH_RELEASE_TYPE", "${{ inputs.release_type || 'invalid' }}"))
     .add_env(("INCLUDE_UNSIGNED_DOWNLOADS", "${{ inputs.include_unsigned_downloads }}"))
-    .add_env(("RELEASE_GATES", "${{ toJSON(vars) }}"))
     .add_env(("GH_TOKEN", vars::GITHUB_TOKEN));
     let qualification_only = StepOutput::new_unchecked(&resolve, "qualification_only");
     let commit_sha = StepOutput::new_unchecked(&resolve, "commit_sha");
@@ -304,7 +303,6 @@ fn prepare_release(groovy: bool) -> (NamedJob, PreparedRelease) {
 fn verified_release_step(command: &str, prepared: &PreparedRelease, groovy: bool) -> Step<Run> {
     let step = named::bash(command)
         .add_env(("GH_TOKEN", vars::GITHUB_TOKEN))
-        .add_env(("RELEASE_GATES", "${{ toJSON(vars) }}"))
         .add_env(("EXPECTED_COMMIT", prepared.commit_sha.to_string()))
         .add_env(("EXPECTED_PRODUCT", prepared.product.to_string()))
         .add_env(("EXPECTED_TAG", prepared.tag.to_string()))

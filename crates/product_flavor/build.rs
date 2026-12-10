@@ -44,7 +44,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         {
             println!("cargo:rustc-cfg=product_flavor_jvm");
         }
-        "jvm" | "game" => {
+        "jvm" => {
+            return Err(
+                "Groovy builds require the development or release package configuration".into(),
+            );
+        }
+        "game" => {
             return Err(format!("product `{product_id}` is planned and cannot be built").into());
         }
         _ => return Err(format!("unknown product `{product_id}`").into()),

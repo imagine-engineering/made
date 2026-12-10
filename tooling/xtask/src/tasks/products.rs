@@ -240,11 +240,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn planned_groovy_metadata_can_render_without_enabling_the_flavor() -> Result<()> {
+    fn groovy_metadata_renders_release_identity_and_defaults() -> Result<()> {
         let manifest = ProductManifest::load()?;
         let groovy = manifest.product("jvm")?;
         let generated = render(groovy)?;
         assert!(generated.contains("pub const DISPLAY_NAME: &str = \"Groovy\""));
+        assert!(generated.contains("pub const INITIAL_VERSION: Option<&str> = Some(\"0.1.0\")"));
         assert!(generated.contains("pub const AGENT_PROFILE: &str = \"jvm-engineer\""));
         assert!(generated.contains("assets/product_flavors/jvm/agent-instructions.md"));
         assert!(
@@ -255,7 +256,7 @@ mod tests {
     }
 
     #[test]
-    fn generated_catalog_selects_copper_or_planned_groovy_at_compile_time() -> Result<()> {
+    fn generated_catalog_selects_copper_or_groovy_at_compile_time() -> Result<()> {
         let manifest = ProductManifest::load()?;
         let generated = render_catalog(&manifest)?;
         assert!(generated.contains("#[cfg(product_flavor_rust)]"));

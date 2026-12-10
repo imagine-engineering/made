@@ -6,12 +6,9 @@ Zed codebase. Product identity and packaging data live in
 
 ## Phase 1 {#phase-1}
 
-Phase 1 enables only the stable product ID `rust`. Its current display name is
-provisional and can change in the catalog without changing the product ID,
-bundle identifier, URL scheme, data directory, or updater namespace. The `jvm`
-and `game` entries reserve future identities and cannot be bundled or released.
-Groovy has a guarded local debug build for validation while `jvm` remains
-planned.
+Copper (`rust`) and Groovy (`jvm`) are enabled in the catalog. Their display
+names are independent of their product IDs, bundle identifiers, URL schemes,
+data directories, and updater namespaces. Forge (`game`) remains planned.
 
 The Rust product enables the `agentic-tools` and `rust-tools` application features,
 the `rust-tools` remote-server feature, built-in Rust and rust-analyzer support,
@@ -30,7 +27,7 @@ The bundle validator rejects planned products, duplicate operating-system
 identities, unsafe paths and filename templates, unsupported targets, and
 inconsistent Rust feature mappings before compilation starts.
 
-## Validate planned Groovy locally {#validate-planned-groovy}
+## Validate Groovy locally {#validate-planned-groovy}
 
 Build a development-only Groovy candidate with explicit identity and feature
 selection:
@@ -42,12 +39,10 @@ ZED_PRODUCT_ID=jvm ZED_PRODUCT_DEV_PREVIEW=1 ZED_RELEASE_CHANNEL=dev \
 ```
 
 The candidate uses Groovy's catalog name, defaults, and isolated development
-namespace. The opt-in works only for Cargo's debug profile and the `dev`
-channel. It does not change `jvm.status`, add CI or release rows, or allow a
-bundle: `cargo xtask bundle --product jvm --dry-run` still fails. Normal,
-stable-channel, and release-profile attempts to compile the planned product
-also fail. This binary supports local workflow validation; it is not a release
-package or proof that Java/Kotlin extensions work on every platform.
+namespace. The development opt-in requires Cargo's debug profile and the `dev`
+channel. For release packages, use `cargo xtask bundle --product jvm` with the
+platform, channel, and signing options in the release instructions.
+[Groovy release preparation](./groovy-prerelease.md)
 
 ## Product appearance {#product-appearance}
 
@@ -253,7 +248,7 @@ ComfyUI and third-party provenance keep their names.
 
 | Setting                       | Purpose                                                                                                                                             |
 | ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ZED_PRODUCT_ID`              | Compile-time identity; defaults to enabled `rust`. Planned products need their documented guarded preview path.                                     |
+| `ZED_PRODUCT_ID`              | Compile-time identity. Defaults to `rust`. Use the Groovy development opt-in for a local `jvm` debug build.                                          |
 | `ZED_RELEASE_CHANNEL`         | Development channel selection; the fallback is `crates/zed/RELEASE_CHANNEL`.                                                                        |
 | `ZED_PRODUCT_UPDATE_BASE_URL` | Build-time product updater endpoint; without one the updater stays disabled.                                                                        |
 | `RELEASE_VERSION`             | Explicit packaging/application version override. Ordinary bundles otherwise use the catalog fallback; release preparation supplies the tag version. |

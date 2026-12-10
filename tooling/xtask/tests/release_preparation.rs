@@ -479,7 +479,7 @@ fn local_groovy_qualification_cannot_resolve_a_release_tag() -> Result<()> {
     );
     let hosted: Value = serde_json::from_slice(&hosted.stdout)?;
     assert_eq!(hosted["product_id"], "jvm");
-    assert_eq!(hosted["release_gate_variable"], "GROOVY_RELEASE_ENABLED");
+    assert!(hosted.get("release_gate_variable").is_none());
     assert_eq!(
         hosted["matrix"]["include"]
             .as_array()
@@ -496,7 +496,7 @@ fn local_groovy_qualification_cannot_resolve_a_release_tag() -> Result<()> {
         ])
         .output()?;
     assert!(!without_plan.status.success());
-    let rejected = Command::new(xtask)
+    let publish_plan = Command::new(xtask)
         .args([
             "release-version",
             "--tag",
@@ -504,8 +504,13 @@ fn local_groovy_qualification_cannot_resolve_a_release_tag() -> Result<()> {
             "--plan-only",
         ])
         .output()?;
-    assert!(!rejected.status.success());
-    assert!(String::from_utf8_lossy(&rejected.stderr).contains("not qualified for release"));
+    ensure!(
+        publish_plan.status.success(),
+        "{}",
+        String::from_utf8_lossy(&publish_plan.stderr)
+    );
+    let publish_plan: Value = serde_json::from_slice(&publish_plan.stdout)?;
+    assert_eq!(hosted, publish_plan);
     let rejected = Command::new(xtask)
         .env("RELEASE_VERSION", version)
         .args([

@@ -32,10 +32,10 @@ targets = ["linux-x86_64", "macos-aarch64", "windows-x86_64"]
 [[products]]
 id = "jvm"
 release_tag_prefix = "groovy-v"
-release_gate_variable = "GROOVY_RELEASE_ENABLED"
 required_ci_workflows = ["run_tests.yml"]
-status = "planned"
+status = "enabled"
 display_name = "Groovy"
+initial_version = "0.1.0"
 appearance = { theme = "assets/themes/fractal-neutral/fractal-neutral.json", light = "Fractal Neutral Light", dark = "Fractal Neutral Dark", font_family = "Figtree", font_asset = "assets/fonts/figtree/Figtree.ttf" }
 executable_name = "groovy"
 bundle_identifier = "dev.ideflavors.jvm"
@@ -55,7 +55,7 @@ agent_profile_name = "JVM Engineer"
 agent_instructions = "assets/product_flavors/jvm/agent-instructions.md"
 installer_name = "{product}-{version}-{platform}-{arch}.{extension}"
 artifact_name = "{product}-{version}-{platform}-{arch}.{extension}"
-targets = []
+targets = ["linux-x86_64", "macos-aarch64", "windows-x86_64"]
 
 [[products]]
 id = "game"

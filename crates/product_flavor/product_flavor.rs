@@ -211,7 +211,7 @@ mod tests {
 
     #[cfg(product_flavor_jvm)]
     #[test]
-    fn planned_jvm_development_identity_uses_catalog_values() {
+    fn groovy_development_identity_uses_catalog_values() {
         assert_eq!(DISPLAY_NAME, "Groovy");
         assert_eq!(DEV_DISPLAY_NAME, "Groovy Dev");
         assert_eq!(DATA_NAMESPACE, "ide-jvm");
