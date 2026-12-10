@@ -570,18 +570,48 @@ jobs:
     env:
       CC: clang
       CXX: clang++
+      RELEASE_VERSION: ${{ matrix.version }}
+      ZED_RELEASE_CHANNEL: ${{ matrix.channel }}
+      ZED_PRODUCT_GROOVY_RELEASE_PACKAGE: ${{ matrix.product == 'jvm' && '1' || '0' }}
     strategy:
       matrix:
         include:
         - product: rust
           application_features: agentic-tools,rust-tools
           remote_features: rust-tools
+          channel: stable
+          signing: auto
+          version: 0.1.0
+        - product: jvm
+          application_features: agentic-tools,jvm-tools
+          remote_features: jvm-tools
+          channel: preview
+          signing: off
+          version: 0.1.0-rc.1
       fail-fast: false
     steps:
     - name: steps::checkout_repo
       uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
       with:
         clean: false
+    - name: steps::free_linux_disk_space
+      run: |
+        sudo swapoff -a
+        sudo rm -rf -- \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /usr/share/dotnet \
+            /usr/local/share/boost \
+            /opt/hostedtoolcache \
+            /usr/share/swift \
+            /opt/az \
+            /opt/microsoft \
+            /usr/share/miniconda \
+            /usr/local/share/powershell \
+            /usr/local/share/chromium
+        sudo rm -f -- /mnt/swapfile
+        df -h /
     - name: steps::setup_cargo_config
       run: |
         mkdir -p ./../.cargo
@@ -591,9 +621,10 @@ jobs:
     - name: steps::download_wasi_sdk
       run: ./script/download-wasi-sdk
     - name: run_tests::product_smoke
-      run: cargo xtask bundle --product "$PRODUCT_ID" --platform linux --target x86_64-unknown-linux-gnu --dry-run
+      run: cargo xtask bundle --product "$PRODUCT_ID" --platform linux --target x86_64-unknown-linux-gnu --channel "$ZED_RELEASE_CHANNEL" --signing "$BUNDLE_SIGNING" --dry-run
       env:
         PRODUCT_ID: ${{ matrix.product }}
+        BUNDLE_SIGNING: ${{ matrix.signing }}
     - name: run_tests::product_smoke
       run: cargo check --release --package zed --no-default-features --features "$APPLICATION_FEATURES"
       env:

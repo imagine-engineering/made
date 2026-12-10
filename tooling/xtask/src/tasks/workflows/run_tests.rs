@@ -553,10 +553,21 @@ fn product_smoke(validation: &NamedJob) -> NamedJob {
     let include = manifest
         .enabled_products()
         .map(|product| {
+            let groovy = product.id == "jvm";
+            let version = product.initial_version.as_ref().map(|version| {
+                if groovy {
+                    format!("{version}-rc.1")
+                } else {
+                    version.clone()
+                }
+            });
             json!({
                 "product": product.id,
                 "application_features": product.cargo_features.join(","),
                 "remote_features": product.remote_server_features.join(","),
+                "channel": if groovy { "preview" } else { "stable" },
+                "signing": if groovy { "off" } else { "auto" },
+                "version": version,
             })
         })
         .collect::<Vec<_>>();
@@ -568,12 +579,16 @@ fn product_smoke(validation: &NamedJob) -> NamedJob {
             .timeout_minutes(45u32)
             .strategy(Strategy::default().fail_fast(false).matrix(json!({ "include": include })))
             .map(use_clang)
+            .add_env(("RELEASE_VERSION", "${{ matrix.version }}"))
+            .add_env(("ZED_RELEASE_CHANNEL", "${{ matrix.channel }}"))
+            .add_env(("ZED_PRODUCT_GROOVY_RELEASE_PACKAGE", "${{ matrix.product == 'jvm' && '1' || '0' }}"))
             .add_step(steps::checkout_repo())
+            .add_step(steps::free_linux_disk_space())
             .add_step(steps::setup_cargo_config(Platform::Linux))
             .map(steps::install_linux_dependencies)
             .add_step(named::bash(
-                "cargo xtask bundle --product \"$PRODUCT_ID\" --platform linux --target x86_64-unknown-linux-gnu --dry-run",
-            ).add_env(("PRODUCT_ID", "${{ matrix.product }}")))
+                "cargo xtask bundle --product \"$PRODUCT_ID\" --platform linux --target x86_64-unknown-linux-gnu --channel \"$ZED_RELEASE_CHANNEL\" --signing \"$BUNDLE_SIGNING\" --dry-run",
+            ).add_env(("PRODUCT_ID", "${{ matrix.product }}")).add_env(("BUNDLE_SIGNING", "${{ matrix.signing }}")))
             .add_step(named::bash(
                 "cargo check --release --package zed --no-default-features --features \"$APPLICATION_FEATURES\"",
             ).add_env(("ZED_PRODUCT_ID", "${{ matrix.product }}")).add_env(("APPLICATION_FEATURES", "${{ matrix.application_features }}")))
@@ -844,6 +859,7 @@ fn run_platform_tests_impl(platform: Platform, filter_packages: bool, harden: bo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context as _;
     use serde_yaml::Value;
 
     fn job<'a>(workflow: &'a Value, name: &str) -> &'a Value {
@@ -1103,7 +1119,8 @@ mod tests {
     }
 
     #[test]
-    fn rust_product_ci_has_shared_validation_and_one_smoke_row() -> anyhow::Result<()> {
+    fn product_ci_has_shared_validation_and_smoke_for_both_enabled_products() -> anyhow::Result<()>
+    {
         let workflow = run_tests()
             .to_string()
             .map_err(|error| anyhow::anyhow!("failed to serialize CI workflow: {error:?}"))?;
@@ -1169,7 +1186,21 @@ mod tests {
             );
         }
 
-        assert_eq!(needs(job(&parsed, "product_smoke")), ["shared_validation"]);
+        let smoke_job = job(&parsed, "product_smoke");
+        assert_eq!(needs(smoke_job), ["shared_validation"]);
+        let smoke_matrix = &smoke_job["strategy"]["matrix"]["include"];
+        let smoke_rows = smoke_matrix.as_sequence().context("product smoke rows")?;
+        assert_eq!(smoke_rows.len(), 2);
+        let groovy = smoke_rows
+            .iter()
+            .find(|row| row["product"] == "jvm")
+            .context("Groovy smoke row")?;
+        assert_eq!(groovy["channel"], "preview");
+        assert_eq!(groovy["signing"], "off");
+        assert_eq!(groovy["version"], "0.1.0-rc.1");
+        assert_eq!(groovy["application_features"], "agentic-tools,jvm-tools");
+        assert_eq!(groovy["remote_features"], "jvm-tools");
+        assert!(smoke_rows.iter().any(|row| row["product"] == "rust"));
         let profile_job = job(&parsed, "multiplayer_tools_standard");
         assert!(
             run_commands(profile_job)
@@ -1459,7 +1490,7 @@ mod tests {
         assert_eq!(workflow.matches("cargo fmt --all -- --check").count(), 1);
         assert_eq!(workflow.matches("run: ./script/clippy").count(), 1);
         assert_eq!(workflow.matches(&product_nextest_command).count(), 1);
-        assert_eq!(workflow.matches("/opt/hostedtoolcache").count(), 6);
+        assert_eq!(workflow.matches("/opt/hostedtoolcache").count(), 7);
         assert_eq!(
             workflow
                 .matches("--bench cargo_workspace -- --noplot")
@@ -1513,7 +1544,6 @@ mod tests {
             "SLACK_WEBHOOK",
             "postgres:",
             "Rustlings",
-            "product: jvm",
             "product: game",
         ] {
             assert!(!workflow.contains(forbidden), "found {forbidden} in CI");

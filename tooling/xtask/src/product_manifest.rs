@@ -220,10 +220,6 @@ impl ProductManifest {
             "Rust Phase 1 must use built-in rust-analyzer, no external defaults, and rustup onboarding"
         );
         let groovy = self.product("jvm")?;
-        ensure!(
-            groovy.release_gate_variable.as_deref() == Some("GROOVY_RELEASE_ENABLED"),
-            "Groovy must keep its independent release gate"
-        );
         if groovy.status == ProductStatus::Enabled {
             ensure!(
                 groovy.targets.len() == GROOVY_PRERELEASE_TARGETS.len()
@@ -262,10 +258,11 @@ impl Product {
                 && is_slug(self.release_tag_prefix.trim_end_matches("-v")),
             "invalid release tag prefix"
         );
-        if self.id == "rust" {
+        if matches!(self.id.as_str(), "rust" | "jvm") {
             ensure!(
                 self.release_gate_variable.is_none(),
-                "Copper release eligibility does not use an enablement variable"
+                "{} release eligibility does not use an enablement variable",
+                self.display_name
             );
         } else {
             let variable = self
@@ -518,26 +515,26 @@ mod tests {
     }
 
     #[test]
-    fn copper_has_no_enablement_variable_and_other_products_keep_their_controls() -> Result<()> {
+    fn copper_and_groovy_have_no_enablement_variable_and_forge_keeps_its_gate() -> Result<()> {
         let manifest = ProductManifest::load()?;
-        let mut copper = manifest.product("rust")?.clone();
-        assert!(copper.release_gate_variable.is_none());
-        assert!(
-            serde_json::to_value(&copper)?
-                .get("release_gate_variable")
-                .is_none()
-        );
-        copper.release_gate_variable = Some("UNAPPROVED_SWITCH".into());
-        assert!(copper.validate(&workspace_root(), true).is_err());
-        for (id, variable) in [
-            ("jvm", "GROOVY_RELEASE_ENABLED"),
-            ("game", "FORGE_RELEASE_ENABLED"),
-        ] {
+        for id in ["rust", "jvm"] {
             let mut product = manifest.product(id)?.clone();
-            assert_eq!(product.release_gate_variable.as_deref(), Some(variable));
-            product.release_gate_variable = None;
+            assert!(product.release_gate_variable.is_none());
+            assert!(
+                serde_json::to_value(&product)?
+                    .get("release_gate_variable")
+                    .is_none()
+            );
+            product.release_gate_variable = Some("UNAPPROVED_SWITCH".into());
             assert!(product.validate(&workspace_root(), true).is_err());
         }
+        let mut forge = manifest.product("game")?.clone();
+        assert_eq!(
+            forge.release_gate_variable.as_deref(),
+            Some("FORGE_RELEASE_ENABLED")
+        );
+        forge.release_gate_variable = None;
+        assert!(forge.validate(&workspace_root(), true).is_err());
         Ok(())
     }
 
@@ -575,13 +572,15 @@ mod tests {
     #[test]
     fn enabled_product_requires_a_stable_initial_version() -> Result<()> {
         let manifest = ProductManifest::load()?;
-        let mut product = manifest.product("rust")?.clone();
-        assert_eq!(product.initial_version.as_deref(), Some("0.1.0"));
-        for version in [None, Some("dev"), Some("0.1.0-rc.1"), Some("0.1.0+build")] {
-            product.initial_version = version.map(str::to_owned);
-            assert!(product.validate(&workspace_root(), true).is_err());
+        for id in ["rust", "jvm"] {
+            let mut product = manifest.product(id)?.clone();
+            assert_eq!(product.initial_version.as_deref(), Some("0.1.0"));
+            for version in [None, Some("dev"), Some("0.1.0-rc.1"), Some("0.1.0+build")] {
+                product.initial_version = version.map(str::to_owned);
+                assert!(product.validate(&workspace_root(), true).is_err());
+            }
         }
-        assert!(manifest.product("jvm")?.initial_version.is_none());
+        assert!(manifest.product("game")?.initial_version.is_none());
         Ok(())
     }
 
@@ -627,10 +626,10 @@ mod tests {
     }
 
     #[test]
-    fn planned_jvm_contract_is_explicit() -> Result<()> {
+    fn groovy_release_contract_is_explicit() -> Result<()> {
         let manifest = ProductManifest::load()?;
         let jvm = manifest.product("jvm")?;
-        assert_eq!(jvm.status, ProductStatus::Planned);
+        assert_eq!(jvm.status, ProductStatus::Enabled);
         assert_eq!(jvm.display_name, "Groovy");
         assert_eq!(jvm.executable_name, "groovy");
         assert_eq!(jvm.cargo_features, ["agentic-tools", "jvm-tools"]);
@@ -647,7 +646,8 @@ mod tests {
             assert!(root.join(&jvm.icon_set).join(filename).is_file());
         }
         assert!(root.join(&jvm.agent_instructions).is_file());
-        assert!(jvm.targets.is_empty());
+        assert_eq!(jvm.initial_version.as_deref(), Some("0.1.0"));
+        assert_eq!(jvm.targets, GROOVY_PRERELEASE_TARGETS);
         Ok(())
     }
 

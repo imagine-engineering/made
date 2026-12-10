@@ -236,9 +236,6 @@ class Eligibility(unittest.TestCase):
                 patch.object(release, "existing_release", return_value=None):
             self.assertEqual(release.guard(DECISION)[0], "owner/repo")
             check_tag.assert_called_once()
-        with patch.dict(os.environ, RELEASE_GATES="{}"):
-            with self.assertRaisesRegex(ValueError, "GROOVY_RELEASE_ENABLED"):
-                release.check_release_ci("owner/repo", dict(DECISION, product_id="jvm", release_gate_variable="GROOVY_RELEASE_ENABLED"))
         with patch.object(release, "tag_reference", return_value={"object": {"type": "commit", "sha": "b" * 40}}):
             with self.assertRaisesRegex(ValueError, "tag changed"):
                 release.check_tag("owner/repo", DECISION)
@@ -248,6 +245,17 @@ class Eligibility(unittest.TestCase):
                 patch.object(release, "api", side_effect=[{"sha": "main"}, {"status": "diverged"}]):
             with self.assertRaisesRegex(ValueError, "main history"):
                 release.guard(DECISION)
+
+    def test_forge_still_requires_its_release_gate(self):
+        forge = dict(DECISION, product_id="game", release_gate_variable="FORGE_RELEASE_ENABLED")
+        with patch.dict(os.environ, RELEASE_GATES="{}"), patch.object(release, "api") as api:
+            with self.assertRaisesRegex(ValueError, "FORGE_RELEASE_ENABLED"):
+                release.check_release_ci("owner/repo", forge)
+            api.assert_not_called()
+        with patch.dict(os.environ, RELEASE_GATES='{"FORGE_RELEASE_ENABLED":"true"}'), \
+                patch.object(release, "api", side_effect=[{"sha": "main"}, {"status": "ahead"}]), \
+                patch.object(release, "pages", return_value=[run()]):
+            self.assertEqual(release.check_release_ci("owner/repo", forge)[0]["id"], 10)
 
     def test_api_failures_do_not_expose_credentials(self):
         from types import SimpleNamespace
@@ -278,8 +286,7 @@ class HostedProductQualification(unittest.TestCase):
              "plan_file": f"jvm-{platform}.json"}
             for platform, (target, arch, extension) in targets.items()
         ]
-        plan = dict(DECISION, product_id="jvm", update_namespace="jvm",
-                    release_gate_variable="GROOVY_RELEASE_ENABLED", matrix={"include": rows})
+        plan = dict(DECISION, product_id="jvm", update_namespace="jvm", matrix={"include": rows})
         groovy = next(product for product in release.catalog_products() if product["id"] == "jvm")
         with tempfile.TemporaryDirectory() as temporary, contextlib.chdir(temporary), \
                 patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch",
@@ -324,8 +331,6 @@ class HostedProductQualification(unittest.TestCase):
                    "artifact": f"{product_id}-macos-aarch64", "plan_file": "macos.json"}
             decision = dict(DECISION, product_id=product_id, channel="stable", prerelease=False,
                             tag=prefix + "0.1.0", version="0.1.0", matrix={"include": [row]})
-            if product_id == "jvm":
-                decision["release_gate_variable"] = release.GROOVY_RELEASE_GATE
             with self.subTest(product_id=product_id), tempfile.TemporaryDirectory() as temporary, \
                     contextlib.chdir(temporary), patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch",
                        GITHUB_SHA=DECISION["commit_sha"], GITHUB_OUTPUT="outputs"), \
@@ -654,16 +659,14 @@ class TagPushAndDraft(unittest.TestCase):
                                         DECISION["commit_sha"] if command == "git" else json.dumps(self.decision)))
 
     def groovy_dispatch(self, version):
-        groovy = dict(next(product for product in release.catalog_products() if product["id"] == "jvm"),
-                      status="enabled", targets=["macos-aarch64", "linux-x86_64", "windows-x86_64"])
+        groovy = next(product for product in release.catalog_products() if product["id"] == "jvm")
         self.enterContext(patch.object(release, "catalog_products", return_value=[groovy]))
         self.decision.update(product_id="jvm", display_name="Groovy", update_namespace="jvm",
-                             tag=f"groovy-v{version}", version=version, release_gate_variable=release.GROOVY_RELEASE_GATE)
+                             tag=f"groovy-v{version}", version=version)
         self.row.update(artifact="jvm-macos-aarch64", plan_file="jvm-macos-aarch64.json",
                         artifact_name=f"jvm-{version}-macos-aarch64.dmg")
         self.enterContext(patch.dict(os.environ, EXPECTED_PRODUCT="jvm", EXPECTED_RELEASE_PRODUCT="jvm",
-                                     EXPECTED_TAG=self.decision["tag"], GITHUB_OUTPUT=str(self.root / "outputs"),
-                                     RELEASE_GATES='{"GROOVY_RELEASE_ENABLED":"true"}'))
+                                     EXPECTED_TAG=self.decision["tag"], GITHUB_OUTPUT=str(self.root / "outputs")))
 
     def prepare_mixed_prerelease(self, planner=release.plan_copper_release):
         self.dispatch()
@@ -876,9 +879,11 @@ class TagPushAndDraft(unittest.TestCase):
         self.dispatch("stable")
         self.groovy_dispatch("0.1.0")
         self.tag_sha = None
-        with patch.dict(os.environ, RELEASE_GATES="{}"), self.assertRaisesRegex(ValueError, "GROOVY_RELEASE_ENABLED"):
+        self.runs = [run(conclusion="failure")]
+        with self.assertRaisesRegex(ValueError, "exact-commit required CI is not successful"):
             release.plan_groovy_release("groovy-v0.1.0", "stable")
         self.assertEqual(self.changes, [])
+        self.runs = [run()]
         release.plan_groovy_release("groovy-v0.1.0", "stable")
         self.decision = release.load_decision()
         release.create_product_tag("jvm", "Groovy")
@@ -1109,24 +1114,19 @@ class ProductIsolation(unittest.TestCase):
             self.assertIsNone(release.latest_release([complete], copper, "preview" if channel == "stable" else "stable", "macos"))
 
 
-    def test_groovy_gate_and_macos_only_update_feed(self):
-        groovy = dict(next(product for product in release.catalog_products() if product["id"] == "jvm"),
-                      status="enabled", targets=["macos-aarch64", "linux-x86_64", "windows-x86_64"])
+    def test_groovy_exact_ci_and_macos_only_update_feed(self):
+        groovy = next(product for product in release.catalog_products() if product["id"] == "jvm")
         decision = dict(DECISION, product_id="jvm", display_name="Groovy", update_namespace="jvm",
                         tag="groovy-v0.1.0-rc.1", preparation_scope=release.MIXED_PREVIEW_SCOPE,
-                        release_gate_variable="GROOVY_RELEASE_ENABLED", publish_release_type="prerelease",
+                        publish_release_type="prerelease",
                         matrix={"include": [{"platform": platform, "target": target}
                                             for platform, target in release.MIXED_PREVIEW_TARGETS]})
-        with patch.dict(os.environ, RELEASE_GATES="{}"), patch.object(release, "api") as api:
-            with self.assertRaisesRegex(ValueError, "GROOVY_RELEASE_ENABLED"):
-                release.check_release_ci("owner/repo", decision)
-            api.assert_not_called()
-        with patch.dict(os.environ, RELEASE_GATES='{"GROOVY_RELEASE_ENABLED":"true"}'), \
+        with patch.dict(os.environ, RELEASE_GATES="{}"), \
                 patch.object(release, "api", side_effect=[{"sha": "main"}, {"status": "ahead"}]), \
                 patch.object(release, "pages", return_value=[run()]):
             self.assertEqual(release.check_release_ci("owner/repo", decision)[0]["id"], 10)
-        with self.assertRaisesRegex(ValueError, "independent gate"):
-            release.check_groovy_scope(dict(decision, release_gate_variable="OTHER"))
+        with self.assertRaisesRegex(ValueError, "package scope"):
+            release.check_release_ci("owner/repo", dict(decision, preparation_scope="full"))
         names = ["groovy-v0.1.0-rc.1-verification.json", "groovy-v0.1.0-rc.1-SHA256SUMS",
                  "groovy-v0.1.0-rc.1-macos-aarch64.dmg", "groovy-v0.1.0-rc.1-macos-aarch64-verification.json",
                  "groovy-v0.1.0-rc.1-linux-x86_64-unsigned-manual-install.tar.gz",

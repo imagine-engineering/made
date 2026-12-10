@@ -1,8 +1,7 @@
-# Groovy JVM product candidate
+# Groovy JVM product
 
-Groovy is the planned Java and Kotlin focused `jvm` product. It is not an
-enabled release. The name does not imply support for the Groovy programming
-language. The [provider evidence](./groovy-provider-matrix.md) records what is
+Groovy is the Java and Kotlin focused `jvm` product. The name does not imply
+support for the Groovy programming language. The [provider evidence](./groovy-provider-matrix.md) records what is
 verified and which platform and package checks remain open. See
 [Groovy prerelease preparation](./groovy-prerelease.md) for the proposed
 distributions, manual installation and release qualification.
@@ -756,9 +755,9 @@ and detached untracked workers remain limits. These measurements do not establis
 whole-project physical memory or Kotlin alpha acceptance. Linux execution and the remaining
 platforms still need target-specific evidence.
 
-Groovy remains planned until the [provider and release evidence](./groovy-provider-matrix.md)
-covers the claimed Java and Kotlin workflow, platform packages, remote hosts,
-and accessibility.
+Review the [provider and release evidence](./groovy-provider-matrix.md) for
+coverage of Java and Kotlin workflows, platform packages, remote hosts, and
+accessibility.
 
 ## Accepted first-release qualification scope {#accepted-first-release-qualification-scope}
 
