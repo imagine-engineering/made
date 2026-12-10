@@ -103,6 +103,36 @@ impl CompiledPlan {
         }
     }
 
+    /// Narrows a valid compiled plan without widening its existing output set or provider pin.
+    pub fn with_selected_outputs(
+        mut self,
+        selected_outputs: &BTreeSet<NodeId>,
+    ) -> Result<Self, PromptCompileError> {
+        if selected_outputs.is_empty() {
+            return Ok(self);
+        }
+        self.validate_integrity()?;
+        for node_id in selected_outputs {
+            let node = self
+                .nodes
+                .get(node_id)
+                .ok_or_else(|| PromptCompileError::SelectedOutputNotFound(node_id.clone()))?;
+            if !node.descriptor.output_node {
+                return Err(PromptCompileError::SelectedNodeNotOutput(node_id.clone()));
+            }
+            if self.output_nodes.binary_search(node_id).is_err() {
+                return Err(PromptCompileError::SelectedOutputNotFound(node_id.clone()));
+            }
+        }
+
+        self.output_nodes = selected_outputs.iter().cloned().collect();
+        self.static_required_nodes = static_required_nodes(&self.nodes, &self.output_nodes);
+        if let Some(pin) = self.provider_registry_pin().cloned() {
+            self.seal_provider_registry(pin)?;
+        }
+        Ok(self)
+    }
+
     pub fn validate_integrity(&self) -> Result<(), PromptCompileError> {
         self.validate_provider_execution_identity()?;
         for (node_id, node) in &self.nodes {
@@ -196,13 +226,15 @@ impl CompiledPlan {
                 }
             }
         }
-        let output_nodes = self
-            .nodes
-            .values()
-            .filter(|node| node.descriptor.output_node)
-            .map(|node| node.id.clone())
-            .collect::<Vec<_>>();
-        if output_nodes != self.output_nodes
+        if (self.output_nodes.is_empty()
+            && self.nodes.values().any(|node| node.descriptor.output_node))
+            || self.output_nodes.windows(2).any(|pair| pair[0] >= pair[1])
+            || self.output_nodes.iter().any(|node_id| {
+                !self
+                    .nodes
+                    .get(node_id)
+                    .is_some_and(|node| node.descriptor.output_node)
+            })
             || topological_order(&self.nodes)? != self.topological_order
             || static_required_nodes(&self.nodes, &self.output_nodes) != self.static_required_nodes
         {
@@ -298,6 +330,10 @@ pub enum PromptCompileError {
     },
     #[error("prompt has no reachable output node")]
     NoOutputNode,
+    #[error("selected output node {0:?} is not in the compiled plan's output set")]
+    SelectedOutputNotFound(NodeId),
+    #[error("selected node {0:?} is not an output node")]
+    SelectedNodeNotOutput(NodeId),
     #[error("prompt graph contains a cycle involving {0:?}")]
     Cycle(Vec<NodeId>),
     #[error("provider-backed prompt compilation requires a selected provider registry pin")]
@@ -2186,6 +2222,66 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn selected_native_image_output_has_a_persistable_plan()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let workflow = include_bytes!("../../sim_test_support/fixtures/native_image/workflow.json");
+        let save_image = NodeId::from("5");
+        let preview_image = NodeId::from("4");
+
+        let all_outputs = crate::compile_native_image_workflow(workflow, &BTreeSet::new())?;
+        assert_eq!(
+            all_outputs.output_nodes,
+            [preview_image.clone(), save_image.clone()]
+        );
+
+        let selected =
+            crate::compile_native_image_workflow(workflow, &BTreeSet::from([save_image.clone()]))?;
+        assert_eq!(selected.output_nodes, std::slice::from_ref(&save_image));
+        selected.validate_integrity()?;
+        assert_eq!(
+            selected.static_required_nodes,
+            BTreeSet::from([
+                NodeId::from("1"),
+                NodeId::from("2"),
+                NodeId::from("3"),
+                save_image.clone()
+            ])
+        );
+        assert_eq!(selected.nodes, all_outputs.nodes);
+        assert_eq!(
+            all_outputs.with_selected_outputs(&BTreeSet::from([NodeId::from("1")])),
+            Err(PromptCompileError::SelectedNodeNotOutput(NodeId::from("1")))
+        );
+        assert_eq!(
+            selected
+                .clone()
+                .with_selected_outputs(&BTreeSet::from([preview_image.clone()])),
+            Err(PromptCompileError::SelectedOutputNotFound(
+                preview_image.clone()
+            ))
+        );
+        let restored: CompiledPlan = serde_json::from_slice(&serde_json::to_vec(&selected)?)?;
+        restored.validate_integrity()?;
+
+        let mut duplicate_output = selected.clone();
+        duplicate_output.output_nodes.push(save_image);
+        assert_eq!(
+            duplicate_output.validate_integrity(),
+            Err(PromptCompileError::InvalidCompiledPlan)
+        );
+
+        let mut mismatched_dependencies = selected;
+        mismatched_dependencies
+            .static_required_nodes
+            .insert(preview_image);
+        assert_eq!(
+            mismatched_dependencies.validate_integrity(),
+            Err(PromptCompileError::InvalidCompiledPlan)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn provider_plans_require_and_seal_the_selected_registry_pin()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut provider = descriptor("ProviderOutput", true)?;
@@ -2193,14 +2289,21 @@ pub(crate) mod tests {
         let mut registry = NativeNodeRegistry::default();
         registry.register_descriptor(provider)?;
         let provider_submission = || {
-            submission(BTreeMap::from([(
-                NodeId::from("provider"),
-                PromptNode {
-                    class_type: "ProviderOutput".to_owned(),
-                    inputs: BTreeMap::new(),
-                    unknown: BTreeMap::new(),
-                },
-            )]))
+            submission(
+                ["provider", "second-output"]
+                    .into_iter()
+                    .map(|name| {
+                        (
+                            NodeId::from(name),
+                            PromptNode {
+                                class_type: "ProviderOutput".to_owned(),
+                                inputs: BTreeMap::new(),
+                                unknown: BTreeMap::new(),
+                            },
+                        )
+                    })
+                    .collect(),
+            )
         };
         assert_eq!(
             PromptCompiler::new(&registry)
@@ -2219,6 +2322,12 @@ pub(crate) mod tests {
             .compile(provider_submission())?;
         assert_eq!(plan.provider_registry_pin(), Some(&pin));
         plan.validate_provider_execution_identity()?;
+        let selected_outputs = BTreeSet::from([NodeId::from("provider")]);
+        let narrowed = plan.clone().with_selected_outputs(&selected_outputs)?;
+        narrowed.validate_integrity()?;
+        assert_eq!(narrowed.provider_registry_pin(), Some(&pin));
+        assert_eq!(narrowed.output_nodes, [NodeId::from("provider")]);
+        assert_ne!(narrowed.provider_execution, plan.provider_execution);
 
         let mut tampered = plan;
         tampered
@@ -2229,6 +2338,10 @@ pub(crate) mod tests {
                 .validate_provider_execution_identity()
                 .expect_err("execution-relevant plan drift invalidates the seal"),
             PromptCompileError::ProviderPlanIdentityMismatch
+        );
+        assert_eq!(
+            tampered.with_selected_outputs(&selected_outputs),
+            Err(PromptCompileError::ProviderPlanIdentityMismatch)
         );
 
         let local = descriptor("LocalOutput", true)?;
@@ -2255,12 +2368,14 @@ pub(crate) mod tests {
         val_domain_004_hidden_inputs_are_host_injected()?;
         integer_literals_preserve_u64_and_signed_values_exactly()?;
         dynamic_input_resolution_checks_every_template()?;
+        selected_native_image_output_has_a_persistable_plan()?;
         Ok(vec![
             ("prompt_graph_lazy_demand_closure", true),
             ("prompt_node_addressable_validation", true),
             ("prompt_host_hidden_input_injection", true),
             ("prompt_integer_literal_signed_unsigned_exactness", true),
             ("prompt_dynamic_input_template_resolution", true),
+            ("prompt_selected_output_plan_is_persistable", true),
         ])
     }
 }

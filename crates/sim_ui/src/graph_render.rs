@@ -1067,6 +1067,11 @@ fn render_execution_controls(
                         .bg(rgb(0x365b8c))
                         .px_3()
                         .py_1()
+                        // A press on Execute must not start box selection on the canvas beneath it.
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                        )
                         .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                             this.set_execute_output_feedback_hovered(*hovered, cx);
                         }))

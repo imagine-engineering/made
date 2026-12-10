@@ -7095,7 +7095,16 @@ async fn native_image_ui_queues_projects_outputs_and_rejects_late_cancelled_outp
         Some(ExecutionControlCommandKind::Queue { plan, .. }) => plan.clone(),
         other => panic!("keyboard Execute did not submit a queue command: {other:?}"),
     };
+    first_plan
+        .validate_integrity()
+        .expect("persistable native image plan for the selected SaveImage node");
     assert_eq!(first_plan.nodes.len(), 5);
+    assert_eq!(first_plan.output_nodes, [NodeId::from("5")]);
+    assert!(
+        !first_plan
+            .static_required_nodes
+            .contains(&NodeId::from("4"))
+    );
     assert_eq!(
         first_plan
             .topological_order

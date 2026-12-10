@@ -5894,23 +5894,9 @@ pub fn compile_native_image_workflow(
     let submission = graph_to_prompt(&workflow, &descriptors, "zed-native-image-v1")
         .map_err(|error| NativeImageRuntimeError::Registry(error.to_string()))?;
     let registry = native_image_registry_projection()?;
-    let mut plan = crate::PromptCompiler::new(&registry).compile(submission)?;
-    if !selected_output_nodes.is_empty() {
-        for node_id in selected_output_nodes {
-            let node = plan.nodes.get(node_id).ok_or_else(|| {
-                NativeImageRuntimeError::Registry(format!(
-                    "selected output node {node_id:?} is not in the compiled plan"
-                ))
-            })?;
-            if !node.descriptor.output_node {
-                return Err(NativeImageRuntimeError::Registry(format!(
-                    "selected node {node_id:?} is not an output node"
-                )));
-            }
-        }
-        plan.output_nodes = selected_output_nodes.iter().cloned().collect();
-    }
-    Ok(plan)
+    let plan = crate::PromptCompiler::new(&registry).compile(submission)?;
+    plan.with_selected_outputs(selected_output_nodes)
+        .map_err(Into::into)
 }
 
 pub fn compile_native_diffusion_workflow(
@@ -5930,23 +5916,9 @@ pub fn compile_native_diffusion_workflow(
         true,
         provider,
     )?;
-    let mut plan = crate::PromptCompiler::new(&registry).compile(submission)?;
-    if !selected_output_nodes.is_empty() {
-        for node_id in selected_output_nodes {
-            let node = plan.nodes.get(node_id).ok_or_else(|| {
-                NativeImageRuntimeError::Registry(format!(
-                    "selected output node {node_id:?} is not in the compiled plan"
-                ))
-            })?;
-            if !node.descriptor.output_node {
-                return Err(NativeImageRuntimeError::Registry(format!(
-                    "selected node {node_id:?} is not an output node"
-                )));
-            }
-        }
-        plan.output_nodes = selected_output_nodes.iter().cloned().collect();
-    }
-    Ok(plan)
+    let plan = crate::PromptCompiler::new(&registry).compile(submission)?;
+    plan.with_selected_outputs(selected_output_nodes)
+        .map_err(Into::into)
 }
 
 fn runtime_descriptor(

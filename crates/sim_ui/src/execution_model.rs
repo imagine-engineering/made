@@ -969,30 +969,15 @@ pub(crate) fn compile_generated_native_workflow(
             ExecutionFailure::new("native_plan_compilation_failed", error.to_string())
                 .with_origin(ExecutionFailureOrigin::Validation)
         })?;
-    let mut plan = compile_generated_native_prompt(submission, None).map_err(|error| {
-        ExecutionFailure::new("native_plan_compilation_failed", error.to_string())
-            .with_origin(ExecutionFailureOrigin::Validation)
-    })?;
-    if !selected_output_nodes.is_empty() {
-        for node_id in selected_output_nodes {
-            let node = plan.nodes.get(node_id).ok_or_else(|| {
-                ExecutionFailure::new(
-                    "native_plan_compilation_failed",
-                    format!("selected output node {node_id:?} is not in the compiled plan"),
-                )
+    compile_generated_native_prompt(submission, None)
+        .and_then(|plan| {
+            plan.with_selected_outputs(selected_output_nodes)
+                .map_err(Into::into)
+        })
+        .map_err(|error| {
+            ExecutionFailure::new("native_plan_compilation_failed", error.to_string())
                 .with_origin(ExecutionFailureOrigin::Validation)
-            })?;
-            if !node.descriptor.output_node {
-                return Err(ExecutionFailure::new(
-                    "native_plan_compilation_failed",
-                    format!("selected node {node_id:?} is not an output node"),
-                )
-                .with_origin(ExecutionFailureOrigin::Validation));
-            }
-        }
-        plan.output_nodes = selected_output_nodes.iter().cloned().collect();
-    }
-    Ok(plan)
+        })
 }
 
 fn compile_generated_native_workflow_with_bundle(
@@ -1017,39 +1002,16 @@ fn compile_generated_native_workflow_with_bundle(
             ExecutionFailure::new("native_plan_compilation_failed", error.to_string())
                 .with_origin(ExecutionFailureOrigin::Validation)
         })?;
-    let mut plan = bundle.compile(submission).map_err(|error| {
-        ExecutionFailure::new("native_plan_compilation_failed", error.to_string())
-            .with_origin(ExecutionFailureOrigin::Validation)
-    })?;
-    apply_selected_output_nodes(&mut plan, selected_output_nodes)?;
-    Ok(plan)
-}
-
-fn apply_selected_output_nodes(
-    plan: &mut CompiledPlan,
-    selected_output_nodes: &BTreeSet<NodeId>,
-) -> Result<(), ExecutionFailure> {
-    if selected_output_nodes.is_empty() {
-        return Ok(());
-    }
-    for node_id in selected_output_nodes {
-        let node = plan.nodes.get(node_id).ok_or_else(|| {
-            ExecutionFailure::new(
-                "native_plan_compilation_failed",
-                format!("selected output node {node_id:?} is not in the compiled plan"),
-            )
-            .with_origin(ExecutionFailureOrigin::Validation)
-        })?;
-        if !node.descriptor.output_node {
-            return Err(ExecutionFailure::new(
-                "native_plan_compilation_failed",
-                format!("selected node {node_id:?} is not an output node"),
-            )
-            .with_origin(ExecutionFailureOrigin::Validation));
-        }
-    }
-    plan.output_nodes = selected_output_nodes.iter().cloned().collect();
-    Ok(())
+    bundle
+        .compile(submission)
+        .and_then(|plan| {
+            plan.with_selected_outputs(selected_output_nodes)
+                .map_err(Into::into)
+        })
+        .map_err(|error| {
+            ExecutionFailure::new("native_plan_compilation_failed", error.to_string())
+                .with_origin(ExecutionFailureOrigin::Validation)
+        })
 }
 
 struct NativeOutputService {

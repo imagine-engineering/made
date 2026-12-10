@@ -1,11 +1,11 @@
-use gpui::{AppContext as _, TestAppContext, WeakEntity, px};
+use gpui::{AppContext as _, MouseButton, TestAppContext, WeakEntity, px};
 use serde_json::json;
 use sim_runtime::{
     CanonicalClipCacheIdentities, CanonicalConditioningCacheIdentities,
     CanonicalNativeDiffusionCacheIdentities, CanonicalVaeCacheIdentities, CompiledPlan,
     ExecutionControlCommand, ExecutionControlCommandKind, ExecutionController, ExecutionDataSource,
-    ExecutionFailure, ExecutionPresentationService, ExecutionSnapshotStatus, GraphCommand,
-    NativeDiffusionBundle, NativeDiffusionProvider, NativeImageRuntimeError, ProfileId,
+    ExecutionFailure, ExecutionPresentationService, ExecutionSnapshotStatus, NativeDiffusionBundle,
+    NativeDiffusionProvider, NativeImageRuntimeError, ProfileId, SelectionMode,
     WorkflowStorageProvider, compile_native_diffusion_workflow,
 };
 use sim_tensor::{CancellationToken, CpuBackend, ExecutionContext};
@@ -86,7 +86,13 @@ struct PinnedPlanProvider {
 
 impl ExecutionPlanProvider for PinnedPlanProvider {
     fn compile(&self, request: &ExecutionPlanRequest) -> Result<CompiledPlan, ExecutionFailure> {
-        if request.profile_id != PROFILE || request.workflow_bytes.is_empty() {
+        if request.profile_id != PROFILE
+            || request.workflow_bytes.is_empty()
+            || !request
+                .selected_output_nodes
+                .iter()
+                .eq(&self.plan.output_nodes)
+        {
             return Err(ExecutionFailure::new(
                 "invalid_diffusion_interaction_request",
                 "the pinned diffusion interaction request is incomplete",
@@ -179,8 +185,9 @@ async fn native_diffusion_keyboard_and_pointer_queue_exact_plan(cx: &mut TestApp
     };
     let (item, window) =
         cx.add_window_view(|_, cx| GraphWorkspaceItem::new(graph, WeakEntity::new_invalid(), cx));
+    let selected_output = "7".into();
     item.update(window, |item, cx| {
-        assert!(item.apply_graph_command(GraphCommand::SelectAll, cx));
+        assert!(item.select_node(selected_output, SelectionMode::Replace, cx));
     });
     window.run_until_parked();
     let execute_bounds = window
@@ -196,8 +203,23 @@ async fn native_diffusion_keyboard_and_pointer_queue_exact_plan(cx: &mut TestApp
     let execute_bounds = window
         .debug_bounds("SIM-EXECUTE-BUTTON")
         .expect("hovered Execute button");
-    window.simulate_click(execute_bounds.center(), Default::default());
+    window.simulate_mouse_down(
+        execute_bounds.center(),
+        MouseButton::Left,
+        Default::default(),
+    );
     window.run_until_parked();
+    window.simulate_mouse_up(
+        execute_bounds.center(),
+        MouseButton::Left,
+        Default::default(),
+    );
+    window.run_until_parked();
+    assert_eq!(
+        item.read_with(window, |item, _| item.model().selected_node_identifiers()),
+        ["7".into()],
+        "Execute must preserve the selected output after releasing the pointer"
+    );
     let first_attempt = item
         .read_with(window, |item, cx| {
             item.active_execution_presentation_for_test(cx)
@@ -231,9 +253,6 @@ async fn native_diffusion_keyboard_and_pointer_queue_exact_plan(cx: &mut TestApp
         "KSampler"
     );
 
-    item.update(window, |item, cx| {
-        assert!(item.apply_graph_command(GraphCommand::SelectAll, cx));
-    });
     item.update_in(window, |item, window, cx| {
         item.focus_graph(window, cx);
         let execute = item.control_focus_handle_for_test("execution:execute-button", cx);
