@@ -8101,6 +8101,8 @@ impl GraphiteDocumentItem {
                 cx.notify();
             } else {
                 tool.pending_region = Some(press);
+                self.focus_handle.focus(window, cx);
+                cx.notify();
             }
             return true;
         }
@@ -8367,8 +8369,24 @@ impl GraphiteDocumentItem {
         else {
             return false;
         };
-        if let Some(tool) = &mut canvas.path_tool {
-            tool.pending_region = None;
+        if let Some(tool) = &mut canvas.path_tool
+            && let Some(press) = tool.pending_region.take()
+            && !press.cancelled
+            && press.pane == pane
+            && pane.contains(&event.position)
+            && event.click_count == 1
+            && Arc::ptr_eq(&self.model.read(cx).revision, &canvas.revision)
+            && press
+                .start
+                .distance(logical_vector(event.position - pane.origin))
+                < 1e-8
+        {
+            let cleared = self.set_scene_path_geometry_selection(false, cx);
+            if cleared {
+                self.focus_handle.focus(window, cx);
+                cx.stop_propagation();
+            }
+            return cleared;
         }
         if let Some(tool) = &mut canvas.path_tool
             && let Some(mut press) = tool.selection_press.take()
@@ -12843,6 +12861,7 @@ canvas.resize_armed = !canvas.resize_armed;
             .when(!graph_overlay_open, |view| {
                 view.child(
                     h_flex().gap_2().absolute().bottom_3().left_3().p_1().rounded_md()
+                        .when(path_active, |controls| controls.block_mouse_except_scroll())
                         .bg(cx.theme().colors().editor_background)
                         .child(div().occlude().debug_selector(|| "GRAPHITE-GDD-CANVAS-SELECT-TOOL".into())
                             .child(Button::new("graphite-gdd-canvas-select-tool", "Select")
@@ -12980,6 +12999,7 @@ canvas.resize_armed = !canvas.resize_armed;
                 let local = self.project.read_with(cx, |project, _| project.is_local()).unwrap_or(false);
                 view.child(
                     h_flex().absolute().bottom_3().right_3().p_1().gap_2().rounded_md()
+                        .when(path_active, |controls| controls.block_mouse_except_scroll())
                         .bg(cx.theme().colors().editor_background)
                         .when(!brush_enabled && !show_brush && (blank || can_draw), |controls| {
                             controls.child(
@@ -22804,7 +22824,9 @@ impl Render for GraphiteDocumentItem {
                 }
                 Some(canvas)
                     if canvas.path_tool.as_ref().is_some_and(|tool| {
-                        tool.drag.is_some() || tool.selection_press.is_some()
+                        tool.drag.is_some()
+                            || tool.selection_press.is_some()
+                            || tool.pending_region.is_some()
                     }) =>
                 {
                     "GraphiteGdd GraphiteCanvas GraphiteCanvasPathAnchorDrag"
@@ -43467,6 +43489,13 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn at_gra_path_003_2_workspace_clears_selection_on_a_plain_canvas_click(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_path_topology_edit(cx, NativePathTopologyTest::ClearOnCanvasClick).await;
+    }
+
+    #[gpui::test]
     async fn at_gra_path_003_2_workspace_double_click_selects_a_connected_contour(
         cx: &mut TestAppContext,
     ) {
@@ -49742,6 +49771,7 @@ pub(crate) mod tests {
     enum NativePathTopologyTest {
         Pen,
         ConnectedContour,
+        ClearOnCanvasClick,
         HandleOverlay,
         HandleFromAnchor,
         CoupleHandleAnchor,
@@ -49800,6 +49830,7 @@ pub(crate) mod tests {
         } else if matches!(
             edit,
             NativePathTopologyTest::ConnectedContour
+                | NativePathTopologyTest::ClearOnCanvasClick
                 | NativePathTopologyTest::FlipCorner(NativeCornerFixture::LinearSmooth)
         ) {
             saved_vector_fixture_with_path(None, None, SavedVectorFixturePath::FullFilled).await
@@ -49983,7 +50014,10 @@ pub(crate) mod tests {
                 model.gdd_contents().expect("source archive").history_len(),
             )
         });
-        if matches!(edit, NativePathTopologyTest::ConnectedContour) {
+        if matches!(
+            edit,
+            NativePathTopologyTest::ConnectedContour | NativePathTopologyTest::ClearOnCanvasClick
+        ) {
             use graphite_std::vector::misc::ManipulatorPointId;
             use std::collections::BTreeSet;
 
@@ -50112,6 +50146,118 @@ pub(crate) mod tests {
                     assert!(!item.is_dirty(cx));
                 });
                 assert_eq!(saved_vector(window), before);
+
+                if matches!(edit, NativePathTopologyTest::ClearOnCanvasClick) {
+                    let (layer_path, empty) = item.read_with(window, |item, cx| {
+                        let (archive, document, artwork) =
+                            item.scene_path_context(cx).expect("selected saved Path");
+                        let canvas = item.scene_canvas.as_ref().expect("Canvas");
+                        let size = canvas.target.expect("Canvas target").logical_size();
+                        let empty = [
+                            DVec2::new(0.85, 0.8),
+                            DVec2::new(0.85, 0.2),
+                            DVec2::new(0.15, 0.8),
+                            DVec2::new(0.15, 0.2),
+                        ]
+                        .map(|fraction| size * fraction)
+                        .into_iter()
+                        .find(|point| archive.hit_test_canvas_artwork(document, *point).is_none())
+                        .expect("empty area in the Canvas pane");
+                        (
+                            artwork.layer_path().to_vec(),
+                            pane.origin + gpui::point(px(empty.x as f32), px(empty.y as f32)),
+                        )
+                    });
+                    let assert_selection = |window: &gpui::VisualTestContext, pending, cleared| {
+                        item.read_with(window, |item, cx| {
+                            let (_, _, artwork) =
+                                item.scene_path_context(cx).expect("active saved Path");
+                            assert_eq!(artwork.layer_path(), layer_path.as_slice());
+                            let tool = item
+                                .scene_canvas
+                                .as_ref()
+                                .and_then(|canvas| canvas.path_tool.as_ref())
+                                .expect("Path tool");
+                            assert_eq!(tool.pending_region.is_some(), pending);
+                            assert_eq!(
+                                tool.selected.len(),
+                                if cleared || !mode.points() {
+                                    0
+                                } else {
+                                    anchors.len()
+                                }
+                            );
+                            assert_eq!(
+                                tool.selected_segments.len(),
+                                if cleared || !mode.segments() {
+                                    0
+                                } else {
+                                    segments.len()
+                                }
+                            );
+                            assert!(Arc::ptr_eq(&item.model.read(cx).revision, &baseline.0));
+                            assert!(!item.is_dirty(cx));
+                        });
+                    };
+                    let default = gpui::Modifiers::default();
+                    for (position, modifiers, cancel) in [
+                        (location, default, true),
+                        (location, default, false),
+                        (empty, default, false),
+                        (
+                            empty,
+                            gpui::Modifiers {
+                                shift: true,
+                                ..default
+                            },
+                            false,
+                        ),
+                        (
+                            empty,
+                            gpui::Modifiers {
+                                alt: true,
+                                ..default
+                            },
+                            false,
+                        ),
+                        (
+                            empty,
+                            gpui::Modifiers {
+                                control: true,
+                                ..default
+                            },
+                            false,
+                        ),
+                    ] {
+                        double_click(window, default, default, false);
+                        assert_selection(window, false, false);
+                        window.simulate_event(gpui::MouseDownEvent {
+                            position,
+                            button: gpui::MouseButton::Left,
+                            modifiers,
+                            click_count: 1,
+                            first_mouse: false,
+                        });
+                        assert_selection(window, true, false);
+                        if cancel {
+                            paint(window);
+                            window.simulate_keystrokes("escape");
+                            assert_selection(window, false, false);
+                        }
+                        window.simulate_event(gpui::MouseUpEvent {
+                            position,
+                            button: gpui::MouseButton::Left,
+                            modifiers,
+                            click_count: 1,
+                        });
+                        window.run_until_parked();
+                        paint(window);
+                        assert_selection(window, false, !cancel);
+                        assert_eq!(saved_vector(window), before);
+                    }
+                    continue;
+                }
+
                 let shrink = gpui::Modifiers {
                     alt: true,
                     ..Default::default()
