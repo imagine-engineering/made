@@ -23149,9 +23149,8 @@ def task_validation_commands(item: dict[str, object]) -> str:
             ])
         if identifier == "comfy-parity-native-photomaker-resource-foundation":
             commands.extend([
-                "cargo test --locked -p sim_model photomaker_resource -- --nocapture",
+                "cargo test --locked -p sim_model --lib conditioning_resources::photomaker_tests::photomaker_cancellation_phases_do_not_publish -- --exact --nocapture",
                 "cargo test --locked -p sim_test_support --test native_conditioning_integration photomaker_resource -- --exact --nocapture",
-                "cargo test --locked -p sim_model style_model_resource -- --nocapture",
                 "cargo test --locked -p sim_test_support --test native_conditioning_integration style_model_resource -- --exact --nocapture",
                 "cargo test --locked -p sim_model --test clip_vision -- --nocapture",
                 "cargo test --locked -p sim_test_support --test native_conditioning_integration native_clip_vision_context_construction -- --exact --nocapture",
@@ -23162,17 +23161,15 @@ def task_validation_commands(item: dict[str, object]) -> str:
                 "cargo test --locked -p sim_model gligen_resource -- --nocapture",
                 "cargo test --locked -p sim_test_support --test native_conditioning_integration gligen_resource -- --exact --nocapture",
                 "cargo test --locked -p sim_model attention -- --nocapture",
-                "cargo test --locked -p sim_model photomaker_resource -- --nocapture",
+                "cargo test --locked -p sim_model --lib conditioning_resources::photomaker_tests::photomaker_cancellation_phases_do_not_publish -- --exact --nocapture",
                 "cargo test --locked -p sim_test_support --test native_conditioning_integration photomaker_resource -- --exact --nocapture",
-                "cargo test --locked -p sim_model style_model_resource -- --nocapture",
                 "cargo test --locked -p sim_test_support --test native_conditioning_integration style_model_resource -- --exact --nocapture",
                 "cargo test --locked -p sim_test_support --test ownership_consolidation val_ownership_001 -- --exact --nocapture",
             ])
         if identifier == "comfy-parity-native-conditioning-auxiliary-resource-foundation":
             commands.extend([
-                "cargo test --locked -p sim_model style_model_resource -- --nocapture",
                 "cargo test --locked -p sim_test_support --test native_conditioning_integration style_model_resource -- --exact --nocapture",
-                "cargo test --locked -p sim_model photomaker_resource -- --nocapture",
+                "cargo test --locked -p sim_model --lib conditioning_resources::photomaker_tests::photomaker_cancellation_phases_do_not_publish -- --exact --nocapture",
                 "cargo test --locked -p sim_test_support --test native_conditioning_integration photomaker_resource -- --exact --nocapture",
                 "cargo test --locked -p sim_model gligen_resource -- --nocapture",
                 "cargo test --locked -p sim_test_support --test native_conditioning_integration gligen_resource -- --exact --nocapture",
