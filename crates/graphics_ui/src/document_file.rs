@@ -8114,14 +8114,10 @@ impl GraphiteDocumentItem {
             let mut modifiers = event.modifiers;
             modifiers.shift = false;
             modifiers == gpui::Modifiers::default()
-                && canvas.path_tool.as_ref().is_some_and(|tool| {
-                    tool.selected.is_empty()
-                        || (path_mode.points()
-                            && tool
-                                .selected
-                                .iter()
-                                .all(|point| point.as_anchor().is_some()))
-                })
+                && canvas
+                    .path_tool
+                    .as_ref()
+                    .is_some_and(|tool| tool.selected.is_empty() || path_mode.points())
         });
         let selection_target = segment
             .filter(|_| translate_segment.is_none())
@@ -44394,7 +44390,7 @@ pub(crate) mod tests {
             cx,
             NativePathTopologyTest::MoveSegments {
                 extend: false,
-                with_anchor: false,
+                point: None,
             },
         )
         .await;
@@ -44409,7 +44405,7 @@ pub(crate) mod tests {
             cx,
             NativePathTopologyTest::MoveSegments {
                 extend: true,
-                with_anchor: false,
+                point: None,
             },
         )
         .await;
@@ -44424,7 +44420,22 @@ pub(crate) mod tests {
             cx,
             NativePathTopologyTest::MoveSegments {
                 extend: true,
-                with_anchor: true,
+                point: Some(NativePathSegmentPoint::Anchor),
+            },
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_path_004_2_workspace_drags_a_segment_with_a_saved_path_handle_selected(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_path_topology_edit(
+            cx,
+            NativePathTopologyTest::MoveSegments {
+                extend: true,
+                point: Some(NativePathSegmentPoint::Handle),
             },
         )
         .await;
@@ -50623,6 +50634,11 @@ pub(crate) mod tests {
         SelectedHandle,
     }
 
+    enum NativePathSegmentPoint {
+        Anchor,
+        Handle,
+    }
+
     enum NativePathTopologyTest {
         Pen,
         ConnectedContour,
@@ -50635,7 +50651,7 @@ pub(crate) mod tests {
         FlipCorner(NativeCornerFixture),
         MoveSegments {
             extend: bool,
-            with_anchor: bool,
+            point: Option<NativePathSegmentPoint>,
         },
         MoldSegment {
             mode: CanvasPathEditingMode,
@@ -52688,11 +52704,7 @@ pub(crate) mod tests {
                 }
             });
             split
-        } else if let NativePathTopologyTest::MoveSegments {
-            extend,
-            with_anchor,
-        } = edit
-        {
+        } else if let NativePathTopologyTest::MoveSegments { extend, point } = edit {
             use graphite_std::vector::misc::ManipulatorPointId;
 
             let modifiers = gpui::Modifiers {
@@ -52724,8 +52736,15 @@ pub(crate) mod tests {
                 let canvas = item.scene_canvas.as_ref().expect("Canvas");
                 assert_eq!(canvas.path_editing_mode, expected_mode);
             });
+            let with_anchor = matches!(&point, Some(NativePathSegmentPoint::Anchor));
+            let with_handle = matches!(&point, Some(NativePathSegmentPoint::Handle));
+            let drag_modifiers = if with_handle {
+                Default::default()
+            } else {
+                modifiers
+            };
             let (first, first_position, first_endpoints) = first_segment(window);
-            let (target, start_position, endpoints) = if extend {
+            let (target, start_position, endpoints) = if extend && !with_handle {
                 segment_at(window, 1)
             } else {
                 (first, first_position, first_endpoints)
@@ -52774,8 +52793,30 @@ pub(crate) mod tests {
                 click_graph_point(window, position, gpui::MouseButton::Left, modifiers);
                 anchor
             });
+            let other_handle = with_handle.then(|| {
+                click(window, "GRAPHITE-GDD-PATH-HANDLE-OVERLAY");
+                click(window, "MENU_ITEM-All Handles");
+                let (second, _, _) = segment_at(window, 1);
+                let point = ManipulatorPointId::EndHandle(second);
+                let marker = item.read_with(window, |item, cx| {
+                    let (archive, document, artwork) =
+                        item.scene_path_context(cx).expect("selected Path");
+                    archive
+                        .canvas_path_handle_markers(document, &artwork)
+                        .expect("visible saved controls")
+                        .into_iter()
+                        .find(|control| control.point == point)
+                        .expect("disjoint control")
+                });
+                let position = pane.origin
+                    + gpui::point(px(marker.position.x as f32), px(marker.position.y as f32));
+                assert!(pane.contains(&position));
+                click_graph_point(window, position, gpui::MouseButton::Left, modifiers);
+                marker
+            });
             let selected_points = other_anchor
                 .map(ManipulatorPointId::Anchor)
+                .or(other_handle.as_ref().map(|marker| marker.point))
                 .into_iter()
                 .collect::<Vec<_>>();
             let selected_before = if extend { vec![first] } else { Vec::new() };
@@ -52818,10 +52859,16 @@ pub(crate) mod tests {
                     (anchor, target)
                 })
                 .collect::<Vec<_>>();
-            let begin = |window: &mut gpui::VisualTestContext| {
-                window.simulate_mouse_down(start, gpui::MouseButton::Left, modifiers);
+            let snapping = |window: &gpui::VisualTestContext| {
+                item.read_with(window, |item, cx| {
+                    let (_, document, _) = item.scene_path_context(cx).expect("saved Path");
+                    document.snapping_state.snapping_enabled
+                })
+            };
+            let begin = |window: &mut gpui::VisualTestContext, expect_snap| {
+                window.simulate_mouse_down(start, gpui::MouseButton::Left, drag_modifiers);
                 paint(window);
-                window.simulate_mouse_move(finish, gpui::MouseButton::Left, modifiers);
+                window.simulate_mouse_move(finish, gpui::MouseButton::Left, drag_modifiers);
                 window.run_until_parked();
                 paint(window);
                 item.read_with(window, |item, cx| {
@@ -52846,17 +52893,44 @@ pub(crate) mod tests {
                         selection
                     );
                     assert!(preview.segments.is_some(), "selected segment preview");
+                    let mut moved = delta;
+                    if let Some(original) = &other_handle {
+                        let control = preview
+                            .handles
+                            .as_ref()
+                            .expect("preview controls")
+                            .iter()
+                            .find(|control| control.point == original.point)
+                            .expect("preview selected control");
+                        moved = control.position - original.position;
+                        if expect_snap {
+                            let (_, document, _) = item.scene_path_context(cx).expect("saved Path");
+                            let tolerance = document.snapping_state.tolerance;
+                            assert!(!moved.abs_diff_eq(delta, 1e-3));
+                            assert!((moved - delta).length() <= tolerance + 1e-3);
+                        } else {
+                            assert!(moved.abs_diff_eq(delta, 1e-3));
+                        }
+                    }
                     let anchors = preview.anchors.as_ref().expect("segment preview anchors");
                     assert!(expected_positions.iter().all(|(id, expected)| {
+                        let expected = if moved_anchors.contains(id) {
+                            *expected - delta + moved
+                        } else {
+                            *expected
+                        };
                         anchors.iter().any(|(anchor, position)| {
-                            *anchor == *id && position.abs_diff_eq(*expected, 1e-3)
+                            *anchor == *id && position.abs_diff_eq(expected, 1e-3)
                         })
                     }));
                 });
             };
-            begin(window);
+            if with_handle && !snapping(window) {
+                click(window, "GRAPHITE-GDD-CANVAS-SNAPPING");
+            }
+            begin(window, with_handle);
             window.simulate_keystrokes("escape");
-            window.simulate_mouse_up(finish, gpui::MouseButton::Left, modifiers);
+            window.simulate_mouse_up(finish, gpui::MouseButton::Left, drag_modifiers);
             paint(window);
             assert_eq!(saved_vector(window), before);
             item.read_with(window, |item, cx| {
@@ -52870,8 +52944,12 @@ pub(crate) mod tests {
                 assert!(Arc::ptr_eq(&item.model.read(cx).revision, &baseline.0));
             });
 
-            begin(window);
-            window.simulate_mouse_up(finish, gpui::MouseButton::Left, modifiers);
+            if with_handle {
+                click(window, "GRAPHITE-GDD-CANVAS-SNAPPING");
+                assert!(!snapping(window));
+            }
+            begin(window, false);
+            window.simulate_mouse_up(finish, gpui::MouseButton::Left, drag_modifiers);
             window.run_until_parked();
             paint(window);
             let moved = saved_vector(window);
@@ -52882,6 +52960,12 @@ pub(crate) mod tests {
                     ManipulatorPointId::PrimaryHandle(id),
                     ManipulatorPointId::EndHandle(id),
                 ] {
+                    if other_handle
+                        .as_ref()
+                        .is_some_and(|marker| marker.point == control)
+                    {
+                        continue;
+                    }
                     let after = control.get_position(&moved);
                     let Some(before_position) = control.get_position(&before) else {
                         assert!(after.is_none());
@@ -52904,7 +52988,22 @@ pub(crate) mod tests {
             for (id, expected) in expected_positions {
                 assert!(anchor_position(window, id).abs_diff_eq(expected, 1e-3));
             }
-            item.read_with(window, |item, _| {
+            item.read_with(window, |item, cx| {
+                if let Some(original) = &other_handle {
+                    let (archive, document, artwork) =
+                        item.scene_path_context(cx).expect("edited saved Path");
+                    let control = archive
+                        .canvas_path_handle_markers(document, &artwork)
+                        .expect("saved controls")
+                        .into_iter()
+                        .find(|control| control.point == original.point)
+                        .expect("saved selected control");
+                    assert!(
+                        control
+                            .position
+                            .abs_diff_eq(original.position + delta, 1e-3)
+                    );
+                }
                 let tool = item
                     .scene_canvas
                     .as_ref()
