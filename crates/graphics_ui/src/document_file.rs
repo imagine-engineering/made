@@ -8119,10 +8119,6 @@ impl GraphiteDocumentItem {
                     .as_ref()
                     .filter(|click| {
                         click.selected.len() > 1
-                            && click
-                                .selected
-                                .iter()
-                                .all(|point| point.as_handle().is_some())
                             && canvas
                                 .path_tool
                                 .as_ref()
@@ -8210,10 +8206,6 @@ impl GraphiteDocumentItem {
                     }
                 } else if let Some(click) = point_click.as_ref().filter(|click| {
                     click.selected.len() > 1
-                        && click
-                            .selected
-                            .iter()
-                            .all(|point| point.as_anchor().is_some())
                         && canvas
                             .path_tool
                             .as_ref()
@@ -8556,11 +8548,7 @@ impl GraphiteDocumentItem {
                     .finish_anchor_group(motion.pointer_at(drag.start))
                     .map(|(edit, selected)| {
                         if let Some(tool) = &mut canvas.path_tool {
-                            tool.selected.retain(|point| {
-                                point
-                                    .as_anchor()
-                                    .is_some_and(|point| selected.contains(&point))
-                            });
+                            tool.selected.retain(|point| selected.contains(point));
                         }
                         edit.map(|edit| CanvasPathEdit::Path(Box::new(edit)))
                     }),
@@ -42395,7 +42383,7 @@ pub(crate) mod tests {
     async fn at_gra_path_004_2_workspace_drags_and_reopens_a_saved_path_handle(
         cx: &mut TestAppContext,
     ) {
-        check_native_saved_path_handle_drag(cx, false, false).await;
+        check_native_saved_path_handle_drag(cx, SavedPathDragCase::Handle).await;
     }
 
     #[gpui::test]
@@ -42403,21 +42391,46 @@ pub(crate) mod tests {
     async fn at_gra_path_008_2_native_workspace_locks_the_saved_path_handle_angle(
         cx: &mut TestAppContext,
     ) {
-        check_native_saved_path_handle_drag(cx, true, false).await;
+        check_native_saved_path_handle_drag(cx, SavedPathDragCase::AngleLock).await;
     }
 
     #[gpui::test]
     async fn at_gra_path_004_2_workspace_drags_and_reopens_selected_saved_path_handles(
         cx: &mut TestAppContext,
     ) {
-        check_native_saved_path_handle_drag(cx, false, true).await;
+        check_native_saved_path_handle_drag(cx, SavedPathDragCase::Handles).await;
     }
 
-    async fn check_native_saved_path_handle_drag(
+    #[gpui::test]
+    async fn at_gra_path_004_2_workspace_drags_mixed_saved_path_selection_from_anchor(
         cx: &mut TestAppContext,
-        check_angle_lock: bool,
-        move_selection: bool,
     ) {
+        check_native_saved_path_handle_drag(cx, SavedPathDragCase::MixedFromAnchor).await;
+    }
+
+    #[gpui::test]
+    async fn at_gra_path_004_2_workspace_drags_mixed_saved_path_selection_from_handle(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_saved_path_handle_drag(cx, SavedPathDragCase::MixedFromHandle).await;
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SavedPathDragCase {
+        Handle,
+        Handles,
+        AngleLock,
+        MixedFromAnchor,
+        MixedFromHandle,
+    }
+
+    async fn check_native_saved_path_handle_drag(cx: &mut TestAppContext, case: SavedPathDragCase) {
+        let check_angle_lock = case == SavedPathDragCase::AngleLock;
+        let mixed = matches!(
+            case,
+            SavedPathDragCase::MixedFromAnchor | SavedPathDragCase::MixedFromHandle
+        );
+        let move_selection = mixed || case == SavedPathDragCase::Handles;
         let full_fixture = check_angle_lock || move_selection;
         let SavedVectorFixture {
             original,
@@ -42511,6 +42524,32 @@ pub(crate) mod tests {
         let [(point, start), (other, other_start), ..] = original_handles.as_slice() else {
             panic!("expected two cubic handles");
         };
+        let selected_anchor = mixed.then(|| {
+            let vector = source_topology.as_ref().expect("original F-PATH Vector");
+            let anchor = other.get_anchor(vector).expect("other handle's anchor");
+            assert_ne!(point.get_anchor(vector), Some(anchor));
+            let (_, position) = original_anchors
+                .iter()
+                .find(|(id, _)| *id == anchor)
+                .expect("selected anchor marker");
+            (anchor, *position)
+        });
+        let (secondary_point, secondary_position) =
+            selected_anchor.map_or((*other, *other_start), |(anchor, position)| {
+                (
+                    graphite_std::vector::misc::ManipulatorPointId::Anchor(anchor),
+                    position,
+                )
+            });
+        let selected_control_moves = |control: graphite_std::vector::misc::ManipulatorPointId| {
+            control == *point
+                || if let Some((anchor, _)) = selected_anchor {
+                    control.get_anchor(source_topology.as_ref().expect("original F-PATH Vector"))
+                        == Some(anchor)
+                } else {
+                    move_selection && control == *other
+                }
+        };
         let (history, revision) = item.read_with(window, |item, cx| {
             let model = item.model.read(cx);
             (
@@ -42523,9 +42562,14 @@ pub(crate) mod tests {
             ..Default::default()
         };
         let offset = DVec2::new(19., -13.);
-        let start = in_window(*start);
+        let handle_start = in_window(*start);
+        let (target, start) = if case == SavedPathDragCase::MixedFromAnchor {
+            (secondary_point, in_window(secondary_position))
+        } else {
+            (*point, handle_start)
+        };
         let destination = start + gpui::point(px(offset.x as f32), px(offset.y as f32));
-        let assert_selected_handles = |window: &gpui::VisualTestContext| {
+        let assert_drag_selection = |window: &gpui::VisualTestContext| {
             item.read_with(window, |item, _| {
                 let tool = item
                     .scene_canvas
@@ -42534,22 +42578,27 @@ pub(crate) mod tests {
                     .expect("Path tool");
                 assert_eq!(tool.selected.len(), 2);
                 assert!(tool.selected.contains(point));
-                assert!(tool.selected.contains(other));
+                assert!(tool.selected.contains(&secondary_point));
             });
         };
         let begin_drag = |window: &mut gpui::VisualTestContext, modifiers: gpui::Modifiers| {
             if move_selection {
-                click_graph_point(window, start, gpui::MouseButton::Left, Default::default());
                 click_graph_point(
                     window,
-                    in_window(*other_start),
+                    handle_start,
+                    gpui::MouseButton::Left,
+                    Default::default(),
+                );
+                click_graph_point(
+                    window,
+                    in_window(secondary_position),
                     gpui::MouseButton::Left,
                     gpui::Modifiers {
                         shift: true,
                         ..Default::default()
                     },
                 );
-                assert_selected_handles(window);
+                assert_drag_selection(window);
             }
             window.simulate_mouse_down(start, gpui::MouseButton::Left, Default::default());
             paint(window);
@@ -42561,7 +42610,7 @@ pub(crate) mod tests {
             window.run_until_parked();
             paint(window);
             if move_selection {
-                assert_selected_handles(window);
+                assert_drag_selection(window);
             }
             item.read_with(window, |item, cx| {
                 assert!(Arc::ptr_eq(&item.model.read(cx).revision, &revision));
@@ -42571,7 +42620,7 @@ pub(crate) mod tests {
                     .as_ref()
                     .and_then(|tool| tool.drag.as_ref())
                     .expect("handle drag");
-                assert_eq!(drag.target.point(), Some(*point));
+                assert_eq!(drag.target.point(), Some(target));
                 assert_eq!(drag.motion.modifiers.alt, modifiers.alt);
                 assert_eq!(drag.motion.modifiers.shift, modifiers.shift);
                 assert!(drag.motion.offset.abs_diff_eq(offset, 1e-3));
@@ -42601,11 +42650,26 @@ pub(crate) mod tests {
                     .find(|handle| handle.point == *other)
                     .expect("independent handle");
                 if move_selection {
-                    assert!(
-                        other_handle
-                            .position
-                            .abs_diff_eq(*other_start + offset, 1e-3)
-                    );
+                    for (point, position) in &original_handles {
+                        let marker = handles
+                            .iter()
+                            .find(|marker| marker.point == *point)
+                            .expect("draft control");
+                        let expected = if selected_control_moves(*point) {
+                            *position + offset
+                        } else {
+                            *position
+                        };
+                        assert!(marker.position.abs_diff_eq(expected, 1e-3));
+                    }
+                    if let Some((anchor, position)) = selected_anchor {
+                        let anchors = preview.anchors.as_ref().expect("draft anchor markers");
+                        let (_, actual) = anchors
+                            .iter()
+                            .find(|(id, _)| *id == anchor)
+                            .expect("moved anchor");
+                        assert!(actual.abs_diff_eq(position + offset, 1e-3));
+                    }
                 } else {
                     assert!(other_handle.position.abs_diff_eq(*other_start, 1e-9));
                 }
@@ -42722,14 +42786,31 @@ pub(crate) mod tests {
         window.run_until_parked();
         paint(window);
         let edited = geometry(window);
-        assert_eq!(edited.0, original_anchors);
+        assert_eq!(edited.0.len(), original_anchors.len());
+        for ((point, position), (after_point, actual)) in original_anchors.iter().zip(&edited.0) {
+            assert_eq!(point, after_point);
+            let expected = if selected_anchor.is_some_and(|(anchor, _)| anchor == *point) {
+                *position + offset
+            } else {
+                *position
+            };
+            assert!(actual.abs_diff_eq(expected, 1e-3));
+        }
         assert_eq!(edited.1[0].0, *point);
         assert!(edited.1[0].1.abs_diff_eq(saved_handle, 1e-3));
         if move_selection {
-            assert_selected_handles(window);
-            assert_eq!(edited.1[1].0, *other);
-            assert!(edited.1[1].1.abs_diff_eq(*other_start + offset, 1e-3));
-            assert_eq!(edited.1[2..], original_handles[2..]);
+            assert_drag_selection(window);
+            assert_eq!(edited.1.len(), original_handles.len());
+            for ((point, position), (after_point, actual)) in original_handles.iter().zip(&edited.1)
+            {
+                assert_eq!(point, after_point);
+                let expected = if selected_control_moves(*point) {
+                    *position + offset
+                } else {
+                    *position
+                };
+                assert!(actual.abs_diff_eq(expected, 1e-3));
+            }
         } else {
             assert_eq!(edited.1[1], (*other, *other_start));
         }
@@ -42791,8 +42872,21 @@ pub(crate) mod tests {
         if let Some(original) = source_topology {
             let reopened_vector = selected_f_path_vector(&document, &artwork);
             assert_f_path_fixture(&reopened_vector);
-            assert_f_path_topology(&original, &reopened_vector);
+            assert_f_path_connectivity(&original, &reopened_vector);
+            if !mixed {
+                assert_eq!(original.point_domain, reopened_vector.point_domain);
+            }
+            assert_eq!(
+                original.colinear_manipulators,
+                reopened_vector.colinear_manipulators
+            );
         }
+        assert_eq!(
+            reopened
+                .canvas_path_anchor_positions(&document, &artwork)
+                .expect("reopened anchors"),
+            edited.0
+        );
         let handles = reopened
             .canvas_path_handle_markers(&document, &artwork)
             .expect("reopened controls");
@@ -42867,6 +42961,11 @@ pub(crate) mod tests {
 
     fn assert_f_path_topology(original: &graphite_std::Vector, changed: &graphite_std::Vector) {
         assert_eq!(original.point_domain, changed.point_domain);
+        assert_f_path_connectivity(original, changed);
+    }
+
+    fn assert_f_path_connectivity(original: &graphite_std::Vector, changed: &graphite_std::Vector) {
+        assert_eq!(original.point_domain.ids(), changed.point_domain.ids());
         assert_eq!(original.segment_domain.ids(), changed.segment_domain.ids());
         assert_eq!(
             original.segment_domain.start_point(),
