@@ -1762,9 +1762,16 @@ impl GddCanvasPathDragGesture {
         &mut self,
         point: ManipulatorPointId,
         points: &[ManipulatorPointId],
+        extend: bool,
     ) -> Result<HashSet<ManipulatorPointId>, GddArchiveError> {
-        let group = points.iter().copied().collect::<HashSet<_>>();
-        if group.len() < 2 || group.len() != points.len() || !group.contains(&point) {
+        let mut group = points.iter().copied().collect::<HashSet<_>>();
+        if group.len() != points.len() {
+            return Err(GddArchiveError::InvalidPathAnchorGeometry);
+        }
+        if extend {
+            group.insert(point);
+        }
+        if group.len() < 2 || !group.contains(&point) {
             return Err(GddArchiveError::InvalidPathAnchorGeometry);
         }
         let vector = self
@@ -1772,11 +1779,10 @@ impl GddCanvasPathDragGesture {
             .network_interface
             .compute_modified_vector(self.layer)
             .ok_or(GddArchiveError::InvalidPathAnchorGeometry)?;
-        for &point in points {
+        for &point in &group {
             if point.get_position(&vector).is_none() {
                 return Err(GddArchiveError::InvalidPathAnchorGeometry);
             }
-            self.shape.select_point_by_layer_and_id(point, self.layer);
             if let Some(anchor) = point.as_anchor() {
                 self.anchor_group.insert(anchor);
             }
@@ -1785,6 +1791,9 @@ impl GddCanvasPathDragGesture {
                 self.group_handles
                     .extend(vector.other_colinear_handle(handle));
             }
+        }
+        for &point in points {
+            self.shape.select_point_by_layer_and_id(point, self.layer);
         }
         Ok(group)
     }
@@ -12061,7 +12070,11 @@ impl InspectedGddV1 {
             scale,
             pointer,
         )?;
-        let group = gesture.seed_group(ManipulatorPointId::Anchor(anchor.point), points)?;
+        let group = gesture.seed_group(
+            ManipulatorPointId::Anchor(anchor.point),
+            points,
+            pointer.shift,
+        )?;
         gesture.dispatch(source_canvas_path_mouse_down(), pointer)?;
         if gesture.selection().collect::<HashSet<_>>() != group {
             return Err(GddArchiveError::InvalidPathAnchorGeometry);
@@ -12256,7 +12269,7 @@ impl InspectedGddV1 {
         let expected = if selected.is_empty() {
             HashSet::from([point])
         } else {
-            gesture.seed_group(point, selected)?
+            gesture.seed_group(point, selected, false)?
         };
         gesture.dispatch(source_canvas_path_mouse_down(), pointer)?;
         if gesture.selection().collect::<HashSet<_>>() != expected {

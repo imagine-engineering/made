@@ -291,6 +291,8 @@ pub(crate) enum CanvasPathTarget {
     AnchorGroup {
         point: graphite_std::vector::PointId,
         gesture: Box<GddCanvasPathDragGesture>,
+        extend_selection: bool,
+        added_to_selection: bool,
     },
     DirectHandle(Arc<GddCanvasPathHandle>),
     Transform(Box<GddCanvasPathTransformGesture>),
@@ -342,6 +344,13 @@ impl CanvasPathTarget {
         CanvasPathMotion {
             offset,
             modifiers: match self {
+                Self::AnchorGroup {
+                    extend_selection: true,
+                    ..
+                } => gpui::Modifiers {
+                    shift: modifiers.shift,
+                    ..Default::default()
+                },
                 Self::Anchor(_) | Self::AnchorGroup { .. } => gpui::Modifiers::default(),
                 Self::DirectHandle(_)
                 | Self::Handle { .. }
