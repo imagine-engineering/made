@@ -925,6 +925,16 @@ DECISION_APPENDICES[41] = DECISION_APPENDICES[41].replace(
     "| Checkpoint saved state and release | `sim_tensor::CheckpointRecord` for saved inputs/witnesses/needs-grad/release; `sim_tensor::CheckpointExecution` for ephemeral outputs/modes/autocast/recompute/callable lifecycle | Operation and breadth checkpoint wrappers with focused source arity only | A wrapper-owned saved-input/version/descriptor/needs-grad list, recompute engine, or release transition |",
 )
 
+SD15_E2E_RUNNER = (
+    "mkdir -p target/comfy-parity && "
+    'SIM_SD15_GPUI_EVIDENCE_DIR=$(mktemp -d "$PWD/target/comfy-parity/sd15-gpui.XXXXXXXX") && '
+    "export SIM_SD15_GPUI_EVIDENCE_DIR && "
+    "cargo test --locked -p sim_test_support --test native_diffusion_e2e "
+    "val_native_e2e_002 -- --exact && "
+    "cargo test --locked -p sim_ui --features test-support --test native_diffusion_interaction "
+    "val_native_e2e_002_gpui -- --ignored --exact"
+)
+
 VALIDATIONS = {
     "VAL-CATALOG-001": ("Catalog and source closure", "catalog", "Pinned source trees, checksum-locked base snapshot inputs, and every checked-in generator", "Run `regenerate_all.py --check-twice`, compare hashes, verify the source-snapshot manifest, reconcile registries and every source-file disposition against master feature IDs, and fail on stale output, unstable IDs, orphan, collision, or duplicate IDs without pretending missing base extractors ran."),
     "VAL-CANCEL-001": ("Canonical cancellation ownership", "domain/architecture", "The repository-wide Comfy cancellation definition/call-site inventory plus tensor, plugin, headless, transport, and worker adapters", "Require exactly one production cancellation-state definition in sim_types; exercise monotonic clone visibility, domain-error mappings, first-writer reason preservation, transport shutdown, worker Cancel projection, and the 16 MiB frame/4 MiB event bounds without treating the development oracle token as production."),
@@ -24197,6 +24207,8 @@ def task_validation_commands(item: dict[str, object]) -> str:
             "cargo test --locked --manifest-path crates/sim_plugin_host/provider_components/Cargo.toml",
             "./script/clippy --manifest-path crates/sim_plugin_host/provider_components/Cargo.toml --locked",
         ])
+    if identifier == "comfy-parity-native-diffusion-e2e":
+        commands.append(SD15_E2E_RUNNER)
     return "; ".join(commands)
 
 
@@ -24848,6 +24860,8 @@ def validation_runner(identifier: str) -> str:
         return "python3 crates/sim_test_support/parity/generate_documentation_catalogs.py"
     if identifier == "VAL-CLI-001":
         return "cargo test -p zed --features sim-test-support sim_cli_contract"
+    if identifier == "VAL-NATIVE-E2E-002":
+        return SD15_E2E_RUNNER
     if identifier == "VAL-FOUNDATION-001":
         return "cargo test -p sim_test_support val_foundation_001"
     if identifier == "VAL-PROTOCOL-001":
@@ -25006,6 +25020,13 @@ def write_validation() -> None:
     for identifier, (title, layer, fixture, procedure) in VALIDATIONS.items():
         directory = "sim-parity" if identifier in sim_artifact_ids else "comfy-parity"
         pass_artifact = f"exit status 0 plus `target/{directory}/{identifier.casefold()}.json` containing fixture digests, environment/backend identity, per-case results, and no unexplained skipped row."
+        if identifier == "VAL-NATIVE-E2E-002":
+            pass_artifact += (
+                " The exact GPUI runner writes `val-native-e2e-002-gpui.json` and its "
+                "committed PNG in the fresh `SIM_SD15_GPUI_EVIDENCE_DIR`. The combined run "
+                "requires the private worker receipt and GPUI result from the same pinned workflow. "
+                "The pinned reference-CPU performance gate requires a separate release measurement."
+            )
         if identifier in {"VAL-CLIP-001", "VAL-PATCH-001", "VAL-VAE-001", "VAL-CONTROLNET-001", "VAL-CONDITIONING-001"}:
             pass_artifact = (
                 f"exit status 0 plus `target/{directory}/{identifier.casefold()}.json` "

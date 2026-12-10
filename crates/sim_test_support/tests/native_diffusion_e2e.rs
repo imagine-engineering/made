@@ -374,6 +374,19 @@ fn val_native_e2e_002() -> Result<(), Box<dyn Error>> {
         "VAL-NATIVE-E2E-002 failures: {cases:#?}"
     );
     write_artifact(&cases, fixture.root(), &actual_png)?;
+    if let Some(directory) = std::env::var_os("SIM_SD15_GPUI_EVIDENCE_DIR") {
+        let handoff = json!({
+            "plan": plan,
+            "worker": env!("CARGO_BIN_EXE_sim_native_diffusion_worker_fixture"),
+            "fixture_directory": NativeDiffusionFixture::checked_in().root(),
+            "workflow_sha256": format!("{:x}", Sha256::digest(WORKFLOW)),
+            "output_sha256": format!("{:x}", Sha256::digest(&actual_png)),
+        });
+        fs::write(
+            PathBuf::from(directory).join("sd15-worker-handoff.json"),
+            serde_json::to_vec_pretty(&handoff)?,
+        )?;
+    }
     Ok(())
 }
 
@@ -538,7 +551,8 @@ fn write_artifact(
     let artifact = json!({
         "validation_id": "VAL-NATIVE-E2E-002",
         "validation": "VAL-NATIVE-E2E-002",
-        "scope": "native-sd15-tiny-worker-gpui-e2e",
+        "scope": "native-sd15-tiny-worker-e2e",
+        "separate_acceptance_evidence": ["native_gpui_interaction", "pinned_reference_cpu_performance"],
         "environment": {
             "operating_system": std::env::consts::OS,
             "architecture": std::env::consts::ARCH,

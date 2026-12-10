@@ -1,22 +1,33 @@
+use anyhow::{Context as _, Result, ensure};
 use gpui::{AppContext as _, MouseButton, TestAppContext, WeakEntity, px};
+use serde::Deserialize;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use sim_runtime::{
+    AssetNamespace, AssetRoots, AssetService, AttemptEventKind, AttemptState,
     CanonicalClipCacheIdentities, CanonicalConditioningCacheIdentities,
     CanonicalNativeDiffusionCacheIdentities, CanonicalVaeCacheIdentities, CompiledPlan,
     ExecutionControlCommand, ExecutionControlCommandKind, ExecutionController, ExecutionDataSource,
-    ExecutionFailure, ExecutionPresentationService, ExecutionSnapshotStatus, NativeDiffusionBundle,
-    NativeDiffusionProvider, NativeImageRuntimeError, ProfileId, SelectionMode,
-    WorkflowStorageProvider, compile_native_diffusion_workflow,
+    ExecutionEventBus, ExecutionFailure, ExecutionOutputAvailability, ExecutionPresentationOwner,
+    ExecutionPresentationService, ExecutionSnapshotStatus, NATIVE_IMAGE_REGISTRY_VERSION,
+    NativeDiffusionBundle, NativeDiffusionProvider, NativeExecutionController,
+    NativeExecutionControllerConfig, NativeImageRuntimeError, ProfileId, SelectionMode,
+    WorkerLaunchConfig, WorkflowStorageProvider, compile_native_diffusion_workflow,
 };
 use sim_tensor::{CancellationToken, CpuBackend, ExecutionContext};
-use sim_types::AttemptId;
+use sim_types::{AttemptId, WorkerId};
 use sim_ui::{
     ExecutionPlanProvider, ExecutionPlanRequest, ExecutionUiModel, GlobalExecutionUiModel,
     GraphWorkspaceItem, GraphWorkspaceModel, WorkflowOpenState,
 };
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
+use std::{
+    fs,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
 };
 use uuid::Uuid;
 
@@ -279,4 +290,247 @@ async fn native_diffusion_keyboard_and_pointer_queue_exact_plan(cx: &mut TestApp
         model.read_with(window, |model, _| model.active_profile_id()),
         Some(PROFILE)
     );
+}
+
+#[derive(Deserialize)]
+struct Sd15WorkerHandoff {
+    plan: CompiledPlan,
+    worker: PathBuf,
+    fixture_directory: PathBuf,
+    workflow_sha256: String,
+    output_sha256: String,
+}
+
+#[gpui::test(seed = 37038)]
+#[ignore = "requires the fresh VAL-NATIVE-E2E-002 worker handoff"]
+fn val_native_e2e_002_gpui(cx: &mut TestAppContext) {
+    execute_sd15_in_gpui(cx).expect("execute the pinned SD15 workflow through the GPUI graph");
+}
+
+fn execute_sd15_in_gpui(cx: &mut TestAppContext) -> Result<()> {
+    let evidence_directory = std::env::var_os("SIM_SD15_GPUI_EVIDENCE_DIR")
+        .map(PathBuf::from)
+        .context("SIM_SD15_GPUI_EVIDENCE_DIR must identify the fresh worker handoff")?;
+    let handoff: Sd15WorkerHandoff = serde_json::from_slice(&fs::read(
+        evidence_directory.join("sd15-worker-handoff.json"),
+    )?)?;
+    handoff.plan.validate_integrity()?;
+    ensure!(handoff.workflow_sha256 == format!("{:x}", Sha256::digest(WORKFLOW)));
+    ensure!(handoff.plan.output_nodes == [sim_types::NodeId::from("7")]);
+
+    let directory = tempfile::tempdir()?;
+    let mut root_paths = Vec::new();
+    for (namespace, name) in [
+        (AssetNamespace::Input, "input"),
+        (AssetNamespace::Output, "output"),
+        (AssetNamespace::Temporary, "temporary"),
+        (AssetNamespace::Model, "model"),
+        (AssetNamespace::Plugin, "plugin"),
+    ] {
+        let root = directory.path().join(name);
+        fs::create_dir(&root)?;
+        root_paths.push((namespace, root));
+    }
+    let model_directory = directory.path().join("model");
+    for entry in fs::read_dir(handoff.fixture_directory)? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            fs::copy(entry.path(), model_directory.join(entry.file_name()))?;
+        }
+    }
+    let roots = AssetRoots::new(PROFILE.0.to_string(), root_paths)?;
+    let assets = Arc::new(Mutex::new(AssetService::open(roots.clone())?));
+    let mut service = ExecutionPresentationService::new(16)?;
+    service.initialize_profile(
+        PROFILE,
+        ExecutionDataSource::Live,
+        ExecutionSnapshotStatus::Ready,
+    )?;
+    let presentation = ExecutionPresentationOwner::ephemeral(service);
+
+    let mut worker = WorkerLaunchConfig::new(
+        handoff.worker,
+        PROFILE,
+        WorkerId(Uuid::from_u128(0x5349_4d00_0000_0000_0000_0000_3738)),
+        NATIVE_IMAGE_REGISTRY_VERSION,
+        2 * 1024 * 1024 * 1024,
+    );
+    worker.arguments = vec![
+        "--fixture-model-root".to_owned(),
+        model_directory.to_string_lossy().into_owned(),
+    ];
+    worker.working_directory = Some(directory.path().to_path_buf());
+    worker.environment = vec![("PATH".to_owned(), String::new())];
+    worker.policy.ready_timeout = Duration::from_secs(30);
+    let config = NativeExecutionControllerConfig::new(assets, presentation.clone(), worker, true)?
+        .with_reduced_fixture_model_resources_for_test();
+    let worker_bus = ExecutionEventBus::new(128)?;
+    let events = worker_bus.subscribe();
+    let projection_bus = ExecutionEventBus::new(128)?;
+    let controller = NativeExecutionController::start(config, worker_bus)
+        .context("start the private SD15 fixture worker")?;
+
+    cx.update(|cx| -> Result<()> {
+        cx.set_global(db::AppDatabase::test_new());
+        workspace::AppState::test(cx);
+        sim_ui::init_for_profile(PROFILE, cx);
+        let model = cx.new(|_| ExecutionUiModel::new_shared(presentation, controller));
+        model.update(cx, |model, cx| -> Result<()> {
+            model.set_active_profile(PROFILE, cx)?;
+            model.register_plan_provider(
+                Arc::new(PinnedPlanProvider {
+                    plan: handoff.plan,
+                    compile_count: AtomicU64::new(0),
+                }),
+                cx,
+            );
+            model.attach_profile_event_bus(PROFILE, projection_bus.clone(), cx);
+            Ok(())
+        })?;
+        cx.set_global(GlobalExecutionUiModel(model));
+        Ok(())
+    })?;
+
+    let graph = GraphWorkspaceModel::open(
+        "Pinned SD15 workflow",
+        "sd15-tiny-v1",
+        WorkflowStorageProvider::Draft,
+        WORKFLOW.to_vec(),
+    )?;
+    ensure!(
+        !graph.is_read_only(),
+        "pinned SD15 workflow opened read-only: {:?}",
+        graph.read_only_diagnostic()
+    );
+    let (item, window) =
+        cx.add_window_view(|_, cx| GraphWorkspaceItem::new(graph, WeakEntity::new_invalid(), cx));
+    item.update(window, |item, cx| -> Result<()> {
+        ensure!(
+            item.select_node("7".into(), SelectionMode::Replace, cx),
+            "select pinned SD15 output: {:?}",
+            item.model().last_error
+        );
+        Ok(())
+    })?;
+    window.run_until_parked();
+    let execute = window
+        .debug_bounds("SIM-EXECUTE-BUTTON")
+        .context("SD15 graph should expose its Execute control")?;
+    window.simulate_mouse_move(execute.center(), None::<MouseButton>, Default::default());
+    window.run_until_parked();
+    let execute = window
+        .debug_bounds("SIM-EXECUTE-BUTTON")
+        .context("SD15 graph should keep Execute visible on hover")?;
+    window.simulate_mouse_down(execute.center(), MouseButton::Left, Default::default());
+    window.run_until_parked();
+    window.simulate_mouse_up(execute.center(), MouseButton::Left, Default::default());
+    window.run_until_parked();
+
+    let attempt = item.read_with(window, |item, cx| {
+        ensure!(item.model().selected_node_identifiers() == ["7".into()]);
+        item.active_execution_presentation_for_test(cx)
+            .with_context(|| {
+                format!(
+                    "GPUI Execute did not queue SD15: {:?}",
+                    item.model().last_error
+                )
+            })
+    })?;
+    // The real worker runs outside GPUI's simulated clock. Relay its events on the test thread.
+    let worker_events = std::thread::scope(|scope| -> Result<_> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let worker_receiver = &events;
+        let attempt_id = attempt.attempt_id;
+        let reader = scope.spawn(move || {
+            let collect_events = || -> Result<Vec<_>> {
+                let mut worker_events = Vec::new();
+                loop {
+                    let event = worker_receiver.recv_blocking()?;
+                    if event.attempt_id != attempt_id {
+                        continue;
+                    }
+                    let terminal = matches!(
+                        event.kind,
+                        AttemptEventKind::Succeeded
+                            | AttemptEventKind::Failed { .. }
+                            | AttemptEventKind::Cancelled
+                            | AttemptEventKind::Interrupted { .. }
+                            | AttemptEventKind::RecoveryInterrupted { .. }
+                    );
+                    worker_events.push(event);
+                    if terminal {
+                        return Ok(worker_events);
+                    }
+                }
+            };
+            sender.send(collect_events())
+        });
+        let result = receiver.recv_timeout(Duration::from_secs(600));
+        events.close();
+        reader
+            .join()
+            .map_err(|_| anyhow::anyhow!("SD15 worker event reader panicked"))??;
+        result.with_context(|| format!("waiting for terminal SD15 attempt {attempt_id:?}"))?
+    })?;
+    let terminal = worker_events.last().context("no SD15 worker events")?;
+    ensure!(
+        terminal.kind == AttemptEventKind::Succeeded,
+        "SD15 worker ended with {:?}",
+        terminal.kind
+    );
+    for event in worker_events {
+        projection_bus.publish(event)?;
+    }
+    window.run_until_parked();
+    let state = item
+        .read_with(window, |item, cx| {
+            item.active_execution_presentation_for_test(cx)
+        })
+        .context("the graph should retain the terminal SD15 attempt")?;
+    ensure!(state.attempt_id == attempt.attempt_id && state.state == AttemptState::Succeeded);
+    let [output] = state.outputs.as_slice() else {
+        anyhow::bail!(
+            "expected exactly one committed SD15 output, got {:?}",
+            state.outputs
+        );
+    };
+    ensure!(output.node_id == sim_types::NodeId::from("7") && output.media_type == "image/png");
+    let ExecutionOutputAvailability::Ready {
+        reference,
+        byte_length,
+    } = &output.availability
+    else {
+        anyhow::bail!(
+            "committed SD15 output was not available: {:?}",
+            output.availability
+        );
+    };
+    let identity = roots.identity_from_reference(reference)?;
+    let output_bytes = fs::read(roots.test_resolve_existing(&identity)?)?;
+    let output_sha256 = format!("{:x}", Sha256::digest(&output_bytes));
+    ensure!(output_bytes.len() as u64 == *byte_length);
+    ensure!(
+        output_sha256 == handoff.output_sha256,
+        "SD15 output bytes differed from the worker E2E"
+    );
+    fs::write(
+        evidence_directory.join("sd15-gpui-output.png"),
+        &output_bytes,
+    )?;
+    let receipt = json!({
+        "validation_id": "VAL-NATIVE-E2E-002",
+        "scope": "native-sd15-tiny-gpui-and-private-worker",
+        "workflow_sha256": handoff.workflow_sha256,
+        "output_sha256": output_sha256,
+        "cases": {
+            "execute_pointer_queues_pinned_plan": true,
+            "graph_projects_real_worker_success": true,
+            "committed_png_matches_exact_worker_output": true,
+        },
+    });
+    fs::write(
+        evidence_directory.join("val-native-e2e-002-gpui.json"),
+        serde_json::to_vec_pretty(&receipt)?,
+    )?;
+    Ok(())
 }

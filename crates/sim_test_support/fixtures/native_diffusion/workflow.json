@@ -5,6 +5,7 @@
   "nodes": [
     {
       "id": "1", "type": "CheckpointLoaderSimple", "pos": [0, 0], "size": [240, 100],
+      "flags": {}, "order": 0, "mode": 0,
       "inputs": [],
       "outputs": [
         {"name":"model","type":"MODEL","links":[3]},
@@ -16,24 +17,28 @@
     },
     {
       "id":"2", "type":"CLIPTextEncode", "pos":[280,-120], "size":[240,100],
+      "flags": {}, "order": 1, "mode": 0,
       "inputs":[{"name":"clip","type":"CLIP","link":1}],
       "outputs":[{"name":"conditioning","type":"CONDITIONING","links":[4]}],
       "properties":{"widget_input_names":["text"]}, "widgets_values":["a test"]
     },
     {
       "id":"3", "type":"CLIPTextEncode", "pos":[280,40], "size":[240,100],
+      "flags": {}, "order": 2, "mode": 0,
       "inputs":[{"name":"clip","type":"CLIP","link":2}],
       "outputs":[{"name":"conditioning","type":"CONDITIONING","links":[5]}],
       "properties":{"widget_input_names":["text"]}, "widgets_values":[""]
     },
     {
       "id":"4", "type":"EmptyLatentImage", "pos":[280,200], "size":[240,120],
+      "flags": {}, "order": 3, "mode": 0,
       "inputs":[], "outputs":[{"name":"latent","type":"LATENT","links":[6]}],
       "properties":{"widget_input_names":["width","height","batch_size"]},
       "widgets_values":[32,32,1]
     },
     {
       "id":"5", "type":"KSampler", "pos":[560,0], "size":[280,300],
+      "flags": {}, "order": 4, "mode": 0,
       "inputs":[
         {"name":"model","type":"MODEL","link":3},
         {"name":"positive","type":"CONDITIONING","link":4},
@@ -46,14 +51,17 @@
     },
     {
       "id":"6", "type":"VAEDecode", "pos":[880,0], "size":[220,100],
+      "flags": {}, "order": 5, "mode": 0,
       "inputs":[
         {"name":"samples","type":"LATENT","link":7},
         {"name":"vae","type":"VAE","link":8}
       ],
+      "properties": {},
       "outputs":[{"name":"image","type":"IMAGE","links":[9]}], "widgets_values":[]
     },
     {
       "id":"7", "type":"SaveImage", "pos":[1140,0], "size":[220,140],
+      "flags": {}, "order": 6, "mode": 0,
       "inputs":[{"name":"images","type":"IMAGE","link":9}],
       "outputs":[{"name":"images","type":"IMAGE","links":[]}],
       "properties":{"widget_input_names":["filename_prefix"]},
