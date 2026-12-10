@@ -301,6 +301,7 @@ pub(crate) enum CanvasPathTarget {
     ShapeEndpoint(Box<GddCanvasShapeEndpointGesture>),
     Handle {
         gesture: Box<GddCanvasPathDragGesture>,
+        group_point: Option<ManipulatorPointId>,
     },
     MoldSegment {
         gesture: Box<GddCanvasPathSegmentGesture>,
@@ -314,7 +315,10 @@ impl CanvasPathTarget {
             Self::Anchor(anchor) => Some(ManipulatorPointId::Anchor(anchor.point())),
             Self::AnchorGroup { point, .. } => Some(ManipulatorPointId::Anchor(*point)),
             Self::DirectHandle(handle) => Some(handle.point()),
-            Self::Handle { gesture } => gesture.selected_handle(),
+            Self::Handle {
+                gesture,
+                group_point,
+            } => group_point.or_else(|| gesture.selected_handle()),
             Self::MoldSegment { .. }
             | Self::Transform(_)
             | Self::Drawing(_)

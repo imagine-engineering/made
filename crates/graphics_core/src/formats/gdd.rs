@@ -4,7 +4,7 @@ use graphite_editor::messages::tool::common_functionality::{
     gizmos::shape_gizmos::circle_arc_radius_handle::{RadiusHandle, RadiusHandleState},
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fmt,
     io::{self, Cursor, Read, Seek, SeekFrom, Write},
     ops::{Bound, Deref},
@@ -1761,6 +1761,14 @@ impl GddCanvasPathDragGesture {
     ) -> Result<Option<GddCanvasPathHandleEdit>, GddArchiveError> {
         self.release(pointer)?;
         self.edit()
+    }
+
+    pub fn finish_handle_group(
+        mut self,
+        pointer: GddCanvasPathPointer,
+    ) -> Result<(Option<GddCanvasPathHandleEdit>, Vec<ManipulatorPointId>), GddArchiveError> {
+        self.release(pointer)?;
+        Ok((self.edit()?, self.selection().collect()))
     }
 
     pub fn finish_anchor_group(
@@ -12067,13 +12075,32 @@ impl InspectedGddV1 {
         scale: f64,
         pointer: GddCanvasPathPointer,
     ) -> Result<GddCanvasPathDragGesture, GddArchiveError> {
+        self.start_canvas_path_handle_gesture_with_selection(
+            document,
+            selection,
+            (handle, &[]),
+            size,
+            scale,
+            pointer,
+        )
+    }
+
+    pub fn start_canvas_path_handle_gesture_with_selection(
+        &self,
+        document: &DocumentMessageHandler,
+        selection: &GddCanvasArtworkHit,
+        (handle, selected): (&GddCanvasPathHandle, &[ManipulatorPointId]),
+        size: DVec2,
+        scale: f64,
+        pointer: GddCanvasPathPointer,
+    ) -> Result<GddCanvasPathDragGesture, GddArchiveError> {
         if !Arc::ptr_eq(&handle.snapshot, &self.snapshot) {
             return Err(GddArchiveError::StaleGraphNode);
         }
         self.start_canvas_path_handle_drag(
             document,
             selection,
-            (handle.storage_id, handle.point),
+            (handle.storage_id, handle.point, selected),
             size,
             scale,
             pointer,
@@ -12130,7 +12157,7 @@ impl InspectedGddV1 {
         self.start_canvas_path_handle_drag(
             document,
             selection,
-            (anchor.storage_id, handle.to_manipulator_point()),
+            (anchor.storage_id, handle.to_manipulator_point(), &[]),
             size,
             scale,
             pointer,
@@ -12210,7 +12237,7 @@ impl InspectedGddV1 {
         &self,
         document: &DocumentMessageHandler,
         selection: &GddCanvasArtworkHit,
-        (storage_id, point): (StorageNodeId, ManipulatorPointId),
+        (storage_id, point, selected): (StorageNodeId, ManipulatorPointId, &[ManipulatorPointId]),
         size: DVec2,
         scale: f64,
         pointer: GddCanvasPathPointer,
@@ -12223,8 +12250,32 @@ impl InspectedGddV1 {
             },
             pointer,
         )?;
+        let expected = if selected.is_empty() {
+            HashSet::from([point])
+        } else {
+            let vector = document
+                .network_interface
+                .compute_modified_vector(gesture.layer)
+                .ok_or(GddArchiveError::InvalidPathAnchorGeometry)?;
+            let group = selected.iter().copied().collect::<HashSet<_>>();
+            if group.len() < 2
+                || group.len() != selected.len()
+                || !group.contains(&point)
+                || group.iter().any(|point| {
+                    point.as_handle().is_none() || point.get_position(&vector).is_none()
+                })
+            {
+                return Err(GddArchiveError::InvalidPathAnchorGeometry);
+            }
+            for &point in selected {
+                gesture
+                    .shape
+                    .select_point_by_layer_and_id(point, gesture.layer);
+            }
+            group
+        };
         gesture.dispatch(source_canvas_path_mouse_down(), pointer)?;
-        if gesture.selected_handle() != Some(point) {
+        if gesture.selection().collect::<HashSet<_>>() != expected {
             return Err(GddArchiveError::UnsupportedCanvasPathHandle);
         }
         Ok(gesture)
