@@ -14,6 +14,9 @@ use sim_tensor::{
 use std::{error::Error, fs, path::Path, sync::Arc};
 
 const MEMORY_LIMIT: u64 = 256 * 1024 * 1024;
+const MANIFEST: &str = include_str!(
+    "../../sim_test_support/fixtures/models/audio-encoder-resource-foundation/manifest.json"
+);
 const ORACLE: &str = include_str!(
     "../../sim_test_support/fixtures/models/audio-encoder-resource-foundation/oracle.json"
 );
@@ -237,6 +240,7 @@ fn audio_encoder_profiles_normalize_and_select_source_exactly() -> Result<(), Bo
 
 #[test]
 fn audio_encoder_reduced_oracles_are_exact_and_transactional() -> Result<(), Box<dyn Error>> {
+    let manifest: Value = serde_json::from_str(MANIFEST)?;
     let document: Value = serde_json::from_str(ORACLE)?;
     assert_eq!(
         document.get("format").and_then(Value::as_str),
@@ -251,6 +255,20 @@ fn audio_encoder_reduced_oracles_are_exact_and_transactional() -> Result<(), Box
         format!("{:x}", Sha256::digest(ORACLE.as_bytes())),
         ORACLE_SHA256
     );
+    assert_eq!(
+        manifest.get("generator_sha256").and_then(Value::as_str),
+        Some(generator_sha256.as_str()),
+        "the resource manifest must pin the current oracle generator",
+    );
+    assert_eq!(
+        manifest.get("oracle_sha256").and_then(Value::as_str),
+        Some(ORACLE_SHA256),
+        "the resource manifest must pin the exact oracle bytes",
+    );
+    let manifest_sources = manifest
+        .get("source_sha256")
+        .and_then(Value::as_object)
+        .ok_or("resource manifest source provenance is missing")?;
     let pinned_sources = document
         .get("pinned_sources")
         .and_then(Value::as_object)
@@ -266,6 +284,14 @@ fn audio_encoder_reduced_oracles_are_exact_and_transactional() -> Result<(), Box
     ] {
         assert_eq!(
             pinned_sources.get(path).and_then(Value::as_str),
+            Some(expected)
+        );
+        let name = Path::new(path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or("pinned source path has no file name")?;
+        assert_eq!(
+            manifest_sources.get(name).and_then(Value::as_str),
             Some(expected)
         );
     }

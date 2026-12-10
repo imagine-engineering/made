@@ -14,6 +14,6 @@
   "fixture_kind": "reduced",
   "certified_device": "CPU",
   "certified_dtype": "F32",
-  "generator_sha256": "47f772bc44a1f3aeb927fe911556775b5b157bcba3977b4200d6c440a8190dad",
-  "oracle_sha256": "873985e347289929433a8a66918ab17db19f9309e9ae13521ef7ef7d8943a218"
+  "generator_sha256": "1cc0139f326045551cc98b528b8c16ebd42417f612180b68ff3583606c4d16d5",
+  "oracle_sha256": "0de3239ec997d308eb620ec9422d29ad0aeeb1989f7b48d13b9438da3b7eb4f3"
 }
