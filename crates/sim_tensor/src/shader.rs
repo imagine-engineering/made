@@ -2,7 +2,7 @@ use crate::{CpuBackend, ExecutionContext, ImageTensor, TensorError};
 use naga::{ShaderStage, front::glsl};
 use std::{
     fmt,
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, Mutex, OnceLock, mpsc},
     time::Duration,
 };
 use thiserror::Error;
@@ -105,6 +105,7 @@ enum WgpuNativeShaderState {
         device: Arc<wgpu::Device>,
         queue: Arc<wgpu::Queue>,
         adapter_name: String,
+        device_loss: Arc<OnceLock<String>>,
         execution_lock: Mutex<()>,
         _instance: Arc<wgpu::Instance>,
     },
@@ -174,11 +175,25 @@ impl WgpuNativeShaderExecutor {
             trace: wgpu::Trace::Off,
         }))
         .map_err(|error| NativeShaderError::BackendUnavailable(error.to_string()))?;
+        let device_loss = Arc::new(OnceLock::new());
+        device.set_device_lost_callback({
+            let device_loss = Arc::clone(&device_loss);
+            move |reason, message| {
+                device_loss.get_or_init(|| {
+                    if message.is_empty() {
+                        format!("{reason:?}")
+                    } else {
+                        message
+                    }
+                });
+            }
+        });
         Ok(Self {
             state: WgpuNativeShaderState::Ready {
                 device: Arc::new(device),
                 queue: Arc::new(queue),
                 adapter_name,
+                device_loss,
                 execution_lock: Mutex::new(()),
                 _instance: instance,
             },
@@ -233,13 +248,14 @@ impl NativeShaderExecutor for WgpuNativeShaderExecutor {
             .map_err(|_| NativeShaderError::Cancelled)?;
         validate_request(request)?;
         let compiled = compile_fragment_source(&request.fragment_source)?;
-        let (device, queue, execution_lock) = match &self.state {
+        let (device, queue, device_loss, execution_lock) = match &self.state {
             WgpuNativeShaderState::Ready {
                 device,
                 queue,
+                device_loss,
                 execution_lock,
                 ..
-            } => (device, queue, execution_lock),
+            } => (device, queue, device_loss, execution_lock),
             WgpuNativeShaderState::Unavailable(reason) => {
                 return Err(NativeShaderError::BackendUnavailable(reason.clone()));
             }
@@ -247,7 +263,16 @@ impl NativeShaderExecutor for WgpuNativeShaderExecutor {
         let _guard = execution_lock.lock().map_err(|_| {
             NativeShaderError::DeviceLost("shader execution lock is poisoned".to_owned())
         })?;
-        execute_wgpu(device, queue, request, &compiled, _backend, context)
+        check_device_loss(device_loss)?;
+        execute_wgpu(
+            device,
+            queue,
+            device_loss,
+            request,
+            &compiled,
+            _backend,
+            context,
+        )
     }
 }
 
@@ -332,6 +357,7 @@ fn validate_request(request: &NativeShaderRequest) -> Result<(), NativeShaderErr
 fn execute_wgpu(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
+    device_loss: &OnceLock<String>,
     request: &NativeShaderRequest,
     compiled: &CompiledNativeShader,
     backend: &CpuBackend,
@@ -617,16 +643,18 @@ fn execute_wgpu(
         }
         let submission = queue.submit([encoder.finish()]);
         #[cfg(test)]
-        tests::cancellation_rendezvous(tests::CancellationPhase::Submitted)?;
+        tests::shader_rendezvous(tests::ShaderPhase::Submitted)?;
         if let Err(error) = wait_for_submission(device, submission, &context.cancellation) {
             if let Some(validation_error) = pollster::block_on(validation_scope.pop()) {
                 return Err(NativeShaderError::Compilation(validation_error.to_string()));
             }
             return Err(error);
         }
+        check_device_loss(device_loss)?;
         for (output_index, buffer) in readback_buffers.iter().enumerate() {
             let values = readback_f32(
                 device,
+                device_loss,
                 buffer,
                 request.width,
                 request.height,
@@ -646,6 +674,7 @@ fn execute_wgpu(
         .cancellation
         .check()
         .map_err(|_| NativeShaderError::Cancelled)?;
+    check_device_loss(device_loss)?;
     let outputs = output_values
         .into_iter()
         .map(|values| {
@@ -953,8 +982,16 @@ fn wait_for_submission(
     }
 }
 
+fn check_device_loss(device_loss: &OnceLock<String>) -> Result<(), NativeShaderError> {
+    if let Some(reason) = device_loss.get() {
+        return Err(NativeShaderError::DeviceLost(reason.clone()));
+    }
+    Ok(())
+}
+
 fn readback_f32(
     device: &wgpu::Device,
+    device_loss: &OnceLock<String>,
     buffer: &wgpu::Buffer,
     width: u32,
     height: u32,
@@ -970,11 +1007,12 @@ fn readback_f32(
             }
         });
     #[cfg(test)]
-    tests::cancellation_rendezvous(tests::CancellationPhase::MappingRequested)?;
+    tests::shader_rendezvous(tests::ShaderPhase::MappingRequested)?;
     let mapped = loop {
         cancellation
             .check()
             .map_err(|_| NativeShaderError::Cancelled)?;
+        check_device_loss(device_loss)?;
         match receiver.try_recv() {
             Ok(result) => break result,
             Err(mpsc::TryRecvError::Empty) => match device.poll(wgpu::PollType::Wait {
@@ -992,6 +1030,11 @@ fn readback_f32(
         }
     };
     mapped.map_err(|error| NativeShaderError::DeviceLost(error.to_string()))?;
+    // A completed map can outlive the buffer if the same poll delivers device loss.
+    device
+        .poll(wgpu::PollType::Poll)
+        .map_err(|error| NativeShaderError::DeviceLost(error.to_string()))?;
+    check_device_loss(device_loss)?;
     let mapped = buffer.slice(..).get_mapped_range();
     let row_values = width as usize * 4;
     let mut values = Vec::new();
@@ -1198,26 +1241,24 @@ mod tests {
     const TEST_MEMORY_LIMIT_BYTES: u64 = 4 * 1024 * 1024;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(super) enum CancellationPhase {
+    pub(super) enum ShaderPhase {
         Submitted,
         MappingRequested,
     }
 
-    struct CancellationRendezvous {
-        phase: CancellationPhase,
-        reached: mpsc::SyncSender<CancellationPhase>,
+    struct ShaderRendezvous {
+        phase: ShaderPhase,
+        reached: mpsc::SyncSender<ShaderPhase>,
         resume: mpsc::Receiver<()>,
     }
 
     thread_local! {
-        static CANCELLATION_RENDEZVOUS: std::cell::RefCell<Option<CancellationRendezvous>> =
+        static SHADER_RENDEZVOUS: std::cell::RefCell<Option<ShaderRendezvous>> =
             const { std::cell::RefCell::new(None) };
     }
 
-    pub(super) fn cancellation_rendezvous(
-        phase: CancellationPhase,
-    ) -> Result<(), NativeShaderError> {
-        let rendezvous = CANCELLATION_RENDEZVOUS.with(|slot| {
+    pub(super) fn shader_rendezvous(phase: ShaderPhase) -> Result<(), NativeShaderError> {
+        let rendezvous = SHADER_RENDEZVOUS.with(|slot| {
             let mut slot = slot.borrow_mut();
             if slot
                 .as_ref()
@@ -1614,10 +1655,7 @@ void main() {{
     #[test]
     fn submitted_and_mapping_cancellation_recreate_exact_shader_outputs()
     -> Result<(), NativeShaderError> {
-        for phase in [
-            CancellationPhase::Submitted,
-            CancellationPhase::MappingRequested,
-        ] {
+        for phase in [ShaderPhase::Submitted, ShaderPhase::MappingRequested] {
             let executor = match WgpuNativeShaderExecutor::new() {
                 Ok(executor) => executor,
                 Err(NativeShaderError::BackendUnavailable(reason)) => {
@@ -1654,8 +1692,8 @@ void main() {{
                         height: 1,
                     };
                     let input_bytes = backend.memory_snapshot().current_bytes;
-                    CANCELLATION_RENDEZVOUS.with(|slot| {
-                        *slot.borrow_mut() = Some(CancellationRendezvous {
+                    SHADER_RENDEZVOUS.with(|slot| {
+                        *slot.borrow_mut() = Some(ShaderRendezvous {
                             phase,
                             reached: reached_sender,
                             resume: resume_receiver,
@@ -1734,6 +1772,112 @@ void main() {{
             drop(executor);
             assert_eq!(backend.memory_snapshot().current_bytes, 0);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn mapping_device_loss_releases_shader_memory_and_allows_retry() -> Result<(), NativeShaderError>
+    {
+        let executor = match WgpuNativeShaderExecutor::new() {
+            Ok(executor) => executor,
+            Err(NativeShaderError::BackendUnavailable(reason)) => {
+                eprintln!("shader device-loss adapter unavailable: {reason}");
+                assert!(!reason.is_empty());
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let WgpuNativeShaderState::Ready {
+            device,
+            adapter_name,
+            ..
+        } = &executor.state
+        else {
+            return Err(NativeShaderError::BackendUnavailable(
+                "missing test device".to_owned(),
+            ));
+        };
+        eprintln!("shader device-loss adapter: {adapter_name}");
+        let (backend, authority) = CpuWorkspaceAuthority::create_backend(TEST_MEMORY_LIMIT_BYTES)?;
+        let cancellation = CancellationToken::default();
+        let context = tensor_context(&authority, &cancellation)?;
+        let request = NativeShaderRequest {
+            fragment_source: "#version 300 es\nprecision highp float;\nlayout(location = 0) out vec4 fragColor0;\nvoid main() { fragColor0 = vec4(0.25, 0.5, 0.75, 1.0); }".to_owned(),
+            images: vec![ImageTensor::from_f32(
+                &backend, &context, 1, 1, 1, 3, &[0.25, 0.5, 0.75],
+            )?],
+            floats: Vec::new(),
+            ints: Vec::new(),
+            bools: Vec::new(),
+            curves: Vec::new(),
+            width: 1,
+            height: 1,
+        };
+
+        let input_bytes = backend.memory_snapshot().current_bytes;
+        let (reached_sender, reached_receiver) = mpsc::sync_channel(1);
+        let (resume_sender, resume_receiver) = mpsc::sync_channel(1);
+        let result = std::thread::scope(|scope| -> Result<_, NativeShaderError> {
+            let destroyer = scope.spawn(move || -> Result<(), NativeShaderError> {
+                let phase = reached_receiver
+                    .recv_timeout(Duration::from_secs(30))
+                    .map_err(|error| {
+                        NativeShaderError::DeviceLost(format!(
+                            "readback did not reach mapping: {error}"
+                        ))
+                    })?;
+                assert_eq!(phase, ShaderPhase::MappingRequested);
+                device.destroy();
+                resume_sender.send(()).map_err(|error| {
+                    NativeShaderError::DeviceLost(format!("readback did not resume: {error}"))
+                })
+            });
+            SHADER_RENDEZVOUS.with(|slot| {
+                *slot.borrow_mut() = Some(ShaderRendezvous {
+                    phase: ShaderPhase::MappingRequested,
+                    reached: reached_sender,
+                    resume: resume_receiver,
+                });
+            });
+            let result = executor.execute(&request, &backend, &context);
+            SHADER_RENDEZVOUS.with(|slot| *slot.borrow_mut() = None);
+            destroyer.join().map_err(|_| {
+                NativeShaderError::DeviceLost("device destruction thread panicked".to_owned())
+            })??;
+            Ok(result)
+        })?;
+        assert!(
+            matches!(result, Err(NativeShaderError::DeviceLost(_))),
+            "{result:?}"
+        );
+        assert_eq!(backend.memory_snapshot().current_bytes, input_bytes);
+
+        let rejected = executor.execute(&request, &backend, &context);
+        assert!(
+            matches!(rejected, Err(NativeShaderError::DeviceLost(_))),
+            "{rejected:?}"
+        );
+        assert_eq!(backend.memory_snapshot().current_bytes, input_bytes);
+
+        let fresh_executor = WgpuNativeShaderExecutor::new()?;
+        let result = fresh_executor.execute(&request, &backend, &context)?;
+        let actual = result
+            .outputs
+            .iter()
+            .map(ImageTensor::to_f32_vec)
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(
+            actual,
+            vec![
+                vec![0.25, 0.5, 0.75, 1.0],
+                vec![0.0; 4],
+                vec![0.0; 4],
+                vec![0.0; 4]
+            ]
+        );
+        drop(result);
+        drop(request);
+        assert_eq!(backend.memory_snapshot().current_bytes, 0);
         Ok(())
     }
 
