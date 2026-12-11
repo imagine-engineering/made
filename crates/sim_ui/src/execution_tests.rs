@@ -78,6 +78,33 @@ const RUNTIME_PRESENTATION_SOURCE: &str = include_str!(concat!(
 ));
 
 #[test]
+fn cpu_job_details_show_current_and_persisted_allocator_budgets() {
+    let mut backend = EffectiveNativeBackendState {
+        device: DeviceId::CPU,
+        device_name: "Zed native Rust CPU".to_owned(),
+        architecture: Some("aarch64".to_owned()),
+        total_memory_bytes: None,
+        allocation_limit_bytes: Some(8 * 1024 * 1024 * 1024),
+        memory_limit_bytes: 4 * 1024 * 1024 * 1024,
+        memory_in_use_bytes: 0,
+        memory_policy: MemoryPolicy::Balanced,
+        supported_operation_rows: 1,
+        deterministic_operation_rows: 1,
+    };
+    assert_eq!(
+        effective_memory_label_for_test(&backend),
+        "0 / 4294967296 bytes · 8589934592 bytes allocator ceiling · balanced"
+    );
+
+    backend.total_memory_bytes = backend.allocation_limit_bytes;
+    backend.memory_limit_bytes = 8 * 1024 * 1024 * 1024;
+    assert_eq!(
+        effective_memory_label_for_test(&backend),
+        "0 / 8589934592 bytes · balanced"
+    );
+}
+
+#[test]
 fn effective_backend_memory_label_includes_ceiling_and_physical_capacity() {
     let backend = EffectiveNativeBackendState {
         device: DeviceId::new(sim_types::DeviceKind::Mlu, 2),

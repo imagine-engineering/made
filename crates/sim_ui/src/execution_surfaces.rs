@@ -7,7 +7,7 @@ use sim_runtime::{
     AttemptId, AttemptPresentation, AttemptState, ExecutionControlCommandKind, ExecutionFailure,
     ExecutionSnapshot, ExecutionSnapshotStatus,
 };
-use sim_types::RequestId;
+use sim_types::{DeviceKind, RequestId};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
@@ -1349,14 +1349,29 @@ fn effective_device_label(backend: &sim_runtime::EffectiveNativeBackendState) ->
 }
 
 fn effective_memory_label(backend: &sim_runtime::EffectiveNativeBackendState) -> String {
-    backend.total_memory_bytes.map_or_else(
-        || {
-            format!(
+    // Previously persisted CPU attempts stored the allocator budget in this field.
+    let physical_capacity = backend
+        .total_memory_bytes
+        .filter(|_| backend.device.kind() != DeviceKind::Cpu);
+    physical_capacity.map_or_else(
+        || match backend.allocation_limit_bytes {
+            Some(allocation_limit_bytes)
+                if allocation_limit_bytes != backend.memory_limit_bytes =>
+            {
+                format!(
+                    "{} / {} bytes · {} bytes allocator ceiling · {}",
+                    backend.memory_in_use_bytes,
+                    backend.memory_limit_bytes,
+                    allocation_limit_bytes,
+                    backend.memory_policy.as_str()
+                )
+            }
+            _ => format!(
                 "{} / {} bytes · {}",
                 backend.memory_in_use_bytes,
                 backend.memory_limit_bytes,
                 backend.memory_policy.as_str()
-            )
+            ),
         },
         |total_memory_bytes| match backend.allocation_limit_bytes {
             Some(allocation_limit_bytes) if allocation_limit_bytes != total_memory_bytes => {

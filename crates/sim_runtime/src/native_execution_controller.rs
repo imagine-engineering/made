@@ -1237,7 +1237,10 @@ fn project_effective_native_backend(
             |value| value.name().to_owned(),
         ),
         architecture: properties.and_then(|value| value.architecture().map(str::to_owned)),
-        total_memory_bytes: properties.map(|value| value.total_memory_bytes()),
+        // The CPU backend uses its allocator budget as its capability capacity.
+        total_memory_bytes: properties
+            .filter(|value| value.device().kind() != sim_types::DeviceKind::Cpu)
+            .map(|value| value.total_memory_bytes()),
         allocation_limit_bytes: properties.map(|value| value.allocation_limit_bytes()),
         memory_limit_bytes,
         memory_in_use_bytes: 0,
@@ -23300,6 +23303,29 @@ mod tests {
             .cache_dependencies(&context, &inputs)
             .expect_err("pre-cancelled input identity discovery must fail");
         assert_eq!(error, cancellation_failure(CancellationError));
+        Ok(())
+    }
+
+    #[test]
+    fn cpu_worker_properties_project_allocator_budget_without_physical_capacity()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use sim_tensor::TensorBackend as _;
+
+        let allocator_limit = 8 * 1024 * 1024 * 1024;
+        let (backend, _) = CpuWorkspaceAuthority::create_backend(allocator_limit)?;
+        let worker = backend.capabilities().to_worker_capabilities()?;
+        let accepted = BackendCapabilityMatrix::try_from(worker)?;
+        let attempt_limit = 4 * 1024 * 1024 * 1024;
+
+        let effective =
+            project_effective_native_backend(&accepted, attempt_limit, MemoryPolicy::Balanced);
+
+        assert_eq!(effective.device, DeviceId::CPU);
+        assert_eq!(effective.total_memory_bytes, None);
+        assert_eq!(effective.allocation_limit_bytes, Some(allocator_limit));
+        assert_eq!(effective.memory_limit_bytes, attempt_limit);
+        assert_eq!(effective.memory_in_use_bytes, 0);
+        assert_eq!(effective.memory_policy, MemoryPolicy::Balanced);
         Ok(())
     }
 
