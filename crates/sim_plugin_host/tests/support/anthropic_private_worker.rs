@@ -87,13 +87,29 @@ fn native_provider_graph_reports_canonical_authority_denial() -> Result<(), Box<
     run_anthropic_private_worker(AnthropicScenario::GraphDenial)
 }
 
-struct DenyProviderInvocation;
+#[test]
+#[ignore = "requires the built private worker fixture and isolated scratch directory"]
+fn native_provider_graph_keeps_v2_unavailable_without_a_graph_actuator()
+-> Result<(), Box<dyn Error>> {
+    run_anthropic_private_worker(AnthropicScenario::GraphUnavailable)
+}
+
+#[derive(Default)]
+struct DenyProviderInvocation {
+    observed: std::sync::Mutex<Vec<(NodeId, String)>>,
+}
 
 impl sim_runtime::NativeProviderInvocationAuthority for DenyProviderInvocation {
     fn begin(
         &self,
-        _scope: sim_runtime::NativeProviderInvocationScope,
+        scope: sim_runtime::NativeProviderInvocationScope,
     ) -> Result<sim_runtime::PluginCapabilityInvocation, sim_runtime::PluginServiceError> {
+        let mut observed = self
+            .observed
+            .lock()
+            .map_err(|_| sim_runtime::PluginServiceError::ProviderPolicyDenied)?;
+        let provider_class_type = scope.provider_class_type().to_owned();
+        observed.push((scope.node_id, provider_class_type));
         Err(sim_runtime::PluginServiceError::ProviderPolicyDenied)
     }
 }
@@ -103,11 +119,13 @@ enum AnthropicScenario {
     TextRecovery,
     NativeImage,
     GraphDenial,
+    GraphUnavailable,
 }
 
 fn run_anthropic_private_worker(scenario: AnthropicScenario) -> Result<(), Box<dyn Error>> {
     let native_image = scenario == AnthropicScenario::NativeImage;
     let graph_denial = scenario == AnthropicScenario::GraphDenial;
+    let graph = graph_denial || scenario == AnthropicScenario::GraphUnavailable;
     smol::block_on(async {
         let (descriptor, fixture) = discover_fixtures()?
             .into_iter()
@@ -224,7 +242,7 @@ fn run_anthropic_private_worker(scenario: AnthropicScenario) -> Result<(), Box<d
             profile.as_str(),
             receipt_issuer.clone(),
             CALL_TIMEOUT,
-            cost_authority,
+            cost_authority.clone(),
         )?;
         let (actuator, route_receiver) = private_worker_provider_v2_actuator_route();
         executor.attach_provider_v2_actuator(actuator)?;
@@ -252,20 +270,24 @@ fn run_anthropic_private_worker(scenario: AnthropicScenario) -> Result<(), Box<d
             .map_err(|error| format!("Anthropic component synchronization failed: {error}"))?;
         let plugin = host.installed_plugin(extension)?;
         let bundle = router.active_execution_registry_bundle()?;
+        let denial_authority = Arc::new(DenyProviderInvocation::default());
         let provider_authority: Arc<dyn sim_runtime::NativeProviderInvocationAuthority> =
             if graph_denial {
-                Arc::new(DenyProviderInvocation)
+                denial_authority.clone()
             } else {
-                Arc::new(ComponentHostProviderInvocationAuthority::new(
-                    host.clone(),
-                    broker,
-                    &profile,
-                    receipt_issuer,
-                    CALL_TIMEOUT,
-                )?)
+                Arc::new(
+                    ComponentHostProviderInvocationAuthority::new(
+                        host.clone(),
+                        broker,
+                        &profile,
+                        receipt_issuer,
+                        CALL_TIMEOUT,
+                    )?
+                    .with_cost_authority(cost_authority.clone()),
+                )
             };
         let mut contexts = Vec::new();
-        let crash_cases: &[bool] = if native_image || graph_denial {
+        let crash_cases: &[bool] = if native_image || graph {
             &[false]
         } else {
             &[true, false]
@@ -306,7 +328,7 @@ fn run_anthropic_private_worker(scenario: AnthropicScenario) -> Result<(), Box<d
                     .into_parts();
             executor.attach_provider_worker_bridge(bridge)?;
             let prompt_id = PromptId(Uuid::new_v4());
-            let plan = provider_plan(&bundle, invocation, prompt_id, !graph_denial)?;
+            let plan = provider_plan(&bundle, invocation, prompt_id, !graph)?;
             let plan_digest = plan
                 .provider_execution
                 .as_ref()
@@ -355,7 +377,7 @@ fn run_anthropic_private_worker(scenario: AnthropicScenario) -> Result<(), Box<d
                 },
             )
             .await?;
-            if graph_denial {
+            if graph {
                 let failure = smol::future::race(
                     async {
                         loop {
@@ -368,7 +390,7 @@ fn run_anthropic_private_worker(scenario: AnthropicScenario) -> Result<(), Box<d
                                     return Ok::<_, Box<dyn Error>>(failure);
                                 }
                                 AttemptEventKind::Succeeded => {
-                                    return Err("denied provider graph succeeded".into());
+                                    return Err("unavailable provider graph succeeded".into());
                                 }
                                 _ => {}
                             }
@@ -376,19 +398,27 @@ fn run_anthropic_private_worker(scenario: AnthropicScenario) -> Result<(), Box<d
                     },
                     async {
                         supervisor_test_delay(CALL_TIMEOUT).await;
-                        Err("timed out waiting for the denied provider graph".into())
+                        Err("timed out waiting for the unavailable provider graph".into())
                     },
                 )
                 .await?;
                 controller
                     .shutdown()
                     .map_err(|error| format!("Anthropic controller shutdown failed: {error:?}"))?;
-                assert!(
-                    failure.message.contains(
-                        "NetworkProvider capability denied for `native provider session`"
-                    ),
-                    "{failure:?}"
-                );
+                let expected = if graph_denial {
+                    assert_eq!(
+                        denial_authority
+                            .observed
+                            .lock()
+                            .map_err(|_| "provider identity observation was poisoned")?
+                            .as_slice(),
+                        &[(NodeId::from("provider"), invocation.node_id.clone())]
+                    );
+                    "NetworkProvider capability denied for `native provider session`"
+                } else {
+                    "provider invocation is unavailable for this component"
+                };
+                assert!(failure.message.contains(expected), "{failure:?}");
                 assert!(route_receiver.try_recv().is_err());
                 assert_eq!(fs::read_dir(scratch_dir.join("output"))?.count(), 0);
                 return Ok(());

@@ -15947,7 +15947,7 @@ struct ActiveNativeExecution {
     attempt_id: AttemptId,
     cancellation: CancellationToken,
     compiled_plan_sha256: String,
-    provider_node_ids: BTreeSet<String>,
+    provider_nodes: BTreeMap<NodeId, String>,
     node_ids: BTreeSet<String>,
     model_source_binding: NativeModelSourceWorkerBinding,
     model_resource_reconstruction:
@@ -17991,14 +17991,12 @@ impl NativeControllerState {
                 .unwrap_or_else(|| {
                     format!("{:x}", Sha256::digest(lease.plan.prompt_id.0.as_bytes()))
                 });
-            let provider_node_ids: BTreeSet<String> = lease
+            let provider_nodes: BTreeMap<NodeId, String> = lease
                 .plan
                 .nodes
                 .iter()
-                .filter_map(|(node_id, node)| {
-                    (node.descriptor.effect == crate::NativeEffectClass::Provider)
-                        .then_some(node_id.0.clone())
-                })
+                .filter(|(_, node)| node.descriptor.effect == crate::NativeEffectClass::Provider)
+                .map(|(node_id, node)| (node_id.clone(), node.descriptor.class_type.clone()))
                 .collect();
             let node_ids = lease
                 .plan
@@ -18133,7 +18131,10 @@ impl NativeControllerState {
                 attempt_id: lease.attempt_id,
                 cancellation: lease.cancellation.clone(),
                 compiled_plan_sha256: compiled_plan_sha256.clone(),
-                provider_node_ids: provider_node_ids.clone(),
+                provider_node_ids: provider_nodes
+                    .keys()
+                    .map(|node_id| node_id.0.clone())
+                    .collect(),
                 lifecycle_epoch,
                 next_request_ordinal: 0,
             });
@@ -18143,7 +18144,7 @@ impl NativeControllerState {
                 attempt_id: lease.attempt_id,
                 cancellation: lease.cancellation.clone(),
                 compiled_plan_sha256,
-                provider_node_ids,
+                provider_nodes,
                 node_ids,
                 model_source_binding,
                 model_resource_reconstruction,
@@ -18878,11 +18879,15 @@ impl NativeControllerState {
                     .active
                     .as_ref()
                     .ok_or(PluginServiceWireFailure::InvalidRequest)?;
-                if start.compiled_plan_sha256 != active.compiled_plan_sha256
-                    || !active.provider_node_ids.contains(&start.node_id)
-                {
+                if start.compiled_plan_sha256 != active.compiled_plan_sha256 {
                     return Err(PluginServiceWireFailure::ProviderDenied);
                 }
+                let node_id = NodeId(start.node_id.clone());
+                let provider_class_type = active
+                    .provider_nodes
+                    .get(&node_id)
+                    .ok_or(PluginServiceWireFailure::ProviderDenied)?
+                    .clone();
                 let authority = self
                     .config
                     .provider_invocation_authority
@@ -18894,7 +18899,8 @@ impl NativeControllerState {
                         profile_id: active.profile_id,
                         prompt_id: active.prompt_id,
                         attempt_id: active.attempt_id,
-                        node_id: sim_types::NodeId(start.node_id.clone()),
+                        node_id,
+                        provider_class_type,
                         cancellation: active.cancellation.clone(),
                         start,
                     },
@@ -19987,7 +19993,7 @@ mod tests {
             attempt_id: AttemptId(Uuid::from_u128(0x4027)),
             cancellation: CancellationToken::default(),
             compiled_plan_sha256: "d".repeat(64),
-            provider_node_ids: BTreeSet::new(),
+            provider_nodes: BTreeMap::new(),
             node_ids: BTreeSet::from([node_id.0.clone()]),
             model_source_binding: fixture_model_source_binding(),
             model_resource_reconstruction: BTreeMap::from([(node_id.clone(), vec![evidence])]),
@@ -20254,7 +20260,7 @@ mod tests {
             attempt_id,
             cancellation: CancellationToken::default(),
             compiled_plan_sha256: "d".repeat(64),
-            provider_node_ids: BTreeSet::new(),
+            provider_nodes: BTreeMap::new(),
             node_ids: BTreeSet::new(),
             model_source_binding: fixture_model_source_binding(),
             model_resource_reconstruction: BTreeMap::new(),
@@ -25564,7 +25570,7 @@ mod tests {
                 attempt_id,
                 cancellation: lease.cancellation,
                 compiled_plan_sha256: "0".repeat(64),
-                provider_node_ids: BTreeSet::new(),
+                provider_nodes: BTreeMap::new(),
                 node_ids: BTreeSet::new(),
                 model_source_binding: fixture_model_source_binding(),
                 model_resource_reconstruction: BTreeMap::new(),
@@ -25697,7 +25703,7 @@ mod tests {
                 attempt_id,
                 cancellation: lease.cancellation,
                 compiled_plan_sha256: "0".repeat(64),
-                provider_node_ids: BTreeSet::new(),
+                provider_nodes: BTreeMap::new(),
                 node_ids: BTreeSet::new(),
                 model_source_binding: fixture_model_source_binding(),
                 model_resource_reconstruction: BTreeMap::new(),
@@ -25874,7 +25880,7 @@ mod tests {
                 attempt_id,
                 cancellation: lease.cancellation,
                 compiled_plan_sha256: "0".repeat(64),
-                provider_node_ids: BTreeSet::new(),
+                provider_nodes: BTreeMap::new(),
                 node_ids: BTreeSet::new(),
                 model_source_binding: fixture_model_source_binding(),
                 model_resource_reconstruction: BTreeMap::new(),
@@ -26001,7 +26007,10 @@ mod tests {
                 attempt_id,
                 cancellation: CancellationToken::default(),
                 compiled_plan_sha256: "0".repeat(64),
-                provider_node_ids: BTreeSet::from(["ProviderFixture".to_owned()]),
+                provider_nodes: BTreeMap::from([(
+                    NodeId::from("ProviderFixture"),
+                    "ProviderFixture".to_owned(),
+                )]),
                 node_ids: BTreeSet::from(["ProviderFixture".to_owned()]),
                 model_source_binding: fixture_model_source_binding(),
                 model_resource_reconstruction: BTreeMap::new(),

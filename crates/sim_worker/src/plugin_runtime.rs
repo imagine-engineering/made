@@ -606,7 +606,7 @@ impl NativeNode for WorkerNativeProviderNode {
                     .as_str()
                     .to_owned(),
                 binding_set_sha256: binding_set.bindings_sha256.clone(),
-                node_id: self.node.id.clone(),
+                node_id: context.node_id.0.clone(),
                 compiled_plan_sha256: context
                     .provider_execution()
                     .map_err(provider_node_failure)?

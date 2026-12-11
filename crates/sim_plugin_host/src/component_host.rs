@@ -2057,7 +2057,7 @@ impl NativeProviderInvocationAuthority for ComponentHostProviderInvocationAuthor
             .ok_or(PluginServiceError::ProviderResultReceiptAuthorityDenied)?;
         let price_badge = state
             .registry
-            .descriptor(&scope.start.node_id)
+            .descriptor(scope.provider_class_type())
             .and_then(|descriptor| descriptor.source_schema.as_ref())
             .and_then(|schema| schema.node.price_badge.clone());
         let binding_set = plugin
@@ -2069,7 +2069,7 @@ impl NativeProviderInvocationAuthority for ComponentHostProviderInvocationAuthor
             || !binding_set
                 .bindings
                 .iter()
-                .any(|claim| claim.node_id == scope.start.node_id)
+                .any(|claim| claim.node_id == scope.provider_class_type())
             || scope.start.maximum_response_bytes == 0
             || scope.start.maximum_response_bytes
                 > self.host.inner.invocation_maximum_response_bytes

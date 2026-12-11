@@ -147,8 +147,15 @@ pub struct NativeProviderInvocationScope {
     pub prompt_id: PromptId,
     pub attempt_id: AttemptId,
     pub node_id: NodeId,
+    pub(crate) provider_class_type: String,
     pub cancellation: CancellationToken,
     pub start: NativeProviderWorkerSessionStart,
+}
+
+impl NativeProviderInvocationScope {
+    pub fn provider_class_type(&self) -> &str {
+        &self.provider_class_type
+    }
 }
 
 pub trait NativeProviderInvocationAuthority: Send + Sync {
