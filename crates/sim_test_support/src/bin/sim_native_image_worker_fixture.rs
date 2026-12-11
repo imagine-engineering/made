@@ -4,6 +4,7 @@ const DEFAULT_WORKER_MEMORY_LIMIT_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
 fn main() -> anyhow::Result<()> {
     let memory_limit_bytes = parse_memory_limit()?;
+    sim_test_support::install_worker_recovery_pause()?;
     smol::block_on(sim_worker::run_worker_process(memory_limit_bytes))
 }
 

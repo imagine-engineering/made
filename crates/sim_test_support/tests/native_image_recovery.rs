@@ -13,16 +13,18 @@ use sha2::{Digest, Sha256};
 use sim_media::{PngLimits, encode_png_frame};
 use sim_runtime::{
     AssetNamespace, AssetRoots, AssetService, AttemptEventKind, AttemptState,
-    AuthorizedCapabilities, ExecutionCommandAck, ExecutionCommandOutcome, ExecutionControlCommand,
-    ExecutionControlCommandKind, ExecutionDataSource, ExecutionPresentationService,
-    ExecutionRecoveryInterruptionReason, ExecutionSnapshotStatus, NATIVE_IMAGE_REGISTRY_VERSION,
-    NativeImageOutputProposal, NativeImageWorkerEvent, NativeImageWorkerPlan,
-    NativeImageWorkerProgress, NativeImageWorkerProgressKind, OutputCommitReceipt, OutputCommitter,
-    OutputExecutionScope, RecoveryJournal, RetryPromptSource, RuntimeSupervisor,
-    RuntimeSupervisorError, SharedAssetService, SupervisorPolicy, WorkerHealth, WorkerLaunchConfig,
+    AuthorizedCapabilities, CompiledPlan, ExecutionCommandAck, ExecutionCommandOutcome,
+    ExecutionControlCommand, ExecutionControlCommandKind, ExecutionDataSource,
+    ExecutionPresentationService, ExecutionRecoveryInterruptionReason, ExecutionSnapshotStatus,
+    NATIVE_DIFFUSION_REGISTRY_VERSION, NATIVE_IMAGE_REGISTRY_VERSION, NativeImageOutputProposal,
+    NativeImageWorkerEvent, NativeImageWorkerPlan, NativeImageWorkerProgress,
+    NativeImageWorkerProgressKind, OutputCommitReceipt, OutputCommitter, OutputExecutionScope,
+    RecoveryJournal, RetryPromptSource, RuntimeSupervisor, RuntimeSupervisorError,
+    SharedAssetService, SupervisorPolicy, WorkerHealth, WorkerLaunchConfig,
     authorize_native_input_reader, authorize_native_output_committer,
-    compile_native_image_workflow,
+    compile_native_diffusion_workflow, compile_native_image_workflow,
 };
+use sim_test_support::NativeDiffusionFixture;
 use sim_types::{AttemptId, ProfileId, PromptId, RequestId, WorkerId, WorkerMessage};
 use uuid::Uuid;
 
@@ -31,7 +33,10 @@ mod accelerator_selection;
 
 const INPUT_FIXTURE: &[u8] = include_bytes!("../fixtures/native_image/input.json");
 const WORKFLOW_FIXTURE: &[u8] = include_bytes!("../fixtures/native_image/workflow.json");
+const DIFFUSION_WORKFLOW_FIXTURE: &[u8] =
+    include_bytes!("../fixtures/native_diffusion/workflow.json");
 const MEMORY_LIMIT_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+const DIFFUSION_MEMORY_LIMIT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const PROFILE_UUID: Uuid = Uuid::from_u128(0x5349_4d00_0000_0000_0000_0000_0000_1931);
 const PROMPT_UUID: Uuid = Uuid::from_u128(0x5349_4d00_0000_0000_0000_0000_0000_1932);
 const CRASH_ATTEMPT_UUID: Uuid = Uuid::from_u128(0x5349_4d00_0000_0000_0000_0000_0000_1933);
@@ -100,16 +105,68 @@ impl NativeRecoveryFixture {
         })
     }
 
-    fn launch_config(&self) -> WorkerLaunchConfig {
+    fn plan(&self, phase: CpuCrashPhase) -> Result<CompiledPlan, Box<dyn Error>> {
+        if !phase.is_diffusion() {
+            return Ok(compile_native_image_workflow(
+                WORKFLOW_FIXTURE,
+                &BTreeSet::new(),
+            )?);
+        }
+        let model_root = self.roots.test_root_path(AssetNamespace::Model)?;
+        for entry in fs::read_dir(NativeDiffusionFixture::checked_in().root())? {
+            let entry = entry?;
+            if entry.file_type()?.is_file() {
+                fs::copy(entry.path(), model_root.join(entry.file_name()))?;
+            }
+        }
+        Ok(compile_native_diffusion_workflow(
+            DIFFUSION_WORKFLOW_FIXTURE,
+            &BTreeSet::new(),
+            Arc::new(NativeDiffusionFixture::at(model_root)),
+        )?)
+    }
+
+    fn launch_config(&self, phase: CpuCrashPhase) -> Result<WorkerLaunchConfig, Box<dyn Error>> {
+        let (binary, registry_version) = if phase.is_diffusion() {
+            (
+                env!("CARGO_BIN_EXE_sim_native_diffusion_worker_fixture"),
+                NATIVE_DIFFUSION_REGISTRY_VERSION,
+            )
+        } else {
+            (
+                env!("CARGO_BIN_EXE_sim_native_image_worker_fixture"),
+                NATIVE_IMAGE_REGISTRY_VERSION,
+            )
+        };
         let mut config = WorkerLaunchConfig::new(
-            env!("CARGO_BIN_EXE_sim_native_image_worker_fixture"),
+            binary,
             ProfileId(PROFILE_UUID),
             WorkerId(Uuid::from_u128(0x5349_4d00_0000_0000_0000_0000_0000_1935)),
-            NATIVE_IMAGE_REGISTRY_VERSION,
-            MEMORY_LIMIT_BYTES,
+            registry_version,
+            if phase.is_diffusion() {
+                DIFFUSION_MEMORY_LIMIT_BYTES
+            } else {
+                MEMORY_LIMIT_BYTES
+            },
         );
+        if phase.is_diffusion() {
+            config.arguments = vec![
+                "--fixture-model-root".to_owned(),
+                self.roots
+                    .test_root_path(AssetNamespace::Model)?
+                    .to_str()
+                    .ok_or("the diffusion fixture model path is not UTF-8")?
+                    .to_owned(),
+            ];
+        }
         config.working_directory = Some(self.worker_directory.clone());
-        config.environment = vec![("PATH".to_owned(), String::new())];
+        config.environment = vec![
+            ("PATH".to_owned(), String::new()),
+            (
+                "SIM_TEST_RECOVERY_PAUSE_NODE".to_owned(),
+                phase.node_id().to_owned(),
+            ),
+        ];
         config.policy = SupervisorPolicy {
             heartbeat_interval: Duration::from_secs(30),
             missed_heartbeat_limit: 3,
@@ -118,13 +175,101 @@ impl NativeRecoveryFixture {
             maximum_automatic_restarts: 1,
             restart_backoff: Duration::from_millis(1),
         };
-        config
+        Ok(config)
+    }
+
+    fn await_recovery_pause(&self, timeout: Duration) -> Result<(), Box<dyn Error>> {
+        let marker = self.worker_directory.join("recovery-pause");
+        let deadline = Instant::now() + timeout;
+        while !marker.try_exists()? {
+            if Instant::now() >= deadline {
+                return Err("worker did not pause at the selected recovery boundary".into());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CpuCrashPhase {
+    Node,
+    Tensor,
+    Model,
+    Sampler,
+    Preview,
+    Output,
+}
+
+impl CpuCrashPhase {
+    fn node_id(self) -> &'static str {
+        match self {
+            Self::Node | Self::Model => "1",
+            Self::Tensor => "2",
+            Self::Preview => "4",
+            Self::Output | Self::Sampler => "5",
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Node => "node",
+            Self::Tensor => "tensor",
+            Self::Model => "model",
+            Self::Sampler => "sampler",
+            Self::Preview => "preview",
+            Self::Output => "output",
+        }
+    }
+
+    fn node_class(self) -> &'static str {
+        match self {
+            Self::Node => "LoadImage",
+            Self::Tensor => "ImageScale",
+            Self::Model => "CheckpointLoaderSimple",
+            Self::Sampler => "KSampler",
+            Self::Preview => "PreviewImage",
+            Self::Output => "SaveImage",
+        }
+    }
+
+    fn matches(self, progress: &NativeImageWorkerProgress) -> bool {
+        let correct_node =
+            progress.node_id.as_ref().map(|node| node.0.as_str()) == Some(self.node_id());
+        correct_node
+            && match self {
+                Self::Preview | Self::Output => {
+                    matches!(
+                        progress.kind,
+                        NativeImageWorkerProgressKind::OutputPrepared { .. }
+                    )
+                }
+                Self::Node | Self::Tensor | Self::Model | Self::Sampler => {
+                    matches!(
+                        progress.kind,
+                        NativeImageWorkerProgressKind::Progress { .. }
+                    )
+                }
+            }
+    }
+
+    fn is_diffusion(self) -> bool {
+        matches!(self, Self::Model | Self::Sampler)
+    }
+
+    fn expected_prepared_proposals(self) -> usize {
+        match self {
+            Self::Node | Self::Tensor | Self::Model | Self::Sampler => 0,
+            Self::Preview => 1,
+            Self::Output => 2,
+        }
     }
 }
 
 #[derive(Default)]
 struct PhaseEvidence {
     started: bool,
+    selected_phase_observed: bool,
     load_image_completed: bool,
     scale_tensor_completed: bool,
     invert_tensor_completed: bool,
@@ -142,8 +287,55 @@ struct CompletedRetry {
 #[test]
 fn val_recovery_003() -> Result<(), Box<dyn Error>> {
     let input: InputFixture = serde_json::from_slice(INPUT_FIXTURE)?;
-    let fixture = NativeRecoveryFixture::new(&input)?;
-    let mut plan = compile_native_image_workflow(WORKFLOW_FIXTURE, &BTreeSet::new())?;
+    let output_fixture = NativeRecoveryFixture::new(&input)?;
+    let mut cases: BTreeMap<_, _> = verify_recovery_at(&output_fixture, CpuCrashPhase::Output)?
+        .into_iter()
+        .map(|(name, passed)| (name.to_owned(), passed))
+        .collect();
+    for phase in [
+        CpuCrashPhase::Node,
+        CpuCrashPhase::Tensor,
+        CpuCrashPhase::Model,
+        CpuCrashPhase::Sampler,
+        CpuCrashPhase::Preview,
+    ] {
+        let fixture = NativeRecoveryFixture::new(&input)?;
+        cases.extend(
+            verify_recovery_at(&fixture, phase)?
+                .into_iter()
+                .map(|(name, passed)| (format!("{}_{name}", phase.name()), passed)),
+        );
+    }
+    for (name, passed) in accelerator_selection::accelerator_selection_contract_cases() {
+        cases.insert(name.to_owned(), passed);
+    }
+    assert!(
+        cases.values().all(|passed| *passed),
+        "VAL-RECOVERY-003 cases failed: {cases:#?}"
+    );
+    write_artifact(&output_fixture, &cases)?;
+    Ok(())
+}
+
+fn verify_recovery_at(
+    fixture: &NativeRecoveryFixture,
+    phase: CpuCrashPhase,
+) -> Result<BTreeMap<&'static str, bool>, Box<dyn Error>> {
+    let mut plan = fixture.plan(phase)?;
+    let execution_timeout = if phase.is_diffusion() {
+        Duration::from_secs(120)
+    } else {
+        Duration::from_secs(10)
+    };
+    let expected_retry_nodes = if phase.is_diffusion() { 7 } else { 5 };
+    assert_eq!(plan.nodes.len(), expected_retry_nodes);
+    assert_eq!(
+        plan.nodes
+            .get(&sim_types::NodeId::from(phase.node_id()))
+            .map(|node| node.class_type.as_str()),
+        Some(phase.node_class()),
+    );
+    let expected_retry_proposals = if phase.is_diffusion() { 1 } else { 2 };
     plan.prompt_id = PromptId(PROMPT_UUID);
     let crash_attempt = AttemptId(CRASH_ATTEMPT_UUID);
     let profile_id = ProfileId(PROFILE_UUID);
@@ -162,7 +354,7 @@ fn val_recovery_003() -> Result<(), Box<dyn Error>> {
     assert_eq!(crash_lease.attempt_id, crash_attempt);
     let mut recovery_journal = RecoveryJournal::default();
 
-    let mut supervisor = smol::block_on(RuntimeSupervisor::start(fixture.launch_config()))?;
+    let mut supervisor = smol::block_on(RuntimeSupervisor::start(fixture.launch_config(phase)?))?;
     let original_worker_process_id = supervisor.worker_process_id();
     let worker_plan = NativeImageWorkerPlan::from_asset_service(
         crash_lease.plan.clone(),
@@ -183,12 +375,14 @@ fn val_recovery_003() -> Result<(), Box<dyn Error>> {
         Duration::from_secs(5),
     ))?;
     let mut phase_evidence = PhaseEvidence::default();
-    smol::block_on(await_output_prepared(
+    smol::block_on(await_recovery_phase(
         &supervisor,
         &mut presentation,
         &mut phase_evidence,
-        Duration::from_secs(10),
+        phase,
+        execution_timeout,
     ))?;
+    fixture.await_recovery_pause(Duration::from_secs(5))?;
 
     let crash_status = smol::block_on(supervisor.terminate())?;
     let crashed_snapshot = supervisor.snapshot();
@@ -253,7 +447,7 @@ fn val_recovery_003() -> Result<(), Box<dyn Error>> {
         &mut recovery_journal,
         &fixture.assets,
         &fixture.roots,
-        Duration::from_secs(10),
+        execution_timeout,
     ))?;
     let published_after_explicit_retry = count_png_files(&fixture.roots)?;
     let output_scope = OutputExecutionScope {
@@ -301,16 +495,12 @@ fn val_recovery_003() -> Result<(), Box<dyn Error>> {
             && retry_result.result.report.outputs.is_empty(),
     );
     cases.insert(
-        "gpui_host_process_survives_owned_worker_loss",
+        "host_observes_owned_worker_process_exit",
         !crash_status.success()
             && matches!(
                 crashed_snapshot.health,
                 WorkerHealth::Exited { success: false, .. }
             ),
-    );
-    cases.insert(
-        "load_image_node_phase_completed_before_crash",
-        phase_evidence.load_image_completed,
     );
     cases.insert(
         "native_execution_started_before_kill",
@@ -326,21 +516,17 @@ fn val_recovery_003() -> Result<(), Box<dyn Error>> {
         published_after_crash == 0 && worker_owned_output_operations == 0,
     );
     cases.insert(
-        "output_phase_was_prepared_before_process_tree_kill",
-        phase_evidence.output_prepared,
+        "selected_phase_reached_before_process_tree_kill",
+        phase_evidence.selected_phase_observed,
     );
     cases.insert(
         "prepared_worker_outputs_never_enter_host_commit_ownership",
-        phase_evidence.prepared_proposal_ids.len() == 2
+        phase_evidence.prepared_proposal_ids.len() == phase.expected_prepared_proposals()
             && worker_owned_output_operations == 0
             && recovery_journal
                 .receipts_for_attempt(profile_id, plan.prompt_id, crash_attempt)
                 .next()
                 .is_none(),
-    );
-    cases.insert(
-        "preview_phase_was_prepared_before_process_tree_kill",
-        phase_evidence.preview_prepared,
     );
     cases.insert(
         "retry_is_explicit_and_uses_a_new_auditable_attempt_identity",
@@ -351,12 +537,13 @@ fn val_recovery_003() -> Result<(), Box<dyn Error>> {
     cases.insert(
         "explicit_retry_execution_succeeds",
         retry_result.result.report.state == AttemptState::Succeeded
-            && retry_result.result.executed_node_count == 5
-            && retry_result.proposals.len() == 2,
+            && retry_result.result.executed_node_count == expected_retry_nodes
+            && retry_result.proposals.len() == expected_retry_proposals,
     );
     cases.insert(
         "explicit_retry_commits_one_receipt_per_proposal",
-        retry_result.receipts.len() == 2 && published_after_explicit_retry == 2,
+        retry_result.receipts.len() == expected_retry_proposals
+            && published_after_explicit_retry == expected_retry_proposals,
     );
     cases.insert(
         "output_committer_restart_recovers_exact_scoped_receipts",
@@ -372,23 +559,25 @@ fn val_recovery_003() -> Result<(), Box<dyn Error>> {
                 })
             }),
     );
-    cases.insert(
-        "tensor_scale_phase_completed_before_crash",
-        phase_evidence.scale_tensor_completed,
-    );
-    cases.insert(
-        "tensor_invert_phase_completed_before_crash",
-        phase_evidence.invert_tensor_completed,
-    );
-    for (name, passed) in accelerator_selection::accelerator_selection_contract_cases() {
-        cases.insert(name, passed);
+    if phase == CpuCrashPhase::Output {
+        cases.insert(
+            "load_image_node_phase_completed_before_crash",
+            phase_evidence.load_image_completed,
+        );
+        cases.insert(
+            "tensor_scale_phase_completed_before_crash",
+            phase_evidence.scale_tensor_completed,
+        );
+        cases.insert(
+            "tensor_invert_phase_completed_before_crash",
+            phase_evidence.invert_tensor_completed,
+        );
+        cases.insert(
+            "preview_phase_was_prepared_before_process_tree_kill",
+            phase_evidence.preview_prepared,
+        );
     }
-    assert!(
-        cases.values().all(|passed| *passed),
-        "VAL-RECOVERY-003 cases failed: {cases:#?}"
-    );
-    write_artifact(&fixture, &cases)?;
-    Ok(())
+    Ok(cases)
 }
 
 fn queue_plan(
@@ -480,17 +669,18 @@ async fn await_private_execution_started(
     }
 }
 
-async fn await_output_prepared(
+async fn await_recovery_phase(
     supervisor: &RuntimeSupervisor,
     presentation: &mut ExecutionPresentationService,
     evidence: &mut PhaseEvidence,
+    phase: CpuCrashPhase,
     timeout: Duration,
 ) -> Result<(), Box<dyn Error>> {
     let deadline = Instant::now() + timeout;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err("timed out waiting for SaveImage output preparation".into());
+            return Err(format!("timed out waiting for the {} boundary", phase.name()).into());
         }
         let envelope = supervisor.next_event(remaining).await?;
         let WorkerMessage::Event { event } = envelope.message else {
@@ -501,8 +691,10 @@ async fn await_output_prepared(
         };
         match worker_event {
             NativeImageWorkerEvent::Progress { progress } => {
+                let selected = phase.matches(&progress);
                 record_progress(presentation, evidence, progress)?;
-                if evidence.output_prepared {
+                if selected {
+                    evidence.selected_phase_observed = true;
                     return Ok(());
                 }
             }
@@ -748,19 +940,20 @@ fn target_directory() -> Result<PathBuf, Box<dyn Error>> {
 
 fn write_artifact(
     fixture: &NativeRecoveryFixture,
-    cases: &BTreeMap<&str, bool>,
+    cases: &BTreeMap<String, bool>,
 ) -> Result<(), Box<dyn Error>> {
     let directory = target_directory()?.join("comfy-parity");
     fs::create_dir_all(&directory)?;
     let artifact = json!({
         "validation_id": "VAL-RECOVERY-003",
         "validation": "VAL-RECOVERY-003",
-        "scope": "native-image-worker-crash-recovery",
+        "scope": "native-cpu-worker-crash-recovery",
         "environment": {
             "operating_system": std::env::consts::OS,
             "architecture": std::env::consts::ARCH,
             "backend": "native-rust-cpu",
             "worker_binary": "sim_native_image_worker_fixture",
+            "diffusion_worker_binary": "sim_native_diffusion_worker_fixture",
             "process_ownership": "owned_process_tree",
             "python_or_javascript_runtime": false
         },
@@ -768,33 +961,32 @@ fn write_artifact(
             "input_declaration_sha256": format!("{:x}", Sha256::digest(INPUT_FIXTURE)),
             "input_png_sha256": format!("{:x}", Sha256::digest(&fixture.input_png)),
             "workflow_sha256": format!("{:x}", Sha256::digest(WORKFLOW_FIXTURE)),
+            "diffusion_workflow_sha256": format!("{:x}", Sha256::digest(DIFFUSION_WORKFLOW_FIXTURE)),
+            "diffusion_model_sha256": format!("{:x}", Sha256::digest(fs::read(NativeDiffusionFixture::checked_in().root().join("model.safetensors"))?))
         },
         "phase_coverage": [
-            {"phase": "node", "status": "observed_before_injection", "evidence": "LoadImage completion observed before worker loss"},
-            {"phase": "tensor", "status": "observed_before_injection", "evidence": "ImageScale and ImageInvert completion observed before worker loss"},
-            {"phase": "preview", "status": "observed_before_injection", "evidence": "PreviewImage OutputPrepared observed before worker loss and reconciled as interrupted"},
-            {"phase": "output", "status": "injection_passed", "evidence": "The supervisor terminated the owned process tree after observing SaveImage OutputPrepared and before committing its output"},
-            {"phase": "model", "status": "outside_fixture", "reason": "Task 19's exact five-node native image registry contains no model node"},
-            {"phase": "sampler", "status": "outside_fixture", "reason": "Task 19's exact five-node native image registry contains no sampler node"}
+            {"phase": "node", "status": "injection_passed", "evidence": "The worker paused after LoadImage completion until the supervisor terminated it"},
+            {"phase": "tensor", "status": "injection_passed", "evidence": "The worker paused after ImageScale completion until the supervisor terminated it"},
+            {"phase": "preview", "status": "injection_passed", "evidence": "The worker paused after PreviewImage OutputPrepared until the supervisor terminated it"},
+            {"phase": "output", "status": "injection_passed", "evidence": "The worker paused after SaveImage OutputPrepared until the supervisor terminated it"},
+            {"phase": "model", "status": "injection_passed", "evidence": "The reduced SD15 worker paused after CheckpointLoaderSimple completion until the supervisor terminated it"},
+            {"phase": "sampler", "status": "injection_passed", "evidence": "The reduced SD15 worker paused after KSampler completion until the supervisor terminated it"}
         ],
         "validation_closure": {
             "status": "partial",
-            "pending_cpu_injection_phases": ["node", "tensor", "model", "sampler", "preview"],
+            "pending_cpu_injection_phases": [],
             "pending_signed_accelerator_matrix": true,
-            "pending_gpui_survival": true
+            "pending_gpui_phase_matrix": true
         },
         "summary": {
             "passed": cases.len(),
             "failed": 0,
             "skipped": 0,
-            "not_applicable": 2
+            "not_applicable": 0
         },
         "cases": cases,
         "skipped": [],
-        "not_applicable": [
-            {"phase": "model", "reason": "unavailable in the normative Task 19 five-node native image registry"},
-            {"phase": "sampler", "reason": "unavailable in the normative Task 19 five-node native image registry"}
-        ]
+        "not_applicable": []
     });
     fs::write(
         directory.join("val-recovery-003.json"),

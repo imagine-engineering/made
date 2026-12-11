@@ -1322,11 +1322,31 @@ impl ExecutionEventBus {
         }
         subscribers.retain(|subscriber| subscriber.sender.receiver_count() > 1);
         if backpressured {
-            Err(EventBusError::Backpressure)
-        } else {
-            Ok(())
+            return Err(EventBusError::Backpressure);
         }
+        #[cfg(feature = "test-support")]
+        if let Some(observer) = EXECUTION_EVENT_OBSERVER_FOR_TEST.get() {
+            drop(subscribers);
+            observer(&event);
+        }
+        Ok(())
     }
+}
+
+#[cfg(feature = "test-support")]
+type ExecutionEventObserver = dyn Fn(&AttemptEvent) + Send + Sync;
+
+#[cfg(feature = "test-support")]
+static EXECUTION_EVENT_OBSERVER_FOR_TEST: std::sync::OnceLock<Box<ExecutionEventObserver>> =
+    std::sync::OnceLock::new();
+
+#[cfg(feature = "test-support")]
+pub fn observe_execution_events_in_fixture(
+    observer: impl Fn(&AttemptEvent) + Send + Sync + 'static,
+) -> anyhow::Result<()> {
+    EXECUTION_EVENT_OBSERVER_FOR_TEST
+        .set(Box::new(observer))
+        .map_err(|_| anyhow::anyhow!("the execution fixture already installed an event observer"))
 }
 
 #[cfg(test)]

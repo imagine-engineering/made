@@ -5,6 +5,7 @@ const DEFAULT_WORKER_MEMORY_LIMIT_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
 fn main() -> anyhow::Result<()> {
     let (memory_limit_bytes, model_root) = parse_arguments()?;
+    sim_test_support::install_worker_recovery_pause()?;
     smol::block_on(sim_worker::run_worker_process_with_diffusion_provider(
         memory_limit_bytes,
         Some(Arc::new(NativeDiffusionFixture::at(model_root))),

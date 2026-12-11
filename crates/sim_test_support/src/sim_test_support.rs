@@ -43,6 +43,43 @@ pub fn rust_source_before_test_module(source: &str) -> &str {
     source
 }
 
+#[doc(hidden)]
+pub fn install_worker_recovery_pause() -> anyhow::Result<()> {
+    use sim_runtime::{AttemptEventKind, observe_execution_events_in_fixture};
+    use std::{env, fs::OpenOptions, io::ErrorKind, time::Duration};
+
+    if let Some(node_id) = env::var_os("SIM_TEST_RECOVERY_PAUSE_NODE") {
+        let node_id = node_id
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("the fixture pause node ID must be UTF-8"))?;
+        observe_execution_events_in_fixture(move |event| {
+            if event.node_id.as_ref().map(|node_id| node_id.0.as_str()) != Some(node_id.as_str())
+                || !matches!(
+                    event.kind,
+                    AttemptEventKind::Progress { .. } | AttemptEventKind::OutputPrepared { .. }
+                )
+            {
+                return;
+            }
+            match OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open("recovery-pause")
+            {
+                Ok(marker) => {
+                    drop(marker);
+                    // The replacement inherits the launch configuration. The marker lets it
+                    // execute the explicit retry without pausing at the same boundary.
+                    std::thread::sleep(Duration::from_secs(30));
+                }
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                Err(error) => eprintln!("could not record fixture recovery pause: {error}"),
+            }
+        })?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{is_apple_double_metadata, rust_source_before_test_module};
