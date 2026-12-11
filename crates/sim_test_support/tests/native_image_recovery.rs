@@ -770,13 +770,19 @@ fn write_artifact(
             "workflow_sha256": format!("{:x}", Sha256::digest(WORKFLOW_FIXTURE)),
         },
         "phase_coverage": [
-            {"phase": "node", "status": "passed", "evidence": "LoadImage completion observed before worker loss"},
-            {"phase": "tensor", "status": "passed", "evidence": "ImageScale and ImageInvert completion observed before worker loss; replacement worker was cold"},
-            {"phase": "preview", "status": "passed", "evidence": "PreviewImage OutputPrepared observed before worker loss and reconciled as interrupted"},
-            {"phase": "output", "status": "passed", "evidence": "SaveImage OutputPrepared observed before worker loss and reconciled as interrupted"},
-            {"phase": "model", "status": "not_applicable", "reason": "Task 19's exact five-node native image registry contains no model node; model crash phases belong to their dedicated later native-model tasks"},
-            {"phase": "sampler", "status": "not_applicable", "reason": "Task 19's exact five-node native image registry contains no sampler node; sampler crash phases belong to their dedicated later native-diffusion tasks"}
+            {"phase": "node", "status": "observed_before_injection", "evidence": "LoadImage completion observed before worker loss"},
+            {"phase": "tensor", "status": "observed_before_injection", "evidence": "ImageScale and ImageInvert completion observed before worker loss"},
+            {"phase": "preview", "status": "observed_before_injection", "evidence": "PreviewImage OutputPrepared observed before worker loss and reconciled as interrupted"},
+            {"phase": "output", "status": "injection_passed", "evidence": "The supervisor terminated the owned process tree after observing SaveImage OutputPrepared and before committing its output"},
+            {"phase": "model", "status": "outside_fixture", "reason": "Task 19's exact five-node native image registry contains no model node"},
+            {"phase": "sampler", "status": "outside_fixture", "reason": "Task 19's exact five-node native image registry contains no sampler node"}
         ],
+        "validation_closure": {
+            "status": "partial",
+            "pending_cpu_injection_phases": ["node", "tensor", "model", "sampler", "preview"],
+            "pending_signed_accelerator_matrix": true,
+            "pending_gpui_survival": true
+        },
         "summary": {
             "passed": cases.len(),
             "failed": 0,
