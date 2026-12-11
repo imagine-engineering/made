@@ -42171,7 +42171,7 @@ pub(crate) mod tests {
     enum SavedVectorFixturePath {
         SingleCurve,
         Full,
-        FullWithThirdCurve,
+        FullWithThirdCurve { collinear: bool },
         FullFilled,
         CollapsedJoinHandle,
         MixedCorner,
@@ -42239,8 +42239,9 @@ pub(crate) mod tests {
                 (86., 45.)
             };
             curve.curve_to(control, (102., 15.), (118., 30.));
-            if matches!(path, SavedVectorFixturePath::FullWithThirdCurve) {
-                curve.curve_to((125., 41.), (140., 4.), (114., 8.));
+            if let SavedVectorFixturePath::FullWithThirdCurve { collinear } = path {
+                let first_control = if collinear { (126., 37.5) } else { (125., 41.) };
+                curve.curve_to(first_control, (140., 4.), (114., 8.));
             }
             curve.move_to((102., 57.));
             curve.quad_to((121., 58.), (114., 76.));
@@ -42250,7 +42251,20 @@ pub(crate) mod tests {
             curve.line_to((42., 75.));
             curve.line_to((61., 77.));
         }
-        let curve = VectorModification::create_from_vector(&Vector::from_bezpath(curve));
+        let mut curve = Vector::from_bezpath(curve);
+        if matches!(
+            path,
+            SavedVectorFixturePath::FullWithThirdCurve { collinear: true }
+        ) {
+            use graphite_std::vector::misc::ManipulatorPointId;
+
+            let anchor = *curve.point_domain.ids().get(2).expect("third cubic anchor");
+            let pair = ManipulatorPointId::Anchor(anchor)
+                .get_handle_pair(&curve)
+                .expect("independent cubic control pair");
+            curve.colinear_manipulators.push(pair);
+        }
+        let curve = VectorModification::create_from_vector(&curve);
         let paint = matches!(path, SavedVectorFixturePath::FullFilled).then(|| {
             let paint = resolve_proto_node_type(graphite_std::vector_nodes::fill::IDENTIFIER)
                 .expect("pinned Fill")
@@ -44741,9 +44755,9 @@ pub(crate) mod tests {
     ) {
         check_native_path_topology_edit(
             cx,
-            NativePathTopologyTest::ToggleCollinearity {
+            NativePathTopologyTest::HandleConstraint(NativePathHandleConstraintTest::Toggle {
                 with_segment: false,
-            },
+            }),
         )
         .await;
     }
@@ -44755,7 +44769,37 @@ pub(crate) mod tests {
     ) {
         check_native_path_topology_edit(
             cx,
-            NativePathTopologyTest::ToggleCollinearity { with_segment: true },
+            NativePathTopologyTest::HandleConstraint(NativePathHandleConstraintTest::Toggle {
+                with_segment: true,
+            }),
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_path_007_2_workspace_holds_alt_while_dragging_a_handle_and_segment(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_path_topology_edit(
+            cx,
+            NativePathTopologyTest::HandleConstraint(NativePathHandleConstraintTest::Equidistant {
+                release_alt: false,
+            }),
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_path_007_2_workspace_releases_alt_while_dragging_a_handle_and_segment(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_path_topology_edit(
+            cx,
+            NativePathTopologyTest::HandleConstraint(NativePathHandleConstraintTest::Equidistant {
+                release_alt: true,
+            }),
         )
         .await;
     }
@@ -50929,6 +50973,12 @@ pub(crate) mod tests {
         MixedShiftHandle,
     }
 
+    #[derive(Clone, Copy)]
+    enum NativePathHandleConstraintTest {
+        Toggle { with_segment: bool },
+        Equidistant { release_alt: bool },
+    }
+
     enum NativePathTopologyTest {
         Pen,
         ConnectedContour,
@@ -50939,9 +50989,7 @@ pub(crate) mod tests {
         CoupleHandleAndSegments {
             release_space: bool,
         },
-        ToggleCollinearity {
-            with_segment: bool,
-        },
+        HandleConstraint(NativePathHandleConstraintTest),
         RestoreCollapsedHandle,
         FlipCorner(NativeCornerFixture),
         MoveSegments {
@@ -51010,12 +51058,25 @@ pub(crate) mod tests {
             NativePathTopologyTest::FlipCorner(NativeCornerFixture::MixedSharp)
         ) {
             saved_vector_fixture_with_path(None, None, SavedVectorFixturePath::MixedCorner).await
-        } else if matches!(
-            edit,
-            NativePathTopologyTest::ToggleCollinearity { with_segment: true }
-        ) {
-            saved_vector_fixture_with_path(None, None, SavedVectorFixturePath::FullWithThirdCurve)
-                .await
+        } else if let NativePathTopologyTest::HandleConstraint(ref constraint) = edit
+            && !matches!(
+                constraint,
+                NativePathHandleConstraintTest::Toggle {
+                    with_segment: false
+                }
+            )
+        {
+            saved_vector_fixture_with_path(
+                None,
+                None,
+                SavedVectorFixturePath::FullWithThirdCurve {
+                    collinear: matches!(
+                        constraint,
+                        NativePathHandleConstraintTest::Equidistant { .. }
+                    ),
+                },
+            )
+            .await
         } else {
             saved_vector_fixture_with_full_path(None, None, full_path).await
         };
@@ -53963,9 +54024,13 @@ pub(crate) mod tests {
                 opposite.get_position(&before)
             );
             moved
-        } else if let NativePathTopologyTest::ToggleCollinearity { with_segment } = edit {
+        } else if let NativePathTopologyTest::HandleConstraint(constraint) = edit {
             use graphite_std::vector::misc::ManipulatorPointId;
 
+            let with_segment = match constraint {
+                NativePathHandleConstraintTest::Toggle { with_segment } => with_segment,
+                NativePathHandleConstraintTest::Equidistant { .. } => true,
+            };
             let (second_segment, _, [_, independent_anchor]) = segment_at(window, 1);
             let owner = if with_segment {
                 independent_anchor
@@ -53985,7 +54050,13 @@ pub(crate) mod tests {
                 } else {
                     (*first, *second)
                 };
-            assert!(!before.colinear(moving));
+            assert_eq!(
+                before.colinear(moving),
+                matches!(
+                    constraint,
+                    NativePathHandleConstraintTest::Equidistant { .. }
+                )
+            );
             let markers = |window: &gpui::VisualTestContext| {
                 item.read_with(window, |item, cx| {
                     let (archive, document, artwork) =
@@ -54059,8 +54130,7 @@ pub(crate) mod tests {
                     });
                 }
             };
-            let displacement = DVec2::new(19., -13.);
-            let begin = |window: &mut gpui::VisualTestContext| {
+            let press_handle = |window: &mut gpui::VisualTestContext| {
                 if !with_segment {
                     choose_point(window, *joining);
                 }
@@ -54072,6 +54142,11 @@ pub(crate) mod tests {
                     Default::default(),
                 );
                 paint(window);
+                start
+            };
+            let displacement = DVec2::new(19., -13.);
+            let begin = |window: &mut gpui::VisualTestContext| {
+                let start = press_handle(window);
                 let key = || gpui::Keystroke::parse("c").expect("C key");
                 window.simulate_event(gpui::KeyDownEvent {
                     keystroke: key(),
@@ -54116,54 +54191,145 @@ pub(crate) mod tests {
             };
             let initial_endpoints = selected_segment
                 .map(|(_, endpoints)| endpoints.map(|id| (id, anchor_position(window, id))));
-            let end = begin(window);
-            assert_selection(window);
-            let [(first, anchor), (second, opposite_anchor)] = preview_pair(window);
-            assert_eq!(anchor, opposite_anchor);
-            let first_direction = (first - anchor).normalize();
-            let second_direction = (second - anchor).normalize();
-            assert!(first_direction.perp_dot(second_direction).abs() < 1e-8);
-            assert!(first_direction.dot(second_direction) < 0.);
-            item.read_with(window, |item, cx| {
-                assert!(Arc::ptr_eq(&item.model.read(cx).revision, &baseline.0));
-                assert!(!item.is_dirty(cx));
-            });
-            window.simulate_mouse_up(end, gpui::MouseButton::Left, Default::default());
-            window.run_until_parked();
-            paint(window);
-            let collinear = saved_vector(window);
-            assert_f_path_connectivity(&before, &collinear);
-            assert_selection(window);
-            if let Some(endpoints) = initial_endpoints {
-                for (id, position) in endpoints {
-                    assert!(anchor_position(window, id).abs_diff_eq(position + displacement, 1e-3));
-                }
-                for &id in before.point_domain.ids() {
-                    if !endpoints.iter().any(|(endpoint, _)| *endpoint == id) {
-                        assert_eq!(
-                            collinear.point_domain.position_from_id(id),
-                            before.point_domain.position_from_id(id)
-                        );
+            let assert_saved_geometry =
+                |window: &gpui::VisualTestContext,
+                 saved: &graphite_std::Vector,
+                 displacement: DVec2| {
+                    assert_f_path_connectivity(&before, saved);
+                    assert_selection(window);
+                    if let Some(endpoints) = initial_endpoints {
+                        for (id, position) in endpoints {
+                            assert!(
+                                anchor_position(window, id)
+                                    .abs_diff_eq(position + displacement, 1e-3)
+                            );
+                        }
+                        for &id in before.point_domain.ids() {
+                            if !endpoints.iter().any(|(endpoint, _)| *endpoint == id) {
+                                assert_eq!(
+                                    saved.point_domain.position_from_id(id),
+                                    before.point_domain.position_from_id(id)
+                                );
+                            }
+                        }
+                    } else {
+                        assert_eq!(saved.point_domain, before.point_domain);
                     }
-                }
-            } else {
-                assert_eq!(collinear.point_domain, before.point_domain);
-            }
-            assert!(collinear.colinear(moving));
-            assert!(collinear.colinear(opposite));
+                    assert!(saved.colinear(moving));
+                    assert!(saved.colinear(opposite));
+                };
+            if let NativePathHandleConstraintTest::Equidistant { release_alt } = constraint {
+                let alt = gpui::Modifiers {
+                    alt: true,
+                    ..Default::default()
+                };
+                let initial_opposite = marker(window, opposite);
+                let original_length = initial_opposite.position.distance(initial_opposite.anchor);
+                let start = press_handle(window);
+                assert!((start.distance(initial_opposite.anchor) - original_length).abs() > 1e-3);
+                window.simulate_modifiers_change(alt);
+                let middle = in_window(start + displacement);
+                window.simulate_mouse_move(middle, gpui::MouseButton::Left, alt);
+                window.run_until_parked();
+                paint(window);
+                assert_selection(window);
+                let [(first, anchor), (second, opposite_anchor)] = preview_pair(window);
+                assert!(first.abs_diff_eq(start + displacement, 1e-3));
+                assert_eq!(anchor, opposite_anchor);
+                assert!((2. * anchor - first).abs_diff_eq(second, 1e-8));
+                let modifiers = if release_alt {
+                    let modifiers = gpui::Modifiers::default();
+                    window.simulate_modifiers_change(modifiers);
+                    window.run_until_parked();
+                    paint(window);
+                    let [(released_first, released_anchor), (released_second, _)] =
+                        preview_pair(window);
+                    assert!(released_first.abs_diff_eq(first, 1e-8));
+                    assert!(
+                        (released_second.distance(released_anchor) - original_length).abs() < 1e-8
+                    );
+                    modifiers
+                } else {
+                    alt
+                };
+                let displacement = displacement + DVec2::new(8., 5.);
+                let end = in_window(start + displacement);
+                window.simulate_mouse_move(end, gpui::MouseButton::Left, modifiers);
+                window.run_until_parked();
+                paint(window);
+                assert_selection(window);
+                let [(first, anchor), (second, opposite_anchor)] = preview_pair(window);
+                assert!(first.abs_diff_eq(start + displacement, 1e-3));
+                assert_eq!(anchor, opposite_anchor);
+                let length = if release_alt {
+                    original_length
+                } else {
+                    first.distance(anchor)
+                };
+                assert!((anchor + (anchor - first).normalize() * length).abs_diff_eq(second, 1e-8));
+                item.read_with(window, |item, cx| {
+                    assert!(Arc::ptr_eq(&item.model.read(cx).revision, &baseline.0));
+                    assert!(!item.is_dirty(cx));
+                });
+                window.simulate_mouse_up(end, gpui::MouseButton::Left, modifiers);
+                window.run_until_parked();
+                paint(window);
+                assert!(marker(window, moving).position.abs_diff_eq(first, 1e-8));
+                assert!(marker(window, opposite).position.abs_diff_eq(second, 1e-8));
+                let saved = saved_vector(window);
+                assert_saved_geometry(window, &saved, displacement);
 
-            let saved_opposite = marker(window, opposite).position;
-            let end = begin(window);
-            let [(first, _), (second, _)] = preview_pair(window);
-            assert_ne!(first, marker(window, moving).position);
-            assert!(second.abs_diff_eq(saved_opposite, 1e-3));
-            window.simulate_keystrokes("escape");
-            window.simulate_mouse_up(end, gpui::MouseButton::Left, Default::default());
-            window.run_until_parked();
-            paint(window);
-            assert_eq!(saved_vector(window), collinear);
-            assert_selection(window);
-            collinear
+                let start = press_handle(window);
+                window.simulate_modifiers_change(alt);
+                let end = in_window(start + displacement);
+                window.simulate_mouse_move(end, gpui::MouseButton::Left, alt);
+                window.run_until_parked();
+                paint(window);
+                assert!(
+                    !preview_pair(window)[0]
+                        .0
+                        .abs_diff_eq(marker(window, moving).position, 1e-3)
+                );
+                window.simulate_keystrokes("escape");
+                window.simulate_mouse_up(end, gpui::MouseButton::Left, alt);
+                window.simulate_modifiers_change(gpui::Modifiers::default());
+                window.run_until_parked();
+                paint(window);
+                assert_eq!(saved_vector(window), saved);
+                assert_selection(window);
+                saved
+            } else {
+                let end = begin(window);
+                assert_selection(window);
+                let [(first, anchor), (second, opposite_anchor)] = preview_pair(window);
+                assert_eq!(anchor, opposite_anchor);
+                let first_direction = (first - anchor).normalize();
+                let second_direction = (second - anchor).normalize();
+                assert!(first_direction.perp_dot(second_direction).abs() < 1e-8);
+                assert!(first_direction.dot(second_direction) < 0.);
+                item.read_with(window, |item, cx| {
+                    assert!(Arc::ptr_eq(&item.model.read(cx).revision, &baseline.0));
+                    assert!(!item.is_dirty(cx));
+                });
+                window.simulate_mouse_up(end, gpui::MouseButton::Left, Default::default());
+                window.run_until_parked();
+                paint(window);
+                let collinear = saved_vector(window);
+                assert_saved_geometry(window, &collinear, displacement);
+
+                let saved_opposite = marker(window, opposite).position;
+                let end = begin(window);
+                let [(first, _), (second, _)] = preview_pair(window);
+                assert_ne!(first, marker(window, moving).position);
+                assert!(second.abs_diff_eq(saved_opposite, 1e-3));
+                window.simulate_keystrokes("escape");
+                window.simulate_mouse_up(end, gpui::MouseButton::Left, Default::default());
+                window.run_until_parked();
+                paint(window);
+                assert_eq!(saved_vector(window), collinear);
+                assert_selection(window);
+                collinear
+            }
         } else if let NativePathTopologyTest::CoupleHandleAndSegments { release_space } = edit {
             use graphite_std::vector::misc::ManipulatorPointId;
             use std::collections::HashSet;

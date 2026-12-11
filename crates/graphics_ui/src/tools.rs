@@ -363,8 +363,16 @@ impl CanvasPathTarget {
                 Self::AnchorGroup {
                     extend_selection: true,
                     ..
-                }
-                | Self::MoveSegments { .. } => gpui::Modifiers {
+                } => gpui::Modifiers {
+                    shift: modifiers.shift,
+                    ..Default::default()
+                },
+                Self::MoveSegments {
+                    gesture, target, ..
+                } => gpui::Modifiers {
+                    alt: modifiers.alt
+                        && matches!(target, CanvasPathSelectionTarget::Point(point)
+                            if gesture.selected_handle() == Some(*point)),
                     shift: modifiers.shift,
                     ..Default::default()
                 },
