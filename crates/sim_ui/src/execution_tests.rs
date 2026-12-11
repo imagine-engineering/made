@@ -7709,7 +7709,8 @@ async fn task18_native_saved_image_survives_success_and_reconciliation_and_suppr
         .expect("open canonical asset service"),
     ));
     let preview = native_preview_test_payload().expect("genuine PNG");
-    let byte_length = preview.encoded_bytes.len() as u64;
+    let source_bytes = preview.encoded_bytes.clone();
+    let byte_length = source_bytes.len() as u64;
     let uploaded = assets
         .lock()
         .expect("asset service lock")
@@ -7791,7 +7792,8 @@ async fn task18_native_saved_image_survives_success_and_reconciliation_and_suppr
     assert!(terminal.preview.is_none() && terminal.previews.is_empty());
     cx.update(|cx| {
         cx.set_global(db::AppDatabase::test_new());
-        workspace::AppState::test(cx);
+        let application = workspace::AppState::test(cx);
+        workspace::AppState::set_global(application, cx);
         crate::init(cx);
         crate::register_native_asset_services(assets.clone(), cx)
             .expect("register real canonical reader");
@@ -7899,7 +7901,7 @@ async fn task18_native_saved_image_survives_success_and_reconciliation_and_suppr
             model.clone(),
             attempt_id,
             output_id,
-            reference,
+            reference.clone(),
             cx,
         )
         .expect("open exact native saved image")
@@ -7919,6 +7921,67 @@ async fn task18_native_saved_image_survives_success_and_reconciliation_and_suppr
         .debug_bounds("SIM-NATIVE-PREVIEW-IMAGE")
         .expect("native viewer rendered checked saved image bytes");
     assert!(image.size.width > px(256.0));
+
+    let destination_directory = directory.path().join("task19-verified-export");
+    let filesystem = cx.update(|cx| workspace::AppState::global(cx).fs.clone());
+    filesystem
+        .create_dir(&destination_directory)
+        .await
+        .expect("create test export directory");
+    let begin_download = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            crate::output_view::download_native_output_image(
+                model.clone(),
+                attempt_id,
+                output_id,
+                reference.clone(),
+                &destination_directory,
+                cx,
+            )
+            .expect("prompt for a native image download")
+        })
+    };
+    let destination = destination_directory.join("saved.png");
+    let cancelled = begin_download(cx);
+    cx.simulate_new_path_selection(|_| None);
+    assert_eq!(cancelled.await.expect("cancel save picker"), None);
+    assert!(filesystem.load_bytes(&destination).await.is_err());
+
+    let download = begin_download(cx);
+    cx.simulate_new_path_selection(|directory| {
+        assert_eq!(directory, destination_directory);
+        Some(destination.clone())
+    });
+    assert_eq!(
+        download.await.expect("download exact saved bytes"),
+        Some(destination.clone())
+    );
+    assert_eq!(
+        filesystem
+            .load_bytes(&destination)
+            .await
+            .expect("exported PNG"),
+        source_bytes
+    );
+
+    let existing = destination_directory.join("existing.png");
+    let sentinel = b"existing export";
+    filesystem
+        .create_new_file_atomically(existing.clone(), sentinel.as_slice().into())
+        .await
+        .expect("write existing export");
+    let collision = begin_download(cx);
+    cx.simulate_new_path_selection(|_| Some(existing.clone()));
+    assert!(collision.await.is_err());
+    assert_eq!(
+        filesystem
+            .load_bytes(&existing)
+            .await
+            .expect("unmodified existing file"),
+        sentinel
+    );
+
+    let stale_download = begin_download(cx);
     model
         .update(cx, |model, cx| {
             model.set_snapshot_status(
@@ -7932,6 +7995,10 @@ async fn task18_native_saved_image_survives_success_and_reconciliation_and_suppr
             )
         })
         .expect("invalidate persisted execution state");
+    let stale_destination = destination_directory.join("stale.png");
+    cx.simulate_new_path_selection(|_| Some(stale_destination.clone()));
+    assert!(stale_download.await.is_err());
+    assert!(filesystem.load_bytes(&stale_destination).await.is_err());
     viewer.run_until_parked();
     assert!(viewer.debug_bounds("SIM-NATIVE-PREVIEW-IMAGE").is_none());
     assert!(viewer.debug_bounds("SIM-NATIVE-PREVIEW-STATUS").is_some());

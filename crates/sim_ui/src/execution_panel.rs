@@ -277,6 +277,7 @@ pub struct ExecutionPanel {
     persistence_error: Option<String>,
     pending_serialization: Option<Task<()>>,
     confirmation_task: Option<Task<()>>,
+    output_download_task: Option<Task<()>>,
     confirmation_profile_id: Option<ProfileId>,
     surface_state: ExecutionSurfaceRuntimeState,
     notification_task: Option<Task<()>>,
@@ -424,6 +425,7 @@ impl ExecutionPanel {
             persistence_error: None,
             pending_serialization: None,
             confirmation_task: None,
+            output_download_task: None,
             confirmation_profile_id: None,
             surface_state,
             notification_task: None,
@@ -836,6 +838,7 @@ impl ExecutionPanel {
                         persistence_error,
                         pending_serialization: None,
                         confirmation_task: None,
+                        output_download_task: None,
                         confirmation_profile_id: None,
                         surface_state,
                         notification_task: None,
@@ -1883,6 +1886,63 @@ impl ExecutionPanel {
         }
     }
 
+    fn download_native_image(
+        &mut self,
+        output_id: Uuid,
+        reference: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.output_download_task.is_some() {
+            return;
+        }
+        let directory = self
+            .workspace
+            .read_with(cx, |workspace, cx| {
+                workspace
+                    .most_recent_active_path(cx)
+                    .and_then(|path| path.parent().map(std::path::Path::to_path_buf))
+            })
+            .ok()
+            .flatten()
+            .or_else(std::env::home_dir)
+            .unwrap_or_default();
+        let task = self
+            .selected_attempt_id(cx)
+            .ok_or_else(|| anyhow!(crate::ExecutionUiModelError::NoSelectedAttempt))
+            .and_then(|attempt_id| {
+                crate::output_view::download_native_output_image(
+                    self.model.clone(),
+                    attempt_id,
+                    output_id,
+                    reference,
+                    &directory,
+                    cx,
+                )
+            });
+        match task {
+            Ok(task) => {
+                self.output_download_task = Some(cx.spawn(async move |this, cx| {
+                    let result = task.await;
+                    if let Err(error) = this.update(cx, |this, cx| {
+                        drop(this.output_download_task.take());
+                        this.status_message = Some(match result {
+                            Ok(Some(path)) => format!("Saved image to {}", path.display()),
+                            Ok(None) => "Image download cancelled".to_owned(),
+                            Err(error) => format!("Image download failed: {error:#}"),
+                        });
+                        cx.notify();
+                    }) {
+                        log::debug!("Execution panel closed during native image download: {error}");
+                    }
+                }));
+            }
+            Err(error) => {
+                self.status_message = Some(format!("Image download failed: {error:#}"));
+                cx.notify();
+            }
+        }
+    }
+
     fn handle_output_action(
         &mut self,
         action: OutputViewAction,
@@ -1969,18 +2029,25 @@ impl ExecutionPanel {
                 };
                 self.handle_result(result, cx);
             }
-            OutputViewAction::DownloadReference { reference, .. } => {
-                let result = self.with_profile(
-                    |profile_id, model, _cx| {
-                        model.handle_output_reference(
-                            profile_id,
-                            crate::ExecutionOutputReferenceAction::Download,
-                            &reference,
-                        )
-                    },
-                    cx,
-                );
-                self.handle_result(result, cx);
+            OutputViewAction::DownloadReference {
+                output_id,
+                reference,
+            } => {
+                if self.model.read(cx).output_reference_actions_available() {
+                    let result = self.with_profile(
+                        |profile_id, model, _cx| {
+                            model.handle_output_reference(
+                                profile_id,
+                                crate::ExecutionOutputReferenceAction::Download,
+                                &reference,
+                            )
+                        },
+                        cx,
+                    );
+                    self.handle_result(result, cx);
+                } else {
+                    self.download_native_image(output_id, reference, cx);
+                }
             }
             OutputViewAction::RecoverOutput(output_id) => {
                 let Some(attempt_id) = self.selected_attempt_id(cx) else {
