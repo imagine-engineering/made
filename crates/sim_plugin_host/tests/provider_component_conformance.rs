@@ -395,6 +395,8 @@ enum InputFault {
     OversizedMedia,
 }
 
+const CLAUDE_NATIVE_IMAGE_PIXELS: [f32; 4] = [0.0, 0.5, 1.0, 0.25];
+
 #[test]
 fn native_claude_image_reaches_the_compiled_component_upload() -> Result<(), Box<dyn Error>> {
     use sim_nodes::{
@@ -404,7 +406,6 @@ fn native_claude_image_reaches_the_compiled_component_upload() -> Result<(), Box
     use sim_runtime::{NativeHandleStoreGeneration, generated_native_node_registry_projection};
     use sim_tensor::{CpuWorkspaceAuthority, ImageTensor, NativeTensorPayload, NativeTensorRole};
     use sim_types::{AttemptId, NodeId, PromptId};
-    use std::collections::BTreeMap;
 
     let (path, fixture) = discover_fixtures()?
         .into_iter()
@@ -452,7 +453,15 @@ fn native_claude_image_reaches_the_compiled_component_upload() -> Result<(), Box
         NativeNodeServices::checked(None, None, Some(compute))?,
     )?;
     let execution = context.compute_session()?.execution_context(&context)?;
-    let image = ImageTensor::from_f32(&backend, &execution, 1, 1, 1, 4, &[0.0, 0.5, 1.0, 0.25])?;
+    let image = ImageTensor::from_f32(
+        &backend,
+        &execution,
+        1,
+        1,
+        1,
+        4,
+        &CLAUDE_NATIVE_IMAGE_PIXELS,
+    )?;
     let expected_png = context.prepare_provider_image_png(&image, 0, Some(1_568 * 1_568))?;
     let handle = store.publish(
         NativeStoredPayload::Tensor(Arc::new(NativeTensorPayload::from_image(
@@ -461,55 +470,7 @@ fn native_claude_image_reaches_the_compiled_component_upload() -> Result<(), Box
         )?)),
         &cancellation,
     )?;
-    let mut native_inputs = BTreeMap::new();
-    for input in &invocation.inputs {
-        if input.port_id == "images" {
-            let dynamic = descriptor
-                .source_schema
-                .as_ref()
-                .ok_or("native source schema is missing")?
-                .dynamic_inputs
-                .iter()
-                .find(|dynamic| dynamic.input.name == "image")
-                .ok_or("native image input template is missing")?;
-            native_inputs.insert(
-                dynamic
-                    .names
-                    .first()
-                    .ok_or("native image names are missing")?
-                    .clone(),
-                NativeValue::Handle {
-                    value: handle.clone(),
-                },
-            );
-            continue;
-        }
-        let primitive = match input.values.first().ok_or("scalar input is missing")? {
-            ValueFixture::String { value } => NativePrimitive::String(value.clone()),
-            ValueFixture::Integer { value } => NativePrimitive::Integer(*value),
-            ValueFixture::Float { value } => NativePrimitive::Number(*value),
-            ValueFixture::Boolean { value } => NativePrimitive::Boolean(*value),
-            ValueFixture::Record { .. } | ValueFixture::Tensor { .. } => {
-                return Err("unexpected structured or tensor port".into());
-            }
-        };
-        native_inputs.insert(
-            input.port_id.clone(),
-            NativeValue::Primitive { value: primitive },
-        );
-    }
-    let mut model_fields = BTreeMap::new();
-    for name in ["model", "max_tokens", "temperature", "reasoning_effort"] {
-        model_fields.insert(
-            name.to_owned(),
-            native_inputs.remove(name).ok_or("model field is missing")?,
-        );
-    }
-    native_inputs.insert(
-        "model".to_owned(),
-        sim_nodes::NativeStructuredValue::checked("COMFY_DYNAMICCOMBO_V3", model_fields)?
-            .into_runtime_value()?,
-    );
+    let native_inputs = native_claude_inputs(&invocation.inputs, descriptor, &handle)?;
     let mut ambiguous_inputs = native_inputs.clone();
     ambiguous_inputs.insert(
         "max_tokens".to_owned(),
@@ -568,45 +529,8 @@ fn native_claude_image_reaches_the_compiled_component_upload() -> Result<(), Box
             &context,
         ))?;
     assert!(prepared.request.to_bytes()?.len() < 4096);
-    let input_abi = prepared
-        .request
-        .ports()
-        .iter()
-        .flat_map(|port| {
-            port.values().iter().enumerate().map(move |(index, value)| {
-                (port.port_id().to_owned(), index, value.abi_bytes().to_vec())
-            })
-        })
-        .collect();
-    let mut script = Vec::new();
-    for mut step in invocation.script {
-        match &mut step {
-            ScriptFixture::StartUpload {
-                byte_length,
-                content_sha256,
-                response_slot,
-                ..
-            } => {
-                *byte_length = expected_png.len() as u64;
-                *content_sha256 = encode_hex(&Sha256::digest(&expected_png));
-                let slot = *response_slot;
-                script.push(step);
-                let chunks = expected_png.chunks(16);
-                let count = chunks.len();
-                for (index, bytes) in chunks.enumerate() {
-                    script.push(ScriptFixture::UploadChunk {
-                        slot,
-                        sequence: index as u64,
-                        bytes_hex: encode_hex(bytes),
-                        end: index + 1 == count,
-                    });
-                }
-            }
-            ScriptFixture::UploadChunk { .. } => {}
-            _ => script.push(step),
-        }
-    }
-    invocation.script = script;
+    let input_abi = encoded_provider_inputs(&prepared.request);
+    invocation.script = script_with_native_png(invocation.script, &expected_png);
     let present_secrets = fixture
         .capabilities
         .iter()
@@ -642,6 +566,111 @@ fn native_claude_image_reaches_the_compiled_component_upload() -> Result<(), Box
     assert_eq!(generation.len(), 1);
     assert_eq!(scratch.in_use_bytes(), 0);
     Ok(())
+}
+
+fn native_claude_inputs(
+    inputs: &[InputFixture],
+    descriptor: &sim_nodes::NativeNodeDescriptor,
+    handle: &sim_nodes::NativeOpaqueHandle,
+) -> Result<BTreeMap<String, sim_nodes::NativeValue>, Box<dyn Error>> {
+    use sim_nodes::{NativePrimitive, NativeValue};
+
+    let mut native_inputs = BTreeMap::new();
+    for input in inputs {
+        if input.port_id == "images" {
+            let dynamic = descriptor
+                .source_schema
+                .as_ref()
+                .ok_or("native source schema is missing")?
+                .dynamic_inputs
+                .iter()
+                .find(|dynamic| dynamic.input.name == "image")
+                .ok_or("native image input template is missing")?;
+            native_inputs.insert(
+                dynamic
+                    .names
+                    .first()
+                    .ok_or("native image names are missing")?
+                    .clone(),
+                NativeValue::Handle {
+                    value: handle.clone(),
+                },
+            );
+            continue;
+        }
+        let primitive = match input.values.first().ok_or("scalar input is missing")? {
+            ValueFixture::String { value } => NativePrimitive::String(value.clone()),
+            ValueFixture::Integer { value } => NativePrimitive::Integer(*value),
+            ValueFixture::Float { value } => NativePrimitive::Number(*value),
+            ValueFixture::Boolean { value } => NativePrimitive::Boolean(*value),
+            ValueFixture::Record { .. } | ValueFixture::Tensor { .. } => {
+                return Err("unexpected structured or tensor port".into());
+            }
+        };
+        native_inputs.insert(
+            input.port_id.clone(),
+            NativeValue::Primitive { value: primitive },
+        );
+    }
+    let mut model_fields = BTreeMap::new();
+    for name in ["model", "max_tokens", "temperature", "reasoning_effort"] {
+        model_fields.insert(
+            name.to_owned(),
+            native_inputs.remove(name).ok_or("model field is missing")?,
+        );
+    }
+    native_inputs.insert(
+        "model".to_owned(),
+        sim_nodes::NativeStructuredValue::checked("COMFY_DYNAMICCOMBO_V3", model_fields)?
+            .into_runtime_value()?,
+    );
+    Ok(native_inputs)
+}
+
+fn encoded_provider_inputs(
+    request: &sim_runtime::ProviderTransportRequest,
+) -> Vec<(String, usize, Vec<u8>)> {
+    request
+        .ports()
+        .iter()
+        .flat_map(|port| {
+            port.values().iter().enumerate().map(move |(index, value)| {
+                (port.port_id().to_owned(), index, value.abi_bytes().to_vec())
+            })
+        })
+        .collect()
+}
+
+fn script_with_native_png(original: Vec<ScriptFixture>, expected_png: &[u8]) -> Vec<ScriptFixture> {
+    let mut script = Vec::new();
+    for mut step in original {
+        match &mut step {
+            ScriptFixture::StartUpload {
+                byte_length,
+                content_sha256,
+                response_slot,
+                ..
+            } => {
+                *byte_length = expected_png.len() as u64;
+                *content_sha256 = encode_hex(&Sha256::digest(expected_png));
+                let slot = *response_slot;
+                script.push(step);
+                let chunks = expected_png.chunks(16);
+                let count = chunks.len();
+                for (index, bytes) in chunks.enumerate() {
+                    script.push(ScriptFixture::UploadChunk {
+                        slot,
+                        sequence: index as u64,
+                        bytes_hex: encode_hex(bytes),
+                        end: index + 1 == count,
+                    });
+                }
+            }
+            ScriptFixture::UploadChunk { .. } => {}
+            _ => script.push(step),
+        }
+    }
+    script
 }
 
 #[test]

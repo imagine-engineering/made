@@ -59,8 +59,22 @@ cargo test --locked -p sim_plugin_host --features test-support \
 The text-only fixture holds the canonical request body during a worker exit.
 It checks that the interrupted attempt produces no result and that a fresh
 attempt completes with the fixture's exact typed text. The test uses scripted
-responses and fixture trust. Image execution and release qualification have
-separate acceptance criteria.
+responses and fixture trust.
+
+With a new scratch directory, exercise typed image input through the same
+private worker and controller bridge.
+
+```sh
+cargo test --locked -p sim_plugin_host --features test-support \
+  --test provider_component_conformance \
+  anthropic_private_worker::native_claude_image_crosses_the_private_worker_as_typed_input \
+  -- --exact --ignored
+```
+
+The test encodes the native image using the canonical Claude input adapter,
+then checks the upload, request, cost, retries, and materialized text against
+the scripted fixture. Production graph execution and release qualification
+have separate acceptance criteria.
 
 ## SD15 model and sampler recovery in GPUI
 

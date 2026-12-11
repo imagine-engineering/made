@@ -2,11 +2,13 @@ use super::*;
 use clock::{RealSystemClock, SystemClock};
 use extension_host::{ComponentLifecycleAdapter, ComponentRuntime, InstalledComponent};
 use serde_json::{Value, json};
-use sim_nodes::{NativeNodeComputeSession, NativeNodeServiceIdentity, NativeNodeServices};
+use sim_nodes::{
+    NativeNodeComputeSession, NativeNodeServiceIdentity, NativeNodeServices, NativeStoredPayload,
+};
 use sim_plugin_host::{
     ComponentExecutionBoundary, ComponentHost, ComponentHostError,
     ComponentHostProviderInvocationAuthority, ComponentHostRouter, PrivateWorkerPluginExecutor,
-    private_worker_provider_v2_actuator_route,
+    prepare_native_provider_invocation, private_worker_provider_v2_actuator_route,
 };
 use sim_runtime::{
     AttemptEventKind, CredentialPresenceActuator, CredentialScope, ExecutionCommandOutcome,
@@ -21,7 +23,10 @@ use sim_runtime::{
     ProviderResultReceiptIssuer, ProviderRuntimeReceiptIssuerV2, RuntimeSupervisorError,
     SecretValue, WorkerLaunchConfig, open_native_profile_asset_service, supervisor_test_delay,
 };
-use sim_tensor::{CpuWorkspaceAuthority, RngAlgorithm, RngProfileVersion};
+use sim_tensor::{
+    CpuWorkspaceAuthority, ImageTensor, NativeTensorPayload, NativeTensorRole, RngAlgorithm,
+    RngProfileVersion,
+};
 use sim_types::{
     ApiPrompt, AttemptId, NodeId, PromptId, PromptNode, PromptSubmission, RequestId, WorkerId,
 };
@@ -67,6 +72,23 @@ impl CredentialPresenceActuator for ScriptedProvider {
 #[test]
 #[ignore = "requires the built private worker fixture and isolated scratch directory"]
 fn compiled_anthropic_guest_recovers_after_private_worker_exit() -> Result<(), Box<dyn Error>> {
+    run_anthropic_private_worker(AnthropicScenario::TextRecovery)
+}
+
+#[test]
+#[ignore = "requires the built private worker fixture and isolated scratch directory"]
+fn native_claude_image_crosses_the_private_worker_as_typed_input() -> Result<(), Box<dyn Error>> {
+    run_anthropic_private_worker(AnthropicScenario::NativeImage)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AnthropicScenario {
+    TextRecovery,
+    NativeImage,
+}
+
+fn run_anthropic_private_worker(scenario: AnthropicScenario) -> Result<(), Box<dyn Error>> {
+    let native_image = scenario == AnthropicScenario::NativeImage;
     smol::block_on(async {
         let (descriptor, fixture) = discover_fixtures()?
             .into_iter()
@@ -75,15 +97,21 @@ fn compiled_anthropic_guest_recovers_after_private_worker_exit() -> Result<(), B
         let invocation = fixture
             .invocations
             .iter()
-            .find(|invocation| invocation.inputs.iter().all(|input| input.media.is_empty()))
-            .ok_or("the text-only Anthropic scenario is missing")?;
+            .find(|invocation| {
+                invocation
+                    .inputs
+                    .iter()
+                    .any(|input| !input.media.is_empty())
+                    == native_image
+            })
+            .ok_or("the requested Anthropic scenario is missing")?;
         let component = fs::read(resolve_fixture_path(&descriptor, &fixture.component)?)?;
         let manifest = signed_manifest(encode_hex(&Sha256::digest(&component)), &fixture)?;
         let endpoint = invocation
             .script
             .iter()
             .find_map(|step| match step {
-                ScriptFixture::Start { endpoint, .. } => Some(endpoint.as_str()),
+                ScriptFixture::Start { endpoint, .. } => Some(endpoint.clone()),
                 _ => None,
             })
             .ok_or("the Anthropic scenario has no start request")?;
@@ -106,7 +134,7 @@ fn compiled_anthropic_guest_recovers_after_private_worker_exit() -> Result<(), B
         let provider_policy = ProviderPolicy::new(
             &profile,
             ProviderMode::Enabled,
-            [ProviderEndpoint::new(&fixture.namespace, endpoint)?],
+            [ProviderEndpoint::new(&fixture.namespace, &endpoint)?],
             fixture
                 .present_secrets
                 .iter()
@@ -159,15 +187,17 @@ fn compiled_anthropic_guest_recovers_after_private_worker_exit() -> Result<(), B
             "anthropic-private-worker-fixture",
             2 * 1024 * 1024 * 1024,
         );
-        launch.arguments = vec![
-            "--exit-after-ms-once".to_owned(),
-            EXIT_DELAY.as_millis().to_string(),
-            "--exit-marker".to_owned(),
-            marker
-                .to_str()
-                .ok_or("worker exit marker path is not UTF-8")?
-                .to_owned(),
-        ];
+        if !native_image {
+            launch.arguments = vec![
+                "--exit-after-ms-once".to_owned(),
+                EXIT_DELAY.as_millis().to_string(),
+                "--exit-marker".to_owned(),
+                marker
+                    .to_str()
+                    .ok_or("worker exit marker path is not UTF-8")?
+                    .to_owned(),
+            ];
+        }
         let receipt_issuer = Arc::new(ProviderResultReceiptIssuer::generate(started)?);
         let executor = PrivateWorkerPluginExecutor::new_with_provider_authorities(
             launch,
@@ -211,7 +241,12 @@ fn compiled_anthropic_guest_recovers_after_private_worker_exit() -> Result<(), B
             CALL_TIMEOUT,
         )?);
         let mut contexts = Vec::new();
-        for crash_worker in [true, false] {
+        let crash_cases: &[bool] = if native_image {
+            &[false]
+        } else {
+            &[true, false]
+        };
+        for &crash_worker in crash_cases {
             let mut presentation = ExecutionPresentationService::new(64)?;
             presentation.initialize_profile(
                 profile_id,
@@ -296,12 +331,61 @@ fn compiled_anthropic_guest_recovers_after_private_worker_exit() -> Result<(), B
                 },
             )
             .await?;
-            let (inputs, input_abi) = invocation_inputs(&fixture, invocation, None)?;
             let (context, handles) = node_context(prompt_id, attempt_id, &plan_digest)?;
+            let node = manifest
+                .manifest
+                .nodes
+                .iter()
+                .find(|node| node.id == invocation.node_id)
+                .ok_or("the signed Claude node is missing")?;
+            let (inputs, input_abi, scripted) = if native_image {
+                let registry = sim_runtime::generated_native_node_registry_projection(None)?;
+                let descriptor = registry
+                    .descriptor(&node.id)
+                    .ok_or("the native Claude descriptor is missing")?;
+                let compute = context.compute_session()?;
+                let execution = compute.execution_context(&context)?;
+                let image = ImageTensor::from_f32(
+                    compute.backend(),
+                    &execution,
+                    1,
+                    1,
+                    1,
+                    4,
+                    &CLAUDE_NATIVE_IMAGE_PIXELS,
+                )?;
+                let expected_png = context
+                    .prepare_provider_image_png(&image, 0, Some(1_568 * 1_568))
+                    .map_err(|failure| format!("Claude fixture PNG preparation: {failure:?}"))?;
+                let handle = context.handle_store().publish(
+                    NativeStoredPayload::Tensor(Arc::new(NativeTensorPayload::from_image(
+                        NativeTensorRole::Image,
+                        image,
+                    )?)),
+                    &context.cancellation,
+                )?;
+                let prepared = prepare_native_provider_invocation(
+                    node,
+                    descriptor,
+                    native_claude_inputs(&invocation.inputs, descriptor, &handle)?,
+                    &profile,
+                    &context,
+                )
+                .await
+                .map_err(|failure| format!("typed Claude image input preparation: {failure:?}"))?;
+                let input_abi = encoded_provider_inputs(&prepared.request);
+                (
+                    prepared.inputs,
+                    input_abi,
+                    script_with_native_png(invocation.script.clone(), &expected_png),
+                )
+            } else {
+                let (inputs, input_abi) = invocation_inputs(&fixture, invocation, None)?;
+                (inputs, input_abi, invocation.script.clone())
+            };
             let route = route_receiver.clone();
             let policy = provider_policy.clone();
             let issuer = cost_issuer.clone();
-            let scripted = invocation.script.clone();
             let actuator = smol::spawn(async move {
                 let route = smol::future::race(
                     async { route.recv().await.map_err(|error| error.into()) },
@@ -315,6 +399,7 @@ fn compiled_anthropic_guest_recovers_after_private_worker_exit() -> Result<(), B
                 .await?;
                 drive_anthropic(route, &policy, &issuer, &scripted, &input_abi, crash_worker).await
             });
+            assert_eq!(handles.len(), usize::from(native_image));
             let response = host
                 .execute_provider_v2_worker(&plugin, &invocation.node_id, inputs, context)
                 .await;
@@ -342,7 +427,7 @@ fn compiled_anthropic_guest_recovers_after_private_worker_exit() -> Result<(), B
             assert_eq!(
                 handles.len(),
                 0,
-                "text invocation allocated a native handle"
+                "provider invocation retained a native handle after the attempt"
             );
             if crash_worker {
                 let failure = response.expect_err("worker loss published a response");
@@ -379,6 +464,10 @@ fn compiled_anthropic_guest_recovers_after_private_worker_exit() -> Result<(), B
                 );
             }
         }
+        if native_image {
+            assert_eq!(contexts.len(), 1);
+            return Ok(());
+        }
         let [crashed, restarted] = contexts.as_slice() else {
             return Err("expected both worker invocations".into());
         };
@@ -395,6 +484,7 @@ fn provider_plan(
     let inputs = invocation
         .inputs
         .iter()
+        .filter(|input| input.media.is_empty())
         .map(|input| {
             let value = match input.values.as_slice() {
                 [ValueFixture::String { value }] => json!(value),
@@ -545,6 +635,15 @@ async fn drive_anthropic(
                     issued_at + CALL_TIMEOUT,
                     ProviderCostNonce::new([0x66; 32])?,
                 )?;
+            }
+            WorkerProviderStreamResponse::UploadCompletion(Ok(completion)) => {
+                route.respond_upload_completion(call, completion.download_url)?;
+            }
+            WorkerProviderStreamResponse::Stream(Ok(_))
+                if matches!(expected, WorkerProviderStreamRequest::RetryRequest(_)) =>
+            {
+                route.respond_call(call, None)?;
+                prepared = false;
             }
             WorkerProviderStreamResponse::Wait(Ok(frame)) => {
                 if !prepared {
