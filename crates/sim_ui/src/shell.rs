@@ -698,6 +698,23 @@ mod tests {
         let sections = asset
             .as_array()
             .ok_or_else(|| "default keymap must be an array".to_owned())?;
+        let history_bindings = BTreeMap::from([
+            ("ctrl-z", NativeAction::GraphUndo.name()),
+            ("cmd-z", NativeAction::GraphUndo.name()),
+            ("ctrl-shift-z", NativeAction::GraphRedo.name()),
+            ("cmd-shift-z", NativeAction::GraphRedo.name()),
+            ("ctrl-y", NativeAction::GraphRedo.name()),
+            ("cmd-y", NativeAction::GraphRedo.name()),
+        ]);
+        let expected_graph_history = json!({
+            "context": SIM_KEYMAP_CONTEXT,
+            "bindings": history_bindings,
+        });
+        if sections.len() != 2 || sections.get(1) != Some(&expected_graph_history) {
+            return Err(
+                "default keymap differs from the source graph history shortcuts".to_owned(),
+            );
+        }
         let section = sections
             .first()
             .and_then(Value::as_object)
@@ -781,6 +798,7 @@ mod tests {
             "name": "34-scoped-keybinding-reconciliation",
             "passed": true,
             "row_count": rows.len(),
+            "graph_history_shortcuts": history_bindings.len(),
             "context": SIM_KEYMAP_CONTEXT,
             "owner_counts": owner_counts,
             "disposition_digest": format!("{:x}", Sha256::digest(disposition_bytes)),

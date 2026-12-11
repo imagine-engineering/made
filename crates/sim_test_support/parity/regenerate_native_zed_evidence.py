@@ -339,11 +339,13 @@ GRAPH_SHELL_PRESENT = (
     and "pub fn command_registry()" in actions_source
     and "GENERATED_KEYBINDING_CATALOG" in shell_source
     and "pub fn menu_registry()" in shell_source
-    and "pub fn comfy_menu() -> Menu" in shell_source
-    and "sim_ui::comfy_menu()" in zed_menus_source
-    and len(keymap_sections) == 1
+    and "pub fn sim_menu() -> Menu" in shell_source
+    and "sim_ui::sim_menu()" in zed_menus_source
+    and len(keymap_sections) == 2
     and keymap_sections[0].get("context") == KEYMAP_CONTEXT
     and len(keymap_sections[0].get("bindings", {})) == 34
+    and keymap_sections[1].get("context") == KEYMAP_CONTEXT
+    and len(keymap_sections[1].get("bindings", {})) == 6
 )
 EXECUTION_PRESENTATION_PRESENT = all(
     marker in (REPO_ROOT / path).read_text(encoding="utf-8")

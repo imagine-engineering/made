@@ -45,6 +45,16 @@ KEY_CONTEXT = "SimGraph"
 TEXT_INPUT_KEY_CONTEXT = "SimTextInput"
 KEYMAP_CONTEXT = f"{KEY_CONTEXT} && !{TEXT_INPUT_KEY_CONTEXT}"
 
+# ChangeTracker.undoRedo handles these chords outside the declarative defaults.ts table.
+GRAPH_HISTORY_COMMANDS = {
+    "ctrl-z": "Comfy.Undo",
+    "cmd-z": "Comfy.Undo",
+    "ctrl-shift-z": "Comfy.Redo",
+    "cmd-shift-z": "Comfy.Redo",
+    "ctrl-y": "Comfy.Redo",
+    "cmd-y": "Comfy.Redo",
+}
+
 PLACEMENTS = {
     "Account",
     "AssetBrowser",
@@ -812,7 +822,16 @@ def generate_keybinding_catalog(command_rows: dict[str, dict[str, str]]) -> None
                 "    },",
             ]
         )
-    keymap = [{"context": KEYMAP_CONTEXT, "bindings": bindings}]
+    history_bindings = {
+        keystroke: action_names[command_rows[command_id]["native_action"]]
+        for keystroke, command_id in GRAPH_HISTORY_COMMANDS.items()
+    }
+    if bindings.keys() & history_bindings.keys():
+        raise RuntimeError("graph history chord duplicates a declarative keybinding")
+    keymap = [
+        {"context": KEYMAP_CONTEXT, "bindings": bindings},
+        {"context": KEYMAP_CONTEXT, "bindings": history_bindings},
+    ]
     KEYMAP_OUTPUT.write_text(
         json.dumps(keymap, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )

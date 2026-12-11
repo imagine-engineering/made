@@ -37,5 +37,16 @@
       "delete": "sim_graph::GraphDelete",
       "backspace": "sim_graph::GraphDelete"
     }
+  },
+  {
+    "context": "SimGraph && !SimTextInput",
+    "bindings": {
+      "ctrl-z": "sim_graph::GraphUndo",
+      "cmd-z": "sim_graph::GraphUndo",
+      "ctrl-shift-z": "sim_graph::GraphRedo",
+      "cmd-shift-z": "sim_graph::GraphRedo",
+      "ctrl-y": "sim_graph::GraphRedo",
+      "cmd-y": "sim_graph::GraphRedo"
+    }
   }
 ]

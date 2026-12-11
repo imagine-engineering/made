@@ -731,6 +731,68 @@ fn val_gpui_001(cx: &mut TestAppContext) {
     .expect("write VAL-GPUI-001 artifact");
 }
 
+#[gpui::test(seed = 16008)]
+fn default_graph_history_keys_replay_a_pointer_move(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        let bindings = settings::KeymapFile::load_panic_on_failure(
+            include_str!("../../../assets/keymaps/default-sim.json"),
+            cx,
+        );
+        cx.bind_keys(bindings);
+    });
+    let (item, cx) = cx.add_window_view(|_, cx| {
+        GraphWorkspaceItem::new(
+            fixture_model().expect("create graph fixture"),
+            WeakEntity::new_invalid(),
+            cx,
+        )
+    });
+    item.update_in(cx, |item, window, cx| item.focus_graph(window, cx));
+    let position = |cx: &gpui::VisualTestContext| {
+        item.read_with(cx, |item, _| {
+            item.model()
+                .document()
+                .and_then(|document| document.active_graph().ok())
+                .and_then(|graph| graph.nodes.get(&GraphIdentifier::from("source")))
+                .expect("source node")
+                .position
+        })
+    };
+    let original = position(cx);
+    let bounds = cx
+        .debug_bounds("SIM-NODE-source")
+        .expect("source node bounds");
+    let start = point(bounds.origin.x + px(20.0), bounds.origin.y + px(14.0));
+    let end = point(start.x + px(53.0), start.y + px(27.0));
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+    let moved = position(cx);
+    assert_ne!(original, moved);
+
+    for (keystroke, expected) in [
+        ("cmd-z", original),
+        ("cmd-shift-z", moved),
+        ("ctrl-z", original),
+        ("ctrl-shift-z", moved),
+        ("ctrl-z", original),
+        ("ctrl-y", moved),
+        ("cmd-z", original),
+        ("cmd-y", moved),
+    ] {
+        cx.simulate_keystrokes(keystroke);
+        assert_eq!(position(cx), expected, "{keystroke}");
+    }
+    cx.simulate_keystrokes("cmd-alt-z");
+    assert_eq!(position(cx), moved);
+    item.update_in(cx, |item, window, cx| {
+        let text_focus = item.control_focus_handle("widget:source:label", cx);
+        window.focus(&text_focus, cx);
+    });
+    cx.simulate_keystrokes("cmd-z");
+    assert_eq!(position(cx), moved, "text focus owns its own history");
+}
+
 #[gpui::test(seed = 16002)]
 fn val_gpui_002(cx: &mut TestAppContext) {
     let (item, cx) = cx.add_window_view(|_, cx| {
