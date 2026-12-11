@@ -24788,14 +24788,13 @@ def write_tasks(tasks: list[dict[str, object]], criteria: dict[int, list[str]]) 
         done = normalize_generated_spec_text(item["done"])
         if item["id"] == "comfy-parity-native-device-amd-rocm-comfy-model-0014":
             outcome += (
-                " Extend the private worker wire through protocol 6 and operation-support schema 2; "
-                "preserve the exact legacy v5/schema-1 decoder and append the linear-algebra variant "
-                "without changing any prior postcard discriminant."
+                " Retain the append-only linear-algebra operation variant introduced with operation-support schema 2, "
+                "the independently decodable schema-1 capability rows, and the current private worker protocol boundary."
             )
             done += (
-                " Mixed-version tests reject legacy framing before decoding a changed payload, schema-1 "
-                "support remains independently decodable, and protocol-6/schema-2 capability rows round-trip "
-                "without same-version ambiguity."
+                " Mixed-version tests reject v5, v6, and v7 framing before decoding a changed payload. "
+                "Schema-1 support remains independently decodable, and current protocol-8/schema-2 "
+                "capability rows round-trip with unchanged prior postcard discriminants."
             )
         annotation = annotations.get(str(item["id"]), {})
         checkbox = (

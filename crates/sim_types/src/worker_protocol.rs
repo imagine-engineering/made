@@ -7486,6 +7486,7 @@ mod tests {
         for unsupported_version in [
             0,
             1,
+            5,
             LEGACY_WORKER_PROTOCOL_VERSION,
             PREVIOUS_WORKER_PROTOCOL_VERSION,
             WORKER_PROTOCOL_VERSION + 1,
