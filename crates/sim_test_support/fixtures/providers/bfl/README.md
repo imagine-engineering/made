@@ -141,3 +141,19 @@ BFL now converts checked positive u64 integer ratios through the locked num-rati
 Current coordinator checks passed18 BFL,12 Anthropic,2 shared numeric tests, the full475 library plus5 conformance suite, normal repository Clippy, both format checks and unchanged Source checking. The selected std-only rational artifact matches13 genuine original helper float bit patterns with zero observed allocations. See `.agents/specs/sim-parity/audit/2026-10-05-provider-scalar-admission.md` for exact logs and qualifications.
 
 Tasks435 and437 remain partial. Unicode decimal parsing, arbitrary-size Python integers, configured4300-digit limits, broader feature profiles, universal allocation/cancellation authority, WASM/SDK, native media, full claim/route conformance, real billing/poll clocks, OS restart and application/visual acceptance remain open. Native Contract errors do not reproduce Python exception types. Anthropic build_request tests prove prompt rejection before request construction, not every execute/upload ordering or public-schema behavior.
+
+## Source decimal ratio admission
+
+The shared numeric parser recognizes the pinned Python 3.12 Unicode 15.0
+decimal digits, including mixed scripts, and admits up to 4,300 digits per
+positive integer part. Ratio conversion rounds the arbitrary-precision
+quotient once before applying the existing bounds. Request serialization
+preserves the supplied ratio text, including decimal scripts, signs,
+whitespace, and underscores.
+
+The pinned Python helper and Rust agreed on 637 ratios, including large
+operands, inclusive rounding boundaries, and malformed or over-limit inputs.
+The scripted transport tests check that valid textual ratios reach the original
+requests unchanged and that invalid input fails before cost or transport.
+Task 437 remains open for native media and guest deployment, worker restart,
+and application verification.

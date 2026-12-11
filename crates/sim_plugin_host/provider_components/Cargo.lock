@@ -371,6 +371,7 @@ name = "sim-provider-components"
 version = "0.1.0"
 dependencies = [
  "sim_plugin_sdk",
+ "num-bigint",
  "num-rational",
  "num-traits",
  "serde",

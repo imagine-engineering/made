@@ -364,38 +364,14 @@ fn decimal_round(value: f64, digits: usize) -> Result<f64, BflError> {
         .parse()
         .map_err(|_| BflError::Input("Invalid decimal input"))
 }
-fn python_whitespace(character: char) -> bool {
-    character.is_whitespace() || matches!(character, '\u{001c}'..='\u{001f}')
-}
-fn aspect_ratio_integer(value: &str) -> Result<u64, BflError> {
-    let value = value.trim_matches(python_whitespace);
-    let value = value.strip_prefix('+').unwrap_or(value);
-    let mut integer = 0_u64;
-    let mut previous_was_digit = false;
-    for character in value.bytes() {
-        if character.is_ascii_digit() {
-            integer = integer
-                .checked_mul(10)
-                .and_then(|integer| integer.checked_add(u64::from(character - b'0')))
-                .ok_or(BflError::Input("Invalid aspect ratio"))?;
-            previous_was_digit = true;
-        } else if character == b'_' && previous_was_digit {
-            previous_was_digit = false;
-        } else {
-            return Err(BflError::Input("Invalid aspect ratio"));
-        }
-    }
-    if !previous_was_digit {
-        return Err(BflError::Input("Invalid aspect ratio"));
-    }
-    Ok(integer)
-}
 fn aspect_ratio(value: &str) -> Result<(), BflError> {
     let (width, height) = value
         .split_once(':')
         .ok_or(BflError::Input("Invalid aspect ratio"))?;
-    let width = aspect_ratio_integer(width)?;
-    let height = aspect_ratio_integer(height)?;
+    let width = crate::common::parse_source_decimal_integer(width)
+        .ok_or(BflError::Input("Invalid aspect ratio"))?;
+    let height = crate::common::parse_source_decimal_integer(height)
+        .ok_or(BflError::Input("Invalid aspect ratio"))?;
     let ratio = crate::common::positive_integer_ratio_to_f64(width, height)
         .map_err(|_| BflError::Input("Invalid aspect ratio"))?;
     if !(0.25..=4.0).contains(&ratio) {
@@ -1427,11 +1403,14 @@ mod tests {
                 assert!(transport.finish()?.is_empty());
             }
         }
-        assert_eq!(
-            aspect_ratio_integer("18_446_744_073_709_551_615")?,
-            u64::MAX
-        );
-        assert!(aspect_ratio_integer("18_446_744_073_709_551_616").is_err());
+        for (input, expected) in [
+            ("18_446_744_073_709_551_615", "18446744073709551615"),
+            ("18_446_744_073_709_551_616", "18446744073709551616"),
+        ] {
+            let value = crate::common::parse_source_decimal_integer(input)
+                .ok_or("source accepts this underscored integer")?;
+            assert_eq!(value.to_string(), expected);
+        }
         Ok(())
     }
 
@@ -1930,6 +1909,10 @@ mod tests {
                 "1152921504606847104:4611686018427388417",
                 "9007199254740993:2251799813685248",
                 "18014398509481983:72057594037927936",
+                "\u{001c}+१_٢ : ٤\u{001f}",
+                "18446744073709551616:18446744073709551616",
+                "18446744073709551617:4611686018427387904",
+                "4611686018427387904:18446744073709551617",
             ] {
                 let mut input: Input = serde_json::from_value(case["input"].clone())?;
                 input.aspect_ratio = ratio.into();
@@ -2039,7 +2022,18 @@ mod tests {
             "FluxKontextProImageNode",
             "FluxKontextMaxImageNode",
         ] {
-            for ratio in ["0:0", "1:-1", "1:1:1"] {
+            let too_many_digits = format!("{}:1", "9".repeat(4301));
+            for ratio in [
+                "0:0",
+                "1:-1",
+                "1:1:1",
+                "¹:1",
+                "Ⅳ:1",
+                "＋１:１",
+                "١__٢:٣",
+                "٠:١",
+                &too_many_digits,
+            ] {
                 let mut input = fixture_input()?;
                 input.node = node.into();
                 input.aspect_ratio = ratio.into();
