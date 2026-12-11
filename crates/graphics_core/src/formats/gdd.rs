@@ -5132,8 +5132,7 @@ enum CanvasPathChange {
         mode: GddCanvasPathDeleteMode,
     },
     Break {
-        anchor: PointId,
-        duplicate: PointId,
+        duplicates: BTreeMap<PointId, PointId>,
     },
     Close {
         segment: SegmentId,
@@ -5202,8 +5201,8 @@ impl GddCanvasPathEdit {
             {
                 return Err(GddArchiveError::UnsupportedCanvasPathNudge);
             }
-            CanvasPathChange::Break { anchor, duplicate }
-                if !path_break_preserves_vector(&before, &after, *anchor, *duplicate) =>
+            CanvasPathChange::Break { duplicates }
+                if !path_break_preserves_vector(&before, &after, duplicates) =>
             {
                 return Err(GddArchiveError::UnsupportedCanvasPathBreak);
             }
@@ -12612,7 +12611,7 @@ impl InspectedGddV1 {
         &self,
         document: &DocumentMessageHandler,
         selection: &GddCanvasArtworkHit,
-        point: ManipulatorPointId,
+        points: &[ManipulatorPointId],
     ) -> Result<GddCanvasPathEdit, GddArchiveError> {
         let (layer, path) = self
             .canvas_path_layer(document, selection)
@@ -12621,14 +12620,27 @@ impl InspectedGddV1 {
         let current = interface
             .compute_modified_vector(layer)
             .ok_or(GddArchiveError::UnsupportedCanvasPathBreak)?;
-        let anchor = point
-            .get_anchor(&current)
-            .ok_or(GddArchiveError::UnknownPathAnchor)?;
-        let position = current
-            .point_domain
-            .position_from_id(anchor)
-            .ok_or(GddArchiveError::UnknownPathAnchor)?;
-        if current.connected_count(anchor) != 2 {
+        let mut anchors = points
+            .iter()
+            .map(|point| {
+                let anchor = point
+                    .get_anchor(&current)
+                    .ok_or(GddArchiveError::UnknownPathAnchor)?;
+                let position = current
+                    .point_domain
+                    .position_from_id(anchor)
+                    .ok_or(GddArchiveError::UnknownPathAnchor)?;
+                if current.connected_count(anchor) > 2 {
+                    return Err(GddArchiveError::UnsupportedCanvasPathBreak);
+                }
+                Ok((anchor, position))
+            })
+            .collect::<Result<BTreeMap<_, _>, _>>()?;
+        if anchors.len() != points.len() {
+            return Err(GddArchiveError::UnsupportedCanvasPathBreak);
+        }
+        anchors.retain(|anchor, _| current.connected_count(*anchor) == 2);
+        if anchors.is_empty() {
             return Err(GddArchiveError::UnsupportedCanvasPathBreak);
         }
         let source_vector = document
@@ -12642,12 +12654,14 @@ impl InspectedGddV1 {
 
         let mut shape = ShapeState::default();
         shape.set_selected_layers(vec![layer]);
-        shape.select_point_by_layer_and_id(point, layer);
+        for &point in points {
+            shape.select_point_by_layer_and_id(point, layer);
+        }
         let mut responses = VecDeque::new();
         shape.break_path_at_selected_point(document, &mut responses);
 
-        let mut duplicate = None;
-        let mut moved_endpoint = false;
+        let mut inserted = BTreeMap::new();
+        let mut duplicates = BTreeMap::new();
         let mut modifications = Vec::new();
         for response in responses {
             let modification = match response {
@@ -12662,46 +12676,54 @@ impl InspectedGddV1 {
                 )) if target == layer => modification_type,
                 _ => return Err(GddArchiveError::UnsupportedCanvasPathBreak),
             };
-            match modification {
+            match &modification {
                 VectorModificationType::SetG1Continuous {
                     handles,
                     enabled: false,
                 } if handles.iter().any(|handle| {
-                    handle.to_manipulator_point().get_anchor(&current) == Some(anchor)
+                    handle
+                        .to_manipulator_point()
+                        .get_anchor(&current)
+                        .is_some_and(|anchor| anchors.contains_key(&anchor))
                 }) => {}
-                VectorModificationType::InsertPoint { id, position: copy }
-                    if duplicate.is_none()
-                        && copy == position
-                        && !current.point_domain.ids().contains(&id) =>
+                VectorModificationType::InsertPoint { id, position }
+                    if !current.point_domain.ids().contains(id)
+                        && !duplicates.values().any(|duplicate| duplicate == id) =>
                 {
-                    duplicate = Some(id);
+                    if inserted.insert(*id, *position).is_some() {
+                        return Err(GddArchiveError::UnsupportedCanvasPathBreak);
+                    }
                 }
                 VectorModificationType::SetStartPoint { segment, id }
-                    if !moved_endpoint
-                        && duplicate == Some(id)
-                        && current.segment_start_from_id(segment) == Some(anchor) =>
-                {
-                    moved_endpoint = true;
-                }
-                VectorModificationType::SetEndPoint { segment, id }
-                    if !moved_endpoint
-                        && duplicate == Some(id)
-                        && current.segment_end_from_id(segment) == Some(anchor) =>
-                {
-                    moved_endpoint = true;
+                | VectorModificationType::SetEndPoint { segment, id } => {
+                    let anchor =
+                        if matches!(modification, VectorModificationType::SetStartPoint { .. }) {
+                            current.segment_start_from_id(*segment)
+                        } else {
+                            current.segment_end_from_id(*segment)
+                        }
+                        .ok_or(GddArchiveError::UnsupportedCanvasPathBreak)?;
+                    let position = inserted
+                        .remove(id)
+                        .ok_or(GddArchiveError::UnsupportedCanvasPathBreak)?;
+                    if anchors.get(&anchor) != Some(&position)
+                        || duplicates.insert(anchor, *id).is_some()
+                    {
+                        return Err(GddArchiveError::UnsupportedCanvasPathBreak);
+                    }
                 }
                 _ => return Err(GddArchiveError::UnsupportedCanvasPathBreak),
             }
             modifications.push(modification);
         }
-        let duplicate = duplicate
-            .filter(|_| moved_endpoint)
-            .ok_or(GddArchiveError::UnsupportedCanvasPathBreak)?;
+        if !inserted.is_empty() || duplicates.len() != anchors.len() {
+            return Err(GddArchiveError::UnsupportedCanvasPathBreak);
+        }
         Ok(GddCanvasPathEdit {
             snapshot: self.snapshot.clone(),
             storage_id,
             source_vector: source_vector.clone(),
-            change: CanvasPathChange::Break { anchor, duplicate },
+            change: CanvasPathChange::Break { duplicates },
             changes: CanvasPathChanges::Operations(modifications),
         })
     }
@@ -25960,17 +25982,23 @@ fn path_connection_preserves_vector(
 fn path_break_preserves_vector(
     before: &Vector,
     after: &Vector,
-    anchor: PointId,
-    duplicate: PointId,
+    duplicates: &BTreeMap<PointId, PointId>,
 ) -> bool {
-    if before.point_domain.ids().len().checked_add(1) != Some(after.point_domain.ids().len())
-        || before.point_domain.position_from_id(anchor)
-            != after.point_domain.position_from_id(duplicate)
-        || before.connected_count(anchor) != 2
-        || after.connected_count(anchor) != 1
-        || after.connected_count(duplicate) != 1
+    if before
+        .point_domain
+        .ids()
+        .len()
+        .checked_add(duplicates.len())
+        != Some(after.point_domain.ids().len())
         || before.segment_domain.ids() != after.segment_domain.ids()
         || before.segment_domain.handles() != after.segment_domain.handles()
+        || duplicates.iter().any(|(&anchor, &duplicate)| {
+            before.point_domain.position_from_id(anchor)
+                != after.point_domain.position_from_id(duplicate)
+                || before.connected_count(anchor) != 2
+                || after.connected_count(anchor) != 1
+                || after.connected_count(duplicate) != 1
+        })
     {
         return false;
     }
@@ -25981,7 +26009,11 @@ fn path_break_preserves_vector(
         .iter()
         .zip(before.point_domain.positions())
         .all(|(&id, &position)| after.point_domain.position_from_id(id) == Some(position));
-    let normalize = |id| if id == duplicate { anchor } else { id };
+    let originals = duplicates
+        .iter()
+        .map(|(&anchor, &duplicate)| (duplicate, anchor))
+        .collect::<BTreeMap<_, _>>();
+    let normalize = |id| originals.get(&id).copied().unwrap_or(id);
     preserved_points
         && before.segment_iter().zip(after.segment_iter()).all(
             |((_, _, before_start, before_end), (_, _, after_start, after_end))| {
@@ -25989,6 +26021,7 @@ fn path_break_preserves_vector(
             },
         )
 }
+
 fn snap_path_handle_angle(
     point: ManipulatorPointId,
     vector: &Vector,

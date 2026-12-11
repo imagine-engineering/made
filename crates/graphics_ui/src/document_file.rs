@@ -9262,19 +9262,20 @@ impl GraphiteDocumentItem {
     }
 
     fn break_scene_path(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(point) = self
+        let Some(tool) = self
             .scene_canvas
             .as_ref()
             .and_then(|canvas| canvas.path_tool.as_ref())
-            .filter(|tool| tool.drag.is_none() && tool.selection_press.is_none())
-            .and_then(|tool| tool.selected_point())
+            .filter(|tool| {
+                tool.drag.is_none() && tool.selection_press.is_none() && !tool.selected.is_empty()
+            })
         else {
             return false;
         };
         let Some((archive, document, artwork)) = self.scene_path_context(cx) else {
             return false;
         };
-        let edit = archive.prepare_canvas_path_break(document, &artwork, point);
+        let edit = archive.prepare_canvas_path_break(document, &artwork, &tool.selected);
         let model = self.model.read(cx);
         let Some(archive) = model.gdd_contents().cloned() else {
             return false;
@@ -44376,7 +44377,16 @@ pub(crate) mod tests {
     async fn at_gra_path_010_2_workspace_breaks_and_reopens_the_selected_path(
         cx: &mut TestAppContext,
     ) {
-        check_native_path_topology_edit(cx, NativePathTopologyTest::Break).await;
+        check_native_path_topology_edit(cx, NativePathTopologyTest::Break { multiple: false })
+            .await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_path_010_2_workspace_breaks_two_selected_path_anchors_in_one_edit(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_path_topology_edit(cx, NativePathTopologyTest::Break { multiple: true }).await;
     }
 
     #[gpui::test]
@@ -51057,7 +51067,9 @@ pub(crate) mod tests {
         Nudge {
             use_segment: bool,
         },
-        Break,
+        Break {
+            multiple: bool,
+        },
         Close,
         Connect,
         Delete,
@@ -51094,7 +51106,11 @@ pub(crate) mod tests {
             NativePathTopologyTest::FlipCorner(NativeCornerFixture::MixedSharp)
         ) {
             saved_vector_fixture_with_path(None, None, SavedVectorFixturePath::MixedCorner).await
-        } else if matches!(edit, NativePathTopologyTest::SwapHandleGroup) {
+        } else if matches!(
+            edit,
+            NativePathTopologyTest::SwapHandleGroup
+                | NativePathTopologyTest::Break { multiple: true }
+        ) {
             saved_vector_fixture_with_path(
                 None,
                 None,
@@ -55271,38 +55287,90 @@ pub(crate) mod tests {
                 assert!(!item.is_dirty(cx));
             });
 
+            let mut breaks = vec![*joining];
             choose_point(window, *joining);
+            let multiple = matches!(edit, NativePathTopologyTest::Break { multiple: true });
+            if multiple {
+                let (_, _, [_, second]) = segment_at(window, 1);
+                for point in [second, *endpoint] {
+                    let position = anchor_position(window, point);
+                    click_graph_point(
+                        window,
+                        pane.origin + gpui::point(px(position.x as f32), px(position.y as f32)),
+                        gpui::MouseButton::Left,
+                        gpui::Modifiers {
+                            shift: true,
+                            ..Default::default()
+                        },
+                    );
+                }
+                breaks.push(second);
+            }
+            item.read_with(window, |item, _| {
+                use graphite_std::vector::misc::ManipulatorPointId;
+
+                let tool = item
+                    .scene_canvas
+                    .as_ref()
+                    .expect("Canvas")
+                    .path_tool
+                    .as_ref()
+                    .expect("Path tool");
+                assert_eq!(tool.selected.len(), breaks.len() + usize::from(multiple));
+                assert!(
+                    breaks
+                        .iter()
+                        .all(|&anchor| tool.selected.contains(&ManipulatorPointId::Anchor(anchor)))
+                );
+                if multiple {
+                    assert!(
+                        tool.selected
+                            .contains(&ManipulatorPointId::Anchor(*endpoint))
+                    );
+                }
+            });
             window.simulate_keystrokes("shift-backspace");
             window.run_until_parked();
             paint(window);
             let broken = saved_vector(window);
             assert_eq!(
                 broken.point_domain.ids().len(),
-                before.point_domain.ids().len() + 1
+                before.point_domain.ids().len() + breaks.len()
             );
             assert_eq!(broken.segment_domain.ids(), before.segment_domain.ids());
             assert_eq!(
                 broken.segment_domain.handles(),
                 before.segment_domain.handles()
             );
-            let duplicate = *broken
-                .point_domain
-                .ids()
+            let duplicates = breaks
                 .iter()
-                .find(|id| !before.point_domain.ids().contains(id))
-                .expect("new endpoint identity");
-            assert_eq!(
-                broken.point_domain.position_from_id(duplicate),
-                before.point_domain.position_from_id(*joining)
-            );
-            assert_eq!(broken.connected_count(*joining), 1);
-            assert_eq!(broken.connected_count(duplicate), 1);
+                .map(|&original| {
+                    let position = before.point_domain.position_from_id(original);
+                    let mut candidates = broken.point_domain.ids().iter().copied().filter(|id| {
+                        !before.point_domain.ids().contains(id)
+                            && broken.point_domain.position_from_id(*id) == position
+                    });
+                    let duplicate = candidates
+                        .next()
+                        .expect("new endpoint at the selected anchor");
+                    assert!(candidates.next().is_none());
+                    assert_eq!(broken.connected_count(original), 1);
+                    assert_eq!(broken.connected_count(duplicate), 1);
+                    (duplicate, original)
+                })
+                .collect::<std::collections::BTreeMap<_, _>>();
+            let initial = |point| duplicates.get(&point).copied().unwrap_or(point);
+            assert!(before.segment_iter().zip(broken.segment_iter()).all(
+                |((_, _, before_start, before_end), (_, _, after_start, after_end))| before_start
+                    == initial(after_start)
+                    && before_end == initial(after_end)
+            ));
             assert_eq!(
                 broken
                     .build_stroke_path_iter()
                     .filter(|(_, closed)| !closed)
                     .count(),
-                3
+                2 + breaks.len()
             );
             assert_eq!(
                 broken
