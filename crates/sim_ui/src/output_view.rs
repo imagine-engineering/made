@@ -6,10 +6,11 @@ use crate::{
 use anyhow::{Context as _, anyhow, ensure};
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Image, ImageFormat,
-    ImageSource, IntoElement, KeyDownEvent, ObjectFit, Render, RenderOnce, Role, SharedString,
-    StyledImage, Subscription, Task, Window, WindowBounds, WindowOptions, img, size,
+    ImageSource, IntoElement, KeyDownEvent, ObjectFit, Pixels, Render, RenderOnce, Role,
+    SharedString, Size, StyledImage, Subscription, Task, Window, WindowBounds, WindowOptions, img,
+    size,
 };
-use sim_media::{PngLimits, decode_png};
+use sim_media::{PngLimits, decode_png, validate_png_for_display};
 use sim_runtime::{
     AttemptId, AttemptPresentation, AttemptState, ExecutionDataSource, ExecutionFailure,
     ExecutionOutput, ExecutionOutputAvailability, ExecutionPreview, ExecutionSnapshot,
@@ -482,6 +483,7 @@ enum NativeImageSource {
     Output {
         key: NativeImageOutputKey,
         reader: Arc<dyn NativeImageOutputReader>,
+        full_window: bool,
     },
 }
 
@@ -493,12 +495,18 @@ impl NativeImageSource {
                 Self::Output {
                     key: left,
                     reader: left_reader,
+                    full_window: left_full_window,
                 },
                 Self::Output {
                     key: right,
                     reader: right_reader,
+                    full_window: right_full_window,
                 },
-            ) => left == right && Arc::ptr_eq(left_reader, right_reader),
+            ) => {
+                left == right
+                    && Arc::ptr_eq(left_reader, right_reader)
+                    && left_full_window == right_full_window
+            }
             _ => false,
         }
     }
@@ -518,9 +526,19 @@ impl NativeImageSource {
     fn prepare(&self, cancellation: &CancellationToken) -> Result<Arc<Image>, SharedString> {
         match self {
             Self::Preview(preview) => prepare_native_preview(preview, cancellation),
-            Self::Output { key, reader } => {
+            Self::Output {
+                key,
+                reader,
+                full_window,
+            } => {
                 let bytes = key.read(reader.as_ref(), cancellation)?;
-                prepare_native_png(bytes, None, None, cancellation)
+                if *full_window {
+                    let maximum_bytes = usize::try_from(reader.maximum_input_bytes())
+                        .map_err(|error| SharedString::from(error.to_string()))?;
+                    prepare_full_size_native_png(bytes, maximum_bytes, cancellation)
+                } else {
+                    prepare_native_png(bytes, None, None, cancellation)
+                }
             }
         }
     }
@@ -546,13 +564,7 @@ fn native_image_reference_available(
         && native_asset_services(cx)
             .and_then(|services| services.image_output_reader())
             .is_some_and(|reader| {
-                let maximum_bytes = match action {
-                    ExecutionOutputReferenceAction::View => {
-                        sim_types::MAX_ENCODED_PREVIEW_BYTES as u64
-                    }
-                    ExecutionOutputReferenceAction::Download => reader.maximum_input_bytes(),
-                };
-                *byte_length <= maximum_bytes
+                *byte_length <= reader.maximum_input_bytes()
                     && reader.binding().profile_id() == profile_id.0.to_string()
             })
 }
@@ -799,6 +811,7 @@ impl Render for NativeOutputImageWindow {
             .id("sim-output-image-viewer")
             .size_full()
             .bg(cx.theme().colors().editor_background)
+            .text_color(cx.theme().colors().text)
             .child(image)
     }
 }
@@ -836,8 +849,8 @@ fn render_selected_native_image(
     else {
         return native_preview_status("The selected image output is not available for inspection");
     };
-    if *byte_length > sim_types::MAX_ENCODED_PREVIEW_BYTES as u64 {
-        return native_preview_status("Image output exceeds the viewer's encoded byte limit");
+    if !full_window && *byte_length > sim_types::MAX_ENCODED_PREVIEW_BYTES as u64 {
+        return native_preview_status("Image output exceeds the preview's encoded byte limit");
     }
     let sha256 = match output.metadata.get("sha256") {
         Some(value) => match value.as_str() {
@@ -865,6 +878,7 @@ fn render_selected_native_image(
             binding,
         },
         reader,
+        full_window,
     });
     let state = native_image_state(
         "sim-output-selected-native-image-state",
@@ -873,11 +887,16 @@ fn render_selected_native_image(
         window,
         cx,
     );
+    let viewer_size = full_window
+        .then(|| window.viewport_size())
+        .filter(|extent| extent.width > Pixels::ZERO && extent.height > Pixels::ZERO);
     div()
         .id("sim-output-selected-native-image")
         .w_full()
-        .when(full_window, |image| image.h_full())
-        .child(render_native_image_state(state, full_window, cx))
+        .when_some(viewer_size, |image, extent| {
+            image.w(extent.width).h(extent.height)
+        })
+        .child(render_native_image_state(state, viewer_size, cx))
         .into_any_element()
 }
 
@@ -1006,6 +1025,30 @@ fn prepare_native_png(
     Ok(Arc::new(Image::from_bytes(ImageFormat::Png, encoded_bytes)))
 }
 
+pub(super) fn prepare_full_size_native_png(
+    encoded_bytes: Vec<u8>,
+    maximum_bytes: usize,
+    cancellation: &CancellationToken,
+) -> Result<Arc<Image>, SharedString> {
+    cancellation
+        .check()
+        .map_err(|error| SharedString::from(error.to_string()))?;
+    validate_png_for_display(
+        &encoded_bytes,
+        PngLimits {
+            max_input_bytes: maximum_bytes,
+            max_dimension: 4096,
+            max_pixels: 4096 * 4096,
+            max_decoder_allocation_bytes: 128 * 1024 * 1024,
+        },
+    )
+    .map_err(|error| SharedString::from(format!("Image output could not be decoded: {error}")))?;
+    cancellation
+        .check()
+        .map_err(|error| SharedString::from(error.to_string()))?;
+    Ok(Arc::new(Image::from_bytes(ImageFormat::Png, encoded_bytes)))
+}
+
 pub(super) fn render_native_preview(
     profile_id: sim_types::ProfileId,
     prompt_id: sim_types::PromptId,
@@ -1028,12 +1071,12 @@ pub(super) fn render_native_preview(
         window,
         cx,
     );
-    render_native_image_state(state, false, cx)
+    render_native_image_state(state, None, cx)
 }
 
 fn render_native_image_state(
     state: gpui::Entity<NativePreviewState>,
-    full_window: bool,
+    viewer_size: Option<Size<Pixels>>,
     cx: &App,
 ) -> AnyElement {
     match state.read(cx).result.as_ref() {
@@ -1043,8 +1086,13 @@ fn render_native_image_state(
             .role(Role::Image)
             .aria_label("Native image preview")
             .w_full()
-            .when(full_window, |image| image.h_full())
-            .when(!full_window, |image| {
+            .when_some(viewer_size, |image, extent| {
+                image
+                    .w(extent.width)
+                    .h(extent.height)
+                    .aspect_ratio(extent.width / extent.height)
+            })
+            .when(viewer_size.is_none(), |image| {
                 image.max_w(gpui::px(256.0)).h(gpui::px(256.0))
             })
             .flex_none()

@@ -91,7 +91,7 @@ impl From<MetadataError> for PngError {
     }
 }
 
-pub fn decode_png(bytes: &[u8], limits: PngLimits) -> Result<DecodedPng, PngError> {
+fn decode_png_image(bytes: &[u8], limits: PngLimits) -> Result<DynamicImage, PngError> {
     if bytes.len() > limits.max_input_bytes {
         return Err(PngError::InputTooLarge {
             actual: bytes.len(),
@@ -108,9 +108,32 @@ pub fn decode_png(bytes: &[u8], limits: PngLimits) -> Result<DecodedPng, PngErro
     let orientation = decoder.orientation()?;
     let mut image = DynamicImage::from_decoder(decoder)?;
     image.apply_orientation(orientation);
+    validate_dimensions(image.width(), image.height(), limits)?;
+    Ok(image)
+}
+
+fn read_png_metadata(bytes: &[u8], limits: PngLimits) -> Result<MetadataDocument, PngError> {
+    Ok(MetadataDocument::parse(
+        bytes,
+        Some("image.png"),
+        Some("image/png"),
+        MetadataLimits {
+            max_input_bytes: limits.max_input_bytes,
+            ..MetadataLimits::default()
+        },
+    )?)
+}
+
+pub fn validate_png_for_display(bytes: &[u8], limits: PngLimits) -> Result<(), PngError> {
+    drop(decode_png_image(bytes, limits)?);
+    read_png_metadata(bytes, limits)?;
+    Ok(())
+}
+
+pub fn decode_png(bytes: &[u8], limits: PngLimits) -> Result<DecodedPng, PngError> {
+    let image = decode_png_image(bytes, limits)?;
     let width = image.width();
     let height = image.height();
-    validate_dimensions(width, height, limits)?;
     let has_alpha = image.color().has_alpha();
     let rgba = image.into_rgba8();
     let pixel_count = checked_pixel_count(width, height)?;
@@ -133,15 +156,7 @@ pub fn decode_png(bytes: &[u8], limits: PngLimits) -> Result<DecodedPng, PngErro
     if !has_alpha {
         mask_bhw.resize(mask_value_count, 0.0);
     }
-    let metadata = MetadataDocument::parse(
-        bytes,
-        Some("image.png"),
-        Some("image/png"),
-        MetadataLimits {
-            max_input_bytes: limits.max_input_bytes,
-            ..MetadataLimits::default()
-        },
-    )?;
+    let metadata = read_png_metadata(bytes, limits)?;
     Ok(DecodedPng {
         width,
         height,

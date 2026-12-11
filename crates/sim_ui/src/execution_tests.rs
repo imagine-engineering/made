@@ -7639,6 +7639,64 @@ async fn task18_native_preview_rejects_malformed_unsupported_bombs_and_cancellat
         sim_media::PngLimits::default(),
     )
     .expect("genuine larger PNG under media's ordinary limit");
+    let saved = cx
+        .background_executor
+        .spawn({
+            let encoded = oversized.clone();
+            async move {
+                crate::output_view::prepare_full_size_native_png(
+                    encoded,
+                    sim_types::MAX_ENCODED_PREVIEW_BYTES,
+                    &CancellationToken::default(),
+                )
+            }
+        })
+        .await;
+    assert!(
+        saved.is_ok(),
+        "a saved image may exceed the worker preview dimensions"
+    );
+    let cancelled = CancellationToken::default();
+    cancelled.cancel();
+    let cancelled_saved = cx
+        .background_executor
+        .spawn({
+            let encoded = oversized.clone();
+            async move {
+                crate::output_view::prepare_full_size_native_png(
+                    encoded,
+                    sim_types::MAX_ENCODED_PREVIEW_BYTES,
+                    &cancelled,
+                )
+            }
+        })
+        .await;
+    assert!(cancelled_saved.is_err());
+    let oversized_saved = sim_media::encode_png_frame(
+        &vec![0.0; 4_097 * 3],
+        1,
+        1,
+        4_097,
+        3,
+        0,
+        &BTreeMap::new(),
+        sim_media::PngLimits::default(),
+    )
+    .expect("PNG exceeding the saved-image viewer dimension");
+    let rejected = cx
+        .background_executor
+        .spawn(async move {
+            crate::output_view::prepare_full_size_native_png(
+                oversized_saved,
+                sim_types::MAX_ENCODED_PREVIEW_BYTES,
+                &CancellationToken::default(),
+            )
+        })
+        .await;
+    assert!(
+        rejected.is_err(),
+        "the saved-image viewer still enforces its limit"
+    );
     let mut bomb = preview.clone();
     bomb.width = Some(2);
     bomb.height = Some(1);
@@ -7921,6 +7979,8 @@ async fn task18_native_saved_image_survives_success_and_reconciliation_and_suppr
         .debug_bounds("SIM-NATIVE-PREVIEW-IMAGE")
         .expect("native viewer rendered checked saved image bytes");
     assert!(image.size.width > px(256.0));
+    let viewer_size = viewer.update(|window, _| window.viewport_size());
+    assert_eq!(image.size, viewer_size);
 
     let destination_directory = directory.path().join("task19-verified-export");
     let filesystem = cx.update(|cx| workspace::AppState::global(cx).fs.clone());
